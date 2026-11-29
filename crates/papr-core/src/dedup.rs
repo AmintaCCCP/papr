@@ -772,6 +772,16 @@ pub fn assemble_merged_html(
     });
     pulldown_cmark::html::push_html(&mut html, events);
 
+    // Bodyless guard — BEFORE the figures are restored. A `TITLE:`-only reply
+    // whose sole body content is a valid `[IMG_k]` token would otherwise pass
+    // the text check on the auto-generated `<figcaption>` (Rust-written alt /
+    // feed name, not model prose). At this point the placeholders are still
+    // HTML comments and `html_to_text` reads text nodes only, so this sees
+    // exactly the prose the model produced.
+    if html_to_text(&html).trim().is_empty() {
+        return None;
+    }
+
     let img_by_id: HashMap<usize, &ImageEntry> = images
         .iter()
         .filter_map(|img| {
@@ -794,12 +804,6 @@ pub fn assemble_merged_html(
     });
     if cover.is_none() {
         cover = images.first().map(|img| img.url.clone());
-    }
-
-    // A body that renders to no text (title-only reply, images only) is not
-    // an article — the caller skips the cluster and leaves sources unread.
-    if html_to_text(&html).trim().is_empty() {
-        return None;
     }
 
     // 4-5. Inline citations, then the deterministic references section.
@@ -1624,6 +1628,47 @@ mod tests {
         .expect("body present");
         assert_eq!(merged.title, "Real Headline");
         assert!(merged.body_text.contains("Actual prose survives."));
+    }
+
+    #[test]
+    fn assemble_merged_html_does_not_count_figcaption_text_as_a_body() {
+        let sources = vec![candidate(401, "Real Headline", "<p>x</p>")];
+        let images = vec![ImageEntry {
+            token: "IMG_1".to_string(),
+            url: "https://cdn.com/pic.png".to_string(),
+            alt: "Chart".to_string(),
+            context: "Figure 1: revenue".to_string(),
+            source_index: 1,
+            source_article_id: 401,
+            source_article_url: Some("https://example.com/post/401".to_string()),
+            source_feed_title: "Feed 401".to_string(),
+        }];
+        let cluster = ValidatedCluster {
+            topic: "Topic".to_string(),
+            reason: String::new(),
+            article_ids: vec![401],
+        };
+        // Title + one valid image token is still bodyless: the restored
+        // figure's caption is Rust-generated (alt + feed name), never model
+        // prose, so the reply must be skipped rather than committed.
+        let merged = assemble_merged_html(
+            "TITLE: Launch\n\n[IMG_1]\n",
+            &cluster,
+            &sources,
+            &images,
+            "Sources",
+        );
+        assert!(merged.is_none(), "figcaption text passed as a body");
+        // The same reply with real prose alongside the image is fine.
+        let merged = assemble_merged_html(
+            "TITLE: Launch\n\nReal paragraph.\n\n[IMG_1]\n",
+            &cluster,
+            &sources,
+            &images,
+            "Sources",
+        )
+        .expect("prose present");
+        assert!(merged.html.contains("Real paragraph"));
     }
 
     // --- end-to-end pipeline over a loopback mock (no real network). ---

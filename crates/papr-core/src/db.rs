@@ -4482,18 +4482,22 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
         return Err(AppError::code("dedupRunNotRunning"));
     }
 
-    // 0b. Every source must still be the exact article that was clustered
-    //     (row id + guid) and still unread. A deleted-then-reused row id, or
-    //     a manual read during synthesis, skips the cluster instead of
-    //     folding wrong / user-touched articles into the merge (which would
-    //     let undo trample the user's own read state).
+    // 0b. Every source must still be the exact article that was clustered —
+    //     row id + (feed_id, guid), the RSS-level item identity — and still
+    //     unread. Row ids are not AUTOINCREMENT: a deleted article's id can
+    //     be reused, and guids are only unique per feed, so id + guid alone
+    //     could pass for a different feed's article sitting on a recycled
+    //     row. A drifted row, or a manual read during synthesis, skips the
+    //     cluster instead of folding wrong / user-touched articles into the
+    //     merge (which would let undo trample the user's own read state).
     {
         let mut stmt = tx.prepare(
             "SELECT COUNT(*) FROM articles
-             WHERE id = ?1 AND guid = ?2 AND is_read = 0 AND article_kind = 'standard'",
+             WHERE id = ?1 AND feed_id = ?2 AND guid = ?3
+               AND is_read = 0 AND article_kind = 'standard'",
         )?;
         for src in &params.sources {
-            let n: i64 = stmt.query_row(params![src.id, src.guid], |r| r.get(0))?;
+            let n: i64 = stmt.query_row(params![src.id, src.feed_id, src.guid], |r| r.get(0))?;
             if n != 1 {
                 return Err(AppError::code("dedupSourceNotUnread"));
             }
@@ -7827,6 +7831,152 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn dedup_commit_skips_when_source_identity_drifted_across_feeds() {
+        // Guids are unique per (feed, guid), not globally, and row ids are
+        // recycled: a deleted original's id can be taken over by a *different
+        // feed's* article carrying the same guid. `id + guid` alone would pass
+        // for the impostor — the commit check must also pin the feed.
+        let conn = test_conn();
+        let feed_a = insert_feed(
+            &conn,
+            "https://example.com/a.xml",
+            None,
+            "A",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let feed_b = insert_feed(
+            &conn,
+            "https://example.com/b.xml",
+            None,
+            "B",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let id1 = seed_dedup_article(&conn, feed_a, "dup", "Story", "-1 hour", false);
+        let id2 = seed_dedup_article(&conn, feed_a, "other", "Other", "-2 hours", false);
+        let candidates =
+            list_dedup_candidates(&conn, &ArticleQuery::Feed(feed_a), 72, MAX_CANDIDATES).unwrap();
+        assert_eq!(candidates.len(), 2);
+        create_dedup_run(&conn, "run-x", "feed", Some(feed_a), 72, 2).unwrap();
+
+        // Recycle the row ids: delete the originals, then re-insert a feed B
+        // article with the same guid — it takes over the freed lowest row id.
+        conn.execute("DELETE FROM articles WHERE id = ?1", params![id2])
+            .unwrap();
+        conn.execute("DELETE FROM articles WHERE id = ?1", params![id1])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text, published_at)
+             VALUES (?1, 'dup', 'Impostor', 'body', datetime('now', '-1 hour'))",
+            params![feed_b],
+        )
+        .unwrap();
+        let impostor = conn.last_insert_rowid();
+        assert_eq!(impostor, id1, "precondition: the row id was recycled");
+
+        let err = commit_dedup_cluster(
+            &conn,
+            &CommitDedupCluster {
+                run_id: "run-x".into(),
+                cluster_index: 1,
+                query: ArticleQuery::Feed(feed_a),
+                title: "Merged".into(),
+                reason: "same".into(),
+                published_at: None,
+                content_html: "<p>merged</p>".into(),
+                summary: None,
+                body_text: "merged".into(),
+                image_url: None,
+                virtual_feed_title: "AI Merged".into(),
+                sources: candidates,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::Coded("dedupSourceNotUnread")),
+            "cross-feed impostor passed the identity check: {err}"
+        );
+        // Nothing was committed and the impostor was never touched.
+        let digests: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(digests, 0);
+        let impostor_read: i64 = conn
+            .query_row("SELECT is_read FROM articles WHERE id = ?1", params![impostor], |r| r.get(0))
+            .unwrap();
+        assert_eq!(impostor_read, 0);
+    }
+
+    #[test]
+    fn dedup_commit_skips_when_a_source_was_read_mid_synthesis() {
+        // The user read one source while the model was synthesising: the whole
+        // cluster is skipped, so undo can never trample the user's read state.
+        let conn = test_conn();
+        let feed = insert_feed(
+            &conn,
+            "https://example.com/mid.xml",
+            None,
+            "Mid",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let id1 = seed_dedup_article(&conn, feed, "g1", "One", "-1 hour", false);
+        let id2 = seed_dedup_article(&conn, feed, "g2", "Two", "-2 hours", false);
+        let candidates =
+            list_dedup_candidates(&conn, &ArticleQuery::Feed(feed), 72, MAX_CANDIDATES).unwrap();
+        assert_eq!(candidates.len(), 2);
+        create_dedup_run(&conn, "run-y", "feed", Some(feed), 72, 2).unwrap();
+        conn.execute("UPDATE articles SET is_read = 1 WHERE id = ?1", params![id1])
+            .unwrap();
+
+        let err = commit_dedup_cluster(
+            &conn,
+            &CommitDedupCluster {
+                run_id: "run-y".into(),
+                cluster_index: 1,
+                query: ArticleQuery::Feed(feed),
+                title: "Merged".into(),
+                reason: "same".into(),
+                published_at: None,
+                content_html: "<p>merged</p>".into(),
+                summary: None,
+                body_text: "merged".into(),
+                image_url: None,
+                virtual_feed_title: "AI Merged".into(),
+                sources: candidates,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::Coded("dedupSourceNotUnread")),
+            "commit accepted a cluster with a mid-synthesis read: {err}"
+        );
+        let digests: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(digests, 0);
+        let untouched_read: i64 = conn
+            .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(untouched_read, 0);
     }
 
     // ── sync state reconciliation (issue #96) ────────────────────────
