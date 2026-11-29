@@ -7846,9 +7846,9 @@ mod tests {
         // Every id in the schema is recycled (articles rows, feeds rows), and
         // guids are unique per (feed, guid) only — so the commit check pins
         // the whole scan-time identity: row id + feed_id + guid + feed_url.
-        // Each scenario below isolates one drift axis while the other
-        // candidate stays untouched, so the failing check is the one under
-        // test, not a missing-row short circuit.
+        // Each scenario below invalidates exactly one axis (the rest of the
+        // row, its feed, and the other candidate — on its own feed — stay
+        // intact), so the condition under test is what rejects the commit.
         let conn = test_conn();
         let feed_a = insert_feed(
             &conn,
@@ -7870,12 +7870,24 @@ mod tests {
             None,
         )
         .unwrap();
+        let feed_c = insert_feed(
+            &conn,
+            "https://example.com/c.xml",
+            None,
+            "C",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let id1 = seed_dedup_article(&conn, feed_a, "dup", "Story", "-1 hour", false);
-        let id2 = seed_dedup_article(&conn, feed_a, "other", "Other", "-2 hours", false);
+        let id2 = seed_dedup_article(&conn, feed_b, "other", "Other", "-2 hours", false);
         let candidates =
-            list_dedup_candidates(&conn, &ArticleQuery::Feed(feed_a), 72, MAX_CANDIDATES).unwrap();
+            list_dedup_candidates(&conn, &ArticleQuery::All, 72, MAX_CANDIDATES).unwrap();
         assert_eq!(candidates.len(), 2);
-        create_dedup_run(&conn, "run-x", "feed", Some(feed_a), 72, 2).unwrap();
+        assert_eq!(candidates[0].id, id1);
+        assert_eq!(candidates[0].feed_url, "https://example.com/a.xml");
+        create_dedup_run(&conn, "run-x", "all", None, 72, 2).unwrap();
 
         let commit = |conn: &Connection, sources: &[DedupCandidateRow]| {
             commit_dedup_cluster(
@@ -7883,7 +7895,7 @@ mod tests {
                 &CommitDedupCluster {
                     run_id: "run-x".into(),
                     cluster_index: 1,
-                    query: ArticleQuery::Feed(feed_a),
+                    query: ArticleQuery::All,
                     title: "Merged".into(),
                     reason: "same".into(),
                     published_at: None,
@@ -7905,21 +7917,24 @@ mod tests {
             .unwrap()
         };
 
-        // Scenario 1: a *different feed's* article now sits where the
-        // original was (the recycled-row impostor).
-        conn.execute("UPDATE articles SET feed_id = ?2 WHERE id = ?1", params![id1, feed_b])
-            .unwrap();
-        let err = commit(&conn, &candidates).unwrap_err();
+        // Scenario 1 — recycled *feed* id, everything else intact: only the
+        // snapshot's feed_id is corrupted (the row still lives on feed_a,
+        // whose feed_url still matches the snapshot). `feed_url` cannot be
+        // the rejecting condition here (the joined feed is unchanged); the
+        // feed_id pin must fire on its own.
+        let mut sources = candidates.clone();
+        sources[0].feed_id = feed_c;
+        let err = commit(&conn, &sources).unwrap_err();
         assert!(
             matches!(err, AppError::Coded("dedupSourceNotUnread")),
-            "cross-feed impostor passed: {err}"
+            "recycled feed id passed: {err}"
         );
         assert_eq!(no_digests(&conn), 0);
 
-        // Scenario 2: same feed id and guid, but the feed itself was replaced
-        // mid-run — a recycled feeds.id now carries a different feed_url.
-        conn.execute("UPDATE articles SET feed_id = ?2 WHERE id = ?1", params![id1, feed_a])
-            .unwrap();
+        // Scenario 2 — replaced feed: restore the feed_id pin, then swap the
+        // feed's feed_url (the recycled-feeds.id attack). Only id1's feed
+        // drifts; id2 lives on the untouched feed_b, so the feed_url
+        // condition must reject on its own.
         conn.execute(
             "UPDATE feeds SET feed_url = 'https://example.com/recycled.xml' WHERE id = ?1",
             params![feed_a],
@@ -7931,11 +7946,14 @@ mod tests {
             "replaced feed passed: {err}"
         );
         assert_eq!(no_digests(&conn), 0);
-        // The untouched second candidate never lost its unread state.
+
+        // The untouched second candidate never lost its unread state, and no
+        // scenario ever wrote a digest.
         let other_read: i64 = conn
             .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id2], |r| r.get(0))
             .unwrap();
         assert_eq!(other_read, 0);
+        assert_eq!(no_digests(&conn), 0);
     }
 
     #[test]
