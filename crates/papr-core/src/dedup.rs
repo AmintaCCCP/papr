@@ -40,7 +40,9 @@ pub const MAX_CLUSTER_SIZE: usize = 8;
 /// Lead length per article fed to Stage 1 (titles + sources + a 240-char lead
 /// keep the clustering call compact).
 pub const STAGE1_LEAD_CHARS: usize = 240;
-/// Per-article text budget for a Stage 2 prompt when the cluster fits.
+/// Historical per-article text budget for a Stage 2 prompt. Superseded by
+/// [`STAGE2_CLUSTER_TOTAL_CHARS`] + the 2,000-char floor with water-filling
+/// ([`build_stage2_user_prompt`]); kept for compatibility.
 pub const STAGE2_PER_ARTICLE_CHARS: usize = 6000;
 /// Whole-cluster text budget: when the sources together exceed this, every
 /// article is squeezed proportionally so none drops out of context.
@@ -236,9 +238,12 @@ fn is_explicitly_small(width: Option<&str>, height: Option<&str>) -> bool {
     below(width, 120) || below(height, 80)
 }
 
-/// Normalised cross-source dedup key: scheme + lowercase host + path, with the
-/// tracking query parameters (`utm_*`, `fbclid`, `spm`, `ref`) dropped — two
-/// CDNs differing only by campaign tags are the same picture.
+/// Normalised cross-source dedup key: the URL's canonical serialization with
+/// the tracking query parameters (`utm_*`, `fbclid`, `spm`, `ref`) dropped —
+/// two CDNs differing only by campaign tags are the same picture. Non-default
+/// ports are preserved (`:8443` is a different endpoint than the bare host),
+/// and the kept query pairs are re-encoded by the URL serializer so a decoded
+/// value containing `&`/`=` can never blur one parameter into another.
 fn image_dedup_key(url: &str) -> Option<String> {
     let mut parsed = Url::parse(url).ok()?;
     let kept: Vec<(String, String)> = parsed
@@ -250,23 +255,11 @@ fn image_dedup_key(url: &str) -> Option<String> {
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     parsed.set_query(None);
-    let mut key = format!(
-        "{}://{}{}",
-        parsed.scheme(),
-        parsed.host_str().unwrap_or("").to_lowercase(),
-        parsed.path()
-    );
+    parsed.set_fragment(None);
     if !kept.is_empty() {
-        key.push('?');
-        key.push_str(
-            &kept
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("&"),
-        );
+        parsed.query_pairs_mut().extend_pairs(kept);
     }
-    Some(key)
+    Some(parsed.to_string())
 }
 
 /// The image's surrounding text (≤ `max_chars`): the enclosing `<figure>`'s
@@ -298,13 +291,16 @@ fn image_context(img: &ElementRef<'_>, max_chars: usize) -> String {
 
 /// The best body HTML a candidate has, in extraction precedence order
 /// (reader-extracted full text → feed body → summary → collapsed plain text).
+/// The plain-text fallback is escaped before it rides through the HTML
+/// parsers: `Use <value> here` must reach the model as content, not vanish
+/// into a bogus `<value>` element.
 fn source_html(src: &DedupCandidateRow) -> String {
     for candidate in [&src.extracted_html, &src.content_html, &src.summary] {
         if let Some(html) = candidate.as_deref().filter(|s| !s.trim().is_empty()) {
             return html.to_string();
         }
     }
-    src.body_text.clone()
+    escape_html(&src.body_text)
 }
 
 // ── Stage 0: structure-preserving text extraction ────────────────────────────
@@ -471,10 +467,12 @@ struct RawCluster {
 ///
 /// - fences / preambles: only the first `{`..last `}` slice is parsed;
 /// - hallucinated ids: dropped unless present in `valid_ids`;
-/// - one article in two clusters: first cluster to claim an id wins
-///   (cross-cluster duplicates are silently dropped);
+/// - one article in two clusters: the first *accepted* cluster to claim an id
+///   wins (cross-cluster duplicates are silently dropped);
 /// - oversized clusters: truncated to [`MAX_CLUSTER_SIZE`];
-/// - singleton / empty leftovers: the whole cluster is discarded.
+/// - singleton / empty leftovers: the whole cluster is discarded — and a
+///   discarded cluster's ids stay available to later clusters, so a
+///   degenerate `[1]` first cluster cannot starve a real `[1, 2]` after it.
 ///
 /// Any unparseable JSON is a coded `aiDedupParseError` the frontend localises.
 pub fn parse_and_validate_clusters(
@@ -496,17 +494,24 @@ pub fn parse_and_validate_clusters(
     let mut seen: HashSet<i64> = HashSet::new();
     let mut out = Vec::new();
     for cluster in parsed.clusters {
-        // Filter to real, still-unclaimed ids (first come first served), then
-        // cap the cluster size; a remainder under 2 is not a merge.
-        let ids: Vec<i64> = cluster
-            .article_ids
-            .into_iter()
-            .filter(|id| valid_ids.contains(id) && seen.insert(*id))
-            .take(MAX_CLUSTER_SIZE)
-            .collect();
+        // Deduplicate within the cluster, drop hallucinated / already-claimed
+        // ids, and cap the size — without reserving anything yet. Only a
+        // cluster that survives (≥ 2 sources) claims its ids.
+        let mut ids: Vec<i64> = Vec::new();
+        let mut in_cluster: HashSet<i64> = HashSet::new();
+        for id in cluster.article_ids {
+            if ids.len() >= MAX_CLUSTER_SIZE {
+                break;
+            }
+            if !valid_ids.contains(&id) || !in_cluster.insert(id) || seen.contains(&id) {
+                continue;
+            }
+            ids.push(id);
+        }
         if ids.len() < 2 {
             continue;
         }
+        seen.extend(ids.iter().copied());
         out.push(ValidatedCluster {
             topic: cluster.topic.trim().to_string(),
             reason: cluster.reason.trim().to_string(),
@@ -591,25 +596,46 @@ pub fn resolve_target_language(
 
 /// The Stage 2 user turn for one cluster: per-source structured text under
 /// `SRC_n` headers plus the numbered image manifest. When the sources
-/// together exceed [`STAGE2_CLUSTER_TOTAL_CHARS`], every source is squeezed
-/// proportionally so none drops out of the context.
+/// together exceed [`STAGE2_CLUSTER_TOTAL_CHARS`], the budget is water-filled
+/// across them: short sources that don't use their share hand the remainder
+/// to sources still being cut (each keeping a 2,000-char floor while any
+/// budget remains), so the merged input approaches the whole budget instead
+/// of stranding what short sources left unused.
 pub fn build_stage2_user_prompt(
     cluster: &ValidatedCluster,
     sources: &[DedupCandidateRow],
     images: &[ImageEntry],
 ) -> String {
-    let mut texts: Vec<String> = sources
+    // Render each source once, unclipped; the fitting below only truncates.
+    let full: Vec<String> = sources
         .iter()
-        .map(|s| html_to_structured_text(&source_html(s), STAGE2_PER_ARTICLE_CHARS))
+        .map(|s| html_to_structured_text(&source_html(s), usize::MAX))
         .collect();
-    let total: usize = texts.iter().map(|t| t.chars().count()).sum();
-    if total > STAGE2_CLUSTER_TOTAL_CHARS {
-        let per_article = (STAGE2_CLUSTER_TOTAL_CHARS / sources.len()).max(2000);
-        texts = sources
-            .iter()
-            .map(|s| html_to_structured_text(&source_html(s), per_article))
-            .collect();
-    }
+    let total: usize = full.iter().map(|t| t.chars().count()).sum();
+    let texts: Vec<String> = if total <= STAGE2_CLUSTER_TOTAL_CHARS {
+        full
+    } else {
+        let n = sources.len();
+        // Ascending order: the shortest sources take what they need first,
+        // and everything they leave behind flows to the longer ones.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| full[i].chars().count());
+        let mut remaining = STAGE2_CLUSTER_TOTAL_CHARS;
+        let mut budgets = vec![0usize; n];
+        for (slot, &i) in order.iter().enumerate() {
+            let sources_left = n - slot;
+            let len = full[i].chars().count();
+            let fair = remaining / sources_left;
+            let budget = fair.max(2000).min(remaining);
+            let give = len.min(budget);
+            budgets[i] = give;
+            remaining -= give;
+        }
+        full.iter()
+            .enumerate()
+            .map(|(i, t)| t.chars().take(budgets[i]).collect())
+            .collect()
+    };
 
     let mut prompt = format!(
         "Cluster topic: {}\n\n=== SOURCE ARTICLES ({} sources) ===\n",
@@ -655,13 +681,20 @@ pub struct MergedArticle {
     pub cover_image_url: Option<String>,
 }
 
-/// Deterministically turn a Stage 2 reply into the final sanitized article:
+/// Deterministically turn a Stage 2 reply into the final sanitized article.
+/// Returns `None` when the model complied with the format yet produced no
+/// body at all (`TITLE: X` and nothing else, or images/tokens that all
+/// vanished): the references section is generated deterministically and must
+/// never become the whole article, so a bodyless synthesis is skipped by the
+/// caller instead of committed.
 ///
 /// 1. Extract `TITLE:` (first non-empty line, case-insensitive) or fall back
-///    to the cluster topic; the rest is the Markdown body.
+///    to the cluster topic (then the first source's title); an emptied-out
+///    `TITLE:` counts as absent; the rest is the Markdown body.
 /// 2. Strip any bare `![…](…)` image markup the model illegally emitted.
 /// 3. Swap every `[IMG_k]` token for an HTML comment placeholder, convert the
-///    Markdown to HTML with pulldown-cmark (tables + strikethrough), then
+///    Markdown to HTML with pulldown-cmark (tables + strikethrough) dropping
+///    every raw-HTML / image event that is not one of our placeholders, then
 ///    restore each placeholder as a `<figure>` carrying `data-source-url` —
 ///    before sanitization, because ammonia strips comments. Each image is
 ///    placed at most once; unknown/duplicate tokens vanish. The first placed
@@ -677,7 +710,7 @@ pub fn assemble_merged_html(
     sources: &[DedupCandidateRow],
     images: &[ImageEntry],
     references_heading: &str,
-) -> MergedArticle {
+) -> Option<MergedArticle> {
     // 1. Title extraction — only the first non-empty line may carry `TITLE:`.
     let mut title: Option<String> = None;
     let mut body_md = String::new();
@@ -690,15 +723,17 @@ pub fn assemble_merged_html(
             }
             first_non_empty_seen = true;
             if let Some(rest) = strip_title_prefix(trimmed) {
-                title = Some(clean_title_text(rest));
+                let cleaned = clean_title_text(rest);
+                if !cleaned.is_empty() {
+                    title = Some(cleaned);
+                }
                 continue;
             }
         }
         body_md.push_str(line);
         body_md.push('\n');
     }
-    let title =
-        title.unwrap_or_else(|| cluster.topic.trim().to_string());
+    let title = title.unwrap_or_else(|| cluster_topic(cluster, sources));
 
     // 2. Strip bare image markup the model was told never to emit.
     let body_md = strip_markdown_images(&body_md);
@@ -710,7 +745,32 @@ pub fn assemble_merged_html(
     options.insert(pulldown_cmark::Options::ENABLE_STRIKETHROUGH);
     let parser = pulldown_cmark::Parser::new_ext(&body_md, options);
     let mut html = String::new();
-    pulldown_cmark::html::push_html(&mut html, parser);
+    // The model may not inject markup outside the manifest: raw HTML blocks /
+    // inline HTML and Markdown image events (their alt text included) are
+    // dropped before rendering, so an out-of-manifest
+    // `<img src="https://…">` can never reach the body. Our own
+    // `<!--PAPR_IMG_k-->` placeholder blocks are the only markup kept.
+    let mut in_image = false;
+    let events = parser.filter_map(move |ev| match ev {
+        pulldown_cmark::Event::Start(pulldown_cmark::Tag::Image { .. }) => {
+            in_image = true;
+            None
+        }
+        pulldown_cmark::Event::End(pulldown_cmark::TagEnd::Image) => {
+            in_image = false;
+            None
+        }
+        _ if in_image => None,
+        pulldown_cmark::Event::Html(ref h) | pulldown_cmark::Event::InlineHtml(ref h) => {
+            if h.as_ref().trim_start().starts_with("<!--PAPR_IMG_") {
+                Some(ev)
+            } else {
+                None
+            }
+        }
+        other => Some(other),
+    });
+    pulldown_cmark::html::push_html(&mut html, events);
 
     let img_by_id: HashMap<usize, &ImageEntry> = images
         .iter()
@@ -736,6 +796,12 @@ pub fn assemble_merged_html(
         cover = images.first().map(|img| img.url.clone());
     }
 
+    // A body that renders to no text (title-only reply, images only) is not
+    // an article — the caller skips the cluster and leaves sources unread.
+    if html_to_text(&html).trim().is_empty() {
+        return None;
+    }
+
     // 4-5. Inline citations, then the deterministic references section.
     let html = replace_inline_citations(&html, sources);
     let html = format!("{html}{}", references_section(sources, references_heading));
@@ -744,13 +810,13 @@ pub fn assemble_merged_html(
     let safe_html = sanitize_ai_merged(&html);
     let body_text = html_to_text(&safe_html);
 
-    MergedArticle {
+    Some(MergedArticle {
         title,
         html: safe_html,
         body_text,
         published_at: Some(max_published_at(sources)),
         cover_image_url: cover,
-    }
+    })
 }
 
 /// `Some(rest)` when the line starts with `TITLE:` (case-insensitive).
@@ -925,7 +991,7 @@ pub fn replace_inline_citations(html: &str, sources: &[DedupCandidateRow]) -> St
                 }
                 None => out.push(c),
             }
-        } else if c == '[' && in_code == 0 && in_pre == 0 && in_anchor == 0 {
+            } else if c == '[' && in_code == 0 && in_pre == 0 && in_anchor == 0 {
             // Try to match `[k]` and rewrite it when k is a real source.
             let rest = &html[i + 1..];
             let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -933,12 +999,14 @@ pub fn replace_inline_citations(html: &str, sources: &[DedupCandidateRow]) -> St
                 let k: usize = rest[..digits].parse().unwrap_or(0);
                 if k >= 1 && k <= sources.len() {
                     let src = &sources[k - 1];
+                    // `data-ai-position` lets the reader resolve a stale
+                    // citation (source deleted, row id possibly reused) back
+                    // to the provenance snapshot by position, not by id.
                     out.push_str(&format!(
-                        "<sup class=\"ai-cite\"><a href=\"papr://article/{}\" title=\"{}: {}\">[{}]</a></sup>",
+                        "<sup class=\"ai-cite\"><a href=\"papr://article/{}\" title=\"{}: {}\" data-ai-position=\"{k}\">[{k}]</a></sup>",
                         src.id,
                         escape_html(&src.feed_title),
-                        escape_html(&src.title),
-                        k
+                        escape_html(&src.title)
                     ));
                     let end = i + 1 + digits + 1;
                     while let Some(&(j, _)) = chars.peek() {
@@ -977,15 +1045,18 @@ fn references_section(sources: &[DedupCandidateRow], heading: &str) -> String {
         "<section class=\"ai-dedup-sources\">\n<h2 class=\"ai-dedup-sources-title\">{}</h2>\n<ol class=\"ai-dedup-sources-list\">\n",
         escape_html(heading)
     );
-    for src in sources {
+    for (idx, src) in sources.iter().enumerate() {
         let date_short = src
             .published_at
             .as_deref()
             .map(|d| d.chars().take(10).collect::<String>())
             .unwrap_or_default();
+        // `data-ai-position` mirrors the inline citations (1-based SRC index)
+        // so a deleted source's link can still resolve to its snapshot URL.
         out.push_str(&format!(
-            "<li class=\"ai-dedup-source-item\">\n<a class=\"ai-dedup-source-link\" href=\"papr://article/{}\">{}</a>\n<span class=\"ai-dedup-source-meta\">{} · {}</span>\n</li>\n",
+            "<li class=\"ai-dedup-source-item\">\n<a class=\"ai-dedup-source-link\" href=\"papr://article/{}\" data-ai-position=\"{}\">{}</a>\n<span class=\"ai-dedup-source-meta\">{} · {}</span>\n</li>\n",
             src.id,
+            idx + 1,
             escape_html(&src.title),
             escape_html(&src.feed_title),
             escape_html(&date_short),
@@ -1060,7 +1131,10 @@ pub async fn run_pipeline(
             .cloned()
             .collect();
         let images = extract_cluster_images(&cluster_sources);
-        let stage2 = complete_chat_cancellable(
+        // A per-cluster request error must not discard the clusters already
+        // synthesised: skip this cluster and keep going. Cancellation stops
+        // the loop instead (the outcome then reads as cancelled, not failed).
+        let stage2 = match complete_chat_cancellable(
             client,
             cfg,
             &build_stage2_system_prompt(target_lang_name),
@@ -1068,17 +1142,28 @@ pub async fn run_pipeline(
             crate::ai::DEDUP_MERGE_MAX_TOKENS,
             cancel,
         )
-        .await?;
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if cancel.is_some_and(CancelSignal::is_cancelled) {
+                    return Err(e);
+                }
+                continue;
+            }
+        };
         if !stage2.completed || cancel.is_some_and(CancelSignal::is_cancelled) {
             continue;
         }
-        let merged = assemble_merged_html(
+        let Some(merged) = assemble_merged_html(
             &stage2.text,
             &cluster,
             &cluster_sources,
             &images,
             references_heading,
-        );
+        ) else {
+            continue;
+        };
         out.push((cluster, merged));
     }
     Ok(out)
@@ -1093,6 +1178,7 @@ mod tests {
     fn candidate(id: i64, title: &str, body_html: &str) -> db::DedupCandidateRow {
         db::DedupCandidateRow {
             id,
+            guid: format!("guid-{id}"),
             feed_id: id,
             folder_id: None,
             feed_title: format!("Feed {id}"),
@@ -1260,6 +1346,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_and_validate_clusters_keeps_ids_free_until_a_cluster_is_kept() {
+        let ids: HashSet<i64> = [1, 2, 3].into_iter().collect();
+        // A degenerate singleton first must not reserve id 1: the real
+        // [1, 2] cluster after it must survive intact.
+        let raw = r#"{"clusters":[
+            {"topic":"Singleton","reason":"degenerate","article_ids":[1]},
+            {"topic":"Real pair","reason":"same event","article_ids":[1,2]}
+        ]}"#;
+        let clusters = parse_and_validate_clusters(raw, &ids).unwrap();
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].article_ids, vec![1, 2]);
+
+        // Within-cluster duplicates collapse instead of eating the size cap.
+        let raw = r#"{"clusters":[
+            {"topic":"Dupes","reason":"same event","article_ids":[1,1,2,2,3]}
+        ]}"#;
+        let clusters = parse_and_validate_clusters(raw, &ids).unwrap();
+        assert_eq!(clusters.len(), 1);
+        assert_eq!(clusters[0].article_ids, vec![1, 2, 3]);
+    }
+
+    #[test]
     fn cluster_topic_falls_back_to_first_source_title() {
         let sources = vec![candidate(7, "Real Headline", "<p>x</p>")];
         let cluster = ValidatedCluster {
@@ -1295,6 +1403,31 @@ mod tests {
     }
 
     // --- Stage 2: target language + assembly. ---
+
+    #[test]
+    fn stage2_prompt_water_fills_unused_quota_to_truncated_sources() {
+        let mut sources = Vec::new();
+        for id in 1..=4 {
+            sources.push(candidate(id, "Long", &format!("<p>{}</p>", "a".repeat(6990))));
+        }
+        for id in 5..=8 {
+            sources.push(candidate(id, "Tiny", "<p>tiny</p>"));
+        }
+        let cluster = ValidatedCluster {
+            topic: "Mixed lengths".to_string(),
+            reason: String::new(),
+            article_ids: (1..=8).collect(),
+        };
+        let prompt = build_stage2_user_prompt(&cluster, &sources, &[]);
+        // A flat 28_000/8 split strands ~14k of budget (4 × 3500 + the tiny
+        // sources' scraps); water-filling hands the unused quota to the four
+        // long sources so the merged input approaches the whole budget.
+        let len = prompt.chars().count();
+        assert!(len > 27_000, "prompt only used {len} chars");
+        // Every source is still represented.
+        assert!(prompt.contains("tiny"));
+        assert_eq!(prompt.matches("[SRC_").count(), 8);
+    }
 
     #[test]
     fn resolve_target_language_follows_mode_then_settings() {
@@ -1351,8 +1484,13 @@ mod tests {
                    \n\
                    ![evil](https://evil.com/x.png)\n\
                    \n\
+                   <img src=\"https://evil.com/raw.png\" />\n\
+                   \n\
+                   Inline rogue <script src=\"https://evil.com/s.js\"></script> tag.\n\
+                   \n\
                    More.\n";
-        let merged = assemble_merged_html(raw, &cluster, &sources, &images, "Sources");
+        let merged = assemble_merged_html(raw, &cluster, &sources, &images, "Sources")
+            .expect("valid body");
 
         // Title extracted (quotes stripped), not the fallback topic.
         assert_eq!(merged.title, "Merged Story");
@@ -1392,6 +1530,11 @@ mod tests {
         assert!(merged.html.contains("referrerpolicy=\"no-referrer\""));
         assert!(!merged.html.contains("IMG_99"));
         assert!(!merged.html.contains("evil.com"));
+        // Raw HTML the model emitted outside the manifest never survives:
+        // block-level rogue <img> and inline <script> are dropped before
+        // rendering (the manifest's own figure is the only <img> left).
+        assert_eq!(merged.html.matches("<img").count(), 1);
+        assert!(!merged.html.contains("<script"));
         // The placeholder mechanism must never wrap a figure in a paragraph.
         assert!(!merged.html.contains("<p><figure"));
 
@@ -1441,13 +1584,46 @@ mod tests {
         };
         // No TITLE: line — the topic becomes the title; the model placed no
         // image token, so the cover falls back to the manifest's first entry.
-        let merged =
-            assemble_merged_html("Plain body without a title line.\n", &cluster, &sources, &images, "Sources");
+        let merged = assemble_merged_html(
+            "Plain body without a title line.\n",
+            &cluster,
+            &sources,
+            &images,
+            "Sources",
+        )
+        .expect("valid body");
         assert_eq!(merged.title, "Topic Fallback");
         assert_eq!(
             merged.cover_image_url.as_deref(),
             Some("https://cdn.com/never-placed.png")
         );
+    }
+
+    #[test]
+    fn assemble_merged_html_rejects_a_bodyless_reply_and_an_emptied_title() {
+        let sources = vec![candidate(401, "Real Headline", "<p>x</p>")];
+        let cluster = ValidatedCluster {
+            topic: String::new(),
+            reason: String::new(),
+            article_ids: vec![401],
+        };
+        // Title-only reply: no body — the deterministic references section
+        // must never become the whole article.
+        let merged = assemble_merged_html("TITLE: Launch\n", &cluster, &sources, &[], "Sources");
+        assert!(merged.is_none());
+
+        // An emptied-out title still falls back (topic → first source title),
+        // and a real body is kept.
+        let merged = assemble_merged_html(
+            "TITLE: \"\"\n\nActual prose survives.\n",
+            &cluster,
+            &sources,
+            &[],
+            "Sources",
+        )
+        .expect("body present");
+        assert_eq!(merged.title, "Real Headline");
+        assert!(merged.body_text.contains("Actual prose survives."));
     }
 
     // --- end-to-end pipeline over a loopback mock (no real network). ---
@@ -1461,9 +1637,11 @@ mod tests {
     }
 
     /// Serve the queued response bodies from a loopback listener, one body per
-    /// connection, then exit once the client goes quiet — the same fixture
-    /// pattern as `ai::tests::connection_fixture` (full-request reads and an
-    /// idle exit keep it robust under parallel test load).
+    /// connection. The listener exits only once every queued body has been
+    /// served (an idle-based exit would drop the second response whenever a
+    /// loaded CI runner pauses longer than any idle window between the two
+    /// stages), with a generous total deadline bounding a wedged run — the
+    /// same fixture pattern as `ai::tests::connection_fixture`.
     fn mock_server(bodies: Vec<String>) -> String {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -1473,22 +1651,19 @@ mod tests {
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
-            const IDLE_EXIT: Duration = Duration::from_millis(300);
             const START_DEADLINE: Duration = Duration::from_secs(10);
+            const TOTAL_DEADLINE: Duration = Duration::from_secs(120);
             let started = Instant::now();
             let mut served = 0usize;
-            let mut last_accept: Option<Instant> = None;
-            let mut queue = bodies.into_iter();
+            let mut queue = std::collections::VecDeque::from(bodies);
             loop {
                 let stream = match listener.accept() {
                     Ok(s) => s,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        let done = if served == 0 {
-                            started.elapsed() > START_DEADLINE
-                        } else {
-                            last_accept.is_some_and(|t| t.elapsed() > IDLE_EXIT)
-                        };
-                        if done {
+                        if served == 0 && started.elapsed() > START_DEADLINE {
+                            break;
+                        }
+                        if queue.is_empty() || started.elapsed() > TOTAL_DEADLINE {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(5));
@@ -1497,7 +1672,6 @@ mod tests {
                     Err(_) => break,
                 };
                 served += 1;
-                last_accept = Some(Instant::now());
                 let (mut socket, _) = stream;
                 socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut request = Vec::new();
@@ -1524,7 +1698,7 @@ mod tests {
                         Ok(n) => request.extend_from_slice(&chunk[..n]),
                     }
                 }
-                let body = queue.next().unwrap_or_default();
+                let body = queue.pop_front().unwrap_or_default();
                 write!(
                     socket,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1604,12 +1778,13 @@ mod tests {
     #[tokio::test]
     async fn pipeline_cancelled_before_stage1_yields_no_merges() {
         let sources = vec![candidate(1, "A", "<p>a</p>"), candidate(2, "B", "<p>b</p>")];
-        let base_url = mock_server(vec![sse_frame(r#"{"clusters":[]}"#)]);
+        // No listener needed: the cancellation is checked before the request
+        // is sent, so a dead endpoint can never be reached.
         let cfg = AiConfig::new(
             Some("openai".into()),
             Some("test-key".into()),
             Some("test-model".into()),
-            Some(base_url),
+            Some("http://127.0.0.1:9/v1".to_string()),
         )
         .unwrap();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();

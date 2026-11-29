@@ -1024,7 +1024,8 @@
     "tooManyRuleRewrites": "替换对数量超出上限",
     "dedupAlreadyRunning": "已有 AI 去重任务正在运行，请稍候或先取消",
     "dedupUnsupportedScope": "当前视图不支持 AI 去重",
-    "aiDedupParseError": "AI 返回的分组格式异常，请重试"
+    "aiDedupParseError": "AI 返回的分组格式异常，请重试",
+    "aiDedupIncomplete": "AI 返回的合并内容不完整，该组已跳过"
   },
   "highlights": {
     "toolbarLabel": "高亮颜色",

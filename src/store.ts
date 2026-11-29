@@ -289,6 +289,10 @@ interface UiState {
   consumeRestoreScrollTop: () => void;
   /** Drop the whole back stack (also resets any pending scroll restore). */
   clearReaderBackStack: () => void;
+  /** Drop back-stack entries (and any booked restore) pointing at articles
+   *  that no longer exist — e.g. digests removed by an undo merge — so a
+   *  later "back" can never open a deleted article. */
+  removeBackStackEntries: (articleIds: number[]) => void;
   toggleUnreadOnly: () => void;
   toggleSort: () => void;
   setListAnchor: (offset: number) => void;
@@ -506,6 +510,19 @@ export const useUi = create<UiState>((set, get) => ({
   consumeRestoreScrollTop: () => set({ pendingRestoreScrollTop: null }),
   clearReaderBackStack: () =>
     set({ readerBackStack: [], pendingRestoreScrollTop: null }),
+  removeBackStackEntries: (articleIds) =>
+    set((s) => {
+      const gone = (id: number) => articleIds.includes(id);
+      const stack = s.readerBackStack.filter((e) => !gone(e.articleId));
+      const restore =
+        s.pendingRestoreScrollTop && gone(s.pendingRestoreScrollTop.articleId)
+          ? null
+          : s.pendingRestoreScrollTop;
+      if (stack.length === s.readerBackStack.length && restore === s.pendingRestoreScrollTop) {
+        return {};
+      }
+      return { readerBackStack: stack, pendingRestoreScrollTop: restore };
+    }),
   // Toggling a filter/sort rebuilds the list, so re-anchor to the newest page.
   toggleUnreadOnly: () => set((s) => ({ unreadOnly: !s.unreadOnly, listAnchor: 0 })),
   toggleSort: () => set((s) => ({ sortOldest: !s.sortOldest, listAnchor: 0 })),

@@ -668,18 +668,25 @@ export default function Sidebar({
           </div>
         )}
 
-        {allFeeds.length > 0 && unreadOnly && visibleFeeds.length === 0 && (
-          <div
-            style={{
-              padding: "10px 12px",
-              fontSize: 12,
-              color: "var(--muted)",
-              lineHeight: 1.5,
-            }}
-          >
-            {t("sidebar.allReadHint")}
-          </div>
-        )}
+        {/* The "all read" hint is only true when *nothing* is unread: folders
+            must count too — a folder holding only unread merged articles stays
+            visible below (its `unreadCount` sees the hidden ai_dedup sources)
+            even when every visible feed is read. */}
+        {allFeeds.length > 0 &&
+          unreadOnly &&
+          visibleFeeds.length === 0 &&
+          allFolders.every((f) => (f.unreadCount ?? 0) === 0) && (
+            <div
+              style={{
+                padding: "10px 12px",
+                fontSize: 12,
+                color: "var(--muted)",
+                lineHeight: 1.5,
+              }}
+            >
+              {t("sidebar.allReadHint")}
+            </div>
+          )}
 
         {/* Ungrouped feeds — also the drop zone for "move out of folder".
             Rendered whenever there are ungrouped feeds, OR while a feed drag

@@ -2600,13 +2600,18 @@ pub fn mark_all_read(
     // still lacks a remote id, so the change pushes on the sync after the id
     // is assigned — mirroring the single-article `enqueue_sync` path. The old
     // `remote_id IS NOT NULL` filter here silently dropped those changes.
+    //
+    // AI-merged digests (`article_kind = 'ai_merged'`) are excluded from the
+    // queue: they have no URL and no remote id, so no pull can ever match
+    // them and their entries would sit deferred forever. They are still
+    // marked read locally by the UPDATE below.
     let tx = conn.unchecked_transaction()?;
     if enqueue_sync {
         tx.execute(
             &format!(
                 "INSERT INTO sync_queue(article_id, field, value)
                  SELECT id, 'read', 1 FROM articles
-                 WHERE {pred} AND is_read = 0
+                 WHERE {pred} AND is_read = 0 AND article_kind <> 'ai_merged'
                  ON CONFLICT(article_id, field) DO UPDATE SET value = 1"
             ),
             bind.as_slice(),
@@ -4264,6 +4269,11 @@ pub fn tool_search_highlights(
 #[derive(Clone)]
 pub struct DedupCandidateRow {
     pub id: i64,
+    /// The article's `guid` at scan time. [`commit_dedup_cluster`] pairs row
+    /// id + guid as the source's identity: SQLite row ids are not
+    /// `AUTOINCREMENT`, so a deleted article's id can be reused by an
+    /// unrelated import — id alone must never pass the commit-time check.
+    pub guid: String,
     pub feed_id: i64,
     pub folder_id: Option<i64>,
     pub feed_title: String,
@@ -4295,7 +4305,7 @@ pub fn list_dedup_candidates(
     let (where_clauses, binds) = article_filter(query, true);
     let modifier = format!("-{window_hours} hours");
     let sql = format!(
-        "SELECT a.id, a.feed_id, f.folder_id, f.title, a.title, a.url,
+        "SELECT a.id, a.guid, a.feed_id, f.folder_id, f.title, a.title, a.url,
                 a.published_at,
                 datetime(COALESCE(a.published_at, a.fetched_at)) AS effective_date,
                 a.content_html, a.extracted_html, a.summary, a.body_text, a.image_url
@@ -4315,18 +4325,19 @@ pub fn list_dedup_candidates(
         .query_map(params_from_iter(binds), |r| {
             Ok(DedupCandidateRow {
                 id: r.get(0)?,
-                feed_id: r.get(1)?,
-                folder_id: r.get(2)?,
-                feed_title: r.get(3)?,
-                title: r.get(4)?,
-                url: r.get(5)?,
-                published_at: r.get(6)?,
-                effective_date: r.get(7)?,
-                content_html: r.get(8)?,
-                extracted_html: r.get(9)?,
-                summary: r.get(10)?,
-                body_text: r.get(11)?,
-                image_url: r.get(12)?,
+                guid: r.get(1)?,
+                feed_id: r.get(2)?,
+                folder_id: r.get(3)?,
+                feed_title: r.get(4)?,
+                title: r.get(5)?,
+                url: r.get(6)?,
+                published_at: r.get(7)?,
+                effective_date: r.get(8)?,
+                content_html: r.get(9)?,
+                extracted_html: r.get(10)?,
+                summary: r.get(11)?,
+                body_text: r.get(12)?,
+                image_url: r.get(13)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -4393,7 +4404,12 @@ pub fn create_dedup_run(
 }
 
 /// Finalise a dedup run: its terminal `status` (`completed` / `cancelled` /
-/// `undone`) plus the cluster / source tallies shown by any future audit.
+/// `failed`, plus `undone` written by [`undo_dedup_run`]) plus the cluster /
+/// source tallies shown by any future audit. Only transitions a run out of
+/// `running` — a terminal state (in particular `undone`) is never overwritten,
+/// so a late finish cannot resurrect an undone run. Error paths that abort
+/// before any cluster lands write `failed` here so no run is stuck in
+/// `running` forever.
 pub fn finish_dedup_run(
     conn: &Connection,
     run_id: &str,
@@ -4404,7 +4420,7 @@ pub fn finish_dedup_run(
     conn.execute(
         "UPDATE dedup_runs
          SET status = ?2, cluster_count = ?3, merged_source_count = ?4
-         WHERE id = ?1",
+         WHERE id = ?1 AND status = 'running'",
         params![run_id, status, cluster_count as i64, merged_source_count as i64],
     )?;
     Ok(())
@@ -4441,8 +4457,48 @@ pub struct CommitDedupCluster {
 /// FreshRSS sync queueing aligned with `mark_all_read`), inherit the tag when
 /// the scope was a tag view, and return the new article id. Any failure rolls
 /// the whole cluster back — a cancelled run leaves untouched clusters unread.
+///
+/// Guards checked inside the write transaction (coded errors the command maps
+/// to a silent skip, not a failure):
+/// - `dedupRunNotRunning`: the run was undone (or finished) while this
+///   cluster was synthesising — an undo is final, no digest may land after it;
+/// - `dedupSourceNotUnread`: a source no longer matches its scan-time
+///   identity (row id + guid) or was read by the user during synthesis — the
+///   whole cluster is skipped so undo never overrides user read-state.
 pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> AppResult<i64> {
     let tx = conn.unchecked_transaction()?;
+
+    // 0. Run status: only a still-`running` run accepts new digests. The
+    //    guard is what makes `undo_dedup_run` final against clusters still in
+    //    flight, and `finish_dedup_run` never overwrites a terminal state.
+    let run_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM dedup_runs WHERE id = ?1",
+            params![params.run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if run_status.as_deref() != Some("running") {
+        return Err(AppError::code("dedupRunNotRunning"));
+    }
+
+    // 0b. Every source must still be the exact article that was clustered
+    //     (row id + guid) and still unread. A deleted-then-reused row id, or
+    //     a manual read during synthesis, skips the cluster instead of
+    //     folding wrong / user-touched articles into the merge (which would
+    //     let undo trample the user's own read state).
+    {
+        let mut stmt = tx.prepare(
+            "SELECT COUNT(*) FROM articles
+             WHERE id = ?1 AND guid = ?2 AND is_read = 0 AND article_kind = 'standard'",
+        )?;
+        for src in &params.sources {
+            let n: i64 = stmt.query_row(params![src.id, src.guid], |r| r.get(0))?;
+            if n != 1 {
+                return Err(AppError::code("dedupSourceNotUnread"));
+            }
+        }
+    }
 
     // 1. Decide the digest's home feed. A single-feed scope hangs it on that
     //    feed directly (`url IS NULL` keeps it immune to sync reconciliation
@@ -7574,7 +7630,11 @@ mod tests {
                 query: ArticleQuery::Folder(folder),
                 title: "Merged Story".into(),
                 reason: "same announcement".into(),
-                published_at: Some("2026-11-28T09:00:00+00:00".into()),
+                // Relative "now": a fixed date would age out of the 72-hour
+                // candidate window and later make the no-recursion assertion
+                // below pass vacuously via the time filter instead of the
+                // article_kind filter it is meant to pin.
+                published_at: Some(chrono::Utc::now().to_rfc3339()),
                 content_html: "<p>merged body with citations</p>".into(),
                 summary: None,
                 body_text: "merged body with citations".into(),
@@ -7680,10 +7740,13 @@ mod tests {
         }
 
         // Single-merge undo: digest deleted, originals restored to unread and
-        // queued back to FreshRSS as unread.
+        // queued back to FreshRSS as unread. (The restore query has no ORDER
+        // BY — compare as a sorted set, not in a hoped-for order.)
         let undo = undo_dedup_merge(&conn, merged_id).unwrap();
         assert_eq!(undo.removed_merged_count, 1);
-        assert_eq!(undo.restored_article_ids, vec![id1, id2]);
+        let mut restored = undo.restored_article_ids;
+        restored.sort_unstable();
+        assert_eq!(restored, vec![id1, id2]);
         let merged_gone: i64 = conn
             .query_row("SELECT COUNT(*) FROM articles WHERE id = ?1", params![merged_id], |r| r.get(0))
             .unwrap();
@@ -7736,7 +7799,9 @@ mod tests {
         .unwrap();
         let undo_run = undo_dedup_run(&conn, "run-2").unwrap();
         assert_eq!(undo_run.removed_merged_count, 1);
-        assert_eq!(undo_run.restored_article_ids, vec![id1, id2]);
+        let mut restored_run = undo_run.restored_article_ids;
+        restored_run.sort_unstable();
+        assert_eq!(restored_run, vec![id1, id2]);
         let status: String = conn
             .query_row("SELECT status FROM dedup_runs WHERE id = 'run-2'", [], |r| r.get(0))
             .unwrap();

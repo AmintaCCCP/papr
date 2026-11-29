@@ -293,11 +293,21 @@ export default function ArticleList({ onToast }: Props) {
   const totalSize = virt.getTotalSize();
   useEffect(() => {
     if (reveal == null) return;
+    // Citation navigation owns the viewport while the back stack is open —
+    // a reveal booked just before the hop (e.g. the digest we jumped away
+    // from) must not scroll the list back mid-navigation.
+    if (useUi.getState().readerBackStack.length > 0) return;
     const i = items.findIndex((a) => a.id === reveal);
     if (i < 0) return; // not loaded into the window yet — wait
     virt.scrollToIndex(i, { align: "auto" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal, items, totalSize]);
+
+  // Entering citation navigation retires any pending reveal outright, so a
+  // later items/totalSize change can't resurrect the stale scroll either.
+  useEffect(() => {
+    if (readerBackStackLen > 0) setReveal(null);
+  }, [readerBackStackLen]);
 
   // Hand control back the instant the user drives the list themselves, so we
   // never fight their scroll while a long page is still settling. A safety
@@ -483,6 +493,11 @@ export default function ArticleList({ onToast }: Props) {
               try {
                 const res = await api.dedupUndoMerge(a.id);
                 actions.refreshAfterBulk();
+                // Keep the dedup bar and the reader back stack consistent:
+                // the digest no longer exists, so no "open first" target,
+                // id-list entry, or back entry may point at it.
+                useDedupJob.getState().mergedDigestRemoved(a.id);
+                useUi.getState().removeBackStackEntries([a.id]);
                 if (useUi.getState().selectedArticleId === a.id) {
                   openArticle(res.restoredArticleIds[0] ?? null);
                 }
@@ -710,7 +725,12 @@ export default function ArticleList({ onToast }: Props) {
                 t("dedup.scanning", { count: dedup.candidateCount })}
               {dedup.phase === "merging" &&
                 t("dedup.merging", {
-                  current: Math.min(dedup.doneClusters + 1, Math.max(1, dedup.clusterCount)),
+                  // Failed clusters are finished clusters — count them so the
+                  // index doesn't stall one behind after each failure.
+                  current: Math.min(
+                    dedup.doneClusters + dedup.failedCount + 1,
+                    Math.max(1, dedup.clusterCount),
+                  ),
                   total: dedup.clusterCount,
                   topic: dedup.currentTopic,
                 })}
@@ -756,14 +776,22 @@ export default function ArticleList({ onToast }: Props) {
                 onClick={async () => {
                   if (undoingRun || !dedup.runId) return;
                   setUndoingRun(true);
+                  // Pin this undo to the run it started from: a newer run may
+                  // begin while the IPC call is in flight, and only the
+                  // matching banner may be dismissed afterwards.
+                  const runIdAtClick = dedup.runId;
+                  const mergedIdsAtClick = dedup.mergedArticleIds;
                   try {
-                    const res = await api.dedupUndoRun(dedup.runId);
+                    const res = await api.dedupUndoRun(runIdAtClick);
                     actions.refreshAfterBulk();
+                    useUi.getState().removeBackStackEntries(mergedIdsAtClick);
                     const curSelected = useUi.getState().selectedArticleId;
-                    if (curSelected != null && dedup.mergedArticleIds.includes(curSelected)) {
+                    if (curSelected != null && mergedIdsAtClick.includes(curSelected)) {
                       openArticle(res.restoredArticleIds[0] ?? null);
                     }
-                    dedup.dismissBanner();
+                    if (useDedupJob.getState().runId === runIdAtClick) {
+                      dedup.dismissBanner();
+                    }
                     onToast(t("dedup.undoneToast", { count: res.restoredArticleIds.length }));
                   } catch (e) {
                     reportError(e);

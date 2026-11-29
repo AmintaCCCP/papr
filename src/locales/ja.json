@@ -1024,7 +1024,8 @@
     "tooManyRuleRewrites": "置換ペアの数が上限を超えています",
     "dedupAlreadyRunning": "AI 重複整理がすでに実行中です",
     "dedupUnsupportedScope": "このビューでは AI 重複整理を利用できません",
-    "aiDedupParseError": "AI のグループ化結果の解析に失敗しました。再試行してください"
+    "aiDedupParseError": "AI のグループ化結果の解析に失敗しました。再試行してください",
+    "aiDedupIncomplete": "AI の応答が途中で切れたため、このグループをスキップしました"
   },
   "highlights": {
     "toolbarLabel": "ハイライトの色",

@@ -33,6 +33,9 @@ export interface DedupJobState {
     scopeLabel: string,
     onMutated: () => void,
   ) => Promise<void>;
+  /** One digest was undone (reader / row menu): keep the completion bar's
+   *  "open first" target and id list pointing only at surviving digests. */
+  mergedDigestRemoved: (mergedArticleId: number) => void;
   cancel: () => void;
   dismissBanner: () => void;
 }
@@ -83,8 +86,13 @@ export const useDedupJob = create<DedupJobState>((set, get) => ({
               set({ phase: "scanning", candidateCount: ev.data.candidateCount });
               break;
             case "clustersFound":
+              // A zero-cluster result stays "running" until the `done` event:
+              // the backend may still be waiting on the write lock to finish
+              // the run, and re-opening the start button here would let the
+              // next run hit `dedupAlreadyRunning` and drop this run's final
+              // events (the event guard keys off the run id).
               set({
-                phase: ev.data.clusterCount > 0 ? "merging" : "done",
+                phase: ev.data.clusterCount > 0 ? "merging" : "scanning",
                 clusterCount: ev.data.clusterCount,
               });
               break;
@@ -131,6 +139,21 @@ export const useDedupJob = create<DedupJobState>((set, get) => ({
       reportError(e);
     }
   },
+
+  mergedDigestRemoved: (mergedArticleId) =>
+    set((s) => {
+      if (!s.mergedArticleIds.includes(mergedArticleId)) return {};
+      const remaining = s.mergedArticleIds.filter((x) => x !== mergedArticleId);
+      return {
+        mergedArticleIds: remaining,
+        // The "open first" button must never target a deleted digest: point
+        // it at the first surviving one, or hide it when none are left.
+        firstMergedArticleId:
+          s.firstMergedArticleId === mergedArticleId
+            ? (remaining[0] ?? null)
+            : s.firstMergedArticleId,
+      };
+    }),
 
   cancel: () => {
     const id = get().runId;

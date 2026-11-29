@@ -3425,6 +3425,16 @@ struct MergedClusterOutcome {
     source_article_ids: Vec<i64>,
 }
 
+/// How a Stage 2 task ended. `Skipped` covers cancellation and the commit
+/// guards (run undone / sources changed) — nothing merged, nothing failed;
+/// `Failed` is a real synthesis/commit error that must show up in the run's
+/// `failedCount` instead of silently undercounting it.
+enum ClusterOutcome {
+    Merged(MergedClusterOutcome),
+    Skipped,
+    Failed,
+}
+
 /// Merge similar unread articles in the current view into AI-synthesised
 /// long-form digests, streaming live progress over `on_event`:
 ///
@@ -3547,9 +3557,11 @@ pub async fn ai_dedup_articles(
             )?;
         }
 
-        // Stage 1: compact same-event clustering.
+        // Stage 1: compact same-event clustering. A request failure must
+        // leave a terminal run status (`failed`) behind — nothing else would
+        // ever move the `running` row out of that state.
         let http = state.http();
-        let stage1_outcome = ai::complete_chat_cancellable(
+        let stage1_outcome = match ai::complete_chat_cancellable(
             &http,
             &cfg,
             dedup::STAGE1_SYSTEM_PROMPT,
@@ -3557,27 +3569,51 @@ pub async fn ai_dedup_articles(
             ai::DEDUP_CLUSTER_MAX_TOKENS,
             Some(cancel.as_ref()),
         )
-        .await?;
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                {
+                    let conn = state.db.lock().await;
+                    let _ = db::finish_dedup_run(&conn, &run_id, "failed", 0, 0);
+                }
+                return Err(e);
+            }
+        };
         // A cancelled or truncated stream must never reach the strict parser —
         // otherwise the user sees a bogus parse error for their own cancel.
-        if cancel.is_cancelled() || !stage1_outcome.completed {
+        // The two are reported differently: a user cancel reads as cancelled,
+        // an un-cancelled incomplete reply reads as a clustering failure.
+        let stage1_cancelled = cancel.is_cancelled();
+        if stage1_cancelled || !stage1_outcome.completed {
+            let status = if stage1_cancelled { "cancelled" } else { "failed" };
             {
                 let conn = state.db.lock().await;
-                let _ = db::finish_dedup_run(&conn, &run_id, "cancelled", 0, 0);
+                let _ = db::finish_dedup_run(&conn, &run_id, status, 0, 0);
             }
             let _ = on_event.send(DedupEvent::Done {
                 run_id: run_id.clone(),
                 candidate_count,
                 merged_count: 0,
                 source_count: 0,
-                failed_count: 0,
-                cancelled: true,
+                failed_count: if stage1_cancelled { 0 } else { 1 },
+                cancelled: stage1_cancelled,
                 first_merged_article_id: None,
             });
             return Ok(());
         }
         let valid_ids: HashSet<i64> = candidates.iter().map(|c| c.id).collect();
-        let clusters = dedup::parse_and_validate_clusters(&stage1_outcome.text, &valid_ids)?;
+        let clusters = match dedup::parse_and_validate_clusters(&stage1_outcome.text, &valid_ids)
+        {
+            Ok(clusters) => clusters,
+            Err(e) => {
+                {
+                    let conn = state.db.lock().await;
+                    let _ = db::finish_dedup_run(&conn, &run_id, "failed", 0, 0);
+                }
+                return Err(e);
+            }
+        };
         let total = clusters.len();
         let total_sources: usize = clusters.iter().map(|c| c.article_ids.len()).sum();
         let _ = on_event.send(DedupEvent::ClustersFound {
@@ -3653,21 +3689,35 @@ pub async fn ai_dedup_articles(
                         Some(cancel_task.as_ref()),
                     )
                     .await?;
-                    // Same rule as Stage 1: no truncated stream is ever
-                    // assembled or committed.
-                    if cancel_task.is_cancelled() || !outcome.completed {
+                    // Cancellation skips the cluster outright; an un-cancelled
+                    // but truncated stream is a failed cluster, never a silent
+                    // skip — the run's failedCount must tell the truth.
+                    if cancel_task.is_cancelled() {
                         return Ok(None);
                     }
-                    let merged = dedup::assemble_merged_html(
+                    if !outcome.completed {
+                        return Err(AppError::code("aiDedupIncomplete"));
+                    }
+                    // A reply with no body (title-only) is skipped, not
+                    // committed as a references-section-only article.
+                    let Some(merged) = dedup::assemble_merged_html(
                         &outcome.text,
                         &cluster,
                         &sources_task,
                         &images,
                         heading_task,
-                    );
+                    ) else {
+                        return Ok(None);
+                    };
                     // Commit atomically; the writer lock is held only for this.
+                    // The queue wait above can outlast the user's cancel, so
+                    // re-check it under the lock: a digest committed after
+                    // Cancel was pressed would surprise the user.
                     let state_task = app_task.state::<AppState>();
                     let conn = state_task.db.lock().await;
+                    if cancel_task.is_cancelled() {
+                        return Ok(None);
+                    }
                     let merged_article_id = db::commit_dedup_cluster(
                         &conn,
                         &db::CommitDedupCluster {
@@ -3712,19 +3762,33 @@ pub async fn ai_dedup_articles(
                             title: title.clone(),
                             source_article_ids: source_article_ids.clone(),
                         });
-                        Some(merged)
+                        ClusterOutcome::Merged(merged)
                     }
-                    Ok(None) => None,
+                    Ok(None) => ClusterOutcome::Skipped,
                     Err(e) => {
-                        // One bad cluster never interrupts the others.
-                        let _ = on_event_task.send(DedupEvent::ClusterFailed {
-                            run_id: run_id_task.clone(),
-                            index,
-                            total: total_task,
-                            topic,
-                            error: e.to_string(),
-                        });
-                        None
+                        // A cancellation that landed mid-error is a skip, not
+                        // a failure. The commit-time guards (run undone,
+                        // source read/deleted mid-flight) also skip silently:
+                        // nothing merged, originals stay unread, undo stays
+                        // exact. Everything else is a reported failure.
+                        if cancel_task.is_cancelled()
+                            || matches!(
+                                e,
+                                AppError::Coded("dedupRunNotRunning" | "dedupSourceNotUnread")
+                            )
+                        {
+                            ClusterOutcome::Skipped
+                        } else {
+                            // One bad cluster never interrupts the others.
+                            let _ = on_event_task.send(DedupEvent::ClusterFailed {
+                                run_id: run_id_task.clone(),
+                                index,
+                                total: total_task,
+                                topic,
+                                error: e.to_string(),
+                            });
+                            ClusterOutcome::Failed
+                        }
                     }
                 }
             });
@@ -3736,14 +3800,15 @@ pub async fn ai_dedup_articles(
         let mut first_merged_article_id: Option<i64> = None;
         while let Some(joined) = tasks.join_next().await {
             match joined {
-                Ok(Some(merged)) => {
+                Ok(ClusterOutcome::Merged(merged)) => {
                     merged_count += 1;
                     source_count += merged.source_article_ids.len();
                     if first_merged_article_id.is_none() {
                         first_merged_article_id = Some(merged.merged_article_id);
                     }
                 }
-                Ok(None) => {}
+                Ok(ClusterOutcome::Skipped) => {}
+                Ok(ClusterOutcome::Failed) => failed_count += 1,
                 // A panicked task is a failed cluster like any other.
                 Err(_) => failed_count += 1,
             }
@@ -3753,7 +3818,12 @@ pub async fn ai_dedup_articles(
         let status = if finished { "cancelled" } else { "completed" };
         {
             let conn = state.db.lock().await;
-            db::finish_dedup_run(&conn, &run_id, status, merged_count, source_count)?;
+            // Best-effort: if this terminal write fails, the Done event below
+            // must still go out — the frontend's whole-run undo entry depends
+            // on it, and the committed digests exist either way. (An undo
+            // still works on a run stuck in `running`; `commit_dedup_cluster`'s
+            // status guard keeps any straggler from writing afterwards.)
+            let _ = db::finish_dedup_run(&conn, &run_id, status, merged_count, source_count);
         }
         let _ = on_event.send(DedupEvent::Done {
             run_id: run_id.clone(),

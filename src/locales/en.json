@@ -1024,7 +1024,8 @@
     "tooManyRuleRewrites": "Too many replacement pairs",
     "dedupAlreadyRunning": "An AI deduplication job is already running",
     "dedupUnsupportedScope": "AI deduplication is not available in this view",
-    "aiDedupParseError": "Failed to parse AI clustering response, please retry"
+    "aiDedupParseError": "Failed to parse AI clustering response, please retry",
+    "aiDedupIncomplete": "The AI reply was cut short; this cluster was skipped"
   },
   "highlights": {
     "toolbarLabel": "Highlight color",

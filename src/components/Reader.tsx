@@ -14,6 +14,7 @@ import { LANGUAGES } from "../i18n";
 import { useUi } from "../store";
 import { usePlayer } from "../player";
 import { useTranslationJobs } from "../translation";
+import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
 import { renderMarkdown } from "../lib/markdown";
 import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
@@ -169,13 +170,14 @@ function inPageFragment(raw: string, sourceUrl: string | null): string | null {
  *  summary). In-page anchor links (footnotes, tables of contents) scroll to
  *  their target within the reader; internal citation links
  *  (`papr://article/<id>`, emitted by AI-dedup merged bodies) hop to that
- *  article inside the app via `onInternalArticle` when provided; everything
- *  else opens in the external browser — a bare <a> click would otherwise
- *  navigate the Tauri webview away from the app entirely (or, for a fragment
- *  link, to a bogus `app://…#frag`). */
+ *  article inside the app via `onInternalArticle` when provided (the anchor
+ *  element rides along so `data-ai-position` can resolve stale citations);
+ *  everything else opens in the external browser — a bare <a> click would
+ *  otherwise navigate the Tauri webview away from the app entirely (or, for a
+ *  fragment link, to a bogus `app://…#frag`). */
 function makeLinkClickHandler(
   sourceUrl: string | null,
-  onInternalArticle?: (targetId: number) => void,
+  onInternalArticle?: (targetId: number, link: HTMLAnchorElement) => void,
 ) {
   return (e: React.MouseEvent) => {
     const link = (e.target as HTMLElement).closest("a");
@@ -202,7 +204,7 @@ function makeLinkClickHandler(
     // through that exact shape, so a strict match here is safe.
     const internal = /^papr:\/\/article\/(\d+)$/i.exec(raw.trim());
     if (internal && onInternalArticle) {
-      onInternalArticle(Number(internal[1]));
+      onInternalArticle(Number(internal[1]), link);
       return;
     }
 
@@ -259,6 +261,10 @@ export default function Reader({ onToast }: Props) {
     // Set when the right-click landed on an article image, link, or over a text
     // selection, so the menu can offer targeted actions.
     imageUrl?: string;
+    // The image's data-source-url when it belongs to a merged digest — the
+    // original article's URL, which hotlink protection wants as the Referer
+    // when the image is saved (the digest itself has no page URL).
+    imageUrlReferer?: string;
     linkUrl?: string;
     selection?: string;
   } | null>(null);
@@ -448,7 +454,11 @@ export default function Reader({ onToast }: Props) {
       scrollRef.current.scrollTop = 0;
       lastScrolledIdRef.current = a.id;
     }
-  }, [a?.id]);
+    // `readerView` is a dependency: returning to a cached digest from a source
+    // article's web view commits with the scroll container still unmounted
+    // (the view reset to "reader" happens in the passive effect above), so
+    // this effect must re-run once the container actually mounts.
+  }, [a?.id, readerView]);
 
   // Apply the effective open mode once the article (and the feed list) is
   // available — declared after the reset above so it wins the same commit.
@@ -703,7 +713,14 @@ export default function Reader({ onToast }: Props) {
   // / kuaishou, a login or captcha wall), so an extraction stored by an
   // earlier version must never win over the card, and the extract/toggle
   // controls are hidden below.
-  const isXPost = a?.sourceType != null && isParserSourceType(a.sourceType);
+  // A merged digest that lives on a parser feed (dedup run started in an
+  // X / 小红书 / 快手 view) is NOT a parser post: its source type describes the
+  // feed it was filed under, but the body is our synthesized long-form
+  // article and the standard title header must render.
+  const isXPost =
+    a?.sourceType != null &&
+    isParserSourceType(a.sourceType) &&
+    a.articleKind !== "ai_merged";
   // Whether a full-text extraction for the current article is still "in play":
   // in flight (auto or manual), or planned and not finished successfully.
   // While it is, the auto-translate and auto-summary effects hold off — their
@@ -982,9 +999,12 @@ export default function Reader({ onToast }: Props) {
   // the request's Referer can walk the same hotlink-protection fallbacks that
   // let these images render at all (see fetch_image), and the native save
   // dialog appears there too, so a large image never round-trips the webview.
-  const saveImage = async (url: string) => {
+  const saveImage = async (url: string, referer?: string) => {
     try {
-      const saved = await api.saveImage(url, a?.url);
+      // A merged digest's images save with the *original* article's URL as
+      // the Referer (captured from data-source-url at right-click time) —
+      // the digest's own page_url would never satisfy hotlink protection.
+      const saved = await api.saveImage(url, referer || a?.url);
       if (saved) toast.show(t("reader.imageSaved"));
     } catch {
       toast.error(t("reader.imageSaveFailed"));
@@ -1007,9 +1027,28 @@ export default function Reader({ onToast }: Props) {
   // link). Pushes the current reading position onto the reader back stack so
   // the sticky back bar (and Alt+←) can return with scroll restored. The list
   // keeps its filters — the hop deliberately never touches query/unreadOnly.
+  // The target id must be one of the digest's *still-live* sources: row ids
+  // are reusable, so a citation whose original was deleted (its provenance
+  // row now null) must not open whatever unrelated article reused the id —
+  // it falls back to the snapshot URL by citation position instead.
   const handleInternalJump = useCallback(
-    (targetId: number) => {
+    (targetId: number, link?: HTMLAnchorElement) => {
       if (!a || targetId === a.id) return;
+      if (a.articleKind === "ai_merged") {
+        const sources = a.mergedSources ?? [];
+        if (!sources.some((s) => s.articleId === targetId)) {
+          const position = Number(link?.getAttribute("data-ai-position") ?? 0);
+          const snapshot =
+            sources.find((s) => s.position === position)?.url ??
+            null;
+          if (snapshot) {
+            openUrl(snapshot).catch(() => {});
+          } else {
+            onToast(t("dedup.sourceUnavailable"));
+          }
+          return;
+        }
+      }
       useUi.getState().jumpToCitedArticle(targetId, {
         articleId: a.id,
         title: a.title,
@@ -1017,7 +1056,7 @@ export default function Reader({ onToast }: Props) {
         isMergedDigest: a.articleKind === "ai_merged",
       });
     },
-    [a],
+    [a, onToast, t],
   );
 
   // Undo this merged digest from the reader: delete it and restore all of its
@@ -1026,11 +1065,21 @@ export default function Reader({ onToast }: Props) {
   const [undoingMerge, setUndoingMerge] = useState(false);
   const handleUndoMerge = useCallback(async () => {
     if (!a || undoingMerge) return;
+    const digestId = a.id;
     setUndoingMerge(true);
     try {
-      const res = await api.dedupUndoMerge(a.id);
+      const res = await api.dedupUndoMerge(digestId);
       actions.refreshAfterBulk();
-      useUi.getState().openArticle(res.restoredArticleIds[0] ?? null);
+      // The digest is gone: nothing in the dedup bar or the reader back
+      // stack may keep pointing at it.
+      useDedupJob.getState().mergedDigestRemoved(digestId);
+      useUi.getState().removeBackStackEntries([digestId]);
+      // Only auto-open the first restored source when the user is still on
+      // the digest this undo started from — a navigation made while the IPC
+      // call was in flight must not be overridden (nor lose its back stack).
+      if (useUi.getState().selectedArticleId === digestId) {
+        useUi.getState().openArticle(res.restoredArticleIds[0] ?? null);
+      }
       onToast(t("dedup.undoneToast", { count: res.restoredArticleIds.length }));
     } catch (e) {
       reportError(e);
@@ -1524,6 +1573,9 @@ export default function Reader({ onToast }: Props) {
             // data-papr-src holds the real address when the image was
             // recovered through the backend and src is an inline data: URL.
             imageUrl: img?.dataset.paprSrc || img?.currentSrc || img?.getAttribute("src") || undefined,
+            // Merged-digest images carry the original article URL for the
+            // Referer walk (see saveImage); absent for ordinary articles.
+            imageUrlReferer: img?.getAttribute("data-source-url") || undefined,
             linkUrl,
             selection: selection || undefined,
           });
@@ -1848,7 +1900,7 @@ export default function Reader({ onToast }: Props) {
                   {
                     icon: "arrow-down" as const,
                     label: t("reader.ctxSaveImage"),
-                    onClick: () => saveImage(ctxMenu.imageUrl!),
+                    onClick: () => saveImage(ctxMenu.imageUrl!, ctxMenu.imageUrlReferer),
                   },
                   {
                     icon: "copy" as const,
