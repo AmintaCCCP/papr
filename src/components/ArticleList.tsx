@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import * as api from "../api";
+import { useDedupJob } from "../dedup";
 import { useUi } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
 import { useViewportAnchor } from "../hooks/useViewportAnchor";
@@ -52,6 +53,12 @@ export default function ArticleList({ onToast }: Props) {
   const showCardThumbs = useUi((s) => s.prefs.showCardThumbs);
   const selectedId = useUi((s) => s.selectedArticleId);
   const openArticle = useUi((s) => s.openArticle);
+  // A non-empty citation back stack means the reader is parked on an article
+  // jumped to from inside a merged digest — the list must not touch its
+  // filters or scroll (see the locate effect below).
+  const readerBackStackLen = useUi((s) => s.readerBackStack.length);
+  const dedup = useDedupJob();
+  const dedupRunning = dedup.phase === "scanning" || dedup.phase === "merging";
 
   const translateSetting = useQuery({
     queryKey: ["setting", "translate_target_lang"],
@@ -286,11 +293,21 @@ export default function ArticleList({ onToast }: Props) {
   const totalSize = virt.getTotalSize();
   useEffect(() => {
     if (reveal == null) return;
+    // Citation navigation owns the viewport while the back stack is open —
+    // a reveal booked just before the hop (e.g. the digest we jumped away
+    // from) must not scroll the list back mid-navigation.
+    if (useUi.getState().readerBackStack.length > 0) return;
     const i = items.findIndex((a) => a.id === reveal);
     if (i < 0) return; // not loaded into the window yet — wait
     virt.scrollToIndex(i, { align: "auto" });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal, items, totalSize]);
+
+  // Entering citation navigation retires any pending reveal outright, so a
+  // later items/totalSize change can't resurrect the stale scroll either.
+  useEffect(() => {
+    if (readerBackStackLen > 0) setReveal(null);
+  }, [readerBackStackLen]);
 
   // Hand control back the instant the user drives the list themselves, so we
   // never fight their scroll while a long page is still settling. A safety
@@ -323,6 +340,7 @@ export default function ArticleList({ onToast }: Props) {
   const lookupRef = useRef<number | null>(null);
   const [locate, setLocate] = useState<{ id: number; rank: number } | null>(null);
   useEffect(() => {
+    if (readerBackStackLen > 0) return;
     if (selectedId == null) return;
     if (revealedForRef.current === selectedId) return;
     const i = items.findIndex((a) => a.id === selectedId);
@@ -352,7 +370,7 @@ export default function ArticleList({ onToast }: Props) {
       })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, items]);
+  }, [selectedId, items, readerBackStackLen]);
 
   // Drive the located article into view. If it's outside the loaded window,
   // jump the paging anchor to its page so the list reloads *only* there (rather
@@ -466,6 +484,32 @@ export default function ArticleList({ onToast }: Props) {
   };
 
   const articleMenu = (a: ArticleSummary): MenuEntry[] => [
+    ...(a.articleKind === "ai_merged"
+      ? ([
+          {
+            icon: "arrow-left",
+            label: t("dedup.undoMerge"),
+            onClick: async () => {
+              try {
+                const res = await api.dedupUndoMerge(a.id);
+                actions.refreshAfterBulk();
+                // Keep the dedup bar and the reader back stack consistent:
+                // the digest no longer exists, so no "open first" target,
+                // id-list entry, or back entry may point at it.
+                useDedupJob.getState().mergedDigestRemoved(a.id);
+                useUi.getState().removeBackStackEntries([a.id]);
+                if (useUi.getState().selectedArticleId === a.id) {
+                  openArticle(res.restoredArticleIds[0] ?? null);
+                }
+                onToast(t("dedup.undoneToast", { count: res.restoredArticleIds.length }));
+              } catch (e) {
+                reportError(e);
+              }
+            },
+          },
+          { separator: true },
+        ] as MenuEntry[])
+      : []),
     { icon: "open", label: t("articleList.menuOpen"), shortcut: "⏎", onClick: () => openArticle(a.id) },
     ...(a.url
       ? ([
@@ -523,6 +567,9 @@ export default function ArticleList({ onToast }: Props) {
     if (listTranslateMode !== "auto") return;
     if (!translationSettingsReady) return;
     const opened = items.find((x) => x.id === selectedId);
+    // A merged digest was already written in the user's target language —
+    // re-translating the preview would spend a request to translate it back.
+    if (opened?.articleKind === "ai_merged") return;
     if (opened) enqueueListTranslation([opened], targetLang, translateEngine);
   }, [
     enqueueListTranslation,
@@ -564,16 +611,25 @@ export default function ArticleList({ onToast }: Props) {
       .catch((e) => reportError(e));
   };
 
+  // AI dedup is a read-and-merge over unread articles — it has nothing to do
+  // in the curated "starred" / "read later" views (merging there would eat
+  // the user's saved items), so the button hides entirely.
+  const canDedup = query.kind !== "starred" && query.kind !== "readLater";
+  const dedupStart = dedup.start;
+  const [undoingRun, setUndoingRun] = useState(false);
+
   return (
     <div className="list" role="region" aria-labelledby="article-list-title">
       <div className="list-header" {...(isMac && { "data-tauri-drag-region": true })}>
         <h1 className="list-title" id="article-list-title">
           {/* Smart views re-translate live; feed/folder/tag keep their own title. */}
-          {query.kind === "feed" ||
-          query.kind === "folder" ||
-          query.kind === "tag"
-            ? queryLabel
-            : t(`smart.${query.kind}`)}
+          <span className="list-title-text">
+            {query.kind === "feed" ||
+            query.kind === "folder" ||
+            query.kind === "tag"
+              ? queryLabel
+              : t(`smart.${query.kind}`)}
+          </span>
           <span className="list-title-meta">
             <span className="count">
               {browse.isLoading ? t("common.loading") : showCount}
@@ -608,6 +664,30 @@ export default function ArticleList({ onToast }: Props) {
                 {t("articleList.translateAutoShort")}
               </button>
             </span>
+            {canDedup && (
+              <button
+                className={`list-dedup-btn ${dedupRunning ? "running" : ""}`}
+                type="button"
+                disabled={dedupRunning}
+                title={t("dedup.buttonTooltip")}
+                onClick={() => {
+                  const scopeTitle =
+                    query.kind === "feed" || query.kind === "folder" || query.kind === "tag"
+                      ? queryLabel
+                      : t(`smart.${query.kind}`);
+                  void dedupStart(query, scopeTitle, () => {
+                    actions.refreshAfterBulk();
+                  });
+                }}
+              >
+                <Icon
+                  name={dedupRunning ? "refresh" : "layers"}
+                  size={11}
+                  className={dedupRunning ? "spinning" : undefined}
+                />
+                {dedupRunning ? t("dedup.runningShort") : t("dedup.buttonShort")}
+              </button>
+            )}
           </span>
         </h1>
         <div className="list-meta">
@@ -637,6 +717,105 @@ export default function ArticleList({ onToast }: Props) {
             {t("articleList.markRead")}
           </button>
         </div>
+
+        {dedup.phase !== "idle" && (
+          <div className="list-dedup-bar" role="status">
+            <span className="list-dedup-bar-text">
+              {dedup.phase === "scanning" &&
+                t("dedup.scanning", { count: dedup.candidateCount })}
+              {dedup.phase === "merging" &&
+                t("dedup.merging", {
+                  // Failed clusters are finished clusters — count them so the
+                  // index doesn't stall one behind after each failure.
+                  current: Math.min(
+                    dedup.doneClusters + dedup.failedCount + 1,
+                    Math.max(1, dedup.clusterCount),
+                  ),
+                  total: dedup.clusterCount,
+                  topic: dedup.currentTopic,
+                })}
+              {dedup.phase === "done" &&
+                (dedup.cancelled
+                  ? t("dedup.doneCancelled", { clusters: dedup.clusterCount })
+                  : dedup.clusterCount > 0
+                    ? t("dedup.doneSummary", {
+                        sources: dedup.mergedSourceCount,
+                        clusters: dedup.clusterCount,
+                      })
+                    : dedup.failedCount > 0
+                      ? t("dedup.doneAllFailed", { count: dedup.failedCount })
+                      : t("dedup.noDuplicates"))}
+              {dedup.phase === "error" && (dedup.errorMessage || t("error.unknown"))}
+            </span>
+
+            {(dedup.phase === "scanning" || dedup.phase === "merging") && (
+              <button
+                type="button"
+                className="list-dedup-bar-action"
+                onClick={() => dedup.cancel()}
+              >
+                {t("dedup.cancel")}
+              </button>
+            )}
+
+            {dedup.phase === "done" && dedup.firstMergedArticleId != null && (
+              <button
+                type="button"
+                className="list-dedup-bar-action"
+                onClick={() => openArticle(dedup.firstMergedArticleId!)}
+              >
+                {t("dedup.openFirst")}
+              </button>
+            )}
+
+            {dedup.phase === "done" && dedup.clusterCount > 0 && dedup.runId && (
+              <button
+                type="button"
+                className="list-dedup-bar-action"
+                disabled={undoingRun}
+                onClick={async () => {
+                  if (undoingRun || !dedup.runId) return;
+                  setUndoingRun(true);
+                  // Pin this undo to the run it started from: a newer run may
+                  // begin while the IPC call is in flight, and only the
+                  // matching banner may be dismissed afterwards.
+                  const runIdAtClick = dedup.runId;
+                  const mergedIdsAtClick = dedup.mergedArticleIds;
+                  try {
+                    const res = await api.dedupUndoRun(runIdAtClick);
+                    actions.refreshAfterBulk();
+                    useUi.getState().removeBackStackEntries(mergedIdsAtClick);
+                    const curSelected = useUi.getState().selectedArticleId;
+                    if (curSelected != null && mergedIdsAtClick.includes(curSelected)) {
+                      openArticle(res.restoredArticleIds[0] ?? null);
+                    }
+                    if (useDedupJob.getState().runId === runIdAtClick) {
+                      dedup.dismissBanner();
+                    }
+                    onToast(t("dedup.undoneToast", { count: res.restoredArticleIds.length }));
+                  } catch (e) {
+                    reportError(e);
+                  } finally {
+                    setUndoingRun(false);
+                  }
+                }}
+              >
+                {t("dedup.undoRun")}
+              </button>
+            )}
+
+            {(dedup.phase === "done" || dedup.phase === "error") && (
+              <button
+                type="button"
+                className="list-dedup-bar-action"
+                aria-label={t("common.close")}
+                onClick={() => dedup.dismissBanner()}
+              >
+                <Icon name="x" size={11} />
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="list-scroll" ref={scrollRef}>
@@ -749,13 +928,25 @@ export default function ArticleList({ onToast }: Props) {
                     <div className="art-head">
                       {!a.isRead && <span className="art-dot" />}
                       <span className="art-feed">{a.feedTitle}</span>
-                      {feed &&
+                      {a.articleKind === "ai_merged" ? (
+                        // A merged digest may live inside a non-RSS feed (the
+                        // Feed-scope merge hangs it on the merged feed) — the
+                        // AI badge replaces the platform badge there, never
+                        // stacks with it. Doesn't depend on `feed` resolving:
+                        // global/folder virtual sources aren't in listFeeds.
+                        <span className="src-badge ai-merged-badge">
+                          <Icon name="layers" size={10} />
+                          {t("dedup.mergedBadge", { count: a.mergedSourceCount })}
+                        </span>
+                      ) : (
+                        feed &&
                         feed.sourceType !== "rss" &&
                         // An rsshub subscription reads like an ordinary RSS
                         // feed (it literally is one — served by the local
                         // engine), so it gets no source badge.
                         feed.sourceType !== "rsshub" && (
                         <span className="src-badge">{feed.sourceType}</span>
+                      )
                       )}
                       <span className="art-sep">·</span>
                       <span className="art-time">{relTime(a.publishedAt)}</span>

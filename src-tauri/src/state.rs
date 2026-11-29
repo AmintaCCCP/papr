@@ -6,7 +6,7 @@ use papr_core::ingestion::rsshub::engine::EngineManager;
 use reqwest::Client;
 use rusqlite::Connection;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 
@@ -46,6 +46,11 @@ pub struct AppState {
     /// cancels any in-flight run for it and duplicate run_ids never clobber
     /// each other on cleanup.
     ai_cancels: std::sync::Mutex<HashMap<String, (Arc<CancelSignal>, Option<String>)>>,
+    /// Single-flight lock for AI deduplication runs: `compare_exchange(false,
+    /// true)` admits exactly one run at a time; the command releases it through
+    /// a RAII guard, so early errors, cancellation and panics can never strand
+    /// it in the `true` state.
+    pub dedup_running: Arc<AtomicBool>,
     /// Running LAN mobile web server handle, if started.
     pub web_server: std::sync::Mutex<Option<crate::web_server::WebServerHandle>>,
     /// Serializes web server start/stop operations so rapid restarts never race.
@@ -73,6 +78,7 @@ impl AppState {
             engine,
             pending_deep_link: std::sync::Mutex::new(None),
             ai_cancels: std::sync::Mutex::new(HashMap::new()),
+            dedup_running: Arc::new(AtomicBool::new(false)),
             web_server: std::sync::Mutex::new(None),
             web_server_lock: Mutex::new(()),
         }

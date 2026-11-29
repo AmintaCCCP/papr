@@ -668,18 +668,25 @@ export default function Sidebar({
           </div>
         )}
 
-        {allFeeds.length > 0 && unreadOnly && visibleFeeds.length === 0 && (
-          <div
-            style={{
-              padding: "10px 12px",
-              fontSize: 12,
-              color: "var(--muted)",
-              lineHeight: 1.5,
-            }}
-          >
-            {t("sidebar.allReadHint")}
-          </div>
-        )}
+        {/* The "all read" hint is only true when *nothing* is unread: folders
+            must count too — a folder holding only unread merged articles stays
+            visible below (its `unreadCount` sees the hidden ai_dedup sources)
+            even when every visible feed is read. */}
+        {allFeeds.length > 0 &&
+          unreadOnly &&
+          visibleFeeds.length === 0 &&
+          allFolders.every((f) => (f.unreadCount ?? 0) === 0) && (
+            <div
+              style={{
+                padding: "10px 12px",
+                fontSize: 12,
+                color: "var(--muted)",
+                lineHeight: 1.5,
+              }}
+            >
+              {t("sidebar.allReadHint")}
+            </div>
+          )}
 
         {/* Ungrouped feeds — also the drop zone for "move out of folder".
             Rendered whenever there are ungrouped feeds, OR while a feed drag
@@ -713,16 +720,21 @@ export default function Sidebar({
         {allFolders.map((folder) => {
           const inFolder = visibleFeeds.filter((f) => f.folderId === folder.id);
           // In "unread only" mode an empty folder is hidden — unless a drag is
-          // active, when it must stay as a drop target.
-          if (unreadOnly && dragId == null && inFolder.length === 0)
+          // active, when it must stay as a drop target. `unreadCount` counts
+          // every feed in the folder *including* the hidden `ai_dedup` virtual
+          // sources, so a folder holding only unread merged articles survives.
+          if (unreadOnly && dragId == null && inFolder.length === 0 && (folder.unreadCount ?? 0) === 0)
             return null;
           const isCollapsed = collapsed[folder.id];
           const folderActive = isActive({ kind: "folder", value: folder.id });
           // Aggregate unread for the folder. Shown while collapsed or when the
           // folder is the active view — expanded *and* not selected, the
           // per-feed badges already carry the same signal and a header total
-          // would just duplicate them.
-          const folderUnread = inFolder.reduce((n, f) => n + f.unreadCount, 0);
+          // would just duplicate them. The backend-computed total (which sees
+          // the hidden ai_dedup sources) wins; the feed-sum is the fallback
+          // for backends older than the field.
+          const folderUnread =
+            folder.unreadCount ?? inFolder.reduce((n, f) => n + f.unreadCount, 0);
           return (
             <div
               key={folder.id}

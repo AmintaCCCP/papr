@@ -12,6 +12,7 @@ import type {
   ArticlePreviewTranslation,
   ArticleQuery,
   ArticleSummary,
+  DedupEvent,
   DiscoveryResult,
   Feed,
   FoloImportReport,
@@ -35,6 +36,7 @@ import type {
   SmartCounts,
   Tag,
   TranslateEvent,
+  UndoDedupResult,
 } from "./types";
 
 // ── folders ──
@@ -316,6 +318,38 @@ export function aiGenerateBriefing(
     ...args,
     onToken: channel,
   });
+}
+
+// ── AI dedup & merge (streamed progress over a Channel) ──
+/** Merge similar unread articles of `query` into consolidated long-form
+ *  digests. Progress streams over `onEvent` (scanning → clustersFound →
+ *  clusterStarted/clusterMerged/clusterFailed* → done); the command resolves
+ *  when the run finishes. Scoped server-side to the last `windowHours` and
+ *  capped at 100 candidates / 8 sources per cluster. */
+export function aiDedupArticles(
+  args: { runId: string; query: ArticleQuery; windowHours?: number },
+  onEvent: (ev: DedupEvent) => void,
+): Promise<void> {
+  const ch = new Channel<DedupEvent>();
+  ch.onmessage = onEvent;
+  return invoke("ai_dedup_articles", {
+    runId: args.runId,
+    query: args.query,
+    windowHours: args.windowHours ?? 72,
+    onEvent: ch,
+  });
+}
+
+/** Undo one AI-dedup merge: delete the merged article and restore its original
+ *  sources to unread. */
+export function dedupUndoMerge(mergedArticleId: number): Promise<UndoDedupResult> {
+  return invoke("dedup_undo_merge", { mergedArticleId });
+}
+
+/** Undo a whole AI-dedup run: delete every article the run merged and restore
+ *  all of their original sources to unread. */
+export function dedupUndoRun(runId: string): Promise<UndoDedupResult> {
+  return invoke("dedup_undo_run", { runId });
 }
 
 /** Translate the article body into `lang` using `engine` (`llm` / `google` /

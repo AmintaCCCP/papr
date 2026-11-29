@@ -919,6 +919,27 @@
     "toastTagCreated": "Tag created",
     "toastTagDeleted": "Tag deleted"
   },
+  "dedup": {
+    "buttonShort": "AI Dedup",
+    "buttonTooltip": "Merge similar unread articles from the last 3 days in this view",
+    "runningShort": "Deduping",
+    "scanning": "Analyzing {{count}} unread articles for overlap…",
+    "merging": "Merging {{current}}/{{total}}: {{topic}}",
+    "cancel": "Cancel",
+    "noDuplicates": "No duplicate unread articles found",
+    "doneSummary": "Merged {{sources}} similar articles into {{clusters}} consolidated reads",
+    "doneCancelled": "Cancelled (kept {{clusters}} completed merges)",
+    "doneAllFailed": "Merge failed ({{count}} cluster(s) errored); unread articles left untouched",
+    "openFirst": "Open first",
+    "undoRun": "Undo run",
+    "undoMerge": "Undo merge",
+    "undoneToast": "Merge undone — restored {{count}} unread articles",
+    "mergedBadge": "AI Merged · {{count}}",
+    "mergedBanner": "Synthesized from {{count}} overlapping articles with full details & media",
+    "backToMerged": "Back to merged article: {{title}}",
+    "backToPrevious": "Back to: {{title}}",
+    "sourceUnavailable": "Original article was purged or unsubscribed"
+  },
   "error": {
     "db": "Database error: {{detail}}",
     "migration": "Database migration failed: {{detail}}",
@@ -1000,7 +1021,11 @@
     "needRuleRewrite": "A rewrite rule needs at least one replacement pair",
     "emptyRuleRewrite": "The find text of a replacement pair can't be empty",
     "tooManyRuleConditions": "Too many conditions",
-    "tooManyRuleRewrites": "Too many replacement pairs"
+    "tooManyRuleRewrites": "Too many replacement pairs",
+    "dedupAlreadyRunning": "An AI deduplication job is already running",
+    "dedupUnsupportedScope": "AI deduplication is not available in this view",
+    "aiDedupParseError": "Failed to parse AI clustering response, please retry",
+    "aiDedupIncomplete": "The AI reply was cut short; this cluster was skipped"
   },
   "highlights": {
     "toolbarLabel": "Highlight color",

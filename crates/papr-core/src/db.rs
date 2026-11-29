@@ -371,6 +371,55 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
             CREATE INDEX idx_ai_briefings_created ON ai_briefings(created_at DESC, id DESC);
             "#,
         ),
+        // v26 — AI deduplication & merge provenance.
+        // `articles.article_kind` separates standard ingested items ('standard')
+        // from AI-synthesized merged articles ('ai_merged') so future dedup runs
+        // never recursively re-merge merged outputs, and the UI can render badges
+        // and Undo controls without joining extra tables on every list row.
+        M::up(
+            r#"
+            ALTER TABLE articles ADD COLUMN article_kind TEXT NOT NULL DEFAULT 'standard';
+
+            CREATE INDEX idx_articles_kind_unread
+                ON articles(article_kind, is_read) WHERE is_read = 0;
+
+            CREATE TABLE dedup_runs (
+                id                  TEXT PRIMARY KEY,
+                scope_kind          TEXT NOT NULL,
+                scope_id            INTEGER,
+                window_hours        INTEGER NOT NULL DEFAULT 72,
+                candidate_count     INTEGER NOT NULL DEFAULT 0,
+                cluster_count       INTEGER NOT NULL DEFAULT 0,
+                merged_source_count INTEGER NOT NULL DEFAULT 0,
+                status              TEXT NOT NULL DEFAULT 'running',
+                created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE dedup_merges (
+                id                INTEGER PRIMARY KEY,
+                run_id            TEXT REFERENCES dedup_runs(id) ON DELETE SET NULL,
+                merged_article_id INTEGER NOT NULL UNIQUE REFERENCES articles(id) ON DELETE CASCADE,
+                cluster_title     TEXT NOT NULL,
+                reason            TEXT NOT NULL DEFAULT '',
+                created_at        TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX idx_dedup_merges_run ON dedup_merges(run_id);
+
+            CREATE TABLE dedup_merge_sources (
+                merge_id            INTEGER NOT NULL REFERENCES dedup_merges(id) ON DELETE CASCADE,
+                source_article_id   INTEGER REFERENCES articles(id) ON DELETE SET NULL,
+                position            INTEGER NOT NULL,
+                source_title        TEXT NOT NULL,
+                source_feed_title   TEXT NOT NULL,
+                source_url          TEXT,
+                source_published_at TEXT,
+                PRIMARY KEY (merge_id, position)
+            );
+            CREATE INDEX idx_dedup_merge_sources_article
+                ON dedup_merge_sources(source_article_id)
+                WHERE source_article_id IS NOT NULL;
+            "#,
+        ),
     ])
 });
 
@@ -450,14 +499,26 @@ pub fn open_reader(path: &Path) -> AppResult<Connection> {
 // ─────────────────────────── folders ───────────────────────────
 
 pub fn list_folders(conn: &Connection) -> AppResult<Vec<Folder>> {
-    let mut stmt =
-        conn.prepare("SELECT id, name, position FROM folders ORDER BY position, name")?;
+    // `unread_count` is computed here in SQL — over every feed in the folder,
+    // *including* the hidden `ai_dedup` virtual sources. The sidebar sums
+    // per-feed unread counts from `list_feeds`, which hides those sources, so
+    // without this aggregate an unread AI-merged digest would make a folder's
+    // badge wrong (or hide the folder entirely under "unread only").
+    let mut stmt = conn.prepare(
+        "SELECT fl.id, fl.name, fl.position,
+                (SELECT COUNT(*) FROM articles a
+                 JOIN feeds f ON f.id = a.feed_id
+                 WHERE f.folder_id = fl.id AND a.is_read = 0) AS unread_count
+         FROM folders fl
+         ORDER BY fl.position, fl.name",
+    )?;
     let rows = stmt
         .query_map([], |r| {
             Ok(Folder {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 position: r.get(2)?,
+                unread_count: r.get(3)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -628,7 +689,13 @@ const FEED_COLUMNS: &str = "\
     FROM feeds f";
 
 pub fn list_feeds(conn: &Connection) -> AppResult<Vec<Feed>> {
-    let mut stmt = conn.prepare(&format!("{FEED_COLUMNS} ORDER BY f.title COLLATE NOCASE"))?;
+    // The hidden `ai_dedup` virtual sources never appear in the sidebar /
+    // feed management / OPML export surfaces: their articles surface through
+    // the normal article list instead (see `NON_HTTP_SOURCE_TYPES` for the
+    // refresh-side twin of this filter).
+    let mut stmt = conn.prepare(&format!(
+        "{FEED_COLUMNS} WHERE f.source_type != 'ai_dedup' ORDER BY f.title COLLATE NOCASE"
+    ))?;
     let rows = stmt
         .query_map([], map_feed_row)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -686,10 +753,11 @@ pub type FeedToRefresh = (i64, String, Option<String>, Option<String>);
 pub const PARSER_SOURCE_TYPES_IN: &str = "('x', 'xiaohongshu', 'kuaishou')";
 
 /// The `NOT IN (…)` operand list every plain-HTTP query filters with:
-/// newsletters (IMAP leg), the built-in parser source types (parser leg) and
-/// the engine-run rsshub sources (engine leg). None of these feed_urls is a
-/// plain feed document a conditional GET could parse.
-pub const NON_HTTP_SOURCE_TYPES: &str = "('newsletter', 'x', 'xiaohongshu', 'kuaishou', 'rsshub')";
+/// newsletters (IMAP leg), the built-in parser source types (parser leg), the
+/// engine-run rsshub sources (engine leg) and the hidden AI-dedup virtual
+/// sources (whose `papr-internal://` URLs are not fetchable documents at all).
+pub const NON_HTTP_SOURCE_TYPES: &str =
+    "('newsletter', 'x', 'xiaohongshu', 'kuaishou', 'rsshub', 'ai_dedup')";
 
 /// All feeds that need an HTTP fetch. Newsletter, parser and rsshub sources
 /// are excluded — newsletters are polled over IMAP, parser feeds are fetched
@@ -2089,7 +2157,11 @@ pub fn list_articles(
     let mut sql = format!(
         "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author,
                 substr(a.body_text,1,{snippet_len}), a.image_url, a.url, a.published_at,
-                a.is_read, a.is_starred, a.read_later
+                a.is_read, a.is_starred, a.read_later,
+                a.article_kind,
+                (SELECT COUNT(*) FROM dedup_merges dm
+                 JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
+                 WHERE dm.merged_article_id = a.id)
          FROM articles a JOIN feeds f ON f.id = a.feed_id ",
         snippet_len = PREVIEW_SNIPPET_CHARS,
     );
@@ -2138,6 +2210,8 @@ pub fn list_articles(
                 is_read: r.get(10)?,
                 is_starred: r.get(11)?,
                 read_later: r.get(12)?,
+                article_kind: r.get(13)?,
+                merged_source_count: r.get(14)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2271,7 +2345,8 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
         "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author, a.url,
                 a.content_html, a.extracted_html, a.image_url, a.published_at,
                 a.is_read, a.is_starred, a.read_later, a.ai_summary,
-                a.translated_html, a.translated_lang, a.translated_title
+                a.translated_html, a.translated_lang, a.translated_title,
+                a.article_kind
          FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?1",
         params![id],
         |r| {
@@ -2296,6 +2371,8 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 translated_title: r.get(17)?,
                 enclosures: Vec::new(),
                 tags: Vec::new(),
+                article_kind: r.get(18)?,
+                merged_sources: Vec::new(),
             })
         },
     )?;
@@ -2311,6 +2388,31 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
         })?
         .collect::<Result<Vec<_>, _>>()?;
     detail.tags = tags_for_article(conn, id)?;
+    // AI-merged digests carry their provenance: the ordered list of original
+    // articles (snapshot title/feed/url survive the original's deletion via
+    // `ON DELETE SET NULL`), driving the reader's in-app citation jumps.
+    if detail.article_kind == "ai_merged" {
+        let mut src_stmt = conn.prepare(
+            "SELECT dms.position, dms.source_article_id, dms.source_title,
+                    dms.source_feed_title, dms.source_url, dms.source_published_at
+             FROM dedup_merges dm
+             JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
+             WHERE dm.merged_article_id = ?1
+             ORDER BY dms.position ASC",
+        )?;
+        detail.merged_sources = src_stmt
+            .query_map(params![id], |r| {
+                Ok(MergedSourceRef {
+                    position: r.get(0)?,
+                    article_id: r.get(1)?,
+                    title: r.get(2)?,
+                    feed_title: r.get(3)?,
+                    url: r.get(4)?,
+                    published_at: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+    }
     Ok(detail)
 }
 
@@ -2498,13 +2600,18 @@ pub fn mark_all_read(
     // still lacks a remote id, so the change pushes on the sync after the id
     // is assigned — mirroring the single-article `enqueue_sync` path. The old
     // `remote_id IS NOT NULL` filter here silently dropped those changes.
+    //
+    // AI-merged digests (`article_kind = 'ai_merged'`) are excluded from the
+    // queue: they have no URL and no remote id, so no pull can ever match
+    // them and their entries would sit deferred forever. They are still
+    // marked read locally by the UPDATE below.
     let tx = conn.unchecked_transaction()?;
     if enqueue_sync {
         tx.execute(
             &format!(
                 "INSERT INTO sync_queue(article_id, field, value)
                  SELECT id, 'read', 1 FROM articles
-                 WHERE {pred} AND is_read = 0
+                 WHERE {pred} AND is_read = 0 AND article_kind <> 'ai_merged'
                  ON CONFLICT(article_id, field) DO UPDATE SET value = 1"
             ),
             bind.as_slice(),
@@ -3428,7 +3535,11 @@ pub fn storage_stats(conn: &Connection) -> AppResult<(i64, i64, i64)> {
     let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
     let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
     let articles: i64 = conn.query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))?;
-    let feeds: i64 = conn.query_row("SELECT COUNT(*) FROM feeds", [], |r| r.get(0))?;
+    let feeds: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM feeds WHERE source_type != 'ai_dedup'",
+        [],
+        |r| r.get(0),
+    )?;
     Ok((page_count * page_size, articles, feeds))
 }
 
@@ -3467,10 +3578,23 @@ pub fn cleanup_old_articles(conn: &Connection, days: i64) -> AppResult<usize> {
     // highlighted-but-read article would silently destroy that hand-made
     // annotation layer (feature F7). Exempt any article with highlights.
     //
+    // Also exempt any original cited by a still-live AI-merged digest the user
+    // has not read yet (or starred / saved for later): purging it would break
+    // the digest's in-app citation link. The `ON DELETE SET NULL` provenance
+    // row would degrade gracefully, but the citation is exactly why the user
+    // ran the merge — keep the original while the digest still needs it.
+    //
     // The purge condition — shared verbatim by the tombstone INSERT and the
     // DELETE so the two select exactly the same rows.
     const PURGE_WHERE: &str = "is_starred = 0 AND read_later = 0 AND is_read = 1
            AND NOT EXISTS (SELECT 1 FROM highlights WHERE article_id = articles.id)
+           AND NOT EXISTS (
+               SELECT 1 FROM dedup_merge_sources ms
+               JOIN dedup_merges dm ON dm.id = ms.merge_id
+               JOIN articles ma ON ma.id = dm.merged_article_id
+               WHERE ms.source_article_id = articles.id
+                 AND (ma.is_read = 0 OR ma.is_starred = 1 OR ma.read_later = 1)
+           )
            AND datetime(COALESCE(published_at, fetched_at)) < datetime('now', ?1)";
     let modifier = format!("-{days} days");
 
@@ -4132,6 +4256,490 @@ pub fn tool_search_highlights(
     Ok(rows)
 }
 
+// ── AI Deduplication ─────────────────────────────────────────────────────────
+
+/// One unread "standard" article inside the dedup window — a Stage-0
+/// candidate. Carries everything the pipeline needs: the identity/snapshot
+/// fields the merged digest cites (`feed_title`, `title`, `url`,
+/// `published_at`), the raw bodies the Stage-2 prompt and image extraction
+/// read, and the `folder_id` used to pick the merged article's home feed.
+///
+/// `Clone` so a Stage-2 task can take its cluster's own subset of the run's
+/// candidate list without borrowing the whole run's slice.
+#[derive(Clone)]
+pub struct DedupCandidateRow {
+    pub id: i64,
+    /// The article's `guid` at scan time. [`commit_dedup_cluster`] pairs row
+    /// id + (feed_id, guid) + the feed's URL as the source's identity: SQLite
+    /// row ids are not `AUTOINCREMENT` and feed ids are recycled too, so no
+    /// single id must ever pass the commit-time check alone.
+    pub guid: String,
+    pub feed_id: i64,
+    /// The feed's `feed_url` at scan time — a recycled `feeds.id` carrying a
+    /// different URL means the source feed itself was replaced mid-run.
+    pub feed_url: String,
+    pub folder_id: Option<i64>,
+    pub feed_title: String,
+    pub title: String,
+    pub url: Option<String>,
+    pub published_at: Option<String>,
+    /// `datetime(COALESCE(published_at, fetched_at))` — the same normalised
+    /// effective date the article list sorts by.
+    pub effective_date: String,
+    pub content_html: Option<String>,
+    pub extracted_html: Option<String>,
+    pub summary: Option<String>,
+    pub body_text: String,
+    pub image_url: Option<String>,
+}
+
+/// The unread standard articles `query` selects, newest-first, restricted to
+/// the dedup window and capped at `limit`.
+///
+/// Hard-filters `article_kind = 'standard'` so an AI-merged digest is never a
+/// candidate (no recursive re-merging of previous runs' output), and forces
+/// the unread filter — dedup only ever folds unread noise.
+pub fn list_dedup_candidates(
+    conn: &Connection,
+    query: &ArticleQuery,
+    window_hours: i64,
+    limit: i64,
+) -> AppResult<Vec<DedupCandidateRow>> {
+    let (where_clauses, binds) = article_filter(query, true);
+    let modifier = format!("-{window_hours} hours");
+    let sql = format!(
+        "SELECT a.id, a.guid, a.feed_id, f.feed_url, f.folder_id, f.title, a.title, a.url,
+                a.published_at,
+                datetime(COALESCE(a.published_at, a.fetched_at)) AS effective_date,
+                a.content_html, a.extracted_html, a.summary, a.body_text, a.image_url
+         FROM articles a JOIN feeds f ON f.id = a.feed_id
+         WHERE {clauses}
+           AND a.article_kind = 'standard'
+           AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', ?)
+         ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC
+         LIMIT ?",
+        clauses = where_clauses.join(" AND "),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut binds = binds;
+    binds.push(Value::Text(modifier));
+    binds.push(Value::Integer(limit));
+    let rows = stmt
+        .query_map(params_from_iter(binds), |r| {
+            Ok(DedupCandidateRow {
+                id: r.get(0)?,
+                guid: r.get(1)?,
+                feed_id: r.get(2)?,
+                feed_url: r.get(3)?,
+                folder_id: r.get(4)?,
+                feed_title: r.get(5)?,
+                title: r.get(6)?,
+                url: r.get(7)?,
+                published_at: r.get(8)?,
+                effective_date: r.get(9)?,
+                content_html: r.get(10)?,
+                extracted_html: r.get(11)?,
+                summary: r.get(12)?,
+                body_text: r.get(13)?,
+                image_url: r.get(14)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Find (or create) the hidden per-folder / global virtual feed that holds
+/// AI-merged digests, returning its `feeds.id`.
+///
+/// `folder_id = Some(fid)` scopes the source to one sidebar folder
+/// (`papr-internal://ai-dedup/folder/{fid}`); `None` is the cross-folder /
+/// no-folder global source (`papr-internal://ai-dedup/global`). An existing
+/// row is re-pointed and retitled first: the folder may have been deleted and
+/// its id reused, or the UI language switched, and a stale orphan virtual
+/// source would otherwise keep the old (or wrong-folder) identity forever.
+pub fn ensure_dedup_virtual_feed(
+    conn: &Connection,
+    folder_id: Option<i64>,
+    title: &str,
+) -> AppResult<i64> {
+    let feed_url = match folder_id {
+        Some(fid) => format!("papr-internal://ai-dedup/folder/{fid}"),
+        None => "papr-internal://ai-dedup/global".to_string(),
+    };
+    if let Some(id) = conn
+        .query_row(
+            "SELECT id FROM feeds WHERE feed_url = ?1",
+            params![feed_url],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    {
+        conn.execute(
+            "UPDATE feeds SET folder_id = ?2, title = ?3 WHERE id = ?1",
+            params![id, folder_id, title],
+        )?;
+        return Ok(id);
+    }
+    // `refresh_interval_min = 525600` is the "never auto-refresh" sentinel
+    // (`REFRESH_OFF_MINUTES`) — the virtual source has no feed document to poll.
+    conn.execute(
+        "INSERT INTO feeds(feed_url, title, folder_id, source_type, refresh_interval_min)
+         VALUES (?1, ?2, ?3, 'ai_dedup', 525600)",
+        params![feed_url, title, folder_id],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Record the start of a dedup run (status `running`) for provenance and undo.
+pub fn create_dedup_run(
+    conn: &Connection,
+    run_id: &str,
+    scope_kind: &str,
+    scope_id: Option<i64>,
+    window_hours: i64,
+    candidate_count: usize,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO dedup_runs(id, scope_kind, scope_id, window_hours, candidate_count, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'running')",
+        params![run_id, scope_kind, scope_id, window_hours, candidate_count as i64],
+    )?;
+    Ok(())
+}
+
+/// Finalise a dedup run: its terminal `status` (`completed` / `cancelled` /
+/// `failed`, plus `undone` written by [`undo_dedup_run`]) plus the cluster /
+/// source tallies shown by any future audit. Only transitions a run out of
+/// `running` — a terminal state (in particular `undone`) is never overwritten,
+/// so a late finish cannot resurrect an undone run. Error paths that abort
+/// before any cluster lands write `failed` here so no run is stuck in
+/// `running` forever.
+pub fn finish_dedup_run(
+    conn: &Connection,
+    run_id: &str,
+    status: &str,
+    cluster_count: usize,
+    merged_source_count: usize,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE dedup_runs
+         SET status = ?2, cluster_count = ?3, merged_source_count = ?4
+         WHERE id = ?1 AND status = 'running'",
+        params![run_id, status, cluster_count as i64, merged_source_count as i64],
+    )?;
+    Ok(())
+}
+
+/// Everything [`commit_dedup_cluster`] needs to atomically land one merged
+/// digest: the article content, its cluster metadata, the scope that decides
+/// its home feed, and the ordered original sources.
+pub struct CommitDedupCluster {
+    pub run_id: String,
+    /// 1-based position within the run — part of the deterministic `guid`.
+    pub cluster_index: usize,
+    /// The scope the run was started from (drives the home-feed decision and
+    /// tag inheritance).
+    pub query: ArticleQuery,
+    /// The merged article's title (also stored as `dedup_merges.cluster_title`).
+    pub title: String,
+    /// Why these articles were clustered (Stage 1's one-phrase reason).
+    pub reason: String,
+    /// The newest source's publish time — the digest's effective date.
+    pub published_at: Option<String>,
+    pub content_html: String,
+    pub summary: Option<String>,
+    pub body_text: String,
+    pub image_url: Option<String>,
+    /// Sidebar label of the hidden virtual source when one is needed.
+    pub virtual_feed_title: String,
+    /// The original articles folded in, in citation order (`SRC_1..SRC_N`).
+    pub sources: Vec<DedupCandidateRow>,
+}
+
+/// Atomically land one merged cluster: insert the `ai_merged` article (+ FTS),
+/// record its provenance, mark exactly this cluster's originals read (with
+/// FreshRSS sync queueing aligned with `mark_all_read`), inherit the tag when
+/// the scope was a tag view, and return the new article id. Any failure rolls
+/// the whole cluster back — a cancelled run leaves untouched clusters unread.
+///
+/// Guards checked inside the write transaction (coded errors the command maps
+/// to a silent skip, not a failure):
+/// - `dedupRunNotRunning`: the run was undone (or finished) while this
+///   cluster was synthesising — an undo is final, no digest may land after it;
+/// - `dedupSourceNotUnread`: a source no longer matches its scan-time
+///   identity (row id + guid) or was read by the user during synthesis — the
+///   whole cluster is skipped so undo never overrides user read-state.
+pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> AppResult<i64> {
+    let tx = conn.unchecked_transaction()?;
+
+    // 0. Run status: only a still-`running` run accepts new digests. The
+    //    guard is what makes `undo_dedup_run` final against clusters still in
+    //    flight, and `finish_dedup_run` never overwrites a terminal state.
+    let run_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM dedup_runs WHERE id = ?1",
+            params![params.run_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if run_status.as_deref() != Some("running") {
+        return Err(AppError::code("dedupRunNotRunning"));
+    }
+
+    // 0b. Every source must still be the exact article that was clustered —
+    //     row id + (feed_id, guid) + the feed's URL, all snapshot at scan
+    //     time — and still unread. Row ids are not AUTOINCREMENT, guids are
+    //     only unique per feed, and `feeds.id` is recycled as well: a feed
+    //     deleted and replaced mid-run can hand its numeric id to an
+    //     unrelated source, so the feed URL is pinned too. A drifted row, a
+    //     replaced feed, or a manual read during synthesis skips the cluster
+    //     instead of folding wrong / user-touched articles into the merge
+    //     (which would let undo trample the user's own read state).
+    {
+        let mut stmt = tx.prepare(
+            "SELECT COUNT(*) FROM articles a JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id = ?1 AND a.feed_id = ?2 AND a.guid = ?3 AND f.feed_url = ?4
+               AND a.is_read = 0 AND a.article_kind = 'standard'",
+        )?;
+        for src in &params.sources {
+            let n: i64 =
+                stmt.query_row(params![src.id, src.feed_id, src.guid, src.feed_url], |r| {
+                    r.get(0)
+                })?;
+            if n != 1 {
+                return Err(AppError::code("dedupSourceNotUnread"));
+            }
+        }
+    }
+
+    // 1. Decide the digest's home feed. A single-feed scope hangs it on that
+    //    feed directly (`url IS NULL` keeps it immune to sync reconciliation
+    //    and it unsubscribes cleanly with the feed); anything else lands in
+    //    the scope's folder virtual source, or the global one when the
+    //    cluster's originals span folders (or none).
+    let feed_id = match &params.query {
+        ArticleQuery::Feed(fid) => *fid,
+        ArticleQuery::Folder(fid) => {
+            ensure_dedup_virtual_feed(&tx, Some(*fid), &params.virtual_feed_title)?
+        }
+        ArticleQuery::All | ArticleQuery::Unread | ArticleQuery::Tag(_) => {
+            let first = params.sources.first().and_then(|s| s.folder_id);
+            let shared_folder = first.is_some()
+                && params.sources.iter().all(|s| s.folder_id == first);
+            if shared_folder {
+                ensure_dedup_virtual_feed(&tx, first, &params.virtual_feed_title)?
+            } else {
+                ensure_dedup_virtual_feed(&tx, None, &params.virtual_feed_title)?
+            }
+        }
+        // The command layer refuses these scopes before any work starts.
+        ArticleQuery::Starred | ArticleQuery::ReadLater => {
+            return Err(AppError::code("dedupUnsupportedScope"));
+        }
+    };
+
+    // 2. The merged article row itself: `url = NULL` (reader-internal digest,
+    //    never re-fetched or extracted), `article_kind = 'ai_merged'`.
+    let guid = format!("ai-dedup:{}:{}", params.run_id, params.cluster_index);
+    tx.execute(
+        "INSERT INTO articles
+            (feed_id, guid, url, title, author, summary, content_html, body_text,
+             image_url, published_at, is_read, article_kind)
+         VALUES (?1, ?2, NULL, ?3, NULL, ?4, ?5, ?6, ?7, ?8, 0, 'ai_merged')",
+        params![
+            feed_id,
+            guid,
+            params.title,
+            params.summary,
+            params.content_html,
+            params.body_text,
+            params.image_url,
+            params.published_at,
+        ],
+    )?;
+    let merged_id = tx.last_insert_rowid();
+
+    // 3. Full-text index, so ⌘K search covers the merged body.
+    tx.execute(
+        "INSERT INTO articles_fts(rowid, title, body) VALUES (?1, ?2, ?3)",
+        params![merged_id, params.title, params.body_text],
+    )?;
+
+    // 4. Tag-scope inheritance: a digest produced in tag view carries the tag.
+    if let ArticleQuery::Tag(tid) = &params.query {
+        tx.execute(
+            "INSERT OR IGNORE INTO article_tags(article_id, tag_id) VALUES (?1, ?2)",
+            params![merged_id, tid],
+        )?;
+    }
+
+    // 5-6. Provenance: the merge row and the per-source snapshots (title /
+    //      feed / url / date survive the original's later deletion).
+    tx.execute(
+        "INSERT INTO dedup_merges(run_id, merged_article_id, cluster_title, reason)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![params.run_id, merged_id, params.title, params.reason],
+    )?;
+    let merge_id = tx.last_insert_rowid();
+    let mut marked_read: Vec<i64> = Vec::new();
+    for (idx, src) in params.sources.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO dedup_merge_sources
+                (merge_id, source_article_id, position, source_title, source_feed_title,
+                 source_url, source_published_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                merge_id,
+                src.id,
+                (idx + 1) as i64,
+                src.title,
+                src.feed_title,
+                src.url,
+                src.published_at,
+            ],
+        )?;
+        // 7. Mark exactly this cluster's originals read.
+        tx.execute(
+            "UPDATE articles SET is_read = 1 WHERE id = ?1",
+            params![src.id],
+        )?;
+        marked_read.push(src.id);
+    }
+    // FreshRSS sync queueing for every newly-read original — unconditionally
+    // per id (never `remote_id IS NOT NULL`): a freshly fetched article has no
+    // remote id until the next pull matches it, and `take_sync_queue` defers
+    // those entries exactly like `mark_all_read` does. Skipping the queue here
+    // would let the next sync revert the read state.
+    if is_freshrss_connected(&tx) {
+        for id in &marked_read {
+            tx.execute(
+                "INSERT INTO sync_queue(article_id, field, value) VALUES (?1, 'read', 1)
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = 1",
+                params![id],
+            )?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(merged_id)
+}
+
+/// Undo one merge: delete the digest and restore its originals to unread.
+/// Restores *before* deleting — the provenance rows cascade away with the
+/// merged article, so the source ids must be collected first.
+pub fn undo_dedup_merge(
+    conn: &Connection,
+    merged_article_id: i64,
+) -> AppResult<UndoDedupResult> {
+    let tx = conn.unchecked_transaction()?;
+    let restored: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT ms.source_article_id
+             FROM dedup_merges dm
+             JOIN dedup_merge_sources ms ON ms.merge_id = dm.id
+             WHERE dm.merged_article_id = ?1
+               AND ms.source_article_id IS NOT NULL
+               AND EXISTS (SELECT 1 FROM articles a WHERE a.id = ms.source_article_id)",
+        )?;
+        let rows = stmt
+            .query_map(params![merged_article_id], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    for id in &restored {
+        tx.execute(
+            "UPDATE articles SET is_read = 0 WHERE id = ?1",
+            params![id],
+        )?;
+    }
+    if is_freshrss_connected(&tx) {
+        for id in &restored {
+            tx.execute(
+                "INSERT INTO sync_queue(article_id, field, value) VALUES (?1, 'read', 0)
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = 0",
+                params![id],
+            )?;
+        }
+    }
+    let removed = tx.execute(
+        "DELETE FROM articles WHERE id = ?1 AND article_kind = 'ai_merged'",
+        params![merged_article_id],
+    )?;
+    tx.commit()?;
+    Ok(UndoDedupResult {
+        removed_merged_count: removed,
+        restored_article_ids: restored,
+    })
+}
+
+/// Undo a whole run: delete every digest it produced and restore all of their
+/// originals to unread.
+///
+/// Ordering inside the transaction is load-bearing: the merged ids and the
+/// surviving source ids must be queried *before* the deletes, because removing
+/// a merged article cascades (`ON DELETE CASCADE`) through `dedup_merges` into
+/// `dedup_merge_sources`, erasing the provenance this undo reads.
+pub fn undo_dedup_run(conn: &Connection, run_id: &str) -> AppResult<UndoDedupResult> {
+    let tx = conn.unchecked_transaction()?;
+    // 1. Every digest this run produced (even if its article row vanished).
+    let merged_ids: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT merged_article_id FROM dedup_merges WHERE run_id = ?1")?;
+        let rows = stmt
+            .query_map(params![run_id], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    // 2. Every original still in the library, deduplicated across clusters.
+    let restored: Vec<i64> = {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT ms.source_article_id
+             FROM dedup_merge_sources ms
+             JOIN dedup_merges dm ON dm.id = ms.merge_id
+             JOIN articles a ON a.id = ms.source_article_id
+             WHERE dm.run_id = ?1 AND ms.source_article_id IS NOT NULL",
+        )?;
+        let rows = stmt
+            .query_map(params![run_id], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    // 3. Restore unread + queue the sync before the deletes cascade.
+    for id in &restored {
+        tx.execute(
+            "UPDATE articles SET is_read = 0 WHERE id = ?1",
+            params![id],
+        )?;
+    }
+    if is_freshrss_connected(&tx) {
+        for id in &restored {
+            tx.execute(
+                "INSERT INTO sync_queue(article_id, field, value) VALUES (?1, 'read', 0)
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = 0",
+                params![id],
+            )?;
+        }
+    }
+    // 4. Delete the digests — `article_kind` guard makes a wrong id a no-op.
+    let mut removed = 0usize;
+    for id in &merged_ids {
+        removed += tx.execute(
+            "DELETE FROM articles WHERE id = ?1 AND article_kind = 'ai_merged'",
+            params![id],
+        )?;
+    }
+    // 5. Terminal run status.
+    tx.execute(
+        "UPDATE dedup_runs SET status = 'undone' WHERE id = ?1",
+        params![run_id],
+    )?;
+    tx.commit()?;
+    Ok(UndoDedupResult {
+        removed_merged_count: removed,
+        restored_article_ids: restored,
+    })
+}
+
 /// A fully-migrated in-memory connection for tests in other modules that
 /// exercise settings-backed behaviour (parsers, sync, …). Test-only: the
 /// migrations and function registration here mirror [`open`]'s setup.
@@ -4147,10 +4755,11 @@ pub(crate) fn test_conn() -> Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dedup::MAX_CANDIDATES;
 
     #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26] {
+        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -4161,7 +4770,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(25)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(26)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -4173,27 +4782,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 26 {
+            if version == 27 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 26).unwrap();
+                conn.pragma_update(None, "user_version", 27).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 26 {
+            if version == 27 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    26
+                    27
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    25
+                    26
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -6971,6 +7580,440 @@ mod tests {
             .query_row("SELECT count(*) FROM sync_queue", [], |r| r.get(0))
             .unwrap();
         assert_eq!(queued, 0);
+    }
+
+    // ── AI dedup: commit / undo / retention protection ────────────────
+
+    /// Seed a feed (optionally inside `folder`) with one article.
+    fn seed_dedup_article(
+        conn: &Connection,
+        feed_id: i64,
+        guid: &str,
+        title: &str,
+        published_modifier: &str,
+        read: bool,
+    ) -> i64 {
+        conn.execute(
+            &format!(
+                "INSERT INTO articles(feed_id, guid, title, body_text, content_html, published_at, is_read)
+                 VALUES (?1, ?2, ?3, 'body text of {guid}', '<p>body of {guid}</p>',
+                         datetime('now', ?4), ?5)"
+            ),
+            params![feed_id, guid, title, published_modifier, read],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn dedup_commit_undo_and_retention_protection() {
+        let conn = test_conn();
+        let folder = create_folder(&conn, "Tech").unwrap();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/tech.xml",
+            None,
+            "Tech Feed",
+            None,
+            SourceType::Rss,
+            Some(folder),
+        )
+        .unwrap();
+        let id1 = seed_dedup_article(&conn, feed_id, "g1", "Story One", "-1 hour", false);
+        let id2 = seed_dedup_article(&conn, feed_id, "g2", "Story Two", "-2 hours", false);
+        // An old read article that no merge will ever cite: retention food.
+        let _id3 = seed_dedup_article(&conn, feed_id, "g3", "Old Story", "-400 days", true);
+        // Simulate a linked FreshRSS server so sync queueing is exercised.
+        set_setting(&conn, "freshrss_url", "https://fresh.example.com").unwrap();
+
+        // Stage 0: exactly the two fresh unread articles; the old read one and
+        // (later) any ai_merged digest are never candidates.
+        let candidates =
+            list_dedup_candidates(&conn, &ArticleQuery::Folder(folder), 72, MAX_CANDIDATES).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().all(|c| c.folder_id == Some(folder)));
+
+        create_dedup_run(&conn, "run-1", "folder", Some(folder), 72, candidates.len()).unwrap();
+        let merged_id = commit_dedup_cluster(
+            &conn,
+            &CommitDedupCluster {
+                run_id: "run-1".into(),
+                cluster_index: 1,
+                query: ArticleQuery::Folder(folder),
+                title: "Merged Story".into(),
+                reason: "same announcement".into(),
+                // Relative "now": a fixed date would age out of the 72-hour
+                // candidate window and later make the no-recursion assertion
+                // below pass vacuously via the time filter instead of the
+                // article_kind filter it is meant to pin.
+                published_at: Some(chrono::Utc::now().to_rfc3339()),
+                content_html: "<p>merged body with citations</p>".into(),
+                summary: None,
+                body_text: "merged body with citations".into(),
+                image_url: None,
+                virtual_feed_title: "AI Merged".into(),
+                sources: candidates.clone(),
+            },
+        )
+        .unwrap();
+
+        // The digest row: kind + provenance snapshots in citation order.
+        let detail = get_article(&conn, merged_id).unwrap();
+        assert_eq!(detail.article_kind, "ai_merged");
+        assert_eq!(detail.source_type, "ai_dedup");
+        assert_eq!(detail.url, None);
+        assert_eq!(detail.merged_sources.len(), 2);
+        assert_eq!(detail.merged_sources[0].position, 1);
+        assert_eq!(detail.merged_sources[0].article_id, Some(id1));
+        assert_eq!(detail.merged_sources[0].title, "Story One");
+        assert_eq!(detail.merged_sources[1].position, 2);
+        assert_eq!(detail.merged_sources[1].article_id, Some(id2));
+
+        // Originals were marked read, with FreshRSS queueing for both (none
+        // carries a remote_id yet — the queue must still take them).
+        for id in [&id1, &id2] {
+            let read: i64 = conn
+                .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(read, 1);
+        }
+        let queued: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_queue WHERE field = 'read' AND value = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued, 2);
+
+        // The merged body is full-text searchable.
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles_fts WHERE articles_fts MATCH 'merged'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+
+        // The list surfaces kind + source count, and the folder's unread count
+        // includes the unread digest (its virtual feed is hidden elsewhere).
+        let all = list_articles(&conn, &ArticleQuery::All, false, None, false, 50, 0).unwrap();
+        let row = all.iter().find(|a| a.id == merged_id).unwrap();
+        assert_eq!(row.article_kind, "ai_merged");
+        assert_eq!(row.merged_source_count, 2);
+        let unread_in_folder =
+            list_articles(&conn, &ArticleQuery::Folder(folder), true, None, false, 50, 0).unwrap();
+        assert_eq!(unread_in_folder.len(), 1);
+        assert_eq!(unread_in_folder[0].id, merged_id);
+        let folders = list_folders(&conn).unwrap();
+        assert_eq!(folders[0].unread_count, 1);
+
+        // The hidden virtual feed exists, scoped to the folder, and never
+        // leaks into the feed list or the storage feed count.
+        let (vfid, vfolder, vtitle): (i64, Option<i64>, String) = conn
+            .query_row(
+                "SELECT id, folder_id, title FROM feeds WHERE source_type = 'ai_dedup'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(vfolder, Some(folder));
+        assert_eq!(vtitle, "AI Merged");
+        assert_eq!(detail.feed_id, vfid);
+        assert_eq!(list_feeds(&conn).unwrap().len(), 1);
+        let (_, _, feed_count) = storage_stats(&conn).unwrap();
+        assert_eq!(feed_count, 1);
+
+        // No recursive re-merging: the digest is read AND 'ai_merged', so the
+        // candidate query finds nothing.
+        assert!(
+            list_dedup_candidates(&conn, &ArticleQuery::Folder(folder), 72, MAX_CANDIDATES)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Retention: cited originals survive the purge while the digest is
+        // unread, but the uncited old article goes.
+        for guid in ["g1", "g2"] {
+            conn.execute(
+                "UPDATE articles SET published_at = datetime('now', '-400 days') WHERE guid = ?1",
+                params![guid],
+            )
+            .unwrap();
+        }
+        let removed = cleanup_old_articles(&conn, 90).unwrap();
+        assert_eq!(removed, 1, "only the uncited old article is purged");
+        for id in [&id1, &id2, &merged_id] {
+            let alive: i64 = conn
+                .query_row("SELECT COUNT(*) FROM articles WHERE id = ?1", params![id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(alive, 1);
+        }
+
+        // Single-merge undo: digest deleted, originals restored to unread and
+        // queued back to FreshRSS as unread. (The restore query has no ORDER
+        // BY — compare as a sorted set, not in a hoped-for order.)
+        let undo = undo_dedup_merge(&conn, merged_id).unwrap();
+        assert_eq!(undo.removed_merged_count, 1);
+        let mut restored = undo.restored_article_ids;
+        restored.sort_unstable();
+        assert_eq!(restored, vec![id1, id2]);
+        let merged_gone: i64 = conn
+            .query_row("SELECT COUNT(*) FROM articles WHERE id = ?1", params![merged_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(merged_gone, 0);
+        for id in [&id1, &id2] {
+            let read: i64 = conn
+                .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id], |r| r.get(0))
+                .unwrap();
+            assert_eq!(read, 0);
+        }
+        let restored_queue: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_queue WHERE field = 'read' AND value = 0",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored_queue, 2);
+
+        // Whole-run undo mirrors it at run granularity. Re-date the restored
+        // originals into the window first (retention just backdated them).
+        for (guid, modifier) in [("g1", "-1 hour"), ("g2", "-2 hours")] {
+            conn.execute(
+                "UPDATE articles SET published_at = datetime('now', ?2) WHERE guid = ?1",
+                params![guid, modifier],
+            )
+            .unwrap();
+        }
+        let candidates =
+            list_dedup_candidates(&conn, &ArticleQuery::Folder(folder), 72, MAX_CANDIDATES).unwrap();
+        assert_eq!(candidates.len(), 2);
+        create_dedup_run(&conn, "run-2", "folder", Some(folder), 72, candidates.len()).unwrap();
+        let merged2 = commit_dedup_cluster(
+            &conn,
+            &CommitDedupCluster {
+                run_id: "run-2".into(),
+                cluster_index: 1,
+                query: ArticleQuery::Folder(folder),
+                title: "Merged Again".into(),
+                reason: "same announcement".into(),
+                published_at: None,
+                content_html: "<p>merged again</p>".into(),
+                summary: None,
+                body_text: "merged again".into(),
+                image_url: None,
+                virtual_feed_title: "AI Merged".into(),
+                sources: candidates,
+            },
+        )
+        .unwrap();
+        let undo_run = undo_dedup_run(&conn, "run-2").unwrap();
+        assert_eq!(undo_run.removed_merged_count, 1);
+        let mut restored_run = undo_run.restored_article_ids;
+        restored_run.sort_unstable();
+        assert_eq!(restored_run, vec![id1, id2]);
+        let status: String = conn
+            .query_row("SELECT status FROM dedup_runs WHERE id = 'run-2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "undone");
+        let merged2_gone: i64 = conn
+            .query_row("SELECT COUNT(*) FROM articles WHERE id = ?1", params![merged2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(merged2_gone, 0);
+
+        // With no digest left citing them, the same purge removes both
+        // (re-backdate: the run-2 section pulled them back into the window).
+        for id in [&id1, &id2] {
+            conn.execute(
+                "UPDATE articles SET is_read = 1,
+                        published_at = datetime('now', '-400 days') WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+        }
+        let removed = cleanup_old_articles(&conn, 90).unwrap();
+        assert_eq!(removed, 2);
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn dedup_commit_skips_when_source_identity_drifted_across_feeds() {
+        // Every id in the schema is recycled (articles rows, feeds rows), and
+        // guids are unique per (feed, guid) only — so the commit check pins
+        // the whole scan-time identity: row id + feed_id + guid + feed_url.
+        // Each scenario below invalidates exactly one axis (the rest of the
+        // row, its feed, and the other candidate — on its own feed — stay
+        // intact), so the condition under test is what rejects the commit.
+        let conn = test_conn();
+        let feed_a = insert_feed(
+            &conn,
+            "https://example.com/a.xml",
+            None,
+            "A",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let feed_b = insert_feed(
+            &conn,
+            "https://example.com/b.xml",
+            None,
+            "B",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let feed_c = insert_feed(
+            &conn,
+            "https://example.com/c.xml",
+            None,
+            "C",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let id1 = seed_dedup_article(&conn, feed_a, "dup", "Story", "-1 hour", false);
+        let id2 = seed_dedup_article(&conn, feed_b, "other", "Other", "-2 hours", false);
+        let candidates =
+            list_dedup_candidates(&conn, &ArticleQuery::All, 72, MAX_CANDIDATES).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].id, id1);
+        assert_eq!(candidates[0].feed_url, "https://example.com/a.xml");
+        create_dedup_run(&conn, "run-x", "all", None, 72, 2).unwrap();
+
+        let commit = |conn: &Connection, sources: &[DedupCandidateRow]| {
+            commit_dedup_cluster(
+                conn,
+                &CommitDedupCluster {
+                    run_id: "run-x".into(),
+                    cluster_index: 1,
+                    query: ArticleQuery::All,
+                    title: "Merged".into(),
+                    reason: "same".into(),
+                    published_at: None,
+                    content_html: "<p>merged</p>".into(),
+                    summary: None,
+                    body_text: "merged".into(),
+                    image_url: None,
+                    virtual_feed_title: "AI Merged".into(),
+                    sources: sources.to_vec(),
+                },
+            )
+        };
+        let no_digests = |conn: &Connection| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+
+        // Scenario 1 — recycled *feed* id, everything else intact: only the
+        // snapshot's feed_id is corrupted (the row still lives on feed_a,
+        // whose feed_url still matches the snapshot). `feed_url` cannot be
+        // the rejecting condition here (the joined feed is unchanged); the
+        // feed_id pin must fire on its own.
+        let mut sources = candidates.clone();
+        sources[0].feed_id = feed_c;
+        let err = commit(&conn, &sources).unwrap_err();
+        assert!(
+            matches!(err, AppError::Coded("dedupSourceNotUnread")),
+            "recycled feed id passed: {err}"
+        );
+        assert_eq!(no_digests(&conn), 0);
+
+        // Scenario 2 — replaced feed: restore the feed_id pin, then swap the
+        // feed's feed_url (the recycled-feeds.id attack). Only id1's feed
+        // drifts; id2 lives on the untouched feed_b, so the feed_url
+        // condition must reject on its own.
+        conn.execute(
+            "UPDATE feeds SET feed_url = 'https://example.com/recycled.xml' WHERE id = ?1",
+            params![feed_a],
+        )
+        .unwrap();
+        let err = commit(&conn, &candidates).unwrap_err();
+        assert!(
+            matches!(err, AppError::Coded("dedupSourceNotUnread")),
+            "replaced feed passed: {err}"
+        );
+        assert_eq!(no_digests(&conn), 0);
+
+        // The untouched second candidate never lost its unread state, and no
+        // scenario ever wrote a digest.
+        let other_read: i64 = conn
+            .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(other_read, 0);
+        assert_eq!(no_digests(&conn), 0);
+    }
+
+    #[test]
+    fn dedup_commit_skips_when_a_source_was_read_mid_synthesis() {
+        // The user read one source while the model was synthesising: the whole
+        // cluster is skipped, so undo can never trample the user's read state.
+        let conn = test_conn();
+        let feed = insert_feed(
+            &conn,
+            "https://example.com/mid.xml",
+            None,
+            "Mid",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let id1 = seed_dedup_article(&conn, feed, "g1", "One", "-1 hour", false);
+        let id2 = seed_dedup_article(&conn, feed, "g2", "Two", "-2 hours", false);
+        let candidates =
+            list_dedup_candidates(&conn, &ArticleQuery::Feed(feed), 72, MAX_CANDIDATES).unwrap();
+        assert_eq!(candidates.len(), 2);
+        create_dedup_run(&conn, "run-y", "feed", Some(feed), 72, 2).unwrap();
+        conn.execute("UPDATE articles SET is_read = 1 WHERE id = ?1", params![id1])
+            .unwrap();
+
+        let err = commit_dedup_cluster(
+            &conn,
+            &CommitDedupCluster {
+                run_id: "run-y".into(),
+                cluster_index: 1,
+                query: ArticleQuery::Feed(feed),
+                title: "Merged".into(),
+                reason: "same".into(),
+                published_at: None,
+                content_html: "<p>merged</p>".into(),
+                summary: None,
+                body_text: "merged".into(),
+                image_url: None,
+                virtual_feed_title: "AI Merged".into(),
+                sources: candidates,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, AppError::Coded("dedupSourceNotUnread")),
+            "commit accepted a cluster with a mid-synthesis read: {err}"
+        );
+        let digests: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(digests, 0);
+        let untouched_read: i64 = conn
+            .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(untouched_read, 0);
     }
 
     // ── sync state reconciliation (issue #96) ────────────────────────

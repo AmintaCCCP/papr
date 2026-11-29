@@ -55,6 +55,8 @@ const h = vi.hoisted(() => {
     translatedTitle: null,
     enclosures: [],
     tags: [],
+    articleKind: "standard",
+    mergedSources: [],
   };
   const feed = {
     id: 1,

@@ -919,6 +919,27 @@
     "toastTagCreated": "已创建标签",
     "toastTagDeleted": "已删除标签"
   },
+  "dedup": {
+    "buttonShort": "AI 去重",
+    "buttonTooltip": "合并当前范围近 3 天内的相似未读文章",
+    "runningShort": "去重中",
+    "scanning": "正在分析 {{count}} 篇未读文章的相似度…",
+    "merging": "正在合并第 {{current}}/{{total}} 组：{{topic}}",
+    "cancel": "取消",
+    "noDuplicates": "未发现相似的未读文章",
+    "doneSummary": "已将 {{sources}} 篇相似文章合并为 {{clusters}} 篇长文",
+    "doneCancelled": "已取消（保留已合并的 {{clusters}} 篇）",
+    "doneAllFailed": "合并失败（{{count}} 组处理出错），未读文章已保留原样",
+    "openFirst": "查看首篇",
+    "undoRun": "撤销本次",
+    "undoMerge": "撤销合并",
+    "undoneToast": "已撤销合并，恢复 {{count}} 篇未读文章",
+    "mergedBadge": "AI 合并 · {{count}} 篇",
+    "mergedBanner": "由 {{count}} 篇相似报道综合整理，保留完整信息与配图",
+    "backToMerged": "返回合并文章：{{title}}",
+    "backToPrevious": "返回上一篇：{{title}}",
+    "sourceUnavailable": "该引用原文已被清理或退订"
+  },
   "error": {
     "db": "数据库出错：{{detail}}",
     "migration": "数据库迁移失败：{{detail}}",
@@ -1000,7 +1021,11 @@
     "needRuleRewrite": "替换规则至少需要一条替换对",
     "emptyRuleRewrite": "替换对的查找文本不能为空",
     "tooManyRuleConditions": "条件数量超出上限",
-    "tooManyRuleRewrites": "替换对数量超出上限"
+    "tooManyRuleRewrites": "替换对数量超出上限",
+    "dedupAlreadyRunning": "已有 AI 去重任务正在运行，请稍候或先取消",
+    "dedupUnsupportedScope": "当前视图不支持 AI 去重",
+    "aiDedupParseError": "AI 返回的分组格式异常，请重试",
+    "aiDedupIncomplete": "AI 返回的合并内容不完整，该组已跳过"
   },
   "highlights": {
     "toolbarLabel": "高亮颜色",

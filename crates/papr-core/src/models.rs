@@ -34,6 +34,12 @@ pub enum SourceType {
     /// short link the user subscribed with; which routes are installed and
     /// their environment variables live in the `rsshub_routes` table.
     Rsshub,
+    /// A hidden per-folder / global virtual source holding AI-merged articles
+    /// produced by the deduplication pipeline (`papr-internal://ai-dedup/…`).
+    /// Never listed in the sidebar, never refreshed, never exported (see
+    /// `db::NON_HTTP_SOURCE_TYPES` and `db::list_feeds`).
+    #[serde(rename = "ai_dedup")]
+    AiDedup,
 }
 
 impl SourceType {
@@ -50,6 +56,7 @@ impl SourceType {
             SourceType::Xiaohongshu => "xiaohongshu",
             SourceType::Kuaishou => "kuaishou",
             SourceType::Rsshub => "rsshub",
+            SourceType::AiDedup => "ai_dedup",
         }
     }
 }
@@ -60,6 +67,12 @@ pub struct Folder {
     pub id: i64,
     pub name: String,
     pub position: i64,
+    /// Unread articles across every feed in this folder — including the
+    /// hidden `ai_dedup` virtual source — computed directly in
+    /// `db::list_folders`'s SQL so the sidebar keeps counting merged
+    /// digests that live in a source `list_feeds` never shows.
+    #[serde(default)]
+    pub unread_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -313,6 +326,26 @@ pub struct ArticleSummary {
     pub is_read: bool,
     pub is_starred: bool,
     pub read_later: bool,
+    /// `"standard"` or `"ai_merged"`.
+    pub article_kind: String,
+    /// Number of source articles merged into this item (0 for standard articles).
+    pub merged_source_count: i64,
+}
+
+/// One original article folded into an AI-merged digest, in list order.
+/// `article_id` is `None` when the original was later deleted or
+/// unsubscribed — the snapshot fields below then degrade the reader's
+/// citation link to an external `url` open.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergedSourceRef {
+    pub position: i64,
+    /// `None` if the original article was later deleted or unsubscribed.
+    pub article_id: Option<i64>,
+    pub title: String,
+    pub feed_title: String,
+    pub url: Option<String>,
+    pub published_at: Option<String>,
 }
 
 /// The full article shown in the reading pane.
@@ -347,6 +380,10 @@ pub struct ArticleDetail {
     pub enclosures: Vec<Enclosure>,
     /// Tags currently attached to this article.
     pub tags: Vec<Tag>,
+    /// `"standard"` or `"ai_merged"`.
+    pub article_kind: String,
+    /// Non-empty when `article_kind == "ai_merged"`.
+    pub merged_sources: Vec<MergedSourceRef>,
 }
 
 /// A user highlight / annotation pinned to a span of an article's rendered
@@ -475,4 +512,71 @@ pub struct AiBriefing {
     pub article_count: i64,
     pub content: String,
     pub created_at: String,
+}
+
+/// Live progress events streamed to the frontend over an `ipc::Channel`
+/// during an AI deduplication run.
+//
+// `rename_all_fields` is required in addition to `rename_all`: the latter only
+// camelCases the variant names, not the fields inside struct variants (see
+// `RefreshProgress` above for the same trap). `index` in `ClusterStarted` /
+// `ClusterMerged` / `ClusterFailed` is strictly **1-based (`1..=total`)** so
+// UI strings (`{{current}}/{{total}}`) match directly without off-by-one
+// conversion.
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "type",
+    content = "data"
+)]
+pub enum DedupEvent {
+    Scanning {
+        run_id: String,
+        candidate_count: usize,
+    },
+    ClustersFound {
+        run_id: String,
+        cluster_count: usize,
+        total_sources: usize,
+    },
+    ClusterStarted {
+        run_id: String,
+        index: usize,
+        total: usize,
+        topic: String,
+    },
+    ClusterMerged {
+        run_id: String,
+        index: usize,
+        total: usize,
+        merged_article_id: i64,
+        title: String,
+        source_article_ids: Vec<i64>,
+    },
+    ClusterFailed {
+        run_id: String,
+        index: usize,
+        total: usize,
+        topic: String,
+        error: String,
+    },
+    Done {
+        run_id: String,
+        candidate_count: usize,
+        merged_count: usize,
+        source_count: usize,
+        failed_count: usize,
+        cancelled: bool,
+        first_merged_article_id: Option<i64>,
+    },
+}
+
+/// What an undo (single merge or a whole dedup run) restored, so the caller
+/// can reselect a restored original and toast the count.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoDedupResult {
+    pub removed_merged_count: usize,
+    pub restored_article_ids: Vec<i64>,
 }

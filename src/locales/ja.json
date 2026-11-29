@@ -919,6 +919,27 @@
     "toastTagCreated": "タグを作成しました",
     "toastTagDeleted": "タグを削除しました"
   },
+  "dedup": {
+    "buttonShort": "AI 重複整理",
+    "buttonTooltip": "この範囲の直近3日間の類似する未読記事を統合します",
+    "runningShort": "整理中",
+    "scanning": "{{count}} 件の未読記事の類似度を分析中…",
+    "merging": "{{current}}/{{total}} 件目を統合中：{{topic}}",
+    "cancel": "キャンセル",
+    "noDuplicates": "類似する未読記事は見つかりませんでした",
+    "doneSummary": "{{sources}} 件の類似記事を {{clusters}} 本の長文に統合しました",
+    "doneCancelled": "キャンセルしました（完了した {{clusters}} 件を保持）",
+    "doneAllFailed": "統合に失敗しました（{{count}} グループでエラー）。未読記事はそのままです",
+    "openFirst": "最初の記事を開く",
+    "undoRun": "今回を取り消す",
+    "undoMerge": "統合を取り消す",
+    "undoneToast": "統合を取り消し、{{count}} 件を未読に戻しました",
+    "mergedBadge": "AI 統合 · {{count}}件",
+    "mergedBanner": "{{count}} 件の関連記事を画像と詳細を含めて統合",
+    "backToMerged": "統合記事に戻る：{{title}}",
+    "backToPrevious": "前の記事に戻る：{{title}}",
+    "sourceUnavailable": "元の記事は削除または購読解除されています"
+  },
   "error": {
     "db": "データベースエラー：{{detail}}",
     "migration": "データベースの移行に失敗しました：{{detail}}",
@@ -1000,7 +1021,11 @@
     "needRuleRewrite": "置換ルールには少なくとも 1 組の置換ペアが必要です",
     "emptyRuleRewrite": "置換ペアの検索テキストは空にできません",
     "tooManyRuleConditions": "条件の数が上限を超えています",
-    "tooManyRuleRewrites": "置換ペアの数が上限を超えています"
+    "tooManyRuleRewrites": "置換ペアの数が上限を超えています",
+    "dedupAlreadyRunning": "AI 重複整理がすでに実行中です",
+    "dedupUnsupportedScope": "このビューでは AI 重複整理を利用できません",
+    "aiDedupParseError": "AI のグループ化結果の解析に失敗しました。再試行してください",
+    "aiDedupIncomplete": "AI の応答が途中で切れたため、このグループをスキップしました"
   },
   "highlights": {
     "toolbarLabel": "ハイライトの色",

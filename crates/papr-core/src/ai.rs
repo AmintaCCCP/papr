@@ -23,12 +23,26 @@ pub type DeltaSink<'a> = dyn FnMut(&str) -> bool + Send + 'a;
 
 /// Map a non-success HTTP response to an `AppError` naming the service and
 /// carrying the response body; returns the response unchanged on success.
-async fn ensure_success(resp: Response, service: &str) -> AppResult<Response> {
+/// When `cancel` is given, a user cancellation interrupts a slow error-body
+/// read instead of waiting it out (the plain error is returned either way).
+async fn ensure_success(
+    resp: Response,
+    service: &str,
+    cancel: Option<&CancelSignal>,
+) -> AppResult<Response> {
     if resp.status().is_success() {
         return Ok(resp);
     }
     let status = resp.status();
-    let detail = resp.text().await.unwrap_or_default();
+    let detail = if let Some(sig) = cancel {
+        tokio::select! {
+            biased;
+            _ = sig.cancelled() => String::new(),
+            text = resp.text() => text.unwrap_or_default(),
+        }
+    } else {
+        resp.text().await.unwrap_or_default()
+    };
     Err(AppError::other(format!(
         "{service} error {status}: {detail}"
     )))
@@ -53,6 +67,12 @@ pub const TRANSLATE_MAX_TOKENS: u32 = 4096;
 /// the translation cap — chat answers quote passages and can run long, but
 /// stay conversational.
 pub const CHAT_MAX_TOKENS: u32 = 2048;
+
+/// Output token cap for Stage 1 AI dedup clustering (compact JSON).
+pub const DEDUP_CLUSTER_MAX_TOKENS: u32 = 2048;
+
+/// Output token cap for Stage 2 AI dedup long-form synthesis.
+pub const DEDUP_MERGE_MAX_TOKENS: u32 = 4096;
 
 /// Input character budget for one translation batch, used by
 /// `translate::chunk_blocks`. Chosen alongside [`TRANSLATE_MAX_TOKENS`] so the
@@ -190,6 +210,12 @@ enum Provider {
 }
 
 /// Resolved AI configuration read from the settings table.
+///
+/// `Clone` (deliberately NOT `Debug` — it carries the API key, which must
+/// never leak into a log line): the AI-dedup Stage 2 clones it into each
+/// concurrent `JoinSet` task (`Arc<AiConfig>` shares it without cloning the
+/// key itself, but a cheap `Clone` keeps callers flexible).
+#[derive(Clone)]
 pub struct AiConfig {
     provider: Provider,
     api_key: String,
@@ -640,6 +666,7 @@ fn handle_sse_turn_line(
     full: &mut String,
     partials: &mut std::collections::BTreeMap<usize, PartialToolCall>,
     saw_end: &mut bool,
+    truncated: &mut bool,
     sink: &mut DeltaSink<'_>,
 ) -> AppResult<LineOutcome> {
     let Some(data) = line.trim().strip_prefix("data:") else {
@@ -666,6 +693,14 @@ fn handle_sse_turn_line(
             let ev_type = value["type"].as_str().unwrap_or("");
             if ev_type == "message_stop" {
                 *saw_end = true;
+            } else if ev_type == "message_delta" {
+                // `stop_reason: "max_tokens"` means the reply was cut off by
+                // the output cap — the text is a fragment even though the
+                // `message_stop` frame follows. Track it so callers can tell
+                // a real end from a length-truncated one.
+                if value["delta"]["stop_reason"].as_str() == Some("max_tokens") {
+                    *truncated = true;
+                }
             } else if ev_type == "content_block_start" {
                 if value["content_block"]["type"] == "tool_use" {
                     let idx = value["index"].as_u64().unwrap_or(0) as usize;
@@ -695,8 +730,13 @@ fn handle_sse_turn_line(
             }
         }
         Provider::OpenAi | Provider::DeepSeek => {
-            if value["choices"][0]["finish_reason"].is_string() {
+            if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
                 *saw_end = true;
+                // `finish_reason: "length"` = cut off by the output cap; the
+                // stream "ends" but the reply is a fragment.
+                if reason == "length" {
+                    *truncated = true;
+                }
             }
             if let Some(text) = value["choices"][0]["delta"]["content"].as_str() {
                 if !text.is_empty() {
@@ -732,12 +772,13 @@ async fn consume_sse_turn(
     provider: Provider,
     cancel: Option<&CancelSignal>,
 ) -> AppResult<TurnOutcome> {
-    let mut resp = ensure_success(resp, "AI API").await?;
+    let mut resp = ensure_success(resp, "AI API", cancel).await?;
     let mut buf: Vec<u8> = Vec::new();
     let mut full = String::new();
     let mut partials: std::collections::BTreeMap<usize, PartialToolCall> =
         std::collections::BTreeMap::new();
     let mut saw_end = false;
+    let mut truncated = false;
 
     loop {
         let maybe_chunk = if let Some(sig) = cancel {
@@ -774,7 +815,15 @@ async fn consume_sse_turn(
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let raw: Vec<u8> = buf.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&raw);
-            match handle_sse_turn_line(&line, provider, &mut full, &mut partials, &mut saw_end, &mut *sink)? {
+            match handle_sse_turn_line(
+                &line,
+                provider,
+                &mut full,
+                &mut partials,
+                &mut saw_end,
+                &mut truncated,
+                &mut *sink,
+            )? {
                 LineOutcome::Continue => {}
                 LineOutcome::ChannelClosed => {
                     return Ok(TurnOutcome {
@@ -788,7 +837,15 @@ async fn consume_sse_turn(
     }
     if !buf.is_empty() {
         let line = String::from_utf8_lossy(&buf);
-        match handle_sse_turn_line(&line, provider, &mut full, &mut partials, &mut saw_end, &mut *sink)? {
+        match handle_sse_turn_line(
+            &line,
+            provider,
+            &mut full,
+            &mut partials,
+            &mut saw_end,
+            &mut truncated,
+            &mut *sink,
+        )? {
             LineOutcome::Continue => {}
             LineOutcome::ChannelClosed => {
                 return Ok(TurnOutcome {
@@ -801,8 +858,10 @@ async fn consume_sse_turn(
     }
 
     // Protocol-verified completion: Anthropic requires `message_stop`;
-    // OpenAI/DeepSeek require `finish_reason` or `[DONE]`.
-    let completed = saw_end && !cancel.is_some_and(CancelSignal::is_cancelled);
+    // OpenAI/DeepSeek require `finish_reason` or `[DONE]`. A stop reason of
+    // length/max_tokens is NOT a completion — the reply was cut off by the
+    // output cap and callers must not persist it as a finished result.
+    let completed = saw_end && !truncated && !cancel.is_some_and(CancelSignal::is_cancelled);
 
     let tool_calls: Vec<ToolCallRequest> = if completed {
         partials
@@ -866,6 +925,20 @@ pub async fn complete_chat(
         stream_anthropic(client, cfg, system, user, &mut discard, max_tokens).await
     }?;
     Ok(outcome.text)
+}
+
+/// Run a completion to the end with wakeable cancellation support.
+/// Returns `ChatOutcome` so callers can verify `outcome.completed`.
+pub async fn complete_chat_cancellable(
+    client: &Client,
+    cfg: &AiConfig,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    cancel: Option<&CancelSignal>,
+) -> AppResult<ChatOutcome> {
+    let mut sink = |_: &str| !cancel.is_some_and(CancelSignal::is_cancelled);
+    stream_chat_cancellable(client, cfg, system, user, &mut sink, max_tokens, cancel).await
 }
 
 /// How long a connection test waits before giving up: long enough for a cold
@@ -1039,7 +1112,7 @@ async fn consume_sse(
     sink: &mut DeltaSink<'_>,
     provider: Provider,
 ) -> AppResult<ChatOutcome> {
-    let mut resp = ensure_success(resp, "AI API").await?;
+    let mut resp = ensure_success(resp, "AI API", None).await?;
 
     let mut buf: Vec<u8> = Vec::new();
     let mut full = String::new();
@@ -1133,8 +1206,60 @@ fn extract_delta(v: &Value, provider: Provider) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_delta, extract_error, Provider};
+    use super::{extract_delta, extract_error, handle_sse_turn_line, Provider};
     use serde_json::json;
+
+    #[test]
+    fn sse_turn_stop_reasons_distinguish_completion_from_truncation() {
+        let run = |line: &str, provider: Provider| {
+            let mut full = String::new();
+            let mut partials = Default::default();
+            let mut saw_end = false;
+            let mut truncated = false;
+            let mut sink = |_: &str| true;
+            handle_sse_turn_line(
+                line,
+                provider,
+                &mut full,
+                &mut partials,
+                &mut saw_end,
+                &mut truncated,
+                &mut sink,
+            )
+            .unwrap();
+            (saw_end, truncated)
+        };
+
+        // OpenAI: a normal stop is a completion; "length" is a cut-off.
+        let (saw, trunc) = run(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+            Provider::OpenAi,
+        );
+        assert!(saw && !trunc);
+        let (saw, trunc) = run(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n",
+            Provider::OpenAi,
+        );
+        assert!(saw && trunc, "finish_reason=length must mark truncation");
+
+        // Anthropic: message_stop ends the message, but a max_tokens stop
+        // reason in message_delta means the body was cut short.
+        let (saw, trunc) = run(
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n",
+            Provider::Anthropic,
+        );
+        assert!(!saw && !trunc);
+        let (saw_stop, _) = run(
+            "data: {\"type\":\"message_stop\"}\n",
+            Provider::Anthropic,
+        );
+        assert!(saw_stop);
+        let (_, trunc) = run(
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n",
+            Provider::Anthropic,
+        );
+        assert!(trunc, "stop_reason=max_tokens must mark truncation");
+    }
 
     #[test]
     fn openai_null_error_field_is_not_an_error() {

@@ -46,6 +46,10 @@ export function useArticleActions(onError?: (msg: string) => void) {
   const refreshLists = () => {
     qc.invalidateQueries({ queryKey: ["counts"] });
     qc.invalidateQueries({ queryKey: ["feeds"] });
+    // Folder rows carry the backend-computed unread total (which sees the
+    // hidden ai_dedup sources) — a single read flips it just as much as the
+    // per-feed counts, so it must go stale here too.
+    qc.invalidateQueries({ queryKey: ["folders"] });
     // Smart views (Starred / Read Later / Unread) are each their own
     // ["articles", …] query. The optimistic `patch` above fixes articles
     // already in a list, but it can't add or remove rows — so a freshly

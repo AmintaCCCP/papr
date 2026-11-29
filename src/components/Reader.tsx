@@ -1,5 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import * as api from "../api";
@@ -7,6 +14,7 @@ import { LANGUAGES } from "../i18n";
 import { useUi } from "../store";
 import { usePlayer } from "../player";
 import { useTranslationJobs } from "../translation";
+import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
 import { renderMarkdown } from "../lib/markdown";
 import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
@@ -160,10 +168,17 @@ function inPageFragment(raw: string, sourceUrl: string | null): string | null {
 
 /** Build a click handler for links inside injected HTML (article body, AI
  *  summary). In-page anchor links (footnotes, tables of contents) scroll to
- *  their target within the reader; everything else opens in the external
- *  browser — a bare <a> click would otherwise navigate the Tauri webview away
- *  from the app entirely (or, for a fragment link, to a bogus `app://…#frag`). */
-function makeLinkClickHandler(sourceUrl: string | null) {
+ *  their target within the reader; internal citation links
+ *  (`papr://article/<id>`, emitted by AI-dedup merged bodies) hop to that
+ *  article inside the app via `onInternalArticle` when provided (the anchor
+ *  element rides along so `data-ai-position` can resolve stale citations);
+ *  everything else opens in the external browser — a bare <a> click would
+ *  otherwise navigate the Tauri webview away from the app entirely (or, for a
+ *  fragment link, to a bogus `app://…#frag`). */
+function makeLinkClickHandler(
+  sourceUrl: string | null,
+  onInternalArticle?: (targetId: number, link: HTMLAnchorElement) => void,
+) {
   return (e: React.MouseEvent) => {
     const link = (e.target as HTMLElement).closest("a");
     if (!link) return;
@@ -181,6 +196,15 @@ function makeLinkClickHandler(sourceUrl: string | null) {
         `[id="${CSS.escape(hash)}"], a[name="${CSS.escape(hash)}"]`,
       );
       target?.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+
+    // In-app citation hop (AI-dedup merged articles reference their source
+    // articles with `papr://article/<id>`). The sanitizer only ever lets
+    // through that exact shape, so a strict match here is safe.
+    const internal = /^papr:\/\/article\/(\d+)$/i.exec(raw.trim());
+    if (internal && onInternalArticle) {
+      onInternalArticle(Number(internal[1]), link);
       return;
     }
 
@@ -213,6 +237,9 @@ export default function Reader({ onToast }: Props) {
   const importanceOrder = useUi((s) => s.importanceOrder);
   const setImportanceOrder = useUi((s) => s.setImportanceOrder);
   const [importanceSorting, setImportanceSorting] = useState(false);
+  // In-app citation hops (a papr://article/… link inside a merged digest):
+  // when non-empty the reader shows the sticky back bar and Alt+← returns.
+  const readerBackStack = useUi((s) => s.readerBackStack);
 
   const [scrolled, setScrolled] = useState(false);
   // Which body to show when an extraction exists follows the default open
@@ -234,6 +261,10 @@ export default function Reader({ onToast }: Props) {
     // Set when the right-click landed on an article image, link, or over a text
     // selection, so the menu can offer targeted actions.
     imageUrl?: string;
+    // The image's data-source-url when it belongs to a merged digest — the
+    // original article's URL, which hotlink protection wants as the Referer
+    // when the image is saved (the digest itself has no page URL).
+    imageUrlReferer?: string;
     linkUrl?: string;
     selection?: string;
   } | null>(null);
@@ -398,9 +429,36 @@ export default function Reader({ onToast }: Props) {
     // the effect applies it). The auto-translate marker lives in
     // useAutoTranslateOnOpen and resets with its view state there.
     openModeAppliedRef.current = null;
-    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    // Scroll is NOT reset here — the layout effect below owns it in one place,
+    // so a "return to previous article" restore (booked as
+    // pendingRestoreScrollTop) can't be raced back to 0 after paint.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+
+  // Scroll management in one pre-paint pass: returning from a cited article
+  // restores the exact position booked in the store; any other article switch
+  // starts at the top. Both run in a useLayoutEffect (not useEffect) so the
+  // scroll position is committed before the first paint — a post-paint reset
+  // would visibly flash, and a restore would lose to any earlier reset.
+  const lastScrolledIdRef = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (!a || !scrollRef.current) return;
+    const pending = useUi.getState().pendingRestoreScrollTop;
+    if (pending && pending.articleId === a.id) {
+      scrollRef.current.scrollTop = pending.scrollTop;
+      useUi.getState().consumeRestoreScrollTop();
+      lastScrolledIdRef.current = a.id;
+      return;
+    }
+    if (lastScrolledIdRef.current !== a.id) {
+      scrollRef.current.scrollTop = 0;
+      lastScrolledIdRef.current = a.id;
+    }
+    // `readerView` is a dependency: returning to a cached digest from a source
+    // article's web view commits with the scroll container still unmounted
+    // (the view reset to "reader" happens in the passive effect above), so
+    // this effect must re-run once the container actually mounts.
+  }, [a?.id, readerView]);
 
   // Apply the effective open mode once the article (and the feed list) is
   // available — declared after the reset above so it wins the same commit.
@@ -516,7 +574,11 @@ export default function Reader({ onToast }: Props) {
       }
       img.dataset.paprRetried = "1";
       try {
-        const buf = await api.fetchImage(src, pageUrl);
+        // A merged digest's images carry the *original* article URL in
+        // data-source-url — hotlink protection checks that Referer, not the
+        // digest's (nonexistent) page URL.
+        const referer = img.getAttribute("data-source-url") || pageUrl;
+        const buf = await api.fetchImage(src, referer);
         if (!alive) return;
         img.dataset.paprSrc = src;
         img.src = imageDataUrl(src, buf);
@@ -651,7 +713,14 @@ export default function Reader({ onToast }: Props) {
   // / kuaishou, a login or captcha wall), so an extraction stored by an
   // earlier version must never win over the card, and the extract/toggle
   // controls are hidden below.
-  const isXPost = a?.sourceType != null && isParserSourceType(a.sourceType);
+  // A merged digest that lives on a parser feed (dedup run started in an
+  // X / 小红书 / 快手 view) is NOT a parser post: its source type describes the
+  // feed it was filed under, but the body is our synthesized long-form
+  // article and the standard title header must render.
+  const isXPost =
+    a?.sourceType != null &&
+    isParserSourceType(a.sourceType) &&
+    a.articleKind !== "ai_merged";
   // Whether a full-text extraction for the current article is still "in play":
   // in flight (auto or manual), or planned and not finished successfully.
   // While it is, the auto-translate and auto-summary effects hold off — their
@@ -702,6 +771,10 @@ export default function Reader({ onToast }: Props) {
       !autoSummarizeNow
     )
       return;
+    // A merged digest is already the distilled form of its sources — auto-
+    // summarizing the summary wastes a generation for no new information.
+    // The toolbar button still lets the user summarize it manually.
+    if (a.articleKind === "ai_merged") return;
     if (autoSummarizedRef.current === a.id) return;
     autoSummarizedRef.current = a.id;
     setAiOpen(true);
@@ -768,7 +841,10 @@ export default function Reader({ onToast }: Props) {
       imgs.map(async (img) => {
         const src = img.getAttribute("src") || "";
         try {
-          const buf = await api.fetchImage(src, a?.url);
+          // Same data-source-url Referer preference as the retry path below —
+          // merged-digest figures need the source article's page as Referer.
+          const referer = img.getAttribute("data-source-url") || a?.url;
+          const buf = await api.fetchImage(src, referer);
           if (!alive) return;
           img.dataset.paprSrc = src;
           img.setAttribute("src", imageDataUrl(src, buf));
@@ -849,7 +925,10 @@ export default function Reader({ onToast }: Props) {
   // so a feed left untouched still shows its original text, and reopening a
   // cached article doesn't re-spend an API call. The toolbar toggle still
   // lets the reader flip back to the original at any time.
-  const autoTranslateNow = autoTranslateFeed || ruleAutoTranslate;
+  // A merged digest is generated in the user's target language already —
+  // never auto-translate it again, even when its host feed opts in.
+  const autoTranslateNow =
+    a?.articleKind !== "ai_merged" && (autoTranslateFeed || ruleAutoTranslate);
   // Auto-translate on open (see useAutoTranslateOnOpen + decideAutoTranslate
   // for the full gating order and its tests): starts once the article is
   // ready — effective open mode known, this open's rule fetch settled,
@@ -920,9 +999,12 @@ export default function Reader({ onToast }: Props) {
   // the request's Referer can walk the same hotlink-protection fallbacks that
   // let these images render at all (see fetch_image), and the native save
   // dialog appears there too, so a large image never round-trips the webview.
-  const saveImage = async (url: string) => {
+  const saveImage = async (url: string, referer?: string) => {
     try {
-      const saved = await api.saveImage(url, a?.url);
+      // A merged digest's images save with the *original* article's URL as
+      // the Referer (captured from data-source-url at right-click time) —
+      // the digest's own page_url would never satisfy hotlink protection.
+      const saved = await api.saveImage(url, referer || a?.url);
       if (saved) toast.show(t("reader.imageSaved"));
     } catch {
       toast.error(t("reader.imageSaveFailed"));
@@ -941,10 +1023,75 @@ export default function Reader({ onToast }: Props) {
     }
   };
 
+  // Jump to an article cited by the one on screen (a `papr://article/<id>`
+  // link). Pushes the current reading position onto the reader back stack so
+  // the sticky back bar (and Alt+←) can return with scroll restored. The list
+  // keeps its filters — the hop deliberately never touches query/unreadOnly.
+  // The target id must be one of the digest's *still-live* sources: row ids
+  // are reusable, so a citation whose original was deleted (its provenance
+  // row now null) must not open whatever unrelated article reused the id —
+  // it falls back to the snapshot URL by citation position instead.
+  const handleInternalJump = useCallback(
+    (targetId: number, link?: HTMLAnchorElement) => {
+      if (!a || targetId === a.id) return;
+      if (a.articleKind === "ai_merged") {
+        const sources = a.mergedSources ?? [];
+        if (!sources.some((s) => s.articleId === targetId)) {
+          const position = Number(link?.getAttribute("data-ai-position") ?? 0);
+          const snapshot =
+            sources.find((s) => s.position === position)?.url ??
+            null;
+          if (snapshot) {
+            openUrl(snapshot).catch(() => {});
+          } else {
+            onToast(t("dedup.sourceUnavailable"));
+          }
+          return;
+        }
+      }
+      useUi.getState().jumpToCitedArticle(targetId, {
+        articleId: a.id,
+        title: a.title,
+        scrollTop: scrollRef.current?.scrollTop ?? 0,
+        isMergedDigest: a.articleKind === "ai_merged",
+      });
+    },
+    [a, onToast, t],
+  );
+
+  // Undo this merged digest from the reader: delete it and restore all of its
+  // source articles to unread, then open the first restored one. The guard
+  // keeps a double-click from firing two IPC deletes for the same id.
+  const [undoingMerge, setUndoingMerge] = useState(false);
+  const handleUndoMerge = useCallback(async () => {
+    if (!a || undoingMerge) return;
+    const digestId = a.id;
+    setUndoingMerge(true);
+    try {
+      const res = await api.dedupUndoMerge(digestId);
+      actions.refreshAfterBulk();
+      // The digest is gone: nothing in the dedup bar or the reader back
+      // stack may keep pointing at it.
+      useDedupJob.getState().mergedDigestRemoved(digestId);
+      useUi.getState().removeBackStackEntries([digestId]);
+      // Only auto-open the first restored source when the user is still on
+      // the digest this undo started from — a navigation made while the IPC
+      // call was in flight must not be overridden (nor lose its back stack).
+      if (useUi.getState().selectedArticleId === digestId) {
+        useUi.getState().openArticle(res.restoredArticleIds[0] ?? null);
+      }
+      onToast(t("dedup.undoneToast", { count: res.restoredArticleIds.length }));
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setUndoingMerge(false);
+    }
+  }, [a, undoingMerge, actions, onToast, t]);
+
   // Article-body clicks: an image opens the full-screen viewer (issue #87), with
   // the article's other images available for ← / → navigation; anything else
   // falls through to the link handler (in-page anchors, external links).
-  const linkClick = makeLinkClickHandler(a?.url ?? null);
+  const linkClick = makeLinkClickHandler(a?.url ?? null, handleInternalJump);
   const handleBodyClick = (e: React.MouseEvent) => {
     const img = (e.target as HTMLElement).closest("img") as HTMLImageElement | null;
     const root = bodyRef.current;
@@ -1035,6 +1182,33 @@ export default function Reader({ onToast }: Props) {
     }
   };
 
+  // The sticky back bar for in-app citation hops. Rendered in BOTH early
+  // branches and the main branch below, so even when a cited original has
+  // been cleaned up by retention (detail fetch fails) the user can still
+  // return to the merged digest they were reading.
+  const backBar =
+    readerBackStack.length > 0 ? (
+      <div className="reader-back-bar">
+        <button
+          type="button"
+          className="reader-back-btn"
+          onClick={() => useUi.getState().returnToPreviousArticle()}
+        >
+          <Icon name="arrow-left" size={13} />
+          <span className="reader-back-label">
+            {readerBackStack[readerBackStack.length - 1].isMergedDigest
+              ? t("dedup.backToMerged", {
+                  title: readerBackStack[readerBackStack.length - 1].title,
+                })
+              : t("dedup.backToPrevious", {
+                  title: readerBackStack[readerBackStack.length - 1].title,
+                })}
+          </span>
+          <kbd className="reader-back-kbd">Alt+←</kbd>
+        </button>
+      </div>
+    ) : null;
+
   if (id == null) {
     const kbd = {
       fontFamily: "var(--mono)",
@@ -1100,12 +1274,17 @@ export default function Reader({ onToast }: Props) {
     return (
       <div className="reader" role="main">
         {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
+        {backBar}
         {article.isError ? (
           <div className="empty" style={{ flex: 1 }}>
             <div className="glyph">
               <Icon name="alert" size={22} />
             </div>
-            <div>{t("reader.loadError")}</div>
+            <div>
+              {readerBackStack.length > 0
+                ? t("dedup.sourceUnavailable")
+                : t("reader.loadError")}
+            </div>
             <button
               className="empty-retry"
               onClick={() => article.refetch()}
@@ -1336,6 +1515,8 @@ export default function Reader({ onToast }: Props) {
         )}
       </div>
 
+      {backBar}
+
       {readerView === "web" && a.url ? (
         <div className="reader-webview">
           <div className="reader-webview-bar">
@@ -1392,29 +1573,42 @@ export default function Reader({ onToast }: Props) {
             // data-papr-src holds the real address when the image was
             // recovered through the backend and src is an inline data: URL.
             imageUrl: img?.dataset.paprSrc || img?.currentSrc || img?.getAttribute("src") || undefined,
+            // Merged-digest images carry the original article URL for the
+            // Referer walk (see saveImage); absent for ordinary articles.
+            imageUrlReferer: img?.getAttribute("data-source-url") || undefined,
             linkUrl,
             selection: selection || undefined,
           });
         }}
       >
         <article className="article reader-content" key={a.id}>
-          <button
-            type="button"
-            className="article-feed"
-            title={t("reader.viewAllFromFeed")}
-            onClick={() =>
-              useUi.getState().select({ kind: "feed", value: a.feedId }, a.feedTitle)
-            }
-          >
-            {isXPost ? (
-              <span className="src-badge" aria-hidden="true">
-                {parserGlyph}
-              </span>
-            ) : (
+          {a.sourceType === "ai_dedup" ? (
+            // The AI-dedup virtual source is hidden from the sidebar —
+            // rendering it as a clickable feed button would jump to an
+            // orphaned query, so it stays a plain label.
+            <span className="article-feed">
               <Icon name="rss" size={13} />
-            )}
-            {a.feedTitle}
-          </button>
+              {a.feedTitle}
+            </span>
+          ) : (
+            <button
+              type="button"
+              className="article-feed"
+              title={t("reader.viewAllFromFeed")}
+              onClick={() =>
+                useUi.getState().select({ kind: "feed", value: a.feedId }, a.feedTitle)
+              }
+            >
+              {isXPost ? (
+                <span className="src-badge" aria-hidden="true">
+                  {parserGlyph}
+                </span>
+              ) : (
+                <Icon name="rss" size={13} />
+              )}
+              {a.feedTitle}
+            </button>
+          )}
           {!isXPost && (
             <h1 className="article-title">{translatedTitle || a.title}</h1>
           )}
@@ -1456,6 +1650,23 @@ export default function Reader({ onToast }: Props) {
                   {tag.name}
                 </button>
               ))}
+            </div>
+          )}
+
+          {a.articleKind === "ai_merged" && (
+            <div className="reader-merged-banner">
+              <span>
+                <Icon name="layers" size={13} />{" "}
+                {t("dedup.mergedBanner", { count: a.mergedSources.length })}
+              </span>
+              <button
+                type="button"
+                className="reader-merged-undo"
+                disabled={undoingMerge}
+                onClick={handleUndoMerge}
+              >
+                {t("dedup.undoMerge")}
+              </button>
             </div>
           )}
 
@@ -1689,7 +1900,7 @@ export default function Reader({ onToast }: Props) {
                   {
                     icon: "arrow-down" as const,
                     label: t("reader.ctxSaveImage"),
-                    onClick: () => saveImage(ctxMenu.imageUrl!),
+                    onClick: () => saveImage(ctxMenu.imageUrl!, ctxMenu.imageUrlReferer),
                   },
                   {
                     icon: "copy" as const,

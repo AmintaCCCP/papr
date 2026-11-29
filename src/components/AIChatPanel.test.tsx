@@ -50,6 +50,8 @@ const h = vi.hoisted(() => {
       translatedTitle: null,
       enclosures: [],
       tags: [],
+      articleKind: "standard",
+      mergedSources: [],
     },
     aiGlobalChat: vi.fn(),
     aiChatAbort: vi.fn(async () => {}),

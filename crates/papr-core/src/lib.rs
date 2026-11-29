@@ -12,6 +12,7 @@
 #![recursion_limit = "512"]
 pub mod ai;
 pub mod db;
+pub mod dedup;
 pub mod error;
 pub mod extraction;
 pub mod folo;

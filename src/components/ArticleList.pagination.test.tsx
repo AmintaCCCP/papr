@@ -84,6 +84,8 @@ const makeArticle = (id: number): ArticleSummary => ({
   isRead: false,
   isStarred: false,
   readLater: false,
+  articleKind: "standard",
+  mergedSourceCount: 0,
 });
 // OFFSET paging: the page at offset o holds ids o+1 … o+PAGE.
 const pageFor = (offset: number) =>
