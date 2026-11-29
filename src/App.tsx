@@ -418,7 +418,14 @@ export default function App() {
     useUi.getState().select({ kind: "feed", value: feed.id }, feed.title);
   };
   const navigateArticle = (a: ArticleSummary) => {
-    useUi.getState().select({ kind: "feed", value: a.feedId }, a.feedTitle);
+    if (a.sourceType === "ai_dedup") {
+      // A merged digest in the global/folder virtual source must not become
+      // the list query — the source is hidden from the sidebar, so switching
+      // to it would render a list that can't be navigated back from.
+      useUi.getState().select({ kind: "all" }, t("smart.all"));
+    } else {
+      useUi.getState().select({ kind: "feed", value: a.feedId }, a.feedTitle);
+    }
     useUi.getState().openArticle(a.id);
   };
 
@@ -501,6 +508,25 @@ export default function App() {
         )
       )
         return;
+
+      // Alt+← returns along the reader's in-app citation back stack (the
+      // sticky back bar's keyboard twin). Guarded against the image lightbox
+      // too — the overlay selector above doesn't include `.lightbox`, and ←
+      // there navigates gallery images.
+      if (
+        e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        e.key === "ArrowLeft" &&
+        !document.querySelector(".lightbox")
+      ) {
+        if (useUi.getState().readerBackStack.length > 0) {
+          e.preventDefault();
+          useUi.getState().returnToPreviousArticle();
+          return;
+        }
+      }
 
       const st = useUi.getState();
 

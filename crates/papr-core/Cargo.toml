@@ -35,6 +35,11 @@ thiserror.workspace = true
 # `models::RuleCondition::compile`, shared with the SQL `regexp()` function).
 regex = "1"
 
+# AI dedup synthesis: deterministic Markdown -> HTML conversion before sanitization.
+# IMPORTANT: `features = ["html"]` is REQUIRED when `default-features = false` so
+# `pulldown_cmark::html::push_html` is compiled in.
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+
 # RSSHub route marketplace: engine archive install/extract/integrity.
 # tar+flate2 for .tar.gz, zip for .zip, sha2 for the optional checksum the
 # marketplace verifies a downloaded archive against. Small, maintained crates

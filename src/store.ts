@@ -144,6 +144,17 @@ export interface AiPendingPrompt {
   contexts: AiContextRef[];
 }
 
+/** One hop of the reader's in-app citation back stack: the article we left
+ *  (a merged digest or any other), its scroll position at the moment we
+ *  jumped to a cited article, and whether the UI should label the way back
+ *  as "back to merged article" instead of "back to previous". */
+export interface ReaderBackEntry {
+  articleId: number;
+  title: string;
+  scrollTop: number;
+  isMergedDigest: boolean;
+}
+
 /** The AI auto context for the active timeline (no article open) — the same
  *  mapping the composer derives for its own auto-context, kept in one place
  *  so a queued prompt's snapshot and a live send label a timeline identically. */
@@ -252,9 +263,32 @@ interface UiState {
    *  i.e. once the user has left the list that was being protected. A plain
    *  boolean: repeat events collapse into one backlog, nothing accumulates. */
   pendingListRefresh: boolean;
+  /** In-app citation hops (a `papr://article/<id>` link clicked inside a
+   *  merged digest). Each entry remembers where we came from so the reader's
+   *  sticky back bar (and Alt+←) can return with the scroll position intact.
+   *  Deliberately NOT a query/filter change: jumping to a cited article keeps
+   *  the list exactly as the user left it, even when the source is already
+   *  read and the list is in "unread only" mode. */
+  readerBackStack: ReaderBackEntry[];
+  /** Scroll position to restore when the article with `articleId` finishes
+   *  loading after a "back" hop. Consumed exactly once by the reader's
+   *  useLayoutEffect. */
+  pendingRestoreScrollTop: { articleId: number; scrollTop: number } | null;
 
   select: (query: ArticleQuery, label: string) => void;
   openArticle: (id: number | null) => void;
+  /** Jump to an article cited inside the currently-read one (`papr://article/…`
+   *  link), pushing the current position onto the reader back stack. Max
+   *  depth 10 — older hops fall off. Never touches `query` / `unreadOnly` /
+   *  `listAnchor`, so the list keeps its filters and scroll. */
+  jumpToCitedArticle: (targetId: number, from: ReaderBackEntry) => void;
+  /** Pop the reader back stack: return to the article we came from and book
+   *  its scroll position for restore. No-op when the stack is empty. */
+  returnToPreviousArticle: () => void;
+  /** Consume the booked scroll restore (the reader applies it once). */
+  consumeRestoreScrollTop: () => void;
+  /** Drop the whole back stack (also resets any pending scroll restore). */
+  clearReaderBackStack: () => void;
   toggleUnreadOnly: () => void;
   toggleSort: () => void;
   setListAnchor: (offset: number) => void;
@@ -421,25 +455,57 @@ export const useUi = create<UiState>((set, get) => ({
   modalOpen: false,
   menuOpen: false,
   pendingListRefresh: false,
+  readerBackStack: [],
+  pendingRestoreScrollTop: null,
 
   select: (query, label) => {
     // Remember the selection so the "open on startup: last view" preference
     // can restore it next launch.
     ls.set("lastView", JSON.stringify({ query, label }));
     // Reset the paging anchor: a new selection always opens at the newest page.
+    // The citation back stack belongs to the previous article context — a
+    // sidebar selection leaves it behind too, so no stale back bar survives.
     set({
       query,
       queryLabel: label,
       selectedArticleId: null,
       listAnchor: 0,
       briefingOpen: false,
+      readerBackStack: [],
+      pendingRestoreScrollTop: null,
     });
   },
   openArticle: (id) =>
     set((s) => ({
       selectedArticleId: id,
       briefingOpen: id != null ? false : s.briefingOpen,
+      // A plain article open (list click, J/K, search) is not a citation hop —
+      // drop any back stack so the reader never shows a back bar for it.
+      readerBackStack: [],
+      pendingRestoreScrollTop: null,
     })),
+  jumpToCitedArticle: (targetId, from) =>
+    set((s) => ({
+      readerBackStack: [...s.readerBackStack.slice(-9), from],
+      selectedArticleId: targetId,
+      briefingOpen: false,
+      pendingRestoreScrollTop: null,
+    })),
+  returnToPreviousArticle: () => {
+    const s = get();
+    if (s.readerBackStack.length === 0) return;
+    const nextStack = s.readerBackStack.slice(0, -1);
+    const top = s.readerBackStack[s.readerBackStack.length - 1];
+    set({
+      readerBackStack: nextStack,
+      selectedArticleId: top.articleId,
+      briefingOpen: false,
+      pendingRestoreScrollTop: { articleId: top.articleId, scrollTop: top.scrollTop },
+    });
+  },
+  consumeRestoreScrollTop: () => set({ pendingRestoreScrollTop: null }),
+  clearReaderBackStack: () =>
+    set({ readerBackStack: [], pendingRestoreScrollTop: null }),
   // Toggling a filter/sort rebuilds the list, so re-anchor to the newest page.
   toggleUnreadOnly: () => set((s) => ({ unreadOnly: !s.unreadOnly, listAnchor: 0 })),
   toggleSort: () => set((s) => ({ sortOldest: !s.sortOldest, listAnchor: 0 })),

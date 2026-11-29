@@ -54,6 +54,12 @@ pub const TRANSLATE_MAX_TOKENS: u32 = 4096;
 /// stay conversational.
 pub const CHAT_MAX_TOKENS: u32 = 2048;
 
+/// Output token cap for Stage 1 AI dedup clustering (compact JSON).
+pub const DEDUP_CLUSTER_MAX_TOKENS: u32 = 2048;
+
+/// Output token cap for Stage 2 AI dedup long-form synthesis.
+pub const DEDUP_MERGE_MAX_TOKENS: u32 = 4096;
+
 /// Input character budget for one translation batch, used by
 /// `translate::chunk_blocks`. Chosen alongside [`TRANSLATE_MAX_TOKENS`] so the
 /// translated output of a full batch stays under the output cap.
@@ -190,6 +196,12 @@ enum Provider {
 }
 
 /// Resolved AI configuration read from the settings table.
+///
+/// `Clone` (deliberately NOT `Debug` — it carries the API key, which must
+/// never leak into a log line): the AI-dedup Stage 2 clones it into each
+/// concurrent `JoinSet` task (`Arc<AiConfig>` shares it without cloning the
+/// key itself, but a cheap `Clone` keeps callers flexible).
+#[derive(Clone)]
 pub struct AiConfig {
     provider: Provider,
     api_key: String,
@@ -866,6 +878,20 @@ pub async fn complete_chat(
         stream_anthropic(client, cfg, system, user, &mut discard, max_tokens).await
     }?;
     Ok(outcome.text)
+}
+
+/// Run a completion to the end with wakeable cancellation support.
+/// Returns `ChatOutcome` so callers can verify `outcome.completed`.
+pub async fn complete_chat_cancellable(
+    client: &Client,
+    cfg: &AiConfig,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    cancel: Option<&CancelSignal>,
+) -> AppResult<ChatOutcome> {
+    let mut sink = |_: &str| !cancel.is_some_and(CancelSignal::is_cancelled);
+    stream_chat_cancellable(client, cfg, system, user, &mut sink, max_tokens, cancel).await
 }
 
 /// How long a connection test waits before giving up: long enough for a cold

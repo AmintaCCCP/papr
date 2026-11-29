@@ -9,9 +9,9 @@ export type IconName =
   | "bookmark-fill" | "clock" | "tag" | "folder" | "rss" | "search"
   | "plus" | "check" | "check-all" | "sort" | "sparkle" | "sparkle-fill"
   | "open" | "share" | "send" | "more" | "refresh" | "settings" | "chevron-down"
-  | "chevron-right" | "globe" | "focus" | "arrow-down" | "arrow-up"
+  | "chevron-right" | "globe" | "focus" | "arrow-down" | "arrow-up" | "arrow-left"
   | "eye" | "eye-off" | "trash" | "mute" | "pin" | "x" | "command"
-  | "copy" | "list" | "grid" | "text" | "alert" | "papr"
+  | "copy" | "list" | "grid" | "text" | "alert" | "papr" | "layers"
   | "play" | "pause" | "skip-back" | "skip-fwd" | "headphones"
   // integrations
   | "box" | "book" | "book-open" | "doc" | "info" | "flask" | "gem"
@@ -116,6 +116,21 @@ export default function Icon({
       return <svg {...p}><path d="M12 5v14M19 12l-7 7-7-7" /></svg>;
     case "arrow-up":
       return <svg {...p}><path d="M12 19V5M5 12l7-7 7 7" /></svg>;
+    case "arrow-left":
+      return (
+        <svg {...p}>
+          <path d="M19 12H5" />
+          <path d="m12 19-7-7 7-7" />
+        </svg>
+      );
+    case "layers":
+      return (
+        <svg {...p}>
+          <path d="m12 2 9 4.5-9 4.5-9-4.5L12 2z" />
+          <path d="m3 12 9 4.5 9-4.5" />
+          <path d="m3 17.5 9 4.5 9-4.5" />
+        </svg>
+      );
     case "eye":
       return <svg {...p}><path d="M2.5 12a10 10 0 0 1 19 0 10 10 0 0 1-19 0z" /><circle cx="12" cy="12" r="3" /></svg>;
     case "eye-off":

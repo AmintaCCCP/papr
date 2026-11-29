@@ -16,7 +16,10 @@ export type SourceType =
   /** A Kuaishou creator profile served by the built-in Kuaishou parser. */
   | "kuaishou"
   /** An RSSHub route executed by the bundled local engine. */
-  | "rsshub";
+  | "rsshub"
+  /** The hidden per-folder / global virtual source that holds AI-deduplicated
+   *  merged articles (never listed in the sidebar or refreshed). */
+  | "ai_dedup";
 
 /** ── RSSHub route marketplace (mirrors rsshub::catalog + db) ──────────
  *  The wire shape of the bundled catalog snapshot: one entry per namespace,
@@ -170,6 +173,11 @@ export interface Folder {
   id: number;
   name: string;
   position: number;
+  /** Computed by `list_folders` in SQL across every feed in the folder —
+   *  including the hidden `ai_dedup` virtual sources, whose unread merged
+   *  articles would otherwise vanish from the sidebar badge. Optional for
+   *  backward compatibility with cached fixtures. */
+  unreadCount?: number;
 }
 
 export interface Feed {
@@ -325,6 +333,23 @@ export interface ArticleSummary {
   isRead: boolean;
   isStarred: boolean;
   readLater: boolean;
+  /** `"standard"` (ingested) or `"ai_merged"` (AI dedup synthesis). */
+  articleKind: "standard" | "ai_merged";
+  /** Number of source articles merged into this item (0 for standard ones). */
+  mergedSourceCount: number;
+}
+
+/** One original article merged into an AI-deduplicated digest (mirrors
+ *  models::MergedSourceRef). `articleId` is null when the original was later
+ *  deleted or unsubscribed — the snapshot fields still render, and the
+ *  `url` fallback opens it externally. */
+export interface MergedSourceRef {
+  position: number;
+  articleId: number | null;
+  title: string;
+  feedTitle: string;
+  url: string | null;
+  publishedAt: string | null;
 }
 
 export interface ArticleDetail {
@@ -352,6 +377,10 @@ export interface ArticleDetail {
   translatedTitle: string | null;
   enclosures: Enclosure[];
   tags: Tag[];
+  /** `"standard"` or `"ai_merged"`. */
+  articleKind: "standard" | "ai_merged";
+  /** Non-empty when `articleKind === "ai_merged"`. */
+  mergedSources: MergedSourceRef[];
 }
 
 export interface SmartCounts {
@@ -448,3 +477,41 @@ export type RefreshProgress =
       data: { feedId: number; newArticles: number; error: string | null };
     }
   | { event: "finished"; data: { newArticles: number } };
+
+/** Live progress events streamed from `ai_dedup_articles` over an IPC Channel
+ *  (mirrors models::DedupEvent — `tag = "type"`, `content = "data"`, camelCase
+ *  field names). `index` is strictly 1-based (`1..=total`). */
+export type DedupEvent =
+  | { type: "scanning"; data: { runId: string; candidateCount: number } }
+  | { type: "clustersFound"; data: { runId: string; clusterCount: number; totalSources: number } }
+  | { type: "clusterStarted"; data: { runId: string; index: number; total: number; topic: string } }
+  | {
+      type: "clusterMerged";
+      data: {
+        runId: string;
+        index: number;
+        total: number;
+        mergedArticleId: number;
+        title: string;
+        sourceArticleIds: number[];
+      };
+    }
+  | { type: "clusterFailed"; data: { runId: string; index: number; total: number; topic: string; error: string } }
+  | {
+      type: "done";
+      data: {
+        runId: string;
+        candidateCount: number;
+        mergedCount: number;
+        sourceCount: number;
+        failedCount: number;
+        cancelled: boolean;
+        firstMergedArticleId: number | null;
+      };
+    };
+
+/** Result of the undo commands (mirrors models::UndoDedupResult). */
+export interface UndoDedupResult {
+  removedMergedCount: number;
+  restoredArticleIds: number[];
+}

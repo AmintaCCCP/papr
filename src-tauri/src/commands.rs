@@ -3,6 +3,7 @@
 
 use crate::ai::{self, AiConfig, AiEvent};
 use crate::db::{self};
+use crate::dedup;
 use crate::error::{AppError, AppResult};
 use crate::extraction;
 use crate::ingestion::discovery::{self, DiscoveryResult};
@@ -22,6 +23,7 @@ use crate::translate;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
 use url::Url;
@@ -1486,7 +1488,15 @@ pub(crate) async fn extract_fulltext_with_state(
     }
     let url = {
         let conn = state.read().await;
-        db::get_article(&conn, article_id)?
+        let detail = db::get_article(&conn, article_id)?;
+        // An AI-merged digest has no source page: its `url` is NULL by
+        // construction and its body is already the complete merged text.
+        // Refuse extraction like any url-less article — the `noArticleUrl`
+        // code is localised in all three UI languages.
+        if detail.article_kind == "ai_merged" || detail.source_type == "ai_dedup" {
+            return Err(AppError::code("noArticleUrl"));
+        }
+        detail
             .url
             .ok_or_else(|| AppError::code("noArticleUrl"))?
     };
@@ -3355,6 +3365,406 @@ pub async fn ai_generate_briefing(
         };
         let _ = on_token.send(AiEvent::Done);
         Ok(saved)
+    }
+    .await;
+    state.finish_ai_run(&run_id, &cancel);
+    res
+}
+
+/// Undo one AI merge: delete the digest, restore its originals to unread
+/// (queued for FreshRSS when linked), and report what was restored so the
+/// caller can reselect an original.
+#[tauri::command]
+pub async fn dedup_undo_merge(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    merged_article_id: i64,
+) -> AppResult<UndoDedupResult> {
+    let result = {
+        let conn = state.db.lock().await;
+        db::undo_dedup_merge(&conn, merged_article_id)?
+    };
+    let _ = app.emit("feeds-updated", 0);
+    refresh_unread_surfaces(&app).await;
+    Ok(result)
+}
+
+/// Undo a whole dedup run: delete every digest the run produced and restore
+/// all of their originals to unread.
+#[tauri::command]
+pub async fn dedup_undo_run(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+) -> AppResult<UndoDedupResult> {
+    let result = {
+        let conn = state.db.lock().await;
+        db::undo_dedup_run(&conn, &run_id)?
+    };
+    let _ = app.emit("feeds-updated", 0);
+    refresh_unread_surfaces(&app).await;
+    Ok(result)
+}
+
+// ─────────────────────────── AI dedup & merge ───────────────────────────
+
+/// Releases the single-flight dedup lock on drop — whether the command
+/// returns normally, errors early, is cancelled, or panics mid-run.
+struct DedupRunGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DedupRunGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What one Stage 2 task reports back on success, folded into the run totals.
+struct MergedClusterOutcome {
+    merged_article_id: i64,
+    title: String,
+    source_article_ids: Vec<i64>,
+}
+
+/// Merge similar unread articles in the current view into AI-synthesised
+/// long-form digests, streaming live progress over `on_event`:
+///
+/// Stage 0 (Rust): collect the newest `window_hours` (default 72, clamped
+/// 12..=168) unread *standard* articles, capped at 100. Stage 1 (LLM):
+/// strictly-same-event clustering from titles/leads only. Stage 2 (LLM,
+/// 2 concurrent): per-cluster lossless synthesis, committed per cluster in an
+/// atomic transaction — a cancelled or failed run keeps every cluster already
+/// landed, and untouched originals stay unread.
+///
+/// Single-flight via `AppState.dedup_running` (RAII-released); cancellable via
+/// `ai_chat_abort(run_id)`; `Starred`/`ReadLater` scopes are refused outright.
+#[tauri::command]
+pub async fn ai_dedup_articles(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+    query: ArticleQuery,
+    window_hours: Option<i64>,
+    on_event: Channel<DedupEvent>,
+) -> AppResult<()> {
+    // Saved / read-later views are user curation, never dedup fodder.
+    if matches!(query, ArticleQuery::Starred | ArticleQuery::ReadLater) {
+        return Err(AppError::code("dedupUnsupportedScope"));
+    }
+    if state
+        .dedup_running
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return Err(AppError::code("dedupAlreadyRunning"));
+    }
+    let _dedup_guard = DedupRunGuard(Arc::clone(&state.dedup_running));
+    let cancel = state.register_ai_run(&run_id, None);
+    let res: AppResult<()> = async {
+        let window_hours = window_hours
+            .unwrap_or(dedup::DEFAULT_WINDOW_HOURS)
+            .clamp(12, 168);
+
+        // One read-lock block for config, language labels and the candidates.
+        let (cfg, target_lang, references_heading, virtual_feed_title, candidates) = {
+            let conn = state.read().await;
+            let cfg = Arc::new(load_ai_config(&conn)?);
+            let ui_language = db::get_setting(&conn, "language")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty());
+            let target_lang = dedup::resolve_target_language(
+                db::get_setting(&conn, "list_translate_mode")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                db::get_setting(&conn, "translate_target_lang")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                ui_language.as_deref(),
+            );
+            let (references_heading, virtual_feed_title) = match ui_language.as_deref() {
+                Some("zh") => ("引用原文", "AI 合并"),
+                Some("ja") => ("引用元の記事", "AI 統合"),
+                _ => ("Sources", "AI Merged"),
+            };
+            let candidates = db::list_dedup_candidates(
+                &conn,
+                &query,
+                window_hours,
+                dedup::MAX_CANDIDATES,
+            )?;
+            (
+                cfg,
+                target_lang,
+                references_heading,
+                virtual_feed_title,
+                candidates,
+            )
+        };
+        let candidate_count = candidates.len();
+        let _ = on_event.send(DedupEvent::Scanning {
+            run_id: run_id.clone(),
+            candidate_count,
+        });
+        if candidate_count < 2 {
+            // Nothing to compare — zero tokens spent, zero writes.
+            let _ = on_event.send(DedupEvent::Done {
+                run_id: run_id.clone(),
+                candidate_count,
+                merged_count: 0,
+                source_count: 0,
+                failed_count: 0,
+                cancelled: false,
+                first_merged_article_id: None,
+            });
+            return Ok(());
+        }
+
+        let (scope_kind, scope_id): (&str, Option<i64>) = match &query {
+            ArticleQuery::All => ("all", None),
+            ArticleQuery::Unread => ("unread", None),
+            ArticleQuery::Feed(id) => ("feed", Some(*id)),
+            ArticleQuery::Folder(id) => ("folder", Some(*id)),
+            ArticleQuery::Tag(id) => ("tag", Some(*id)),
+            // Refused above; unreachable.
+            ArticleQuery::Starred | ArticleQuery::ReadLater => ("starred", None),
+        };
+        {
+            let conn = state.db.lock().await;
+            db::create_dedup_run(
+                &conn,
+                &run_id,
+                scope_kind,
+                scope_id,
+                window_hours,
+                candidate_count,
+            )?;
+        }
+
+        // Stage 1: compact same-event clustering.
+        let http = state.http();
+        let stage1_outcome = ai::complete_chat_cancellable(
+            &http,
+            &cfg,
+            dedup::STAGE1_SYSTEM_PROMPT,
+            &dedup::build_stage1_user_prompt(&candidates),
+            ai::DEDUP_CLUSTER_MAX_TOKENS,
+            Some(cancel.as_ref()),
+        )
+        .await?;
+        // A cancelled or truncated stream must never reach the strict parser —
+        // otherwise the user sees a bogus parse error for their own cancel.
+        if cancel.is_cancelled() || !stage1_outcome.completed {
+            {
+                let conn = state.db.lock().await;
+                let _ = db::finish_dedup_run(&conn, &run_id, "cancelled", 0, 0);
+            }
+            let _ = on_event.send(DedupEvent::Done {
+                run_id: run_id.clone(),
+                candidate_count,
+                merged_count: 0,
+                source_count: 0,
+                failed_count: 0,
+                cancelled: true,
+                first_merged_article_id: None,
+            });
+            return Ok(());
+        }
+        let valid_ids: HashSet<i64> = candidates.iter().map(|c| c.id).collect();
+        let clusters = dedup::parse_and_validate_clusters(&stage1_outcome.text, &valid_ids)?;
+        let total = clusters.len();
+        let total_sources: usize = clusters.iter().map(|c| c.article_ids.len()).sum();
+        let _ = on_event.send(DedupEvent::ClustersFound {
+            run_id: run_id.clone(),
+            cluster_count: total,
+            total_sources,
+        });
+        if total == 0 {
+            {
+                let conn = state.db.lock().await;
+                db::finish_dedup_run(&conn, &run_id, "completed", 0, 0)?;
+            }
+            let _ = on_event.send(DedupEvent::Done {
+                run_id: run_id.clone(),
+                candidate_count,
+                merged_count: 0,
+                source_count: 0,
+                failed_count: 0,
+                cancelled: false,
+                first_merged_article_id: None,
+            });
+            return Ok(());
+        }
+
+        // Stage 2: concurrent per-cluster synthesis + atomic commits. `State`
+        // is not `'static` and must never enter `JoinSet::spawn` — tasks reach
+        // the writer lock through `app.state::<AppState>()` instead.
+        let sem = Arc::new(tokio::sync::Semaphore::new(dedup::STAGE2_CONCURRENCY));
+        let mut tasks = tokio::task::JoinSet::new();
+        for (idx, cluster) in clusters.into_iter().enumerate() {
+            let index = idx + 1; // 1-based: `{{current}}/{{total}}` in the UI.
+            let app_task = app.clone();
+            let on_event_task = on_event.clone();
+            let http_task = http.clone();
+            let cfg_task = Arc::clone(&cfg);
+            let cancel_task = Arc::clone(&cancel);
+            let sem_task = Arc::clone(&sem);
+            let run_id_task = run_id.clone();
+            let query_task = query.clone();
+            let total_task = total;
+            let heading_task = references_heading;
+            let lang_task = target_lang;
+            let feed_title_task = virtual_feed_title;
+            let sources_task: Vec<db::DedupCandidateRow> = cluster
+                .article_ids
+                .iter()
+                .filter_map(|id| candidates.iter().find(|c| c.id == *id))
+                .cloned()
+                .collect();
+            let topic = dedup::cluster_topic(&cluster, &sources_task);
+            tasks.spawn(async move {
+                let result: AppResult<Option<MergedClusterOutcome>> = async {
+                    let _permit = sem_task
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| AppError::other(e.to_string()))?;
+                    if cancel_task.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let _ = on_event_task.send(DedupEvent::ClusterStarted {
+                        run_id: run_id_task.clone(),
+                        index,
+                        total: total_task,
+                        topic: topic.clone(),
+                    });
+                    let images = dedup::extract_cluster_images(&sources_task);
+                    let outcome = ai::complete_chat_cancellable(
+                        &http_task,
+                        &cfg_task,
+                        &dedup::build_stage2_system_prompt(lang_task),
+                        &dedup::build_stage2_user_prompt(&cluster, &sources_task, &images),
+                        ai::DEDUP_MERGE_MAX_TOKENS,
+                        Some(cancel_task.as_ref()),
+                    )
+                    .await?;
+                    // Same rule as Stage 1: no truncated stream is ever
+                    // assembled or committed.
+                    if cancel_task.is_cancelled() || !outcome.completed {
+                        return Ok(None);
+                    }
+                    let merged = dedup::assemble_merged_html(
+                        &outcome.text,
+                        &cluster,
+                        &sources_task,
+                        &images,
+                        heading_task,
+                    );
+                    // Commit atomically; the writer lock is held only for this.
+                    let state_task = app_task.state::<AppState>();
+                    let conn = state_task.db.lock().await;
+                    let merged_article_id = db::commit_dedup_cluster(
+                        &conn,
+                        &db::CommitDedupCluster {
+                            run_id: run_id_task.clone(),
+                            cluster_index: index,
+                            query: query_task,
+                            title: merged.title.clone(),
+                            reason: cluster.reason.clone(),
+                            published_at: merged.published_at.clone(),
+                            content_html: merged.html.clone(),
+                            summary: None,
+                            body_text: merged.body_text.clone(),
+                            image_url: merged.cover_image_url.clone(),
+                            virtual_feed_title: feed_title_task.to_string(),
+                            sources: sources_task.clone(),
+                        },
+                    )?;
+                    drop(conn);
+                    Ok(Some(MergedClusterOutcome {
+                        merged_article_id,
+                        title: merged.title,
+                        source_article_ids: cluster.article_ids.clone(),
+                    }))
+                }
+                .await;
+                match result {
+                    Ok(Some(merged)) => {
+                        // The new digest exists: refresh list queries and the
+                        // unread surfaces immediately so it streams into view.
+                        let MergedClusterOutcome {
+                            merged_article_id,
+                            title,
+                            source_article_ids,
+                        } = &merged;
+                        let _ = app_task.emit("feeds-updated", 0);
+                        refresh_unread_surfaces(&app_task).await;
+                        let _ = on_event_task.send(DedupEvent::ClusterMerged {
+                            run_id: run_id_task.clone(),
+                            index,
+                            total: total_task,
+                            merged_article_id: *merged_article_id,
+                            title: title.clone(),
+                            source_article_ids: source_article_ids.clone(),
+                        });
+                        Some(merged)
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        // One bad cluster never interrupts the others.
+                        let _ = on_event_task.send(DedupEvent::ClusterFailed {
+                            run_id: run_id_task.clone(),
+                            index,
+                            total: total_task,
+                            topic,
+                            error: e.to_string(),
+                        });
+                        None
+                    }
+                }
+            });
+        }
+
+        let mut merged_count = 0usize;
+        let mut source_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut first_merged_article_id: Option<i64> = None;
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(Some(merged)) => {
+                    merged_count += 1;
+                    source_count += merged.source_article_ids.len();
+                    if first_merged_article_id.is_none() {
+                        first_merged_article_id = Some(merged.merged_article_id);
+                    }
+                }
+                Ok(None) => {}
+                // A panicked task is a failed cluster like any other.
+                Err(_) => failed_count += 1,
+            }
+        }
+
+        let finished = cancel.is_cancelled();
+        let status = if finished { "cancelled" } else { "completed" };
+        {
+            let conn = state.db.lock().await;
+            db::finish_dedup_run(&conn, &run_id, status, merged_count, source_count)?;
+        }
+        let _ = on_event.send(DedupEvent::Done {
+            run_id: run_id.clone(),
+            candidate_count,
+            merged_count,
+            source_count,
+            failed_count,
+            cancelled: finished,
+            first_merged_article_id,
+        });
+        Ok(())
     }
     .await;
     state.finish_ai_run(&run_id, &cancel);

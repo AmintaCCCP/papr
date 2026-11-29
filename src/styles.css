@@ -4239,3 +4239,214 @@ button { font-family: inherit; }
 }
 .hl-export-menu .ctx-item:disabled,
 .send-to-menu .ctx-item:disabled { opacity: 0.5; cursor: default; }
+
+/* ── AI Dedup: list header button & narrow-pane truncation ── */
+.list-title {
+  align-items: center;
+}
+.list-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.list-title-meta {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.list-dedup-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.list-dedup-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+  border-color: var(--hair-strong);
+}
+.list-dedup-btn.running {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+.list-dedup-btn:disabled {
+  cursor: default;
+  opacity: 0.85;
+}
+
+/* ── AI Dedup: inline status strip below list-meta ── */
+.list-dedup-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.list-dedup-bar-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.list-dedup-bar-action {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--hair);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 11px;
+  cursor: pointer;
+}
+.list-dedup-bar-action:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+/* ── AI Dedup: list badge & reader merged banner ── */
+.ai-merged-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.reader-back-bar {
+  display: flex;
+  align-items: center;
+  padding: 6px 18px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--panel);
+}
+.reader-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.reader-back-btn:hover {
+  background: var(--hover);
+  color: var(--accent-ink);
+}
+.reader-back-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reader-back-kbd {
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  padding: 1px 4px;
+  border: 1px solid var(--hair);
+  border-radius: 3px;
+}
+.reader-merged-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 20px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+.reader-merged-undo {
+  padding: 3px 9px;
+  border-radius: 4px;
+  border: 1px solid var(--hair);
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+.reader-merged-undo:hover {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+/* ── AI Dedup: body figures, inline citations & bottom sources ── */
+.article-body .ai-dedup-figure {
+  margin: 1.4em 0;
+}
+.article-body .ai-dedup-figcaption {
+  margin-top: 6px;
+  font-size: 0.84em;
+  color: var(--muted);
+  text-align: center;
+}
+.article-body .ai-cite a {
+  text-decoration: none;
+  color: var(--accent-ink);
+  font-family: var(--mono);
+  font-size: 0.78em;
+  padding: 0 2px;
+}
+.article-body .ai-cite a:hover {
+  text-decoration: underline;
+}
+.article-body .ai-dedup-sources {
+  margin-top: 2.2em;
+  padding-top: 1.2em;
+  border-top: 1px solid var(--hair);
+}
+.article-body .ai-dedup-sources-title {
+  font-size: 0.95em;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  margin: 0 0 0.75em;
+}
+.article-body .ai-dedup-sources-list {
+  margin: 0;
+  padding-left: 1.4em;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.article-body .ai-dedup-source-link {
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--hair-strong);
+  text-underline-offset: 3px;
+}
+.article-body .ai-dedup-source-link:hover {
+  color: var(--accent-ink);
+  text-decoration-color: var(--accent);
+}
+.article-body .ai-dedup-source-meta {
+  display: block;
+  font-size: 0.82em;
+  color: var(--muted);
+  margin-top: 2px;
+}
