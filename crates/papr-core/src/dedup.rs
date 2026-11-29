@@ -1184,6 +1184,7 @@ mod tests {
             id,
             guid: format!("guid-{id}"),
             feed_id: id,
+            feed_url: format!("https://example.com/feed-{id}.xml"),
             folder_id: None,
             feed_title: format!("Feed {id}"),
             title: title.to_string(),

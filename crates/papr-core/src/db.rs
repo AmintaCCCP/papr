@@ -4270,11 +4270,14 @@ pub fn tool_search_highlights(
 pub struct DedupCandidateRow {
     pub id: i64,
     /// The article's `guid` at scan time. [`commit_dedup_cluster`] pairs row
-    /// id + guid as the source's identity: SQLite row ids are not
-    /// `AUTOINCREMENT`, so a deleted article's id can be reused by an
-    /// unrelated import — id alone must never pass the commit-time check.
+    /// id + (feed_id, guid) + the feed's URL as the source's identity: SQLite
+    /// row ids are not `AUTOINCREMENT` and feed ids are recycled too, so no
+    /// single id must ever pass the commit-time check alone.
     pub guid: String,
     pub feed_id: i64,
+    /// The feed's `feed_url` at scan time — a recycled `feeds.id` carrying a
+    /// different URL means the source feed itself was replaced mid-run.
+    pub feed_url: String,
     pub folder_id: Option<i64>,
     pub feed_title: String,
     pub title: String,
@@ -4305,7 +4308,7 @@ pub fn list_dedup_candidates(
     let (where_clauses, binds) = article_filter(query, true);
     let modifier = format!("-{window_hours} hours");
     let sql = format!(
-        "SELECT a.id, a.guid, a.feed_id, f.folder_id, f.title, a.title, a.url,
+        "SELECT a.id, a.guid, a.feed_id, f.feed_url, f.folder_id, f.title, a.title, a.url,
                 a.published_at,
                 datetime(COALESCE(a.published_at, a.fetched_at)) AS effective_date,
                 a.content_html, a.extracted_html, a.summary, a.body_text, a.image_url
@@ -4327,17 +4330,18 @@ pub fn list_dedup_candidates(
                 id: r.get(0)?,
                 guid: r.get(1)?,
                 feed_id: r.get(2)?,
-                folder_id: r.get(3)?,
-                feed_title: r.get(4)?,
-                title: r.get(5)?,
-                url: r.get(6)?,
-                published_at: r.get(7)?,
-                effective_date: r.get(8)?,
-                content_html: r.get(9)?,
-                extracted_html: r.get(10)?,
-                summary: r.get(11)?,
-                body_text: r.get(12)?,
-                image_url: r.get(13)?,
+                feed_url: r.get(3)?,
+                folder_id: r.get(4)?,
+                feed_title: r.get(5)?,
+                title: r.get(6)?,
+                url: r.get(7)?,
+                published_at: r.get(8)?,
+                effective_date: r.get(9)?,
+                content_html: r.get(10)?,
+                extracted_html: r.get(11)?,
+                summary: r.get(12)?,
+                body_text: r.get(13)?,
+                image_url: r.get(14)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -4483,21 +4487,25 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
     }
 
     // 0b. Every source must still be the exact article that was clustered —
-    //     row id + (feed_id, guid), the RSS-level item identity — and still
-    //     unread. Row ids are not AUTOINCREMENT: a deleted article's id can
-    //     be reused, and guids are only unique per feed, so id + guid alone
-    //     could pass for a different feed's article sitting on a recycled
-    //     row. A drifted row, or a manual read during synthesis, skips the
-    //     cluster instead of folding wrong / user-touched articles into the
-    //     merge (which would let undo trample the user's own read state).
+    //     row id + (feed_id, guid) + the feed's URL, all snapshot at scan
+    //     time — and still unread. Row ids are not AUTOINCREMENT, guids are
+    //     only unique per feed, and `feeds.id` is recycled as well: a feed
+    //     deleted and replaced mid-run can hand its numeric id to an
+    //     unrelated source, so the feed URL is pinned too. A drifted row, a
+    //     replaced feed, or a manual read during synthesis skips the cluster
+    //     instead of folding wrong / user-touched articles into the merge
+    //     (which would let undo trample the user's own read state).
     {
         let mut stmt = tx.prepare(
-            "SELECT COUNT(*) FROM articles
-             WHERE id = ?1 AND feed_id = ?2 AND guid = ?3
-               AND is_read = 0 AND article_kind = 'standard'",
+            "SELECT COUNT(*) FROM articles a JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id = ?1 AND a.feed_id = ?2 AND a.guid = ?3 AND f.feed_url = ?4
+               AND a.is_read = 0 AND a.article_kind = 'standard'",
         )?;
         for src in &params.sources {
-            let n: i64 = stmt.query_row(params![src.id, src.feed_id, src.guid], |r| r.get(0))?;
+            let n: i64 =
+                stmt.query_row(params![src.id, src.feed_id, src.guid, src.feed_url], |r| {
+                    r.get(0)
+                })?;
             if n != 1 {
                 return Err(AppError::code("dedupSourceNotUnread"));
             }
@@ -7835,10 +7843,12 @@ mod tests {
 
     #[test]
     fn dedup_commit_skips_when_source_identity_drifted_across_feeds() {
-        // Guids are unique per (feed, guid), not globally, and row ids are
-        // recycled: a deleted original's id can be taken over by a *different
-        // feed's* article carrying the same guid. `id + guid` alone would pass
-        // for the impostor — the commit check must also pin the feed.
+        // Every id in the schema is recycled (articles rows, feeds rows), and
+        // guids are unique per (feed, guid) only — so the commit check pins
+        // the whole scan-time identity: row id + feed_id + guid + feed_url.
+        // Each scenario below isolates one drift axis while the other
+        // candidate stays untouched, so the failing check is the one under
+        // test, not a missing-row short circuit.
         let conn = test_conn();
         let feed_a = insert_feed(
             &conn,
@@ -7867,56 +7877,65 @@ mod tests {
         assert_eq!(candidates.len(), 2);
         create_dedup_run(&conn, "run-x", "feed", Some(feed_a), 72, 2).unwrap();
 
-        // Recycle the row ids: delete the originals, then re-insert a feed B
-        // article with the same guid — it takes over the freed lowest row id.
-        conn.execute("DELETE FROM articles WHERE id = ?1", params![id2])
-            .unwrap();
-        conn.execute("DELETE FROM articles WHERE id = ?1", params![id1])
-            .unwrap();
-        conn.execute(
-            "INSERT INTO articles(feed_id, guid, title, body_text, published_at)
-             VALUES (?1, 'dup', 'Impostor', 'body', datetime('now', '-1 hour'))",
-            params![feed_b],
-        )
-        .unwrap();
-        let impostor = conn.last_insert_rowid();
-        assert_eq!(impostor, id1, "precondition: the row id was recycled");
-
-        let err = commit_dedup_cluster(
-            &conn,
-            &CommitDedupCluster {
-                run_id: "run-x".into(),
-                cluster_index: 1,
-                query: ArticleQuery::Feed(feed_a),
-                title: "Merged".into(),
-                reason: "same".into(),
-                published_at: None,
-                content_html: "<p>merged</p>".into(),
-                summary: None,
-                body_text: "merged".into(),
-                image_url: None,
-                virtual_feed_title: "AI Merged".into(),
-                sources: candidates,
-            },
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, AppError::Coded("dedupSourceNotUnread")),
-            "cross-feed impostor passed the identity check: {err}"
-        );
-        // Nothing was committed and the impostor was never touched.
-        let digests: i64 = conn
-            .query_row(
+        let commit = |conn: &Connection, sources: &[DedupCandidateRow]| {
+            commit_dedup_cluster(
+                conn,
+                &CommitDedupCluster {
+                    run_id: "run-x".into(),
+                    cluster_index: 1,
+                    query: ArticleQuery::Feed(feed_a),
+                    title: "Merged".into(),
+                    reason: "same".into(),
+                    published_at: None,
+                    content_html: "<p>merged</p>".into(),
+                    summary: None,
+                    body_text: "merged".into(),
+                    image_url: None,
+                    virtual_feed_title: "AI Merged".into(),
+                    sources: sources.to_vec(),
+                },
+            )
+        };
+        let no_digests = |conn: &Connection| {
+            conn.query_row(
                 "SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged'",
                 [],
-                |r| r.get(0),
+                |r| r.get::<_, i64>(0),
             )
+            .unwrap()
+        };
+
+        // Scenario 1: a *different feed's* article now sits where the
+        // original was (the recycled-row impostor).
+        conn.execute("UPDATE articles SET feed_id = ?2 WHERE id = ?1", params![id1, feed_b])
             .unwrap();
-        assert_eq!(digests, 0);
-        let impostor_read: i64 = conn
-            .query_row("SELECT is_read FROM articles WHERE id = ?1", params![impostor], |r| r.get(0))
+        let err = commit(&conn, &candidates).unwrap_err();
+        assert!(
+            matches!(err, AppError::Coded("dedupSourceNotUnread")),
+            "cross-feed impostor passed: {err}"
+        );
+        assert_eq!(no_digests(&conn), 0);
+
+        // Scenario 2: same feed id and guid, but the feed itself was replaced
+        // mid-run — a recycled feeds.id now carries a different feed_url.
+        conn.execute("UPDATE articles SET feed_id = ?2 WHERE id = ?1", params![id1, feed_a])
             .unwrap();
-        assert_eq!(impostor_read, 0);
+        conn.execute(
+            "UPDATE feeds SET feed_url = 'https://example.com/recycled.xml' WHERE id = ?1",
+            params![feed_a],
+        )
+        .unwrap();
+        let err = commit(&conn, &candidates).unwrap_err();
+        assert!(
+            matches!(err, AppError::Coded("dedupSourceNotUnread")),
+            "replaced feed passed: {err}"
+        );
+        assert_eq!(no_digests(&conn), 0);
+        // The untouched second candidate never lost its unread state.
+        let other_read: i64 = conn
+            .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id2], |r| r.get(0))
+            .unwrap();
+        assert_eq!(other_read, 0);
     }
 
     #[test]
