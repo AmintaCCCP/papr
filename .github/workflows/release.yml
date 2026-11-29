@@ -352,6 +352,9 @@ jobs:
             echo "::warning::GDK_BACKEND no longer hardcoded in $hook; skipping that tweak"
           fi
 
+          # New appimagetool rejects the mode-0700 dir --appimage-extract creates.
+          chmod -R a+rX squashfs-root && chmod a+rx squashfs-root/AppRun
+
           curl -fsSL -o appimagetool \
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
           chmod +x appimagetool
