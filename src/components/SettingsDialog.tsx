@@ -2058,6 +2058,7 @@ function IconPicker({
                 aria-pressed={icon === name}
                 title={name}
                 onClick={() => {
+                  pickSeq.current++;
                   onChange(name);
                   setOpen(false);
                 }}
@@ -2078,6 +2079,7 @@ function IconPicker({
               type="button"
               className="s-btn"
               onClick={() => {
+                pickSeq.current++;
                 onChange(undefined);
                 setOpen(false);
               }}
@@ -3368,6 +3370,9 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
   // default 100 over a stored value the user never touched.
   const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
   const savedKey = useRef("");
+  // The cap as last loaded or saved: blurring an untouched field must not
+  // write anything.
+  const savedDedupCap = useRef("");
   const savedModel = useRef("");
   const savedBaseUrl = useRef("");
   // Connection test: one minimal request, plus the verdict to show inline.
@@ -3487,7 +3492,10 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
         if (eng === "google" || eng === "deepl" || eng === "bing" || eng === "llm")
           setEngine(eng);
         if (tl) setTranslateLang(tl);
-        if (cap) setDedupCap(cap);
+        if (cap) {
+          setDedupCap(cap);
+          savedDedupCap.current = cap;
+        }
       })
       .catch(reportError)
       .finally(() => {
@@ -3746,6 +3754,10 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
             const raw = e.currentTarget.valueAsNumber;
             const n = Number.isFinite(raw) ? Math.min(1000, Math.max(10, Math.round(raw))) : 100;
             setDedupCap(String(n));
+            // Only persist a real change — focusing and tabbing away must not
+            // write the seeded default over a value still being loaded.
+            if (String(n) === savedDedupCap.current) return;
+            savedDedupCap.current = String(n);
             save("dedup_max_candidates", String(n), t("settings.advanced.dedupMaxCandidates"));
           }}
         />
