@@ -1479,6 +1479,18 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   const running = webStatus.data?.running ?? false;
   const urls = webStatus.data?.urls ?? [];
   const accessUrl = urls[selectedUrlIdx] ?? webStatus.data?.url ?? null;
+  const token = webStatus.data?.token ?? null;
+  // The stable link carries the long-lived token instead of the short-lived
+  // pairing code, so an installed PWA never has to re-pair.
+  const stableUrl = useMemo(() => {
+    if (!accessUrl || !token) return "";
+    try {
+      const u = new URL(accessUrl);
+      return `${u.protocol}//${u.host}/?token=${encodeURIComponent(token)}`;
+    } catch {
+      return "";
+    }
+  }, [accessUrl, token]);
   const qrDataUrl = useMemo(() => {
     if (!accessUrl) return "";
     try {
@@ -1518,6 +1530,16 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
     }
   };
 
+  const copyText = async (text: string, doneMsg: string) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      onToast(doneMsg);
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
   return (
     <div className="settings-group">
       <h3 className="settings-group-title">{t("settings.sync.mobileWebTitle")}</h3>
@@ -1541,7 +1563,7 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <label style={{ fontSize: 12.5, color: "var(--muted)", display: "flex", alignItems: "center", gap: 6 }}>
+        <label style={{ fontSize: 13, color: "var(--muted)", display: "flex", alignItems: "center", gap: 6 }}>
           {t("settings.sync.mobileWebPort")}
           <input
             className="modal-input"
@@ -1596,13 +1618,13 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             />
           )}
           <div style={{ flex: 1, minWidth: 180 }}>
-            <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 4 }}>
+            <div className="settings-row-desc" style={{ marginBottom: 4 }}>
               {t("settings.sync.mobileWebUrl")}
             </div>
             {urls.length > 1 && (
               <select
                 className="modal-input"
-                style={{ marginBottom: 6, fontSize: 12 }}
+                style={{ marginBottom: 6 }}
                 value={selectedUrlIdx}
                 onChange={(e) => setSelectedUrlIdx(Number(e.target.value))}
               >
@@ -1616,7 +1638,7 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             <div
               style={{
                 fontFamily: "var(--mono, monospace)",
-                fontSize: 13.5,
+                fontSize: 13,
                 fontWeight: 600,
                 wordBreak: "break-all",
                 marginBottom: 8,
@@ -1624,12 +1646,63 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             >
               {accessUrl}
             </div>
-            <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.45 }}>
+            <div className="settings-row-desc">
               {t("settings.sync.mobileWebScanHint")}
             </div>
-            {webStatus.data?.token && (
-              <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 6, fontFamily: "var(--mono, monospace)" }}>
-                Token: {webStatus.data.token}
+
+            {token && (
+              <div style={{ marginTop: 10 }}>
+                <div className="settings-row-desc" style={{ marginBottom: 4 }}>
+                  {t("settings.sync.mobileWebToken")}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <input
+                    className="s-text-input"
+                    style={{ flex: 1, minWidth: 0, width: "auto", wordBreak: "break-all" }}
+                    readOnly
+                    value={token}
+                    aria-label={t("settings.sync.mobileWebToken")}
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                  <button
+                    className="s-btn"
+                    onClick={() => copyText(token, t("settings.sync.mobileWebTokenCopied"))}
+                  >
+                    {t("settings.sync.mobileWebCopy")}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {stableUrl && (
+              <div style={{ marginTop: 10 }}>
+                <div className="settings-row-desc" style={{ marginBottom: 4 }}>
+                  {t("settings.sync.mobileWebStableLink")}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      fontFamily: "var(--mono, monospace)",
+                      fontSize: 13,
+                      wordBreak: "break-all",
+                    }}
+                  >
+                    {stableUrl}
+                  </div>
+                  <button
+                    className="s-btn"
+                    onClick={() =>
+                      copyText(stableUrl, t("settings.sync.mobileWebStableLinkCopied"))
+                    }
+                  >
+                    {t("settings.sync.mobileWebCopy")}
+                  </button>
+                </div>
+                <div className="settings-row-desc" style={{ marginTop: 4 }}>
+                  {t("settings.sync.mobileWebStableHint")}
+                </div>
               </div>
             )}
           </div>
@@ -3370,6 +3443,7 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
         if (eng === "google" || eng === "deepl" || eng === "bing" || eng === "llm")
           setEngine(eng);
         if (tl) setTranslateLang(tl);
+        if (cap) setDedupCap(cap);
       })
       .catch(reportError)
       .finally(() => { switching.current = false; setProfileBusy(false); });
