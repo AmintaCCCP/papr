@@ -204,12 +204,14 @@ const ICON_NAMES: ReadonlySet<string> = new Set<IconName>([
   "link", "terminal", "chat", "send-fill",
 ]);
 
-/** A persisted icon string, or undefined when absent / malformed / oversized. */
+/** A persisted icon string, or undefined when absent / malformed / oversized.
+ *  Uploaded icons must be `data:image/*` — the picker only produces those, and
+ *  any other `data:` payload has no business being stored as an image src. */
 function cleanIcon(v: unknown): string | undefined {
   if (typeof v !== "string") return undefined;
   const t = v.trim();
   if (t === "" || t.length > MAX_ICON_LENGTH) return undefined;
-  if (t.startsWith("data:")) return t;
+  if (/^data:image\//i.test(t)) return t;
   return ICON_NAMES.has(t) ? t : undefined;
 }
 
@@ -222,7 +224,7 @@ export function resolveIntegrationIcon(
 ): { kind: "builtin"; name: IconName } | { kind: "image"; src: string } {
   const cleaned = cleanIcon(icon);
   if (!cleaned) return { kind: "builtin", name: fallback };
-  if (cleaned.startsWith("data:")) return { kind: "image", src: cleaned };
+  if (cleaned.startsWith("data:image/")) return { kind: "image", src: cleaned };
   return { kind: "builtin", name: cleaned as IconName };
 }
 

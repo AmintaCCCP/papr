@@ -146,6 +146,15 @@ describe("resolveIntegrationIcon", () => {
     });
   });
 
+  it("drops a non-image data URL", () => {
+    for (const src of ["data:text/html,<b>x</b>", "data:application/json,{}"]) {
+      expect(resolveIntegrationIcon(src, "box")).toEqual({
+        kind: "builtin",
+        name: "box",
+      });
+    }
+  });
+
   it("keeps a valid icon through a parse round-trip", () => {
     const parsed = parseIntegrations(
       JSON.stringify({

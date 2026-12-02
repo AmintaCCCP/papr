@@ -34,7 +34,7 @@ pub const DEFAULT_WINDOW_HOURS: i64 = 72;
 /// Default single-run candidate cap: never feed more than the 100 newest
 /// unread articles into Stage 1. Users may override it with the
 /// `dedup_max_candidates` setting, clamped into
-/// [`MIN_CANDIDATES`]..=[`MAX_CANDIDATES_LIMIT`].
+/// [`MIN_CANDIDATES`] ..= [`MAX_CANDIDATES_LIMIT`].
 pub const MAX_CANDIDATES: i64 = 100;
 /// Lowest accepted `dedup_max_candidates` value.
 pub const MIN_CANDIDATES: i64 = 10;
