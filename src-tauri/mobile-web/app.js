@@ -1231,7 +1231,11 @@
       // Back/forward onto our entry (e.g. forward after closing) reopens the
       // reader; leaving it closes the reader instead of the app.
       if (inEntry) restoreReader();
-      else if (wasOurs && $("reader-view").classList.contains("active")) closeReader(true);
+      // Close whenever our entry was left, not only when the view is already
+      // showing: a restore fired above is still awaiting its article fetch, and
+      // that fetch would otherwise pass the openSeq check and reopen the
+      // reader after the user backed out of it.
+      else if (wasOurs) closeReader(true);
     });
 
     // Never navigate the PWA away on an article link: http(s) links open in a

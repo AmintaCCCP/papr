@@ -1473,17 +1473,28 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   // Server-side opt-in: the LAN token alone must not authorise exporting
   // article text to an AI provider. Off unless the owner turns it on here.
   const [dedupOnLan, setDedupOnLan] = useState(false);
+  const [dedupOnLanLocked, setDedupOnLanLocked] = useState(false);
 
   useEffect(() => {
     api
       .getSetting("lan_dedup_enabled")
       .then((v) => setDedupOnLan(v === "1"))
-      .catch(() => {});
+      .catch((e) => {
+        // The stored value may be "1": showing "off" while the server still
+        // allows LAN dedup would mislead the owner. Report and lock the toggle.
+        reportError(e);
+        setDedupOnLanLocked(true);
+      });
   }, []);
 
   const toggleDedupOnLan = (on: boolean) => {
+    const prev = dedupOnLan;
     setDedupOnLan(on);
-    api.setSetting("lan_dedup_enabled", on ? "1" : "0").catch(reportError);
+    api.setSetting("lan_dedup_enabled", on ? "1" : "0").catch((e) => {
+      // Keep the UI honest: a failed write leaves the server on its old value.
+      setDedupOnLan(prev);
+      reportError(e);
+    });
   };
 
   useEffect(() => {
@@ -1732,6 +1743,7 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
         <Toggle
           checked={dedupOnLan}
           onChange={toggleDedupOnLan}
+          disabled={dedupOnLanLocked}
           aria-label={t("settings.sync.mobileWebDedup")}
         />
       </Row>
@@ -2163,7 +2175,11 @@ function IntegrationsSection() {
    *  write that newer change back to its old value. */
   const patch = (f: (cur: IntegrationSettings) => IntegrationSettings) => {
     const raw = qc.getQueryData<string | null>(["integrations"]);
-    update(f(parseIntegrations(raw ?? null)));
+    // `undefined` means the settings query has not landed yet (or failed):
+    // `parseIntegrations(null)` would hand back the defaults, and writing those
+    // would wipe every stored integration and credential.
+    if (raw === undefined) return;
+    update(f(parseIntegrations(raw)));
   };
   const setBuiltin = (key: BuiltinKey, cfg: BuiltinConfig) =>
     patch((cur) => ({
@@ -3396,9 +3412,13 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
   // default 100 over a stored value the user never touched.
   const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
   const savedKey = useRef("");
-  // The cap as last loaded or saved: blurring an untouched field must not
-  // write anything.
+  // The cap as last loaded or successfully saved: blurring an untouched field
+  // must not write anything.
   const savedDedupCap = useRef("");
+  // Set once the user types in the cap field. Guards the blur-save: after a
+  // failed load the field unlocks still showing the default, and a bare
+  // focus/blur must not persist that default over the stored value.
+  const dedupCapEdited = useRef(false);
   const savedModel = useRef("");
   const savedBaseUrl = useRef("");
   // Connection test: one minimal request, plus the verdict to show inline.
@@ -3773,18 +3793,30 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
           disabled={!dedupCapLoaded}
           aria-label={t("settings.advanced.dedupMaxCandidates")}
           value={dedupCap}
-          onChange={(e) => setDedupCap(e.target.value)}
+          onChange={(e) => {
+            dedupCapEdited.current = true;
+            setDedupCap(e.target.value);
+          }}
           onBlur={(e) => {
-            if (!dedupCapLoaded) return;
+            if (!dedupCapLoaded || !dedupCapEdited.current) return;
             // `valueAsNumber` reads "1e2" as 100; parseInt would read it as 1.
             const raw = e.currentTarget.valueAsNumber;
             const n = Number.isFinite(raw) ? Math.min(1000, Math.max(10, Math.round(raw))) : 100;
             setDedupCap(String(n));
             // Only persist a real change — focusing and tabbing away must not
             // write the seeded default over a value still being loaded.
-            if (String(n) === savedDedupCap.current) return;
-            savedDedupCap.current = String(n);
-            save("dedup_max_candidates", String(n), t("settings.advanced.dedupMaxCandidates"));
+            const next = String(n);
+            if (next === savedDedupCap.current) return;
+            // Record the value only once the write lands: a failed save must
+            // leave the field dirty so the next blur retries instead of
+            // silently disagreeing with the server.
+            api
+              .setSetting("dedup_max_candidates", next)
+              .then(() => {
+                savedDedupCap.current = next;
+                onToast(t("settings.advanced.aiSaved", { label: t("settings.advanced.dedupMaxCandidates") }));
+              })
+              .catch(reportError);
           }}
         />
       </Row>
