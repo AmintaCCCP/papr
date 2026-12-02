@@ -53,10 +53,16 @@ body {
   display: none !important;
 }
 
+/* Pin the shell to the *visible* viewport. `100dvh` alone is taller than the
+   usable area in iOS standalone PWAs (the home-indicator strip is counted), so
+   the bottom bar landed above the screen edge with a blank strip below it.
+   `position: fixed; inset: 0` tracks the real viewport bottom, and every
+   safe-area inset is applied inside the bars rather than around the shell. */
 .app-shell {
-  position: relative;
+  position: fixed;
+  inset: 0;
   width: 100%;
-  height: 100dvh;
+  height: 100%;
   overflow: hidden;
   background: var(--bg);
 }
@@ -474,14 +480,11 @@ body {
   flex: 1;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  /* Regular horizontal padding — the prev/next controls moved to a bottom
-     pill (see .reader-nav-pill), so no side reserve is needed any more. The
-     large bottom padding instead reserves room for that pill: it floats
-     12px above the action bar and stands 56px tall, covering the lowest
-     68px of the scroll viewport, so 88px keeps the article's last line
-     scrollable clear of it (safe-bottom rides along for headroom parity
-     with the bar and pill). */
-  padding: 18px calc(18px + var(--safe-right)) calc(88px + var(--safe-bottom)) calc(18px + var(--safe-left));
+  /* The prev/next buttons now live inside the bottom bar, so nothing floats
+     over the article any more: reserve just the bar's own height (the bar is
+     out of this scroll box's flow, so its height is not subtracted for us).
+     ~64px of bar + a little breathing room. */
+  padding: 18px calc(18px + var(--safe-right)) calc(24px + var(--safe-bottom)) calc(18px + var(--safe-left));
 }
 
 .reader-article {
@@ -621,34 +624,15 @@ body {
   color: var(--text-muted);
 }
 
-/* ── Reader prev / next floating shortcuts ──
-   A centered pill floating just above the bottom action bar: the pill is an
-   absolutely-positioned child of .reader-bottom-bar (position: relative
-   below), so `bottom: calc(100% + 12px)` clears the bar's height and its
-   safe-area inset automatically, whatever the bar ends up measuring. It is
-   out of the grid's flow (abs-positioned children create no tracks), and
-   `.reader-scroll`'s bottom padding keeps article text scrollable clear of
-   it. Each button keeps a 44px touch target; colours come from the theme
-   vars, so dark mode follows automatically; edges disable via the :disabled
-   fade. */
-.reader-nav-pill {
-  position: absolute;
-  bottom: calc(100% + 12px);
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 5;
-  display: flex;
-  gap: 10px;
-  padding: 5px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow);
-}
-
+/* ── Reader prev / next ──
+   The two shortcuts are the outer columns of the bottom bar: `auto` tracks at
+   each end and six even `1fr` tracks for the action buttons in the middle, so
+   the nav buttons sit at the far left / far right edges and the actions stay
+   evenly spaced. Each button keeps its 44px touch target. */
 .reader-nav-btn {
   width: 44px;
   height: 44px;
+  align-self: center;
   padding: 0;
   display: flex;
   align-items: center;
@@ -667,11 +651,12 @@ body {
 
 /* ── Reader Bottom Action Bar ── */
 .reader-bottom-bar {
-  /* Containing block for the floating nav pill above it (see .reader-nav-pill). */
-  position: relative;
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
+  grid-template-columns: auto repeat(6, 1fr) auto;
+  align-items: stretch;
   gap: 2px;
+  /* safe-area inset lives *inside* the bar so its background reaches the
+     screen edge while the buttons stay above the home indicator. */
   padding: 6px calc(6px + var(--safe-right)) calc(8px + var(--safe-bottom)) calc(6px + var(--safe-left));
   background: var(--bg);
   border-top: 1px solid var(--border);
