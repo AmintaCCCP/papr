@@ -183,6 +183,42 @@ body {
   border-color: var(--accent);
 }
 
+/* ── AI dedup progress bar ── */
+.dedup-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px calc(14px + var(--safe-right)) 8px calc(14px + var(--safe-left));
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.dedup-status {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dedup-cancel {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  font-size: 13px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.dedup-cancel:active {
+  background: var(--bg-elevated);
+}
+
 /* ── Article List ── */
 .article-list {
   flex: 1;

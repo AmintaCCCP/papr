@@ -38,6 +38,15 @@
       sentTo: "已发送到 {{name}}",
       fulltextDone: "已提取全文",
       translatedBadge: "已翻译",
+      dedup: "AI 去重",
+      dedupScanning: "正在分析 {{count}} 篇…",
+      dedupMerging: "正在合并 {{done}}/{{total}}…",
+      dedupMerged: "已合并 {{count}} 篇摘要",
+      dedupNoSimilar: "未发现相似文章",
+      dedupFailed: "去重失败",
+      dedupUnsupported: "星标与稍后读视图不支持 AI 去重",
+      dedupRunning: "已有去重任务正在进行",
+      dedupCancelled: "已取消去重",
     },
     en: {
       unread: "Unread",
@@ -75,6 +84,15 @@
       sentTo: "Sent to {{name}}",
       fulltextDone: "Full text extracted",
       translatedBadge: "Translated",
+      dedup: "AI dedup",
+      dedupScanning: "Analyzing {{count}} articles…",
+      dedupMerging: "Merging {{done}}/{{total}}…",
+      dedupMerged: "Merged {{count}} digests",
+      dedupNoSimilar: "No similar articles found",
+      dedupFailed: "Dedup failed",
+      dedupUnsupported: "AI dedup is unavailable for Starred and Read Later",
+      dedupRunning: "A dedup run is already in progress",
+      dedupCancelled: "Dedup cancelled",
     },
     ja: {
       unread: "未読",
@@ -112,6 +130,15 @@
       sentTo: "{{name}} に送信しました",
       fulltextDone: "全文を取得しました",
       translatedBadge: "翻訳済み",
+      dedup: "AI 重複整理",
+      dedupScanning: "{{count}} 件を分析中…",
+      dedupMerging: "統合中 {{done}}/{{total}}…",
+      dedupMerged: "{{count}} 件のダイジェストを統合しました",
+      dedupNoSimilar: "類似記事は見つかりませんでした",
+      dedupFailed: "重複整理に失敗しました",
+      dedupUnsupported: "スター付きとあとで読むでは AI 重複整理を利用できません",
+      dedupRunning: "重複整理はすでに実行中です",
+      dedupCancelled: "重複整理をキャンセルしました",
     },
   };
 
@@ -163,6 +190,7 @@
     showTranslation: false,
     translating: false,
     summarizing: false,
+    dedupRunId: null,
   };
 
   function tr(key, vars) {
@@ -364,6 +392,10 @@
     $("search-input").placeholder = tr("searchPlaceholder");
     $("sheet-title").textContent = tr("shareTitle");
     $("sheet-cancel").textContent = tr("cancel");
+    $("dedup-cancel-btn").textContent = tr("cancel");
+    const dedupBtn = $("dedup-btn");
+    dedupBtn.title = tr("dedup");
+    dedupBtn.setAttribute("aria-label", tr("dedup"));
     for (const [id, key] of [
       ["reader-prev-btn", "prevArticle"],
       ["reader-next-btn", "nextArticle"],
@@ -461,6 +493,10 @@
     $("unread-filter-btn").classList.toggle("is-active", state.unreadOnly);
     $("mark-all-btn").disabled = Boolean(state.search.trim());
     $("mark-all-btn").style.opacity = state.search.trim() ? "0.35" : "";
+    const dedupBtn = $("dedup-btn");
+    const dedupOk = dedupSupported() && !state.dedupRunId;
+    dedupBtn.disabled = !dedupOk;
+    dedupBtn.style.opacity = dedupOk ? "" : "0.35";
 
     const listEl = $("article-list");
     if (state.articles.length === 0 && !state.loadingList) {
@@ -863,6 +899,127 @@
     }
   }
 
+  // ── AI dedup ──────────────────────────────────────────────────────────
+  // Same rule as desktop: Starred / Read Later are curation, not dedup fodder.
+  function dedupSupported() {
+    return state.query.kind !== "starred" && state.query.kind !== "readLater";
+  }
+
+  let dedupPollTimer = null;
+
+  function setDedupBar(text) {
+    const bar = $("dedup-bar");
+    if (!text) {
+      bar.classList.add("hidden");
+    } else {
+      $("dedup-status").textContent = text;
+      bar.classList.remove("hidden");
+    }
+    const ok = dedupSupported() && !state.dedupRunId;
+    $("dedup-btn").disabled = !ok;
+    $("dedup-btn").style.opacity = ok ? "" : "0.35";
+  }
+
+  function stopDedupPolling() {
+    if (dedupPollTimer) {
+      clearTimeout(dedupPollTimer);
+      dedupPollTimer = null;
+    }
+    state.dedupRunId = null;
+  }
+
+  function renderDedupStatus(s) {
+    if (s.phase === "scanning") {
+      setDedupBar(tr("dedupScanning", { count: s.candidateCount || 0 }));
+    } else if (s.phase === "merging") {
+      setDedupBar(
+        tr("dedupMerging", {
+          done: s.doneClusters || 0,
+          total: s.clusterCount || 0,
+        })
+      );
+    }
+  }
+
+  async function pollDedup(runId) {
+    if (state.dedupRunId !== runId) return;
+    let s;
+    try {
+      s = await apiFetch(`/api/dedup/status?runId=${encodeURIComponent(runId)}`);
+    } catch (e) {
+      stopDedupPolling();
+      setDedupBar(null);
+      showToast(e.message);
+      return;
+    }
+    if (state.dedupRunId !== runId) return;
+    renderDedupStatus(s);
+    if (s.phase === "scanning" || s.phase === "merging") {
+      dedupPollTimer = setTimeout(() => pollDedup(runId), 1200);
+      return;
+    }
+    stopDedupPolling();
+    setDedupBar(null);
+    if (s.phase === "done") {
+      const merged = s.mergedClusters || 0;
+      showToast(
+        merged > 0
+          ? tr("dedupMerged", { count: merged })
+          : tr("dedupNoSimilar")
+      );
+      await loadBootstrap(true);
+      await loadArticles(true, true);
+    } else if (s.phase === "error") {
+      showToast(s.errorMessage || tr("dedupFailed"));
+    } else if (s.phase === "cancelled") {
+      showToast(tr("dedupCancelled"));
+    }
+  }
+
+  async function startDedup() {
+    if (!dedupSupported()) {
+      showToast(tr("dedupUnsupported"));
+      return;
+    }
+    if (state.dedupRunId) return;
+    const btn = $("dedup-btn");
+    btn.classList.add("spinning");
+    try {
+      const res = await apiFetch("/api/dedup/start", {
+        method: "POST",
+        body: JSON.stringify({
+          kind: state.query.kind,
+          value: state.query.value,
+        }),
+      });
+      if (!res || !res.runId) throw new Error(tr("dedupFailed"));
+      state.dedupRunId = res.runId;
+      setDedupBar(tr("dedupScanning", { count: 0 }));
+      pollDedup(res.runId);
+    } catch (e) {
+      // The server's coded errors (single-flight conflict) are stable ids, not
+      // prose — show the localised line instead of the raw code.
+      showToast(
+        /dedupAlreadyRunning/.test(e.message) ? tr("dedupRunning") : e.message
+      );
+    } finally {
+      btn.classList.remove("spinning");
+    }
+  }
+
+  async function cancelDedup() {
+    const runId = state.dedupRunId;
+    if (!runId) return;
+    try {
+      await apiFetch("/api/dedup/cancel", {
+        method: "POST",
+        body: JSON.stringify({ runId }),
+      });
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
   function bindEvents() {
     $("menu-btn").addEventListener("click", openDrawer);
     $("title-cat-btn").addEventListener("click", openDrawer);
@@ -893,6 +1050,8 @@
     });
 
     $("sync-btn").addEventListener("click", () => syncNow(false));
+    $("dedup-btn").addEventListener("click", startDedup);
+    $("dedup-cancel-btn").addEventListener("click", cancelDedup);
 
     let searchTimer = null;
     $("search-input").addEventListener("input", (e) => {
@@ -1101,6 +1260,15 @@
 
   async function init() {
     const urlParams = new URLSearchParams(window.location.search);
+    // Stable link (`/?token=...`): lets an installed PWA authenticate
+    // permanently, then strips the credential from the address bar so it
+    // never sits in history or gets shared by a copy of the URL.
+    const urlToken = urlParams.get("token");
+    let hadToken = false;
+    if (urlToken && urlToken.trim()) {
+      setToken(urlToken.trim());
+      hadToken = true;
+    }
     const pairCode = urlParams.get("pair");
     if (pairCode && pairCode.trim()) {
       try {
@@ -1115,6 +1283,16 @@
         }
       } catch {}
       window.history.replaceState(null, "", window.location.pathname);
+    } else if (hadToken) {
+      window.history.replaceState(null, "", window.location.pathname);
+      await fetch("/api/auth", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${getToken()}`,
+        },
+        body: "{}",
+      }).catch(() => {});
     } else if (getToken()) {
       // Refresh HttpOnly cookie for <img> requests on session restore
       await fetch("/api/auth", {
