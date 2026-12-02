@@ -1470,6 +1470,21 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   const [portInput, setPortInput] = useState("14320");
   const [selectedUrlIdx, setSelectedUrlIdx] = useState(0);
   const [busy, setBusy] = useState(false);
+  // Server-side opt-in: the LAN token alone must not authorise exporting
+  // article text to an AI provider. Off unless the owner turns it on here.
+  const [dedupOnLan, setDedupOnLan] = useState(false);
+
+  useEffect(() => {
+    api
+      .getSetting("lan_dedup_enabled")
+      .then((v) => setDedupOnLan(v === "1"))
+      .catch(() => {});
+  }, []);
+
+  const toggleDedupOnLan = (on: boolean) => {
+    setDedupOnLan(on);
+    api.setSetting("lan_dedup_enabled", on ? "1" : "0").catch(reportError);
+  };
 
   useEffect(() => {
     if (webStatus.data?.port) {
@@ -1709,6 +1724,17 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
           </div>
         </div>
       )}
+
+      <Row
+        label={t("settings.sync.mobileWebDedup")}
+        desc={t("settings.sync.mobileWebDedupDesc")}
+      >
+        <Toggle
+          checked={dedupOnLan}
+          onChange={toggleDedupOnLan}
+          aria-label={t("settings.sync.mobileWebDedup")}
+        />
+      </Row>
     </div>
   );
 }

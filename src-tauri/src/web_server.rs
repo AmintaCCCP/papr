@@ -872,14 +872,29 @@ async fn dedup_start(
     if !consent {
         return Err(AppError::code("aiConsentRequired"));
     }
+    let state = app.state::<AppState>();
     let query = dedup_query(kind, value);
+    // The consent flag above is only what the *client* claims. The LAN token is
+    // long-lived and may sit in a phone's home-screen shortcut, so a stolen or
+    // shared token must not be enough to export article text: the desktop owner
+    // has to switch this on first (Settings → Mobile Web → "Allow AI dedup").
+    // Off by default — the safe default is no export.
+    {
+        let conn = state.read().await;
+        let allowed = db::get_setting(&conn, "lan_dedup_enabled")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1");
+        if !allowed {
+            return Err(AppError::code("dedupDisabledOnLan"));
+        }
+    }
     // Saved / read-later views are user curation, never dedup fodder (same
     // rule as the desktop command).
     if matches!(query, ArticleQuery::Starred | ArticleQuery::ReadLater) {
         // Same stable code as the desktop command, so both frontends localise it.
         return Err(AppError::code("dedupUnsupportedScope"));
     }
-    let state = app.state::<AppState>();
     // Single-flight, shared with the desktop command: whichever surface starts
     // a run first wins and the other gets a 409.
     if state
@@ -1852,6 +1867,11 @@ async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
         "translateEngine": translate_engine,
         "translateTargetLang": translate_target_lang,
         "integrations": integrations,
+        // The SPA hides the dedup button unless the desktop owner opted in.
+        "dedupEnabled": db::get_setting(&conn, "lan_dedup_enabled")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1"),
     }))
 }
 
@@ -2072,5 +2092,14 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "unsupported scope is a bad request, not a conflict"
         );
+    }
+
+    #[test]
+    fn lan_dedup_requires_the_desktop_opt_in() {
+        // The token holder's consent flag is not enough on its own: without the
+        // desktop setting, the run is refused before any article is read.
+        let err = AppError::code("dedupDisabledOnLan");
+        assert_eq!(err.code_str(), "dedupDisabledOnLan");
+        assert_eq!(dedup_err_resp(err).status(), StatusCode::BAD_REQUEST);
     }
 }

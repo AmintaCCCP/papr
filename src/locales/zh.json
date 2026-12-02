@@ -530,6 +530,8 @@
       "mobileWebStableLink": "固定链接",
       "mobileWebStableLinkCopied": "已复制固定链接",
       "mobileWebStableHint": "把此链接添加到主屏幕后，PWA 不会再要求重新配对；token 长期有效。",
+      "mobileWebDedup": "允许手机端使用 AI 去重",
+      "mobileWebDedupDesc": "默认关闭。开启后，手机端可把未读文章正文发送给已配置的 AI 服务进行去重。任何持有访问 token 的人都能触发，因此不需要时请保持关闭。",
       "greader": "GReader 同步",
       "provider": "服务",
       "providerFreshrss": "FreshRSS",

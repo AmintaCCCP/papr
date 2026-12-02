@@ -530,6 +530,8 @@
       "mobileWebStableLink": "Stable link",
       "mobileWebStableLinkCopied": "Stable link copied",
       "mobileWebStableHint": "Add this link to your home screen — the PWA will not ask you to pair again. The token is permanent.",
+      "mobileWebDedup": "Allow AI dedup on mobile",
+      "mobileWebDedupDesc": "Off by default. When on, the phone can send unread article text to your configured AI provider for dedup. Anyone holding the access token can trigger it, so leave it off unless you need it.",
       "greader": "GReader Sync",
       "provider": "Service",
       "providerFreshrss": "FreshRSS",

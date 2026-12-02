@@ -530,6 +530,8 @@
       "mobileWebStableLink": "固定リンク",
       "mobileWebStableLinkCopied": "固定リンクをコピーしました",
       "mobileWebStableHint": "このリンクをホーム画面に追加すれば、PWA が再度ペアリングを求めることはありません。token は永続的に有効です。",
+      "mobileWebDedup": "モバイルでの AI 重複整理を許可",
+      "mobileWebDedupDesc": "既定ではオフです。オンにすると、スマホが未読記事の本文を設定済みの AI プロバイダーへ送信して重複整理できます。アクセス token を持つ誰もが実行できるため、不要なときはオフのままにしてください。",
       "greader": "GReader 同期",
       "provider": "サービス",
       "providerFreshrss": "FreshRSS",

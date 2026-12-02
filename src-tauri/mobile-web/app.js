@@ -48,6 +48,7 @@
       dedupRunning: "已有去重任务正在进行",
       dedupCancelled: "已取消去重",
       dedupSearchBlocked: "搜索时无法去重，请先清空搜索",
+      dedupDisabled: "桌面端未开启手机端 AI 去重",
     },
     en: {
       unread: "Unread",
@@ -95,6 +96,7 @@
       dedupRunning: "A dedup run is already in progress",
       dedupCancelled: "Dedup cancelled",
       dedupSearchBlocked: "Clear the search before running dedup",
+      dedupDisabled: "AI dedup is disabled for the mobile web service",
     },
     ja: {
       unread: "未読",
@@ -142,6 +144,7 @@
       dedupRunning: "重複整理はすでに実行中です",
       dedupCancelled: "重複整理をキャンセルしました",
       dedupSearchBlocked: "検索中は重複整理を実行できません。検索をクリアしてください",
+      dedupDisabled: "モバイル Web の AI 重複整理が無効になっています",
     },
   };
 
@@ -181,6 +184,7 @@
     feeds: [],
     counts: { unread: 0, starred: 0, readLater: 0 },
     integrations: null,
+    dedupEnabled: false,
     translateEngine: "llm",
     translateTargetLang: "zh",
     query: { kind: "unread", value: null, label: "" },
@@ -627,6 +631,7 @@
       state.feeds = data.feeds || [];
       state.counts = data.counts || { unread: 0, starred: 0, readLater: 0 };
       state.integrations = data.integrations || null;
+      state.dedupEnabled = Boolean(data.dedupEnabled);
       state.translateEngine = data.translateEngine || "llm";
       state.translateTargetLang = data.translateTargetLang || "zh";
       if (data.language && I18N[data.language]) {
@@ -974,7 +979,13 @@
   // ── AI dedup ──────────────────────────────────────────────────────────
   // Same rule as desktop: Starred / Read Later are curation, not dedup fodder.
   function dedupSupported() {
-    return state.query.kind !== "starred" && state.query.kind !== "readLater";
+    // Off unless the desktop owner enabled LAN dedup — the token alone must
+    // not authorise exporting article text to an AI provider.
+    return (
+      state.dedupEnabled &&
+      state.query.kind !== "starred" &&
+      state.query.kind !== "readLater"
+    );
   }
 
   let dedupPollTimer = null;
@@ -988,6 +999,7 @@
   function dedupErrorText(code) {
     if (code === "dedupUnsupportedScope") return tr("dedupUnsupported");
     if (code === "dedupAlreadyRunning") return tr("dedupRunning");
+    if (code === "dedupDisabledOnLan") return tr("dedupDisabled");
     return tr("dedupFailed");
   }
 
@@ -1130,8 +1142,8 @@
           ? tr("dedupRunning")
           : /dedupUnsupportedScope/.test(e.message)
             ? tr("dedupUnsupported")
-            : /aiConsentRequired/.test(e.message)
-              ? tr("dedupFailed")
+            : /dedupDisabledOnLan|aiConsentRequired/.test(e.message)
+              ? tr("dedupDisabled")
               : e.message
       );
     } finally {
