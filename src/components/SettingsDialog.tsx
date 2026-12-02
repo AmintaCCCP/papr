@@ -19,11 +19,13 @@ import { LANGUAGES, setLanguage, type Language } from "../i18n";
 import {
   BUILTIN_KEYS,
   BUILTIN_META,
+  MAX_ICON_LENGTH,
   PLACEHOLDERS,
   WEBHOOK_METHODS,
   builtinReady,
   newIntegrationId,
   parseIntegrations,
+  resolveIntegrationIcon,
   schemeStaticallyValid,
   type BuiltinConfig,
   type BuiltinKey,
@@ -43,7 +45,7 @@ import {
 } from "../lib/parsers";
 import { modKey, modCombo } from "../lib/platform";
 import { isComposingKey } from "../lib/ime";
-import { reportError } from "../toast";
+import { reportError, toast } from "../toast";
 import { checkForUpdates } from "../lib/updater";
 import { saveTextFile } from "../lib/save";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
@@ -1870,6 +1872,145 @@ const BUILTIN_FIELDS: Record<
   obsidian: [{ key: "vaultPath" }],
 };
 
+/** The one place an integration icon is drawn: an uploaded image renders as
+ *  `<img>`, a library name as `<Icon>`. Shared with the reader toolbar. */
+export function IntegrationIcon({
+  icon,
+  fallback,
+  size = 17,
+}: {
+  icon: string | undefined;
+  fallback: IconName;
+  size?: number;
+}) {
+  const resolved = resolveIntegrationIcon(icon, fallback);
+  if (resolved.kind === "image") {
+    return (
+      <img
+        className="integ-icon-img"
+        src={resolved.src}
+        alt=""
+        width={size}
+        height={size}
+      />
+    );
+  }
+  return <Icon name={resolved.name} size={size} />;
+}
+
+/** The icons offered in the picker grid. */
+const PICKER_ICONS: IconName[] = [
+  "box", "book", "book-open", "doc", "link", "send", "star", "bookmark",
+  "tag", "inbox", "globe", "flask", "gem", "terminal", "layers", "sparkle",
+  "chat", "copy", "list", "grid", "text", "rss", "share", "more",
+];
+
+/** Icon button + inline panel: pick from the library, upload an image, or
+ *  reset to the integration's default. */
+function IconPicker({
+  icon,
+  fallback,
+  onChange,
+}: {
+  icon: string | undefined;
+  fallback: IconName;
+  onChange: (icon: string | undefined) => void;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  const pickFile = (file: File | undefined) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const src = typeof reader.result === "string" ? reader.result : "";
+      if (!src) {
+        toast.error(t("settings.integrations.iconUploadFailed"));
+      } else if (src.length > MAX_ICON_LENGTH) {
+        toast.error(t("settings.integrations.iconTooLarge"));
+      } else {
+        onChange(src);
+        setOpen(false);
+      }
+    };
+    reader.onerror = () => toast.error(t("settings.integrations.iconUploadFailed"));
+    reader.readAsDataURL(file);
+  };
+
+  return (
+    <div className="integ-field integ-icon-field">
+      <span>{t("settings.integrations.icon")}</span>
+      <div className="integ-icon-row">
+        <button
+          type="button"
+          className="integ-icon-trigger"
+          aria-expanded={open}
+          aria-label={t("settings.integrations.iconChoose")}
+          title={t("settings.integrations.iconChoose")}
+          onClick={() => setOpen((o) => !o)}
+        >
+          <IntegrationIcon icon={icon} fallback={fallback} size={18} />
+        </button>
+      </div>
+      {open && (
+        <div className="integ-icon-panel">
+          <div
+            className="integ-icon-grid"
+            role="group"
+            aria-label={t("settings.integrations.iconChoose")}
+          >
+            {PICKER_ICONS.map((name) => (
+              <button
+                key={name}
+                type="button"
+                className={icon === name ? "on" : ""}
+                aria-pressed={icon === name}
+                title={name}
+                onClick={() => {
+                  onChange(name);
+                  setOpen(false);
+                }}
+              >
+                <Icon name={name} size={16} />
+              </button>
+            ))}
+          </div>
+          <div className="integ-icon-actions">
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => fileRef.current?.click()}
+            >
+              <Icon name="open" size={12} /> {t("settings.integrations.iconUpload")}
+            </button>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => {
+                onChange(undefined);
+                setOpen(false);
+              }}
+            >
+              {t("settings.integrations.iconReset")}
+            </button>
+          </div>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/svg+xml"
+            hidden
+            onChange={(e) => {
+              pickFile(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function IntegrationsSection() {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -1966,6 +2107,9 @@ function IntegrationsSection() {
             />
           ) : (
             <div className="rule-row" key={c.id}>
+              <div className="integ-custom-logo">
+                <IntegrationIcon icon={c.icon} fallback="send" size={16} />
+              </div>
               <Toggle
                 checked={c.enabled}
                 onChange={(v) =>
@@ -2055,11 +2199,15 @@ function BuiltinCard({
   const meta = BUILTIN_META[idKey];
   const ready = builtinReady(idKey, cfg);
   const [open, setOpen] = useState(false);
+  const hasImage = resolveIntegrationIcon(cfg.icon, meta.icon).kind === "image";
   return (
     <div className="integ-card">
       <div className="s-service">
-        <div className="logo" style={{ background: meta.color }}>
-          <Icon name={meta.icon} size={17} />
+        <div
+          className="logo"
+          style={{ background: hasImage ? "var(--hover)" : meta.color }}
+        >
+          <IntegrationIcon icon={cfg.icon} fallback={meta.icon} size={17} />
         </div>
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>
@@ -2099,6 +2247,11 @@ function BuiltinCard({
               onCommit={(v) => onChange({ ...cfg, [f.key]: v || undefined })}
             />
           ))}
+          <IconPicker
+            icon={cfg.icon}
+            fallback={meta.icon}
+            onChange={(icon) => onChange({ ...cfg, icon })}
+          />
           <p className="integ-hint">{t(`settings.integrations.${idKey}Hint`)}</p>
         </div>
       )}
@@ -2479,6 +2632,7 @@ function CustomEditor({
   const [url, setUrl] = useState(custom?.url ?? "");
   const [body, setBody] = useState(custom?.body ?? "");
   const [scheme, setScheme] = useState(custom?.scheme ?? "");
+  const [icon, setIcon] = useState<string | undefined>(custom?.icon);
   // Header rows as an ordered list — a plain record loses insertion order.
   const [headers, setHeaders] = useState<{ k: string; v: string }[]>(
     Object.entries(custom?.headers ?? {}).map(([k, v]) => ({ k, v })),
@@ -2502,6 +2656,7 @@ function CustomEditor({
       name: name.trim(),
       kind,
       enabled: custom?.enabled ?? true,
+      icon,
       ...(kind === "webhook"
         ? {
             method,
@@ -2522,6 +2677,7 @@ function CustomEditor({
         onChange={(e) => setName(e.target.value)}
         placeholder={t("settings.integrations.namePlaceholder")}
       />
+      <IconPicker icon={icon} fallback="send" onChange={setIcon} />
       <div className="integ-kind" role="group" aria-label={t("settings.integrations.kind")}>
         <button
           type="button"

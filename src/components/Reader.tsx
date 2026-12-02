@@ -33,6 +33,7 @@ import {
 } from "../lib/integrations";
 import type { ArticleDetail } from "../types";
 import Icon from "./Icon";
+import { IntegrationIcon } from "./SettingsDialog";
 import TagPicker from "./TagPicker";
 import HighlightLayer from "./HighlightLayer";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
@@ -1457,7 +1458,7 @@ export default function Reader({ onToast }: Props) {
               disabled={!a.url || runningIntegration != null}
               onClick={() => void runIntegration(item, a.id)}
             >
-              <Icon name={item.icon} size={16} />
+              <IntegrationIcon icon={item.iconOverride} fallback={item.icon} size={16} />
             </button>
           );
         })}

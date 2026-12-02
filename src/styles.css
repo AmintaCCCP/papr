@@ -4450,3 +4450,68 @@ button { font-family: inherit; }
   color: var(--muted);
   margin-top: 2px;
 }
+
+/* Integration icons: uploaded images and the icon picker. */
+.integ-icon-img {
+  border-radius: 4px;
+  object-fit: contain;
+  display: block;
+}
+.integ-icon-field { gap: 6px; cursor: default; }
+.integ-icon-row { display: flex; }
+.integ-icon-trigger {
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--hair-strong);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.integ-icon-trigger:hover { background: var(--hover); }
+.integ-icon-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--paper);
+}
+.integ-icon-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 4px;
+}
+.integ-icon-grid button {
+  aspect-ratio: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.integ-icon-grid button:hover { background: var(--hover); color: var(--ink-2); }
+.integ-icon-grid button.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.integ-icon-actions { display: flex; gap: 6px; }
+.integ-custom-logo {
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: var(--hover);
+  color: var(--ink-2);
+  flex-shrink: 0;
+}
