@@ -864,9 +864,8 @@ async fn dedup_start(app: &AppHandle, kind: Option<&str>, value: Option<i64>) ->
     // Saved / read-later views are user curation, never dedup fodder (same
     // rule as the desktop command).
     if matches!(query, ArticleQuery::Starred | ArticleQuery::ReadLater) {
-        return Err(AppError::other(
-            "AI dedup is not available for Starred or Read Later views",
-        ));
+        // Same stable code as the desktop command, so both frontends localise it.
+        return Err(AppError::code("dedupUnsupportedScope"));
     }
     let state = app.state::<AppState>();
     // Single-flight, shared with the desktop command: whichever surface starts
@@ -1057,7 +1056,7 @@ async fn dedup_run_web(
             };
             if !stage1_cancelled {
                 job.failed_count = 1;
-                job.error_message = Some("clustering failed".to_string());
+                // No message: the SPA localises the failure itself.
             }
         });
         return Ok(());
@@ -1215,7 +1214,16 @@ async fn dedup_run_web(
             }
         });
     }
-    while tasks.join_next().await.is_some() {}
+    while let Some(joined) = tasks.join_next().await {
+        // A panicked task is a failed cluster like any other — same rule as
+        // the desktop pipeline, which counts `Err(_)` as failed.
+        if joined.is_err() {
+            dedup_patch_job(&state, &run_id, |job| {
+                job.done_clusters += 1;
+                job.failed_count += 1;
+            });
+        }
+    }
 
     let cancelled = cancel.is_cancelled();
     let (done, sources) = {
@@ -2031,5 +2039,18 @@ mod tests {
         assert_eq!(dedup::candidate_cap(None), 100);
         assert_eq!(dedup::candidate_cap(Some("5")), 10);
         assert_eq!(dedup::candidate_cap(Some("9999")), 1000);
+    }
+
+    #[test]
+    fn dedup_scope_rejection_is_a_coded_400() {
+        // Same stable code as the desktop command (not English prose), so both
+        // frontends localise it; only "already running" is a 409.
+        let err = AppError::code("dedupUnsupportedScope");
+        assert_eq!(err.code_str(), "dedupUnsupportedScope");
+        assert_eq!(
+            dedup_err_resp(err).status(),
+            StatusCode::BAD_REQUEST,
+            "unsupported scope is a bad request, not a conflict"
+        );
     }
 }
