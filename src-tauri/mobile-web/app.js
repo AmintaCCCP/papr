@@ -714,6 +714,9 @@
   // knows to pop it. `closeReader` and `popstate` both clear it exactly once,
   // so the stack never keeps a dangling entry.
   let readerHistoryEntry = Boolean(window.history.state && window.history.state.paprReader);
+  // Whether *this* page load pushed that entry. After a reload it did not, so
+  // history.back() would leave the app instead of popping our own entry.
+  let readerEntryPushed = false;
 
   async function openArticle(id) {
     const seq = ++openSeq;
@@ -734,6 +737,7 @@
         try {
           window.history.pushState({ paprReader: detail.id }, "");
           readerHistoryEntry = true;
+          readerEntryPushed = true;
         } catch {}
       }
       renderReader();
@@ -815,13 +819,20 @@
     $("reader-view").classList.remove("active");
     state.currentArticle = null;
     const hadEntry = readerHistoryEntry;
+    const pushed = readerEntryPushed;
     readerHistoryEntry = false;
+    readerEntryPushed = false;
     // Pop our own entry so the stack never keeps a dangling one. Skipped when
     // the browser already popped it (system back), otherwise back would leave
-    // the app.
+    // the app. After a reload the entry came from the previous page load, so
+    // there is nothing of ours to pop: clear its marker instead.
     if (hadEntry && !fromHistory) {
       try {
-        window.history.back();
+        if (pushed) {
+          window.history.back();
+        } else {
+          window.history.replaceState(null, "", window.location.pathname);
+        }
       } catch {}
     }
   }
@@ -837,7 +848,10 @@
       return;
     }
     $("reader-view").classList.add("active");
-    renderReader();
+    // Only after a real reload is the article markup missing. A tab switch or
+    // bfcache restore keeps the DOM, and re-rendering would drop the scroll
+    // position the user was reading at.
+    if (!$("reader-article").innerHTML) renderReader();
     updateReaderNav();
     if (!state.articles.length) loadArticles(true, true).then(updateReaderNav);
   }
@@ -950,6 +964,10 @@
   }
 
   let dedupPollTimer = null;
+  // Survives a reload: the server keeps the single-flight lock across one, so
+  // without this the bar would vanish and the button look idle while the run
+  // is still going.
+  const DEDUP_RUN_KEY = "paprDedupRunId";
 
   function setDedupBar(text) {
     const bar = $("dedup-bar");
@@ -970,6 +988,9 @@
       dedupPollTimer = null;
     }
     state.dedupRunId = null;
+    try {
+      sessionStorage.removeItem(DEDUP_RUN_KEY);
+    } catch {}
   }
 
   function renderDedupStatus(s) {
@@ -993,7 +1014,10 @@
     } catch (e) {
       stopDedupPolling();
       setDedupBar(null);
-      showToast(e.message);
+      // The server answers 404 "unknown runId" when the job is gone (app
+      // restarted, or a newer run replaced it). Nothing left to poll — and the
+      // raw English text is not something to show a zh/ja user.
+      if (!/unknown runId/i.test(e.message)) showToast(e.message);
       return;
     }
     if (state.dedupRunId !== runId) return;
@@ -1038,6 +1062,9 @@
       });
       if (!res || !res.runId) throw new Error(tr("dedupFailed"));
       state.dedupRunId = res.runId;
+      try {
+        sessionStorage.setItem(DEDUP_RUN_KEY, res.runId);
+      } catch {}
       setDedupBar(tr("dedupScanning", { count: 0 }));
       pollDedup(res.runId);
     } catch (e) {
@@ -1112,8 +1139,8 @@
     // ── Reader survives leaving the PWA ──
     // Article links open in a new tab (see the delegated click handler below),
     // so the reader normally stays mounted. When the page *does* come back
-    // (bfcache restore, reload, or a tab switch), re-render and refresh the
-    // prev/next enabled state instead of leaving the bar dead.
+    // (bfcache restore, reload, or a tab switch), restore the reader and
+    // refresh the prev/next enabled state instead of leaving the bar dead.
     window.addEventListener("pageshow", (e) => {
       if (e.persisted) restoreReader();
     });
@@ -1397,6 +1424,14 @@
     // A reload while reading leaves history.state naming the article; reopen
     // it now that the list (and the API token) are ready.
     restoreReader();
+    // Same for a dedup run started before the reload: pick the poll back up.
+    try {
+      const runId = sessionStorage.getItem(DEDUP_RUN_KEY);
+      if (runId) {
+        state.dedupRunId = runId;
+        pollDedup(runId);
+      }
+    } catch {}
   }
 
   init();

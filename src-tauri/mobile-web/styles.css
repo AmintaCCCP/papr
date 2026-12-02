@@ -480,11 +480,10 @@ body {
   flex: 1;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  /* The prev/next buttons now live inside the bottom bar, so nothing floats
-     over the article any more: reserve just the bar's own height (the bar is
-     out of this scroll box's flow, so its height is not subtracted for us).
-     ~64px of bar + a little breathing room. */
-  padding: 18px calc(18px + var(--safe-right)) calc(24px + var(--safe-bottom)) calc(18px + var(--safe-left));
+  /* The bottom bar is a flex sibling, so the scroll box already ends above
+     it, and the bar's own padding carries --safe-bottom. Adding the inset here
+     again left a dead strip above the bar on notched devices. */
+  padding: 18px calc(18px + var(--safe-right)) 24px calc(18px + var(--safe-left));
 }
 
 .reader-article {
