@@ -709,17 +709,33 @@
   const readMutSeq = new Map();
   const starMutSeq = new Map();
 
+  // True while our own history entry (pushed when the reader opens) is on the
+  // stack. Seeded from history.state so a reload with the reader open still
+  // knows to pop it. `closeReader` and `popstate` both clear it exactly once,
+  // so the stack never keeps a dangling entry.
+  let readerHistoryEntry = Boolean(window.history.state && window.history.state.paprReader);
+
   async function openArticle(id) {
     const seq = ++openSeq;
     try {
       const detail = await apiFetch(`/api/articles/${id}`);
       if (seq !== openSeq) return;
+      const wasOpen = $("reader-view").classList.contains("active");
       state.currentArticle = detail;
       state.showTranslation = Boolean(detail.translatedHtml);
       state.translating = false;
       state.summarizing = false;
       $("reader-scroll").scrollTop = 0;
       $("reader-view").classList.add("active");
+      // One history entry per reader *session*: the first open pushes, then
+      // prev/next navigate inside the same entry so system back closes the
+      // reader instead of leaving the app.
+      if (!wasOpen && !readerHistoryEntry) {
+        try {
+          window.history.pushState({ paprReader: detail.id }, "");
+          readerHistoryEntry = true;
+        } catch {}
+      }
       renderReader();
 
       if (!detail.isRead) {
@@ -787,7 +803,9 @@
     openArticle(id);
   }
 
-  function closeReader() {
+  // `fromHistory` is set by the popstate handler: the browser already moved
+  // off our entry, so popping again would skip the user back past the list.
+  function closeReader(fromHistory) {
     // Invalidate any article request still in flight: it was fired before the
     // close (e.g. "next" then immediately back), and letting it pass the seq
     // check in openArticle would yank the user from the list back into the
@@ -796,6 +814,32 @@
     openSeq += 1;
     $("reader-view").classList.remove("active");
     state.currentArticle = null;
+    const hadEntry = readerHistoryEntry;
+    readerHistoryEntry = false;
+    // Pop our own entry so the stack never keeps a dangling one. Skipped when
+    // the browser already popped it (system back), otherwise back would leave
+    // the app.
+    if (hadEntry && !fromHistory) {
+      try {
+        window.history.back();
+      } catch {}
+    }
+  }
+
+  // Bring the reader back after a bfcache restore, a reload, or a tab switch:
+  // re-render, then refresh prev/next. A reload drops `state.currentArticle`
+  // (and the markup starts with the reader off-screen), so `history.state`
+  // names the article to reopen.
+  function restoreReader() {
+    const entryId = window.history.state && window.history.state.paprReader;
+    if (!state.currentArticle) {
+      if (entryId != null) openArticle(entryId);
+      return;
+    }
+    $("reader-view").classList.add("active");
+    renderReader();
+    updateReaderNav();
+    if (!state.articles.length) loadArticles(true, true).then(updateReaderNav);
   }
 
   function openDrawer() {
@@ -1060,10 +1104,50 @@
       searchTimer = setTimeout(() => loadArticles(true), 250);
     });
 
-    $("back-btn").addEventListener("click", closeReader);
+    $("back-btn").addEventListener("click", () => closeReader(false));
 
     $("reader-prev-btn").addEventListener("click", () => goAdjacentArticle(-1));
     $("reader-next-btn").addEventListener("click", () => goAdjacentArticle(1));
+
+    // ── Reader survives leaving the PWA ──
+    // Article links open in a new tab (see the delegated click handler below),
+    // so the reader normally stays mounted. When the page *does* come back
+    // (bfcache restore, reload, or a tab switch), re-render and refresh the
+    // prev/next enabled state instead of leaving the bar dead.
+    window.addEventListener("pageshow", (e) => {
+      if (e.persisted) restoreReader();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") restoreReader();
+    });
+
+    // System/Android back: close the reader rather than leaving the app. The
+    // entry is ours only when state.paprReader is set; anything else is the
+    // user navigating back out of the app.
+    window.addEventListener("popstate", (e) => {
+      const inEntry = Boolean(e.state && e.state.paprReader);
+      const wasOurs = readerHistoryEntry;
+      readerHistoryEntry = inEntry;
+      // Back/forward onto our entry (e.g. forward after closing) reopens the
+      // reader; leaving it closes the reader instead of the app.
+      if (inEntry) restoreReader();
+      else if (wasOurs && $("reader-view").classList.contains("active")) closeReader(true);
+    });
+
+    // Never navigate the PWA away on an article link: http(s) links open in a
+    // new tab, so the reader (and its navigation state) is never unloaded.
+    // Setting the anchor's own target/rel rather than calling window.open()
+    // avoids the popup blocker and the "noopener always returns null" trap
+    // (which would make a fallback open a second tab). In-app papr:// links
+    // keep their default behaviour.
+    $("reader-article").addEventListener("click", (e) => {
+      const a = e.target.closest && e.target.closest("a[href]");
+      if (!a) return;
+      const href = a.getAttribute("href") || "";
+      if (!/^https?:\/\//i.test(href)) return;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+    });
 
     // Horizontal swipe in the reading area mirrors the side shortcuts:
     // swipe right → previous, swipe left → next. Only a decisive horizontal
@@ -1310,6 +1394,9 @@
     bindEvents();
     await loadBootstrap(false);
     await loadArticles(true);
+    // A reload while reading leaves history.state naming the article; reopen
+    // it now that the list (and the API token) are ready.
+    restoreReader();
   }
 
   init();
