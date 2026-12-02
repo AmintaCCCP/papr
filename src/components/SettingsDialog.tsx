@@ -19,6 +19,7 @@ import { LANGUAGES, setLanguage, type Language } from "../i18n";
 import {
   BUILTIN_KEYS,
   BUILTIN_META,
+  MAX_ICON_BYTES,
   MAX_ICON_LENGTH,
   PLACEHOLDERS,
   WEBHOOK_METHODS,
@@ -1992,13 +1993,27 @@ function IconPicker({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
+  // Bumped on every pick/reset so a slow FileReader that finishes after the
+  // user chose something else cannot overwrite the newer choice.
+  const pickSeq = useRef(0);
 
   const pickFile = (file: File | undefined) => {
     if (!file) return;
+    // Check the raw size before reading — base64 inflates it by ~4/3, so a
+    // file within the stated limit would otherwise fail the encoded-length
+    // check after being read.
+    if (file.size > MAX_ICON_BYTES) {
+      toast.error(t("settings.integrations.iconTooLarge"));
+      return;
+    }
+    const seq = ++pickSeq.current;
     const reader = new FileReader();
     reader.onload = () => {
+      if (seq !== pickSeq.current) return;
       const src = typeof reader.result === "string" ? reader.result : "";
-      if (!src) {
+      // `accept` is only a hint — a non-image or an empty result must fail
+      // loudly here, or `cleanIcon` silently drops it on the next load.
+      if (!/^data:image\//i.test(src)) {
         toast.error(t("settings.integrations.iconUploadFailed"));
       } else if (src.length > MAX_ICON_LENGTH) {
         toast.error(t("settings.integrations.iconTooLarge"));
@@ -2007,7 +2022,9 @@ function IconPicker({
         setOpen(false);
       }
     };
-    reader.onerror = () => toast.error(t("settings.integrations.iconUploadFailed"));
+    reader.onerror = () => {
+      if (seq === pickSeq.current) toast.error(t("settings.integrations.iconUploadFailed"));
+    };
     reader.readAsDataURL(file);
   };
 
@@ -2112,8 +2129,29 @@ function IntegrationsSection() {
         qc.invalidateQueries({ queryKey: ["integrations"] });
       });
   };
+  /** Apply a change against the *latest* cached blob, not the render that
+   *  scheduled it: an async callback (icon FileReader) can fire after the user
+   *  toggled another integration or setting, and a captured `settings` would
+   *  write that newer change back to its old value. */
+  const patch = (f: (cur: IntegrationSettings) => IntegrationSettings) => {
+    const raw = qc.getQueryData<string | null>(["integrations"]);
+    update(f(parseIntegrations(raw ?? null)));
+  };
   const setBuiltin = (key: BuiltinKey, cfg: BuiltinConfig) =>
-    update({ ...settings, builtins: { ...settings.builtins, [key]: cfg } });
+    patch((cur) => ({
+      ...cur,
+      builtins: { ...cur.builtins, [key]: cfg },
+    }));
+  /** Icon uploads land asynchronously; patch only the `icon` field on the
+   *  latest config so a toggle made while the file was reading survives. */
+  const setBuiltinIcon = (key: BuiltinKey, icon: string | undefined) =>
+    patch((cur) => {
+      const cfg = cur.builtins[key];
+      const next: BuiltinConfig = { ...cfg };
+      if (icon) next.icon = icon;
+      else delete next.icon;
+      return { ...cur, builtins: { ...cur.builtins, [key]: next } };
+    });
 
   const saveCustom = (c: CustomIntegration) => {
     const exists = settings.customs.some((x) => x.id === c.id);
@@ -2150,6 +2188,7 @@ function IntegrationsSection() {
             idKey={key}
             cfg={settings.builtins[key]}
             onChange={(cfg) => setBuiltin(key, cfg)}
+            onIconChange={(icon) => setBuiltinIcon(key, icon)}
           />
         ))}
       </div>
@@ -2263,10 +2302,12 @@ function BuiltinCard({
   idKey,
   cfg,
   onChange,
+  onIconChange,
 }: {
   idKey: BuiltinKey;
   cfg: BuiltinConfig;
   onChange: (cfg: BuiltinConfig) => void;
+  onIconChange: (icon: string | undefined) => void;
 }) {
   const { t } = useTranslation();
   const meta = BUILTIN_META[idKey];
@@ -2323,7 +2364,7 @@ function BuiltinCard({
           <IconPicker
             icon={cfg.icon}
             fallback={meta.icon}
-            onChange={(icon) => onChange({ ...cfg, icon })}
+            onChange={onIconChange}
           />
           <p className="integ-hint">{t(`settings.integrations.${idKey}Hint`)}</p>
         </div>
@@ -3323,6 +3364,9 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
   const [translateLang, setTranslateLang] = useState("");
   // Candidate cap for one AI dedup run; persisted on blur, clamped 10..=1000.
   const [dedupCap, setDedupCap] = useState("100");
+  // False until the saved cap has loaded. Saving before then would write the
+  // default 100 over a stored value the user never touched.
+  const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
   const savedKey = useRef("");
   const savedModel = useRef("");
   const savedBaseUrl = useRef("");
@@ -3446,7 +3490,13 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
         if (cap) setDedupCap(cap);
       })
       .catch(reportError)
-      .finally(() => { switching.current = false; setProfileBusy(false); });
+      .finally(() => {
+        // Unlock the cap input even if the load failed: a stuck disabled field
+        // is worse than one seeded with the default.
+        setDedupCapLoaded(true);
+        switching.current = false;
+        setProfileBusy(false);
+      });
   }, []);
 
   // Returns the save promise so callers can order follow-up work (e.g. cache
@@ -3686,12 +3736,15 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
           min={10}
           max={1000}
           step={1}
+          disabled={!dedupCapLoaded}
           aria-label={t("settings.advanced.dedupMaxCandidates")}
           value={dedupCap}
           onChange={(e) => setDedupCap(e.target.value)}
-          onBlur={() => {
-            const parsed = parseInt(dedupCap, 10);
-            const n = Number.isFinite(parsed) ? Math.min(1000, Math.max(10, parsed)) : 100;
+          onBlur={(e) => {
+            if (!dedupCapLoaded) return;
+            // `valueAsNumber` reads "1e2" as 100; parseInt would read it as 1.
+            const raw = e.currentTarget.valueAsNumber;
+            const n = Number.isFinite(raw) ? Math.min(1000, Math.max(10, Math.round(raw))) : 100;
             setDedupCap(String(n));
             save("dedup_max_candidates", String(n), t("settings.advanced.dedupMaxCandidates"));
           }}

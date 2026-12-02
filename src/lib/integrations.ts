@@ -185,9 +185,13 @@ export function schemeStaticallyValid(scheme: string): boolean {
 
 const emptyBuiltin = (): BuiltinConfig => ({ enabled: false });
 
-/** Longest icon string we persist — an uploaded image arrives as a `data:`
- *  URL, so anything past this is almost certainly a mistake. */
-export const MAX_ICON_LENGTH = 150_000;
+/** Largest raw image file the picker accepts (bytes). */
+export const MAX_ICON_BYTES = 150_000;
+
+/** Longest icon string we persist. Base64 inflates a raw file by ~4/3, plus
+ *  the `data:image/...;base64,` prefix, so the encoded cap must exceed the raw
+ *  cap or a file that passes the size check would be dropped on reload. */
+export const MAX_ICON_LENGTH = Math.ceil(MAX_ICON_BYTES * 4 / 3) + 256;
 
 /** Runtime list of valid icon names. `Icon.tsx` exports only the type, so the
  *  union is mirrored here to validate persisted values. */

@@ -47,6 +47,7 @@
       dedupUnsupported: "星标与稍后读视图不支持 AI 去重",
       dedupRunning: "已有去重任务正在进行",
       dedupCancelled: "已取消去重",
+      dedupSearchBlocked: "搜索时无法去重，请先清空搜索",
     },
     en: {
       unread: "Unread",
@@ -93,6 +94,7 @@
       dedupUnsupported: "AI dedup is unavailable for Starred and Read Later",
       dedupRunning: "A dedup run is already in progress",
       dedupCancelled: "Dedup cancelled",
+      dedupSearchBlocked: "Clear the search before running dedup",
     },
     ja: {
       unread: "未読",
@@ -139,6 +141,7 @@
       dedupUnsupported: "スター付きとあとで読むでは AI 重複整理を利用できません",
       dedupRunning: "重複整理はすでに実行中です",
       dedupCancelled: "重複整理をキャンセルしました",
+      dedupSearchBlocked: "検索中は重複整理を実行できません。検索をクリアしてください",
     },
   };
 
@@ -494,7 +497,12 @@
     $("mark-all-btn").disabled = Boolean(state.search.trim());
     $("mark-all-btn").style.opacity = state.search.trim() ? "0.35" : "";
     const dedupBtn = $("dedup-btn");
-    const dedupOk = dedupSupported() && !state.dedupRunId;
+    // Hidden outright in Starred / Read Later (curation, not dedup fodder).
+    const supported = dedupSupported();
+    dedupBtn.classList.toggle("hidden", !supported);
+    // A search filters the list, so a run would merge articles the user cannot
+    // see — same rule the desktop list uses for "mark all read".
+    const dedupOk = supported && !state.dedupRunId && !state.search.trim();
     dedupBtn.disabled = !dedupOk;
     dedupBtn.style.opacity = dedupOk ? "" : "0.35";
 
@@ -739,6 +747,12 @@
           readerHistoryEntry = true;
           readerEntryPushed = true;
         } catch {}
+      } else if (readerHistoryEntry) {
+        // Prev/next reuses the session's entry — point it at the article now
+        // on screen, so a reload reopens this one, not the first opened.
+        try {
+          window.history.replaceState({ paprReader: detail.id }, "");
+        } catch {}
       }
       renderReader();
 
@@ -969,6 +983,14 @@
   // is still going.
   const DEDUP_RUN_KEY = "paprDedupRunId";
 
+  // Server error codes are stable ids; translate the known ones and fall back
+  // to a generic line, so a zh/ja user never sees raw internal prose.
+  function dedupErrorText(code) {
+    if (code === "dedupUnsupportedScope") return tr("dedupUnsupported");
+    if (code === "dedupAlreadyRunning") return tr("dedupRunning");
+    return tr("dedupFailed");
+  }
+
   function setDedupBar(text) {
     const bar = $("dedup-bar");
     if (!text) {
@@ -977,16 +999,25 @@
       $("dedup-status").textContent = text;
       bar.classList.remove("hidden");
     }
-    const ok = dedupSupported() && !state.dedupRunId;
+    const supported = dedupSupported();
+    $("dedup-btn").classList.toggle("hidden", !supported);
+    const ok = supported && !state.dedupRunId && !state.search.trim();
     $("dedup-btn").disabled = !ok;
     $("dedup-btn").style.opacity = ok ? "" : "0.35";
   }
 
-  function stopDedupPolling() {
+  // Drop the run *without* forgetting it. Used when the reader/list is closed
+  // but the server may still be working: the poll timer stops, yet the run id
+  // survives so reopening the app can resume the progress bar.
+  function pauseDedupPolling() {
     if (dedupPollTimer) {
       clearTimeout(dedupPollTimer);
       dedupPollTimer = null;
     }
+  }
+
+  function stopDedupPolling() {
+    pauseDedupPolling();
     state.dedupRunId = null;
     try {
       sessionStorage.removeItem(DEDUP_RUN_KEY);
@@ -1012,12 +1043,17 @@
     try {
       s = await apiFetch(`/api/dedup/status?runId=${encodeURIComponent(runId)}`);
     } catch (e) {
-      stopDedupPolling();
-      setDedupBar(null);
-      // The server answers 404 "unknown runId" when the job is gone (app
-      // restarted, or a newer run replaced it). Nothing left to poll — and the
-      // raw English text is not something to show a zh/ja user.
-      if (!/unknown runId/i.test(e.message)) showToast(e.message);
+      // A 404 "unknown runId" is terminal: the job is gone (app restarted, or a
+      // newer run replaced it). Any other failure is transient — the server
+      // keeps running and holds the single-flight lock, so keep the id and
+      // retry instead of stranding the user with a re-enabled button that only
+      // answers 409.
+      if (/unknown runId/i.test(e.message)) {
+        stopDedupPolling();
+        setDedupBar(null);
+      } else {
+        dedupPollTimer = setTimeout(() => pollDedup(runId), 2000);
+      }
       return;
     }
     if (state.dedupRunId !== runId) return;
@@ -1030,23 +1066,39 @@
     setDedupBar(null);
     if (s.phase === "done") {
       const merged = s.mergedClusters || 0;
-      showToast(
-        merged > 0
-          ? tr("dedupMerged", { count: merged })
-          : tr("dedupNoSimilar")
-      );
+      // Clusters found but every merge failed: reporting "no similar articles"
+      // would hide a synthesis failure.
+      if (merged === 0 && (s.failedCount || 0) > 0) {
+        showToast(tr("dedupFailed"));
+      } else {
+        showToast(
+          merged > 0
+            ? tr("dedupMerged", { count: merged })
+            : tr("dedupNoSimilar")
+        );
+      }
       await loadBootstrap(true);
       await loadArticles(true, true);
     } else if (s.phase === "error") {
-      showToast(s.errorMessage || tr("dedupFailed"));
+      showToast(dedupErrorText(s.errorCode));
     } else if (s.phase === "cancelled") {
       showToast(tr("dedupCancelled"));
+      // Clusters committed before the cancel are already in the database.
+      if ((s.mergedClusters || 0) > 0) {
+        await loadBootstrap(true);
+        await loadArticles(true, true);
+      }
     }
   }
 
   async function startDedup() {
     if (!dedupSupported()) {
       showToast(tr("dedupUnsupported"));
+      return;
+    }
+    if (state.search.trim()) {
+      // A run ignores the search filter and would merge articles not on screen.
+      showToast(tr("dedupSearchBlocked"));
       return;
     }
     if (state.dedupRunId) return;
@@ -1058,6 +1110,9 @@
         body: JSON.stringify({
           kind: state.query.kind,
           value: state.query.value,
+          // Tapping the dedup button is the user's consent to send article
+          // text to the configured AI provider for this run.
+          consent: true,
         }),
       });
       if (!res || !res.runId) throw new Error(tr("dedupFailed"));
@@ -1068,10 +1123,16 @@
       setDedupBar(tr("dedupScanning", { count: 0 }));
       pollDedup(res.runId);
     } catch (e) {
-      // The server's coded errors (single-flight conflict) are stable ids, not
-      // prose — show the localised line instead of the raw code.
+      // The server's coded errors are stable ids, not prose — show the
+      // localised line instead of the raw code.
       showToast(
-        /dedupAlreadyRunning/.test(e.message) ? tr("dedupRunning") : e.message
+        /dedupAlreadyRunning/.test(e.message)
+          ? tr("dedupRunning")
+          : /dedupUnsupportedScope/.test(e.message)
+            ? tr("dedupUnsupported")
+            : /aiConsentRequired/.test(e.message)
+              ? tr("dedupFailed")
+              : e.message
       );
     } finally {
       btn.classList.remove("spinning");

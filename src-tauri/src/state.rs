@@ -48,7 +48,8 @@ pub struct DedupWebJob {
     pub merged_source_count: usize,
     pub failed_count: usize,
     pub first_merged_article_id: Option<i64>,
-    pub error_message: Option<String>,
+    /// Stable error code (frontend i18n key), not prose — set on failure.
+    pub error_code: Option<String>,
 }
 
 pub struct AppState {

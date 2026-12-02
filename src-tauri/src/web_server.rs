@@ -859,7 +859,19 @@ fn dedup_patch_job(state: &AppState, run_id: &str, f: impl FnOnce(&mut DedupWebJ
 
 /// Start a dedup run and return its id. Returns as soon as the job is
 /// registered — the pipeline runs on a spawned task.
-async fn dedup_start(app: &AppHandle, kind: Option<&str>, value: Option<i64>) -> AppResult<String> {
+async fn dedup_start(
+    app: &AppHandle,
+    kind: Option<&str>,
+    value: Option<i64>,
+    consent: bool,
+) -> AppResult<String> {
+    // The LAN surface exports full article text to the configured LLM provider,
+    // so a run requires an explicit per-run consent flag from the client (the
+    // mobile UI sets it when the user taps the dedup button). A missing flag is
+    // a silent export, not a default.
+    if !consent {
+        return Err(AppError::code("aiConsentRequired"));
+    }
     let query = dedup_query(kind, value);
     // Saved / read-later views are user curation, never dedup fodder (same
     // rule as the desktop command).
@@ -892,7 +904,7 @@ async fn dedup_start(app: &AppHandle, kind: Option<&str>, value: Option<i64>) ->
             merged_source_count: 0,
             failed_count: 0,
             first_merged_article_id: None,
-            error_message: None,
+            error_code: None,
         });
     }
 
@@ -916,7 +928,7 @@ async fn dedup_start(app: &AppHandle, kind: Option<&str>, value: Option<i64>) ->
                         DedupWebPhase::Error
                     };
                     if !cancelled {
-                        job.error_message = Some(e.to_string());
+                        job.error_code = Some(e.code_str().to_string());
                     }
                 });
             }
@@ -939,7 +951,7 @@ fn dedup_status(app: &AppHandle, run_id: &str) -> Option<Value> {
         "mergedSourceCount": job.merged_source_count,
         "failedCount": job.failed_count,
         "firstMergedArticleId": job.first_merged_article_id,
-        "errorMessage": job.error_message,
+        "errorCode": job.error_code,
     }))
 }
 
@@ -1021,6 +1033,12 @@ async fn dedup_run_web(
 
     // Stage 1: clustering. A request failure must leave a terminal run status
     // behind — nothing else would move the `running` row out of that state.
+    //
+    // Prompt-injection defence lives in `dedup`: `build_stage1_user_prompt`
+    // serialises titles/leads as a JSON array of inert strings (control chars
+    // stripped, lengths capped), `STAGE1_SYSTEM_PROMPT` rule 6 declares that
+    // data untrusted, and `parse_and_validate_clusters` drops every id not in
+    // the candidate set — so feed text can steer wording, never the merge set.
     let http = state.http();
     let stage1 = match ai::complete_chat_cancellable(
         &http,
@@ -1444,9 +1462,11 @@ async fn handle_request(
             struct Body {
                 kind: Option<String>,
                 value: Option<i64>,
+                #[serde(default)]
+                consent: bool,
             }
             match read_json_body::<Body>(req).await {
-                Ok(b) => match dedup_start(&app, b.kind.as_deref(), b.value).await {
+                Ok(b) => match dedup_start(&app, b.kind.as_deref(), b.value, b.consent).await {
                     Ok(run_id) => json_resp(StatusCode::OK, &json!({ "runId": run_id })),
                     Err(e) => dedup_err_resp(e),
                 },
