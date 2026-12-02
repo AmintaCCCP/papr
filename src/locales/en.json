@@ -868,7 +868,9 @@
       "translateEngineLlm": "LLM (AI provider above)",
       "translateLang": "Translation language",
       "translateLangDesc": "Default language articles are translated into. Defaults to the interface language; switchable per article from the reader",
-      "translateLangLabel": "Translation language"
+      "translateLangLabel": "Translation language",
+      "dedupMaxCandidates": "AI dedup candidate cap",
+      "dedupMaxCandidatesDesc": "Max unread articles analysed per dedup run (10-1000)"
     },
     "about": {
       "tagline": "A quiet, paper-like RSS reader",

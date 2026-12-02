@@ -868,7 +868,9 @@
       "translateEngineLlm": "LLM（上方 AI 服务商）",
       "translateLang": "翻译语言",
       "translateLangDesc": "文章翻译成的默认语言。默认跟随界面语言；可在阅读界面按文章临时切换",
-      "translateLangLabel": "翻译语言"
+      "translateLangLabel": "翻译语言",
+      "dedupMaxCandidates": "AI 去重候选上限",
+      "dedupMaxCandidatesDesc": "每次去重最多分析的未读文章数（10-1000）"
     },
     "about": {
       "tagline": "把信息流，变回一份安静的读物",

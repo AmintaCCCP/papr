@@ -3248,6 +3248,8 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
   // language until the user picks one.
   const [engine, setEngine] = useState<TranslateEngine>("llm");
   const [translateLang, setTranslateLang] = useState("");
+  // Candidate cap for one AI dedup run; persisted on blur, clamped 10..=1000.
+  const [dedupCap, setDedupCap] = useState("100");
   const savedKey = useRef("");
   const savedModel = useRef("");
   const savedBaseUrl = useRef("");
@@ -3342,9 +3344,10 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
       api.getSetting("ai_summary_prompt"),
       api.getSetting("translate_engine"),
       api.getSetting("translate_target_lang"),
+      api.getSetting("dedup_max_candidates"),
       api.defaultSummaryPrompt().catch(() => ""),
     ])
-      .then(([p, k, m, b, sp, eng, tl, dp]) => {
+      .then(([p, k, m, b, sp, eng, tl, cap, dp]) => {
         if (p === "openai" || p === "anthropic" || p === "deepseek")
           setProvider(p);
         if (k) {
@@ -3596,6 +3599,27 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
             save("translate_target_lang", v, t("settings.advanced.translateLangLabel")).then(() =>
               qc.invalidateQueries({ queryKey: ["setting", "translate_target_lang"] }),
             );
+          }}
+        />
+      </Row>
+      <Row
+        label={t("settings.advanced.dedupMaxCandidates")}
+        desc={t("settings.advanced.dedupMaxCandidatesDesc")}
+      >
+        <input
+          className="s-text-input"
+          type="number"
+          min={10}
+          max={1000}
+          step={1}
+          aria-label={t("settings.advanced.dedupMaxCandidates")}
+          value={dedupCap}
+          onChange={(e) => setDedupCap(e.target.value)}
+          onBlur={() => {
+            const parsed = parseInt(dedupCap, 10);
+            const n = Number.isFinite(parsed) ? Math.min(1000, Math.max(10, parsed)) : 100;
+            setDedupCap(String(n));
+            save("dedup_max_candidates", String(n), t("settings.advanced.dedupMaxCandidates"));
           }}
         />
       </Row>
