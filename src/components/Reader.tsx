@@ -1163,6 +1163,8 @@ export default function Reader({ onToast }: Props) {
           feedTitle: r.feedTitle ?? "",
           snippet: r.snippet ?? "",
         })),
+        // A "Allow Once" from the budget banner bypasses the cap for this run.
+        useUi.getState().takeBudgetBypass(),
       );
       const scoreById = new Map(ratings.map((r) => [r.id, r.score]));
       // Scored articles by score desc (ties keep the feed's own order), then

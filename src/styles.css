@@ -4581,6 +4581,18 @@ button { font-family: inherit; }
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
+.ai-budget-empty,
+.ai-budget-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.ai-usage-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  opacity: .55;
+}
 .ai-usage-bars {
   display: flex;
   flex-direction: column;

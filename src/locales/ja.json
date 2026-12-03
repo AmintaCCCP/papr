@@ -890,6 +890,7 @@
     },
     "ai": {
       "strongTitle": "メインモデル（Strong · 深い読解 / ブリーフィング / チャット）",
+      "intro": "クラウド API を使うか、ローカルの Ollama（無料・キー不要）を利用できます。",
       "fastTitle": "高速モデル（Fast · 要約 / 翻訳 / トリアージ / クラスタリング）",
       "fastEnabled": "独立した高速モデルを使う",
       "fastEnabledDesc": "オフのときは軽量タスクがすべてメインモデルを使います",
@@ -923,6 +924,7 @@
       "budgetPolicy": "上限に達したとき",
       "budgetPolicyBlock": "クラウド要求を停止",
       "budgetPolicyFallback": "ローカル Ollama にフォールバック",
+      "budgetPolicyFallbackHint": "ローカル Ollama モデルが未設定です。プライマリまたは Fast スロットに設定すると、超過時にローカルで実行できます。",
       "budgetUsedLabel": "使用 {{used}} / 上限 {{limit}}",
       "budgetUnlimited": "上限なし",
       "budgetLocalSaved": "ローカル節約: {{count}} 回",

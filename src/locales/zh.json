@@ -890,6 +890,7 @@
     },
     "ai": {
       "strongTitle": "主模型（Strong · 深度理解 / 简报 / 对话）",
+      "intro": "支持云端 API，或使用本机 Ollama（零费用、免 Key）。",
       "fastTitle": "轻量快速模型（Fast · 摘要 / 翻译 / 分诊 / 聚类）",
       "fastEnabled": "启用独立快速模型",
       "fastEnabledDesc": "关闭时所有轻量任务自动复用主模型",
@@ -923,6 +924,7 @@
       "budgetPolicy": "超额处理策略",
       "budgetPolicyBlock": "暂停云端请求",
       "budgetPolicyFallback": "自动降级到本地 Ollama",
+      "budgetPolicyFallbackHint": "尚未配置本地 Ollama 模型。请在主模型或快速模型槽位中配置，以便超额时在本地运行。",
       "budgetUsedLabel": "已用 {{used}} / 上限 {{limit}}",
       "budgetUnlimited": "无上限",
       "budgetLocalSaved": "本地节省: {{count}} 次",

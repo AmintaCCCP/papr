@@ -65,6 +65,12 @@ function needsKey(slot: AiSlotConfig): boolean {
   return slot.provider !== "ollama" && !isLoopbackUrl(slot.baseUrl);
 }
 
+/** Whether any slot can serve as the `fallback_local` budget fallback
+ *  (mirrors `local_ollama_config` on the Rust side). */
+function hasLocalSlot(config: AiRoutingConfig): boolean {
+  return [config.strong, config.fast].some((s) => s.provider === "ollama");
+}
+
 function formatUsd(v: number): string {
   return `$${v.toFixed(2)}`;
 }
@@ -223,6 +229,12 @@ export default function AiSettingsSection({
     try {
       const found = await api.detectOllamaModels(cur[which].baseUrl.trim() || undefined);
       setModels((m) => ({ ...m, [which]: found }));
+      // Spec §5.1 chain A step 4: an empty model field adopts the first
+      // non-embedding model the server reports, so the slot is usable at once.
+      if (!cur[which].model.trim()) {
+        const first = found.find((m) => !/embed/i.test(m.name));
+        if (first) setSlot(which, "model", first.name, true);
+      }
     } catch {
       setModels((m) => ({ ...m, [which]: [] }));
       setDetectError(which);
@@ -309,6 +321,7 @@ export default function AiSettingsSection({
 
   return (
     <>
+      <p className="settings-group-desc">{t("settings.ai.intro")}</p>
       <SlotSection
         which="strong"
         title={t("settings.ai.strongTitle")}
@@ -421,6 +434,15 @@ export default function AiSettingsSection({
               </span>
             )}
           </div>
+          {usageData && usageData.totalRequests === 0 && (
+            <div className="ai-budget-empty">{t("settings.ai.budgetEmpty")}</div>
+          )}
+          {usage.isPending && (
+            <div className="ai-usage-skeleton" aria-hidden="true">
+              <div className="ai-budget-bar" />
+              <div className="ai-budget-bar" />
+            </div>
+          )}
           {usageData && usageData.byTask.length > 0 && (
             <div className="ai-usage-bars">
               {[...usageData.byTask]
@@ -501,6 +523,9 @@ export default function AiSettingsSection({
             onChange={(v) => commitField("exceededPolicy", v)}
           />
         </Row>
+        {config.exceededPolicy === "fallback_local" && !hasLocalSlot(config) && (
+          <div className="ai-budget-hint">{t("settings.ai.budgetPolicyFallbackHint")}</div>
+        )}
       </div>
 
       <div className="settings-group">
@@ -688,6 +713,9 @@ function SlotSection({
             onChange("apiKey", "", false);
             onChange("model", defaults[v as AiProvider].model, false);
             onChange("baseUrl", defaults[v as AiProvider].baseUrl, true);
+            // Spec §5.1 chain A: switching to Ollama probes the local server
+            // straight away so the model picker fills without a second click.
+            if (v === "ollama") onDetect();
           }}
         />
       </Row>
@@ -743,6 +771,7 @@ function SlotSection({
         <Row label={t("settings.ai.ollamaNotRunning")}>
           <span className="ai-test-err" role="status">
             {t("settings.ai.ollamaEmpty")}
+            {slot.baseUrl.trim() ? ` (${slot.baseUrl.trim()})` : ""}
           </span>
         </Row>
       )}

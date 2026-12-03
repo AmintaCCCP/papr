@@ -157,6 +157,8 @@ describe("Reader auto-translate (delayed settings, real job store)", () => {
       "ja",
       "google",
       expect.any(Function),
+      // The one-shot budget bypass is unarmed here, so it passes `false`.
+      false,
     );
   });
 

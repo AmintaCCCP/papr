@@ -6,6 +6,7 @@
 
 import { create } from "zustand";
 import * as api from "./api";
+import { useUi } from "./store";
 import { errorText } from "./lib/errors";
 import { reportError } from "./toast";
 import type { ArticlePreviewTranslation, ArticleSummary } from "./types";
@@ -80,7 +81,13 @@ export const useListTranslation = create<ListTranslationState>((set, get) => {
     }));
 
     api
-      .translateArticlePreview(next.articleId, next.lang, next.engine)
+      .translateArticlePreview(
+        next.articleId,
+        next.lang,
+        next.engine,
+        // A "Allow Once" from the budget banner bypasses the cap for this job.
+        useUi.getState().takeBudgetBypass(),
+      )
       .then((result: ArticlePreviewTranslation) => {
         set((s) => ({
           jobs: {

@@ -356,11 +356,17 @@ impl AiConfig {
     /// True when `url` points at the loopback interface (`localhost`,
     /// `127.0.0.1`, `::1`) — the only place an empty API key is tolerated for a
     /// non-Ollama provider. A malformed URL is not loopback.
+    ///
+    /// `Url::host_str()` returns the serialized host, and an IPv6 literal keeps
+    /// its brackets (`"[::1]"`), so both spellings are matched.
     pub fn is_loopback_url(url: &str) -> bool {
         let Ok(parsed) = url::Url::parse(url.trim()) else {
             return false;
         };
-        matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"))
+        matches!(
+            parsed.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+        )
     }
 }
 
@@ -1089,6 +1095,20 @@ pub async fn complete_chat(
     user: &str,
     max_tokens: u32,
 ) -> AppResult<String> {
+    Ok(complete_chat_usage(client, cfg, system, user, max_tokens)
+        .await?
+        .0)
+}
+
+/// Like [`complete_chat`], but also returns the token accounting so a caller
+/// that keeps the usage ledger (translation) does not have to re-estimate it.
+pub async fn complete_chat_usage(
+    client: &Client,
+    cfg: &AiConfig,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> AppResult<(String, TokenUsage)> {
     // A sink that discards deltas; `consume_sse` still accumulates the full text.
     let mut discard = |_: &str| true;
     let outcome = if cfg.provider.is_openai_compatible() {
@@ -1096,7 +1116,7 @@ pub async fn complete_chat(
     } else {
         stream_anthropic(client, cfg, system, user, &mut discard, max_tokens).await
     }?;
-    Ok(outcome.text)
+    Ok((outcome.text, outcome.usage))
 }
 
 /// Run a completion to the end with wakeable cancellation support.
@@ -1836,6 +1856,33 @@ mod tests {
         .expect("a loopback OpenAI-compatible endpoint needs no key");
         assert!(cfg.is_local());
         assert_eq!(cfg.base_url, "http://localhost:1234/v1");
+    }
+
+    #[test]
+    fn an_ipv6_loopback_base_url_allows_an_empty_key() {
+        // `Url::host_str()` keeps IPv6 brackets, so `http://[::1]:1234/v1` must
+        // still count as loopback (doc §6.2 names `"[::1]"` explicitly).
+        for url in [
+            "http://[::1]:1234/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://localhost:1234/v1",
+        ] {
+            assert!(
+                AiConfig::is_loopback_url(url),
+                "{url} must be recognised as loopback"
+            );
+            let cfg = AiConfig::new(
+                Some("openai".into()),
+                Some("".into()),
+                Some("local-model".into()),
+                Some(url.into()),
+            )
+            .unwrap_or_else(|_| panic!("{url} is loopback and needs no key"));
+            assert!(cfg.is_local());
+        }
+        // A non-loopback host is not, and still requires a key.
+        assert!(!AiConfig::is_loopback_url("http://192.168.1.9:1234/v1"));
+        assert!(!AiConfig::is_loopback_url("not a url"));
     }
 
     #[test]

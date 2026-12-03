@@ -95,10 +95,18 @@ function renderSection() {
 
 beforeEach(() => {
   h.config.strong = { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" };
+  h.config.fast = {
+    provider: "ollama",
+    apiKey: "",
+    model: "qwen2.5:7b",
+    baseUrl: "http://127.0.0.1:11434/v1",
+  };
   h.config.fastEnabled = false;
   h.config.monthlyLimitUsd = 8;
+  h.config.exceededPolicy = "block";
   h.getAiRoutingConfig.mockImplementation(async () => ({ ...h.config }));
   h.saveAiRoutingConfig.mockClear();
+  h.detectOllamaModels.mockClear();
 });
 
 afterEach(cleanup);
@@ -160,5 +168,46 @@ describe("AiSettingsSection", () => {
         expect.objectContaining({ monthlyLimitUsd: 20 }),
       ),
     );
+  });
+
+  it("shows the empty-ledger message when nothing was recorded", async () => {
+    h.getAiUsageSummary.mockImplementationOnce(async () => ({
+      periodLabel: "2026-12",
+      totalRequests: 0,
+      localRequests: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      cloudEstimatedUsd: 0,
+      monthlyLimitUsd: 8,
+      warnPct: 80,
+      exceededPolicy: "block" as const,
+      byTask: [],
+    }));
+    const { container } = renderSection();
+    await waitFor(() =>
+      expect(container.textContent).toContain(i18n.t("settings.ai.budgetEmpty")),
+    );
+  });
+
+  it("guides the user to configure a local model when fallback has none", async () => {
+    h.config.strong = { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" };
+    h.config.fast = { provider: "openai", apiKey: "sk-test", model: "", baseUrl: "" };
+    h.config.exceededPolicy = "fallback_local";
+    const { container } = renderSection();
+    await waitFor(() =>
+      expect(container.textContent).toContain(i18n.t("settings.ai.budgetPolicyFallbackHint")),
+    );
+  });
+
+  it("probes Ollama as soon as the provider switches to it", async () => {
+    const { container } = renderSection();
+    const provider = await waitFor(() => {
+      const el = container.querySelector<HTMLSelectElement>("#ai-strong-provider");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    h.detectOllamaModels.mockClear();
+    fireEvent.change(provider, { target: { value: "ollama" } });
+    await waitFor(() => expect(h.detectOllamaModels).toHaveBeenCalled());
   });
 });

@@ -890,6 +890,7 @@
     },
     "ai": {
       "strongTitle": "Primary model (Strong · deep reading, briefings, chat)",
+      "intro": "Use a cloud API, or run Ollama locally (free, no key).",
       "fastTitle": "Fast model (Fast · summaries, translation, triage, clustering)",
       "fastEnabled": "Use a separate fast model",
       "fastEnabledDesc": "When off, every light task reuses the primary model",
@@ -923,6 +924,7 @@
       "budgetPolicy": "When the cap is reached",
       "budgetPolicyBlock": "Pause cloud requests",
       "budgetPolicyFallback": "Fall back to local Ollama",
+      "budgetPolicyFallbackHint": "No Ollama model is configured. Add one in the Primary or Fast slot so fallback can run locally.",
       "budgetUsedLabel": "Used {{used}} / limit {{limit}}",
       "budgetUnlimited": "no limit",
       "budgetLocalSaved": "Local saved: {{count}} calls",

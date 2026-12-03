@@ -2121,9 +2121,9 @@ pub(crate) fn resolve_ai_for_task(
                     status.fallback_model = Some(model);
                 }
                 None => {
-                    status.state = "exceeded_blocked".to_string();
-                    status.pct = pct;
-                    let _ = status;
+                    // The verdict is recomputed by the caller's reporting
+                    // wrapper so the "paused" banner can render; there is no
+                    // resolved call to carry it out of here.
                     return Err(AppError::code("aiBudgetExceeded"));
                 }
             }
@@ -2207,6 +2207,45 @@ fn emit_budget_status(app: &AppHandle, status: &BudgetStatus) {
     if status.state != "ok" {
         let _ = app.emit("ai:budget-status", status);
     }
+}
+
+/// Resolve a task for a UI-triggered call, and when the gate hard-blocks it
+/// (no local fallback, policy `block`) push the red "cloud requests paused"
+/// banner before returning the error. Without this the §4.2 state-3 banner
+/// could never render — the only signal was the error toast.
+fn resolve_for_ui(
+    app: &AppHandle,
+    conn: &rusqlite::Connection,
+    task: AiTaskKind,
+    bypass: bool,
+) -> AppResult<ResolvedAiCall> {
+    match resolve_ai_for_task(conn, task, bypass) {
+        Ok(resolved) => {
+            emit_budget_status(app, &resolved.budget_status);
+            Ok(resolved)
+        }
+        Err(e) => {
+            if e.code_str() == "aiBudgetExceeded" {
+                emit_budget_status(app, &blocked_budget_status(conn));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The verdict the hard-block path reports to the banner: the cap is reached
+/// and no local fallback could take the call.
+fn blocked_budget_status(conn: &rusqlite::Connection) -> BudgetStatus {
+    let limit = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
+    let used = db::current_month_cloud_usd(conn).unwrap_or(0.0);
+    let mut status = BudgetStatus::ok(used, limit);
+    status.state = "exceeded_blocked".to_string();
+    status.pct = if limit > 0.0 {
+        (used / limit * 100.0).clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    status
 }
 
 /// Probe a local Ollama server for its installed models.
@@ -2363,6 +2402,30 @@ pub(crate) fn build_translate_selection(
     })
 }
 
+/// The desktop UI's variant of [`build_translate_selection`]: it routes the LLM
+/// engine through the budget gate with the same banner reporting as every other
+/// AI command, and hands back the [`UsageStamp`] so the translation's tokens
+/// land in the ledger. Machine-translation engines cost nothing, so they get
+/// `None`.
+fn build_translate_selection_for_ui(
+    app: &AppHandle,
+    conn: &rusqlite::Connection,
+    engine: &str,
+    bypass_budget_once: bool,
+) -> AppResult<(translate::Selection, Option<UsageStamp>)> {
+    Ok(match engine {
+        "google" => (translate::Selection::Google, None),
+        "bing" => (translate::Selection::Bing, None),
+        "deepl" => (translate::Selection::Deepl, None),
+        _ => {
+            let resolved =
+                resolve_for_ui(app, conn, AiTaskKind::Translate, bypass_budget_once)?;
+            let stamp = UsageStamp::new(&resolved);
+            (translate::Selection::Llm(resolved.cfg), Some(stamp))
+        }
+    })
+}
+
 /// Truncate to at most `max` characters without splitting a UTF-8 boundary.
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
@@ -2447,7 +2510,8 @@ pub async fn ai_summarize(
         (
             title,
             body,
-            resolve_ai_for_task(
+            resolve_for_ui(
+                &app,
                 &conn,
                 AiTaskKind::Summary,
                 bypass_budget_once.unwrap_or(false),
@@ -2469,7 +2533,6 @@ pub async fn ai_summarize(
     let user = summary_user_turn(&title, &body);
 
     let http = state.http();
-    emit_budget_status(&app, &resolved.budget_status);
     let stamp = UsageStamp::new(&resolved);
     let result =
         stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
@@ -2514,7 +2577,8 @@ pub async fn ai_ask(
 ) -> AppResult<()> {
     let (resolved, context, lang) = {
         let conn = state.read().await;
-        let resolved = resolve_ai_for_task(
+        let resolved = resolve_for_ui(
+            &app,
             &conn,
             AiTaskKind::Chat,
             bypass_budget_once.unwrap_or(false),
@@ -2549,7 +2613,6 @@ pub async fn ai_ask(
     };
 
     let http = state.http();
-    emit_budget_status(&app, &resolved.budget_status);
     let stamp = UsageStamp::new(&resolved);
     let result =
         stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
@@ -2592,8 +2655,10 @@ pub struct AiRating {
 /// Scores are not persisted — the ordering is a client-side view state.
 #[tauri::command]
 pub async fn ai_rate_articles(
+    app: AppHandle,
     state: State<'_, AppState>,
     articles: Vec<AiRateInput>,
+    bypass_budget_once: Option<bool>,
 ) -> AppResult<Vec<AiRating>> {
     if articles.is_empty() {
         return Ok(vec![]);
@@ -2601,7 +2666,12 @@ pub async fn ai_rate_articles(
     let (resolved, lang) = {
         let conn = state.read().await;
         (
-            resolve_ai_for_task(&conn, AiTaskKind::Triage, false)?,
+            resolve_for_ui(
+                &app,
+                &conn,
+                AiTaskKind::Triage,
+                bypass_budget_once.unwrap_or(false),
+            )?,
             response_language(&conn),
         )
     };
@@ -2742,17 +2812,24 @@ pub struct ChatTurn {
 /// short — a chat session about a single article).
 #[tauri::command]
 pub async fn ai_article_chat(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
     history: Vec<ChatTurn>,
     question: String,
+    bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
     let ((title, body), resolved, lang) = {
         let conn = state.read().await;
         (
             db::article_text(&conn, article_id)?,
-            resolve_ai_for_task(&conn, AiTaskKind::Chat, false)?,
+            resolve_for_ui(
+                &app,
+                &conn,
+                AiTaskKind::Chat,
+                bypass_budget_once.unwrap_or(false),
+            )?,
             response_language(&conn),
         )
     };
@@ -2822,11 +2899,21 @@ const CHAT_QUESTION_BUDGET: usize = 4000;
 
 /// Stream an AI briefing that synthesizes the most recent articles by theme.
 #[tauri::command]
-pub async fn ai_digest(state: State<'_, AppState>, on_token: Channel<AiEvent>) -> AppResult<()> {
+pub async fn ai_digest(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bypass_budget_once: Option<bool>,
+    on_token: Channel<AiEvent>,
+) -> AppResult<()> {
     let (resolved, articles, lang) = {
         let conn = state.read().await;
         (
-            resolve_ai_for_task(&conn, AiTaskKind::Briefing, false)?,
+            resolve_for_ui(
+                &app,
+                &conn,
+                AiTaskKind::Briefing,
+                bypass_budget_once.unwrap_or(false),
+            )?,
             db::digest_source(&conn, 30)?,
             response_language(&conn),
         )
@@ -3363,6 +3450,7 @@ const MAX_AGENT_TOOL_ROUNDS: usize = 5;
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ai_global_chat(
+    app: AppHandle,
     state: State<'_, AppState>,
     run_id: String,
     session_id: Option<String>,
@@ -3374,6 +3462,7 @@ pub async fn ai_global_chat(
 ) -> AppResult<()> {
     let cancel_flag = state.register_ai_run(&run_id, session_id.as_deref());
     let result = ai_global_chat_inner(
+        &app,
         &state,
         &cancel_flag,
         session_id.as_deref(),
@@ -3397,6 +3486,7 @@ fn escape_context_boundary(raw: &str) -> String {
 }
 
 async fn ai_global_chat_inner(
+    app: &AppHandle,
     state: &State<'_, AppState>,
     cancel: &std::sync::Arc<ai::CancelSignal>,
     session_id: Option<&str>,
@@ -3409,7 +3499,7 @@ async fn ai_global_chat_inner(
     let (resolved, lang, context_text) = {
         let conn = state.read().await;
         (
-            resolve_ai_for_task(&conn, AiTaskKind::Chat, bypass_budget_once)?,
+            resolve_for_ui(app, &conn, AiTaskKind::Chat, bypass_budget_once)?,
             response_language(&conn),
             build_context_block(&conn, contexts),
         )
@@ -3710,6 +3800,7 @@ pub async fn ai_delete_briefing(state: State<'_, AppState>, id: i64) -> AppResul
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ai_generate_briefing(
+    app: AppHandle,
     state: State<'_, AppState>,
     run_id: String,
     days: i64,
@@ -3727,7 +3818,8 @@ pub async fn ai_generate_briefing(
         let (resolved, articles, lang) = {
             let conn = state.read().await;
             (
-                resolve_ai_for_task(
+                resolve_for_ui(
+                    &app,
                     &conn,
                     AiTaskKind::Briefing,
                     bypass_budget_once.unwrap_or(false),
@@ -4413,17 +4505,19 @@ pub(crate) fn text_for_selector(fragment: &str, selector: &str) -> String {
 /// as rows enter the virtualized viewport.
 #[tauri::command]
 pub async fn translate_article_preview(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
     lang: String,
     engine: String,
+    bypass_budget_once: Option<bool>,
 ) -> AppResult<ArticlePreviewTranslation> {
     let engine = if engine.trim().is_empty() {
         "llm".to_string()
     } else {
         engine
     };
-    let (title, snippet, sel, target) = {
+    let (title, snippet, sel, stamp, target) = {
         let conn = state.read().await;
         let target = if lang.trim().is_empty() {
             translate_target_lang(&conn)
@@ -4442,10 +4536,17 @@ pub async fn translate_article_preview(
             });
         }
         let (title, body) = db::article_preview_text(&conn, article_id)?;
+        let (sel, stamp) = build_translate_selection_for_ui(
+            &app,
+            &conn,
+            &engine,
+            bypass_budget_once.unwrap_or(false),
+        )?;
         (
             title,
             truncate(body.trim(), db::PREVIEW_SNIPPET_CHARS),
-            build_translate_selection(&conn, &engine)?,
+            sel,
+            stamp,
             target,
         )
     };
@@ -4460,9 +4561,12 @@ pub async fn translate_article_preview(
     // tag" covers it, and a single prompt can never drift between the two paths.
     let system = translate::translate_system_prompt(translate::language_name(&target));
     let source = preview_translation_html(&title, &snippet);
-    let raw = backend
-        .translate_batch(&http, &system, &source, &target)
+    let (raw, usage) = backend
+        .translate_batch_usage(&http, &system, &source, &target)
         .await?;
+    if let (Some(stamp), Some(usage)) = (&stamp, usage) {
+        stamp.record(&*state.db.lock().await, usage, "ok");
+    }
     let clean = sanitize::sanitize(raw.trim(), None);
     let translated_title = text_for_selector(&clean, "h1");
     let translated_snippet = text_for_selector(&clean, "p");
@@ -4507,13 +4611,15 @@ pub async fn translate_article_preview(
 /// interrupting any of them.
 #[tauri::command]
 pub async fn ai_translate(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
     lang: String,
     engine: String,
+    bypass_budget_once: Option<bool>,
     on_event: Channel<TranslateEvent>,
 ) -> AppResult<()> {
-    let (source_html, article_title, sel, target) = {
+    let (source_html, article_title, sel, stamp, target) = {
         let conn = state.read().await;
         let detail = db::get_article(&conn, article_id)?;
         // Translate the richest body available: the extracted full text when the
@@ -4530,12 +4636,13 @@ pub async fn ai_translate(
         } else {
             lang
         };
-        (
-            source,
-            detail.title,
-            build_translate_selection(&conn, &engine)?,
-            target,
-        )
+        let (sel, stamp) = build_translate_selection_for_ui(
+            &app,
+            &conn,
+            &engine,
+            bypass_budget_once.unwrap_or(false),
+        )?;
+        (source, detail.title, sel, stamp, target)
     };
     if source_html.trim().is_empty() {
         return Err(AppError::code("noArticleBody"));
@@ -4578,11 +4685,15 @@ pub async fn ai_translate(
         None
     } else {
         let title_source = format!("<h1>{}</h1>", escape_preview_text(article_title.trim()));
+        let title_stamp = stamp.as_ref().map(UsageStamp::restart);
         match backend
-            .translate_batch(&http, &system, &title_source, &target)
+            .translate_batch_usage(&http, &system, &title_source, &target)
             .await
         {
-            Ok(raw) => {
+            Ok((raw, usage)) => {
+                if let (Some(s), Some(u)) = (&title_stamp, usage) {
+                    s.record(&*state.db.lock().await, u, "ok");
+                }
                 let clean = sanitize::sanitize(raw.trim(), None);
                 let text = text_for_selector(&clean, "h1");
                 (!text.trim().is_empty()).then_some(text)
@@ -4602,9 +4713,13 @@ pub async fn ai_translate(
     // Translated tweet bodies, in document order, for the splice below.
     let mut bodies: Vec<String> = Vec::new();
     for (i, batch) in batches.iter().enumerate() {
-        let raw = backend
-            .translate_batch(&http, &system, batch, &target)
+        let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
+        let (raw, usage) = backend
+            .translate_batch_usage(&http, &system, batch, &target)
             .await?;
+        if let (Some(s), Some(u)) = (&batch_stamp, usage) {
+            s.record(&*state.db.lock().await, u, "ok");
+        }
         // Engine output (LLM or machine translation) is untrusted, so each batch
         // passes through a sanitizer before it reaches the webview or the
         // database. Source URLs are already absolute (sanitized at ingestion),
@@ -5694,5 +5809,109 @@ mod tests {
         let got = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
         assert!(got.cfg.is_local());
         assert_eq!(got.budget_status.state, "ok");
+    }
+
+    #[test]
+    fn budget_blocks_at_exactly_the_limit_not_only_over_it() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+        // Spent exactly the cap: `used >= limit` must block, not warn.
+        spend(&conn, 5.0);
+        assert!(resolve_ai_for_task(&conn, AiTaskKind::Chat, false).is_err());
+
+        // One cent under the cap still runs (warning only).
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        db::set_setting(&conn, "ai_budget_warn_pct", "80").unwrap();
+        spend(&conn, 4.99);
+        let ok = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert_eq!(ok.budget_status.state, "warning");
+    }
+
+    #[test]
+    fn prior_month_spend_does_not_count_against_this_month() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "1").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+        spend(&conn, 9.0);
+        // Backdate the only row into the previous month: the new month starts
+        // from zero and the call is not blocked.
+        conn.execute(
+            "UPDATE ai_usage_logs SET created_at = datetime('now', '-1 month')",
+            [],
+        )
+        .unwrap();
+        assert!(db::current_month_cloud_usd(&conn).unwrap() < 1e-9);
+        let got = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert_eq!(got.budget_status.state, "ok");
+    }
+
+    #[test]
+    fn usage_stamp_writes_one_ledger_row_with_estimated_cost() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        cloud_slot(&conn, "ai_fast_");
+        db::set_setting(&conn, "ai_fast_enabled", "true").unwrap();
+        let resolved = resolve_ai_for_task(&conn, AiTaskKind::Summary, false).unwrap();
+        let stamp = UsageStamp::new(&resolved);
+        stamp.record(
+            &conn,
+            ai::TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 500,
+                is_estimated: false,
+            },
+            "ok",
+        );
+        let rows = db::list_ai_usage(&conn, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].task_kind, "summary");
+        assert_eq!(rows[0].tier, "fast");
+        assert_eq!(rows[0].provider, "openai");
+        assert_eq!(rows[0].input_tokens, 1_000);
+        assert_eq!(rows[0].output_tokens, 500);
+        assert_eq!(rows[0].status, "ok");
+        assert!(rows[0].estimated_usd > 0.0);
+    }
+
+    #[test]
+    fn a_blocked_call_reports_the_exceeded_blocked_verdict() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "4").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+        spend(&conn, 5.0);
+
+        let status = blocked_budget_status(&conn);
+        assert_eq!(status.state, "exceeded_blocked");
+        assert_eq!(status.used_usd, 5.0);
+        assert_eq!(status.limit_usd, 4.0);
+        assert!((status.pct - 100.0).abs() < 1e-9);
+        assert!(status.fallback_model.is_none());
+    }
+
+    #[test]
+    fn a_local_usage_stamp_records_zero_cost() {
+        let conn = routing_conn();
+        local_slot(&conn, "");
+        let resolved = resolve_ai_for_task(&conn, AiTaskKind::Translate, false).unwrap();
+        UsageStamp::new(&resolved).record(
+            &conn,
+            ai::TokenUsage {
+                input_tokens: 2_000,
+                output_tokens: 1_000,
+                is_estimated: true,
+            },
+            "ok",
+        );
+        let rows = db::list_ai_usage(&conn, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_local);
+        assert_eq!(rows[0].estimated_usd, 0.0);
+        assert_eq!(db::current_month_cloud_usd(&conn).unwrap(), 0.0);
     }
 }

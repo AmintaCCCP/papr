@@ -239,16 +239,29 @@ export function aiArticleChat(
   history: ChatTurn[],
   question: string,
   onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
 ): Promise<void> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
-  return invoke<void>("ai_article_chat", { articleId, history, question, onToken: channel });
+  return invoke<void>("ai_article_chat", {
+    articleId,
+    history,
+    question,
+    onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 }
 
-export function aiDigest(onToken: (e: AiEvent) => void): Promise<void> {
+export function aiDigest(
+  onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
+): Promise<void> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
-  return invoke<void>("ai_digest", { onToken: channel });
+  return invoke<void>("ai_digest", {
+    onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 }
 
 export function aiGlobalChat(
@@ -303,8 +316,8 @@ export interface AiRating {
 /** Score article importance for the reader's empty-state "sort by
  *  importance" quick action. One one-shot completion; the strict-JSON reply
  *  is parsed backend-side so callers get clean typed data. */
-export const aiRateArticles = (articles: AiRateInput[]) =>
-  invoke<AiRating[]>("ai_rate_articles", { articles });
+export const aiRateArticles = (articles: AiRateInput[], bypassBudgetOnce?: boolean) =>
+  invoke<AiRating[]>("ai_rate_articles", { articles, bypassBudgetOnce: bypassBudgetOnce ?? null });
 
 export const aiListBriefings = () =>
   invoke<AiBriefing[]>("ai_list_briefings");
@@ -373,16 +386,33 @@ export function aiTranslate(
   lang: string,
   engine: string,
   onEvent: (e: TranslateEvent) => void,
+  bypassBudgetOnce?: boolean,
 ): Promise<void> {
   const channel = new Channel<TranslateEvent>();
   channel.onmessage = onEvent;
-  return invoke<void>("ai_translate", { articleId, lang, engine, onEvent: channel });
+  return invoke<void>("ai_translate", {
+    articleId,
+    lang,
+    engine,
+    onEvent: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 }
 
 /** Translate only the list preview fields for an article and persist them in the
  *  preview cache. */
-export const translateArticlePreview = (articleId: number, lang: string, engine: string) =>
-  invoke<ArticlePreviewTranslation>("translate_article_preview", { articleId, lang, engine });
+export const translateArticlePreview = (
+  articleId: number,
+  lang: string,
+  engine: string,
+  bypassBudgetOnce?: boolean,
+) =>
+  invoke<ArticlePreviewTranslation>("translate_article_preview", {
+    articleId,
+    lang,
+    engine,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 
 // ── RSSHub route marketplace ──
 /** The whole bundled route catalog (slim JSON). Cached for the session —
