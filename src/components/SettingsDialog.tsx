@@ -1572,7 +1572,7 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   return (
     <div className="settings-group">
       <h3 className="settings-group-title">{t("settings.sync.mobileWebTitle")}</h3>
-      <p className="modal-hint" style={{ marginBottom: 12 }}>
+      <p className="settings-group-desc" style={{ marginBottom: 12 }}>
         {t("settings.sync.mobileWebDesc")}
       </p>
 
@@ -1871,7 +1871,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
           </>
         ) : (
           <>
-            <p className="modal-hint" style={{ marginBottom: 14 }}>
+            <p className="settings-group-desc" style={{ marginBottom: 14 }}>
               {t("settings.sync.connectHint")}
             </p>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
