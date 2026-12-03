@@ -4175,7 +4175,9 @@ pub async fn ai_dedup_articles(
                 candidates,
             )
         };
-        emit_budget_status(&app, &stage1_resolved.budget_status);
+        // `resolve_for_ui` already emitted stage 1's verdict with the correct
+        // local/bypass guard; re-emitting here would let a local `ok` clear a
+        // still-valid cloud block.
         let candidate_count = candidates.len();
         let _ = on_event.send(DedupEvent::Scanning {
             run_id: run_id.clone(),
