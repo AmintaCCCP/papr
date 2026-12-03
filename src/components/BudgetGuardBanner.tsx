@@ -23,12 +23,20 @@ export default function BudgetGuardBanner() {
 
   useEffect(() => {
     let alive = true;
-    const un = listen<BudgetStatus>("ai:budget-status", (e) => {
+    let unlisten: (() => void) | null = null;
+    listen<BudgetStatus>("ai:budget-status", (e) => {
       if (alive) setBanner(e.payload);
-    });
+    })
+      // Handle a rejected listener registration immediately; waiting until
+      // unmount would leave an unhandled rejection in between.
+      .then((f) => {
+        if (alive) unlisten = f;
+        else f();
+      })
+      .catch(() => {});
     return () => {
       alive = false;
-      un.then((f) => f()).catch(() => {});
+      unlisten?.();
     };
   }, [setBanner]);
 

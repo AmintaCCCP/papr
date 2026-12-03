@@ -1372,6 +1372,7 @@ button { font-family: inherit; }
 }
 .ai-test-ok { color: var(--success); font-size: 12.5px; }
 .ai-test-err { color: var(--danger); font-size: 12.5px; }
+.ai-test-hint { color: var(--muted); font-size: 12.5px; }
 /* Settings: the editable AI summary prompt */
 .ai-prompt {
   padding: 14px 0 6px;

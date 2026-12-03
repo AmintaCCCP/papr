@@ -552,12 +552,19 @@ async fn post_openai_chat(
     let Some(resp) = send(&body).await? else {
         return Ok(None);
     };
-    if resp.status() == reqwest::StatusCode::BAD_REQUEST {
-        if let Some(obj) = body.as_object_mut() {
-            if obj.remove("stream_options").is_some() {
-                return send(&body).await;
+    if resp.status() == reqwest::StatusCode::BAD_REQUEST && body.get("stream_options").is_some() {
+        // Only a rejection that names `stream_options` means the gateway does
+        // not know the field. Any other 400 (bad model, context length, auth)
+        // must keep its original error instead of being retried and masked.
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if text.to_ascii_lowercase().contains("stream_options") {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("stream_options");
             }
+            return send(&body).await;
         }
+        return Err(AppError::other(format!("AI API returned {status}: {text}")));
     }
     Ok(Some(resp))
 }
@@ -970,7 +977,12 @@ async fn consume_sse_turn(
         std::collections::BTreeMap::new();
     let mut saw_end = false;
     let mut truncated = false;
-    let mut usage = TokenUsage::default();
+    // Unseen until a usage frame reports each counter (see USAGE_UNSEEN).
+    let mut usage = TokenUsage {
+        input_tokens: USAGE_UNSEEN,
+        output_tokens: USAGE_UNSEEN,
+        is_estimated: false,
+    };
 
     loop {
         let maybe_chunk = if let Some(sig) = cancel {
@@ -1283,6 +1295,11 @@ async fn stream_openai(
 /// numbers across two events (`message_start` carries input tokens,
 /// `message_delta` carries output); OpenAI-compatible servers emit a single
 /// final chunk with `usage` when `stream_options.include_usage` is honoured.
+/// Sentinel for a usage counter the server never reported. Distinct from a
+/// reported `0` (a real empty completion), so [`finalize_usage`] estimates
+/// only the fields actually missing.
+const USAGE_UNSEEN: u64 = u64::MAX;
+
 fn absorb_usage(value: &Value, provider: Provider, usage: &mut TokenUsage) {
     match provider {
         Provider::Anthropic => {
@@ -1326,11 +1343,11 @@ pub fn estimate_tokens(text: &str) -> u64 {
 
 /// Fill any missing half of `usage` from the texts, flagging it as estimated.
 fn finalize_usage(usage: &mut TokenUsage, input_text: &str, output_text: &str) {
-    if usage.input_tokens == 0 {
+    if usage.input_tokens == USAGE_UNSEEN {
         usage.input_tokens = estimate_tokens(input_text);
         usage.is_estimated = true;
     }
-    if usage.output_tokens == 0 {
+    if usage.output_tokens == USAGE_UNSEEN {
         usage.output_tokens = estimate_tokens(output_text);
         usage.is_estimated = true;
     }
@@ -1408,9 +1425,31 @@ pub async fn detect_ollama_models(
             status.as_u16()
         )));
     }
-    let value: Value = resp.json().await?;
+    // Bound the body: a misconfigured URL can return an arbitrarily large page
+    // (or stream forever), and the model list is small.
+    const MAX_PROBE_BYTES: usize = 8 * 1024 * 1024;
+    let mut resp = resp;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len() + chunk.len() > MAX_PROBE_BYTES {
+            return Err(AppError::other(format!(
+                "Ollama response from {url} exceeds {MAX_PROBE_BYTES} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&buf).map_err(|e| {
+        AppError::other(format!("Ollama returned invalid JSON from {url}: {e}"))
+    })?;
+    // HTTP 200 with `{}` is a misconfigured endpoint, not "no models
+    // installed": require the `models` array so the UI can tell them apart.
+    let Some(models) = value.get("models").and_then(Value::as_array) else {
+        return Err(AppError::other(format!(
+            "Ollama response from {url} has no models array"
+        )));
+    };
     let mut out = Vec::new();
-    for m in value["models"].as_array().into_iter().flatten() {
+    for m in models {
         let name = m["name"].as_str().unwrap_or_default();
         if name.is_empty() {
             continue;
@@ -1497,7 +1536,12 @@ async fn consume_sse(
 
     let mut buf: Vec<u8> = Vec::new();
     let mut full = String::new();
-    let mut usage = TokenUsage::default();
+    // Unseen until a usage frame reports each counter (see USAGE_UNSEEN).
+    let mut usage = TokenUsage {
+        input_tokens: USAGE_UNSEEN,
+        output_tokens: USAGE_UNSEEN,
+        is_estimated: false,
+    };
 
     while let Some(chunk) = resp.chunk().await? {
         buf.extend_from_slice(&chunk);

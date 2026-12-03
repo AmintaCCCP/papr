@@ -26,6 +26,10 @@ import ConfirmDialog from "./ConfirmDialog";
 
 const PROVIDERS: AiProvider[] = ["anthropic", "openai", "deepseek", "ollama"];
 
+// Module-scoped so every instance (and a remount) serialises writes to the one
+// routing config instead of racing on separate per-component chains.
+let aiRoutingSaveChain: Promise<void> = Promise.resolve();
+
 const TASKS: AiTaskKind[] = [
   "summary",
   "translate",
@@ -116,7 +120,6 @@ export default function AiSettingsSection({
 
   const [config, setConfig] = useState<AiRoutingConfig | null>(null);
   const configRef = useRef<AiRoutingConfig | null>(null);
-  const saveChain = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     if (!routing.data) return;
@@ -130,7 +133,7 @@ export default function AiSettingsSection({
   const commit = (next: AiRoutingConfig) => {
     configRef.current = next;
     setConfig(next);
-    saveChain.current = saveChain.current
+    aiRoutingSaveChain = aiRoutingSaveChain
       .then(() => api.saveAiRoutingConfig(next))
       .then(() => {
         // Keep the cached routing config in step with what was just persisted;
@@ -165,6 +168,10 @@ export default function AiSettingsSection({
     const cur = configRef.current;
     if (!cur) return;
     const next = { ...cur, [which]: { ...cur[which], [field]: value } };
+    // Editing a slot invalidates any shown or in-flight connection test for
+    // the old values; bump the revision so a late response cannot land.
+    testRevision.current += 1;
+    setTestResult(null);
     persist ? commit(next) : patch(next);
   };
 
@@ -222,7 +229,11 @@ export default function AiSettingsSection({
         if (revision === testRevision.current)
           setTestResult({ which, ok: false, text: errorText(e) });
       })
-      .finally(() => setTesting(null));
+      .finally(() => {
+        // Only the current request may clear the busy state: an earlier
+        // Strong test finishing must not re-enable a Fast test still running.
+        if (revision === testRevision.current) setTesting(null);
+      });
   };
 
   // ── Ollama model probe ──
@@ -232,15 +243,20 @@ export default function AiSettingsSection({
   });
   const [detecting, setDetecting] = useState<"strong" | "fast" | null>(null);
   const [detectError, setDetectError] = useState<"strong" | "fast" | null>(null);
+  const [detectEmpty, setDetectEmpty] = useState<"strong" | "fast" | null>(null);
 
   const detect = async (which: "strong" | "fast") => {
     const cur = configRef.current;
     if (!cur) return;
     setDetecting(which);
     setDetectError(null);
+    setDetectEmpty(null);
     try {
       const found = await api.detectOllamaModels(cur[which].baseUrl.trim() || undefined);
       setModels((m) => ({ ...m, [which]: found }));
+      // A valid empty list means Ollama is up but has no models — distinct
+      // from an unreachable/invalid endpoint, which rejects above.
+      setDetectEmpty(found.length === 0 ? which : null);
       // Spec §5.1 chain A step 4: an empty model field adopts the first
       // non-embedding model the server reports, so the slot is usable at once.
       // Re-read the live draft: the user may have typed a model or switched
@@ -256,6 +272,7 @@ export default function AiSettingsSection({
       }
     } catch {
       setModels((m) => ({ ...m, [which]: [] }));
+      setDetectEmpty(null);
       setDetectError(which);
     } finally {
       setDetecting(null);
@@ -274,6 +291,9 @@ export default function AiSettingsSection({
   const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
   const savedDedupCap = useRef("");
   const dedupCapEdited = useRef(false);
+  // Serialises cap writes so two quick blurs compare against the value the
+  // previous save actually persisted, not the pre-save one.
+  const dedupSaveChain = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     Promise.all([
@@ -304,8 +324,14 @@ export default function AiSettingsSection({
   const saveSetting = (key: string, value: string, label: string) =>
     api
       .setSetting(key, value)
-      .then(() => onToast(t("settings.advanced.aiSaved", { label })))
-      .catch(reportError);
+      .then(() => {
+        onToast(t("settings.advanced.aiSaved", { label }));
+        return true;
+      })
+      .catch((e) => {
+        reportError(e);
+        return false;
+      });
 
   // ── ledger ──
   const [confirmClear, setConfirmClear] = useState(false);
@@ -328,12 +354,28 @@ export default function AiSettingsSection({
     }
   };
 
-  if (!config) return null;
+  if (!config) {
+    // Distinguish "still loading" from "failed to load": the latter needs a
+    // visible error and a retry instead of a silently blank section.
+    if (routing.isError) {
+      return (
+        <div className="settings-group">
+          <p className="settings-group-desc">{errorText(routing.error)}</p>
+          <button className="s-btn" type="button" onClick={() => routing.refetch()}>
+            {t("common.retry")}
+          </button>
+        </div>
+      );
+    }
+    return null;
+  }
 
   const usageData = usage.data;
-  const limit = usageData?.monthlyLimitUsd ?? config.monthlyLimitUsd;
+  // Prefer the config being edited: the usage summary is a separate query and
+  // still holds the pre-save limit/warn values until it refetches.
+  const limit = config.monthlyLimitUsd;
   const used = usageData?.cloudEstimatedUsd ?? 0;
-  const warnPct = usageData?.warnPct ?? config.warnPct;
+  const warnPct = config.warnPct;
   const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
   const barClass = pct >= 100 ? "is-danger" : pct >= warnPct ? "is-warn" : "";
   const maxTaskUsd = Math.max(0, ...(usageData?.byTask ?? []).map((b) => b.estimatedUsd));
@@ -350,6 +392,7 @@ export default function AiSettingsSection({
         models={models.strong}
         detecting={detecting === "strong"}
         detectError={detectError === "strong"}
+        detectEmpty={detectEmpty === "strong"}
         onDetect={() => detect("strong")}
         onTest={() => runTest("strong")}
         onChange={(field, value, persist) =>
@@ -377,6 +420,7 @@ export default function AiSettingsSection({
             models={models.fast}
             detecting={detecting === "fast"}
             detectError={detectError === "fast"}
+            detectEmpty={detectEmpty === "fast"}
             onDetect={() => detect("fast")}
             onTest={() => runTest("fast")}
             onChange={(field, value, persist) =>
@@ -641,12 +685,16 @@ export default function AiSettingsSection({
               const n = Number.isFinite(raw) ? Math.min(1000, Math.max(10, Math.round(raw))) : 100;
               const next = String(n);
               setDedupCap(next);
-              if (next === savedDedupCap.current) return;
-              saveSetting("dedup_max_candidates", next, t("settings.advanced.dedupMaxCandidates")).then(
-                () => {
-                  savedDedupCap.current = next;
-                },
-              );
+              dedupSaveChain.current = dedupSaveChain.current.then(async () => {
+                if (next === savedDedupCap.current) return;
+                const ok = await saveSetting(
+                  "dedup_max_candidates",
+                  next,
+                  t("settings.advanced.dedupMaxCandidates"),
+                );
+                // Only a persisted value becomes the new baseline.
+                if (ok) savedDedupCap.current = next;
+              });
             }}
           />
         </Row>
@@ -675,6 +723,7 @@ function SlotSection({
   models,
   detecting,
   detectError,
+  detectEmpty,
   onDetect,
   onTest,
   onChange,
@@ -688,6 +737,7 @@ function SlotSection({
   models: OllamaModelInfo[];
   detecting: boolean;
   detectError: boolean;
+  detectEmpty: boolean;
   onDetect: () => void;
   onTest: () => void;
   onChange: (field: keyof AiSlotConfig, value: string, persist: boolean) => void;
@@ -727,7 +777,11 @@ function SlotSection({
               anthropic: { model: "", baseUrl: "" },
               openai: { model: "", baseUrl: "" },
               deepseek: { model: "", baseUrl: "" },
-              ollama: { model: "qwen2.5:7b", baseUrl: "http://127.0.0.1:11434/v1" },
+              // Leave the model blank: the field's placeholder shows the
+              // suggested tag, and the probe fills the first installed model.
+              // Pre-filling a tag that may not be pulled makes a "working"
+              // config that 404s on the first call.
+              ollama: { model: "", baseUrl: "http://127.0.0.1:11434/v1" },
             };
             // A key belongs to one provider — carrying a cloud key over to a
             // local Ollama slot (or vice versa) would send the wrong credential.
@@ -764,6 +818,9 @@ function SlotSection({
             className="s-text-input"
             type="text"
             {...NO_AUTOCORRECT}
+            // The Row's aria-label lands on the layout wrapper, not this input,
+            // so name the control itself.
+            aria-label={t("settings.advanced.aiModel")}
             value={slot.model}
             placeholder={modelPlaceholder}
             onChange={(e) => onChange("model", e.target.value, false)}
@@ -797,8 +854,15 @@ function SlotSection({
       {isOllama && detectError && (
         <Row label={t("settings.ai.ollamaNotRunning")}>
           <span className="ai-test-err" role="status">
-            {t("settings.ai.ollamaEmpty")}
+            {t("settings.ai.ollamaNotRunning")}
             {slot.baseUrl.trim() ? ` (${slot.baseUrl.trim()})` : ""}
+          </span>
+        </Row>
+      )}
+      {isOllama && detectEmpty && (
+        <Row label={t("settings.ai.ollamaEmpty")}>
+          <span className="ai-test-hint" role="status">
+            {slot.baseUrl.trim() || "http://127.0.0.1:11434"}
           </span>
         </Row>
       )}

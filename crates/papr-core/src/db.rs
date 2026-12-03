@@ -3644,24 +3644,6 @@ pub fn get_ai_usage_summary(conn: &Connection, days: i64) -> AppResult<AiUsageSu
         "This month".to_string()
     };
 
-    let totals_sql = format!(
-        "SELECT COUNT(*),
-                COALESCE(SUM(CASE WHEN is_local = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(output_tokens), 0),
-                COALESCE(SUM(CASE WHEN is_local = 0 THEN estimated_usd ELSE 0 END), 0.0)
-         FROM ai_usage_logs WHERE {filter}"
-    );
-    let (total_requests, local_requests, total_input_tokens, total_output_tokens, cloud_estimated_usd): (
-        i64,
-        i64,
-        i64,
-        i64,
-        f64,
-    ) = conn.query_row(&totals_sql, params![days], |r| {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-    })?;
-
     let by_task_sql = format!(
         "SELECT task_kind,
                 COUNT(*),
@@ -3686,6 +3668,15 @@ pub fn get_ai_usage_summary(conn: &Connection, days: i64) -> AppResult<AiUsageSu
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+
+    // Fold the totals from the same by-task rows instead of a second query:
+    // a concurrent write between two queries could otherwise make the totals
+    // disagree with the per-task breakdown.
+    let total_requests = by_task.iter().map(|t| t.request_count).sum();
+    let local_requests = by_task.iter().map(|t| t.local_count).sum();
+    let total_input_tokens = by_task.iter().map(|t| t.input_tokens).sum();
+    let total_output_tokens = by_task.iter().map(|t| t.output_tokens).sum();
+    let cloud_estimated_usd = by_task.iter().map(|t| t.estimated_usd).sum();
 
     Ok(AiUsageSummary {
         period_label: label,
@@ -3752,8 +3743,16 @@ pub fn export_ai_usage_csv(conn: &Connection, days: i64) -> AppResult<String> {
         .collect::<Result<Vec<_>, _>>()?;
 
     // Quote every text field so a model name carrying a comma or quote cannot
-    // shift columns; numbers stay bare.
-    let csv_escape = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    // shift columns; numbers stay bare. A leading =/+/-/@/tab/CR is a
+    // spreadsheet formula trigger, so prefix it with an apostrophe.
+    let csv_escape = |s: &str| {
+        let guarded = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+            format!("'{s}")
+        } else {
+            s.to_string()
+        };
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    };
     let mut out = String::from(
         "id,task_kind,tier,provider,model,is_local,input_tokens,output_tokens,estimated_usd,is_estimated,latency_ms,status,created_at\n",
     );
@@ -9380,6 +9379,13 @@ mod tests {
         )
         .unwrap();
 
+        // Pin both rows to the current month's start so a run at a UTC month
+        // boundary cannot split them across two windows.
+        conn.execute(
+            "UPDATE ai_usage_logs SET created_at = datetime('now', 'start of month')",
+            [],
+        )
+        .unwrap();
         assert!((current_month_cloud_usd(&conn).unwrap() - 0.0135).abs() < 1e-9);
 
         let summary = get_ai_usage_summary(&conn, 0).unwrap();

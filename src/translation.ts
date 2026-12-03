@@ -124,8 +124,11 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
               }));
             }
           },
-          // A "Allow Once" from the budget banner bypasses the cap for this job.
-          useUi.getState().takeBudgetBypass(),
+          // Only the LLM engine passes the budget gate, so only it may claim
+          // the banner's one-shot bypass; google/bing/deepl would burn it
+          // without ever needing it.
+          !["google", "bing", "deepl"].includes(engine) &&
+            useUi.getState().takeBudgetBypass(),
         )
         .then(() => {
           // Only a `done` event marks the translation complete. If the command
