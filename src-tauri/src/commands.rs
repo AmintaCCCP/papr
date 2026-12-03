@@ -2844,15 +2844,9 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     // AI-merged digests live in hidden virtual feeds, so the
                     // recent-articles tool (which lists real feeds) would miss
                     // them and show every other article instead.
-                    if let Ok(hits) = db::list_articles(
-                        conn,
-                        &ArticleQuery::AiDedup,
-                        false,
-                        None,
-                        false,
-                        10,
-                        0,
-                    ) {
+                    if let Ok(hits) =
+                        db::list_articles(conn, &ArticleQuery::AiDedup, false, None, false, 10, 0)
+                    {
                         for h in hits {
                             out.push_str(&format!(
                                 "- [id={}] [{}] {}: {}\n",
