@@ -782,7 +782,7 @@ export default function ArticleList({ onToast }: Props) {
                   type="button"
                   className="list-dedup-bar-action"
                   disabled={mergedIdx <= 0}
-                  onClick={() => openArticle(mergedIds[Math.max(0, mergedIdx - 1)])}
+                  onClick={() => openArticle(mergedIds[mergedIdx - 1])}
                 >
                   {t("dedup.prev")}
                 </button>
