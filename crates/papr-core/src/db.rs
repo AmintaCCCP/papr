@@ -3609,6 +3609,17 @@ pub fn record_ai_usage(conn: &Connection, log: &NewAiUsageLog<'_>) -> AppResult<
 /// Cloud spend so far this calendar month (UTC, matching `datetime('now')`).
 /// Local-model calls are excluded — they cost nothing and must never trip a
 /// dollar cap.
+/// Cloud spend carried from before a mid-month ledger clear, or 0 when the
+/// carry belongs to a different month.
+fn cleared_budget_carry(conn: &Connection) -> AppResult<f64> {
+    let month: String = conn.query_row("SELECT strftime('%Y-%m', 'now')", [], |r| r.get(0))?;
+    let carry_month = get_setting(conn, "ai_budget_cleared_month")?.unwrap_or_default();
+    if carry_month != month {
+        return Ok(0.0);
+    }
+    Ok(setting_parsed::<f64>(conn, "ai_budget_cleared_usd", 0.0))
+}
+
 pub fn current_month_cloud_usd(conn: &Connection) -> AppResult<f64> {
     let spent: f64 = conn.query_row(
         "SELECT COALESCE(SUM(estimated_usd), 0.0) FROM ai_usage_logs
@@ -3619,10 +3630,7 @@ pub fn current_month_cloud_usd(conn: &Connection) -> AppResult<f64> {
     )?;
     // Spend that was already logged this month before the ledger was cleared
     // still counts: clearing is a history operation, not a budget reset.
-    let month: String = conn.query_row("SELECT strftime('%Y-%m', 'now')", [], |r| r.get(0))?;
-    let carry_month = get_setting(conn, "ai_budget_cleared_month")?.unwrap_or_default();
-    let carry = setting_parsed::<f64>(conn, "ai_budget_cleared_usd", 0.0);
-    Ok(spent + if carry_month == month { carry } else { 0.0 })
+    Ok(spent + cleared_budget_carry(conn)?)
 }
 
 /// The rolling-window usage summary for the settings ledger card. `days` of 0
@@ -3676,7 +3684,12 @@ pub fn get_ai_usage_summary(conn: &Connection, days: i64) -> AppResult<AiUsageSu
     let local_requests = by_task.iter().map(|t| t.local_count).sum();
     let total_input_tokens = by_task.iter().map(|t| t.input_tokens).sum();
     let total_output_tokens = by_task.iter().map(|t| t.output_tokens).sum();
-    let cloud_estimated_usd = by_task.iter().map(|t| t.estimated_usd).sum();
+    let mut cloud_estimated_usd: f64 = by_task.iter().map(|t| t.estimated_usd).sum();
+    // The this-month card drives the budget bar: include spend carried from a
+    // cleared ledger, or the card shows $0 while the gate still blocks.
+    if days <= 0 {
+        cloud_estimated_usd += cleared_budget_carry(conn)?;
+    }
 
     Ok(AiUsageSummary {
         period_label: label,

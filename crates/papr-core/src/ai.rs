@@ -564,7 +564,9 @@ async fn post_openai_chat(
             }
             return send(&body).await;
         }
-        return Err(AppError::other(format!("AI API returned {status}: {text}")));
+        // Keep the `ensure_success` prefix: `is_tool_unsupported_error` matches
+        // on "AI API error 400/422" to trigger the no-tools retry.
+        return Err(AppError::other(format!("AI API error {status}: {text}")));
     }
     Ok(Some(resp))
 }
@@ -987,6 +989,7 @@ async fn consume_sse_turn(
     loop {
         let maybe_chunk = if let Some(sig) = cancel {
             if sig.is_cancelled() {
+                finalize_usage(&mut usage, input_text, &full);
                 return Ok(TurnOutcome {
                     text: full,
                     tool_calls: Vec::new(),
@@ -997,6 +1000,9 @@ async fn consume_sse_turn(
             tokio::select! {
                 biased;
                 _ = sig.cancelled() => {
+                    // Cancelled before a final usage frame: settle any counters
+                    // still unseen so a sentinel never reaches the ledger.
+                    finalize_usage(&mut usage, input_text, &full);
                     return Ok(TurnOutcome {
                         text: full,
                         tool_calls: Vec::new(),
@@ -1342,6 +1348,19 @@ pub fn estimate_tokens(text: &str) -> u64 {
 }
 
 /// Fill any missing half of `usage` from the texts, flagging it as estimated.
+/// Replace any still-unreported counter sentinel with `0`. Guard for callers
+/// that record a usage value without running it through [`finalize_usage`]
+/// (e.g. a stream cancelled before its first usage frame).
+pub fn settle_usage(mut usage: TokenUsage) -> TokenUsage {
+    if usage.input_tokens == USAGE_UNSEEN {
+        usage.input_tokens = 0;
+    }
+    if usage.output_tokens == USAGE_UNSEEN {
+        usage.output_tokens = 0;
+    }
+    usage
+}
+
 fn finalize_usage(usage: &mut TokenUsage, input_text: &str, output_text: &str) {
     if usage.input_tokens == USAGE_UNSEEN {
         usage.input_tokens = estimate_tokens(input_text);
@@ -1642,8 +1661,8 @@ fn extract_delta(v: &Value, provider: Provider) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        estimate_cost_usd, estimate_tokens, extract_delta, extract_error, handle_sse_turn_line,
-        Provider, TokenUsage,
+        estimate_cost_usd, estimate_tokens, extract_delta, extract_error, finalize_usage,
+        handle_sse_turn_line, settle_usage, Provider, TokenUsage, USAGE_UNSEEN,
     };
     use serde_json::json;
 
@@ -2255,6 +2274,45 @@ mod tests {
         assert_eq!(estimate_cost_usd("gpt-4.1", false, 1_000_000, 1_000_000), 10.0);
         // Unknown cloud model falls back to $1 / $3.
         assert_eq!(estimate_cost_usd("mystery-model", false, 1_000_000, 0), 1.0);
+    }
+
+    #[test]
+    fn unreported_usage_settles_to_zero_not_a_sentinel() {
+        // A stream cancelled before its first usage frame still carries the
+        // unseen sentinel; recording it must not store u64::MAX tokens.
+        let usage = settle_usage(TokenUsage {
+            input_tokens: USAGE_UNSEEN,
+            output_tokens: USAGE_UNSEEN,
+            is_estimated: false,
+        });
+        assert_eq!(usage.input_tokens, 0);
+        assert_eq!(usage.output_tokens, 0);
+    }
+
+    #[test]
+    fn finalize_estimates_only_the_unreported_counter() {
+        // The server reported input 11 and output 0: both are real values, so
+        // neither is overwritten by an estimate.
+        let mut usage = TokenUsage {
+            input_tokens: 11,
+            output_tokens: 0,
+            is_estimated: false,
+        };
+        finalize_usage(&mut usage, "a prompt", "");
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 0);
+        assert!(!usage.is_estimated);
+
+        // Output missing: estimate it, keep the reported input.
+        let mut usage = TokenUsage {
+            input_tokens: 11,
+            output_tokens: USAGE_UNSEEN,
+            is_estimated: false,
+        };
+        finalize_usage(&mut usage, "", "hello world");
+        assert_eq!(usage.input_tokens, 11);
+        assert!(usage.output_tokens > 0);
+        assert!(usage.is_estimated);
     }
 
     #[test]

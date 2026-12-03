@@ -169,8 +169,10 @@ export default function AiSettingsSection({
     if (!cur) return;
     const next = { ...cur, [which]: { ...cur[which], [field]: value } };
     // Editing a slot invalidates any shown or in-flight connection test for
-    // the old values; bump the revision so a late response cannot land.
+    // the old values; bump the revision so a late response cannot land, and
+    // clear the busy state too or the button stays disabled forever.
     testRevision.current += 1;
+    setTesting(null);
     setTestResult(null);
     persist ? commit(next) : patch(next);
   };

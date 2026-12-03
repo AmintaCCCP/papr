@@ -2222,6 +2222,9 @@ impl UsageStamp {
     /// Append the call to the ledger. `status` is `"ok"`, `"cancelled"` or
     /// `"error"`; failures never carry the API key (nothing here does).
     pub(crate) fn record(&self, conn: &rusqlite::Connection, usage: ai::TokenUsage, status: &str) {
+        // A cancelled stream may carry the "unseen" sentinel; never let it
+        // reach the ledger as a huge token count.
+        let usage = ai::settle_usage(usage);
         let input = usage.input_tokens as i64;
         let output = usage.output_tokens as i64;
         let log = db::NewAiUsageLog {
