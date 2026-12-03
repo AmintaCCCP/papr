@@ -2051,6 +2051,14 @@ fn read_ai_slot(conn: &rusqlite::Connection, prefix: &str) -> AppResult<AiConfig
     )
 }
 
+/// True when a monthly cap is configured and recorded cloud spend has reached
+/// it. Used to re-check the cap between tool rounds and translation batches,
+/// where the initial gate at call start is no longer sufficient.
+fn monthly_cap_reached(conn: &rusqlite::Connection) -> bool {
+    let limit = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
+    limit > 0.0 && db::current_month_cloud_usd(conn).unwrap_or(0.0) >= limit
+}
+
 /// A usable local Ollama slot (Strong preferred), for `fallback_local`.
 fn local_ollama_config(conn: &rusqlite::Connection) -> Option<AiConfig> {
     for prefix in ["", "ai_fast_"] {
@@ -2061,8 +2069,12 @@ fn local_ollama_config(conn: &rusqlite::Connection) -> Option<AiConfig> {
         if provider != "ollama" {
             continue;
         }
+        // Only a loopback Ollama is a free local fallback; a remote one would
+        // still spend network/cloud money and must not be auto-substituted.
         if let Ok(cfg) = read_ai_slot(conn, prefix) {
-            return Some(cfg);
+            if cfg.is_local() {
+                return Some(cfg);
+            }
         }
     }
     None
@@ -2106,7 +2118,14 @@ pub(crate) fn resolve_ai_for_task(
         .ok()
         .flatten()
         .unwrap_or_else(|| "block".to_string());
-    let used_usd = db::current_month_cloud_usd(conn).unwrap_or(0.0);
+    // Fail closed only when a cap is actually configured: a ledger read error
+    // must never let a capped install spend, but must not break AI when the
+    // budget is off (limit 0).
+    let used_usd = match db::current_month_cloud_usd(conn) {
+        Ok(v) => v,
+        Err(e) if limit_usd > 0.0 => return Err(e),
+        Err(_) => 0.0,
+    };
     let mut status = BudgetStatus::ok(used_usd, limit_usd);
 
     if !cfg.is_local() && !bypass_budget_once && limit_usd > 0.0 {
@@ -2412,7 +2431,12 @@ pub(crate) fn build_translate_selection(
         "google" => translate::Selection::Google,
         "bing" => translate::Selection::Bing,
         "deepl" => translate::Selection::Deepl,
-        _ => translate::Selection::Llm(resolve_ai_for_task(conn, AiTaskKind::Translate, false)?.cfg),
+        // The LAN/web-server translate path is not budget-gated (see PR scope):
+        // resolve with the one-shot bypass so it keeps its pre-budget behaviour
+        // instead of failing once the desktop's monthly cap is reached.
+        _ => translate::Selection::Llm(
+            resolve_ai_for_task(conn, AiTaskKind::Translate, true)?.cfg,
+        ),
     })
 }
 
@@ -3571,7 +3595,6 @@ async fn ai_global_chat_inner(
     let mut emitted_any_text = false;
     let mut finished_cleanly = false;
     let stamp = UsageStamp::new(&resolved);
-    let mut total_usage = ai::TokenUsage::default();
 
     for round in 0..=MAX_AGENT_TOOL_ROUNDS {
         if cancel.is_cancelled() {
@@ -3618,9 +3641,6 @@ async fn ai_global_chat_inner(
                 if round_emitted_text {
                     emitted_any_text = true;
                 }
-                total_usage.input_tokens += o.usage.input_tokens;
-                total_usage.output_tokens += o.usage.output_tokens;
-                total_usage.is_estimated |= o.usage.is_estimated;
                 o
             }
             Err(e)
@@ -3685,6 +3705,18 @@ async fn ai_global_chat_inner(
             }
         };
 
+        // Settle this round into the ledger immediately. A later round that
+        // fails or trips the cap must not erase the spend already incurred, and
+        // the between-round budget recheck below needs it visible in the DB.
+        let round_status = if outcome.completed {
+            "ok"
+        } else if cancel.is_cancelled() {
+            "cancelled"
+        } else {
+            "error"
+        };
+        stamp.record(&*state.db.lock().await, outcome.usage, round_status);
+
         if !outcome.text.is_empty() {
             if !all_text.is_empty() && !all_text.ends_with('\n') {
                 all_text.push('\n');
@@ -3708,6 +3740,21 @@ async fn ai_global_chat_inner(
             );
             let _ = on_token.send(AiEvent::Error(err.to_string()));
             return Err(err);
+        }
+
+        // The cap is monthly and cumulative: the first round passed the gate
+        // before any spend, so each further tool round must re-check it or one
+        // long agent loop can blow past the limit.
+        if !cfg.is_local() && !bypass_budget_once {
+            let over = monthly_cap_reached(&*state.read().await);
+            if over {
+                let conn = state.db.lock().await;
+                emit_budget_status(app, &blocked_budget_status(&conn));
+                drop(conn);
+                let err = AppError::code("aiBudgetExceeded");
+                let _ = on_token.send(AiEvent::Error(err.to_string()));
+                return Err(err);
+            }
         }
 
         conv.push(ai::ConversationMessage::Assistant {
@@ -3785,14 +3832,6 @@ async fn ai_global_chat_inner(
         }
     }
 
-    let status = if finished_cleanly && !cancel.is_cancelled() {
-        "ok"
-    } else if cancel.is_cancelled() {
-        "cancelled"
-    } else {
-        "error"
-    };
-    stamp.record(&*state.db.lock().await, total_usage, status);
     let _ = on_token.send(AiEvent::Done);
     Ok(())
 }
@@ -4651,6 +4690,7 @@ pub async fn ai_translate(
     bypass_budget_once: Option<bool>,
     on_event: Channel<TranslateEvent>,
 ) -> AppResult<()> {
+    let bypass = bypass_budget_once.unwrap_or(false);
     let (source_html, article_title, sel, stamp, target) = {
         let conn = state.read().await;
         let detail = db::get_article(&conn, article_id)?;
@@ -4668,12 +4708,7 @@ pub async fn ai_translate(
         } else {
             lang
         };
-        let (sel, stamp) = build_translate_selection_for_ui(
-            &app,
-            &conn,
-            &engine,
-            bypass_budget_once.unwrap_or(false),
-        )?;
+        let (sel, stamp) = build_translate_selection_for_ui(&app, &conn, &engine, bypass)?;
         (source, detail.title, sel, stamp, target)
     };
     if source_html.trim().is_empty() {
@@ -4715,6 +4750,11 @@ pub async fn ai_translate(
     // keeps the original title and the body still translates.
     let translated_title = if is_card || article_title.trim().is_empty() {
         None
+    } else if stamp.is_some() && !bypass && monthly_cap_reached(&*state.read().await) {
+        let conn = state.db.lock().await;
+        emit_budget_status(&app, &blocked_budget_status(&conn));
+        drop(conn);
+        return Err(AppError::code("aiBudgetExceeded"));
     } else {
         let title_source = format!("<h1>{}</h1>", escape_preview_text(article_title.trim()));
         let title_stamp = stamp.as_ref().map(UsageStamp::restart);
@@ -4745,6 +4785,15 @@ pub async fn ai_translate(
     // Translated tweet bodies, in document order, for the splice below.
     let mut bodies: Vec<String> = Vec::new();
     for (i, batch) in batches.iter().enumerate() {
+        // The cap is checked once before the title, then again before every
+        // batch: a long article is many cloud calls and must not run past the
+        // limit just because the first one fit.
+        if stamp.is_some() && !bypass && monthly_cap_reached(&*state.read().await) {
+            let conn = state.db.lock().await;
+            emit_budget_status(&app, &blocked_budget_status(&conn));
+            drop(conn);
+            return Err(AppError::code("aiBudgetExceeded"));
+        }
         let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
         let (raw, usage) = backend
             .translate_batch_usage(&http, &system, batch, &target)

@@ -6,7 +6,6 @@
 
 import { create } from "zustand";
 import * as api from "./api";
-import { useUi } from "./store";
 import { errorText } from "./lib/errors";
 import { reportError } from "./toast";
 import type { ArticlePreviewTranslation, ArticleSummary } from "./types";
@@ -85,8 +84,10 @@ export const useListTranslation = create<ListTranslationState>((set, get) => {
         next.articleId,
         next.lang,
         next.engine,
-        // A "Allow Once" from the budget banner bypasses the cap for this job.
-        useUi.getState().takeBudgetBypass(),
+        // Background previews never consume the banner's one-shot "Allow
+        // Once" — that is reserved for an explicit user-initiated job, which
+        // would otherwise have its bypass silently spent on a list preview.
+        false,
       )
       .then((result: ArticlePreviewTranslation) => {
         set((s) => ({

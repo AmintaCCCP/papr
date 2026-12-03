@@ -289,7 +289,11 @@ impl AiConfig {
             .map(|u| u.trim().trim_end_matches('/').to_string())
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| provider.default_base_url().to_string());
-        let is_local = provider == Provider::Ollama || Self::is_loopback_url(&base_url);
+        // Locality is a property of the endpoint, not the provider: an Ollama
+        // pointed at a remote gateway is a network call like any other and must
+        // keep its key and count against the cloud budget. The default Ollama
+        // URL is loopback, so a plain `provider = ollama` stays zero-key.
+        let is_local = Self::is_loopback_url(&base_url);
 
         // Trim the key: it lands verbatim in an auth header (`x-api-key` /
         // `Authorization`). A pasted key routinely carries a trailing newline
@@ -692,7 +696,7 @@ async fn stream_anthropic_conversation(
             usage: TokenUsage::default(),
         });
     };
-    let input_text = conversation_input_text(system, messages);
+    let input_text = conversation_input_text(system, messages, tools);
     consume_sse_turn(resp, sink, Provider::Anthropic, &input_text, cancel).await
 }
 
@@ -798,7 +802,7 @@ async fn stream_openai_conversation(
             usage: TokenUsage::default(),
         });
     };
-    let input_text = conversation_input_text(system, messages);
+    let input_text = conversation_input_text(system, messages, tools);
     consume_sse_turn(resp, sink, Provider::OpenAi, &input_text, cancel).await
 }
 
@@ -921,13 +925,31 @@ fn handle_sse_turn_line(
 }
 
 /// Flatten a conversation into one string for the token-estimate fallback.
-fn conversation_input_text(system: &str, messages: &[ConversationMessage]) -> String {
+/// Tool definitions and tool-call arguments are part of the wire payload the
+/// provider bills for, so they are counted too, not just prose.
+fn conversation_input_text(
+    system: &str,
+    messages: &[ConversationMessage],
+    tools: &[ToolDef],
+) -> String {
     let mut out = String::from(system);
+    for t in tools {
+        out.push('\n');
+        out.push_str(t.name);
+        out.push_str(t.description);
+        out.push_str(&t.input_schema.to_string());
+    }
     for m in messages {
         out.push('\n');
         match m {
             ConversationMessage::User(t) => out.push_str(t),
-            ConversationMessage::Assistant { text, .. } => out.push_str(text),
+            ConversationMessage::Assistant { text, tool_calls } => {
+                out.push_str(text);
+                for c in tool_calls {
+                    out.push_str(&c.name);
+                    out.push_str(&c.arguments.to_string());
+                }
+            }
             ConversationMessage::ToolResult { content, .. } => out.push_str(content),
         }
     }
@@ -999,6 +1021,7 @@ async fn consume_sse_turn(
             )? {
                 LineOutcome::Continue => {}
                 LineOutcome::ChannelClosed => {
+                    finalize_usage(&mut usage, input_text, &full);
                     return Ok(TurnOutcome {
                         text: full,
                         tool_calls: Vec::new(),
@@ -1023,6 +1046,7 @@ async fn consume_sse_turn(
         )? {
             LineOutcome::Continue => {}
             LineOutcome::ChannelClosed => {
+                finalize_usage(&mut usage, input_text, &full);
                 return Ok(TurnOutcome {
                     text: full,
                     tool_calls: Vec::new(),
@@ -1328,9 +1352,13 @@ fn model_rates(model: &str, is_local: bool) -> (f64, f64) {
         (0.8, 4.0)
     } else if m.contains("claude-opus") {
         (15.0, 75.0)
-    } else if m.contains("gpt-4.1-mini") || m.contains("gpt-4o-mini") {
-        (0.4, 1.6)
-    } else if m.contains("gpt-4.1") || m.contains("gpt-4o") {
+    } else if m.contains("gpt-4o-mini") {
+        (0.15, 0.60)
+    } else if m.contains("gpt-4.1-mini") {
+        (0.40, 1.60)
+    } else if m.contains("gpt-4o") {
+        (2.50, 10.0)
+    } else if m.contains("gpt-4.1") {
         (2.0, 8.0)
     } else if m.contains("deepseek-reasoner") {
         (0.55, 2.19)
@@ -1899,6 +1927,30 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_ollama_endpoint_is_not_local_and_needs_a_key() {
+        // Locality follows the endpoint, not the provider name: an Ollama
+        // proxied through a remote host is a network call that must be billed
+        // and must not accept an empty key.
+        match AiConfig::new(
+            Some("ollama".into()),
+            Some("".into()),
+            None,
+            Some("https://ollama.example.com/v1".into()),
+        ) {
+            Ok(_) => panic!("a remote Ollama endpoint must require a key"),
+            Err(e) => assert!(e.to_string().contains("noAiKey")),
+        }
+        let cfg = AiConfig::new(
+            Some("ollama".into()),
+            Some("sk-remote".into()),
+            None,
+            Some("https://ollama.example.com/v1".into()),
+        )
+        .unwrap();
+        assert!(!cfg.is_local());
+    }
+
+    #[test]
     fn deepseek_provider_uses_its_own_defaults_and_openai_wire_format() {
         // DeepSeek has no model or base URL set, so it must fall back to its
         // own defaults — not OpenAI's — while still speaking the OpenAI wire
@@ -2151,6 +2203,12 @@ mod tests {
             estimate_cost_usd("deepseek-chat", false, 1_000_000, 1_000_000),
             1.37
         );
+        // OpenAI rates are per model family: mini is far cheaper than the
+        // flagship, and gpt-4o is not the same price as gpt-4.1.
+        assert_eq!(estimate_cost_usd("gpt-4o-mini", false, 1_000_000, 1_000_000), 0.75);
+        assert_eq!(estimate_cost_usd("gpt-4o", false, 1_000_000, 1_000_000), 12.5);
+        assert_eq!(estimate_cost_usd("gpt-4.1-mini", false, 1_000_000, 1_000_000), 2.0);
+        assert_eq!(estimate_cost_usd("gpt-4.1", false, 1_000_000, 1_000_000), 10.0);
         // Unknown cloud model falls back to $1 / $3.
         assert_eq!(estimate_cost_usd("mystery-model", false, 1_000_000, 0), 1.0);
     }

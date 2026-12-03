@@ -61,14 +61,23 @@ function isLoopbackUrl(url: string): boolean {
   }
 }
 
+/** Locality mirrors the Rust `is_local`: it depends on the endpoint, not the
+ *  provider. A blank URL means the provider default, which is loopback for
+ *  Ollama and remote for the cloud providers. */
+function slotIsLocal(slot: AiSlotConfig): boolean {
+  const url = slot.baseUrl.trim();
+  if (!url) return slot.provider === "ollama";
+  return isLoopbackUrl(url);
+}
+
 function needsKey(slot: AiSlotConfig): boolean {
-  return slot.provider !== "ollama" && !isLoopbackUrl(slot.baseUrl);
+  return !slotIsLocal(slot);
 }
 
 /** Whether any slot can serve as the `fallback_local` budget fallback
  *  (mirrors `local_ollama_config` on the Rust side). */
 function hasLocalSlot(config: AiRoutingConfig): boolean {
-  return [config.strong, config.fast].some((s) => s.provider === "ollama");
+  return [config.strong, config.fast].some(slotIsLocal);
 }
 
 function formatUsd(v: number): string {
@@ -124,6 +133,9 @@ export default function AiSettingsSection({
     saveChain.current = saveChain.current
       .then(() => api.saveAiRoutingConfig(next))
       .then(() => {
+        // Keep the cached routing config in step with what was just persisted;
+        // otherwise a remount can re-seed the form from the stale pre-save copy.
+        qc.setQueryData(["ai-routing-config"], next);
         onToast(t("settings.advanced.aiSaved", { label: t("settings.nav.ai") }));
       })
       .catch(reportError);
@@ -231,7 +243,14 @@ export default function AiSettingsSection({
       setModels((m) => ({ ...m, [which]: found }));
       // Spec §5.1 chain A step 4: an empty model field adopts the first
       // non-embedding model the server reports, so the slot is usable at once.
-      if (!cur[which].model.trim()) {
+      // Re-read the live draft: the user may have typed a model or switched
+      // provider while the probe was in flight, and must not be clobbered.
+      const live = configRef.current;
+      const sameSlot =
+        live &&
+        live[which].provider === cur[which].provider &&
+        live[which].baseUrl.trim() === cur[which].baseUrl.trim();
+      if (sameSlot && !live[which].model.trim()) {
         const first = found.find((m) => !/embed/i.test(m.name));
         if (first) setSlot(which, "model", first.name, true);
       }
@@ -675,6 +694,9 @@ function SlotSection({
   nested?: boolean;
 }) {
   const { t } = useTranslation();
+  // Last model/baseUrl seen per provider, so switching away and back restores
+  // a custom value instead of wiping it to the provider default.
+  const remembered = useRef<Partial<Record<string, { model: string; baseUrl: string }>>>({});
   const isOllama = slot.provider === "ollama";
   const canTest = !testing && (!needsKey(slot) || slot.apiKey.trim() !== "");
 
@@ -709,10 +731,15 @@ function SlotSection({
             };
             // A key belongs to one provider — carrying a cloud key over to a
             // local Ollama slot (or vice versa) would send the wrong credential.
+            remembered.current[slot.provider] = {
+              model: slot.model,
+              baseUrl: slot.baseUrl,
+            };
+            const back = remembered.current[v];
             onChange("provider", v, false);
             onChange("apiKey", "", false);
-            onChange("model", defaults[v as AiProvider].model, false);
-            onChange("baseUrl", defaults[v as AiProvider].baseUrl, true);
+            onChange("model", back?.model ?? defaults[v as AiProvider].model, false);
+            onChange("baseUrl", back?.baseUrl ?? defaults[v as AiProvider].baseUrl, true);
             // Spec §5.1 chain A: switching to Ollama probes the local server
             // straight away so the model picker fills without a second click.
             if (v === "ollama") onDetect();

@@ -3610,13 +3610,19 @@ pub fn record_ai_usage(conn: &Connection, log: &NewAiUsageLog<'_>) -> AppResult<
 /// Local-model calls are excluded — they cost nothing and must never trip a
 /// dollar cap.
 pub fn current_month_cloud_usd(conn: &Connection) -> AppResult<f64> {
-    Ok(conn.query_row(
+    let spent: f64 = conn.query_row(
         "SELECT COALESCE(SUM(estimated_usd), 0.0) FROM ai_usage_logs
          WHERE is_local = 0
            AND strftime('%Y-%m', created_at) = strftime('%Y-%m', 'now')",
         [],
         |r| r.get(0),
-    )?)
+    )?;
+    // Spend that was already logged this month before the ledger was cleared
+    // still counts: clearing is a history operation, not a budget reset.
+    let month: String = conn.query_row("SELECT strftime('%Y-%m', 'now')", [], |r| r.get(0))?;
+    let carry_month = get_setting(conn, "ai_budget_cleared_month")?.unwrap_or_default();
+    let carry = setting_parsed::<f64>(conn, "ai_budget_cleared_usd", 0.0);
+    Ok(spent + if carry_month == month { carry } else { 0.0 })
 }
 
 /// The rolling-window usage summary for the settings ledger card. `days` of 0
@@ -3695,8 +3701,24 @@ pub fn get_ai_usage_summary(conn: &Connection, days: i64) -> AppResult<AiUsageSu
     })
 }
 
-/// Delete every usage row; returns how many were removed.
+/// Delete every usage row; returns how many were removed. This month's cloud
+/// spend is carried forward (see [`current_month_cloud_usd`]) so clearing the
+/// history cannot hand back an unlimited budget mid-month.
 pub fn clear_ai_usage_logs(conn: &Connection) -> AppResult<usize> {
+    let month: String = conn.query_row("SELECT strftime('%Y-%m', 'now')", [], |r| r.get(0))?;
+    let spent: f64 = conn.query_row(
+        "SELECT COALESCE(SUM(estimated_usd), 0.0) FROM ai_usage_logs
+         WHERE is_local = 0 AND strftime('%Y-%m', created_at) = ?1",
+        [&month],
+        |r| r.get(0),
+    )?;
+    if spent > 0.0 {
+        let prior_month = get_setting(conn, "ai_budget_cleared_month")?.unwrap_or_default();
+        let prior = setting_parsed::<f64>(conn, "ai_budget_cleared_usd", 0.0);
+        let carry = if prior_month == month { prior + spent } else { spent };
+        set_setting(conn, "ai_budget_cleared_month", &month)?;
+        set_setting(conn, "ai_budget_cleared_usd", &carry.to_string())?;
+    }
     Ok(conn.execute("DELETE FROM ai_usage_logs", [])?)
 }
 
@@ -9378,5 +9400,7 @@ mod tests {
 
         assert_eq!(clear_ai_usage_logs(&conn).unwrap(), 2);
         assert_eq!(get_ai_usage_summary(&conn, 0).unwrap().total_requests, 0);
+        // Clearing history must not reset the month's cloud budget.
+        assert!((current_month_cloud_usd(&conn).unwrap() - 0.0135).abs() < 1e-9);
     }
 }
