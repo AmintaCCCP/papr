@@ -57,7 +57,7 @@ const h = vi.hoisted(() => {
       { name: "qwen2.5:7b", sizeBytes: 4_700_000_000, parameterSize: "7B", family: "qwen2" },
     ]),
     testAi: vi.fn(async () => ({ model: "qwen2.5:7b", baseUrl: "", latencyMs: 92, reply: "ok" })),
-    getSetting: vi.fn(async () => null),
+    getSetting: vi.fn(async (_key: string): Promise<string | null> => null),
     setSetting: vi.fn(async (_key: string, _value: string) => {}),
     defaultSummaryPrompt: vi.fn(async () => "default"),
     reportError: vi.fn(),
@@ -198,6 +198,39 @@ describe("AiSettingsSection", () => {
     await waitFor(() =>
       expect(container.textContent).toContain(i18n.t("settings.ai.budgetPolicyFallbackHint")),
     );
+  });
+
+  it("does not overwrite prompt text typed before settings finish loading", async () => {
+    // Hold the init read open so the user can type and save first.
+    let release: (v: string | null) => void = () => {};
+    const pending = new Promise<string | null>((res) => {
+      release = res;
+    });
+    h.getSetting.mockImplementation(async (key: string) => {
+      if (key === "ai_summary_prompt") return pending;
+      return null;
+    });
+    const { container } = renderSection();
+    const area = await waitFor(() => {
+      const el = container.querySelector<HTMLTextAreaElement>(".ai-prompt-input");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // User types B and blurs before the init callback returns.
+    fireEvent.change(area, { target: { value: "B" } });
+    fireEvent.blur(area);
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledWith("ai_summary_prompt", "B"));
+
+    // Init finally returns A: it must not revert the text or baseline.
+    release("A");
+    // Let the init promise chain (and any state update it triggers) settle.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(area.value).toBe("B");
+    // Blur again: text already matches the saved baseline, no second write.
+    fireEvent.blur(area);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.setSetting).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the prompt baseline on a failed save so the text can be resubmitted", async () => {

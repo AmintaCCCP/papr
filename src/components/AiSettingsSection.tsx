@@ -289,6 +289,9 @@ export default function AiSettingsSection({
   // The baseline as last persisted, read inside the serialised save chain so a
   // blur compares against what the previous save actually wrote.
   const savedPromptRef = useRef("");
+  // Set on the first keystroke: a late init callback must not overwrite text
+  // the user already typed (and possibly saved) while settings were loading.
+  const promptEdited = useRef(false);
   // Serialises prompt writes: only a persisted value becomes the new baseline,
   // and an older save can never complete after (and clobber) a newer one.
   const promptSaveChain = useRef<Promise<void>>(Promise.resolve());
@@ -312,7 +315,7 @@ export default function AiSettingsSection({
       api.defaultSummaryPrompt().catch(() => ""),
     ])
       .then(([sp, eng, tl, cap, dp]) => {
-        if (sp) {
+        if (sp && !promptEdited.current) {
           setPrompt(sp);
           setSavedPrompt(sp);
           savedPromptRef.current = sp;
@@ -616,6 +619,7 @@ export default function AiSettingsSection({
               type="button"
               disabled={!prompt && savedPrompt === ""}
               onClick={() => {
+                promptEdited.current = true;
                 setPrompt("");
                 promptSaveChain.current = promptSaveChain.current.then(async () => {
                   // Only a persisted clear moves the baseline; on failure the
@@ -641,7 +645,10 @@ export default function AiSettingsSection({
             {...NO_AUTOCORRECT}
             value={prompt}
             placeholder={defaultPrompt}
-            onChange={(e) => setPrompt(e.target.value)}
+            onChange={(e) => {
+              promptEdited.current = true;
+              setPrompt(e.target.value);
+            }}
             onBlur={() => {
               const trimmed = prompt.trim();
               if (trimmed !== prompt) setPrompt(trimmed);
