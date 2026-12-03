@@ -2078,19 +2078,70 @@ fn monthly_cap_exceeded(conn: &rusqlite::Connection) -> Option<(f64, f64)> {
     (used_micros >= limit_micros).then_some((used, limit))
 }
 
-/// The per-title / per-batch translation re-check. Only a cloud call can spend
-/// past the cap; a local route is free and must never be blocked by it —
-/// otherwise the local escape hatch becomes unusable exactly when it is needed.
-fn translation_cap_block(
+/// What the per-title / per-batch translation re-check should do once the
+/// cloud cap is reached: `fallback_local` switches the in-flight translation to
+/// the local slot; `block` stops it. An under-cap, local, or one-shot-bypassed
+/// call continues.
+enum TranslationBudgetAction {
+    Continue,
+    SwitchLocal { cfg: AiConfig },
+    Block { used: f64, limit: f64 },
+}
+
+/// Apply the budget policy at a translation checkpoint. Unlike the initial
+/// gate in `resolve_ai_for_task`, a long translation can cross the cap between
+/// batches, so this must honour `fallback_local` too instead of failing the
+/// whole article.
+fn translation_budget_action(
     conn: &rusqlite::Connection,
     stamp: Option<&UsageStamp>,
     bypass: bool,
-) -> Option<(f64, f64)> {
-    let stamp = stamp?;
+) -> TranslationBudgetAction {
+    let Some(stamp) = stamp else {
+        return TranslationBudgetAction::Continue;
+    };
     if bypass || stamp.is_local {
-        return None;
+        return TranslationBudgetAction::Continue;
     }
-    monthly_cap_exceeded(conn)
+    let Some((used, limit)) = monthly_cap_exceeded(conn) else {
+        return TranslationBudgetAction::Continue;
+    };
+    let policy = db::get_setting(conn, "ai_budget_exceeded_policy")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "block".to_string());
+    if policy == "fallback_local" {
+        if let Some(cfg) = local_ollama_config(conn) {
+            return TranslationBudgetAction::SwitchLocal { cfg };
+        }
+    }
+    TranslationBudgetAction::Block { used, limit }
+}
+
+/// Apply the per-batch budget action to an in-flight translation. On
+/// `fallback_local` this swaps the backend and the stamp to the local slot so
+/// the remaining batches run free; on `block` it returns the amounts for the
+/// error banner. `None` means keep translating.
+fn apply_translation_budget(
+    conn: &rusqlite::Connection,
+    backend: &mut translate::Backend,
+    stamp: &mut Option<UsageStamp>,
+    bypass: bool,
+) -> Option<(f64, f64)> {
+    match translation_budget_action(conn, stamp.as_ref(), bypass) {
+        TranslationBudgetAction::Continue => None,
+        TranslationBudgetAction::SwitchLocal { cfg } => {
+            // Rebuild the backend around the local config and re-point the
+            // stamp, so the ledger records the model actually used and the
+            // next checkpoint sees `is_local` and stops re-checking.
+            *backend = translate::Backend::Llm(cfg.clone());
+            if let Some(s) = stamp.as_mut() {
+                s.to_local(&cfg);
+            }
+            None
+        }
+        TranslationBudgetAction::Block { used, limit } => Some((used, limit)),
+    }
 }
 
 /// A usable local Ollama slot (Strong preferred), for `fallback_local`.
@@ -2230,6 +2281,15 @@ impl UsageStamp {
             started: std::time::Instant::now(),
             ..self.clone()
         }
+    }
+
+    /// Re-point the stamp at a local slot after a `fallback_local` switch, so
+    /// the remaining calls are billed (as free) to the model actually used.
+    fn to_local(&mut self, cfg: &AiConfig) {
+        self.provider = cfg.provider_str();
+        self.model = cfg.model().to_string();
+        self.is_local = cfg.is_local();
+        self.tier = cfg.tier();
     }
 
     pub(crate) fn new(resolved: &ResolvedAiCall) -> Self {
@@ -4805,7 +4865,10 @@ pub async fn ai_translate(
     // Resolve the chosen engine into its backend before the loop, so a bad
     // engine choice surfaces before any progress is reported rather than
     // mid-stream.
-    let backend = translate::ready(sel)?;
+    let mut backend = translate::ready(sel)?;
+    // The stamp tracks which model produced the remaining calls; a mid-article
+    // `fallback_local` switch re-points it at the local slot.
+    let mut stamp = stamp;
 
     // A parser-rendered tweet card translates differently: only its bodies are
     // content. Chrome (author head, handle, date, the RT marker) is metadata —
@@ -4834,10 +4897,13 @@ pub async fn ai_translate(
     // those without a heading, so the extra request buys nothing. A failed
     // title request must not sink the body translation either: the reader
     // keeps the original title and the body still translates.
-    let title_blocked = translation_cap_block(&*state.read().await, stamp.as_ref(), bypass);
+    let title_budget = {
+        let conn = state.read().await;
+        apply_translation_budget(&conn, &mut backend, &mut stamp, bypass)
+    };
     let translated_title = if is_card || article_title.trim().is_empty() {
         None
-    } else if let Some((used, limit)) = title_blocked {
+    } else if let Some((used, limit)) = title_budget {
         emit_budget_status(&app, &blocked_budget_status(used, limit));
         return Err(AppError::code("aiBudgetExceeded"));
     } else {
@@ -4876,7 +4942,10 @@ pub async fn ai_translate(
         // The cap is checked once before the title, then again before every
         // batch: a long article is many cloud calls and must not run past the
         // limit just because the first one fit.
-        let exceeded = translation_cap_block(&*state.read().await, stamp.as_ref(), bypass);
+        let exceeded = {
+            let conn = state.read().await;
+            apply_translation_budget(&conn, &mut backend, &mut stamp, bypass)
+        };
         if let Some((used, limit)) = exceeded {
             emit_budget_status(&app, &blocked_budget_status(used, limit));
             return Err(AppError::code("aiBudgetExceeded"));
@@ -6157,16 +6226,118 @@ mod tests {
             tier: AiTier::Strong,
             started: std::time::Instant::now(),
         };
-        // Over the cap, a local route must keep translating for free.
-        assert!(
-            translation_cap_block(&conn, Some(&stamp(true)), false).is_none(),
-            "local translation must not be blocked by cloud spend"
-        );
-        // The same over-cap state still stops a cloud route.
-        assert!(translation_cap_block(&conn, Some(&stamp(false)), false).is_some());
+        // The same over-cap state still stops a cloud route under `block`
+        // (the default policy).
+        assert!(matches!(
+            translation_budget_action(&conn, Some(&stamp(false)), false),
+            TranslationBudgetAction::Block { .. }
+        ));
+        // A local route is never blocked by cloud spend.
+        assert!(matches!(
+            translation_budget_action(&conn, Some(&stamp(true)), false),
+            TranslationBudgetAction::Continue
+        ));
         // A bypass or a non-LLM engine (no stamp) is likewise unaffected.
-        assert!(translation_cap_block(&conn, Some(&stamp(false)), true).is_none());
-        assert!(translation_cap_block(&conn, None, false).is_none());
+        assert!(matches!(
+            translation_budget_action(&conn, Some(&stamp(false)), true),
+            TranslationBudgetAction::Continue
+        ));
+        assert!(matches!(
+            translation_budget_action(&conn, None, false),
+            TranslationBudgetAction::Continue
+        ));
+    }
+
+    #[test]
+    fn an_over_cap_translation_switches_to_local_under_fallback_local() {
+        let conn = routing_conn();
+        local_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "fallback_local").unwrap();
+        // $4.99 of the $5 cap: the title request books $0.02 and pushes the
+        // next batch over. That batch must move to the local model, not error.
+        spend(&conn, 4.99);
+
+        let stamp = |is_local| UsageStamp {
+            task: AiTaskKind::Translate,
+            provider: if is_local { "ollama" } else { "openai" },
+            model: "test-model".to_string(),
+            is_local,
+            tier: AiTier::Strong,
+            started: std::time::Instant::now(),
+        };
+        let mut backend = translate::Backend::Llm(
+            read_ai_slot(&conn, "").unwrap(),
+        );
+        let mut stamp = Some(stamp(false));
+
+        // Title: still under the cap, so the cloud runs and books the overflow.
+        assert!(apply_translation_budget(&conn, &mut backend, &mut stamp, false).is_none());
+
+        spend(&conn, 0.02);
+
+        // Next batch: over the cap, a local slot exists, so the call switches
+        // to the local model instead of returning `aiBudgetExceeded`.
+        assert!(apply_translation_budget(&conn, &mut backend, &mut stamp, false).is_none());
+        assert!(stamp.as_ref().unwrap().is_local);
+        assert!(matches!(backend, translate::Backend::Llm(ref cfg) if cfg.is_local()));
+        // The next checkpoint sees a local route and keeps translating.
+        assert!(matches!(
+            translation_budget_action(&conn, stamp.as_ref(), false),
+            TranslationBudgetAction::Continue
+        ));
+    }
+
+    #[test]
+    fn an_over_cap_translation_still_blocks_without_a_local_slot() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        // `fallback_local` but no local slot configured: the escape hatch is
+        // unavailable, so the batch must still stop with the block verdict.
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "fallback_local").unwrap();
+        spend(&conn, 5.0);
+
+        let stamp = Some(UsageStamp {
+            task: AiTaskKind::Translate,
+            provider: "openai",
+            model: "test-model".to_string(),
+            is_local: false,
+            tier: AiTier::Strong,
+            started: std::time::Instant::now(),
+        });
+        let mut backend = translate::Backend::Llm(read_ai_slot(&conn, "").unwrap());
+        let mut stamp = stamp;
+        assert!(matches!(
+            apply_translation_budget(&conn, &mut backend, &mut stamp, false),
+            Some(_)
+        ));
+    }
+
+    #[test]
+    fn an_over_cap_translation_blocks_under_the_block_policy() {
+        let conn = routing_conn();
+        local_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+        spend(&conn, 5.0);
+
+        let stamp = Some(UsageStamp {
+            task: AiTaskKind::Translate,
+            provider: "openai",
+            model: "test-model".to_string(),
+            is_local: false,
+            tier: AiTier::Strong,
+            started: std::time::Instant::now(),
+        });
+        let mut backend = translate::Backend::Llm(read_ai_slot(&conn, "").unwrap());
+        let mut stamp = stamp;
+        // A local slot exists, but `block` must not use it.
+        assert!(matches!(
+            apply_translation_budget(&conn, &mut backend, &mut stamp, false),
+            Some(_)
+        ));
+        assert!(!stamp.as_ref().unwrap().is_local);
     }
 
     #[tokio::test]

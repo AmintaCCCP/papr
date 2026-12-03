@@ -58,7 +58,7 @@ const h = vi.hoisted(() => {
     ]),
     testAi: vi.fn(async () => ({ model: "qwen2.5:7b", baseUrl: "", latencyMs: 92, reply: "ok" })),
     getSetting: vi.fn(async () => null),
-    setSetting: vi.fn(async () => {}),
+    setSetting: vi.fn(async (_key: string, _value: string) => {}),
     defaultSummaryPrompt: vi.fn(async () => "default"),
     reportError: vi.fn(),
   };
@@ -107,6 +107,7 @@ beforeEach(() => {
   h.getAiRoutingConfig.mockImplementation(async () => ({ ...h.config }));
   h.saveAiRoutingConfig.mockClear();
   h.detectOllamaModels.mockClear();
+  h.setSetting.mockClear();
 });
 
 afterEach(cleanup);
@@ -197,6 +198,27 @@ describe("AiSettingsSection", () => {
     await waitFor(() =>
       expect(container.textContent).toContain(i18n.t("settings.ai.budgetPolicyFallbackHint")),
     );
+  });
+
+  it("keeps the prompt baseline on a failed save so the text can be resubmitted", async () => {
+    h.setSetting.mockRejectedValueOnce(new Error("write failed"));
+    const { container } = renderSection();
+    const area = await waitFor(() => {
+      const el = container.querySelector<HTMLTextAreaElement>(".ai-prompt-input");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.change(area, { target: { value: "Be brief" } });
+    fireEvent.blur(area);
+    // First save fails; the baseline must not move.
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledTimes(1));
+
+    // The same unchanged text blurred again must resubmit rather than compare
+    // equal to a baseline that was never persisted.
+    fireEvent.blur(area);
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledTimes(2));
+    expect(h.setSetting).toHaveBeenLastCalledWith("ai_summary_prompt", "Be brief");
   });
 
   it("probes Ollama as soon as the provider switches to it", async () => {

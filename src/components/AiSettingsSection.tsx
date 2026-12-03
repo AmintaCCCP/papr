@@ -286,6 +286,12 @@ export default function AiSettingsSection({
   const setPref = useUi((s) => s.setPref);
   const [prompt, setPrompt] = useState("");
   const [savedPrompt, setSavedPrompt] = useState("");
+  // The baseline as last persisted, read inside the serialised save chain so a
+  // blur compares against what the previous save actually wrote.
+  const savedPromptRef = useRef("");
+  // Serialises prompt writes: only a persisted value becomes the new baseline,
+  // and an older save can never complete after (and clobber) a newer one.
+  const promptSaveChain = useRef<Promise<void>>(Promise.resolve());
   const [defaultPrompt, setDefaultPrompt] = useState("");
   const [engine, setEngine] = useState("llm");
   const [translateLang, setTranslateLang] = useState("");
@@ -309,6 +315,7 @@ export default function AiSettingsSection({
         if (sp) {
           setPrompt(sp);
           setSavedPrompt(sp);
+          savedPromptRef.current = sp;
         }
         if (typeof dp === "string") setDefaultPrompt(dp);
         if (eng === "google" || eng === "deepl" || eng === "bing" || eng === "llm")
@@ -610,8 +617,19 @@ export default function AiSettingsSection({
               disabled={!prompt && savedPrompt === ""}
               onClick={() => {
                 setPrompt("");
-                setSavedPrompt("");
-                saveSetting("ai_summary_prompt", "", t("settings.advanced.aiPromptLabel"));
+                promptSaveChain.current = promptSaveChain.current.then(async () => {
+                  // Only a persisted clear moves the baseline; on failure the
+                  // old text stays so a refocus+blur retries the reset.
+                  const ok = await saveSetting(
+                    "ai_summary_prompt",
+                    "",
+                    t("settings.advanced.aiPromptLabel"),
+                  );
+                  if (ok) {
+                    savedPromptRef.current = "";
+                    setSavedPrompt("");
+                  }
+                });
               }}
             >
               {t("settings.advanced.aiPromptReset")}
@@ -627,10 +645,22 @@ export default function AiSettingsSection({
             onBlur={() => {
               const trimmed = prompt.trim();
               if (trimmed !== prompt) setPrompt(trimmed);
-              if (trimmed !== savedPrompt) {
-                setSavedPrompt(trimmed);
-                saveSetting("ai_summary_prompt", trimmed, t("settings.advanced.aiPromptLabel"));
-              }
+              promptSaveChain.current = promptSaveChain.current.then(async () => {
+                // Compare inside the chain: a previous save may have just moved
+                // the baseline, and this one must not re-send its own text.
+                if (trimmed === savedPromptRef.current) return;
+                const ok = await saveSetting(
+                  "ai_summary_prompt",
+                  trimmed,
+                  t("settings.advanced.aiPromptLabel"),
+                );
+                // Keep the old baseline on failure so the same text can be
+                // submitted again; move it only once the write landed.
+                if (ok) {
+                  savedPromptRef.current = trimmed;
+                  setSavedPrompt(trimmed);
+                }
+              });
             }}
             rows={6}
           />

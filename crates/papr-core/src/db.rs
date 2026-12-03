@@ -3621,7 +3621,11 @@ fn cleared_budget_carry(conn: &Connection) -> AppResult<f64> {
 }
 
 pub fn current_month_cloud_usd(conn: &Connection) -> AppResult<f64> {
-    let spent: f64 = conn.query_row(
+    // The ledger sum and the carry are two reads: run them in one transaction
+    // so a clear committing in between cannot make spend count twice (once in
+    // the ledger, once in the carry).
+    let tx = conn.unchecked_transaction()?;
+    let spent: f64 = tx.query_row(
         "SELECT COALESCE(SUM(estimated_usd), 0.0) FROM ai_usage_logs
          WHERE is_local = 0
            AND strftime('%Y-%m', created_at) = strftime('%Y-%m', 'now')",
@@ -3630,18 +3634,22 @@ pub fn current_month_cloud_usd(conn: &Connection) -> AppResult<f64> {
     )?;
     // Spend that was already logged this month before the ledger was cleared
     // still counts: clearing is a history operation, not a budget reset.
-    Ok(spent + cleared_budget_carry(conn)?)
+    Ok(spent + cleared_budget_carry(&tx)?)
 }
 
 /// The rolling-window usage summary for the settings ledger card. `days` of 0
 /// or less means "this calendar month"; otherwise the last `days` days.
 pub fn get_ai_usage_summary(conn: &Connection, days: i64) -> AppResult<AiUsageSummary> {
+    // The by-task query and the carry read are two reads; run them in one
+    // transaction so a clear committing between them cannot show ledger spend
+    // and its carry together (double-counted).
+    let tx = conn.unchecked_transaction()?;
     // Budget config is read here (not by the caller) so the summary always
     // reflects the stored settings, never a stale in-flight draft.
-    let monthly_limit_usd = setting_parsed(conn, "ai_budget_monthly_usd", 0.0_f64);
-    let warn_pct = setting_parsed(conn, "ai_budget_warn_pct", 80_u32).clamp(50, 99);
+    let monthly_limit_usd = setting_parsed(&tx, "ai_budget_monthly_usd", 0.0_f64);
+    let warn_pct = setting_parsed(&tx, "ai_budget_warn_pct", 80_u32).clamp(50, 99);
     let exceeded_policy =
-        get_setting(conn, "ai_budget_exceeded_policy")?.unwrap_or_else(|| "block".to_string());
+        get_setting(&tx, "ai_budget_exceeded_policy")?.unwrap_or_else(|| "block".to_string());
 
     // One bound parameter (`?1`) selects the window: `> 0` means the trailing
     // N days, otherwise the current calendar month.
@@ -3663,7 +3671,7 @@ pub fn get_ai_usage_summary(conn: &Connection, days: i64) -> AppResult<AiUsageSu
          GROUP BY task_kind
          ORDER BY 5 DESC, 2 DESC"
     );
-    let mut stmt = conn.prepare(&by_task_sql)?;
+    let mut stmt = tx.prepare(&by_task_sql)?;
     let by_task = stmt
         .query_map(params![days], |r| {
             Ok(AiUsageByTask {
@@ -3688,7 +3696,7 @@ pub fn get_ai_usage_summary(conn: &Connection, days: i64) -> AppResult<AiUsageSu
     // The this-month card drives the budget bar: include spend carried from a
     // cleared ledger, or the card shows $0 while the gate still blocks.
     if days <= 0 {
-        cloud_estimated_usd += cleared_budget_carry(conn)?;
+        cloud_estimated_usd += cleared_budget_carry(&tx)?;
     }
 
     Ok(AiUsageSummary {
@@ -3709,21 +3717,28 @@ pub fn get_ai_usage_summary(conn: &Connection, days: i64) -> AppResult<AiUsageSu
 /// spend is carried forward (see [`current_month_cloud_usd`]) so clearing the
 /// history cannot hand back an unlimited budget mid-month.
 pub fn clear_ai_usage_logs(conn: &Connection) -> AppResult<usize> {
-    let month: String = conn.query_row("SELECT strftime('%Y-%m', 'now')", [], |r| r.get(0))?;
-    let spent: f64 = conn.query_row(
+    // The carry write and the delete must commit together: if the delete fails
+    // after the carry is saved, the still-present ledger rows and the carry
+    // would both count in `current_month_cloud_usd`, and a retry would add the
+    // same spend to the carry again.
+    let tx = conn.unchecked_transaction()?;
+    let month: String = tx.query_row("SELECT strftime('%Y-%m', 'now')", [], |r| r.get(0))?;
+    let spent: f64 = tx.query_row(
         "SELECT COALESCE(SUM(estimated_usd), 0.0) FROM ai_usage_logs
          WHERE is_local = 0 AND strftime('%Y-%m', created_at) = ?1",
         [&month],
         |r| r.get(0),
     )?;
     if spent > 0.0 {
-        let prior_month = get_setting(conn, "ai_budget_cleared_month")?.unwrap_or_default();
-        let prior = setting_parsed::<f64>(conn, "ai_budget_cleared_usd", 0.0);
+        let prior_month = get_setting(&tx, "ai_budget_cleared_month")?.unwrap_or_default();
+        let prior = setting_parsed::<f64>(&tx, "ai_budget_cleared_usd", 0.0);
         let carry = if prior_month == month { prior + spent } else { spent };
-        set_setting(conn, "ai_budget_cleared_month", &month)?;
-        set_setting(conn, "ai_budget_cleared_usd", &carry.to_string())?;
+        set_setting(&tx, "ai_budget_cleared_month", &month)?;
+        set_setting(&tx, "ai_budget_cleared_usd", &carry.to_string())?;
     }
-    Ok(conn.execute("DELETE FROM ai_usage_logs", [])?)
+    let removed = tx.execute("DELETE FROM ai_usage_logs", [])?;
+    tx.commit()?;
+    Ok(removed)
 }
 
 /// The ledger as CSV, for the settings panel's "Export" button and the CLI.
@@ -9421,6 +9436,77 @@ mod tests {
         assert_eq!(get_ai_usage_summary(&conn, 0).unwrap().total_requests, 0);
         // Clearing history must not reset the month's cloud budget.
         assert!((current_month_cloud_usd(&conn).unwrap() - 0.0135).abs() < 1e-9);
+    }
+
+    #[test]
+    fn clear_ai_usage_logs_is_atomic_across_the_carry_write_and_delete() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        record_ai_usage(
+            &conn,
+            &NewAiUsageLog {
+                task_kind: "chat",
+                tier: "strong",
+                provider: "openai",
+                model: "gpt-4o-mini",
+                is_local: false,
+                input_tokens: 10,
+                output_tokens: 10,
+                estimated_usd: 5.0,
+                is_estimated: false,
+                latency_ms: 1,
+                status: "ok",
+            },
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE ai_usage_logs SET created_at = datetime('now', 'start of month')",
+            [],
+        )
+        .unwrap();
+        // A successful clear leaves only the carry: the ledger is empty and the
+        // month's spend is unchanged (counted once, not twice).
+        assert_eq!(clear_ai_usage_logs(&conn).unwrap(), 1);
+        assert_eq!(list_ai_usage(&conn, 0).unwrap().len(), 0);
+        assert!((current_month_cloud_usd(&conn).unwrap() - 5.0).abs() < 1e-9);
+
+        // If the DELETE cannot proceed, the carry write must roll back with it:
+        // the ledger stays and no carry is recorded, so spend is not doubled
+        // and a retry cannot add the same $5 twice.
+        record_ai_usage(
+            &conn,
+            &NewAiUsageLog {
+                task_kind: "chat",
+                tier: "strong",
+                provider: "openai",
+                model: "gpt-4o-mini",
+                is_local: false,
+                input_tokens: 10,
+                output_tokens: 10,
+                estimated_usd: 5.0,
+                is_estimated: false,
+                latency_ms: 1,
+                status: "ok",
+            },
+        )
+        .unwrap();
+        conn.execute_batch(
+            "UPDATE ai_usage_logs SET created_at = datetime('now', 'start of month');
+             CREATE TRIGGER fail_usage_delete BEFORE DELETE ON ai_usage_logs
+             BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;",
+        )
+        .unwrap();
+        let prior_carry: f64 = setting_parsed(&conn, "ai_budget_cleared_usd", 0.0);
+        let prior_month = get_setting(&conn, "ai_budget_cleared_month")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(clear_ai_usage_logs(&conn).is_err());
+        assert_eq!(list_ai_usage(&conn, 0).unwrap().len(), 1);
+        assert_eq!(
+            get_setting(&conn, "ai_budget_cleared_month").unwrap().unwrap_or_default(),
+            prior_month
+        );
+        assert!((setting_parsed::<f64>(&conn, "ai_budget_cleared_usd", 0.0) - prior_carry).abs() < 1e-9);
+        assert!((current_month_cloud_usd(&conn).unwrap() - 10.0).abs() < 1e-9);
     }
 
     #[test]
