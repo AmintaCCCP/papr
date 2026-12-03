@@ -292,6 +292,10 @@ export default function AiSettingsSection({
   // Set on the first keystroke: a late init callback must not overwrite text
   // the user already typed (and possibly saved) while settings were loading.
   const promptEdited = useRef(false);
+  // Whether `savedPromptRef` holds the stored value yet. Before the init read
+  // returns the baseline is UNKNOWN, not "", so a blur that clears the field
+  // must still write the empty string instead of matching the placeholder.
+  const promptLoaded = useRef(false);
   // Serialises prompt writes: only a persisted value becomes the new baseline,
   // and an older save can never complete after (and clobber) a newer one.
   const promptSaveChain = useRef<Promise<void>>(Promise.resolve());
@@ -320,6 +324,9 @@ export default function AiSettingsSection({
           setSavedPrompt(sp);
           savedPromptRef.current = sp;
         }
+        // Whether or not the user already edited, the stored value is now
+        // known: a later blur may safely treat an equal value as "no change".
+        promptLoaded.current = true;
         if (typeof dp === "string") setDefaultPrompt(dp);
         if (eng === "google" || eng === "deepl" || eng === "bing" || eng === "llm")
           setEngine(eng);
@@ -650,12 +657,19 @@ export default function AiSettingsSection({
               setPrompt(e.target.value);
             }}
             onBlur={() => {
+              // A blur is user interaction too: clearing the field back to ""
+              // leaves the value unchanged, so `onChange` may never fire, yet a
+              // late init callback must still not resurrect the stored text.
+              promptEdited.current = true;
               const trimmed = prompt.trim();
               if (trimmed !== prompt) setPrompt(trimmed);
               promptSaveChain.current = promptSaveChain.current.then(async () => {
                 // Compare inside the chain: a previous save may have just moved
                 // the baseline, and this one must not re-send its own text.
-                if (trimmed === savedPromptRef.current) return;
+                // Before the init read returns the baseline is unknown (not ""),
+                // so an explicit clear must still be written rather than
+                // matching the placeholder baseline and being dropped.
+                if (promptLoaded.current && trimmed === savedPromptRef.current) return;
                 const ok = await saveSetting(
                   "ai_summary_prompt",
                   trimmed,
