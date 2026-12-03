@@ -3421,6 +3421,9 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
   // failed load the field unlocks still showing the default, and a bare
   // focus/blur must not persist that default over the stored value.
   const dedupCapEdited = useRef(false);
+  // Serialises cap saves so each one compares against the value the previous
+  // write actually landed.
+  const dedupCapSaveChain = useRef<Promise<void>>(Promise.resolve());
   const savedModel = useRef("");
   const savedBaseUrl = useRef("");
   // Connection test: one minimal request, plus the verdict to show inline.
@@ -3806,19 +3809,24 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
             const n = Number.isFinite(raw) ? Math.min(1000, Math.max(10, Math.round(raw))) : 100;
             setDedupCap(String(n));
             // Only persist a real change — focusing and tabbing away must not
-            // write the seeded default over a value still being loaded.
+            // write the seeded default over a value still being loaded. The
+            // compare runs inside the queue: a blur that arrives while another
+            // write is in flight must compare against the value that write
+            // lands, not the stale one it is replacing.
             const next = String(n);
-            if (next === savedDedupCap.current) return;
-            // Record the value only once the write lands: a failed save must
-            // leave the field dirty so the next blur retries instead of
-            // silently disagreeing with the server.
-            api
-              .setSetting("dedup_max_candidates", next)
-              .then(() => {
-                savedDedupCap.current = next;
-                onToast(t("settings.advanced.aiSaved", { label: t("settings.advanced.dedupMaxCandidates") }));
-              })
-              .catch(reportError);
+            dedupCapSaveChain.current = dedupCapSaveChain.current.then(() => {
+              if (next === savedDedupCap.current) return;
+              // Record the value only once the write lands: a failed save must
+              // leave the field dirty so the next blur retries instead of
+              // silently disagreeing with the server.
+              return api
+                .setSetting("dedup_max_candidates", next)
+                .then(() => {
+                  savedDedupCap.current = next;
+                  onToast(t("settings.advanced.aiSaved", { label: t("settings.advanced.dedupMaxCandidates") }));
+                })
+                .catch(reportError);
+            });
           }}
         />
       </Row>
