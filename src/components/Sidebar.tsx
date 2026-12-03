@@ -614,6 +614,13 @@ export default function Sidebar({
           onClick={() => select({ kind: "readLater" }, t("smart.readLater"))}
         />
         <SbItem
+          icon="layers"
+          label={t("smart.aiDedup")}
+          count={showCounts ? counts.data?.aiDedup : undefined}
+          active={isActive({ kind: "aiDedup" })}
+          onClick={() => select({ kind: "aiDedup" }, t("smart.aiDedup"))}
+        />
+        <SbItem
           icon="sparkle"
           label={t("briefing.title")}
           active={briefingOpen}

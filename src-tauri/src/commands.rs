@@ -1444,16 +1444,18 @@ pub struct SmartCounts {
     unread: i64,
     starred: i64,
     read_later: i64,
+    ai_dedup: i64,
 }
 
 #[tauri::command]
 pub async fn smart_counts(state: State<'_, AppState>) -> AppResult<SmartCounts> {
     let conn = state.read().await;
-    let (unread, starred, read_later) = db::smart_counts(&conn)?;
+    let (unread, starred, read_later, ai_dedup) = db::smart_counts(&conn)?;
     Ok(SmartCounts {
         unread,
         starred,
         read_later,
+        ai_dedup,
     })
 }
 
@@ -2672,7 +2674,12 @@ fn execute_readonly_tool(
                 Err(e) => return (format!("Error reading tags: {e}"), "error".into()),
             };
             let counts = match db::smart_counts(conn) {
-                Ok(v) => v,
+                Ok((unread, starred, read_later, ai_dedup)) => serde_json::json!({
+                    "unread": unread,
+                    "starred": starred,
+                    "readLater": read_later,
+                    "aiDedup": ai_dedup,
+                }),
                 Err(e) => return (format!("Error reading counts: {e}"), "error".into()),
             };
             let compact_feeds: Vec<serde_json::Value> = feeds
@@ -2833,6 +2840,25 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
             }
             AiContextRef::View { query, label } => {
                 out.push_str(&format!("\n### Current Timeline View: \"{}\"\n", label));
+                if matches!(query, ArticleQuery::AiDedup) {
+                    // AI-merged digests live in hidden virtual feeds, so the
+                    // recent-articles tool (which lists real feeds) would miss
+                    // them and show every other article instead.
+                    if let Ok(hits) =
+                        db::list_articles(conn, &ArticleQuery::AiDedup, false, None, false, 10, 0)
+                    {
+                        for h in hits {
+                            out.push_str(&format!(
+                                "- [id={}] [{}] {}: {}\n",
+                                h.id,
+                                h.feed_title,
+                                h.title,
+                                truncate(h.snippet.as_deref().unwrap_or(""), 120)
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 let (fid, foid, tid, unread, starred, read_later) = match query {
                     ArticleQuery::Feed(id) => (Some(*id), None, None, false, false, false),
                     ArticleQuery::Folder(id) => (None, Some(*id), None, false, false, false),
@@ -2840,7 +2866,9 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     ArticleQuery::Unread => (None, None, None, true, false, false),
                     ArticleQuery::Starred => (None, None, None, false, true, false),
                     ArticleQuery::ReadLater => (None, None, None, false, false, true),
-                    ArticleQuery::All => (None, None, None, false, false, false),
+                    ArticleQuery::All | ArticleQuery::AiDedup => {
+                        (None, None, None, false, false, false)
+                    }
                 };
                 if let Ok(hits) = db::tool_list_recent_articles(
                     conn, fid, foid, tid, unread, starred, read_later, None, 10,
@@ -3457,8 +3485,11 @@ pub async fn ai_dedup_articles(
     window_hours: Option<i64>,
     on_event: Channel<DedupEvent>,
 ) -> AppResult<()> {
-    // Saved / read-later views are user curation, never dedup fodder.
-    if matches!(query, ArticleQuery::Starred | ArticleQuery::ReadLater) {
+    // Saved / read-later / AI-digest views are never dedup fodder.
+    if matches!(
+        query,
+        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
+    ) {
         return Err(AppError::code("dedupUnsupportedScope"));
     }
     if state
@@ -3549,7 +3580,9 @@ pub async fn ai_dedup_articles(
             ArticleQuery::Folder(id) => ("folder", Some(*id)),
             ArticleQuery::Tag(id) => ("tag", Some(*id)),
             // Refused above; unreachable.
-            ArticleQuery::Starred | ArticleQuery::ReadLater => ("starred", None),
+            ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup => {
+                ("starred", None)
+            }
         };
         {
             let conn = state.db.lock().await;

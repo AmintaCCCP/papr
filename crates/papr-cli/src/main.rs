@@ -653,7 +653,7 @@ fn ok_line(text: String) -> Result<String, AxiError> {
 /// agent can act immediately (content first: live state, not a manual).
 fn cmd_home(path: &Path) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
-    let (unread, starred, later) = db::smart_counts(&conn).map_err(db_err)?;
+    let (unread, starred, later, _ai_dedup) = db::smart_counts(&conn).map_err(db_err)?;
     let feeds = db::list_feeds(&conn).map_err(db_err)?;
 
     // Most recent unread first; fall back to recent reads when the inbox is clear.
@@ -1828,7 +1828,7 @@ fn cmd_settings(path: &Path, cmd: SettingsCmd) -> Result<String, AxiError> {
 fn cmd_stats(path: &Path) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
     let (bytes, articles, feeds) = db::storage_stats(&conn).map_err(db_err)?;
-    let (unread, starred, later) = db::smart_counts(&conn).map_err(db_err)?;
+    let (unread, starred, later, _ai_dedup) = db::smart_counts(&conn).map_err(db_err)?;
     Ok(Doc::new()
         .set(
             "stats",
@@ -2070,6 +2070,10 @@ fn count_articles(
                  (SELECT article_id FROM article_tags WHERE tag_id = ?1){unread}"
             ),
             Some(*id),
+        ),
+        ArticleQuery::AiDedup => (
+            format!("SELECT count(*) FROM articles WHERE article_kind = 'ai_merged'{unread}"),
+            None,
         ),
     };
     let count = match param {

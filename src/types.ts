@@ -387,6 +387,7 @@ export interface SmartCounts {
   unread: number;
   starred: number;
   readLater: number;
+  aiDedup: number;
 }
 
 /** A user highlight / annotation (mirrors models::Highlight). */
@@ -408,6 +409,7 @@ export type ArticleQuery =
   | { kind: "unread" }
   | { kind: "starred" }
   | { kind: "readLater" }
+  | { kind: "aiDedup" }
   | { kind: "feed"; value: number }
   | { kind: "folder"; value: number }
   | { kind: "tag"; value: number };

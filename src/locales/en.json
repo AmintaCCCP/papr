@@ -44,7 +44,8 @@
     "all": "All Articles",
     "unread": "Unread",
     "starred": "Starred",
-    "readLater": "Read Later"
+    "readLater": "Read Later",
+    "aiDedup": "AI Dedup"
   },
   "addFeed": {
     "title": "Add feed",
@@ -946,6 +947,8 @@
     "doneCancelled": "Cancelled (kept {{clusters}} completed merges)",
     "doneAllFailed": "Merge failed ({{count}} cluster(s) errored); unread articles left untouched",
     "openFirst": "Open first",
+    "prev": "Previous",
+    "next": "Next",
     "undoRun": "Undo run",
     "undoMerge": "Undo merge",
     "undoneToast": "Merge undone — restored {{count}} unread articles",

@@ -984,7 +984,8 @@
     return (
       state.dedupEnabled &&
       state.query.kind !== "starred" &&
-      state.query.kind !== "readLater"
+      state.query.kind !== "readLater" &&
+      state.query.kind !== "aiDedup"
     );
   }
 
