@@ -44,7 +44,8 @@
     "all": "全部文章",
     "unread": "未读",
     "starred": "星标",
-    "readLater": "稍后读"
+    "readLater": "稍后读",
+    "aiDedup": "AI 去重"
   },
   "addFeed": {
     "title": "添加订阅源",
@@ -946,6 +947,8 @@
     "doneCancelled": "已取消（保留已合并的 {{clusters}} 篇）",
     "doneAllFailed": "合并失败（{{count}} 组处理出错），未读文章已保留原样",
     "openFirst": "查看首篇",
+    "prev": "上一篇",
+    "next": "下一篇",
     "undoRun": "撤销本次",
     "undoMerge": "撤销合并",
     "undoneToast": "已撤销合并，恢复 {{count}} 篇未读文章",

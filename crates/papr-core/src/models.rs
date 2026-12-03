@@ -420,6 +420,10 @@ pub enum ArticleQuery {
     Feed(i64),
     Folder(i64),
     Tag(i64),
+    /// Every AI-merged digest, wherever it lives (the sidebar's "AI Dedup"
+    /// view). Read/unread state comes from the rows themselves, so the list's
+    /// unread filter and the read dots work unchanged.
+    AiDedup,
 }
 
 /// Live progress for a refresh run, streamed to the frontend over an ipc::Channel.

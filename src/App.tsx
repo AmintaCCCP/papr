@@ -190,6 +190,7 @@ export default function App() {
       unread: t("smart.unread"),
       starred: t("smart.starred"),
       readLater: t("smart.readLater"),
+      aiDedup: t("smart.aiDedup"),
     };
     if (startupView !== "last" && labels[startupView]) {
       useUi

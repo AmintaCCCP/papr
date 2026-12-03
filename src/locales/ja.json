@@ -44,7 +44,8 @@
     "all": "すべての記事",
     "unread": "未読",
     "starred": "スター付き",
-    "readLater": "あとで読む"
+    "readLater": "あとで読む",
+    "aiDedup": "AI 統合"
   },
   "addFeed": {
     "title": "フィードを追加",
@@ -946,6 +947,8 @@
     "doneCancelled": "キャンセルしました（完了した {{clusters}} 件を保持）",
     "doneAllFailed": "統合に失敗しました（{{count}} グループでエラー）。未読記事はそのままです",
     "openFirst": "最初の記事を開く",
+    "prev": "前の記事",
+    "next": "次の記事",
     "undoRun": "今回を取り消す",
     "undoMerge": "統合を取り消す",
     "undoneToast": "統合を取り消し、{{count}} 件を未読に戻しました",

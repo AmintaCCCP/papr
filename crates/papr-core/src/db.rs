@@ -2093,6 +2093,7 @@ fn article_filter(query: &ArticleQuery, unread_only: bool) -> (Vec<String>, Vec<
                 .push("a.id IN (SELECT article_id FROM article_tags WHERE tag_id = ?)".into());
             binds.push(Value::Integer(*id));
         }
+        ArticleQuery::AiDedup => where_clauses.push("a.article_kind = 'ai_merged'".into()),
     }
     if unread_only && !matches!(query, ArticleQuery::Unread) {
         where_clauses.push("a.is_read = 0".into());
@@ -2584,6 +2585,7 @@ pub fn mark_all_read(
             "id IN (SELECT article_id FROM article_tags WHERE tag_id = ?1)",
             Some(*id),
         ),
+        ArticleQuery::AiDedup => ("article_kind = 'ai_merged'", None),
     };
     let bind: Vec<&dyn rusqlite::ToSql> = id.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
 
@@ -3326,15 +3328,16 @@ pub fn apply_rule_to_existing(
     }
 }
 
-/// (total unread, starred, read-later) counts for the sidebar smart folders.
-pub fn smart_counts(conn: &Connection) -> AppResult<(i64, i64, i64)> {
+/// (total unread, starred, read-later, ai-merged) counts for the sidebar smart folders.
+pub fn smart_counts(conn: &Connection) -> AppResult<(i64, i64, i64, i64)> {
     Ok(conn.query_row(
         "SELECT
             (SELECT COUNT(*) FROM articles WHERE is_read = 0),
             (SELECT COUNT(*) FROM articles WHERE is_starred = 1),
-            (SELECT COUNT(*) FROM articles WHERE read_later = 1)",
+            (SELECT COUNT(*) FROM articles WHERE read_later = 1),
+            (SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged')",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?)
 }
 
@@ -4533,7 +4536,7 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
             }
         }
         // The command layer refuses these scopes before any work starts.
-        ArticleQuery::Starred | ArticleQuery::ReadLater => {
+        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup => {
             return Err(AppError::code("dedupUnsupportedScope"));
         }
     };

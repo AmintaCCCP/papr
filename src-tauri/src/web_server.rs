@@ -777,6 +777,7 @@ fn build_article_query(kind: Option<&str>, value: Option<i64>) -> ArticleQuery {
         "feed" => ArticleQuery::Feed(value.unwrap_or(0)),
         "folder" => ArticleQuery::Folder(value.unwrap_or(0)),
         "tag" => ArticleQuery::Tag(value.unwrap_or(0)),
+        "aiDedup" => ArticleQuery::AiDedup,
         _ => ArticleQuery::Unread,
     }
 }
@@ -835,6 +836,7 @@ fn dedup_scope_kind(query: &ArticleQuery) -> (&'static str, Option<i64>) {
         ArticleQuery::Tag(id) => ("tag", Some(*id)),
         ArticleQuery::Starred => ("starred", None),
         ArticleQuery::ReadLater => ("readLater", None),
+        ArticleQuery::AiDedup => ("aiDedup", None),
     }
 }
 
@@ -892,9 +894,12 @@ async fn dedup_start(
             return Err(AppError::code("dedupDisabledOnLan"));
         }
     }
-    // Saved / read-later views are user curation, never dedup fodder (same
-    // rule as the desktop command).
-    if matches!(query, ArticleQuery::Starred | ArticleQuery::ReadLater) {
+    // Saved / read-later / AI-digest views are user curation, never dedup
+    // fodder (same rule as the desktop command).
+    if matches!(
+        query,
+        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
+    ) {
         // Same stable code as the desktop command, so both frontends localise it.
         return Err(AppError::code("dedupUnsupportedScope"));
     }
@@ -1844,7 +1849,7 @@ async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
     let conn = state.read().await;
     let folders = db::list_folders(&conn)?;
     let feeds = db::list_feeds(&conn)?;
-    let (unread, starred, read_later) = db::smart_counts(&conn)?;
+    let (unread, starred, read_later, ai_dedup) = db::smart_counts(&conn)?;
     let language = db::get_setting(&conn, "language")
         .ok()
         .flatten()
@@ -1865,6 +1870,7 @@ async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
             "unread": unread,
             "starred": starred,
             "readLater": read_later,
+            "aiDedup": ai_dedup,
         },
         "language": language,
         "translateEngine": translate_engine,

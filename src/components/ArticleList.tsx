@@ -614,7 +614,15 @@ export default function ArticleList({ onToast }: Props) {
   // AI dedup is a read-and-merge over unread articles — it has nothing to do
   // in the curated "starred" / "read later" views (merging there would eat
   // the user's saved items), so the button hides entirely.
-  const canDedup = query.kind !== "starred" && query.kind !== "readLater";
+  const canDedup =
+    query.kind !== "starred" &&
+    query.kind !== "readLater" &&
+    query.kind !== "aiDedup";
+  // Position of the open article within this run's merged digests, so the
+  // banner's prev/next step through them in creation order. -1 = the open
+  // article (if any) isn't one of them; "next" then starts at the first.
+  const mergedIds = dedup.mergedArticleIds;
+  const mergedIdx = selectedId == null ? -1 : mergedIds.indexOf(selectedId);
   const dedupStart = dedup.start;
   const [undoingRun, setUndoingRun] = useState(false);
 
@@ -766,6 +774,27 @@ export default function ArticleList({ onToast }: Props) {
               >
                 {t("dedup.openFirst")}
               </button>
+            )}
+
+            {dedup.phase === "done" && mergedIds.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="list-dedup-bar-action"
+                  disabled={mergedIdx <= 0}
+                  onClick={() => openArticle(mergedIds[Math.max(0, mergedIdx - 1)])}
+                >
+                  {t("dedup.prev")}
+                </button>
+                <button
+                  type="button"
+                  className="list-dedup-bar-action"
+                  disabled={mergedIdx >= mergedIds.length - 1}
+                  onClick={() => openArticle(mergedIds[mergedIdx + 1])}
+                >
+                  {t("dedup.next")}
+                </button>
+              </>
             )}
 
             {dedup.phase === "done" && dedup.clusterCount > 0 && dedup.runId && (
