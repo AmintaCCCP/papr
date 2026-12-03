@@ -2369,4 +2369,184 @@ mod tests {
         assert_eq!((usage.input_tokens, usage.output_tokens), (20, 9));
     }
 
+    /// Serve `responses` in order on a loopback listener and record each
+    /// request. Stops once the client has been idle for a moment after the
+    /// first request, so a client that (wrongly) does not retry cannot hang
+    /// the test.
+    fn serve_sequence(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = std::sync::Arc::clone(&log);
+        let server = std::thread::spawn(move || {
+            const IDLE_EXIT: std::time::Duration = std::time::Duration::from_millis(500);
+            const START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+            let started = std::time::Instant::now();
+            let mut served = 0usize;
+            let mut last_accept: Option<std::time::Instant> = None;
+            loop {
+                let socket = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        let done = match last_accept {
+                            Some(t) => t.elapsed() > IDLE_EXIT,
+                            None => started.elapsed() > START_DEADLINE,
+                        };
+                        if done {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                last_accept = Some(std::time::Instant::now());
+                let mut socket = socket;
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .ok();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match socket.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            request.extend_from_slice(&chunk[..n]);
+                            if let Some(end) = find_header_end(&request) {
+                                let len = parse_content_length(&request[..end]);
+                                if request.len() >= end + len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                requests
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).to_string());
+                let (status, body) = responses[served.min(responses.len() - 1)];
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                socket.flush().ok();
+                served += 1;
+            }
+        });
+        (format!("http://{address}"), log, server)
+    }
+
+    #[tokio::test]
+    async fn a_400_naming_stream_options_is_retried_without_the_field() {
+        let (base, log, server) = serve_sequence(vec![
+            (
+                "400 Bad Request",
+                "{\"error\":\"unknown field stream_options\"}",
+            ),
+            ("200 OK", "data: [DONE]\n\n"),
+        ]);
+        let cfg = super::AiConfig::new(
+            Some("openai".into()),
+            Some("k".into()),
+            Some("m".into()),
+            Some(format!("{base}/v1")),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({
+            "model": "m",
+            "messages": [],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let resp = super::post_openai_chat(
+            &client,
+            &format!("{base}/v1/chat/completions"),
+            body,
+            &cfg,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        server.join().unwrap();
+
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "the rejected request must be retried once");
+        assert!(reqs[0].contains("\"stream_options\""));
+        assert!(
+            !reqs[1].contains("stream_options"),
+            "the retry must drop stream_options"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_400_for_another_reason_is_not_masked_by_a_retry() {
+        let (base, log, server) = serve_sequence(vec![
+            ("400 Bad Request", "{\"error\":\"model not found\"}"),
+            ("200 OK", "data: [DONE]\n\n"),
+        ]);
+        let cfg = super::AiConfig::new(
+            Some("openai".into()),
+            Some("k".into()),
+            Some("m".into()),
+            Some(format!("{base}/v1")),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({"stream": true, "stream_options": {"include_usage": true}});
+        let got = super::post_openai_chat(
+            &client,
+            &format!("{base}/v1/chat/completions"),
+            body,
+            &cfg,
+            None,
+        )
+        .await;
+        assert!(got.is_err(), "a non-stream_options 400 must surface as an error");
+        server.join().unwrap();
+        assert_eq!(
+            log.lock().unwrap().len(),
+            1,
+            "a different 400 must not be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_finalizes_partial_usage_instead_of_zero() {
+        let (base, _log, server) = serve_sequence(vec![("200 OK", "data: [DONE]\n\n")]);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("{base}/x")).send().await.unwrap();
+        let sig = super::CancelSignal::new();
+        sig.cancel();
+        let prompt = "a prompt long enough to estimate a non-zero input";
+        let mut sink = |_: &str| true;
+        let out = super::consume_sse_turn(
+            resp,
+            &mut sink,
+            Provider::OpenAi,
+            prompt,
+            Some(&sig),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert!(!out.completed);
+        assert!(out.usage.is_estimated);
+        assert_eq!(out.usage.input_tokens, super::estimate_tokens(prompt));
+        assert!(out.usage.input_tokens > 0);
+        assert_eq!(out.usage.output_tokens, 0);
+    }
 }

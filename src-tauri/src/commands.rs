@@ -2063,10 +2063,34 @@ fn monthly_cap_exceeded(conn: &rusqlite::Connection) -> Option<(f64, f64)> {
     if limit <= 0.0 {
         return None;
     }
-    let used = db::current_month_cloud_usd(conn).unwrap_or(0.0);
+    let used = match db::current_month_cloud_usd(conn) {
+        Ok(v) => v,
+        Err(e) => {
+            // Fail closed: a capped install must not keep spending because the
+            // ledger could not be read. Report the cap as reached so the
+            // caller blocks the next cloud call instead of treating it as $0.
+            log::warn!("monthly budget re-check: ledger read failed: {e}");
+            return Some((limit, limit));
+        }
+    };
     let used_micros = (used * 1_000_000.0).round() as i64;
     let limit_micros = (limit * 1_000_000.0).round() as i64;
     (used_micros >= limit_micros).then_some((used, limit))
+}
+
+/// The per-title / per-batch translation re-check. Only a cloud call can spend
+/// past the cap; a local route is free and must never be blocked by it —
+/// otherwise the local escape hatch becomes unusable exactly when it is needed.
+fn translation_cap_block(
+    conn: &rusqlite::Connection,
+    stamp: Option<&UsageStamp>,
+    bypass: bool,
+) -> Option<(f64, f64)> {
+    let stamp = stamp?;
+    if bypass || stamp.is_local {
+        return None;
+    }
+    monthly_cap_exceeded(conn)
 }
 
 /// A usable local Ollama slot (Strong preferred), for `fallback_local`.
@@ -2268,10 +2292,11 @@ fn resolve_for_ui(
     task: AiTaskKind,
     bypass: bool,
 ) -> AppResult<ResolvedAiCall> {
-    // Snapshot the verdict before the gate: a block must be reported with the
-    // amounts the gate saw. Re-querying afterwards can read $0 if a concurrent
-    // clear or UTC month rollover lands in between, producing a "blocked at 0%"
-    // banner.
+    // Snapshot the amounts for the block banner before the gate. The gate
+    // re-reads them itself when it makes the decision, so a concurrent write
+    // between these two reads can leave the banner showing a stale percentage
+    // (e.g. under 100%) even though the gate blocked. Snapshotting here at
+    // least avoids reporting $0 after a concurrent clear or month rollover.
     let limit = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
     let used = db::current_month_cloud_usd(conn).unwrap_or(0.0);
     match resolve_ai_for_task(conn, task, bypass) {
@@ -4062,6 +4087,23 @@ impl Drop for DedupRunGuard {
     }
 }
 
+/// Resolve Stage 1 only once the candidate list has merge work. Kept separate
+/// so the ordering is explicit: a hard budget cap must not fail a dedup run
+/// that would make no LLM call at all.
+async fn resolve_stage1_for_candidates<F, Fut>(
+    candidate_count: usize,
+    resolve: F,
+) -> AppResult<Option<ResolvedAiCall>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AppResult<ResolvedAiCall>>,
+{
+    if candidate_count < 2 {
+        return Ok(None);
+    }
+    resolve().await.map(Some)
+}
+
 /// What one Stage 2 task reports back on success, folded into the run totals.
 struct MergedClusterOutcome {
     merged_article_id: i64,
@@ -4130,15 +4172,8 @@ pub async fn ai_dedup_articles(
             .clamp(12, 168);
 
         // One read-lock block for config, language labels and the candidates.
-        let (stage1_resolved, target_lang, references_heading, virtual_feed_title, candidates) = {
+        let (target_lang, references_heading, virtual_feed_title, candidates) = {
             let conn = state.read().await;
-            // Stage 1 clusters (cheap); Stage 2 synthesizes the long-form
-            // digest, which is the expensive call. Stage 2 is resolved only
-            // once clustering shows there is merge work — see below — so a
-            // blocked Stage 2 budget cannot fail a run with zero candidates.
-            // `resolve_for_ui` pushes the red "paused" banner when the gate
-            // hard-blocks, so the UI can explain the refusal.
-            let stage1_resolved = resolve_for_ui(&app, &conn, AiTaskKind::DedupCluster, bypass)?;
             let ui_language = db::get_setting(&conn, "language")
                 .ok()
                 .flatten()
@@ -4170,23 +4205,23 @@ pub async fn ai_dedup_articles(
                         .as_deref(),
                 ),
             )?;
-            (
-                stage1_resolved,
-                target_lang,
-                references_heading,
-                virtual_feed_title,
-                candidates,
-            )
+            (target_lang, references_heading, virtual_feed_title, candidates)
         };
-        // `resolve_for_ui` already emitted stage 1's verdict with the correct
-        // local/bypass guard; re-emitting here would let a local `ok` clear a
-        // still-valid cloud block.
         let candidate_count = candidates.len();
         let _ = on_event.send(DedupEvent::Scanning {
             run_id: run_id.clone(),
             candidate_count,
         });
-        if candidate_count < 2 {
+        // Resolve Stage 1 only when there is merge work. Resolving it up front
+        // would let a hard budget cap fail a zero/one-candidate run that makes
+        // no LLM call at all. `resolve_for_ui` pushes the red "paused" banner
+        // when the gate hard-blocks, so the UI can explain the refusal.
+        let stage1_resolved = resolve_stage1_for_candidates(candidate_count, || async {
+            let conn = state.read().await;
+            resolve_for_ui(&app, &conn, AiTaskKind::DedupCluster, bypass)
+        })
+        .await?;
+        let Some(stage1_resolved) = stage1_resolved else {
             // Nothing to compare — zero tokens spent, zero writes.
             let _ = on_event.send(DedupEvent::Done {
                 run_id: run_id.clone(),
@@ -4198,7 +4233,7 @@ pub async fn ai_dedup_articles(
                 first_merged_article_id: None,
             });
             return Ok(());
-        }
+        };
 
         let (scope_kind, scope_id): (&str, Option<i64>) = match &query {
             ArticleQuery::All => ("all", None),
@@ -4799,11 +4834,7 @@ pub async fn ai_translate(
     // those without a heading, so the extra request buys nothing. A failed
     // title request must not sink the body translation either: the reader
     // keeps the original title and the body still translates.
-    let title_blocked = if stamp.is_some() && !bypass {
-        monthly_cap_exceeded(&*state.read().await)
-    } else {
-        None
-    };
+    let title_blocked = translation_cap_block(&*state.read().await, stamp.as_ref(), bypass);
     let translated_title = if is_card || article_title.trim().is_empty() {
         None
     } else if let Some((used, limit)) = title_blocked {
@@ -4845,11 +4876,7 @@ pub async fn ai_translate(
         // The cap is checked once before the title, then again before every
         // batch: a long article is many cloud calls and must not run past the
         // limit just because the first one fit.
-        let exceeded = if stamp.is_some() && !bypass {
-            monthly_cap_exceeded(&*state.read().await)
-        } else {
-            None
-        };
+        let exceeded = translation_cap_block(&*state.read().await, stamp.as_ref(), bypass);
         if let Some((used, limit)) = exceeded {
             emit_budget_status(&app, &blocked_budget_status(used, limit));
             return Err(AppError::code("aiBudgetExceeded"));
@@ -6008,6 +6035,38 @@ mod tests {
     }
 
     #[test]
+    fn micro_dollar_rounding_blocks_a_float_sum_just_under_the_cap() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "0.80").unwrap();
+        // 0.70 + 0.10 sums to 0.7999999999999999 in binary float, so a plain
+        // `used >= limit` would miss the cap. The ledger's 6-dp values round
+        // to 800_000 micro-dollars and must block.
+        spend(&conn, 0.70);
+        spend(&conn, 0.10);
+        assert!(
+            monthly_cap_exceeded(&conn).is_some(),
+            "0.70 + 0.10 must reach an 0.80 cap at micro-dollar precision"
+        );
+    }
+
+    #[test]
+    fn a_ledger_read_error_fails_closed_when_a_cap_is_set() {
+        let conn = routing_conn();
+        db::set_setting(&conn, "ai_budget_monthly_usd", "4").unwrap();
+        // Break the ledger so current_month_cloud_usd returns an error.
+        conn.execute("DROP TABLE ai_usage_logs", []).unwrap();
+        let (used, limit) = monthly_cap_exceeded(&conn).expect("a capped read error must block");
+        assert_eq!(used, limit);
+        assert_eq!(limit, 4.0);
+
+        // With no cap configured, the same read error must not break AI.
+        let conn = routing_conn();
+        conn.execute("DROP TABLE ai_usage_logs", []).unwrap();
+        assert!(monthly_cap_exceeded(&conn).is_none());
+    }
+
+    #[test]
     fn prior_month_spend_does_not_count_against_this_month() {
         let conn = routing_conn();
         cloud_slot(&conn, "");
@@ -6064,12 +6123,72 @@ mod tests {
         db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
         spend(&conn, 5.0);
 
-        let status = blocked_budget_status(5.0, 4.0);
+        // Drive the real gate: the cap is exceeded via the ledger, so the
+        // resolve path must refuse with aiBudgetExceeded. If the gate stops
+        // blocking, the `Ok(_)` arm panics.
+        let err = match resolve_ai_for_task(&conn, AiTaskKind::Chat, false) {
+            Ok(_) => panic!("the gate did not block a call over the cap"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code_str(), "aiBudgetExceeded");
+
+        // The banner verdict and amounts come from the same re-check the
+        // resolve path used to make that decision.
+        let (used, limit) = monthly_cap_exceeded(&conn).expect("over the cap");
+        let status = blocked_budget_status(used, limit);
         assert_eq!(status.state, "exceeded_blocked");
         assert_eq!(status.used_usd, 5.0);
         assert_eq!(status.limit_usd, 4.0);
         assert!((status.pct - 100.0).abs() < 1e-9);
         assert!(status.fallback_model.is_none());
+    }
+
+    #[test]
+    fn a_local_translation_route_is_not_blocked_by_the_cloud_cap() {
+        let conn = routing_conn();
+        db::set_setting(&conn, "ai_budget_monthly_usd", "4").unwrap();
+        spend(&conn, 5.0);
+
+        let stamp = |is_local| UsageStamp {
+            task: AiTaskKind::Translate,
+            provider: if is_local { "ollama" } else { "openai" },
+            model: "test-model".to_string(),
+            is_local,
+            tier: AiTier::Strong,
+            started: std::time::Instant::now(),
+        };
+        // Over the cap, a local route must keep translating for free.
+        assert!(
+            translation_cap_block(&conn, Some(&stamp(true)), false).is_none(),
+            "local translation must not be blocked by cloud spend"
+        );
+        // The same over-cap state still stops a cloud route.
+        assert!(translation_cap_block(&conn, Some(&stamp(false)), false).is_some());
+        // A bypass or a non-LLM engine (no stamp) is likewise unaffected.
+        assert!(translation_cap_block(&conn, Some(&stamp(false)), true).is_none());
+        assert!(translation_cap_block(&conn, None, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hard_cap_does_not_fail_a_one_candidate_dedup_run() {
+        // The resolver must not run when there is no merge work. If it does,
+        // this closure returns the hard-block error and the test fails.
+        let called = std::cell::Cell::new(false);
+        let got = resolve_stage1_for_candidates(1, || async {
+            called.set(true);
+            Err(AppError::code("aiBudgetExceeded"))
+        })
+        .await
+        .unwrap();
+        assert!(got.is_none());
+        assert!(!called.get(), "stage 1 resolved with fewer than 2 candidates");
+
+        // With work to do the resolver runs and its result is carried out.
+        let got = resolve_stage1_for_candidates(2, || async {
+            Err(AppError::code("resolverRan"))
+        })
+        .await;
+        assert_eq!(got.err().unwrap().code_str(), "resolverRan");
     }
 
     #[test]

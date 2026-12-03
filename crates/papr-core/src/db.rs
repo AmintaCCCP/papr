@@ -9422,4 +9422,41 @@ mod tests {
         // Clearing history must not reset the month's cloud budget.
         assert!((current_month_cloud_usd(&conn).unwrap() - 0.0135).abs() < 1e-9);
     }
+
+    #[test]
+    fn csv_export_guards_spreadsheet_formulas_without_corrupting_names() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        // Every character that makes a spreadsheet evaluate a cell, plus a
+        // legitimate model name that merely contains a hyphen.
+        let models = ["=1+1", "+1", "-1", "@x", "\tTAB", "\rCR", "gpt-4o-mini"];
+        for model in models {
+            record_ai_usage(
+                &conn,
+                &NewAiUsageLog {
+                    task_kind: "chat",
+                    tier: "strong",
+                    provider: "openai",
+                    model,
+                    is_local: false,
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    estimated_usd: 0.0,
+                    is_estimated: false,
+                    latency_ms: 1,
+                    status: "ok",
+                },
+            )
+            .unwrap();
+        }
+        let csv = export_ai_usage_csv(&conn, 0).unwrap();
+        for guarded in ["'=1+1", "'+1", "'-1", "'@x", "'\tTAB", "'\rCR"] {
+            assert!(
+                csv.contains(&format!("\"{guarded}\"")),
+                "formula cell {guarded:?} must be prefixed"
+            );
+        }
+        // A real name must pass through unchanged — no false apostrophe.
+        assert!(csv.contains("\"gpt-4o-mini\""));
+        assert!(!csv.contains("\"'gpt-4o-mini\""));
+    }
 }
