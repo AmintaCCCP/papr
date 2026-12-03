@@ -5,7 +5,7 @@
 import { create } from "zustand";
 import i18n from "./i18n";
 import * as api from "./api";
-import type { AiBriefing, AiContextRef, ArticleQuery } from "./types";
+import type { AiBriefing, AiContextRef, ArticleQuery, BudgetStatus } from "./types";
 
 /** Appearance is two independent axes: a colour `Palette` (the family — warm
  *  Paper, cool Frost, high-contrast) and a light/dark `Mode`. Their product is
@@ -329,6 +329,20 @@ interface UiState {
   setReaderView: (v: "reader" | "web") => void;
   setModalOpen: (v: boolean) => void;
   setMenuOpen: (v: boolean) => void;
+  /** The latest AI budget state pushed over `ai:budget-status`, or null when
+   *  there is nothing to report (under the warn threshold / no limit set). */
+  budgetBanner: BudgetStatus | null;
+  /** The user dismissed the soft (80%) warning for this session — stored in
+   *  `sessionStorage` so a reload of the webview keeps it quiet, while the
+   *  hard-cap banners are never dismissible. */
+  budgetWarningDismissed: boolean;
+  /** One-shot bypass armed by the banner's "Allow Once"; the next manual AI
+   *  call consumes it and proceeds past a full budget exactly once. */
+  budgetBypassOnce: boolean;
+  setBudgetBanner: (status: BudgetStatus | null) => void;
+  dismissBudgetWarning: () => void;
+  armBudgetBypass: () => void;
+  takeBudgetBypass: () => boolean;
   markListRefreshPending: () => void;
   consumePendingListRefresh: () => boolean;
 }
@@ -655,6 +669,28 @@ export const useUi = create<UiState>((set, get) => ({
   setReaderView: (readerView) => set({ readerView }),
   setModalOpen: (modalOpen) => set({ modalOpen }),
   setMenuOpen: (menuOpen) => set({ menuOpen }),
+  budgetBanner: null,
+  budgetWarningDismissed: sessionStorage.getItem("budgetWarningDismissed") === "1",
+  setBudgetBanner: (status) => {
+    // A fresh call that reports "ok" clears any stale banner; a new warning
+    // re-arms the dismissal only if the user hasn't dismissed it this session.
+    if (status == null || status.state === "ok") {
+      set({ budgetBanner: null });
+      return;
+    }
+    set({ budgetBanner: status });
+  },
+  dismissBudgetWarning: () => {
+    sessionStorage.setItem("budgetWarningDismissed", "1");
+    set({ budgetWarningDismissed: true });
+  },
+  budgetBypassOnce: false,
+  armBudgetBypass: () => set({ budgetBypassOnce: true }),
+  takeBudgetBypass: () => {
+    if (!get().budgetBypassOnce) return false;
+    set({ budgetBypassOnce: false });
+    return true;
+  },
   markListRefreshPending: () => set({ pendingListRefresh: true }),
   consumePendingListRefresh: () => {
     if (!get().pendingListRefresh) return false;

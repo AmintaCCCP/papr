@@ -10,6 +10,7 @@ mod setup;
 mod toon;
 
 use clap::{Parser, Subcommand};
+use papr_core::ai;
 use papr_core::db;
 use papr_core::ingestion::{fetch, parse, refresh};
 use papr_core::models::{ArticleQuery, RuleCondition, RuleRewrite};
@@ -191,6 +192,11 @@ enum Cmd {
     },
     /// Show database storage statistics.
     Stats,
+    /// Inspect AI routing, Ollama reachability and monthly budget.
+    Ai {
+        #[command(subcommand)]
+        cmd: AiCmd,
+    },
     /// Maintenance: retention cleanup, VACUUM, reset settings (destructive).
     Admin {
         #[command(subcommand)]
@@ -442,6 +448,22 @@ enum SettingsCmd {
 }
 
 #[derive(Subcommand)]
+enum AiCmd {
+    /// Strong/Fast routing summary (keys masked), Ollama reachability and
+    /// month-to-date cloud spend against the budget.
+    Status,
+    /// Token and estimated-cost usage broken down by task.
+    Usage {
+        /// Trailing window in days; 0 = the current calendar month.
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+        /// Emit raw JSON instead of TOON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum AdminCmd {
     /// Delete read articles older than N days (keeps starred / read-later).
     Cleanup {
@@ -554,6 +576,7 @@ async fn run(cli: Cli) -> Result<String, AxiError> {
         Some(Cmd::Folo { cmd }) => cmd_folo_import(&path, cmd).await,
         Some(Cmd::Settings { cmd }) => cmd_settings(&path, cmd),
         Some(Cmd::Stats) => cmd_stats(&path),
+        Some(Cmd::Ai { cmd }) => cmd_ai(&path, cmd).await,
         Some(Cmd::Admin { cmd }) => cmd_admin(&path, cmd),
         Some(Cmd::Setup { .. }) => unreachable!("setup is dispatched before db_path"),
         Some(Cmd::Sync { cmd }) => cmd_sync(&path, cmd.unwrap_or(SyncCmd::Status)).await,
@@ -1823,6 +1846,132 @@ fn cmd_settings(path: &Path, cmd: SettingsCmd) -> Result<String, AxiError> {
             }
         }
     }
+}
+
+/// One configured AI slot, key omitted — only whether one is set.
+fn ai_slot_summary(conn: &Connection, prefix: &str) -> Result<Value, AxiError> {
+    let get = |name: &str| {
+        db::get_setting(conn, &format!("{prefix}{name}"))
+            .map_err(db_err)
+            .map(|v| v.unwrap_or_default())
+    };
+    let provider = get("ai_provider")?;
+    let provider = if provider.trim().is_empty() {
+        "anthropic".to_string()
+    } else {
+        provider
+    };
+    let base_url = get("ai_base_url")?;
+    let is_local = provider == "ollama"
+        || (!base_url.trim().is_empty() && ai::AiConfig::is_loopback_url(&base_url));
+    Ok(json!({
+        "provider": provider,
+        "model": get("ai_model")?,
+        "base_url": base_url,
+        "key_set": !get("ai_api_key")?.trim().is_empty(),
+        "local": is_local,
+    }))
+}
+
+async fn cmd_ai(path: &Path, cmd: AiCmd) -> Result<String, AxiError> {
+    match cmd {
+        AiCmd::Status => {
+            let conn = open_ro(path)?;
+            let strong = ai_slot_summary(&conn, "")?;
+            let fast = ai_slot_summary(&conn, "ai_fast_")?;
+            let fast_enabled = db::setting_flag(&conn, "ai_fast_enabled", false);
+
+            // Ollama reachability: probe the configured Ollama base URL (or the
+            // default). A down server is reported, never fatal — the rest of
+            // the status is still useful.
+            let ollama_base = [&strong, &fast]
+                .iter()
+                .find(|slot| slot["provider"] == "ollama")
+                .and_then(|slot| slot["base_url"].as_str())
+                .map(str::to_string);
+            let ollama = match http_client() {
+                Ok(client) => match ai::detect_ollama_models(
+                    &client,
+                    ollama_base.as_deref(),
+                    false,
+                )
+                .await
+                {
+                    Ok(models) => json!({
+                        "reachable": true,
+                        "base_url": ollama_base.unwrap_or_else(|| "http://127.0.0.1:11434".into()),
+                        "model_count": models.len(),
+                    }),
+                    Err(e) => json!({
+                        "reachable": false,
+                        "base_url": ollama_base.unwrap_or_else(|| "http://127.0.0.1:11434".into()),
+                        "error": e.to_string(),
+                    }),
+                },
+                Err(e) => json!({ "reachable": false, "error": e.message }),
+            };
+
+            let used = db::current_month_cloud_usd(&conn).map_err(db_err)?;
+            let limit = db::setting_parsed::<f64>(&conn, "ai_budget_monthly_usd", 0.0);
+            let policy = db::get_setting(&conn, "ai_budget_exceeded_policy")
+                .map_err(db_err)?
+                .unwrap_or_else(|| "block".into());
+
+            Ok(Doc::new()
+                .set("strong", strong)
+                .set("fast_enabled", fast_enabled)
+                .set("fast", fast)
+                .set("ollama", ollama)
+                .set(
+                    "budget",
+                    json!({
+                        "month_to_date_usd": round6(used),
+                        "monthly_limit_usd": round6(limit),
+                        "remaining_usd": if limit > 0.0 { json!(round6((limit - used).max(0.0))) } else { Value::Null },
+                        "exceeded_policy": policy,
+                    }),
+                )
+                .into_toon())
+        }
+        AiCmd::Usage { days, json } => {
+            let conn = open_ro(path)?;
+            let summary = db::get_ai_usage_summary(&conn, days).map_err(db_err)?;
+            if json {
+                return serde_json::to_string_pretty(&summary)
+                    .map(|s| format!("{s}\n"))
+                    .map_err(|e| AxiError::runtime(format!("json: {e}")));
+            }
+            let tasks: Vec<Value> = summary
+                .by_task
+                .iter()
+                .map(|t| {
+                    json!({
+                        "task": t.task_kind,
+                        "requests": t.request_count,
+                        "local": t.local_count,
+                        "input_tokens": t.input_tokens,
+                        "output_tokens": t.output_tokens,
+                        "est_usd": round6(t.estimated_usd),
+                    })
+                })
+                .collect();
+            Ok(Doc::new()
+                .set("period", summary.period_label)
+                .set("requests", summary.total_requests)
+                .set("local_requests", summary.local_requests)
+                .set("input_tokens", summary.total_input_tokens)
+                .set("output_tokens", summary.total_output_tokens)
+                .set("est_usd", round6(summary.cloud_estimated_usd))
+                .set("monthly_limit_usd", round6(summary.monthly_limit_usd))
+                .set("by_task", Value::from(tasks))
+                .into_toon())
+        }
+    }
+}
+
+/// Round to the same 6 decimals the ledger stores, so output matches the DB.
+fn round6(v: f64) -> f64 {
+    (v * 1_000_000.0).round() / 1_000_000.0
 }
 
 fn cmd_stats(path: &Path) -> Result<String, AxiError> {

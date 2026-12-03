@@ -517,3 +517,72 @@ export interface UndoDedupResult {
   removedMergedCount: number;
   restoredArticleIds: number[];
 }
+
+// ── AI routing, budget & usage (mirrors models::{AiSlotConfig, AiRoutingConfigDto, …}) ──
+
+export type AiProvider = "anthropic" | "openai" | "deepseek" | "ollama";
+export type AiTier = "fast" | "strong";
+export type AiTaskKind =
+  | "summary"
+  | "translate"
+  | "triage"
+  | "dedup_cluster"
+  | "dedup_merge"
+  | "chat"
+  | "briefing"
+  | "topic_synthesize"
+  | "compile_note";
+
+export interface AiSlotConfig {
+  provider: AiProvider;
+  apiKey: string;
+  model: string;
+  baseUrl: string;
+}
+
+export interface AiRoutingConfig {
+  strong: AiSlotConfig;
+  fastEnabled: boolean;
+  fast: AiSlotConfig;
+  taskRoutes: Partial<Record<AiTaskKind, AiTier>>;
+  monthlyLimitUsd: number;
+  warnPct: number;
+  exceededPolicy: "block" | "fallback_local";
+}
+
+export interface OllamaModelInfo {
+  name: string;
+  sizeBytes: number;
+  parameterSize?: string | null;
+  family?: string | null;
+}
+
+export interface AiUsageByTask {
+  taskKind: string;
+  requestCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedUsd: number;
+  localCount: number;
+}
+
+export interface AiUsageSummary {
+  periodLabel: string;
+  totalRequests: number;
+  localRequests: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  cloudEstimatedUsd: number;
+  monthlyLimitUsd: number;
+  warnPct: number;
+  exceededPolicy: "block" | "fallback_local";
+  byTask: AiUsageByTask[];
+}
+
+export interface BudgetStatus {
+  state: "ok" | "warning" | "exceeded_fallback" | "exceeded_blocked";
+  usedUsd: number;
+  limitUsd: number;
+  pct: number;
+  fallbackModel?: string | null;
+}

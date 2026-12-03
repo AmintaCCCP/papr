@@ -584,3 +584,195 @@ pub struct UndoDedupResult {
     pub removed_merged_count: usize,
     pub restored_article_ids: Vec<i64>,
 }
+
+// ─────────────────────────── AI routing / budget ───────────────────────────
+
+/// Which of the two configured model slots a task is routed to. `Fast` is the
+/// optional cheap slot (summaries, translation, triage, dedup clustering);
+/// `Strong` is the main slot that also backs every task when `Fast` is off or
+/// incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiTier {
+    Fast,
+    Strong,
+}
+
+impl AiTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Strong => "strong",
+        }
+    }
+
+    /// Parse a stored tier string; anything unrecognised reads as `Strong` so a
+    /// corrupted setting degrades to the safe main model rather than erroring.
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "fast" => Self::Fast,
+            _ => Self::Strong,
+        }
+    }
+}
+
+/// Every AI capability, so routing and the usage ledger speak one vocabulary.
+/// The variants beyond this PR's own features are reserved so later PRs reuse
+/// the same identifiers without a schema change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiTaskKind {
+    Summary,
+    Translate,
+    Triage,
+    DedupCluster,
+    DedupMerge,
+    Chat,
+    Briefing,
+    TopicSynthesize,
+    CompileNote,
+}
+
+impl AiTaskKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Summary => "summary",
+            Self::Translate => "translate",
+            Self::Triage => "triage",
+            Self::DedupCluster => "dedup_cluster",
+            Self::DedupMerge => "dedup_merge",
+            Self::Chat => "chat",
+            Self::Briefing => "briefing",
+            Self::TopicSynthesize => "topic_synthesize",
+            Self::CompileNote => "compile_note",
+        }
+    }
+
+    /// The built-in routing table: cheap, high-volume work on `Fast`; the
+    /// deep-reasoning, long-form work on `Strong`.
+    pub fn default_tier(self) -> AiTier {
+        match self {
+            Self::Summary | Self::Translate | Self::Triage | Self::DedupCluster => AiTier::Fast,
+            Self::DedupMerge
+            | Self::Chat
+            | Self::Briefing
+            | Self::TopicSynthesize
+            | Self::CompileNote => AiTier::Strong,
+        }
+    }
+}
+
+/// One locally installed Ollama model, as `/api/tags` reports it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OllamaModelInfo {
+    pub name: String,
+    pub size_bytes: u64,
+    pub parameter_size: Option<String>,
+    pub family: Option<String>,
+}
+
+/// Per-task slice of the usage ledger (the AI settings panel's breakdown bars).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiUsageByTask {
+    pub task_kind: String,
+    pub request_count: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub estimated_usd: f64,
+    pub local_count: i64,
+}
+
+/// The month-to-date usage summary the ledger card renders.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiUsageSummary {
+    pub period_label: String,
+    pub total_requests: i64,
+    pub local_requests: i64,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub cloud_estimated_usd: f64,
+    pub monthly_limit_usd: f64,
+    pub warn_pct: u32,
+    pub exceeded_policy: String,
+    pub by_task: Vec<AiUsageByTask>,
+}
+
+/// One ledger row, for the CSV export and CLI table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiUsageRecord {
+    pub id: i64,
+    pub task_kind: String,
+    pub tier: String,
+    pub provider: String,
+    pub model: String,
+    pub is_local: bool,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub estimated_usd: f64,
+    pub is_estimated: bool,
+    pub latency_ms: i64,
+    pub status: String,
+    pub created_at: String,
+}
+
+/// The budget gate's verdict for one AI call, mirrored to the frontend over the
+/// `ai:budget-status` event and rendered by `BudgetGuardBanner`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetStatus {
+    /// `"ok" | "warning" | "exceeded_fallback" | "exceeded_blocked"`.
+    pub state: String,
+    pub used_usd: f64,
+    pub limit_usd: f64,
+    pub pct: f64,
+    pub fallback_model: Option<String>,
+}
+
+impl BudgetStatus {
+    /// A neutral "nothing to report" status for calls that never consulted the
+    /// gate (local-only, or no limit configured).
+    pub fn ok(used_usd: f64, limit_usd: f64) -> Self {
+        let pct = if limit_usd > 0.0 {
+            (used_usd / limit_usd * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        Self {
+            state: "ok".to_string(),
+            used_usd,
+            limit_usd,
+            pct,
+            fallback_model: None,
+        }
+    }
+}
+
+/// One model slot as the settings panel exchanges it with the backend.
+/// Deliberately NOT `Debug` — it carries the API key.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSlotConfig {
+    pub provider: String,
+    pub api_key: String,
+    pub model: String,
+    pub base_url: String,
+}
+
+/// The full routing/budget configuration exchanged by
+/// `ai_get_routing_config` / `ai_save_routing_config`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiRoutingConfigDto {
+    pub strong: AiSlotConfig,
+    pub fast_enabled: bool,
+    pub fast: AiSlotConfig,
+    /// Only the user's overrides; unlisted tasks use the default table.
+    pub task_routes: std::collections::BTreeMap<String, String>,
+    pub monthly_limit_usd: f64,
+    pub warn_pct: u32,
+    pub exceeded_policy: String,
+}

@@ -67,6 +67,7 @@ import { RULE_ACTIONS, RULE_FIELDS, RULE_OPEN_ACTIONS, RULE_OPERATORS } from "..
 import Icon, { type IconName } from "./Icon";
 import ConfirmDialog from "./ConfirmDialog";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import AiSettingsSection from "./AiSettingsSection";
 import FeedAvatar from "./FeedAvatar";
 import { qrSvgDataUrl } from "../lib/qrcode";
 
@@ -87,6 +88,7 @@ const SECTIONS: { id: string; labelKey: string; icon: IconName }[] = [
   { id: "general", labelKey: "settings.nav.general", icon: "settings" },
   { id: "appearance", labelKey: "settings.nav.appearance", icon: "globe" },
   { id: "reading", labelKey: "settings.nav.reading", icon: "eye" },
+  { id: "ai", labelKey: "settings.nav.ai", icon: "sparkle" },
   { id: "subscriptions", labelKey: "settings.nav.subscriptions", icon: "rss" },
   { id: "filters", labelKey: "settings.nav.filters", icon: "mute" },
   { id: "sync", labelKey: "settings.nav.sync", icon: "refresh" },
@@ -155,6 +157,7 @@ export default function SettingsDialog({
     general: t("settings.sub.general"),
     appearance: t("settings.sub.appearance"),
     reading: t("settings.sub.reading"),
+    ai: t("settings.sub.ai"),
     subscriptions: t("settings.sub.subscriptions", { count: feedCount }),
     filters: t("settings.sub.filters"),
     sync: t("settings.sub.sync"),
@@ -184,6 +187,7 @@ export default function SettingsDialog({
           {SECTIONS.map((s) => (
             <div
               key={s.id}
+              id={`settings-nav-${s.id}`}
               className={`settings-nav-item ${section === s.id ? "active" : ""}`}
               onClick={() => setSection(s.id)}
             >
@@ -216,6 +220,7 @@ export default function SettingsDialog({
             {section === "general" && <GeneralSection />}
             {section === "appearance" && <AppearanceSection />}
             {section === "reading" && <ReadingSection />}
+            {section === "ai" && <AiSettingsSection onToast={onToast} />}
             {section === "subscriptions" && (
               <SubscriptionsSection
                 feeds={feeds.data ?? []}
@@ -3068,7 +3073,6 @@ function AdvancedSection({ onToast }: { onToast: (m: string) => void }) {
   const { t } = useTranslation();
   return (
     <>
-      <AiSettingsGroup onToast={onToast} />
       <StorageGroup onToast={onToast} />
       <NetworkGroup onToast={onToast} />
       <div className="settings-group">
@@ -3379,460 +3383,6 @@ function DangerZone({ onToast }: { onToast: (m: string) => void }) {
   );
 }
 
-/** The default article-translation engine. "llm" reuses the AI provider
- *  configured for summaries; the rest are standalone machine-translation
- *  services. The reader can override this per translation, but only temporarily. */
-type TranslateEngine = "llm" | "google" | "deepl" | "bing";
-
-type AiProvider = "anthropic" | "openai" | "deepseek";
-
-/** Real AI provider configuration — backing the AI summary feature, plus the
- *  default translation engine + language and the engines' credentials. */
-function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
-  const { t, i18n } = useTranslation();
-  const qc = useQueryClient();
-  // Summary behaviour: auto-load the summary when an article opens, and the
-  // custom system prompt (empty = the built-in default).
-  const autoSummarize = useUi((s) => s.prefs.autoSummarize);
-  const setPref = useUi((s) => s.setPref);
-  const [provider, setProvider] = useState<AiProvider>("anthropic");
-  const [apiKey, setApiKey] = useState("");
-  const [model, setModel] = useState("");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [prompt, setPrompt] = useState("");
-  const [savedPrompt, setSavedPrompt] = useState("");
-  // The built-in prompt, fetched so the editor's placeholder shows exactly
-  // what runs when the user's own prompt is empty.
-  const [defaultPrompt, setDefaultPrompt] = useState("");
-  // Default engine + target language for translation. Empty lang = follow the UI
-  // language until the user picks one.
-  const [engine, setEngine] = useState<TranslateEngine>("llm");
-  const [translateLang, setTranslateLang] = useState("");
-  // Candidate cap for one AI dedup run; persisted on blur, clamped 10..=1000.
-  const [dedupCap, setDedupCap] = useState("100");
-  // False until the saved cap has loaded. Saving before then would write the
-  // default 100 over a stored value the user never touched.
-  const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
-  const savedKey = useRef("");
-  // The cap as last loaded or successfully saved: blurring an untouched field
-  // must not write anything.
-  const savedDedupCap = useRef("");
-  // Set once the user types in the cap field. Guards the blur-save: after a
-  // failed load the field unlocks still showing the default, and a bare
-  // focus/blur must not persist that default over the stored value.
-  const dedupCapEdited = useRef(false);
-  // Serialises cap saves so each one compares against the value the previous
-  // write actually landed.
-  const dedupCapSaveChain = useRef<Promise<void>>(Promise.resolve());
-  const savedModel = useRef("");
-  const savedBaseUrl = useRef("");
-  // Connection test: one minimal request, plus the verdict to show inline.
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{
-    ok: boolean;
-    text: string;
-  } | null>(null);
-
-  const testRevision = useRef(0);
-
-  const runTest = () => {
-    const revision = ++testRevision.current;
-    setTesting(true);
-    setTestResult(null);
-    api
-      .testAi({
-        provider,
-        apiKey: apiKey.trim(),
-        model: model.trim(),
-        baseUrl: baseUrl.trim(),
-      })
-      .then((r) => {
-        if (revision !== testRevision.current) return;
-        setTestResult({
-          ok: true,
-          text: t("settings.advanced.aiTestOk", {
-            model: r.model,
-            ms: r.latencyMs,
-          }),
-        });
-      })
-      // The provider's own words are the useful part (rejected key, unknown
-      // model, unreachable Base URL), so show them instead of a generic
-      // "request failed".
-      .catch((e) => {
-        if (revision === testRevision.current)
-          setTestResult({ ok: false, text: errorText(e) });
-      })
-      .finally(() => setTesting(false));
-  };
-
-  // Any edit invalidates the previous verdict — a stale "connected" next to
-  // changed fields would be worse than no answer at all.
-  useEffect(() => {
-    ++testRevision.current;
-    setTestResult(null);
-    return () => { ++testRevision.current; };
-  }, [provider, apiKey, model, baseUrl]);
-
-  const [profileBusy, setProfileBusy] = useState(true);
-  const switching = useRef(true);
-  // Blur saves must finish before a switch reads the stored profile.
-  const profileQueue = useRef<Promise<unknown>>(Promise.resolve());
-  const enqueueProfile = <T,>(operation: () => Promise<T>): Promise<T> => {
-    const next = profileQueue.current.then(operation);
-    profileQueue.current = next.catch(() => {});
-    return next;
-  };
-  const saveProfile = (nextModel: string, nextBaseUrl: string) => {
-    enqueueProfile(() => api.configureAiProvider(provider, nextModel, nextBaseUrl))
-      .then(() => { savedModel.current = nextModel; savedBaseUrl.current = nextBaseUrl; })
-      .catch(reportError);
-  };
-  const loadProviderProfile = async (p: AiProvider) => {
-    if (switching.current) return;
-    switching.current = true;
-    ++testRevision.current;
-    setTestResult(null);
-    setProfileBusy(true);
-    try {
-      const [m, b] = await enqueueProfile(async () => {
-        // Save the visible draft before switching, including a failed blur save.
-        await api.configureAiProvider(provider, model.trim(), baseUrl.trim());
-        return api.configureAiProvider(p);
-      });
-      setProvider(p);
-      setModel(m); savedModel.current = m;
-      setBaseUrl(b); savedBaseUrl.current = b;
-      onToast(t("settings.advanced.aiSaved", { label: t("settings.advanced.aiProviderLabel") }));
-    } catch (e) { reportError(e); }
-    finally { switching.current = false; setProfileBusy(false); }
-  };
-
-  useEffect(() => {
-    Promise.all([
-      api.getSetting("ai_provider"),
-      api.getSetting("ai_api_key"),
-      api.getSetting("ai_model"),
-      api.getSetting("ai_base_url"),
-      api.getSetting("ai_summary_prompt"),
-      api.getSetting("translate_engine"),
-      api.getSetting("translate_target_lang"),
-      api.getSetting("dedup_max_candidates"),
-      api.defaultSummaryPrompt().catch(() => ""),
-    ])
-      .then(([p, k, m, b, sp, eng, tl, cap, dp]) => {
-        if (p === "openai" || p === "anthropic" || p === "deepseek")
-          setProvider(p);
-        if (k) {
-          setApiKey(k);
-          savedKey.current = k;
-        }
-        if (m) {
-          setModel(m);
-          savedModel.current = m;
-        }
-        if (b) {
-          setBaseUrl(b);
-          savedBaseUrl.current = b;
-        }
-        if (sp) {
-          setPrompt(sp);
-          setSavedPrompt(sp);
-        }
-        if (typeof dp === "string") setDefaultPrompt(dp);
-        if (eng === "google" || eng === "deepl" || eng === "bing" || eng === "llm")
-          setEngine(eng);
-        if (tl) setTranslateLang(tl);
-        if (cap) {
-          setDedupCap(cap);
-          savedDedupCap.current = cap;
-        }
-      })
-      .catch(reportError)
-      .finally(() => {
-        // Unlock the cap input even if the load failed: a stuck disabled field
-        // is worse than one seeded with the default.
-        setDedupCapLoaded(true);
-        switching.current = false;
-        setProfileBusy(false);
-      });
-  }, []);
-
-  // Returns the save promise so callers can order follow-up work (e.g. cache
-  // invalidation) after the write has settled — invalidating while the write is
-  // still in flight lets the refetch read the pre-write value. The promise
-  // always resolves: a failed write is already surfaced as an error toast, and
-  // the refetch then simply re-reads the stored (old) value.
-  const save = (key: string, value: string, label: string): Promise<void> =>
-    api
-      .setSetting(key, value)
-      .then(() => onToast(t("settings.advanced.aiSaved", { label })))
-      .catch((e) => reportError(e));
-
-  const placeholder =
-    provider === "openai"
-      ? t("settings.advanced.aiModelPlaceholderOpenai")
-      : provider === "deepseek"
-        ? t("settings.advanced.aiModelPlaceholderDeepseek")
-        : t("settings.advanced.aiModelPlaceholderAnthropic");
-
-  const baseUrlPlaceholder =
-    provider === "openai"
-      ? "https://api.openai.com/v1"
-      : provider === "deepseek"
-        ? "https://api.deepseek.com"
-        : "https://api.anthropic.com/v1";
-
-  return (
-    <div className="settings-group">
-      <h3 className="settings-group-title">{t("settings.advanced.aiSummary")}</h3>
-      <fieldset disabled={profileBusy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-      <Row
-        label={t("settings.advanced.aiProvider")}
-        desc={t("settings.advanced.aiProviderDesc")}
-      >
-        <Select
-          value={provider}
-          options={[
-            { value: "anthropic", label: "Anthropic" },
-            { value: "openai", label: "OpenAI" },
-            { value: "deepseek", label: "DeepSeek" },
-          ]}
-          onChange={(v) => { void loadProviderProfile(v); }}
-        />
-      </Row>
-      <Row
-        label={t("settings.advanced.aiApiKey")}
-        desc={t("settings.advanced.aiApiKeyDesc")}
-      >
-        <input
-          className="s-text-input"
-          type="password"
-          {...NO_AUTOCORRECT}
-          value={apiKey}
-          placeholder="sk-…"
-          onChange={(e) => setApiKey(e.target.value)}
-          onBlur={() => {
-            // Trim before persisting — a pasted key routinely carries a
-            // trailing newline / space that would break the auth header.
-            const trimmed = apiKey.trim();
-            if (trimmed !== apiKey) setApiKey(trimmed);
-            if (trimmed !== savedKey.current) {
-              savedKey.current = trimmed;
-              save("ai_api_key", trimmed, t("settings.advanced.aiApiKeyLabel"));
-            }
-          }}
-        />
-      </Row>
-      <Row
-        label={t("settings.advanced.aiModel")}
-        desc={t("settings.advanced.aiModelDesc")}
-      >
-        <input
-          className="s-text-input"
-          type="text"
-          {...NO_AUTOCORRECT}
-          value={model}
-          placeholder={placeholder}
-          onChange={(e) => setModel(e.target.value)}
-          onBlur={() => {
-            // Trim before persisting — a pasted model name with a stray
-            // space / newline yields a "model not found" from the provider.
-            const trimmed = model.trim();
-            if (trimmed !== model) setModel(trimmed);
-            if (trimmed !== savedModel.current) {
-              saveProfile(trimmed, baseUrl.trim());
-            }
-
-          }}
-        />
-      </Row>
-      <Row
-        label={t("settings.advanced.aiBaseUrl")}
-        desc={t("settings.advanced.aiBaseUrlDesc")}
-      >
-        <input
-          className="s-text-input"
-          type="text"
-          {...NO_AUTOCORRECT}
-          value={baseUrl}
-          placeholder={baseUrlPlaceholder}
-          onChange={(e) => setBaseUrl(e.target.value)}
-          onBlur={() => {
-            const trimmed = baseUrl.trim();
-            if (trimmed !== baseUrl) setBaseUrl(trimmed);
-            if (trimmed !== savedBaseUrl.current) {
-              saveProfile(model.trim(), trimmed);
-            }
-
-          }}
-        />
-      </Row>
-      </fieldset>
-      <Row
-        label={t("settings.advanced.aiTest")}
-        desc={t("settings.advanced.aiTestDesc")}
-      >
-        <div className="ai-test">
-          <button
-            className="s-btn"
-            type="button"
-            disabled={profileBusy || testing || !apiKey.trim()}
-            onClick={runTest}
-          >
-            {testing
-              ? t("settings.advanced.aiTesting")
-              : t("settings.advanced.aiTest")}
-          </button>
-          {testResult && (
-            <span
-              className={testResult.ok ? "ai-test-ok" : "ai-test-err"}
-              role="status"
-            >
-              {testResult.text}
-            </span>
-          )}
-        </div>
-      </Row>
-      <Row
-        label={t("settings.advanced.autoSummarize")}
-        desc={t("settings.advanced.autoSummarizeDesc")}
-      >
-        <Toggle
-          checked={autoSummarize}
-          onChange={(v) => setPref({ autoSummarize: v })}
-        />
-      </Row>
-      <div className="ai-prompt">
-        <div className="ai-prompt-label">
-          <span>{t("settings.advanced.aiPromptLabel")}</span>
-          <button
-            className="s-btn"
-            type="button"
-            disabled={!prompt && savedPrompt === ""}
-            onClick={() => {
-              // Reset to the built-in default: clear the editor and the
-              // stored key — the backend then runs the default prompt again.
-              setPrompt("");
-              setSavedPrompt("");
-              save("ai_summary_prompt", "", t("settings.advanced.aiPromptLabel"));
-            }}
-          >
-            {t("settings.advanced.aiPromptReset")}
-          </button>
-        </div>
-        <p className="settings-group-desc">{t("settings.advanced.aiPromptDesc")}</p>
-        <textarea
-          className="rule-input ai-prompt-input"
-          {...NO_AUTOCORRECT}
-          value={prompt}
-          placeholder={defaultPrompt}
-          onChange={(e) => setPrompt(e.target.value)}
-          onBlur={() => {
-            // Trim before persisting; an empty prompt clears the key so the
-            // built-in default runs again.
-            const trimmed = prompt.trim();
-            if (trimmed !== prompt) setPrompt(trimmed);
-            if (trimmed !== savedPrompt) {
-              setSavedPrompt(trimmed);
-              save("ai_summary_prompt", trimmed, t("settings.advanced.aiPromptLabel"));
-            }
-          }}
-          rows={6}
-        />
-      </div>
-      <Row
-        label={t("settings.advanced.translateEngine")}
-        desc={t("settings.advanced.translateEngineDesc")}
-      >
-        <Select
-          value={engine}
-          options={[
-            { value: "llm", label: t("settings.advanced.translateEngineLlm") },
-            { value: "google", label: "Google" },
-            { value: "deepl", label: "DeepL" },
-            { value: "bing", label: "Bing" },
-          ]}
-          aria-label={t("settings.advanced.translateEngine")}
-          onChange={(v) => {
-            setEngine(v);
-            // Persist first, then refresh the cached setting. The reader and the
-            // article list translate with this default; invalidating before the
-            // write lands lets the refetch read the stale engine, so switching
-            // here would leave every translation on the previous engine.
-            save("translate_engine", v, t("settings.advanced.translateEngineLabel")).then(() =>
-              qc.invalidateQueries({ queryKey: ["setting", "translate_engine"] }),
-            );
-          }}
-        />
-      </Row>
-      <Row
-        label={t("settings.advanced.translateLang")}
-        desc={t("settings.advanced.translateLangDesc")}
-      >
-        <Select
-          value={translateLang || i18n.language}
-          options={LANGUAGES.map((l) => ({ value: l.code, label: l.label }))}
-          aria-label={t("settings.advanced.translateLang")}
-          onChange={(v) => {
-            setTranslateLang(v);
-            // Same ordering as the engine switch: the reader compares this
-            // cached default against a stored translation's language to decide
-            // whether it is still current, so the refetch must see the write.
-            save("translate_target_lang", v, t("settings.advanced.translateLangLabel")).then(() =>
-              qc.invalidateQueries({ queryKey: ["setting", "translate_target_lang"] }),
-            );
-          }}
-        />
-      </Row>
-      <Row
-        label={t("settings.advanced.dedupMaxCandidates")}
-        desc={t("settings.advanced.dedupMaxCandidatesDesc")}
-      >
-        <input
-          className="s-text-input"
-          type="number"
-          min={10}
-          max={1000}
-          step={1}
-          disabled={!dedupCapLoaded}
-          aria-label={t("settings.advanced.dedupMaxCandidates")}
-          value={dedupCap}
-          onChange={(e) => {
-            dedupCapEdited.current = true;
-            setDedupCap(e.target.value);
-          }}
-          onBlur={(e) => {
-            if (!dedupCapLoaded || !dedupCapEdited.current) return;
-            // `valueAsNumber` reads "1e2" as 100; parseInt would read it as 1.
-            const raw = e.currentTarget.valueAsNumber;
-            const n = Number.isFinite(raw) ? Math.min(1000, Math.max(10, Math.round(raw))) : 100;
-            setDedupCap(String(n));
-            // Only persist a real change — focusing and tabbing away must not
-            // write the seeded default over a value still being loaded. The
-            // compare runs inside the queue: a blur that arrives while another
-            // write is in flight must compare against the value that write
-            // lands, not the stale one it is replacing.
-            const next = String(n);
-            dedupCapSaveChain.current = dedupCapSaveChain.current.then(() => {
-              if (next === savedDedupCap.current) return;
-              // Record the value only once the write lands: a failed save must
-              // leave the field dirty so the next blur retries instead of
-              // silently disagreeing with the server.
-              return api
-                .setSetting("dedup_max_candidates", next)
-                .then(() => {
-                  savedDedupCap.current = next;
-                  onToast(t("settings.advanced.aiSaved", { label: t("settings.advanced.dedupMaxCandidates") }));
-                })
-                .catch(reportError);
-            });
-          }}
-        />
-      </Row>
-    </div>
-  );
-}
 
 /* ── filters ─────────────────────────────────────────────── */
 function FiltersSection({

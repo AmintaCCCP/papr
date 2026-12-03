@@ -130,6 +130,8 @@ export default function AIBriefingView() {
             toast.error(ev.data);
           }
         },
+        // A "Allow Once" from the budget banner bypasses the cap for this run.
+        useUi.getState().takeBudgetBypass(),
       );
       if (saved) {
         await qc.invalidateQueries({ queryKey: ["ai-briefings"] });

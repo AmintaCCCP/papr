@@ -2023,6 +2023,329 @@ async fn stream_to_channel(
     result
 }
 
+// ── AI task routing, budget gate and usage ledger ──────────────────────────
+
+/// A task resolved to a concrete model slot plus the budget verdict for it.
+pub struct ResolvedAiCall {
+    pub cfg: AiConfig,
+    pub task: AiTaskKind,
+    pub budget_status: BudgetStatus,
+}
+
+/// Read one model slot's settings. `prefix` is `""` for Strong (the legacy
+/// `ai_*` keys) or `"ai_fast_"` for Fast.
+fn read_ai_slot(conn: &rusqlite::Connection, prefix: &str) -> AppResult<AiConfig> {
+    let key = |name: &str| db::get_setting(conn, &format!("{prefix}{name}")).ok().flatten();
+    // The prefix names the routing slot; the ledger records this tier.
+    let tier = if prefix == "ai_fast_" {
+        AiTier::Fast
+    } else {
+        AiTier::Strong
+    };
+    AiConfig::new_for_tier(
+        key("ai_provider"),
+        key("ai_api_key"),
+        key("ai_model"),
+        key("ai_base_url"),
+        tier,
+    )
+}
+
+/// A usable local Ollama slot (Strong preferred), for `fallback_local`.
+fn local_ollama_config(conn: &rusqlite::Connection) -> Option<AiConfig> {
+    for prefix in ["", "ai_fast_"] {
+        let provider = db::get_setting(conn, &format!("{prefix}ai_provider"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if provider != "ollama" {
+            continue;
+        }
+        if let Ok(cfg) = read_ai_slot(conn, prefix) {
+            return Some(cfg);
+        }
+    }
+    None
+}
+
+/// Pick the Fast or Strong slot for `task`, apply the monthly cloud budget
+/// gate, and return everything the caller needs to run and log the call.
+///
+/// A Fast route that is disabled or incomplete silently falls back to Strong,
+/// so an existing install keeps working with no Fast slot configured. Local
+/// (free) models are never blocked by the cloud budget.
+pub(crate) fn resolve_ai_for_task(
+    conn: &rusqlite::Connection,
+    task: AiTaskKind,
+    bypass_budget_once: bool,
+) -> AppResult<ResolvedAiCall> {
+    let overrides: BTreeMap<String, String> = db::get_setting(conn, "ai_task_routes")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let tier = overrides
+        .get(task.as_str())
+        .map(|s| AiTier::parse(s))
+        .unwrap_or_else(|| task.default_tier());
+
+    let mut cfg = if tier == AiTier::Fast && db::setting_flag(conn, "ai_fast_enabled", false) {
+        // An unusable Fast slot (missing key, remote with no credentials)
+        // falls back to Strong rather than failing the task.
+        match read_ai_slot(conn, "ai_fast_") {
+            Ok(fast) => fast,
+            Err(_) => read_ai_slot(conn, "")?,
+        }
+    } else {
+        read_ai_slot(conn, "")?
+    };
+
+    let limit_usd = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
+    let warn_pct = db::setting_parsed::<u32>(conn, "ai_budget_warn_pct", 80).clamp(50, 99);
+    let policy = db::get_setting(conn, "ai_budget_exceeded_policy")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "block".to_string());
+    let used_usd = db::current_month_cloud_usd(conn).unwrap_or(0.0);
+    let mut status = BudgetStatus::ok(used_usd, limit_usd);
+
+    if !cfg.is_local() && !bypass_budget_once && limit_usd > 0.0 {
+        let pct = (used_usd / limit_usd * 100.0).clamp(0.0, 100.0);
+        if used_usd >= limit_usd {
+            match local_ollama_config(conn).filter(|_| policy == "fallback_local") {
+                Some(local) => {
+                    let model = local.model().to_string();
+                    cfg = local;
+                    status.state = "exceeded_fallback".to_string();
+                    status.pct = pct;
+                    status.fallback_model = Some(model);
+                }
+                None => {
+                    status.state = "exceeded_blocked".to_string();
+                    status.pct = pct;
+                    let _ = status;
+                    return Err(AppError::code("aiBudgetExceeded"));
+                }
+            }
+        } else if used_usd >= limit_usd * (warn_pct as f64 / 100.0) {
+            status.state = "warning".to_string();
+            status.pct = pct;
+        }
+    }
+
+    Ok(ResolvedAiCall {
+        cfg,
+        task,
+        budget_status: status,
+    })
+}
+
+/// Carries everything the ledger needs about one call, captured before the
+/// request starts so latency includes the whole round trip.
+#[derive(Clone)]
+pub(crate) struct UsageStamp {
+    task: AiTaskKind,
+    provider: &'static str,
+    model: String,
+    is_local: bool,
+    tier: AiTier,
+    started: std::time::Instant,
+}
+
+impl UsageStamp {
+    /// A fresh stamp sharing this call's metadata but timing from now. Used by
+    /// concurrent workers that each make their own request.
+    fn restart(&self) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn new(resolved: &ResolvedAiCall) -> Self {
+        Self {
+            task: resolved.task,
+            provider: resolved.cfg.provider_str(),
+            model: resolved.cfg.model().to_string(),
+            is_local: resolved.cfg.is_local(),
+            tier: resolved.cfg.tier(),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// Append the call to the ledger. `status` is `"ok"`, `"cancelled"` or
+    /// `"error"`; failures never carry the API key (nothing here does).
+    pub(crate) fn record(&self, conn: &rusqlite::Connection, usage: ai::TokenUsage, status: &str) {
+        let input = usage.input_tokens as i64;
+        let output = usage.output_tokens as i64;
+        let log = db::NewAiUsageLog {
+            task_kind: self.task.as_str(),
+            tier: self.tier.as_str(),
+            provider: self.provider,
+            model: &self.model,
+            is_local: self.is_local,
+            input_tokens: input,
+            output_tokens: output,
+            estimated_usd: ai::estimate_cost_usd(
+                &self.model,
+                self.is_local,
+                usage.input_tokens,
+                usage.output_tokens,
+            ),
+            is_estimated: usage.is_estimated,
+            latency_ms: self.started.elapsed().as_millis() as i64,
+            status,
+        };
+        if let Err(e) = db::record_ai_usage(conn, &log) {
+            log::warn!("could not record AI usage: {e}");
+        }
+    }
+}
+
+/// Surface a non-ok budget verdict to the frontend banner.
+fn emit_budget_status(app: &AppHandle, status: &BudgetStatus) {
+    if status.state != "ok" {
+        let _ = app.emit("ai:budget-status", status);
+    }
+}
+
+/// Probe a local Ollama server for its installed models.
+#[tauri::command]
+pub async fn ai_detect_ollama_models(
+    state: State<'_, AppState>,
+    base_url: Option<String>,
+    include_embeddings: Option<bool>,
+) -> AppResult<Vec<OllamaModelInfo>> {
+    let http = state.http();
+    ai::detect_ollama_models(
+        &http,
+        base_url.as_deref(),
+        include_embeddings.unwrap_or(false),
+    )
+    .await
+}
+
+fn slot_from_settings(conn: &rusqlite::Connection, prefix: &str) -> AiSlotConfig {
+    let key = |name: &str| {
+        db::get_setting(conn, &format!("{prefix}{name}"))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    AiSlotConfig {
+        provider: key("ai_provider"),
+        api_key: key("ai_api_key"),
+        model: key("ai_model"),
+        base_url: key("ai_base_url"),
+    }
+}
+
+/// The routing/budget configuration for the settings panel. This is the one
+/// place the API keys leave storage — the command is only reachable from the
+/// local frontend.
+#[tauri::command]
+pub async fn ai_get_routing_config(state: State<'_, AppState>) -> AppResult<AiRoutingConfigDto> {
+    let conn = state.read().await;
+    let task_routes: BTreeMap<String, String> = db::get_setting(&conn, "ai_task_routes")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    Ok(AiRoutingConfigDto {
+        strong: slot_from_settings(&conn, ""),
+        fast_enabled: db::setting_flag(&conn, "ai_fast_enabled", false),
+        fast: slot_from_settings(&conn, "ai_fast_"),
+        task_routes,
+        monthly_limit_usd: db::setting_parsed::<f64>(&conn, "ai_budget_monthly_usd", 0.0),
+        warn_pct: db::setting_parsed::<u32>(&conn, "ai_budget_warn_pct", 80).clamp(50, 99),
+        exceeded_policy: db::get_setting(&conn, "ai_budget_exceeded_policy")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "block".to_string()),
+    })
+}
+
+/// Persist the routing/budget configuration.
+#[tauri::command]
+pub async fn ai_save_routing_config(
+    state: State<'_, AppState>,
+    config: AiRoutingConfigDto,
+) -> AppResult<()> {
+    for slot in [&config.strong, &config.fast] {
+        if !matches!(
+            slot.provider.as_str(),
+            "anthropic" | "openai" | "deepseek" | "ollama"
+        ) {
+            return Err(AppError::other("invalid AI provider"));
+        }
+    }
+    if !matches!(config.exceeded_policy.as_str(), "block" | "fallback_local") {
+        return Err(AppError::other("invalid budget policy"));
+    }
+    let conn = state.db.lock().await;
+    let tx = conn.unchecked_transaction()?;
+    for (prefix, slot) in [("", &config.strong), ("ai_fast_", &config.fast)] {
+        for (name, value) in [
+            ("ai_provider", slot.provider.as_str()),
+            ("ai_api_key", slot.api_key.as_str()),
+            ("ai_model", slot.model.as_str()),
+            ("ai_base_url", slot.base_url.as_str()),
+        ] {
+            db::set_setting(&tx, &format!("{prefix}{name}"), value)?;
+        }
+    }
+    db::set_setting(
+        &tx,
+        "ai_fast_enabled",
+        if config.fast_enabled { "true" } else { "false" },
+    )?;
+    db::set_setting(
+        &tx,
+        "ai_task_routes",
+        &serde_json::to_string(&config.task_routes).unwrap_or_else(|_| "{}".to_string()),
+    )?;
+    db::set_setting(
+        &tx,
+        "ai_budget_monthly_usd",
+        &format!("{:.2}", config.monthly_limit_usd.max(0.0)),
+    )?;
+    db::set_setting(
+        &tx,
+        "ai_budget_warn_pct",
+        &config.warn_pct.clamp(50, 99).to_string(),
+    )?;
+    db::set_setting(&tx, "ai_budget_exceeded_policy", &config.exceeded_policy)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Usage summary for the settings ledger card and `papr ai usage`.
+#[tauri::command]
+pub async fn ai_get_usage_summary(
+    state: State<'_, AppState>,
+    days: Option<i64>,
+) -> AppResult<AiUsageSummary> {
+    let conn = state.read().await;
+    db::get_ai_usage_summary(&conn, days.unwrap_or(0))
+}
+
+/// Delete every ledger row.
+#[tauri::command]
+pub async fn ai_clear_usage_logs(state: State<'_, AppState>) -> AppResult<usize> {
+    let conn = state.db.lock().await;
+    db::clear_ai_usage_logs(&conn)
+}
+
+/// CSV export of the ledger window.
+#[tauri::command]
+pub async fn ai_export_usage_csv(
+    state: State<'_, AppState>,
+    days: Option<i64>,
+) -> AppResult<String> {
+    let conn = state.read().await;
+    db::export_ai_usage_csv(&conn, days.unwrap_or(0))
+}
+
 /// Resolve a translation engine chosen by the caller (the reader's translate
 /// switcher) into what it needs. `engine` is one of `google` / `bing` / `deepl`
 /// / `llm`; anything else falls back to the LLM. Google, DeepL and Bing are
@@ -2036,7 +2359,7 @@ pub(crate) fn build_translate_selection(
         "google" => translate::Selection::Google,
         "bing" => translate::Selection::Bing,
         "deepl" => translate::Selection::Deepl,
-        _ => translate::Selection::Llm(load_ai_config(conn)?),
+        _ => translate::Selection::Llm(resolve_ai_for_task(conn, AiTaskKind::Translate, false)?.cfg),
     })
 }
 
@@ -2082,15 +2405,25 @@ pub async fn ai_test(
     api_key: Option<String>,
     model: Option<String>,
     base_url: Option<String>,
+    slot: Option<String>,
 ) -> AppResult<ai::TestOutcome> {
     let cfg = {
         let conn = state.read().await;
-        let stored = |key: &str| db::get_setting(&conn, key).ok().flatten();
-        AiConfig::new(
+        // `slot: "fast"` reads the Fast slot's stored values as the fallback;
+        // omitted or anything else uses the Strong (legacy `ai_*`) slot.
+        let prefix = if slot.as_deref() == Some("fast") { "ai_fast_" } else { "" };
+        let stored = |key: &str| db::get_setting(&conn, &format!("{prefix}{key}")).ok().flatten();
+        let tier = if prefix == "ai_fast_" {
+            AiTier::Fast
+        } else {
+            AiTier::Strong
+        };
+        AiConfig::new_for_tier(
             provider.or_else(|| stored("ai_provider")),
             api_key.or_else(|| stored("ai_api_key")),
             model.or_else(|| stored("ai_model")),
             base_url.or_else(|| stored("ai_base_url")),
+            tier,
         )?
     };
     let http = state.http();
@@ -2102,17 +2435,23 @@ pub async fn ai_test(
 /// is set, else the built-in default (`summary_system_prompt`).
 #[tauri::command]
 pub async fn ai_summarize(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
+    bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
-    let (title, body, cfg, system) = {
+    let (title, body, resolved, system) = {
         let conn = state.read().await;
         let (title, body) = db::article_text(&conn, article_id)?;
         (
             title,
             body,
-            load_ai_config(&conn)?,
+            resolve_ai_for_task(
+                &conn,
+                AiTaskKind::Summary,
+                bypass_budget_once.unwrap_or(false),
+            )?,
             summary_system_prompt(&conn),
         )
     };
@@ -2130,7 +2469,21 @@ pub async fn ai_summarize(
     let user = summary_user_turn(&title, &body);
 
     let http = state.http();
-    let outcome = stream_to_channel(&http, &cfg, &system, &user, &on_token, ai::MAX_TOKENS).await?;
+    emit_budget_status(&app, &resolved.budget_status);
+    let stamp = UsageStamp::new(&resolved);
+    let result =
+        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
+    let outcome = match result {
+        Ok(outcome) => {
+            let status = if outcome.completed { "ok" } else { "cancelled" };
+            stamp.record(&*state.db.lock().await, outcome.usage, status);
+            outcome
+        }
+        Err(e) => {
+            stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+            return Err(e);
+        }
+    };
     // Persist only a summary that streamed to completion. If the user closed
     // the AI panel mid-stream the channel was dropped and `outcome.text` holds
     // just a truncated fragment — caching that would make the next open show a
@@ -2153,13 +2506,19 @@ pub fn default_summary_prompt() -> &'static str {
 /// Retrieval currently uses FTS5 keyword search (semantic search is Phase 5).
 #[tauri::command]
 pub async fn ai_ask(
+    app: AppHandle,
     state: State<'_, AppState>,
     question: String,
+    bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
-    let (cfg, context, lang) = {
+    let (resolved, context, lang) = {
         let conn = state.read().await;
-        let cfg = load_ai_config(&conn)?;
+        let resolved = resolve_ai_for_task(
+            &conn,
+            AiTaskKind::Chat,
+            bypass_budget_once.unwrap_or(false),
+        )?;
         // RAG retrieval is recall-oriented: match articles that share *any* of
         // the question's keywords. `list_articles` AND-joins every search word,
         // which for a natural-language question matches nothing.
@@ -2174,7 +2533,7 @@ pub async fn ai_ask(
                 truncate(&body, 1200)
             ));
         }
-        (cfg, context, response_language(&conn))
+        (resolved, context, response_language(&conn))
     };
 
     let system = format!(
@@ -2190,7 +2549,18 @@ pub async fn ai_ask(
     };
 
     let http = state.http();
-    stream_to_channel(&http, &cfg, &system, &user, &on_token, ai::MAX_TOKENS).await?;
+    emit_budget_status(&app, &resolved.budget_status);
+    let stamp = UsageStamp::new(&resolved);
+    let result =
+        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
+    match &result {
+        Ok(outcome) => {
+            let status = if outcome.completed { "ok" } else { "cancelled" };
+            stamp.record(&*state.db.lock().await, outcome.usage, status);
+        }
+        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+    }
+    result?;
     Ok(())
 }
 
@@ -2228,9 +2598,12 @@ pub async fn ai_rate_articles(
     if articles.is_empty() {
         return Ok(vec![]);
     }
-    let (cfg, lang) = {
+    let (resolved, lang) = {
         let conn = state.read().await;
-        (load_ai_config(&conn)?, response_language(&conn))
+        (
+            resolve_ai_for_task(&conn, AiTaskKind::Triage, false)?,
+            response_language(&conn),
+        )
     };
     // Feed titles / article titles / snippets are attacker-controlled strings,
     // so they ride as one JSON array — pure data, never interleaved with the
@@ -2270,7 +2643,18 @@ pub async fn ai_rate_articles(
     // The translation-budget MAX_TOKENS (1024) truncates that once a model
     // pretty-prints, and a truncated array can never parse, so give it the
     // chat budget instead.
-    let text = ai::complete_chat(&http, &cfg, &system, &user, ai::CHAT_MAX_TOKENS).await?;
+    let stamp = UsageStamp::new(&resolved);
+    let outcome =
+        ai::complete_chat_cancellable(&http, &resolved.cfg, &system, &user, ai::CHAT_MAX_TOKENS, None)
+            .await;
+    match &outcome {
+        Ok(o) => {
+            let status = if o.completed { "ok" } else { "cancelled" };
+            stamp.record(&*state.db.lock().await, o.usage, status);
+        }
+        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+    }
+    let text = outcome?.text;
     let ratings = parse_ai_ratings(&text).ok_or_else(|| AppError::code("aiRateUnparseable"))?;
     Ok(complete_ratings(&articles, ratings))
 }
@@ -2364,11 +2748,11 @@ pub async fn ai_article_chat(
     question: String,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
-    let ((title, body), cfg, lang) = {
+    let ((title, body), resolved, lang) = {
         let conn = state.read().await;
         (
             db::article_text(&conn, article_id)?,
-            load_ai_config(&conn)?,
+            resolve_ai_for_task(&conn, AiTaskKind::Chat, false)?,
             response_language(&conn),
         )
     };
@@ -2411,7 +2795,18 @@ pub async fn ai_article_chat(
     ));
 
     let http = state.http();
-    stream_to_channel(&http, &cfg, &system, &user, &on_token, ai::CHAT_MAX_TOKENS).await?;
+    let stamp = UsageStamp::new(&resolved);
+    let result =
+        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::CHAT_MAX_TOKENS)
+            .await;
+    match &result {
+        Ok(outcome) => {
+            let status = if outcome.completed { "ok" } else { "cancelled" };
+            stamp.record(&*state.db.lock().await, outcome.usage, status);
+        }
+        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+    }
+    result?;
     Ok(())
 }
 
@@ -2428,10 +2823,10 @@ const CHAT_QUESTION_BUDGET: usize = 4000;
 /// Stream an AI briefing that synthesizes the most recent articles by theme.
 #[tauri::command]
 pub async fn ai_digest(state: State<'_, AppState>, on_token: Channel<AiEvent>) -> AppResult<()> {
-    let (cfg, articles, lang) = {
+    let (resolved, articles, lang) = {
         let conn = state.read().await;
         (
-            load_ai_config(&conn)?,
+            resolve_ai_for_task(&conn, AiTaskKind::Briefing, false)?,
             db::digest_source(&conn, 30)?,
             response_language(&conn),
         )
@@ -2454,7 +2849,17 @@ pub async fn ai_digest(state: State<'_, AppState>, on_token: Channel<AiEvent>) -
     let user = format!("Recent articles from my feeds:\n\n{corpus}");
 
     let http = state.http();
-    stream_to_channel(&http, &cfg, &system, &user, &on_token, ai::MAX_TOKENS).await?;
+    let stamp = UsageStamp::new(&resolved);
+    let result =
+        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
+    match &result {
+        Ok(outcome) => {
+            let status = if outcome.completed { "ok" } else { "cancelled" };
+            stamp.record(&*state.db.lock().await, outcome.usage, status);
+        }
+        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+    }
+    result?;
     Ok(())
 }
 
@@ -2964,6 +3369,7 @@ pub async fn ai_global_chat(
     contexts: Vec<AiContextRef>,
     history: Vec<ChatTurn>,
     question: String,
+    bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
     let cancel_flag = state.register_ai_run(&run_id, session_id.as_deref());
@@ -2974,6 +3380,7 @@ pub async fn ai_global_chat(
         &contexts,
         &history,
         &question,
+        bypass_budget_once.unwrap_or(false),
         &on_token,
     )
     .await;
@@ -2996,16 +3403,18 @@ async fn ai_global_chat_inner(
     contexts: &[AiContextRef],
     history: &[ChatTurn],
     question: &str,
+    bypass_budget_once: bool,
     on_token: &Channel<AiEvent>,
 ) -> AppResult<()> {
-    let (cfg, lang, context_text) = {
+    let (resolved, lang, context_text) = {
         let conn = state.read().await;
         (
-            load_ai_config(&conn)?,
+            resolve_ai_for_task(&conn, AiTaskKind::Chat, bypass_budget_once)?,
             response_language(&conn),
             build_context_block(&conn, contexts),
         )
     };
+    let cfg = resolved.cfg.clone();
 
     let attached_section = if context_text.trim().is_empty() {
         String::new()
@@ -3057,6 +3466,8 @@ async fn ai_global_chat_inner(
     let mut use_tools = true;
     let mut emitted_any_text = false;
     let mut finished_cleanly = false;
+    let stamp = UsageStamp::new(&resolved);
+    let mut total_usage = ai::TokenUsage::default();
 
     for round in 0..=MAX_AGENT_TOOL_ROUNDS {
         if cancel.is_cancelled() {
@@ -3103,6 +3514,9 @@ async fn ai_global_chat_inner(
                 if round_emitted_text {
                     emitted_any_text = true;
                 }
+                total_usage.input_tokens += o.usage.input_tokens;
+                total_usage.output_tokens += o.usage.output_tokens;
+                total_usage.is_estimated |= o.usage.is_estimated;
                 o
             }
             Err(e)
@@ -3267,6 +3681,14 @@ async fn ai_global_chat_inner(
         }
     }
 
+    let status = if finished_cleanly && !cancel.is_cancelled() {
+        "ok"
+    } else if cancel.is_cancelled() {
+        "cancelled"
+    } else {
+        "error"
+    };
+    stamp.record(&*state.db.lock().await, total_usage, status);
     let _ = on_token.send(AiEvent::Done);
     Ok(())
 }
@@ -3296,15 +3718,20 @@ pub async fn ai_generate_briefing(
     unread_only: bool,
     starred_only: bool,
     scope_label: String,
+    bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<Option<AiBriefing>> {
     let days = days.clamp(1, 30);
     let cancel = state.register_ai_run(&run_id, None);
     let res = async {
-        let (cfg, articles, lang) = {
+        let (resolved, articles, lang) = {
             let conn = state.read().await;
             (
-                load_ai_config(&conn)?,
+                resolve_ai_for_task(
+                    &conn,
+                    AiTaskKind::Briefing,
+                    bypass_budget_once.unwrap_or(false),
+                )?,
                 db::tool_list_recent_articles(
                     &conn,
                     feed_id,
@@ -3355,9 +3782,10 @@ pub async fn ai_generate_briefing(
             }
             on_token.send(AiEvent::Delta(tok.to_string())).is_ok()
         };
+        let stamp = UsageStamp::new(&resolved);
         let outcome = match ai::stream_chat_cancellable(
             &http,
-            &cfg,
+            &resolved.cfg,
             &system,
             &user,
             &mut sink,
@@ -3366,8 +3794,13 @@ pub async fn ai_generate_briefing(
         )
         .await
         {
-            Ok(o) => o,
+            Ok(o) => {
+                let status = if o.completed { "ok" } else { "cancelled" };
+                stamp.record(&*state.db.lock().await, o.usage, status);
+                o
+            }
             Err(e) => {
+                stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
                 let _ = on_token.send(AiEvent::Error(e.to_string()));
                 return Err(e);
             }
@@ -3512,9 +3945,12 @@ pub async fn ai_dedup_articles(
             .clamp(12, 168);
 
         // One read-lock block for config, language labels and the candidates.
-        let (cfg, target_lang, references_heading, virtual_feed_title, candidates) = {
+        let (stage1_resolved, stage2_resolved, target_lang, references_heading, virtual_feed_title, candidates) = {
             let conn = state.read().await;
-            let cfg = Arc::new(load_ai_config(&conn)?);
+            // Stage 1 clusters (cheap); Stage 2 synthesizes the long-form
+            // digest, which is the expensive call.
+            let stage1_resolved = resolve_ai_for_task(&conn, AiTaskKind::DedupCluster, false)?;
+            let stage2_resolved = resolve_ai_for_task(&conn, AiTaskKind::DedupMerge, false)?;
             let ui_language = db::get_setting(&conn, "language")
                 .ok()
                 .flatten()
@@ -3547,13 +3983,17 @@ pub async fn ai_dedup_articles(
                 ),
             )?;
             (
-                cfg,
+                stage1_resolved,
+                stage2_resolved,
                 target_lang,
                 references_heading,
                 virtual_feed_title,
                 candidates,
             )
         };
+        emit_budget_status(&app, &stage1_resolved.budget_status);
+        emit_budget_status(&app, &stage2_resolved.budget_status);
+        let cfg = Arc::new(stage2_resolved.cfg.clone());
         let candidate_count = candidates.len();
         let _ = on_event.send(DedupEvent::Scanning {
             run_id: run_id.clone(),
@@ -3600,9 +4040,10 @@ pub async fn ai_dedup_articles(
         // leave a terminal run status (`failed`) behind — nothing else would
         // ever move the `running` row out of that state.
         let http = state.http();
+        let stage1_stamp = UsageStamp::new(&stage1_resolved);
         let stage1_outcome = match ai::complete_chat_cancellable(
             &http,
-            &cfg,
+            &stage1_resolved.cfg,
             dedup::STAGE1_SYSTEM_PROMPT,
             &dedup::build_stage1_user_prompt(&candidates),
             ai::DEDUP_CLUSTER_MAX_TOKENS,
@@ -3610,9 +4051,18 @@ pub async fn ai_dedup_articles(
         )
         .await
         {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                let status = if outcome.completed { "ok" } else { "cancelled" };
+                stage1_stamp.record(&*state.db.lock().await, outcome.usage, status);
+                outcome
+            }
             Err(e) => {
                 {
+                    stage1_stamp.record(
+                        &*state.db.lock().await,
+                        ai::TokenUsage::default(),
+                        "error",
+                    );
                     let conn = state.db.lock().await;
                     let _ = db::finish_dedup_run(&conn, &run_id, "failed", 0, 0);
                 }
@@ -3682,12 +4132,14 @@ pub async fn ai_dedup_articles(
         // the writer lock through `app.state::<AppState>()` instead.
         let sem = Arc::new(tokio::sync::Semaphore::new(dedup::STAGE2_CONCURRENCY));
         let mut tasks = tokio::task::JoinSet::new();
+        let stage2_template = UsageStamp::new(&stage2_resolved);
         for (idx, cluster) in clusters.into_iter().enumerate() {
             let index = idx + 1; // 1-based: `{{current}}/{{total}}` in the UI.
             let app_task = app.clone();
             let on_event_task = on_event.clone();
             let http_task = http.clone();
             let cfg_task = Arc::clone(&cfg);
+            let stamp_task = stage2_template.restart();
             let cancel_task = Arc::clone(&cancel);
             let sem_task = Arc::clone(&sem);
             let run_id_task = run_id.clone();
@@ -3727,7 +4179,23 @@ pub async fn ai_dedup_articles(
                         ai::DEDUP_MERGE_MAX_TOKENS,
                         Some(cancel_task.as_ref()),
                     )
-                    .await?;
+                    .await;
+                    {
+                        let state_task = app_task.state::<AppState>();
+                        let conn = state_task.db.lock().await;
+                        match &outcome {
+                            Ok(o) => {
+                                let status = if o.completed { "ok" } else { "cancelled" };
+                                stamp_task.record(&conn, o.usage, status);
+                            }
+                            Err(_) => stamp_task.record(
+                                &conn,
+                                ai::TokenUsage::default(),
+                                "error",
+                            ),
+                        }
+                    }
+                    let outcome = outcome?;
                     // Cancellation skips the cluster outright; an un-cancelled
                     // but truncated stream is a failed cluster, never a silent
                     // skip — the run's failedCount must tell the truth.
@@ -5067,5 +5535,164 @@ mod tests {
         // Article link identical to the image origin would be a wasted retry.
         let got = referer_candidates("https://ex.com/a.png", Some("https://ex.com/"));
         assert_eq!(got, vec![None, Some("https://ex.com/".to_string())]);
+    }
+
+    // --- AI routing & budget gate ---
+
+    fn routing_conn() -> rusqlite::Connection {
+        crate::db::open(Path::new(":memory:")).unwrap()
+    }
+
+    fn cloud_slot(conn: &rusqlite::Connection, prefix: &str) {
+        db::set_setting(conn, &format!("{prefix}ai_provider"), "openai").unwrap();
+        db::set_setting(conn, &format!("{prefix}ai_api_key"), "sk-test").unwrap();
+        db::set_setting(conn, &format!("{prefix}ai_model"), "gpt-4o-mini").unwrap();
+    }
+
+    fn local_slot(conn: &rusqlite::Connection, prefix: &str) {
+        db::set_setting(conn, &format!("{prefix}ai_provider"), "ollama").unwrap();
+        db::set_setting(conn, &format!("{prefix}ai_api_key"), "").unwrap();
+        db::set_setting(conn, &format!("{prefix}ai_model"), "qwen2.5:7b").unwrap();
+    }
+
+    fn spend(conn: &rusqlite::Connection, usd: f64) {
+        db::record_ai_usage(
+            conn,
+            &db::NewAiUsageLog {
+                task_kind: "chat",
+                tier: "strong",
+                provider: "openai",
+                model: "gpt-4o-mini",
+                is_local: false,
+                input_tokens: 10,
+                output_tokens: 10,
+                estimated_usd: usd,
+                is_estimated: false,
+                latency_ms: 1,
+                status: "ok",
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn fast_route_uses_the_fast_slot_only_when_enabled() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        cloud_slot(&conn, "ai_fast_");
+        db::set_setting(&conn, "ai_fast_ai_model", "gpt-4o-mini").unwrap();
+
+        // Fast disabled (the default): a Fast task still runs on Strong.
+        let off = resolve_ai_for_task(&conn, AiTaskKind::Summary, false).unwrap();
+        assert_eq!(off.cfg.tier(), AiTier::Strong);
+
+        db::set_setting(&conn, "ai_fast_enabled", "true").unwrap();
+        let on = resolve_ai_for_task(&conn, AiTaskKind::Summary, false).unwrap();
+        assert_eq!(on.cfg.tier(), AiTier::Fast);
+
+        // A Strong task never uses the Fast slot.
+        let strong = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert_eq!(strong.cfg.tier(), AiTier::Strong);
+    }
+
+    #[test]
+    fn an_unusable_fast_slot_falls_back_to_strong() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        // Fast enabled but its slot has no key — a remote provider with a
+        // blank key is unusable, so the call must silently use Strong.
+        db::set_setting(&conn, "ai_fast_enabled", "true").unwrap();
+        db::set_setting(&conn, "ai_fast_ai_provider", "openai").unwrap();
+        db::set_setting(&conn, "ai_fast_ai_api_key", "").unwrap();
+
+        let got = resolve_ai_for_task(&conn, AiTaskKind::Summary, false).unwrap();
+        assert_eq!(got.cfg.tier(), AiTier::Strong);
+    }
+
+    #[test]
+    fn a_task_route_override_beats_the_default_table() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_fast_enabled", "true").unwrap();
+        cloud_slot(&conn, "ai_fast_");
+        db::set_setting(
+            &conn,
+            "ai_task_routes",
+            r#"{"chat":"fast","summary":"strong"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_ai_for_task(&conn, AiTaskKind::Chat, false)
+                .unwrap()
+                .cfg
+                .tier(),
+            AiTier::Fast
+        );
+        assert_eq!(
+            resolve_ai_for_task(&conn, AiTaskKind::Summary, false)
+                .unwrap()
+                .cfg
+                .tier(),
+            AiTier::Strong
+        );
+    }
+
+    #[test]
+    fn budget_warns_then_blocks_cloud_calls() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "10").unwrap();
+        db::set_setting(&conn, "ai_budget_warn_pct", "80").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+
+        // 8.5 / 10 = 85% — past the warn threshold but under the cap.
+        spend(&conn, 8.5);
+        let warned = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert_eq!(warned.budget_status.state, "warning");
+        assert!((warned.budget_status.pct - 85.0).abs() < 1e-9);
+
+        // Past the cap: blocked with the documented error code.
+        spend(&conn, 2.0);
+        match resolve_ai_for_task(&conn, AiTaskKind::Chat, false) {
+            Ok(_) => panic!("a spent budget must block a cloud call"),
+            Err(e) => assert!(e.to_string().contains("aiBudgetExceeded")),
+        }
+
+        // The one-shot bypass lets the user deliberately overspend.
+        let bypass = resolve_ai_for_task(&conn, AiTaskKind::Chat, true).unwrap();
+        assert_eq!(bypass.cfg.tier(), AiTier::Strong);
+    }
+
+    #[test]
+    fn budget_falls_back_to_local_when_configured() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        local_slot(&conn, "ai_fast_");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "1").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "fallback_local").unwrap();
+        spend(&conn, 1.5);
+
+        let got = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert_eq!(got.budget_status.state, "exceeded_fallback");
+        assert!(got.cfg.is_local());
+        assert_eq!(got.cfg.model(), "qwen2.5:7b");
+        assert_eq!(
+            got.budget_status.fallback_model.as_deref(),
+            Some("qwen2.5:7b")
+        );
+    }
+
+    #[test]
+    fn a_local_call_is_never_subject_to_the_cloud_budget() {
+        let conn = routing_conn();
+        local_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "1").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+        spend(&conn, 5.0);
+
+        let got = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert!(got.cfg.is_local());
+        assert_eq!(got.budget_status.state, "ok");
     }
 }

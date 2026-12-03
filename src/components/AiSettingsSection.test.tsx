@@ -1,0 +1,164 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import AiSettingsSection from "./AiSettingsSection";
+import i18n from "../i18n";
+import type { AiRoutingConfig } from "../types";
+
+const h = vi.hoisted(() => {
+  if (
+    typeof globalThis.localStorage === "undefined" ||
+    typeof globalThis.localStorage?.getItem !== "function"
+  ) {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+        clear: () => store.clear(),
+      },
+    });
+  }
+
+  const config: AiRoutingConfig = {
+    strong: { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" },
+    fastEnabled: false,
+    fast: { provider: "ollama", apiKey: "", model: "qwen2.5:7b", baseUrl: "http://127.0.0.1:11434/v1" },
+    taskRoutes: {},
+    monthlyLimitUsd: 8,
+    warnPct: 80,
+    exceededPolicy: "block",
+  };
+
+  return {
+    config,
+    getAiRoutingConfig: vi.fn(async () => config),
+    saveAiRoutingConfig: vi.fn(async () => {}),
+    getAiUsageSummary: vi.fn(async () => ({
+      periodLabel: "2026-12",
+      totalRequests: 3,
+      localRequests: 1,
+      totalInputTokens: 1200,
+      totalOutputTokens: 300,
+      cloudEstimatedUsd: 3.42,
+      monthlyLimitUsd: 8,
+      warnPct: 80,
+      exceededPolicy: "block" as const,
+      byTask: [],
+    })),
+    detectOllamaModels: vi.fn(async () => [
+      { name: "qwen2.5:7b", sizeBytes: 4_700_000_000, parameterSize: "7B", family: "qwen2" },
+    ]),
+    testAi: vi.fn(async () => ({ model: "qwen2.5:7b", baseUrl: "", latencyMs: 92, reply: "ok" })),
+    getSetting: vi.fn(async () => null),
+    setSetting: vi.fn(async () => {}),
+    defaultSummaryPrompt: vi.fn(async () => "default"),
+    reportError: vi.fn(),
+  };
+});
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    getAiRoutingConfig: h.getAiRoutingConfig,
+    saveAiRoutingConfig: h.saveAiRoutingConfig,
+    getAiUsageSummary: h.getAiUsageSummary,
+    detectOllamaModels: h.detectOllamaModels,
+    testAi: h.testAi,
+    getSetting: h.getSetting,
+    setSetting: h.setSetting,
+    defaultSummaryPrompt: h.defaultSummaryPrompt,
+  };
+});
+
+vi.mock("../toast", () => ({
+  toast: { error: vi.fn() },
+  reportError: (...args: unknown[]) => h.reportError(...args),
+}));
+
+function renderSection() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <AiSettingsSection onToast={() => {}} />
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  h.config.strong = { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" };
+  h.config.fastEnabled = false;
+  h.config.monthlyLimitUsd = 8;
+  h.getAiRoutingConfig.mockImplementation(async () => ({ ...h.config }));
+  h.saveAiRoutingConfig.mockClear();
+});
+
+afterEach(cleanup);
+
+describe("AiSettingsSection", () => {
+  it("allows testing an Ollama slot with an empty API key", async () => {
+    const { container } = renderSection();
+    const provider = await waitFor(() => {
+      const el = container.querySelector<HTMLSelectElement>("#ai-strong-provider");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.change(provider, { target: { value: "ollama" } });
+
+    const key = container.querySelector<HTMLInputElement>("#ai-strong-apikey")!;
+    expect(key.value).toBe("");
+    const testBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === i18n.t("settings.advanced.aiTest"),
+    )!;
+    expect(testBtn.disabled).toBe(false);
+
+    fireEvent.click(testBtn);
+    await waitFor(() => expect(h.testAi).toHaveBeenCalled());
+    expect(h.testAi).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "ollama", apiKey: "" }),
+    );
+  });
+
+  it("expands and collapses the Fast slot form with the toggle", async () => {
+    const { container } = renderSection();
+    const toggle = await waitFor(() => {
+      const el = container.querySelector<HTMLInputElement>("#ai-fast-toggle");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    expect(container.querySelector("#ai-fast-provider")).toBeNull();
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(container.querySelector("#ai-fast-provider")).not.toBeNull());
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(container.querySelector("#ai-fast-provider")).toBeNull());
+  });
+
+  it("persists the monthly budget limit on blur", async () => {
+    const { container } = renderSection();
+    await waitFor(() =>
+      expect(container.querySelector<HTMLInputElement>('input[type="number"]')).not.toBeNull(),
+    );
+    const limit = container.querySelector<HTMLInputElement>('input[type="number"]')!;
+    expect(limit.value).toBe("8");
+
+    fireEvent.change(limit, { target: { value: "20" } });
+    fireEvent.blur(limit);
+
+    await waitFor(() =>
+      expect(h.saveAiRoutingConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ monthlyLimitUsd: 20 }),
+      ),
+    );
+  });
+});

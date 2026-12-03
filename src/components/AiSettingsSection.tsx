@@ -1,0 +1,861 @@
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  cloneElement,
+  isValidElement,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { useTranslation } from "react-i18next";
+import * as api from "../api";
+import { useUi } from "../store";
+import { LANGUAGES, type Language } from "../i18n";
+import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { saveTextFile } from "../lib/save";
+import { errorText } from "../lib/errors";
+import { reportError } from "../toast";
+import type {
+  AiProvider,
+  AiRoutingConfig,
+  AiSlotConfig,
+  AiTaskKind,
+  AiTier,
+  OllamaModelInfo,
+} from "../types";
+import ConfirmDialog from "./ConfirmDialog";
+
+const PROVIDERS: AiProvider[] = ["anthropic", "openai", "deepseek", "ollama"];
+
+const TASKS: AiTaskKind[] = [
+  "summary",
+  "translate",
+  "triage",
+  "dedup_cluster",
+  "dedup_merge",
+  "chat",
+  "briefing",
+  "topic_synthesize",
+  "compile_note",
+];
+
+/** The default routing table (mirrors `AiTaskKind::default_tier`). */
+const DEFAULT_TIER: Record<AiTaskKind, AiTier> = {
+  summary: "fast",
+  translate: "fast",
+  triage: "fast",
+  dedup_cluster: "fast",
+  dedup_merge: "strong",
+  chat: "strong",
+  briefing: "strong",
+  topic_synthesize: "strong",
+  compile_note: "strong",
+};
+
+/** A loopback endpoint may legitimately run without an API key. */
+function isLoopbackUrl(url: string): boolean {
+  try {
+    const h = new URL(url).hostname;
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function needsKey(slot: AiSlotConfig): boolean {
+  return slot.provider !== "ollama" && !isLoopbackUrl(slot.baseUrl);
+}
+
+function formatUsd(v: number): string {
+  return `$${v.toFixed(2)}`;
+}
+
+function formatTokens(n: number): string {
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}K` : String(n);
+}
+
+function formatBytes(n: number): string {
+  if (n >= 1 << 30) return `${(n / (1 << 30)).toFixed(1)} GB`;
+  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(0)} MB`;
+  return `${n} B`;
+}
+
+/** AI & Models — provider slots, Fast/Strong routing, budget and the usage
+ *  ledger, plus the summary/translation/dedup preferences that used to live
+ *  in Advanced. */
+export default function AiSettingsSection({
+  onToast,
+}: {
+  onToast: (m: string) => void;
+}) {
+  const { t, i18n } = useTranslation();
+  const qc = useQueryClient();
+
+  const routing = useQuery({
+    queryKey: ["ai-routing-config"],
+    queryFn: api.getAiRoutingConfig,
+  });
+  const usage = useQuery({
+    queryKey: ["ai-usage-summary"],
+    queryFn: () => api.getAiUsageSummary(0),
+  });
+
+  const [config, setConfig] = useState<AiRoutingConfig | null>(null);
+  const configRef = useRef<AiRoutingConfig | null>(null);
+  const saveChain = useRef<Promise<void>>(Promise.resolve());
+
+  useEffect(() => {
+    if (!routing.data) return;
+    // Seed once: a background refetch must not clobber an in-progress edit.
+    if (configRef.current) return;
+    configRef.current = routing.data;
+    setConfig(routing.data);
+  }, [routing.data]);
+
+  /** Replace the draft and persist it, serialised so writes land in order. */
+  const commit = (next: AiRoutingConfig) => {
+    configRef.current = next;
+    setConfig(next);
+    saveChain.current = saveChain.current
+      .then(() => api.saveAiRoutingConfig(next))
+      .then(() => {
+        onToast(t("settings.advanced.aiSaved", { label: t("settings.nav.ai") }));
+      })
+      .catch(reportError);
+  };
+
+  /** Replace the draft without writing (typing in a text field). */
+  const patch = (next: AiRoutingConfig) => {
+    configRef.current = next;
+    setConfig(next);
+  };
+
+  /** Commit a single top-level field, reading the latest draft. */
+  const commitField = <K extends keyof AiRoutingConfig>(
+    field: K,
+    value: AiRoutingConfig[K],
+  ) => {
+    const cur = configRef.current;
+    if (cur) commit({ ...cur, [field]: value });
+  };
+
+  const setSlot = (
+    which: "strong" | "fast",
+    field: keyof AiSlotConfig,
+    value: string,
+    persist: boolean,
+  ) => {
+    const cur = configRef.current;
+    if (!cur) return;
+    const next = { ...cur, [which]: { ...cur[which], [field]: value } };
+    persist ? commit(next) : patch(next);
+  };
+
+  const setTaskTier = (task: AiTaskKind, tier: AiTier) => {
+    const cur = configRef.current;
+    if (!cur) return;
+    const taskRoutes = { ...cur.taskRoutes };
+    if (tier === DEFAULT_TIER[task]) delete taskRoutes[task];
+    else taskRoutes[task] = tier;
+    commit({ ...cur, taskRoutes });
+  };
+
+  const resetRoutes = () => {
+    const cur = configRef.current;
+    if (!cur) return;
+    commit({ ...cur, taskRoutes: {} });
+  };
+
+  // ── slot connection test ──
+  const [testing, setTesting] = useState<"strong" | "fast" | null>(null);
+  const [testResult, setTestResult] = useState<{
+    which: "strong" | "fast";
+    ok: boolean;
+    text: string;
+  } | null>(null);
+  const testRevision = useRef(0);
+
+  const runTest = (which: "strong" | "fast") => {
+    const cur = configRef.current;
+    if (!cur) return;
+    const slot = cur[which];
+    const revision = ++testRevision.current;
+    setTesting(which);
+    setTestResult(null);
+    api
+      .testAi({
+        provider: slot.provider,
+        apiKey: slot.apiKey.trim(),
+        model: slot.model.trim(),
+        baseUrl: slot.baseUrl.trim(),
+        slot: which,
+      })
+      .then((r) => {
+        if (revision !== testRevision.current) return;
+        setTestResult({
+          which,
+          ok: true,
+          text: t("settings.advanced.aiTestOk", {
+            model: r.model,
+            ms: r.latencyMs,
+          }),
+        });
+      })
+      .catch((e) => {
+        if (revision === testRevision.current)
+          setTestResult({ which, ok: false, text: errorText(e) });
+      })
+      .finally(() => setTesting(null));
+  };
+
+  // ── Ollama model probe ──
+  const [models, setModels] = useState<Record<"strong" | "fast", OllamaModelInfo[]>>({
+    strong: [],
+    fast: [],
+  });
+  const [detecting, setDetecting] = useState<"strong" | "fast" | null>(null);
+  const [detectError, setDetectError] = useState<"strong" | "fast" | null>(null);
+
+  const detect = async (which: "strong" | "fast") => {
+    const cur = configRef.current;
+    if (!cur) return;
+    setDetecting(which);
+    setDetectError(null);
+    try {
+      const found = await api.detectOllamaModels(cur[which].baseUrl.trim() || undefined);
+      setModels((m) => ({ ...m, [which]: found }));
+    } catch {
+      setModels((m) => ({ ...m, [which]: [] }));
+      setDetectError(which);
+    } finally {
+      setDetecting(null);
+    }
+  };
+
+  // ── summary / translation / dedup preferences (migrated from Advanced) ──
+  const autoSummarize = useUi((s) => s.prefs.autoSummarize);
+  const setPref = useUi((s) => s.setPref);
+  const [prompt, setPrompt] = useState("");
+  const [savedPrompt, setSavedPrompt] = useState("");
+  const [defaultPrompt, setDefaultPrompt] = useState("");
+  const [engine, setEngine] = useState("llm");
+  const [translateLang, setTranslateLang] = useState("");
+  const [dedupCap, setDedupCap] = useState("100");
+  const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
+  const savedDedupCap = useRef("");
+  const dedupCapEdited = useRef(false);
+
+  useEffect(() => {
+    Promise.all([
+      api.getSetting("ai_summary_prompt"),
+      api.getSetting("translate_engine"),
+      api.getSetting("translate_target_lang"),
+      api.getSetting("dedup_max_candidates"),
+      api.defaultSummaryPrompt().catch(() => ""),
+    ])
+      .then(([sp, eng, tl, cap, dp]) => {
+        if (sp) {
+          setPrompt(sp);
+          setSavedPrompt(sp);
+        }
+        if (typeof dp === "string") setDefaultPrompt(dp);
+        if (eng === "google" || eng === "deepl" || eng === "bing" || eng === "llm")
+          setEngine(eng);
+        if (tl) setTranslateLang(tl);
+        if (cap) {
+          setDedupCap(cap);
+          savedDedupCap.current = cap;
+        }
+      })
+      .catch(reportError)
+      .finally(() => setDedupCapLoaded(true));
+  }, []);
+
+  const saveSetting = (key: string, value: string, label: string) =>
+    api
+      .setSetting(key, value)
+      .then(() => onToast(t("settings.advanced.aiSaved", { label })))
+      .catch(reportError);
+
+  // ── ledger ──
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const exportCsv = async () => {
+    try {
+      const csv = await api.exportAiUsageCsv(0);
+      await saveTextFile(csv, "ai-usage.csv", "CSV", ["csv"]);
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const clearLogs = async () => {
+    try {
+      await api.clearAiUsageLogs();
+      await qc.invalidateQueries({ queryKey: ["ai-usage-summary"] });
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  if (!config) return null;
+
+  const usageData = usage.data;
+  const limit = usageData?.monthlyLimitUsd ?? config.monthlyLimitUsd;
+  const used = usageData?.cloudEstimatedUsd ?? 0;
+  const warnPct = usageData?.warnPct ?? config.warnPct;
+  const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
+  const barClass = pct >= 100 ? "is-danger" : pct >= warnPct ? "is-warn" : "";
+  const maxTaskUsd = Math.max(0, ...(usageData?.byTask ?? []).map((b) => b.estimatedUsd));
+
+  return (
+    <>
+      <SlotSection
+        which="strong"
+        title={t("settings.ai.strongTitle")}
+        slot={config.strong}
+        testing={testing === "strong"}
+        testResult={testResult?.which === "strong" ? testResult : null}
+        models={models.strong}
+        detecting={detecting === "strong"}
+        detectError={detectError === "strong"}
+        onDetect={() => detect("strong")}
+        onTest={() => runTest("strong")}
+        onChange={(field, value, persist) =>
+          setSlot("strong", field, value, persist)
+        }
+      />
+
+      <div className="settings-group">
+        <h3 className="settings-group-title">{t("settings.ai.fastTitle")}</h3>
+        <Row label={t("settings.ai.fastEnabled")} desc={t("settings.ai.fastEnabledDesc")}>
+          <Toggle
+            id="ai-fast-toggle"
+            checked={config.fastEnabled}
+            onChange={(v) => commitField("fastEnabled", v)}
+          />
+        </Row>
+        {config.fastEnabled ? (
+          <SlotSection
+            which="fast"
+            nested
+            title=""
+            slot={config.fast}
+            testing={testing === "fast"}
+            testResult={testResult?.which === "fast" ? testResult : null}
+            models={models.fast}
+            detecting={detecting === "fast"}
+            detectError={detectError === "fast"}
+            onDetect={() => detect("fast")}
+            onTest={() => runTest("fast")}
+            onChange={(field, value, persist) =>
+              setSlot("fast", field, value, persist)
+            }
+          />
+        ) : (
+          <p className="settings-group-desc">{t("settings.ai.fastFallbackHint")}</p>
+        )}
+      </div>
+
+      <div className="settings-group">
+        <div className="ai-group-head">
+          <h3 className="settings-group-title">{t("settings.ai.routingTitle")}</h3>
+          <button className="s-btn" type="button" onClick={resetRoutes}>
+            {t("settings.ai.routingReset")}
+          </button>
+        </div>
+        <div className="ai-route-grid">
+          {TASKS.map((task) => (
+            <Row key={task} label={t(`settings.ai.task.${task}`)}>
+              <Select
+                id={`ai-route-select-${task}`}
+                value={config.taskRoutes[task] ?? DEFAULT_TIER[task]}
+                options={[
+                  { value: "fast", label: t("settings.ai.tierFast") },
+                  { value: "strong", label: t("settings.ai.tierStrong") },
+                ]}
+                onChange={(v) => setTaskTier(task, v)}
+              />
+            </Row>
+          ))}
+        </div>
+      </div>
+
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.ai.budgetTitle")}
+          {usageData?.periodLabel ? ` · ${usageData.periodLabel}` : ""}
+        </h3>
+        <div className="ai-budget-card">
+          <div className="ai-budget-head">
+            <span>
+              {t("settings.ai.budgetUsedLabel", {
+                used: formatUsd(used),
+                limit: limit > 0 ? formatUsd(limit) : t("settings.ai.budgetUnlimited"),
+              })}
+            </span>
+            {usageData && usageData.localRequests > 0 && (
+              <span className="ai-budget-local">
+                {t("settings.ai.budgetLocalSaved", { count: usageData.localRequests })}
+              </span>
+            )}
+          </div>
+          <div
+            className="ai-budget-bar"
+            id="ai-budget-bar"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(pct)}
+          >
+            <div className={`ai-budget-fill ${barClass}`} style={{ width: `${pct}%` }} />
+          </div>
+          <div className="ai-budget-meta">
+            {limit > 0 ? `${pct.toFixed(1)}%` : "—"}
+            {usageData && (
+              <span>
+                {t("settings.ai.budgetTotals", {
+                  input: formatTokens(usageData.totalInputTokens),
+                  output: formatTokens(usageData.totalOutputTokens),
+                  count: usageData.totalRequests,
+                })}
+              </span>
+            )}
+          </div>
+          {usageData && usageData.byTask.length > 0 && (
+            <div className="ai-usage-bars">
+              {[...usageData.byTask]
+                .sort((a, b) => b.estimatedUsd - a.estimatedUsd)
+                .map((b) => (
+                  <div className="ai-usage-row" key={b.taskKind}>
+                    <span className="ai-usage-name">
+                      {t(`settings.ai.task.${b.taskKind}`, { defaultValue: b.taskKind })}
+                    </span>
+                    <div className="ai-budget-bar">
+                      <div
+                        className="ai-budget-fill"
+                        style={{
+                          width: maxTaskUsd > 0 ? `${(b.estimatedUsd / maxTaskUsd) * 100}%` : "0%",
+                        }}
+                      />
+                    </div>
+                    <span className="ai-usage-num">
+                      {formatUsd(b.estimatedUsd)} · {b.requestCount}
+                    </span>
+                  </div>
+                ))}
+            </div>
+          )}
+          <div className="ai-budget-actions">
+            <button className="s-btn" type="button" onClick={exportCsv}>
+              {t("settings.ai.budgetExportCsv")}
+            </button>
+            <button
+              className="s-btn danger"
+              type="button"
+              onClick={() => setConfirmClear(true)}
+            >
+              {t("settings.ai.budgetClear")}
+            </button>
+          </div>
+        </div>
+        <Row label={t("settings.ai.budgetMonthlyLimit")} desc={t("settings.ai.budgetMonthlyLimitDesc")}>
+          <input
+            className="s-text-input"
+            type="number"
+            min={0}
+            step={0.5}
+            value={config.monthlyLimitUsd}
+            onChange={(e) =>
+              patch({ ...config, monthlyLimitUsd: Number(e.target.value) || 0 })
+            }
+            onBlur={() =>
+              commitField("monthlyLimitUsd", Math.max(0, configRef.current?.monthlyLimitUsd ?? 0))
+            }
+          />
+        </Row>
+        <Row label={t("settings.ai.budgetWarnPct")}>
+          <input
+            className="s-text-input"
+            type="number"
+            min={50}
+            max={99}
+            step={1}
+            value={config.warnPct}
+            onChange={(e) => patch({ ...config, warnPct: Number(e.target.value) || 80 })}
+            onBlur={() =>
+              commitField(
+                "warnPct",
+                Math.min(99, Math.max(50, Math.round(configRef.current?.warnPct ?? 80))),
+              )
+            }
+          />
+        </Row>
+        <Row label={t("settings.ai.budgetPolicy")}>
+          <Select
+            id="ai-budget-policy"
+            value={config.exceededPolicy}
+            options={[
+              { value: "block", label: t("settings.ai.budgetPolicyBlock") },
+              { value: "fallback_local", label: t("settings.ai.budgetPolicyFallback") },
+            ]}
+            onChange={(v) => commitField("exceededPolicy", v)}
+          />
+        </Row>
+      </div>
+
+      <div className="settings-group">
+        <h3 className="settings-group-title">{t("settings.advanced.aiSummary")}</h3>
+        <Row label={t("settings.advanced.autoSummarize")} desc={t("settings.advanced.autoSummarizeDesc")}>
+          <Toggle
+            checked={autoSummarize}
+            onChange={(v) => setPref({ autoSummarize: v })}
+          />
+        </Row>
+        <div className="ai-prompt">
+          <div className="ai-prompt-label">
+            <span>{t("settings.advanced.aiPromptLabel")}</span>
+            <button
+              className="s-btn"
+              type="button"
+              disabled={!prompt && savedPrompt === ""}
+              onClick={() => {
+                setPrompt("");
+                setSavedPrompt("");
+                saveSetting("ai_summary_prompt", "", t("settings.advanced.aiPromptLabel"));
+              }}
+            >
+              {t("settings.advanced.aiPromptReset")}
+            </button>
+          </div>
+          <p className="settings-group-desc">{t("settings.advanced.aiPromptDesc")}</p>
+          <textarea
+            className="rule-input ai-prompt-input"
+            {...NO_AUTOCORRECT}
+            value={prompt}
+            placeholder={defaultPrompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onBlur={() => {
+              const trimmed = prompt.trim();
+              if (trimmed !== prompt) setPrompt(trimmed);
+              if (trimmed !== savedPrompt) {
+                setSavedPrompt(trimmed);
+                saveSetting("ai_summary_prompt", trimmed, t("settings.advanced.aiPromptLabel"));
+              }
+            }}
+            rows={6}
+          />
+        </div>
+        <Row label={t("settings.advanced.translateEngine")} desc={t("settings.advanced.translateEngineDesc")}>
+          <Select
+            value={engine}
+            options={[
+              { value: "llm", label: t("settings.advanced.translateEngineLlm") },
+              { value: "google", label: "Google" },
+              { value: "deepl", label: "DeepL" },
+              { value: "bing", label: "Bing" },
+            ]}
+            onChange={(v) => {
+              setEngine(v);
+              saveSetting("translate_engine", v, t("settings.advanced.translateEngineLabel")).then(
+                () => qc.invalidateQueries({ queryKey: ["setting", "translate_engine"] }),
+              );
+            }}
+          />
+        </Row>
+        <Row label={t("settings.advanced.translateLang")} desc={t("settings.advanced.translateLangDesc")}>
+          <Select
+            value={translateLang || i18n.language}
+            options={LANGUAGES.map((l) => ({ value: l.code, label: l.label }))}
+            onChange={(v) => {
+              setTranslateLang(v as Language);
+              saveSetting(
+                "translate_target_lang",
+                v,
+                t("settings.advanced.translateLangLabel"),
+              ).then(() =>
+                qc.invalidateQueries({ queryKey: ["setting", "translate_target_lang"] }),
+              );
+            }}
+          />
+        </Row>
+        <Row label={t("settings.advanced.dedupMaxCandidates")} desc={t("settings.advanced.dedupMaxCandidatesDesc")}>
+          <input
+            className="s-text-input"
+            type="number"
+            min={10}
+            max={1000}
+            step={1}
+            disabled={!dedupCapLoaded}
+            value={dedupCap}
+            onChange={(e) => {
+              dedupCapEdited.current = true;
+              setDedupCap(e.target.value);
+            }}
+            onBlur={(e) => {
+              if (!dedupCapLoaded || !dedupCapEdited.current) return;
+              const raw = e.currentTarget.valueAsNumber;
+              const n = Number.isFinite(raw) ? Math.min(1000, Math.max(10, Math.round(raw))) : 100;
+              const next = String(n);
+              setDedupCap(next);
+              if (next === savedDedupCap.current) return;
+              saveSetting("dedup_max_candidates", next, t("settings.advanced.dedupMaxCandidates")).then(
+                () => {
+                  savedDedupCap.current = next;
+                },
+              );
+            }}
+          />
+        </Row>
+      </div>
+
+      {confirmClear && (
+        <ConfirmDialog
+          title={t("settings.ai.budgetClear")}
+          message={t("settings.ai.budgetClearConfirm")}
+          confirmLabel={t("settings.ai.budgetClear")}
+          onConfirm={clearLogs}
+          onClose={() => setConfirmClear(false)}
+        />
+      )}
+    </>
+  );
+}
+
+/** One provider slot: provider, key, model (+ Ollama probe), Base URL, test. */
+function SlotSection({
+  which,
+  title,
+  slot,
+  testing,
+  testResult,
+  models,
+  detecting,
+  detectError,
+  onDetect,
+  onTest,
+  onChange,
+  nested,
+}: {
+  which: "strong" | "fast";
+  title: string;
+  slot: AiSlotConfig;
+  testing: boolean;
+  testResult: { ok: boolean; text: string } | null;
+  models: OllamaModelInfo[];
+  detecting: boolean;
+  detectError: boolean;
+  onDetect: () => void;
+  onTest: () => void;
+  onChange: (field: keyof AiSlotConfig, value: string, persist: boolean) => void;
+  nested?: boolean;
+}) {
+  const { t } = useTranslation();
+  const isOllama = slot.provider === "ollama";
+  const canTest = !testing && (!needsKey(slot) || slot.apiKey.trim() !== "");
+
+  const modelPlaceholder =
+    slot.provider === "openai"
+      ? t("settings.advanced.aiModelPlaceholderOpenai")
+      : slot.provider === "deepseek"
+        ? t("settings.advanced.aiModelPlaceholderDeepseek")
+        : slot.provider === "ollama"
+          ? "qwen2.5:7b"
+          : t("settings.advanced.aiModelPlaceholderAnthropic");
+
+  return (
+    <div className={nested ? "ai-slot nested" : "settings-group"}>
+      {title && <h3 className="settings-group-title">{title}</h3>}
+      <Row label={t("settings.advanced.aiProvider")}>
+        <Select
+          id={`ai-${which}-provider`}
+          value={slot.provider}
+          options={PROVIDERS.map((p) => ({
+            value: p,
+            label: p === "ollama" ? t("settings.ai.providerOllama") : p === "openai" ? "OpenAI" : p === "deepseek" ? "DeepSeek" : "Anthropic",
+          }))}
+          onChange={(v) => {
+            // A provider switch loads its defaults; a blank Base URL / model
+            // then resolves to the new provider's own defaults backend-side.
+            const defaults: Record<AiProvider, { model: string; baseUrl: string }> = {
+              anthropic: { model: "", baseUrl: "" },
+              openai: { model: "", baseUrl: "" },
+              deepseek: { model: "", baseUrl: "" },
+              ollama: { model: "qwen2.5:7b", baseUrl: "http://127.0.0.1:11434/v1" },
+            };
+            // A key belongs to one provider — carrying a cloud key over to a
+            // local Ollama slot (or vice versa) would send the wrong credential.
+            onChange("provider", v, false);
+            onChange("apiKey", "", false);
+            onChange("model", defaults[v as AiProvider].model, false);
+            onChange("baseUrl", defaults[v as AiProvider].baseUrl, true);
+          }}
+        />
+      </Row>
+      <Row label={t("settings.advanced.aiApiKey")} desc={t("settings.advanced.aiApiKeyDesc")}>
+        <input
+          className="s-text-input"
+          id={`ai-${which}-apikey`}
+          type="password"
+          {...NO_AUTOCORRECT}
+          value={slot.apiKey}
+          placeholder={isOllama ? t("settings.ai.apiKeyLocalPlaceholder") : "sk-…"}
+          onChange={(e) => onChange("apiKey", e.target.value, false)}
+          onBlur={() => onChange("apiKey", slot.apiKey.trim(), true)}
+        />
+      </Row>
+      <Row label={t("settings.advanced.aiModel")} desc={t("settings.advanced.aiModelDesc")}>
+        <div className="ai-slot-row">
+          <input
+            className="s-text-input"
+            type="text"
+            {...NO_AUTOCORRECT}
+            value={slot.model}
+            placeholder={modelPlaceholder}
+            onChange={(e) => onChange("model", e.target.value, false)}
+            onBlur={() => onChange("model", slot.model.trim(), true)}
+          />
+          {isOllama && (
+            <button
+              className="s-btn"
+              id={which === "strong" ? "ai-ollama-detect-btn" : "ai-ollama-detect-btn-fast"}
+              type="button"
+              disabled={detecting}
+              onClick={onDetect}
+            >
+              {detecting ? t("settings.ai.detectingOllama") : t("settings.ai.detectOllama")}
+            </button>
+          )}
+        </div>
+      </Row>
+      {isOllama && models.length > 0 && (
+        <Row label={t("settings.ai.ollamaModelsFound", { count: models.length })}>
+          <Select
+            value={slot.model}
+            options={models.map((m) => ({
+              value: m.name,
+              label: `${m.name} (${formatBytes(m.sizeBytes)})`,
+            }))}
+            onChange={(v) => onChange("model", v, true)}
+          />
+        </Row>
+      )}
+      {isOllama && detectError && (
+        <Row label={t("settings.ai.ollamaNotRunning")}>
+          <span className="ai-test-err" role="status">
+            {t("settings.ai.ollamaEmpty")}
+          </span>
+        </Row>
+      )}
+      <Row label={t("settings.advanced.aiBaseUrl")} desc={t("settings.advanced.aiBaseUrlDesc")}>
+        <input
+          className="s-text-input"
+          type="text"
+          {...NO_AUTOCORRECT}
+          value={slot.baseUrl}
+          placeholder={isOllama ? "http://127.0.0.1:11434/v1" : "https://api.openai.com/v1"}
+          onChange={(e) => onChange("baseUrl", e.target.value, false)}
+          onBlur={() => onChange("baseUrl", slot.baseUrl.trim(), true)}
+        />
+      </Row>
+      <Row label={t("settings.advanced.aiTest")} desc={t("settings.advanced.aiTestDesc")}>
+        <div className="ai-test">
+          <button
+            className="s-btn"
+            type="button"
+            disabled={!canTest}
+            onClick={onTest}
+          >
+            {testing ? t("settings.advanced.aiTesting") : t("settings.advanced.aiTest")}
+          </button>
+          {testResult && (
+            <span className={testResult.ok ? "ai-test-ok" : "ai-test-err"} role="status">
+              {testResult.text}
+            </span>
+          )}
+        </div>
+      </Row>
+    </div>
+  );
+}
+
+/* ── local row helpers (module-private in SettingsDialog) ── */
+function Row({
+  label,
+  desc,
+  children,
+}: {
+  label: string;
+  desc?: string;
+  children: React.ReactNode;
+}) {
+  const control = isValidElement(children)
+    ? cloneElement(children as React.ReactElement<{ "aria-label"?: string }>, {
+        "aria-label": label,
+      })
+    : children;
+  return (
+    <div className="settings-row">
+      <div className="settings-row-text">
+        <div className="settings-row-label">{label}</div>
+        {desc && <div className="settings-row-desc">{desc}</div>}
+      </div>
+      <div className="settings-row-control">{control}</div>
+    </div>
+  );
+}
+
+function Toggle({
+  checked,
+  onChange,
+  disabled,
+  id,
+  "aria-label": ariaLabel,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  disabled?: boolean;
+  id?: string;
+  "aria-label"?: string;
+}) {
+  return (
+    <input
+      type="checkbox"
+      className="s-toggle"
+      id={id}
+      checked={checked}
+      disabled={disabled}
+      aria-label={ariaLabel}
+      onChange={(e) => onChange(e.target.checked)}
+    />
+  );
+}
+
+function Select<T extends string>({
+  value,
+  options,
+  onChange,
+  id,
+  "aria-label": ariaLabel,
+}: {
+  value: T;
+  options: { value: T; label: string }[];
+  onChange: (v: T) => void;
+  id?: string;
+  "aria-label"?: string;
+}) {
+  return (
+    <select
+      className="s-select"
+      id={id}
+      value={value}
+      aria-label={ariaLabel}
+      onChange={(e) => onChange(e.target.value as T)}
+    >
+      {options.map((o) => (
+        <option key={o.value} value={o.value}>
+          {o.label}
+        </option>
+      ))}
+    </select>
+  );
+}

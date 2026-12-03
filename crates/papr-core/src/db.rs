@@ -420,6 +420,33 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 WHERE source_article_id IS NOT NULL;
             "#,
         ),
+        // v27 — AI token usage & estimated cost ledger for monthly budget
+        // guardrails and Fast/Strong routing observability.
+        M::up(
+            r#"
+            CREATE TABLE ai_usage_logs (
+                id            INTEGER PRIMARY KEY,
+                task_kind     TEXT NOT NULL,
+                tier          TEXT NOT NULL,
+                provider      TEXT NOT NULL,
+                model         TEXT NOT NULL,
+                is_local      INTEGER NOT NULL DEFAULT 0,
+                input_tokens  INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                estimated_usd REAL NOT NULL DEFAULT 0.0,
+                is_estimated  INTEGER NOT NULL DEFAULT 0,
+                latency_ms    INTEGER NOT NULL DEFAULT 0,
+                status        TEXT NOT NULL DEFAULT 'ok',
+                created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX idx_ai_usage_logs_created_task
+                ON ai_usage_logs(created_at DESC, task_kind);
+
+            CREATE INDEX idx_ai_usage_logs_month_cloud
+                ON ai_usage_logs(is_local, created_at DESC);
+            "#,
+        ),
     ])
 });
 
@@ -3531,6 +3558,244 @@ pub fn setting_flag(conn: &Connection, key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+// ─────────────────────── AI usage ledger (v27) ───────────────────────
+
+/// SQL predicate selecting the ledger window. Bound `?1` is the day count:
+/// positive = trailing N days, `<= 0` = the current calendar month. Shared by
+/// the summary, CSV export and row listing so all three agree on the window.
+const USAGE_WINDOW_SQL: &str = "created_at >= CASE WHEN ?1 > 0 \
+    THEN datetime('now', '-' || ?1 || ' days') \
+    ELSE datetime('now', 'start of month') END";
+
+/// One row to append to `ai_usage_logs`. Never carries the API key.
+pub struct NewAiUsageLog<'a> {
+    pub task_kind: &'a str,
+    pub tier: &'a str,
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub is_local: bool,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub estimated_usd: f64,
+    pub is_estimated: bool,
+    pub latency_ms: i64,
+    pub status: &'a str,
+}
+
+/// Append one AI-call record to the usage ledger.
+pub fn record_ai_usage(conn: &Connection, log: &NewAiUsageLog<'_>) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO ai_usage_logs
+             (task_kind, tier, provider, model, is_local, input_tokens, output_tokens,
+              estimated_usd, is_estimated, latency_ms, status)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            log.task_kind,
+            log.tier,
+            log.provider,
+            log.model,
+            log.is_local as i64,
+            log.input_tokens,
+            log.output_tokens,
+            log.estimated_usd,
+            log.is_estimated as i64,
+            log.latency_ms,
+            log.status,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Cloud spend so far this calendar month (UTC, matching `datetime('now')`).
+/// Local-model calls are excluded — they cost nothing and must never trip a
+/// dollar cap.
+pub fn current_month_cloud_usd(conn: &Connection) -> AppResult<f64> {
+    Ok(conn.query_row(
+        "SELECT COALESCE(SUM(estimated_usd), 0.0) FROM ai_usage_logs
+         WHERE is_local = 0
+           AND strftime('%Y-%m', created_at) = strftime('%Y-%m', 'now')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The rolling-window usage summary for the settings ledger card. `days` of 0
+/// or less means "this calendar month"; otherwise the last `days` days.
+pub fn get_ai_usage_summary(conn: &Connection, days: i64) -> AppResult<AiUsageSummary> {
+    // Budget config is read here (not by the caller) so the summary always
+    // reflects the stored settings, never a stale in-flight draft.
+    let monthly_limit_usd = setting_parsed(conn, "ai_budget_monthly_usd", 0.0_f64);
+    let warn_pct = setting_parsed(conn, "ai_budget_warn_pct", 80_u32).clamp(50, 99);
+    let exceeded_policy =
+        get_setting(conn, "ai_budget_exceeded_policy")?.unwrap_or_else(|| "block".to_string());
+
+    // One bound parameter (`?1`) selects the window: `> 0` means the trailing
+    // N days, otherwise the current calendar month.
+    let filter = USAGE_WINDOW_SQL;
+    let label = if days > 0 {
+        format!("Last {days} days")
+    } else {
+        "This month".to_string()
+    };
+
+    let totals_sql = format!(
+        "SELECT COUNT(*),
+                COALESCE(SUM(CASE WHEN is_local = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(CASE WHEN is_local = 0 THEN estimated_usd ELSE 0 END), 0.0)
+         FROM ai_usage_logs WHERE {filter}"
+    );
+    let (total_requests, local_requests, total_input_tokens, total_output_tokens, cloud_estimated_usd): (
+        i64,
+        i64,
+        i64,
+        i64,
+        f64,
+    ) = conn.query_row(&totals_sql, params![days], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })?;
+
+    let by_task_sql = format!(
+        "SELECT task_kind,
+                COUNT(*),
+                COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0),
+                COALESCE(SUM(CASE WHEN is_local = 0 THEN estimated_usd ELSE 0 END), 0.0),
+                COALESCE(SUM(CASE WHEN is_local = 1 THEN 1 ELSE 0 END), 0)
+         FROM ai_usage_logs WHERE {filter}
+         GROUP BY task_kind
+         ORDER BY 5 DESC, 2 DESC"
+    );
+    let mut stmt = conn.prepare(&by_task_sql)?;
+    let by_task = stmt
+        .query_map(params![days], |r| {
+            Ok(AiUsageByTask {
+                task_kind: r.get(0)?,
+                request_count: r.get(1)?,
+                input_tokens: r.get(2)?,
+                output_tokens: r.get(3)?,
+                estimated_usd: r.get(4)?,
+                local_count: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(AiUsageSummary {
+        period_label: label,
+        total_requests,
+        local_requests,
+        total_input_tokens,
+        total_output_tokens,
+        cloud_estimated_usd,
+        monthly_limit_usd,
+        warn_pct,
+        exceeded_policy,
+        by_task,
+    })
+}
+
+/// Delete every usage row; returns how many were removed.
+pub fn clear_ai_usage_logs(conn: &Connection) -> AppResult<usize> {
+    Ok(conn.execute("DELETE FROM ai_usage_logs", [])?)
+}
+
+/// The ledger as CSV, for the settings panel's "Export" button and the CLI.
+/// Newest first; the same rolling window as [`get_ai_usage_summary`].
+pub fn export_ai_usage_csv(conn: &Connection, days: i64) -> AppResult<String> {
+    let sql = format!(
+        "SELECT id, task_kind, tier, provider, model, is_local, input_tokens, output_tokens,
+                estimated_usd, is_estimated, latency_ms, status, created_at
+         FROM ai_usage_logs WHERE {USAGE_WINDOW_SQL} ORDER BY id DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![days], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, f64>(8)?,
+                r.get::<_, i64>(9)? != 0,
+                r.get::<_, i64>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, String>(12)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Quote every text field so a model name carrying a comma or quote cannot
+    // shift columns; numbers stay bare.
+    let csv_escape = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut out = String::from(
+        "id,task_kind,tier,provider,model,is_local,input_tokens,output_tokens,estimated_usd,is_estimated,latency_ms,status,created_at\n",
+    );
+    for (
+        id,
+        task_kind,
+        tier,
+        provider,
+        model,
+        is_local,
+        input_tokens,
+        output_tokens,
+        estimated_usd,
+        is_estimated,
+        latency_ms,
+        status,
+        created_at,
+    ) in rows
+    {
+        out.push_str(&format!(
+            "{id},{},{},{},{},{},{input_tokens},{output_tokens},{estimated_usd:.6},{},{latency_ms},{},{}\n",
+            csv_escape(&task_kind),
+            csv_escape(&tier),
+            csv_escape(&provider),
+            csv_escape(&model),
+            i64::from(is_local),
+            i64::from(is_estimated),
+            csv_escape(&status),
+            csv_escape(&created_at),
+        ));
+    }
+    Ok(out)
+}
+
+/// The ledger rows for a rolling window, newest first (CLI table + tests).
+pub fn list_ai_usage(conn: &Connection, days: i64) -> AppResult<Vec<AiUsageRecord>> {
+    let sql = format!(
+        "SELECT id, task_kind, tier, provider, model, is_local, input_tokens, output_tokens,
+                estimated_usd, is_estimated, latency_ms, status, created_at
+         FROM ai_usage_logs WHERE {USAGE_WINDOW_SQL} ORDER BY id DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![days], |r| {
+            Ok(AiUsageRecord {
+                id: r.get(0)?,
+                task_kind: r.get(1)?,
+                tier: r.get(2)?,
+                provider: r.get(3)?,
+                model: r.get(4)?,
+                is_local: r.get::<_, i64>(5)? != 0,
+                input_tokens: r.get(6)?,
+                output_tokens: r.get(7)?,
+                estimated_usd: r.get(8)?,
+                is_estimated: r.get::<_, i64>(9)? != 0,
+                latency_ms: r.get(10)?,
+                status: r.get(11)?,
+                created_at: r.get(12)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 // ─────────────────────────── storage ───────────────────────────
 
 /// `(database bytes, article count, feed count)` for the storage panel.
@@ -4762,7 +5027,7 @@ mod tests {
 
     #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27] {
+        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -4773,7 +5038,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(26)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(27)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -4785,27 +5050,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 27 {
+            if version == 28 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 27).unwrap();
+                conn.pragma_update(None, "user_version", 28).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 27 {
+            if version == 28 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    27
+                    28
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    26
+                    27
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -9037,5 +9302,81 @@ mod tests {
         assert!(sync.iter().all(|u| !u.starts_with("rsshub://")));
 
         let _ = (nl, x);
+    }
+
+    #[test]
+    fn v27_adds_the_usage_ledger_and_records_round_trip() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        MIGRATIONS.to_version(&mut conn, 26).unwrap();
+        let has_table = |c: &Connection| -> bool {
+            c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='ai_usage_logs'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                > 0
+        };
+        assert!(!has_table(&conn), "v26 must not have the usage ledger");
+
+        MIGRATIONS.to_version(&mut conn, 27).unwrap();
+        assert!(has_table(&conn), "v27 creates ai_usage_logs");
+
+        // A local call (free) and a cloud call (billed) in the same month.
+        record_ai_usage(
+            &conn,
+            &NewAiUsageLog {
+                task_kind: "summary",
+                tier: "fast",
+                provider: "ollama",
+                model: "qwen2.5:7b",
+                is_local: true,
+                input_tokens: 1000,
+                output_tokens: 200,
+                estimated_usd: 0.0,
+                is_estimated: true,
+                latency_ms: 42,
+                status: "ok",
+            },
+        )
+        .unwrap();
+        record_ai_usage(
+            &conn,
+            &NewAiUsageLog {
+                task_kind: "briefing",
+                tier: "strong",
+                provider: "anthropic",
+                model: "claude-sonnet-4-20250514",
+                is_local: false,
+                input_tokens: 2000,
+                output_tokens: 500,
+                estimated_usd: 0.0135,
+                is_estimated: false,
+                latency_ms: 900,
+                status: "ok",
+            },
+        )
+        .unwrap();
+
+        assert!((current_month_cloud_usd(&conn).unwrap() - 0.0135).abs() < 1e-9);
+
+        let summary = get_ai_usage_summary(&conn, 0).unwrap();
+        assert_eq!(summary.total_requests, 2);
+        assert_eq!(summary.local_requests, 1);
+        assert_eq!(summary.total_input_tokens, 3000);
+        assert_eq!(summary.total_output_tokens, 700);
+        assert!((summary.cloud_estimated_usd - 0.0135).abs() < 1e-9);
+        assert_eq!(summary.by_task.len(), 2);
+        let briefing = summary
+            .by_task
+            .iter()
+            .find(|t| t.task_kind == "briefing")
+            .unwrap();
+        assert_eq!(briefing.request_count, 1);
+        assert_eq!(briefing.local_count, 0);
+        assert!((briefing.estimated_usd - 0.0135).abs() < 1e-9);
+
+        assert_eq!(clear_ai_usage_logs(&conn).unwrap(), 2);
+        assert_eq!(get_ai_usage_summary(&conn, 0).unwrap().total_requests, 0);
     }
 }

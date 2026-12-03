@@ -325,7 +325,8 @@
       "notifications": "通知",
       "advanced": "高级",
       "about": "关于",
-      "parsers": "解析器"
+      "parsers": "解析器",
+      "ai": "AI 与模型"
     },
     "sub": {
       "general": "订阅源刷新、默认行为、启动方式",
@@ -339,7 +340,8 @@
       "notifications": "新文章提醒与角标",
       "advanced": "缓存、网络、实验功能",
       "about": "版本信息与致谢",
-      "parsers": "内置解析器与凭据"
+      "parsers": "内置解析器与凭据",
+      "ai": "云端或本地模型、任务级路由与月度费用护栏"
     },
     "general": {
       "refresh": "刷新",
@@ -885,6 +887,50 @@
       "creditsFonts": "Inter Tight by Rasmus Andersson · Newsreader by Production Type",
       "creditsRender": "中文显示由 PingFang SC 渲染 · 强调色取自 OKLCH 色彩空间",
       "creditsThanks": "感谢所有维护开放标准的人 — RSS 让独立写作仍然可达。"
+    },
+    "ai": {
+      "strongTitle": "主模型（Strong · 深度理解 / 简报 / 对话）",
+      "fastTitle": "轻量快速模型（Fast · 摘要 / 翻译 / 分诊 / 聚类）",
+      "fastEnabled": "启用独立快速模型",
+      "fastEnabledDesc": "关闭时所有轻量任务自动复用主模型",
+      "fastFallbackHint": "当前轻量任务复用主模型。开启后可路由到更便宜或本地的模型。",
+      "providerOllama": "Ollama（本地免 Key）",
+      "apiKeyLocalPlaceholder": "本地模型无需填写",
+      "detectOllama": "↻ 探测本机模型",
+      "detectingOllama": "探测中…",
+      "ollamaNotRunning": "Ollama 未运行",
+      "ollamaEmpty": "未发现模型。请启动 Ollama 并拉取模型后重新探测。",
+      "ollamaModelsFound": "发现 {{count}} 个模型",
+      "routingTitle": "任务路由分配",
+      "routingReset": "恢复推荐路由",
+      "tierFast": "快速模型 (Fast)",
+      "tierStrong": "主模型 (Strong)",
+      "task": {
+        "summary": "文章摘要",
+        "translate": "LLM 翻译",
+        "triage": "AI 分诊打分",
+        "dedup_cluster": "去重粗聚类",
+        "dedup_merge": "去重长文综合",
+        "chat": "问答与 RAG 助手",
+        "briefing": "每日/每周简报",
+        "topic_synthesize": "主题与笔记综合",
+        "compile_note": "高亮编译笔记"
+      },
+      "budgetTitle": "月度预算与用量账本",
+      "budgetMonthlyLimit": "月度云端预算上限 (USD)",
+      "budgetMonthlyLimitDesc": "0 表示不限制",
+      "budgetWarnPct": "预警阈值 (%)",
+      "budgetPolicy": "超额处理策略",
+      "budgetPolicyBlock": "暂停云端请求",
+      "budgetPolicyFallback": "自动降级到本地 Ollama",
+      "budgetUsedLabel": "已用 {{used}} / 上限 {{limit}}",
+      "budgetUnlimited": "无上限",
+      "budgetLocalSaved": "本地节省: {{count}} 次",
+      "budgetTotals": "{{input}} 输入 · {{output}} 输出 · {{count}} 次请求",
+      "budgetEmpty": "本月暂无用量记录。",
+      "budgetExportCsv": "导出 CSV",
+      "budgetClear": "清空账本",
+      "budgetClearConfirm": "删除全部 AI 用量记录？此操作无法撤销。"
     }
   },
   "sidebar": {
@@ -1043,7 +1089,8 @@
     "dedupAlreadyRunning": "已有 AI 去重任务正在运行，请稍候或先取消",
     "dedupUnsupportedScope": "当前视图不支持 AI 去重",
     "aiDedupParseError": "AI 返回的分组格式异常，请重试",
-    "aiDedupIncomplete": "AI 返回的合并内容不完整，该组已跳过"
+    "aiDedupIncomplete": "AI 返回的合并内容不完整，该组已跳过",
+    "aiBudgetExceeded": "本月云端 AI 预算（{{detail}}）已用尽。可提高上限、改用本地模型，或仅本次放行。"
   },
   "highlights": {
     "toolbarLabel": "高亮颜色",
@@ -1065,5 +1112,17 @@
     "upToDate": "已是最新版本",
     "checking": "检查中…",
     "checkButton": "检查更新"
+  },
+  "budget": {
+    "banner": {
+      "warning": "本月云端 AI 费用已达 {{used}} / {{limit}} ({{pct}}%)",
+      "fallbackUsed": "本月云端预算已满 ({{limit}}) · 本次已自动切换至本地 {{model}}",
+      "blocked": "已达到本月 {{limit}} 云端 AI 预算上限，本次云端请求已暂停",
+      "allowOnce": "仅本次放行",
+      "adjustBudget": "调整预算",
+      "configureOllama": "去配置 Ollama",
+      "openSettings": "查看账本",
+      "dismiss": "忽略"
+    }
   }
 }

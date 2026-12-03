@@ -325,7 +325,8 @@
       "notifications": "Notifications",
       "advanced": "Advanced",
       "about": "About",
-      "parsers": "Parsers"
+      "parsers": "Parsers",
+      "ai": "AI & Models"
     },
     "sub": {
       "general": "Feed refresh, default behavior, startup",
@@ -339,7 +340,8 @@
       "notifications": "New article alerts and badges",
       "advanced": "Cache, network, experimental features",
       "about": "Version info and credits",
-      "parsers": "Built-in parsers and credentials"
+      "parsers": "Built-in parsers and credentials",
+      "ai": "Cloud or local models, task routing, monthly budget"
     },
     "general": {
       "refresh": "Refresh",
@@ -885,6 +887,50 @@
       "creditsFonts": "Inter Tight by Rasmus Andersson · Newsreader by Production Type",
       "creditsRender": "CJK text rendered with PingFang SC · accent colors from the OKLCH color space",
       "creditsThanks": "Thanks to everyone who maintains open standards — RSS keeps independent writing reachable."
+    },
+    "ai": {
+      "strongTitle": "Primary model (Strong · deep reading, briefings, chat)",
+      "fastTitle": "Fast model (Fast · summaries, translation, triage, clustering)",
+      "fastEnabled": "Use a separate fast model",
+      "fastEnabledDesc": "When off, every light task reuses the primary model",
+      "fastFallbackHint": "Fast tasks currently reuse the primary model. Turn this on to route them to a cheaper or local model.",
+      "providerOllama": "Ollama (local, no key)",
+      "apiKeyLocalPlaceholder": "Not required for a local model",
+      "detectOllama": "↻ Detect local models",
+      "detectingOllama": "Detecting…",
+      "ollamaNotRunning": "Ollama not reachable",
+      "ollamaEmpty": "No models found. Start Ollama and pull a model, then detect again.",
+      "ollamaModelsFound": "{{count}} models found",
+      "routingTitle": "Task routing",
+      "routingReset": "Restore recommended routing",
+      "tierFast": "Fast",
+      "tierStrong": "Strong",
+      "task": {
+        "summary": "Article summary",
+        "translate": "LLM translation",
+        "triage": "AI triage scoring",
+        "dedup_cluster": "Dedup clustering",
+        "dedup_merge": "Dedup merging",
+        "chat": "Chat & RAG assistant",
+        "briefing": "Daily / weekly briefing",
+        "topic_synthesize": "Topic & note synthesis",
+        "compile_note": "Highlight compilation"
+      },
+      "budgetTitle": "Monthly budget & usage ledger",
+      "budgetMonthlyLimit": "Monthly cloud budget (USD)",
+      "budgetMonthlyLimitDesc": "0 means unlimited",
+      "budgetWarnPct": "Warning threshold (%)",
+      "budgetPolicy": "When the cap is reached",
+      "budgetPolicyBlock": "Pause cloud requests",
+      "budgetPolicyFallback": "Fall back to local Ollama",
+      "budgetUsedLabel": "Used {{used}} / limit {{limit}}",
+      "budgetUnlimited": "no limit",
+      "budgetLocalSaved": "Local saved: {{count}} calls",
+      "budgetTotals": "{{input}} in · {{output}} out · {{count}} requests",
+      "budgetEmpty": "No usage recorded yet this month.",
+      "budgetExportCsv": "Export CSV",
+      "budgetClear": "Clear ledger",
+      "budgetClearConfirm": "Delete every recorded AI usage entry? This cannot be undone."
     }
   },
   "sidebar": {
@@ -1043,7 +1089,8 @@
     "dedupAlreadyRunning": "An AI deduplication job is already running",
     "dedupUnsupportedScope": "AI deduplication is not available in this view",
     "aiDedupParseError": "Failed to parse AI clustering response, please retry",
-    "aiDedupIncomplete": "The AI reply was cut short; this cluster was skipped"
+    "aiDedupIncomplete": "The AI reply was cut short; this cluster was skipped",
+    "aiBudgetExceeded": "This month's cloud AI budget ({{detail}}) is used up. Raise the limit, switch to a local model, or allow one call."
   },
   "highlights": {
     "toolbarLabel": "Highlight color",
@@ -1065,5 +1112,17 @@
     "upToDate": "You're on the latest version",
     "checking": "Checking…",
     "checkButton": "Check for updates"
+  },
+  "budget": {
+    "banner": {
+      "warning": "Cloud AI spend this month is {{used}} / {{limit}} ({{pct}}%)",
+      "fallbackUsed": "Monthly cloud budget is full ({{limit}}) · this call used local {{model}} instead",
+      "blocked": "The monthly cloud AI budget of {{limit}} is reached; cloud requests are paused",
+      "allowOnce": "Allow once",
+      "adjustBudget": "Adjust budget",
+      "configureOllama": "Set up Ollama",
+      "openSettings": "View ledger",
+      "dismiss": "Dismiss"
+    }
   }
 }

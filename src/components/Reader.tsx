@@ -2007,15 +2007,20 @@ function AISummary({ article }: { article: ArticleDetail }) {
     setBusy(true);
     setText("");
     api
-      .aiSummarize(article.id, (ev) => {
-        if (cancelled) return;
-        if (ev.type === "delta") setText((s) => (s ?? "") + ev.data);
-        else if (ev.type === "error") {
-          sawErrorEvent = true;
-          setFailed(true);
-          toast.error(ev.data);
-        }
-      })
+      .aiSummarize(
+        article.id,
+        (ev) => {
+          if (cancelled) return;
+          if (ev.type === "delta") setText((s) => (s ?? "") + ev.data);
+          else if (ev.type === "error") {
+            sawErrorEvent = true;
+            setFailed(true);
+            toast.error(ev.data);
+          }
+        },
+        // A "Allow Once" from the budget banner bypasses the cap for this run.
+        useUi.getState().takeBudgetBypass(),
+      )
       .then(() => {
         // The backend keeps streaming to completion and persists the summary
         // even after the frontend stopped listening (card closed, article

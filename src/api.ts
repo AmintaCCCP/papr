@@ -8,6 +8,8 @@ import type {
   AiChatSession,
   AiContextRef,
   AiEvent,
+  AiRoutingConfig,
+  AiUsageSummary,
   ArticleDetail,
   ArticlePreviewTranslation,
   ArticleQuery,
@@ -21,6 +23,7 @@ import type {
   Highlight,
   NewsletterInput,
   NewsletterSource,
+  OllamaModelInfo,
   ParserTestResult,
   RefreshProgress,
   Rule,
@@ -201,10 +204,15 @@ export const importFoloList = (
 export function aiSummarize(
   articleId: number,
   onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
 ): Promise<void> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
-  return invoke<void>("ai_summarize", { articleId, onToken: channel });
+  return invoke<void>("ai_summarize", {
+    articleId,
+    onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 }
 
 export function aiAsk(
@@ -250,6 +258,7 @@ export function aiGlobalChat(
   history: ChatTurn[],
   question: string,
   onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
 ): Promise<void> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
@@ -259,6 +268,7 @@ export function aiGlobalChat(
     contexts,
     history,
     question,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
     onToken: channel,
   });
 }
@@ -311,12 +321,14 @@ export function aiGenerateBriefing(
     scopeLabel: string;
   },
   onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
 ): Promise<AiBriefing | null> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
   return invoke<AiBriefing | null>("ai_generate_briefing", {
     ...args,
     onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
   });
 }
 
@@ -445,7 +457,35 @@ export const testAi = (args: {
   apiKey: string;
   model: string;
   baseUrl: string;
-}) => invoke<AiTestOutcome>("ai_test", args);
+  /** `"fast"` tests the Fast slot's stored values as its fallback. */
+  slot?: "fast" | "strong";
+}) => invoke<AiTestOutcome>("ai_test", { slot: null, ...args });
+
+// ── AI routing, budget & usage ledger ──
+/** Probe a local Ollama server for its installed models (3s timeout). */
+export const detectOllamaModels = (baseUrl?: string) =>
+  invoke<OllamaModelInfo[]>("ai_detect_ollama_models", {
+    baseUrl: baseUrl ?? null,
+    includeEmbeddings: false,
+  });
+
+/** The routing/budget configuration. The only call that returns API keys —
+ *  the backend never logs or exports them. */
+export const getAiRoutingConfig = () =>
+  invoke<AiRoutingConfig>("ai_get_routing_config");
+
+export const saveAiRoutingConfig = (config: AiRoutingConfig) =>
+  invoke<void>("ai_save_routing_config", { config });
+
+/** Usage ledger summary: `days` of 0 = the current calendar month. */
+export const getAiUsageSummary = (days = 0) =>
+  invoke<AiUsageSummary>("ai_get_usage_summary", { days });
+
+export const clearAiUsageLogs = () => invoke<number>("ai_clear_usage_logs");
+
+/** The ledger as CSV text, ready for `saveTextFile`. */
+export const exportAiUsageCsv = (days = 0) =>
+  invoke<string>("ai_export_usage_csv", { days });
 
 // ── storage ──
 export interface StorageStats {

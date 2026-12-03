@@ -321,31 +321,40 @@ export default function AIChatPanel({
       });
 
     api
-      .aiGlobalChat(wireRunId, sessionId, contexts, history, question, (ev) => {
-        if (runRef.current !== runId) return;
-        if (ev.type === "delta") {
-          patchLast((m) => ({ ...m, content: m.content + ev.data }));
-        } else if (ev.type === "toolCall") {
-          patchLast((m) => ({
-            ...m,
-            tools: [
-              ...(m.tools ?? []),
-              { id: ev.data.id, name: ev.data.name, args: ev.data.args },
-            ],
-          }));
-        } else if (ev.type === "toolResult") {
-          patchLast((m) => ({
-            ...m,
-            tools: (m.tools ?? []).map((tr) =>
-              tr.id === ev.data.id ? { ...tr, summary: ev.data.summary } : tr,
-            ),
-          }));
-        } else if (ev.type === "error") {
-          sawErrorEvent = true;
-          setFailed(true);
-          toast.error(ev.data);
-        }
-      })
+      .aiGlobalChat(
+        wireRunId,
+        sessionId,
+        contexts,
+        history,
+        question,
+        (ev) => {
+          if (runRef.current !== runId) return;
+          if (ev.type === "delta") {
+            patchLast((m) => ({ ...m, content: m.content + ev.data }));
+          } else if (ev.type === "toolCall") {
+            patchLast((m) => ({
+              ...m,
+              tools: [
+                ...(m.tools ?? []),
+                { id: ev.data.id, name: ev.data.name, args: ev.data.args },
+              ],
+            }));
+          } else if (ev.type === "toolResult") {
+            patchLast((m) => ({
+              ...m,
+              tools: (m.tools ?? []).map((tr) =>
+                tr.id === ev.data.id ? { ...tr, summary: ev.data.summary } : tr,
+              ),
+            }));
+          } else if (ev.type === "error") {
+            sawErrorEvent = true;
+            setFailed(true);
+            toast.error(ev.data);
+          }
+        },
+        // A "Allow Once" from the budget banner bypasses the cap for this run.
+        useUi.getState().takeBudgetBypass(),
+      )
       .catch((e) => {
         if (runRef.current !== runId || sawErrorEvent) return;
         setFailed(true);
