@@ -1508,12 +1508,14 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   const accessUrl = urls[selectedUrlIdx] ?? webStatus.data?.url ?? null;
   const token = webStatus.data?.token ?? null;
   // The stable link carries the long-lived token instead of the short-lived
-  // pairing code, so an installed PWA never has to re-pair.
+  // pairing code, so an installed PWA never has to re-pair. The token rides in
+  // the fragment: a query string would reach the server and any Referer header
+  // on the first asset load, while a fragment never leaves the browser.
   const stableUrl = useMemo(() => {
     if (!accessUrl || !token) return "";
     try {
       const u = new URL(accessUrl);
-      return `${u.protocol}//${u.host}/?token=${encodeURIComponent(token)}`;
+      return `${u.protocol}//${u.host}/#token=${encodeURIComponent(token)}`;
     } catch {
       return "";
     }

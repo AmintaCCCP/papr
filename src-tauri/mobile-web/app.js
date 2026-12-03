@@ -1448,10 +1448,15 @@
 
   async function init() {
     const urlParams = new URLSearchParams(window.location.search);
-    // Stable link (`/?token=...`): lets an installed PWA authenticate
-    // permanently, then strips the credential from the address bar so it
-    // never sits in history or gets shared by a copy of the URL.
-    const urlToken = urlParams.get("token");
+    // Stable link (`/#token=...`): lets an installed PWA authenticate
+    // permanently, then strips the credential from the address bar so it never
+    // sits in history or gets shared by a copy of the URL. The token rides in
+    // the fragment because that is never sent to the server, and the `?token=`
+    // form of older links is still accepted.
+    const hashParams = new URLSearchParams(
+      window.location.hash.replace(/^#/, ""),
+    );
+    const urlToken = hashParams.get("token") || urlParams.get("token");
     let hadToken = false;
     if (urlToken && urlToken.trim()) {
       setToken(urlToken.trim());

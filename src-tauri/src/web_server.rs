@@ -685,6 +685,9 @@ fn text_resp(status: StatusCode, content_type: &str, body: impl Into<Bytes>) -> 
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-cache")
+        // The page is served over plain HTTP on a LAN; keep the full URL (which
+        // older `?token=` stable links still carry) out of any Referer header.
+        .header("Referrer-Policy", "no-referrer")
         .body(Full::new(body.into()))
         .unwrap()
 }
