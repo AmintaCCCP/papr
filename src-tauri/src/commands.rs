@@ -2154,7 +2154,7 @@ pub(crate) struct UsageStamp {
 
 impl UsageStamp {
     /// A fresh stamp sharing this call's metadata but timing from now. Used by
-    /// concurrent workers that each make their own request.
+    /// the title/batch calls of one translation.
     fn restart(&self) -> Self {
         Self {
             started: std::time::Instant::now(),
@@ -2202,11 +2202,11 @@ impl UsageStamp {
     }
 }
 
-/// Surface a non-ok budget verdict to the frontend banner.
+/// Surface the budget verdict to the frontend banner. An `ok` verdict is
+/// emitted too: it is what clears a stale warning/block banner once spending
+/// resets (new month, raised limit, or a local call).
 fn emit_budget_status(app: &AppHandle, status: &BudgetStatus) {
-    if status.state != "ok" {
-        let _ = app.emit("ai:budget-status", status);
-    }
+    let _ = app.emit("ai:budget-status", status);
 }
 
 /// Resolve a task for a UI-triggered call, and when the gate hard-blocks it
@@ -2304,13 +2304,17 @@ pub async fn ai_get_routing_config(state: State<'_, AppState>) -> AppResult<AiRo
     })
 }
 
-/// Persist the routing/budget configuration.
-#[tauri::command]
-pub async fn ai_save_routing_config(
-    state: State<'_, AppState>,
-    config: AiRoutingConfigDto,
-) -> AppResult<()> {
-    for slot in [&config.strong, &config.fast] {
+/// Reject a routing/budget config before any of it is persisted.
+///
+/// The Fast slot is only validated when it is enabled: the settings panel
+/// keeps the disabled slot's fields editable and may leave them blank.
+fn validate_routing_config(config: &AiRoutingConfigDto) -> AppResult<()> {
+    let slots: &[&AiSlotConfig] = if config.fast_enabled {
+        &[&config.strong, &config.fast]
+    } else {
+        &[&config.strong]
+    };
+    for slot in slots {
         if !matches!(
             slot.provider.as_str(),
             "anthropic" | "openai" | "deepseek" | "ollama"
@@ -2321,6 +2325,16 @@ pub async fn ai_save_routing_config(
     if !matches!(config.exceeded_policy.as_str(), "block" | "fallback_local") {
         return Err(AppError::other("invalid budget policy"));
     }
+    Ok(())
+}
+
+/// Persist the routing/budget configuration.
+#[tauri::command]
+pub async fn ai_save_routing_config(
+    state: State<'_, AppState>,
+    config: AiRoutingConfigDto,
+) -> AppResult<()> {
+    validate_routing_config(&config)?;
     let conn = state.db.lock().await;
     let tx = conn.unchecked_transaction()?;
     for (prefix, slot) in [("", &config.strong), ("ai_fast_", &config.fast)] {
@@ -4008,6 +4022,7 @@ pub async fn ai_dedup_articles(
     run_id: String,
     query: ArticleQuery,
     window_hours: Option<i64>,
+    bypass_budget_once: Option<bool>,
     on_event: Channel<DedupEvent>,
 ) -> AppResult<()> {
     // Saved / read-later / AI-digest views are never dedup fodder.
@@ -4031,6 +4046,7 @@ pub async fn ai_dedup_articles(
     }
     let _dedup_guard = DedupRunGuard(Arc::clone(&state.dedup_running));
     let cancel = state.register_ai_run(&run_id, None);
+    let bypass = bypass_budget_once.unwrap_or(false);
     let res: AppResult<()> = async {
         let window_hours = window_hours
             .unwrap_or(dedup::DEFAULT_WINDOW_HOURS)
@@ -4041,8 +4057,10 @@ pub async fn ai_dedup_articles(
             let conn = state.read().await;
             // Stage 1 clusters (cheap); Stage 2 synthesizes the long-form
             // digest, which is the expensive call.
-            let stage1_resolved = resolve_ai_for_task(&conn, AiTaskKind::DedupCluster, false)?;
-            let stage2_resolved = resolve_ai_for_task(&conn, AiTaskKind::DedupMerge, false)?;
+            // `resolve_for_ui` pushes the red "paused" banner when the gate
+            // hard-blocks, so the UI can explain the refusal.
+            let stage1_resolved = resolve_for_ui(&app, &conn, AiTaskKind::DedupCluster, bypass)?;
+            let stage2_resolved = resolve_for_ui(&app, &conn, AiTaskKind::DedupMerge, bypass)?;
             let ui_language = db::get_setting(&conn, "language")
                 .ok()
                 .flatten()
@@ -4085,7 +4103,6 @@ pub async fn ai_dedup_articles(
         };
         emit_budget_status(&app, &stage1_resolved.budget_status);
         emit_budget_status(&app, &stage2_resolved.budget_status);
-        let cfg = Arc::new(stage2_resolved.cfg.clone());
         let candidate_count = candidates.len();
         let _ = on_event.send(DedupEvent::Scanning {
             run_id: run_id.clone(),
@@ -4224,16 +4241,14 @@ pub async fn ai_dedup_articles(
         // the writer lock through `app.state::<AppState>()` instead.
         let sem = Arc::new(tokio::sync::Semaphore::new(dedup::STAGE2_CONCURRENCY));
         let mut tasks = tokio::task::JoinSet::new();
-        let stage2_template = UsageStamp::new(&stage2_resolved);
         for (idx, cluster) in clusters.into_iter().enumerate() {
             let index = idx + 1; // 1-based: `{{current}}/{{total}}` in the UI.
             let app_task = app.clone();
             let on_event_task = on_event.clone();
             let http_task = http.clone();
-            let cfg_task = Arc::clone(&cfg);
-            let stamp_task = stage2_template.restart();
             let cancel_task = Arc::clone(&cancel);
             let sem_task = Arc::clone(&sem);
+            let bypass_task = bypass;
             let run_id_task = run_id.clone();
             let query_task = query.clone();
             let total_task = total;
@@ -4256,6 +4271,23 @@ pub async fn ai_dedup_articles(
                     if cancel_task.is_cancelled() {
                         return Ok(None);
                     }
+                    // Re-resolve for every merge: a long run must not spend
+                    // past the monthly cap just because Stage 2 resolved once
+                    // at the start. A hard block skips the cluster and reports
+                    // it, never a silent overshoot.
+                    let resolved = {
+                        let state_task = app_task.state::<AppState>();
+                        let conn = state_task.db.lock().await;
+                        match resolve_for_ui(&app_task, &conn, AiTaskKind::DedupMerge, bypass_task) {
+                            Ok(r) => r,
+                            // The cap was reached mid-run: the banner is up,
+                            // so skip this cluster rather than overspend or
+                            // count it as a failure.
+                            Err(e) if e.code_str() == "aiBudgetExceeded" => return Ok(None),
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    let stamp_task = UsageStamp::new(&resolved);
                     let _ = on_event_task.send(DedupEvent::ClusterStarted {
                         run_id: run_id_task.clone(),
                         index,
@@ -4265,7 +4297,7 @@ pub async fn ai_dedup_articles(
                     let images = dedup::extract_cluster_images(&sources_task);
                     let outcome = ai::complete_chat_cancellable(
                         &http_task,
-                        &cfg_task,
+                        &resolved.cfg,
                         &dedup::build_stage2_system_prompt(lang_task),
                         &dedup::build_stage2_user_prompt(&cluster, &sources_task, &images),
                         ai::DEDUP_MERGE_MAX_TOKENS,
@@ -5751,6 +5783,32 @@ mod tests {
                 .tier(),
             AiTier::Strong
         );
+    }
+
+    #[test]
+    fn routing_config_ignores_a_blank_disabled_fast_slot() {
+        let slot = |provider: &str| AiSlotConfig {
+            provider: provider.to_string(),
+            api_key: String::new(),
+            model: String::new(),
+            base_url: String::new(),
+        };
+        let config = |fast_enabled: bool, fast_provider: &str| AiRoutingConfigDto {
+            strong: slot("anthropic"),
+            fast_enabled,
+            fast: slot(fast_provider),
+            task_routes: BTreeMap::new(),
+            monthly_limit_usd: 10.0,
+            warn_pct: 80,
+            exceeded_policy: "block".to_string(),
+        };
+
+        // Disabled Fast slot with a blank provider: the settings panel allows
+        // editing it, so saving must not reject it.
+        assert!(validate_routing_config(&config(false, "")).is_ok());
+        // Enabled: the same blank provider is a real misconfiguration.
+        assert!(validate_routing_config(&config(true, "")).is_err());
+        assert!(validate_routing_config(&config(true, "ollama")).is_ok());
     }
 
     #[test]

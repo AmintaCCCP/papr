@@ -352,7 +352,12 @@ export function aiGenerateBriefing(
  *  when the run finishes. Scoped server-side to the last `windowHours` and
  *  capped at 100 candidates / 8 sources per cluster. */
 export function aiDedupArticles(
-  args: { runId: string; query: ArticleQuery; windowHours?: number },
+  args: {
+    runId: string;
+    query: ArticleQuery;
+    windowHours?: number;
+    bypassBudgetOnce?: boolean;
+  },
   onEvent: (ev: DedupEvent) => void,
 ): Promise<void> {
   const ch = new Channel<DedupEvent>();
@@ -361,6 +366,7 @@ export function aiDedupArticles(
     runId: args.runId,
     query: args.query,
     windowHours: args.windowHours ?? 72,
+    bypassBudgetOnce: args.bypassBudgetOnce ?? null,
     onEvent: ch,
   });
 }
