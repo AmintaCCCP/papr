@@ -4,7 +4,9 @@ import {
   builtinReady,
   customReady,
   defaultIntegrations,
+  MAX_ICON_LENGTH,
   parseIntegrations,
+  resolveIntegrationIcon,
 } from "./integrations";
 
 describe("parseIntegrations", () => {
@@ -109,6 +111,70 @@ describe("customReady", () => {
     expect(customReady({ ...scheme, scheme: "x://" })).toBe(false);
     expect(customReady({ ...scheme, scheme: "://x" })).toBe(false);
     expect(customReady({ ...scheme, scheme: "a b://x" })).toBe(false);
+  });
+});
+
+describe("resolveIntegrationIcon", () => {
+  it("falls back when no icon is stored", () => {
+    expect(resolveIntegrationIcon(undefined, "box")).toEqual({
+      kind: "builtin",
+      name: "box",
+    });
+    expect(resolveIntegrationIcon("nope", "box")).toEqual({
+      kind: "builtin",
+      name: "box",
+    });
+  });
+
+  it("passes a known library name through", () => {
+    expect(resolveIntegrationIcon("send", "box")).toEqual({
+      kind: "builtin",
+      name: "send",
+    });
+  });
+
+  it("returns a data URL as an image", () => {
+    const src = "data:image/png;base64,AAAA";
+    expect(resolveIntegrationIcon(src, "box")).toEqual({ kind: "image", src });
+  });
+
+  it("drops an oversized data URL", () => {
+    const src = "data:image/png;base64," + "A".repeat(MAX_ICON_LENGTH);
+    expect(resolveIntegrationIcon(src, "box")).toEqual({
+      kind: "builtin",
+      name: "box",
+    });
+  });
+
+  it("drops a non-image data URL", () => {
+    for (const src of ["data:text/html,<b>x</b>", "data:application/json,{}"]) {
+      expect(resolveIntegrationIcon(src, "box")).toEqual({
+        kind: "builtin",
+        name: "box",
+      });
+    }
+  });
+
+  it("keeps a valid icon through a parse round-trip", () => {
+    const parsed = parseIntegrations(
+      JSON.stringify({
+        builtins: { cubox: { enabled: true, icon: "star", apiUrl: "https://x" } },
+        customs: [
+          { id: "a", name: "n", icon: "data:image/svg+xml;base64,AA", enabled: true },
+        ],
+      }),
+    );
+    expect(parsed.builtins.cubox.icon).toBe("star");
+    expect(parsed.customs[0].icon).toBe("data:image/svg+xml;base64,AA");
+    // Unknown names and oversized data URLs are dropped on parse.
+    const bad = parseIntegrations(
+      JSON.stringify({
+        builtins: { cubox: { icon: "bogus" } },
+        customs: [{ id: "b", icon: "data:image/png;base64," + "A".repeat(MAX_ICON_LENGTH) }],
+      }),
+    );
+    expect(bad.builtins.cubox.icon).toBeUndefined();
+    expect(bad.customs[0].icon).toBeUndefined();
   });
 });
 

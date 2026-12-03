@@ -39,6 +39,8 @@ export type IntegrationKind = BuiltinKey | CustomKind;
  *  ever written; the rest stay undefined. */
 export interface BuiltinConfig {
   enabled: boolean;
+  /** Icon override: an `IconName`, or a `data:` URL of an uploaded image. */
+  icon?: string;
   /** Cubox personal API URL. */
   apiUrl?: string;
   /** Readwise / Outline / Readeck / Zotero token. */
@@ -62,6 +64,8 @@ export interface CustomIntegration {
   name: string;
   kind: CustomKind;
   enabled: boolean;
+  /** Icon override: an `IconName`, or a `data:` URL of an uploaded image. */
+  icon?: string;
   /** Webhook: HTTP method, URL template, headers, body template. */
   method?: string;
   url?: string;
@@ -181,6 +185,53 @@ export function schemeStaticallyValid(scheme: string): boolean {
 
 const emptyBuiltin = (): BuiltinConfig => ({ enabled: false });
 
+/** Largest raw image file the picker accepts (bytes). */
+export const MAX_ICON_BYTES = 150_000;
+
+/** Longest icon string we persist. Base64 inflates a raw file by ~4/3, plus
+ *  the `data:image/...;base64,` prefix, so the encoded cap must exceed the raw
+ *  cap or a file that passes the size check would be dropped on reload. */
+export const MAX_ICON_LENGTH = Math.ceil(MAX_ICON_BYTES * 4 / 3) + 256;
+
+/** Runtime list of valid icon names. `Icon.tsx` exports only the type, so the
+ *  union is mirrored here to validate persisted values. */
+const ICON_NAMES: ReadonlySet<string> = new Set<IconName>([
+  "inbox", "circle", "unread", "star", "star-fill", "bookmark",
+  "bookmark-fill", "clock", "tag", "folder", "rss", "search",
+  "plus", "check", "check-all", "sort", "sparkle", "sparkle-fill",
+  "open", "share", "send", "more", "refresh", "settings", "chevron-down",
+  "chevron-right", "globe", "focus", "arrow-down", "arrow-up", "arrow-left",
+  "eye", "eye-off", "trash", "mute", "pin", "x", "command",
+  "copy", "list", "grid", "text", "alert", "papr", "layers",
+  "play", "pause", "skip-back", "skip-fwd", "headphones",
+  "box", "book", "book-open", "doc", "info", "flask", "gem",
+  "link", "terminal", "chat", "send-fill",
+]);
+
+/** A persisted icon string, or undefined when absent / malformed / oversized.
+ *  Uploaded icons must be `data:image/*` — the picker only produces those, and
+ *  any other `data:` payload has no business being stored as an image src. */
+function cleanIcon(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const t = v.trim();
+  if (t === "" || t.length > MAX_ICON_LENGTH) return undefined;
+  if (/^data:image\//i.test(t)) return t;
+  return ICON_NAMES.has(t) ? t : undefined;
+}
+
+/** Resolve a stored icon override for rendering: an uploaded image comes back
+ *  as its `data:` URL, a library name as-is, and anything unusable falls back
+ *  to the integration's default icon. */
+export function resolveIntegrationIcon(
+  icon: string | undefined,
+  fallback: IconName,
+): { kind: "builtin"; name: IconName } | { kind: "image"; src: string } {
+  const cleaned = cleanIcon(icon);
+  if (!cleaned) return { kind: "builtin", name: fallback };
+  if (cleaned.startsWith("data:image/")) return { kind: "image", src: cleaned };
+  return { kind: "builtin", name: cleaned as IconName };
+}
+
 /** Default configuration — everything off, no customs. */
 export function defaultIntegrations(): IntegrationSettings {
   const builtins = {} as Record<BuiltinKey, BuiltinConfig>;
@@ -203,6 +254,7 @@ function parseBuiltin(raw: unknown): BuiltinConfig {
   const o = raw as Record<string, unknown>;
   const out: BuiltinConfig = {
     enabled: o.enabled === true,
+    icon: cleanIcon(o.icon),
     apiUrl: cleanStr(o.apiUrl),
     token: cleanStr(o.token),
     username: cleanStr(o.username),
@@ -242,6 +294,7 @@ function parseCustoms(raw: unknown): CustomIntegration[] {
       name: typeof o.name === "string" ? o.name.slice(0, 80) : "",
       kind: o.kind === "urlScheme" ? "urlScheme" : "webhook",
       enabled: o.enabled === true,
+      icon: cleanIcon(o.icon),
       method:
         typeof o.method === "string" &&
         (WEBHOOK_METHODS as readonly string[]).includes(o.method.toUpperCase())
@@ -329,7 +382,10 @@ export interface ActiveIntegration {
    *  carry the user's own label in `name`. */
   nameKey: string | null;
   name: string;
+  /** The default icon; `iconOverride` wins when set. */
   icon: IconName;
+  /** Raw stored icon override (library name or `data:` URL), if any. */
+  iconOverride?: string;
   /** The config payload `run_integration` receives for this integration. */
   config: Record<string, unknown>;
 }
@@ -341,7 +397,7 @@ export function activeIntegrations(settings: IntegrationSettings): ActiveIntegra
   for (const key of BUILTIN_KEYS) {
     const cfg = settings.builtins[key];
     if (!builtinReady(key, cfg)) continue;
-    const { enabled: _enabled, ...config } = cfg;
+    const { enabled: _enabled, icon, ...config } = cfg;
     const meta = BUILTIN_META[key];
     out.push({
       id: key,
@@ -349,6 +405,7 @@ export function activeIntegrations(settings: IntegrationSettings): ActiveIntegra
       nameKey: meta.nameKey,
       name: "",
       icon: meta.icon,
+      iconOverride: icon,
       config,
     });
   }
@@ -363,7 +420,8 @@ export function activeIntegrations(settings: IntegrationSettings): ActiveIntegra
       kind: c.kind,
       nameKey: null,
       name: c.name,
-      icon: c.kind === "webhook" ? "link" : "terminal",
+      icon: "send",
+      iconOverride: c.icon,
       config,
     });
   }

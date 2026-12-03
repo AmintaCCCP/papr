@@ -3439,7 +3439,8 @@ enum ClusterOutcome {
 /// long-form digests, streaming live progress over `on_event`:
 ///
 /// Stage 0 (Rust): collect the newest `window_hours` (default 72, clamped
-/// 12..=168) unread *standard* articles, capped at 100. Stage 1 (LLM):
+/// 12..=168) unread *standard* articles, capped at the `dedup_max_candidates`
+/// setting (default 100, clamped 10..=1000). Stage 1 (LLM):
 /// strictly-same-event clustering from titles/leads only. Stage 2 (LLM,
 /// 2 concurrent): per-cluster lossless synthesis, committed per cluster in an
 /// atomic transaction — a cancelled or failed run keeps every cluster already
@@ -3507,7 +3508,12 @@ pub async fn ai_dedup_articles(
                 &conn,
                 &query,
                 window_hours,
-                dedup::MAX_CANDIDATES,
+                dedup::candidate_cap(
+                    db::get_setting(&conn, "dedup_max_candidates")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                ),
             )?;
             (
                 cfg,

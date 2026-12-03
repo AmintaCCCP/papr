@@ -38,6 +38,17 @@
       sentTo: "已发送到 {{name}}",
       fulltextDone: "已提取全文",
       translatedBadge: "已翻译",
+      dedup: "AI 去重",
+      dedupScanning: "正在分析 {{count}} 篇…",
+      dedupMerging: "正在合并 {{done}}/{{total}}…",
+      dedupMerged: "已合并 {{count}} 篇摘要",
+      dedupNoSimilar: "未发现相似文章",
+      dedupFailed: "去重失败",
+      dedupUnsupported: "星标与稍后读视图不支持 AI 去重",
+      dedupRunning: "已有去重任务正在进行",
+      dedupCancelled: "已取消去重",
+      dedupSearchBlocked: "搜索时无法去重，请先清空搜索",
+      dedupDisabled: "桌面端未开启手机端 AI 去重",
     },
     en: {
       unread: "Unread",
@@ -75,6 +86,17 @@
       sentTo: "Sent to {{name}}",
       fulltextDone: "Full text extracted",
       translatedBadge: "Translated",
+      dedup: "AI dedup",
+      dedupScanning: "Analyzing {{count}} articles…",
+      dedupMerging: "Merging {{done}}/{{total}}…",
+      dedupMerged: "Merged {{count}} digests",
+      dedupNoSimilar: "No similar articles found",
+      dedupFailed: "Dedup failed",
+      dedupUnsupported: "AI dedup is unavailable for Starred and Read Later",
+      dedupRunning: "A dedup run is already in progress",
+      dedupCancelled: "Dedup cancelled",
+      dedupSearchBlocked: "Clear the search before running dedup",
+      dedupDisabled: "AI dedup is disabled for the mobile web service",
     },
     ja: {
       unread: "未読",
@@ -112,6 +134,17 @@
       sentTo: "{{name}} に送信しました",
       fulltextDone: "全文を取得しました",
       translatedBadge: "翻訳済み",
+      dedup: "AI 重複整理",
+      dedupScanning: "{{count}} 件を分析中…",
+      dedupMerging: "統合中 {{done}}/{{total}}…",
+      dedupMerged: "{{count}} 件のダイジェストを統合しました",
+      dedupNoSimilar: "類似記事は見つかりませんでした",
+      dedupFailed: "重複整理に失敗しました",
+      dedupUnsupported: "スター付きとあとで読むでは AI 重複整理を利用できません",
+      dedupRunning: "重複整理はすでに実行中です",
+      dedupCancelled: "重複整理をキャンセルしました",
+      dedupSearchBlocked: "検索中は重複整理を実行できません。検索をクリアしてください",
+      dedupDisabled: "モバイル Web の AI 重複整理が無効になっています",
     },
   };
 
@@ -151,6 +184,7 @@
     feeds: [],
     counts: { unread: 0, starred: 0, readLater: 0 },
     integrations: null,
+    dedupEnabled: false,
     translateEngine: "llm",
     translateTargetLang: "zh",
     query: { kind: "unread", value: null, label: "" },
@@ -163,6 +197,7 @@
     showTranslation: false,
     translating: false,
     summarizing: false,
+    dedupRunId: null,
   };
 
   function tr(key, vars) {
@@ -364,6 +399,10 @@
     $("search-input").placeholder = tr("searchPlaceholder");
     $("sheet-title").textContent = tr("shareTitle");
     $("sheet-cancel").textContent = tr("cancel");
+    $("dedup-cancel-btn").textContent = tr("cancel");
+    const dedupBtn = $("dedup-btn");
+    dedupBtn.title = tr("dedup");
+    dedupBtn.setAttribute("aria-label", tr("dedup"));
     for (const [id, key] of [
       ["reader-prev-btn", "prevArticle"],
       ["reader-next-btn", "nextArticle"],
@@ -461,6 +500,15 @@
     $("unread-filter-btn").classList.toggle("is-active", state.unreadOnly);
     $("mark-all-btn").disabled = Boolean(state.search.trim());
     $("mark-all-btn").style.opacity = state.search.trim() ? "0.35" : "";
+    const dedupBtn = $("dedup-btn");
+    // Hidden outright in Starred / Read Later (curation, not dedup fodder).
+    const supported = dedupSupported();
+    dedupBtn.classList.toggle("hidden", !supported);
+    // A search filters the list, so a run would merge articles the user cannot
+    // see — same rule the desktop list uses for "mark all read".
+    const dedupOk = supported && !state.dedupRunId && !state.search.trim();
+    dedupBtn.disabled = !dedupOk;
+    dedupBtn.style.opacity = dedupOk ? "" : "0.35";
 
     const listEl = $("article-list");
     if (state.articles.length === 0 && !state.loadingList) {
@@ -583,6 +631,7 @@
       state.feeds = data.feeds || [];
       state.counts = data.counts || { unread: 0, starred: 0, readLater: 0 };
       state.integrations = data.integrations || null;
+      state.dedupEnabled = Boolean(data.dedupEnabled);
       state.translateEngine = data.translateEngine || "llm";
       state.translateTargetLang = data.translateTargetLang || "zh";
       if (data.language && I18N[data.language]) {
@@ -673,17 +722,43 @@
   const readMutSeq = new Map();
   const starMutSeq = new Map();
 
+  // True while our own history entry (pushed when the reader opens) is on the
+  // stack. Seeded from history.state so a reload with the reader open still
+  // knows to pop it. `closeReader` and `popstate` both clear it exactly once,
+  // so the stack never keeps a dangling entry.
+  let readerHistoryEntry = Boolean(window.history.state && window.history.state.paprReader);
+  // Whether *this* page load pushed that entry. After a reload it did not, so
+  // history.back() would leave the app instead of popping our own entry.
+  let readerEntryPushed = false;
+
   async function openArticle(id) {
     const seq = ++openSeq;
     try {
       const detail = await apiFetch(`/api/articles/${id}`);
       if (seq !== openSeq) return;
+      const wasOpen = $("reader-view").classList.contains("active");
       state.currentArticle = detail;
       state.showTranslation = Boolean(detail.translatedHtml);
       state.translating = false;
       state.summarizing = false;
       $("reader-scroll").scrollTop = 0;
       $("reader-view").classList.add("active");
+      // One history entry per reader *session*: the first open pushes, then
+      // prev/next navigate inside the same entry so system back closes the
+      // reader instead of leaving the app.
+      if (!wasOpen && !readerHistoryEntry) {
+        try {
+          window.history.pushState({ paprReader: detail.id }, "");
+          readerHistoryEntry = true;
+          readerEntryPushed = true;
+        } catch {}
+      } else if (readerHistoryEntry) {
+        // Prev/next reuses the session's entry — point it at the article now
+        // on screen, so a reload reopens this one, not the first opened.
+        try {
+          window.history.replaceState({ paprReader: detail.id }, "");
+        } catch {}
+      }
       renderReader();
 
       if (!detail.isRead) {
@@ -751,7 +826,9 @@
     openArticle(id);
   }
 
-  function closeReader() {
+  // `fromHistory` is set by the popstate handler: the browser already moved
+  // off our entry, so popping again would skip the user back past the list.
+  function closeReader(fromHistory) {
     // Invalidate any article request still in flight: it was fired before the
     // close (e.g. "next" then immediately back), and letting it pass the seq
     // check in openArticle would yank the user from the list back into the
@@ -760,6 +837,42 @@
     openSeq += 1;
     $("reader-view").classList.remove("active");
     state.currentArticle = null;
+    const hadEntry = readerHistoryEntry;
+    const pushed = readerEntryPushed;
+    readerHistoryEntry = false;
+    readerEntryPushed = false;
+    // Pop our own entry so the stack never keeps a dangling one. Skipped when
+    // the browser already popped it (system back), otherwise back would leave
+    // the app. After a reload the entry came from the previous page load, so
+    // there is nothing of ours to pop: clear its marker instead.
+    if (hadEntry && !fromHistory) {
+      try {
+        if (pushed) {
+          window.history.back();
+        } else {
+          window.history.replaceState(null, "", window.location.pathname);
+        }
+      } catch {}
+    }
+  }
+
+  // Bring the reader back after a bfcache restore, a reload, or a tab switch:
+  // re-render, then refresh prev/next. A reload drops `state.currentArticle`
+  // (and the markup starts with the reader off-screen), so `history.state`
+  // names the article to reopen.
+  function restoreReader() {
+    const entryId = window.history.state && window.history.state.paprReader;
+    if (!state.currentArticle) {
+      if (entryId != null) openArticle(entryId);
+      return;
+    }
+    $("reader-view").classList.add("active");
+    // Only after a real reload is the article markup missing. A tab switch or
+    // bfcache restore keeps the DOM, and re-rendering would drop the scroll
+    // position the user was reading at.
+    if (!$("reader-article").innerHTML) renderReader();
+    updateReaderNav();
+    if (!state.articles.length) loadArticles(true, true).then(updateReaderNav);
   }
 
   function openDrawer() {
@@ -863,6 +976,194 @@
     }
   }
 
+  // ── AI dedup ──────────────────────────────────────────────────────────
+  // Same rule as desktop: Starred / Read Later are curation, not dedup fodder.
+  function dedupSupported() {
+    // Off unless the desktop owner enabled LAN dedup — the token alone must
+    // not authorise exporting article text to an AI provider.
+    return (
+      state.dedupEnabled &&
+      state.query.kind !== "starred" &&
+      state.query.kind !== "readLater"
+    );
+  }
+
+  let dedupPollTimer = null;
+  // Survives a reload: the server keeps the single-flight lock across one, so
+  // without this the bar would vanish and the button look idle while the run
+  // is still going.
+  const DEDUP_RUN_KEY = "paprDedupRunId";
+
+  // Server error codes are stable ids; translate the known ones and fall back
+  // to a generic line, so a zh/ja user never sees raw internal prose.
+  function dedupErrorText(code) {
+    if (code === "dedupUnsupportedScope") return tr("dedupUnsupported");
+    if (code === "dedupAlreadyRunning") return tr("dedupRunning");
+    if (code === "dedupDisabledOnLan") return tr("dedupDisabled");
+    return tr("dedupFailed");
+  }
+
+  function setDedupBar(text) {
+    const bar = $("dedup-bar");
+    if (!text) {
+      bar.classList.add("hidden");
+    } else {
+      $("dedup-status").textContent = text;
+      bar.classList.remove("hidden");
+    }
+    const supported = dedupSupported();
+    $("dedup-btn").classList.toggle("hidden", !supported);
+    const ok = supported && !state.dedupRunId && !state.search.trim();
+    $("dedup-btn").disabled = !ok;
+    $("dedup-btn").style.opacity = ok ? "" : "0.35";
+  }
+
+  // Drop the run *without* forgetting it. Used when the reader/list is closed
+  // but the server may still be working: the poll timer stops, yet the run id
+  // survives so reopening the app can resume the progress bar.
+  function pauseDedupPolling() {
+    if (dedupPollTimer) {
+      clearTimeout(dedupPollTimer);
+      dedupPollTimer = null;
+    }
+  }
+
+  function stopDedupPolling() {
+    pauseDedupPolling();
+    state.dedupRunId = null;
+    try {
+      sessionStorage.removeItem(DEDUP_RUN_KEY);
+    } catch {}
+  }
+
+  function renderDedupStatus(s) {
+    if (s.phase === "scanning") {
+      setDedupBar(tr("dedupScanning", { count: s.candidateCount || 0 }));
+    } else if (s.phase === "merging") {
+      setDedupBar(
+        tr("dedupMerging", {
+          done: s.doneClusters || 0,
+          total: s.clusterCount || 0,
+        })
+      );
+    }
+  }
+
+  async function pollDedup(runId) {
+    if (state.dedupRunId !== runId) return;
+    let s;
+    try {
+      s = await apiFetch(`/api/dedup/status?runId=${encodeURIComponent(runId)}`);
+    } catch (e) {
+      // A 404 "unknown runId" is terminal: the job is gone (app restarted, or a
+      // newer run replaced it). Any other failure is transient — the server
+      // keeps running and holds the single-flight lock, so keep the id and
+      // retry instead of stranding the user with a re-enabled button that only
+      // answers 409.
+      if (/unknown runId/i.test(e.message)) {
+        stopDedupPolling();
+        setDedupBar(null);
+      } else {
+        dedupPollTimer = setTimeout(() => pollDedup(runId), 2000);
+      }
+      return;
+    }
+    if (state.dedupRunId !== runId) return;
+    renderDedupStatus(s);
+    if (s.phase === "scanning" || s.phase === "merging") {
+      dedupPollTimer = setTimeout(() => pollDedup(runId), 1200);
+      return;
+    }
+    stopDedupPolling();
+    setDedupBar(null);
+    if (s.phase === "done") {
+      const merged = s.mergedClusters || 0;
+      // Clusters found but every merge failed: reporting "no similar articles"
+      // would hide a synthesis failure.
+      if (merged === 0 && (s.failedCount || 0) > 0) {
+        showToast(tr("dedupFailed"));
+      } else {
+        showToast(
+          merged > 0
+            ? tr("dedupMerged", { count: merged })
+            : tr("dedupNoSimilar")
+        );
+      }
+      await loadBootstrap(true);
+      await loadArticles(true, true);
+    } else if (s.phase === "error") {
+      showToast(dedupErrorText(s.errorCode));
+    } else if (s.phase === "cancelled") {
+      showToast(tr("dedupCancelled"));
+      // Clusters committed before the cancel are already in the database.
+      if ((s.mergedClusters || 0) > 0) {
+        await loadBootstrap(true);
+        await loadArticles(true, true);
+      }
+    }
+  }
+
+  async function startDedup() {
+    if (!dedupSupported()) {
+      showToast(tr("dedupUnsupported"));
+      return;
+    }
+    if (state.search.trim()) {
+      // A run ignores the search filter and would merge articles not on screen.
+      showToast(tr("dedupSearchBlocked"));
+      return;
+    }
+    if (state.dedupRunId) return;
+    const btn = $("dedup-btn");
+    btn.classList.add("spinning");
+    try {
+      const res = await apiFetch("/api/dedup/start", {
+        method: "POST",
+        body: JSON.stringify({
+          kind: state.query.kind,
+          value: state.query.value,
+          // Tapping the dedup button is the user's consent to send article
+          // text to the configured AI provider for this run.
+          consent: true,
+        }),
+      });
+      if (!res || !res.runId) throw new Error(tr("dedupFailed"));
+      state.dedupRunId = res.runId;
+      try {
+        sessionStorage.setItem(DEDUP_RUN_KEY, res.runId);
+      } catch {}
+      setDedupBar(tr("dedupScanning", { count: 0 }));
+      pollDedup(res.runId);
+    } catch (e) {
+      // The server's coded errors are stable ids, not prose — show the
+      // localised line instead of the raw code.
+      showToast(
+        /dedupAlreadyRunning/.test(e.message)
+          ? tr("dedupRunning")
+          : /dedupUnsupportedScope/.test(e.message)
+            ? tr("dedupUnsupported")
+            : /dedupDisabledOnLan|aiConsentRequired/.test(e.message)
+              ? tr("dedupDisabled")
+              : e.message
+      );
+    } finally {
+      btn.classList.remove("spinning");
+    }
+  }
+
+  async function cancelDedup() {
+    const runId = state.dedupRunId;
+    if (!runId) return;
+    try {
+      await apiFetch("/api/dedup/cancel", {
+        method: "POST",
+        body: JSON.stringify({ runId }),
+      });
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
   function bindEvents() {
     $("menu-btn").addEventListener("click", openDrawer);
     $("title-cat-btn").addEventListener("click", openDrawer);
@@ -893,6 +1194,8 @@
     });
 
     $("sync-btn").addEventListener("click", () => syncNow(false));
+    $("dedup-btn").addEventListener("click", startDedup);
+    $("dedup-cancel-btn").addEventListener("click", cancelDedup);
 
     let searchTimer = null;
     $("search-input").addEventListener("input", (e) => {
@@ -901,10 +1204,54 @@
       searchTimer = setTimeout(() => loadArticles(true), 250);
     });
 
-    $("back-btn").addEventListener("click", closeReader);
+    $("back-btn").addEventListener("click", () => closeReader(false));
 
     $("reader-prev-btn").addEventListener("click", () => goAdjacentArticle(-1));
     $("reader-next-btn").addEventListener("click", () => goAdjacentArticle(1));
+
+    // ── Reader survives leaving the PWA ──
+    // Article links open in a new tab (see the delegated click handler below),
+    // so the reader normally stays mounted. When the page *does* come back
+    // (bfcache restore, reload, or a tab switch), restore the reader and
+    // refresh the prev/next enabled state instead of leaving the bar dead.
+    window.addEventListener("pageshow", (e) => {
+      if (e.persisted) restoreReader();
+    });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") restoreReader();
+    });
+
+    // System/Android back: close the reader rather than leaving the app. The
+    // entry is ours only when state.paprReader is set; anything else is the
+    // user navigating back out of the app.
+    window.addEventListener("popstate", (e) => {
+      const inEntry = Boolean(e.state && e.state.paprReader);
+      const wasOurs = readerHistoryEntry;
+      readerHistoryEntry = inEntry;
+      // Back/forward onto our entry (e.g. forward after closing) reopens the
+      // reader; leaving it closes the reader instead of the app.
+      if (inEntry) restoreReader();
+      // Close whenever our entry was left, not only when the view is already
+      // showing: a restore fired above is still awaiting its article fetch, and
+      // that fetch would otherwise pass the openSeq check and reopen the
+      // reader after the user backed out of it.
+      else if (wasOurs) closeReader(true);
+    });
+
+    // Never navigate the PWA away on an article link: http(s) links open in a
+    // new tab, so the reader (and its navigation state) is never unloaded.
+    // Setting the anchor's own target/rel rather than calling window.open()
+    // avoids the popup blocker and the "noopener always returns null" trap
+    // (which would make a fallback open a second tab). In-app papr:// links
+    // keep their default behaviour.
+    $("reader-article").addEventListener("click", (e) => {
+      const a = e.target.closest && e.target.closest("a[href]");
+      if (!a) return;
+      const href = a.getAttribute("href") || "";
+      if (!/^https?:\/\//i.test(href)) return;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+    });
 
     // Horizontal swipe in the reading area mirrors the side shortcuts:
     // swipe right → previous, swipe left → next. Only a decisive horizontal
@@ -1101,6 +1448,20 @@
 
   async function init() {
     const urlParams = new URLSearchParams(window.location.search);
+    // Stable link (`/#token=...`): lets an installed PWA authenticate
+    // permanently, then strips the credential from the address bar so it never
+    // sits in history or gets shared by a copy of the URL. The token rides in
+    // the fragment because that is never sent to the server, and the `?token=`
+    // form of older links is still accepted.
+    const hashParams = new URLSearchParams(
+      window.location.hash.replace(/^#/, ""),
+    );
+    const urlToken = hashParams.get("token") || urlParams.get("token");
+    let hadToken = false;
+    if (urlToken && urlToken.trim()) {
+      setToken(urlToken.trim());
+      hadToken = true;
+    }
     const pairCode = urlParams.get("pair");
     if (pairCode && pairCode.trim()) {
       try {
@@ -1115,6 +1476,16 @@
         }
       } catch {}
       window.history.replaceState(null, "", window.location.pathname);
+    } else if (hadToken) {
+      window.history.replaceState(null, "", window.location.pathname);
+      await fetch("/api/auth", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${getToken()}`,
+        },
+        body: "{}",
+      }).catch(() => {});
     } else if (getToken()) {
       // Refresh HttpOnly cookie for <img> requests on session restore
       await fetch("/api/auth", {
@@ -1132,6 +1503,17 @@
     bindEvents();
     await loadBootstrap(false);
     await loadArticles(true);
+    // A reload while reading leaves history.state naming the article; reopen
+    // it now that the list (and the API token) are ready.
+    restoreReader();
+    // Same for a dedup run started before the reload: pick the poll back up.
+    try {
+      const runId = sessionStorage.getItem(DEDUP_RUN_KEY);
+      if (runId) {
+        state.dedupRunId = runId;
+        pollDedup(runId);
+      }
+    } catch {}
   }
 
   init();

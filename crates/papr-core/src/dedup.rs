@@ -31,9 +31,25 @@ use url::Url;
 /// MVP dedup time window: only articles published within the last 72 hours are
 /// candidates (the command clamps `window_hours` into `12..=168`).
 pub const DEFAULT_WINDOW_HOURS: i64 = 72;
-/// Single-run candidate cap: never feed more than the 100 newest unread
-/// articles into Stage 1.
+/// Default single-run candidate cap: never feed more than the 100 newest
+/// unread articles into Stage 1. Users may override it with the
+/// `dedup_max_candidates` setting, clamped into
+/// [`MIN_CANDIDATES`] ..= [`MAX_CANDIDATES_LIMIT`].
 pub const MAX_CANDIDATES: i64 = 100;
+/// Lowest accepted `dedup_max_candidates` value.
+pub const MIN_CANDIDATES: i64 = 10;
+/// Highest accepted `dedup_max_candidates` value.
+pub const MAX_CANDIDATES_LIMIT: i64 = 1000;
+
+/// Resolve the configured candidate cap. `raw` is the stored
+/// `dedup_max_candidates` setting; absent or unparsable values fall back to
+/// [`MAX_CANDIDATES`], and everything is clamped into
+/// `MIN_CANDIDATES..=MAX_CANDIDATES_LIMIT`.
+pub fn candidate_cap(raw: Option<&str>) -> i64 {
+    raw.and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(MAX_CANDIDATES)
+        .clamp(MIN_CANDIDATES, MAX_CANDIDATES_LIMIT)
+}
 /// A cluster may fold at most 8 articles; bigger groups are truncated (and
 /// anything left with fewer than 2 is dropped outright).
 pub const MAX_CLUSTER_SIZE: usize = 8;
@@ -1819,6 +1835,16 @@ mod tests {
         assert!(merged.body_text.contains("Gemini 3"));
         // No images in these sources → no figure markup at all.
         assert!(!merged.html.contains("<figure"));
+    }
+
+    #[test]
+    fn candidate_cap_defaults_and_clamps() {
+        assert_eq!(candidate_cap(None), MAX_CANDIDATES);
+        assert_eq!(candidate_cap(Some("")), MAX_CANDIDATES);
+        assert_eq!(candidate_cap(Some("abc")), MAX_CANDIDATES);
+        assert_eq!(candidate_cap(Some("250")), 250);
+        assert_eq!(candidate_cap(Some("3")), MIN_CANDIDATES);
+        assert_eq!(candidate_cap(Some("99999")), MAX_CANDIDATES_LIMIT);
     }
 
     #[tokio::test]

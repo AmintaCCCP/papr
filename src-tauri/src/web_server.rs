@@ -22,8 +22,8 @@ use crate::commands::{
 use crate::error::{AppError, AppResult};
 use crate::integrations::{run_integration_with_state, IntegrationConfig};
 use crate::models::ArticleQuery;
-use crate::state::AppState;
-use crate::{ai, db, sanitize, translate};
+use crate::state::{AppState, DedupWebJob, DedupWebPhase};
+use crate::{ai, db, dedup, sanitize, translate};
 use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -39,6 +39,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(not(unix))]
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::TcpListener;
@@ -684,6 +685,9 @@ fn text_resp(status: StatusCode, content_type: &str, body: impl Into<Bytes>) -> 
         .status(status)
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CACHE_CONTROL, "no-cache")
+        // The page is served over plain HTTP on a LAN; keep the full URL (which
+        // older `?token=` stable links still carry) out of any Referer header.
+        .header("Referrer-Policy", "no-referrer")
         .body(Full::new(body.into()))
         .unwrap()
 }
@@ -802,6 +806,491 @@ fn sniff_image_mime(bytes: &[u8], url: &str) -> &'static str {
             "application/octet-stream"
         }
     }
+}
+
+// ─────────────────────────── AI dedup over the LAN ───────────────────────────
+
+/// Map the mobile `articleParams` shape to an `ArticleQuery` — the same filter
+/// the article list uses, so "dedup this view" means the view on screen.
+fn dedup_query(kind: Option<&str>, value: Option<i64>) -> ArticleQuery {
+    build_article_query(kind, value)
+}
+
+/// `dedupAlreadyRunning` → 409 (a run is in flight); everything else is a
+/// bad request.
+fn dedup_err_resp(err: AppError) -> Resp {
+    let status = match err.code_str() {
+        "dedupAlreadyRunning" => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    json_resp(status, &json!({ "error": err.to_string(), "code": err.code_str() }))
+}
+
+fn dedup_scope_kind(query: &ArticleQuery) -> (&'static str, Option<i64>) {
+    match query {
+        ArticleQuery::All => ("all", None),
+        ArticleQuery::Unread => ("unread", None),
+        ArticleQuery::Feed(id) => ("feed", Some(*id)),
+        ArticleQuery::Folder(id) => ("folder", Some(*id)),
+        ArticleQuery::Tag(id) => ("tag", Some(*id)),
+        ArticleQuery::Starred => ("starred", None),
+        ArticleQuery::ReadLater => ("readLater", None),
+    }
+}
+
+/// Releases the single-flight dedup lock on drop — whether the spawned run
+/// returns, errors, is cancelled, or panics. Same contract as the desktop
+/// command's guard.
+struct DedupWebGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DedupWebGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Patch the tracked job if it is still the same run (a superseded run must
+/// never overwrite a newer one's progress).
+fn dedup_patch_job(state: &AppState, run_id: &str, f: impl FnOnce(&mut DedupWebJob)) {
+    let mut guard = state.dedup_web_job.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(job) = guard.as_mut() {
+        if job.run_id == run_id {
+            f(job);
+        }
+    }
+}
+
+/// Start a dedup run and return its id. Returns as soon as the job is
+/// registered — the pipeline runs on a spawned task.
+async fn dedup_start(
+    app: &AppHandle,
+    kind: Option<&str>,
+    value: Option<i64>,
+    consent: bool,
+) -> AppResult<String> {
+    // The LAN surface exports full article text to the configured LLM provider,
+    // so a run requires an explicit per-run consent flag from the client (the
+    // mobile UI sets it when the user taps the dedup button). A missing flag is
+    // a silent export, not a default.
+    if !consent {
+        return Err(AppError::code("aiConsentRequired"));
+    }
+    let state = app.state::<AppState>();
+    let query = dedup_query(kind, value);
+    // The consent flag above is only what the *client* claims. The LAN token is
+    // long-lived and may sit in a phone's home-screen shortcut, so a stolen or
+    // shared token must not be enough to export article text: the desktop owner
+    // has to switch this on first (Settings → Mobile Web → "Allow AI dedup").
+    // Off by default — the safe default is no export.
+    {
+        let conn = state.read().await;
+        let allowed = db::get_setting(&conn, "lan_dedup_enabled")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1");
+        if !allowed {
+            return Err(AppError::code("dedupDisabledOnLan"));
+        }
+    }
+    // Saved / read-later views are user curation, never dedup fodder (same
+    // rule as the desktop command).
+    if matches!(query, ArticleQuery::Starred | ArticleQuery::ReadLater) {
+        // Same stable code as the desktop command, so both frontends localise it.
+        return Err(AppError::code("dedupUnsupportedScope"));
+    }
+    // Single-flight, shared with the desktop command: whichever surface starts
+    // a run first wins and the other gets a 409.
+    if state
+        .dedup_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(AppError::code("dedupAlreadyRunning"));
+    }
+    let run_id = random_code(24);
+    let cancel = Arc::new(papr_core::ai::CancelSignal::new());
+    {
+        let mut job = state.dedup_web_job.lock().unwrap_or_else(|e| e.into_inner());
+        *job = Some(DedupWebJob {
+            run_id: run_id.clone(),
+            cancel: Arc::clone(&cancel),
+            phase: DedupWebPhase::Scanning,
+            candidate_count: 0,
+            cluster_count: 0,
+            done_clusters: 0,
+            merged_clusters: 0,
+            merged_source_count: 0,
+            failed_count: 0,
+            first_merged_article_id: None,
+            error_code: None,
+        });
+    }
+
+    let app_task = app.clone();
+    let run_id_task = run_id.clone();
+    let guard = DedupWebGuard(Arc::clone(&state.dedup_running));
+    tauri::async_runtime::spawn(async move {
+        let _guard = guard; // releases the lock when this task ends, however it ends
+        let result = dedup_run_web(app_task.clone(), run_id_task.clone(), query, cancel.clone()).await;
+        let state = app_task.state::<AppState>();
+        match result {
+            Ok(()) => {}
+            Err(e) => {
+                // A cancellation that surfaces as an error reads as cancelled,
+                // not failed — the user pressed the button.
+                let cancelled = cancel.is_cancelled();
+                dedup_patch_job(&state, &run_id_task, |job| {
+                    job.phase = if cancelled {
+                        DedupWebPhase::Cancelled
+                    } else {
+                        DedupWebPhase::Error
+                    };
+                    if !cancelled {
+                        job.error_code = Some(e.code_str().to_string());
+                    }
+                });
+            }
+        }
+        // Dropping `_guard` releases the single-flight lock.
+    });
+    Ok(run_id)
+}
+
+fn dedup_status(app: &AppHandle, run_id: &str) -> Option<Value> {
+    let state = app.state::<AppState>();
+    let job = state.dedup_web_job.lock().unwrap_or_else(|e| e.into_inner());
+    let job = job.as_ref().filter(|j| j.run_id == run_id)?;
+    Some(json!({
+        "phase": job.phase.as_str(),
+        "candidateCount": job.candidate_count,
+        "clusterCount": job.cluster_count,
+        "doneClusters": job.done_clusters,
+        "mergedClusters": job.merged_clusters,
+        "mergedSourceCount": job.merged_source_count,
+        "failedCount": job.failed_count,
+        "firstMergedArticleId": job.first_merged_article_id,
+        "errorCode": job.error_code,
+    }))
+}
+
+/// The run body. Mirrors `commands::ai_dedup_articles` step for step — same
+/// window, cap, prompts, commit helpers and terminal statuses; only the
+/// progress sink differs (the job record instead of a `Channel`).
+async fn dedup_run_web(
+    app: AppHandle,
+    run_id: String,
+    query: ArticleQuery,
+    cancel: Arc<papr_core::ai::CancelSignal>,
+) -> AppResult<()> {
+    let state = app.state::<AppState>();
+    let window_hours = dedup::DEFAULT_WINDOW_HOURS;
+
+    let (cfg, target_lang, references_heading, virtual_feed_title, candidates) = {
+        let conn = state.read().await;
+        let cfg = Arc::new(load_ai_config(&conn)?);
+        let ui_language = db::get_setting(&conn, "language")
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let target_lang = dedup::resolve_target_language(
+            db::get_setting(&conn, "list_translate_mode")
+                .ok()
+                .flatten()
+                .as_deref(),
+            db::get_setting(&conn, "translate_target_lang")
+                .ok()
+                .flatten()
+                .as_deref(),
+            ui_language.as_deref(),
+        );
+        let (references_heading, virtual_feed_title) = match ui_language.as_deref() {
+            Some("zh") => ("引用原文", "AI 合并"),
+            Some("ja") => ("引用元の記事", "AI 統合"),
+            _ => ("Sources", "AI Merged"),
+        };
+        // Same cap setting the desktop path reads, so both agree.
+        let candidates = db::list_dedup_candidates(
+            &conn,
+            &query,
+            window_hours,
+            dedup::candidate_cap(
+                db::get_setting(&conn, "dedup_max_candidates")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+            ),
+        )?;
+        (
+            cfg,
+            target_lang,
+            references_heading,
+            virtual_feed_title,
+            candidates,
+        )
+    };
+    let candidate_count = candidates.len();
+    dedup_patch_job(&state, &run_id, |job| job.candidate_count = candidate_count);
+    if candidate_count < 2 {
+        // Nothing to compare — zero tokens spent, zero writes.
+        dedup_patch_job(&state, &run_id, |job| job.phase = DedupWebPhase::Done);
+        return Ok(());
+    }
+
+    let (scope_kind, scope_id) = dedup_scope_kind(&query);
+    {
+        let conn = state.db.lock().await;
+        db::create_dedup_run(
+            &conn,
+            &run_id,
+            scope_kind,
+            scope_id,
+            window_hours,
+            candidate_count,
+        )?;
+    }
+
+    // Stage 1: clustering. A request failure must leave a terminal run status
+    // behind — nothing else would move the `running` row out of that state.
+    //
+    // Prompt-injection defence lives in `dedup`: `build_stage1_user_prompt`
+    // serialises titles/leads as a JSON array of inert strings (control chars
+    // stripped, lengths capped), `STAGE1_SYSTEM_PROMPT` rule 6 declares that
+    // data untrusted, and `parse_and_validate_clusters` drops every id not in
+    // the candidate set — so feed text can steer wording, never the merge set.
+    let http = state.http();
+    let stage1 = match ai::complete_chat_cancellable(
+        &http,
+        &cfg,
+        dedup::STAGE1_SYSTEM_PROMPT,
+        &dedup::build_stage1_user_prompt(&candidates),
+        ai::DEDUP_CLUSTER_MAX_TOKENS,
+        Some(cancel.as_ref()),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            {
+                let conn = state.db.lock().await;
+                let _ = db::finish_dedup_run(&conn, &run_id, "failed", 0, 0);
+            }
+            return Err(e);
+        }
+    };
+    let stage1_cancelled = cancel.is_cancelled();
+    if stage1_cancelled || !stage1.completed {
+        let status = if stage1_cancelled { "cancelled" } else { "failed" };
+        {
+            let conn = state.db.lock().await;
+            let _ = db::finish_dedup_run(&conn, &run_id, status, 0, 0);
+        }
+        dedup_patch_job(&state, &run_id, |job| {
+            job.phase = if stage1_cancelled {
+                DedupWebPhase::Cancelled
+            } else {
+                DedupWebPhase::Error
+            };
+            if !stage1_cancelled {
+                job.failed_count = 1;
+                // No message: the SPA localises the failure itself.
+            }
+        });
+        return Ok(());
+    }
+    let valid_ids: std::collections::HashSet<i64> = candidates.iter().map(|c| c.id).collect();
+    let clusters = match dedup::parse_and_validate_clusters(&stage1.text, &valid_ids) {
+        Ok(clusters) => clusters,
+        Err(e) => {
+            {
+                let conn = state.db.lock().await;
+                let _ = db::finish_dedup_run(&conn, &run_id, "failed", 0, 0);
+            }
+            return Err(e);
+        }
+    };
+    let total = clusters.len();
+    dedup_patch_job(&state, &run_id, |job| {
+        job.cluster_count = total;
+        job.phase = DedupWebPhase::Merging;
+    });
+    if total == 0 {
+        {
+            let conn = state.db.lock().await;
+            db::finish_dedup_run(&conn, &run_id, "completed", 0, 0)?;
+        }
+        dedup_patch_job(&state, &run_id, |job| job.phase = DedupWebPhase::Done);
+        return Ok(());
+    }
+
+    // Stage 2: concurrent per-cluster synthesis + atomic commits. `State` is
+    // not `'static`, so tasks reach the writer lock through
+    // `app.state::<AppState>()` instead.
+    let sem = Arc::new(tokio::sync::Semaphore::new(dedup::STAGE2_CONCURRENCY));
+    let mut tasks = tokio::task::JoinSet::new();
+    for (idx, cluster) in clusters.into_iter().enumerate() {
+        let index = idx + 1; // 1-based: `{{current}}/{{total}}` in the UI.
+        let app_task = app.clone();
+        let http_task = http.clone();
+        let cfg_task = Arc::clone(&cfg);
+        let cancel_task = Arc::clone(&cancel);
+        let sem_task = Arc::clone(&sem);
+        let run_id_task = run_id.clone();
+        let query_task = query.clone();
+        let heading_task = references_heading;
+        let lang_task = target_lang;
+        let feed_title_task = virtual_feed_title;
+        let sources_task: Vec<db::DedupCandidateRow> = cluster
+            .article_ids
+            .iter()
+            .filter_map(|id| candidates.iter().find(|c| c.id == *id))
+            .cloned()
+            .collect();
+        tasks.spawn(async move {
+            let result: AppResult<Option<i64>> = async {
+                let _permit = sem_task
+                    .acquire_owned()
+                    .await
+                    .map_err(|e| AppError::other(e.to_string()))?;
+                if cancel_task.is_cancelled() {
+                    return Ok(None);
+                }
+                let images = dedup::extract_cluster_images(&sources_task);
+                let outcome = ai::complete_chat_cancellable(
+                    &http_task,
+                    &cfg_task,
+                    &dedup::build_stage2_system_prompt(lang_task),
+                    &dedup::build_stage2_user_prompt(&cluster, &sources_task, &images),
+                    ai::DEDUP_MERGE_MAX_TOKENS,
+                    Some(cancel_task.as_ref()),
+                )
+                .await?;
+                // Cancellation skips the cluster outright; an un-cancelled but
+                // truncated stream is a failed cluster, never a silent skip.
+                if cancel_task.is_cancelled() {
+                    return Ok(None);
+                }
+                if !outcome.completed {
+                    return Err(AppError::code("aiDedupIncomplete"));
+                }
+                let Some(merged) = dedup::assemble_merged_html(
+                    &outcome.text,
+                    &cluster,
+                    &sources_task,
+                    &images,
+                    heading_task,
+                ) else {
+                    return Ok(None);
+                };
+                // Commit atomically; the writer lock is held only for this.
+                // The queue wait above can outlast the user's cancel, so
+                // re-check it under the lock.
+                let state_task = app_task.state::<AppState>();
+                let conn = state_task.db.lock().await;
+                if cancel_task.is_cancelled() {
+                    return Ok(None);
+                }
+                let merged_article_id = db::commit_dedup_cluster(
+                    &conn,
+                    &db::CommitDedupCluster {
+                        run_id: run_id_task.clone(),
+                        cluster_index: index,
+                        query: query_task,
+                        title: merged.title.clone(),
+                        reason: cluster.reason.clone(),
+                        published_at: merged.published_at.clone(),
+                        content_html: merged.html.clone(),
+                        summary: None,
+                        body_text: merged.body_text.clone(),
+                        image_url: merged.cover_image_url.clone(),
+                        virtual_feed_title: feed_title_task.to_string(),
+                        sources: sources_task.clone(),
+                    },
+                )?;
+                drop(conn);
+                Ok(Some(merged_article_id))
+            }
+            .await;
+            let state_task = app_task.state::<AppState>();
+            match result {
+                Ok(Some(merged_article_id)) => {
+                    // The new digest exists: refresh the desktop list and the
+                    // unread surfaces so it streams into view.
+                    let _ = app_task.emit("feeds-updated", 0);
+                    crate::notify::update_badge(&app_task).await;
+                    crate::tray::refresh(&app_task).await;
+                    dedup_patch_job(&state_task, &run_id_task, |job| {
+                        job.done_clusters += 1;
+                        job.merged_clusters += 1;
+                        job.merged_source_count += sources_task.len();
+                        if job.first_merged_article_id.is_none() {
+                            job.first_merged_article_id = Some(merged_article_id);
+                        }
+                    });
+                }
+                Ok(None) => {
+                    dedup_patch_job(&state_task, &run_id_task, |job| job.done_clusters += 1);
+                }
+                Err(e) => {
+                    // A cancellation that landed mid-error, or a commit-time
+                    // guard (run undone / source read), is a skip — nothing
+                    // merged, originals stay unread. Everything else is a
+                    // reported failure; one bad cluster never stops the rest.
+                    let skipped = cancel_task.is_cancelled()
+                        || matches!(
+                            e,
+                            AppError::Coded("dedupRunNotRunning" | "dedupSourceNotUnread")
+                        );
+                    dedup_patch_job(&state_task, &run_id_task, |job| {
+                        job.done_clusters += 1;
+                        if !skipped {
+                            job.failed_count += 1;
+                        }
+                    });
+                }
+            }
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        // A panicked task is a failed cluster like any other — same rule as
+        // the desktop pipeline, which counts `Err(_)` as failed.
+        if joined.is_err() {
+            dedup_patch_job(&state, &run_id, |job| {
+                job.done_clusters += 1;
+                job.failed_count += 1;
+            });
+        }
+    }
+
+    let cancelled = cancel.is_cancelled();
+    let (done, sources) = {
+        let job = state.dedup_web_job.lock().unwrap_or_else(|e| e.into_inner());
+        job.as_ref()
+            .filter(|j| j.run_id == run_id)
+            .map(|j| (j.merged_clusters, j.merged_source_count))
+            .unwrap_or((0, 0))
+    };
+    {
+        let conn = state.db.lock().await;
+        // Best-effort: the job phase below must still land even if this write
+        // fails, and an undo still works on a run stuck in `running`.
+        let _ = db::finish_dedup_run(
+            &conn,
+            &run_id,
+            if cancelled { "cancelled" } else { "completed" },
+            done,
+            sources,
+        );
+    }
+    dedup_patch_job(&state, &run_id, |job| {
+        job.phase = if cancelled {
+            DedupWebPhase::Cancelled
+        } else {
+            DedupWebPhase::Done
+        };
+    });
+    // Let an open desktop webview re-read the list too.
+    let _ = app.emit("mobile-sync", ());
+    Ok(())
 }
 
 async fn handle_request(
@@ -982,6 +1471,71 @@ async fn handle_request(
                         .unwrap()
                 }
                 Err(_) => text_resp(StatusCode::BAD_GATEWAY, "text/plain", "Image fetch failed"),
+            }
+        }
+
+        // ── AI dedup (LAN): start / status / cancel ──
+        (Method::POST, "/api/dedup/start") => {
+            #[derive(Deserialize)]
+            struct Body {
+                kind: Option<String>,
+                value: Option<i64>,
+                #[serde(default)]
+                consent: bool,
+            }
+            match read_json_body::<Body>(req).await {
+                Ok(b) => match dedup_start(&app, b.kind.as_deref(), b.value, b.consent).await {
+                    Ok(run_id) => json_resp(StatusCode::OK, &json!({ "runId": run_id })),
+                    Err(e) => dedup_err_resp(e),
+                },
+                Err(e) => err_resp(e),
+            }
+        }
+        (Method::GET, "/api/dedup/status") => {
+            let Some(run_id) = params.get("runId").filter(|s| !s.is_empty()) else {
+                return Ok(json_resp(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "error": "missing runId" }),
+                ));
+            };
+            match dedup_status(&app, run_id) {
+                Some(v) => json_resp(StatusCode::OK, &v),
+                None => json_resp(
+                    StatusCode::NOT_FOUND,
+                    &json!({ "error": "unknown runId" }),
+                ),
+            }
+        }
+        (Method::POST, "/api/dedup/cancel") => {
+            #[derive(Deserialize)]
+            struct Body {
+                #[serde(rename = "runId")]
+                run_id: String,
+            }
+            match read_json_body::<Body>(req).await {
+                Ok(b) => {
+                    let state = app.state::<AppState>();
+                    let cancel = {
+                        let job = state
+                            .dedup_web_job
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        job.as_ref()
+                            .filter(|j| j.run_id == b.run_id)
+                            .map(|j| Arc::clone(&j.cancel))
+                    };
+                    match cancel {
+                        Some(sig) => {
+                            sig.cancel();
+                            json_resp(StatusCode::OK, &json!({ "ok": true }))
+                        }
+                        None => json_resp(
+                            StatusCode::NOT_FOUND,
+                            &json!({ "error": "unknown runId" }),
+                        ),
+                    }
+                }
+                Err(e) => err_resp(e),
             }
         }
 
@@ -1316,6 +1870,11 @@ async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
         "translateEngine": translate_engine,
         "translateTargetLang": translate_target_lang,
         "integrations": integrations,
+        // The SPA hides the dedup button unless the desktop owner opted in.
+        "dedupEnabled": db::get_setting(&conn, "lan_dedup_enabled")
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1"),
     }))
 }
 
@@ -1493,5 +2052,57 @@ mod tests {
         let ips = detect_lan_ips();
         println!("detected LAN IPs: {:?}", ips);
         assert!(!ips.is_empty());
+    }
+
+    #[test]
+    fn dedup_query_mirrors_article_params() {
+        assert!(matches!(dedup_query(None, None), ArticleQuery::Unread));
+        assert!(matches!(dedup_query(Some("all"), None), ArticleQuery::All));
+        assert!(matches!(
+            dedup_query(Some("folder"), Some(7)),
+            ArticleQuery::Folder(7)
+        ));
+        assert!(matches!(
+            dedup_query(Some("feed"), Some(3)),
+            ArticleQuery::Feed(3)
+        ));
+        assert!(matches!(
+            dedup_query(Some("tag"), Some(9)),
+            ArticleQuery::Tag(9)
+        ));
+        assert!(matches!(
+            dedup_query(Some("starred"), None),
+            ArticleQuery::Starred
+        ));
+        assert!(matches!(
+            dedup_query(Some("readLater"), None),
+            ArticleQuery::ReadLater
+        ));
+        // The cap setting is shared with the desktop path.
+        assert_eq!(dedup::candidate_cap(None), 100);
+        assert_eq!(dedup::candidate_cap(Some("5")), 10);
+        assert_eq!(dedup::candidate_cap(Some("9999")), 1000);
+    }
+
+    #[test]
+    fn dedup_scope_rejection_is_a_coded_400() {
+        // Same stable code as the desktop command (not English prose), so both
+        // frontends localise it; only "already running" is a 409.
+        let err = AppError::code("dedupUnsupportedScope");
+        assert_eq!(err.code_str(), "dedupUnsupportedScope");
+        assert_eq!(
+            dedup_err_resp(err).status(),
+            StatusCode::BAD_REQUEST,
+            "unsupported scope is a bad request, not a conflict"
+        );
+    }
+
+    #[test]
+    fn lan_dedup_requires_the_desktop_opt_in() {
+        // The token holder's consent flag is not enough on its own: without the
+        // desktop setting, the run is refused before any article is read.
+        let err = AppError::code("dedupDisabledOnLan");
+        assert_eq!(err.code_str(), "dedupDisabledOnLan");
+        assert_eq!(dedup_err_resp(err).status(), StatusCode::BAD_REQUEST);
     }
 }

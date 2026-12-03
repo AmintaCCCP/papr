@@ -19,11 +19,14 @@ import { LANGUAGES, setLanguage, type Language } from "../i18n";
 import {
   BUILTIN_KEYS,
   BUILTIN_META,
+  MAX_ICON_BYTES,
+  MAX_ICON_LENGTH,
   PLACEHOLDERS,
   WEBHOOK_METHODS,
   builtinReady,
   newIntegrationId,
   parseIntegrations,
+  resolveIntegrationIcon,
   schemeStaticallyValid,
   type BuiltinConfig,
   type BuiltinKey,
@@ -43,7 +46,7 @@ import {
 } from "../lib/parsers";
 import { modKey, modCombo } from "../lib/platform";
 import { isComposingKey } from "../lib/ime";
-import { reportError } from "../toast";
+import { reportError, toast } from "../toast";
 import { checkForUpdates } from "../lib/updater";
 import { saveTextFile } from "../lib/save";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
@@ -1467,6 +1470,32 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   const [portInput, setPortInput] = useState("14320");
   const [selectedUrlIdx, setSelectedUrlIdx] = useState(0);
   const [busy, setBusy] = useState(false);
+  // Server-side opt-in: the LAN token alone must not authorise exporting
+  // article text to an AI provider. Off unless the owner turns it on here.
+  const [dedupOnLan, setDedupOnLan] = useState(false);
+  const [dedupOnLanLocked, setDedupOnLanLocked] = useState(false);
+
+  useEffect(() => {
+    api
+      .getSetting("lan_dedup_enabled")
+      .then((v) => setDedupOnLan(v === "1"))
+      .catch((e) => {
+        // The stored value may be "1": showing "off" while the server still
+        // allows LAN dedup would mislead the owner. Report and lock the toggle.
+        reportError(e);
+        setDedupOnLanLocked(true);
+      });
+  }, []);
+
+  const toggleDedupOnLan = (on: boolean) => {
+    const prev = dedupOnLan;
+    setDedupOnLan(on);
+    api.setSetting("lan_dedup_enabled", on ? "1" : "0").catch((e) => {
+      // Keep the UI honest: a failed write leaves the server on its old value.
+      setDedupOnLan(prev);
+      reportError(e);
+    });
+  };
 
   useEffect(() => {
     if (webStatus.data?.port) {
@@ -1477,6 +1506,20 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   const running = webStatus.data?.running ?? false;
   const urls = webStatus.data?.urls ?? [];
   const accessUrl = urls[selectedUrlIdx] ?? webStatus.data?.url ?? null;
+  const token = webStatus.data?.token ?? null;
+  // The stable link carries the long-lived token instead of the short-lived
+  // pairing code, so an installed PWA never has to re-pair. The token rides in
+  // the fragment: a query string would reach the server and any Referer header
+  // on the first asset load, while a fragment never leaves the browser.
+  const stableUrl = useMemo(() => {
+    if (!accessUrl || !token) return "";
+    try {
+      const u = new URL(accessUrl);
+      return `${u.protocol}//${u.host}/#token=${encodeURIComponent(token)}`;
+    } catch {
+      return "";
+    }
+  }, [accessUrl, token]);
   const qrDataUrl = useMemo(() => {
     if (!accessUrl) return "";
     try {
@@ -1516,10 +1559,20 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
     }
   };
 
+  const copyText = async (text: string, doneMsg: string) => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      onToast(doneMsg);
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
   return (
     <div className="settings-group">
       <h3 className="settings-group-title">{t("settings.sync.mobileWebTitle")}</h3>
-      <p className="modal-hint" style={{ marginBottom: 12 }}>
+      <p className="settings-group-desc" style={{ marginBottom: 12 }}>
         {t("settings.sync.mobileWebDesc")}
       </p>
 
@@ -1539,7 +1592,7 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <label style={{ fontSize: 12.5, color: "var(--muted)", display: "flex", alignItems: "center", gap: 6 }}>
+        <label style={{ fontSize: 13, color: "var(--muted)", display: "flex", alignItems: "center", gap: 6 }}>
           {t("settings.sync.mobileWebPort")}
           <input
             className="modal-input"
@@ -1594,13 +1647,13 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             />
           )}
           <div style={{ flex: 1, minWidth: 180 }}>
-            <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 4 }}>
+            <div className="settings-row-desc" style={{ marginBottom: 4 }}>
               {t("settings.sync.mobileWebUrl")}
             </div>
             {urls.length > 1 && (
               <select
                 className="modal-input"
-                style={{ marginBottom: 6, fontSize: 12 }}
+                style={{ marginBottom: 6 }}
                 value={selectedUrlIdx}
                 onChange={(e) => setSelectedUrlIdx(Number(e.target.value))}
               >
@@ -1614,7 +1667,7 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             <div
               style={{
                 fontFamily: "var(--mono, monospace)",
-                fontSize: 13.5,
+                fontSize: 13,
                 fontWeight: 600,
                 wordBreak: "break-all",
                 marginBottom: 8,
@@ -1622,17 +1675,80 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             >
               {accessUrl}
             </div>
-            <div style={{ fontSize: 12, color: "var(--muted)", lineHeight: 1.45 }}>
+            <div className="settings-row-desc">
               {t("settings.sync.mobileWebScanHint")}
             </div>
-            {webStatus.data?.token && (
-              <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 6, fontFamily: "var(--mono, monospace)" }}>
-                Token: {webStatus.data.token}
+
+            {token && (
+              <div style={{ marginTop: 10 }}>
+                <div className="settings-row-desc" style={{ marginBottom: 4 }}>
+                  {t("settings.sync.mobileWebToken")}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <input
+                    className="s-text-input"
+                    style={{ flex: 1, minWidth: 0, width: "auto", wordBreak: "break-all" }}
+                    readOnly
+                    value={token}
+                    aria-label={t("settings.sync.mobileWebToken")}
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                  <button
+                    className="s-btn"
+                    onClick={() => copyText(token, t("settings.sync.mobileWebTokenCopied"))}
+                  >
+                    {t("settings.sync.mobileWebCopy")}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {stableUrl && (
+              <div style={{ marginTop: 10 }}>
+                <div className="settings-row-desc" style={{ marginBottom: 4 }}>
+                  {t("settings.sync.mobileWebStableLink")}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      fontFamily: "var(--mono, monospace)",
+                      fontSize: 13,
+                      wordBreak: "break-all",
+                    }}
+                  >
+                    {stableUrl}
+                  </div>
+                  <button
+                    className="s-btn"
+                    onClick={() =>
+                      copyText(stableUrl, t("settings.sync.mobileWebStableLinkCopied"))
+                    }
+                  >
+                    {t("settings.sync.mobileWebCopy")}
+                  </button>
+                </div>
+                <div className="settings-row-desc" style={{ marginTop: 4 }}>
+                  {t("settings.sync.mobileWebStableHint")}
+                </div>
               </div>
             )}
           </div>
         </div>
       )}
+
+      <Row
+        label={t("settings.sync.mobileWebDedup")}
+        desc={t("settings.sync.mobileWebDedupDesc")}
+      >
+        <Toggle
+          checked={dedupOnLan}
+          onChange={toggleDedupOnLan}
+          disabled={dedupOnLanLocked}
+          aria-label={t("settings.sync.mobileWebDedup")}
+        />
+      </Row>
     </div>
   );
 }
@@ -1755,7 +1871,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
           </>
         ) : (
           <>
-            <p className="modal-hint" style={{ marginBottom: 14 }}>
+            <p className="settings-group-desc" style={{ marginBottom: 14 }}>
               {t("settings.sync.connectHint")}
             </p>
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1870,6 +1986,163 @@ const BUILTIN_FIELDS: Record<
   obsidian: [{ key: "vaultPath" }],
 };
 
+/** The one place an integration icon is drawn: an uploaded image renders as
+ *  `<img>`, a library name as `<Icon>`. Shared with the reader toolbar. */
+export function IntegrationIcon({
+  icon,
+  fallback,
+  size = 17,
+}: {
+  icon: string | undefined;
+  fallback: IconName;
+  size?: number;
+}) {
+  const resolved = resolveIntegrationIcon(icon, fallback);
+  if (resolved.kind === "image") {
+    return (
+      <img
+        className="integ-icon-img"
+        src={resolved.src}
+        alt=""
+        width={size}
+        height={size}
+      />
+    );
+  }
+  return <Icon name={resolved.name} size={size} />;
+}
+
+/** The icons offered in the picker grid. */
+const PICKER_ICONS: IconName[] = [
+  "box", "book", "book-open", "doc", "link", "send", "star", "bookmark",
+  "tag", "inbox", "globe", "flask", "gem", "terminal", "layers", "sparkle",
+  "chat", "copy", "list", "grid", "text", "rss", "share", "more",
+];
+
+/** Icon button + inline panel: pick from the library, upload an image, or
+ *  reset to the integration's default. */
+function IconPicker({
+  icon,
+  fallback,
+  onChange,
+}: {
+  icon: string | undefined;
+  fallback: IconName;
+  onChange: (icon: string | undefined) => void;
+}) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  // Bumped on every pick/reset so a slow FileReader that finishes after the
+  // user chose something else cannot overwrite the newer choice.
+  const pickSeq = useRef(0);
+
+  const pickFile = (file: File | undefined) => {
+    if (!file) return;
+    // Check the raw size before reading — base64 inflates it by ~4/3, so a
+    // file within the stated limit would otherwise fail the encoded-length
+    // check after being read.
+    if (file.size > MAX_ICON_BYTES) {
+      toast.error(t("settings.integrations.iconTooLarge"));
+      return;
+    }
+    const seq = ++pickSeq.current;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (seq !== pickSeq.current) return;
+      const src = typeof reader.result === "string" ? reader.result : "";
+      // `accept` is only a hint — a non-image or an empty result must fail
+      // loudly here, or `cleanIcon` silently drops it on the next load.
+      if (!/^data:image\//i.test(src)) {
+        toast.error(t("settings.integrations.iconUploadFailed"));
+      } else if (src.length > MAX_ICON_LENGTH) {
+        toast.error(t("settings.integrations.iconTooLarge"));
+      } else {
+        onChange(src);
+        setOpen(false);
+      }
+    };
+    reader.onerror = () => {
+      if (seq === pickSeq.current) toast.error(t("settings.integrations.iconUploadFailed"));
+    };
+    reader.readAsDataURL(file);
+  };
+
+  return (
+    <div className="integ-field integ-icon-field">
+      <span>{t("settings.integrations.icon")}</span>
+      <div className="integ-icon-row">
+        <button
+          type="button"
+          className="integ-icon-trigger"
+          aria-expanded={open}
+          aria-label={t("settings.integrations.iconChoose")}
+          title={t("settings.integrations.iconChoose")}
+          onClick={() => setOpen((o) => !o)}
+        >
+          <IntegrationIcon icon={icon} fallback={fallback} size={18} />
+        </button>
+      </div>
+      {open && (
+        <div className="integ-icon-panel">
+          <div
+            className="integ-icon-grid"
+            role="group"
+            aria-label={t("settings.integrations.iconChoose")}
+          >
+            {PICKER_ICONS.map((name) => (
+              <button
+                key={name}
+                type="button"
+                className={icon === name ? "on" : ""}
+                aria-pressed={icon === name}
+                title={name}
+                onClick={() => {
+                  pickSeq.current++;
+                  onChange(name);
+                  setOpen(false);
+                }}
+              >
+                <Icon name={name} size={16} />
+              </button>
+            ))}
+          </div>
+          <div className="integ-icon-actions">
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => fileRef.current?.click()}
+            >
+              <Icon name="open" size={12} /> {t("settings.integrations.iconUpload")}
+            </button>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => {
+                pickSeq.current++;
+                onChange(undefined);
+                setOpen(false);
+              }}
+            >
+              {t("settings.integrations.iconReset")}
+            </button>
+          </div>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/svg+xml"
+            hidden
+            onChange={(e) => {
+              pickFile(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 function IntegrationsSection() {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -1898,8 +2171,33 @@ function IntegrationsSection() {
         qc.invalidateQueries({ queryKey: ["integrations"] });
       });
   };
+  /** Apply a change against the *latest* cached blob, not the render that
+   *  scheduled it: an async callback (icon FileReader) can fire after the user
+   *  toggled another integration or setting, and a captured `settings` would
+   *  write that newer change back to its old value. */
+  const patch = (f: (cur: IntegrationSettings) => IntegrationSettings) => {
+    const raw = qc.getQueryData<string | null>(["integrations"]);
+    // `undefined` means the settings query has not landed yet (or failed):
+    // `parseIntegrations(null)` would hand back the defaults, and writing those
+    // would wipe every stored integration and credential.
+    if (raw === undefined) return;
+    update(f(parseIntegrations(raw)));
+  };
   const setBuiltin = (key: BuiltinKey, cfg: BuiltinConfig) =>
-    update({ ...settings, builtins: { ...settings.builtins, [key]: cfg } });
+    patch((cur) => ({
+      ...cur,
+      builtins: { ...cur.builtins, [key]: cfg },
+    }));
+  /** Icon uploads land asynchronously; patch only the `icon` field on the
+   *  latest config so a toggle made while the file was reading survives. */
+  const setBuiltinIcon = (key: BuiltinKey, icon: string | undefined) =>
+    patch((cur) => {
+      const cfg = cur.builtins[key];
+      const next: BuiltinConfig = { ...cfg };
+      if (icon) next.icon = icon;
+      else delete next.icon;
+      return { ...cur, builtins: { ...cur.builtins, [key]: next } };
+    });
 
   const saveCustom = (c: CustomIntegration) => {
     const exists = settings.customs.some((x) => x.id === c.id);
@@ -1936,6 +2234,7 @@ function IntegrationsSection() {
             idKey={key}
             cfg={settings.builtins[key]}
             onChange={(cfg) => setBuiltin(key, cfg)}
+            onIconChange={(icon) => setBuiltinIcon(key, icon)}
           />
         ))}
       </div>
@@ -1966,6 +2265,9 @@ function IntegrationsSection() {
             />
           ) : (
             <div className="rule-row" key={c.id}>
+              <div className="integ-custom-logo">
+                <IntegrationIcon icon={c.icon} fallback="send" size={16} />
+              </div>
               <Toggle
                 checked={c.enabled}
                 onChange={(v) =>
@@ -2046,20 +2348,26 @@ function BuiltinCard({
   idKey,
   cfg,
   onChange,
+  onIconChange,
 }: {
   idKey: BuiltinKey;
   cfg: BuiltinConfig;
   onChange: (cfg: BuiltinConfig) => void;
+  onIconChange: (icon: string | undefined) => void;
 }) {
   const { t } = useTranslation();
   const meta = BUILTIN_META[idKey];
   const ready = builtinReady(idKey, cfg);
   const [open, setOpen] = useState(false);
+  const hasImage = resolveIntegrationIcon(cfg.icon, meta.icon).kind === "image";
   return (
     <div className="integ-card">
       <div className="s-service">
-        <div className="logo" style={{ background: meta.color }}>
-          <Icon name={meta.icon} size={17} />
+        <div
+          className="logo"
+          style={{ background: hasImage ? "var(--hover)" : meta.color }}
+        >
+          <IntegrationIcon icon={cfg.icon} fallback={meta.icon} size={17} />
         </div>
         <div className="info">
           <div className="title">{t(meta.nameKey)}</div>
@@ -2099,6 +2407,11 @@ function BuiltinCard({
               onCommit={(v) => onChange({ ...cfg, [f.key]: v || undefined })}
             />
           ))}
+          <IconPicker
+            icon={cfg.icon}
+            fallback={meta.icon}
+            onChange={onIconChange}
+          />
           <p className="integ-hint">{t(`settings.integrations.${idKey}Hint`)}</p>
         </div>
       )}
@@ -2479,6 +2792,7 @@ function CustomEditor({
   const [url, setUrl] = useState(custom?.url ?? "");
   const [body, setBody] = useState(custom?.body ?? "");
   const [scheme, setScheme] = useState(custom?.scheme ?? "");
+  const [icon, setIcon] = useState<string | undefined>(custom?.icon);
   // Header rows as an ordered list — a plain record loses insertion order.
   const [headers, setHeaders] = useState<{ k: string; v: string }[]>(
     Object.entries(custom?.headers ?? {}).map(([k, v]) => ({ k, v })),
@@ -2502,6 +2816,7 @@ function CustomEditor({
       name: name.trim(),
       kind,
       enabled: custom?.enabled ?? true,
+      icon,
       ...(kind === "webhook"
         ? {
             method,
@@ -2522,6 +2837,7 @@ function CustomEditor({
         onChange={(e) => setName(e.target.value)}
         placeholder={t("settings.integrations.namePlaceholder")}
       />
+      <IconPicker icon={icon} fallback="send" onChange={setIcon} />
       <div className="integ-kind" role="group" aria-label={t("settings.integrations.kind")}>
         <button
           type="button"
@@ -3092,7 +3408,22 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
   // language until the user picks one.
   const [engine, setEngine] = useState<TranslateEngine>("llm");
   const [translateLang, setTranslateLang] = useState("");
+  // Candidate cap for one AI dedup run; persisted on blur, clamped 10..=1000.
+  const [dedupCap, setDedupCap] = useState("100");
+  // False until the saved cap has loaded. Saving before then would write the
+  // default 100 over a stored value the user never touched.
+  const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
   const savedKey = useRef("");
+  // The cap as last loaded or successfully saved: blurring an untouched field
+  // must not write anything.
+  const savedDedupCap = useRef("");
+  // Set once the user types in the cap field. Guards the blur-save: after a
+  // failed load the field unlocks still showing the default, and a bare
+  // focus/blur must not persist that default over the stored value.
+  const dedupCapEdited = useRef(false);
+  // Serialises cap saves so each one compares against the value the previous
+  // write actually landed.
+  const dedupCapSaveChain = useRef<Promise<void>>(Promise.resolve());
   const savedModel = useRef("");
   const savedBaseUrl = useRef("");
   // Connection test: one minimal request, plus the verdict to show inline.
@@ -3186,9 +3517,10 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
       api.getSetting("ai_summary_prompt"),
       api.getSetting("translate_engine"),
       api.getSetting("translate_target_lang"),
+      api.getSetting("dedup_max_candidates"),
       api.defaultSummaryPrompt().catch(() => ""),
     ])
-      .then(([p, k, m, b, sp, eng, tl, dp]) => {
+      .then(([p, k, m, b, sp, eng, tl, cap, dp]) => {
         if (p === "openai" || p === "anthropic" || p === "deepseek")
           setProvider(p);
         if (k) {
@@ -3211,9 +3543,19 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
         if (eng === "google" || eng === "deepl" || eng === "bing" || eng === "llm")
           setEngine(eng);
         if (tl) setTranslateLang(tl);
+        if (cap) {
+          setDedupCap(cap);
+          savedDedupCap.current = cap;
+        }
       })
       .catch(reportError)
-      .finally(() => { switching.current = false; setProfileBusy(false); });
+      .finally(() => {
+        // Unlock the cap input even if the load failed: a stuck disabled field
+        // is worse than one seeded with the default.
+        setDedupCapLoaded(true);
+        switching.current = false;
+        setProfileBusy(false);
+      });
   }, []);
 
   // Returns the save promise so callers can order follow-up work (e.g. cache
@@ -3440,6 +3782,51 @@ function AiSettingsGroup({ onToast }: { onToast: (m: string) => void }) {
             save("translate_target_lang", v, t("settings.advanced.translateLangLabel")).then(() =>
               qc.invalidateQueries({ queryKey: ["setting", "translate_target_lang"] }),
             );
+          }}
+        />
+      </Row>
+      <Row
+        label={t("settings.advanced.dedupMaxCandidates")}
+        desc={t("settings.advanced.dedupMaxCandidatesDesc")}
+      >
+        <input
+          className="s-text-input"
+          type="number"
+          min={10}
+          max={1000}
+          step={1}
+          disabled={!dedupCapLoaded}
+          aria-label={t("settings.advanced.dedupMaxCandidates")}
+          value={dedupCap}
+          onChange={(e) => {
+            dedupCapEdited.current = true;
+            setDedupCap(e.target.value);
+          }}
+          onBlur={(e) => {
+            if (!dedupCapLoaded || !dedupCapEdited.current) return;
+            // `valueAsNumber` reads "1e2" as 100; parseInt would read it as 1.
+            const raw = e.currentTarget.valueAsNumber;
+            const n = Number.isFinite(raw) ? Math.min(1000, Math.max(10, Math.round(raw))) : 100;
+            setDedupCap(String(n));
+            // Only persist a real change — focusing and tabbing away must not
+            // write the seeded default over a value still being loaded. The
+            // compare runs inside the queue: a blur that arrives while another
+            // write is in flight must compare against the value that write
+            // lands, not the stale one it is replacing.
+            const next = String(n);
+            dedupCapSaveChain.current = dedupCapSaveChain.current.then(() => {
+              if (next === savedDedupCap.current) return;
+              // Record the value only once the write lands: a failed save must
+              // leave the field dirty so the next blur retries instead of
+              // silently disagreeing with the server.
+              return api
+                .setSetting("dedup_max_candidates", next)
+                .then(() => {
+                  savedDedupCap.current = next;
+                  onToast(t("settings.advanced.aiSaved", { label: t("settings.advanced.dedupMaxCandidates") }));
+                })
+                .catch(reportError);
+            });
           }}
         />
       </Row>

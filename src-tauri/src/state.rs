@@ -10,6 +10,48 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 
+/// Stage of a LAN-triggered AI dedup run, as the mobile client sees it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DedupWebPhase {
+    Scanning,
+    Merging,
+    Done,
+    Error,
+    Cancelled,
+}
+
+impl DedupWebPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DedupWebPhase::Scanning => "scanning",
+            DedupWebPhase::Merging => "merging",
+            DedupWebPhase::Done => "done",
+            DedupWebPhase::Error => "error",
+            DedupWebPhase::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// The one dedup run the LAN API is currently tracking. Counters are patched
+/// by the spawned run task; the HTTP handlers only read it.
+pub struct DedupWebJob {
+    pub run_id: String,
+    /// Cancels the run — the same `CancelSignal` the desktop pipeline takes.
+    pub cancel: Arc<CancelSignal>,
+    pub phase: DedupWebPhase,
+    pub candidate_count: usize,
+    pub cluster_count: usize,
+    pub done_clusters: usize,
+    /// Digests landed so far (clusters that merged successfully).
+    pub merged_clusters: usize,
+    /// Original articles folded into those digests.
+    pub merged_source_count: usize,
+    pub failed_count: usize,
+    pub first_merged_article_id: Option<i64>,
+    /// Stable error code (frontend i18n key), not prose — set on failure.
+    pub error_code: Option<String>,
+}
+
 pub struct AppState {
     /// The writer SQLite connection, guarded by an async mutex. All mutations
     /// and the background scheduler hold this exclusively; access is short and
@@ -51,6 +93,9 @@ pub struct AppState {
     /// a RAII guard, so early errors, cancellation and panics can never strand
     /// it in the `true` state.
     pub dedup_running: Arc<AtomicBool>,
+    /// The LAN API's view of the current/last dedup run, if any. Separate from
+    /// `dedup_running` (the single-flight lock): this is only progress data.
+    pub dedup_web_job: std::sync::Mutex<Option<DedupWebJob>>,
     /// Running LAN mobile web server handle, if started.
     pub web_server: std::sync::Mutex<Option<crate::web_server::WebServerHandle>>,
     /// Serializes web server start/stop operations so rapid restarts never race.
@@ -79,6 +124,7 @@ impl AppState {
             pending_deep_link: std::sync::Mutex::new(None),
             ai_cancels: std::sync::Mutex::new(HashMap::new()),
             dedup_running: Arc::new(AtomicBool::new(false)),
+            dedup_web_job: std::sync::Mutex::new(None),
             web_server: std::sync::Mutex::new(None),
             web_server_lock: Mutex::new(()),
         }
