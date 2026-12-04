@@ -5153,25 +5153,6 @@ button { font-family: inherit; }
 .triage-signal-add .s-text-input { max-width: 180px; }
 
 /* ─────────────────────────── topic swimlanes (PR-04) ─────────────────────────── */
-/* This block was authored against a token set that never landed
-   (`--border`, `--bg-elev`, `--bg`, `--fg`, `--fs-*`, `--radius-sm`), so every
-   declaration using them was invalid and dropped: no borders, no surfaces, no
-   radii, browser-default type. Aliasing the names onto Editorial Quiet here
-   keeps the block intact instead of rewriting every rule; scope is the topic
-   UI only. */
-.sb-topic-empty,
-.topic-editor,
-.topic-timeline,
-.topic-health-body {
-  --border: var(--hair-strong);
-  --bg-elev: var(--panel);
-  --bg: var(--panel-2);
-  --fg: var(--ink);
-  --fs-xs: 11.5px;
-  --fs-sm: 13px;
-  --radius-sm: 7px;
-}
-
 .topic-dot {
   width: 8px;
   height: 8px;
@@ -5184,16 +5165,16 @@ button { font-family: inherit; }
   width: calc(100% - 16px);
   margin: 2px 8px 6px;
   padding: 7px 9px;
-  border: 1px dashed var(--border);
-  border-radius: var(--radius-sm);
+  border: 1px dashed var(--hair-strong);
+  border-radius: 7px;
   background: transparent;
   color: var(--muted);
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
   text-align: left;
   cursor: pointer;
 }
 .sb-topic-empty:hover {
-  color: var(--fg);
+  color: var(--ink);
   border-color: var(--accent);
 }
 .topic-row.dragging {
@@ -5216,140 +5197,89 @@ button { font-family: inherit; }
   padding: 3px 5px;
 }
 
-/* editor */
-/* One size tier for the editor regardless of preview contents: fixed width,
-   capped height, and only the body scrolls — so the dialog never re-centres
-   (and therefore never jumps) while the preview fills in. */
-.topic-editor {
-  width: 460px;
-  max-width: 92vw;
-  max-height: min(84vh, 720px);
+/* editor — same shell as the Settings dialog: .settings-window / -header /
+   -close / -scroll, .integ-field + .s-text-input for the fields, .s-btn for
+   the actions. Nothing here re-implements a modal. */
+.topic-dialog {
+  /* Settings is a two-pane grid; this is the content pane on its own. */
+  grid-template-columns: 1fr;
+  /* Same column width as the Settings content pane, so fields, header and
+     scroll padding line up between the two dialogs. */
+  width: 700px;
+  height: auto;
+  max-height: 88vh;
+}
+.topic-dialog .settings-header h2 { padding-right: 56px; }
+.topic-dialog-body {
   display: flex;
   flex-direction: column;
+  gap: 18px;
 }
-.topic-editor-body,
-.topic-health-body {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  max-height: min(70vh, 620px);
-  overflow-y: auto;
-}
-.topic-editor-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-}
-.topic-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  font-size: var(--fs-sm);
-}
-.topic-field > span {
-  color: var(--muted);
-  font-size: var(--fs-xs);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-.topic-field input[type="text"],
-.topic-field input:not([type]),
-.topic-field textarea {
-  width: 100%;
-  padding: 7px 9px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg-elev);
-  color: var(--fg);
-  font: inherit;
-}
-.topic-checkbox {
-  flex-direction: row;
-  align-items: center;
-  gap: 8px;
-  color: var(--fg);
-}
-.topic-color-row {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.topic-color-dot {
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  border: 2px solid transparent;
-  cursor: pointer;
-  padding: 0;
-}
-.topic-color-dot.on {
-  border-color: var(--fg);
-  box-shadow: 0 0 0 2px var(--bg);
-}
-.topic-tag-input {
+.topic-dialog-tags {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  padding: 4px 6px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg-elev);
 }
-.topic-tag-input input {
-  flex: 1;
-  min-width: 120px;
-  border: 0 !important;
-  background: transparent !important;
-  padding: 4px !important;
-}
-.topic-tag-chip {
+.topic-dialog-tags .tag {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--fg);
-  font-size: var(--fs-xs);
+  gap: 5px;
+  border: 0;
+  font-family: inherit;
 }
-.topic-tag-chip button {
+.topic-dialog-tags .tag button {
   border: 0;
   background: transparent;
-  color: var(--muted);
+  color: inherit;
   cursor: pointer;
-  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0;
+  opacity: 0.6;
 }
-.topic-recommended {
+.topic-dialog-tags .tag button:hover { opacity: 1; }
+.topic-dialog-tags .s-text-input { flex: 1; min-width: 160px; width: auto; }
+/* .s-seg is intrinsic-width in Settings (it sits in a row control); as a
+   column child here it would stretch to the full field width. */
+.topic-dialog .s-seg { align-self: flex-start; }
+.topic-dialog-textarea {
+  width: 100%;
+  min-height: 88px;
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.5;
+  padding: 8px 10px;
+}
+.topic-dialog-check {
   display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.topic-recommended button {
-  border: 1px dashed var(--border);
-  background: transparent;
-  color: var(--muted);
-  border-radius: 999px;
-  padding: 3px 9px;
-  font-size: var(--fs-xs);
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--ink);
   cursor: pointer;
 }
-.topic-sensitivity {
+.topic-dialog-actions {
   display: flex;
-  gap: 6px;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 28px 18px;
+  border-top: 1px solid var(--hair);
+  flex-shrink: 0;
 }
-/* Fixed slot: the preview swaps its contents (loading / empty / results) but
-   never its own height, so typing cannot resize the dialog. */
+/* Fixed slot: contents change, height does not, so typing cannot resize the
+   dialog. */
 .topic-preview {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   height: 108px;
   overflow: hidden;
-  padding: 9px 10px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-elev);
-  font-size: var(--fs-xs);
+  padding: 12px 14px;
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 12px;
 }
 .topic-preview-head {
   display: flex;
@@ -5369,14 +5299,21 @@ button { font-family: inherit; }
 }
 .topic-preview-muted {
   color: var(--muted-2, var(--muted));
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
 }
 .topic-preview-feed {
   color: var(--muted);
 }
+.topic-health-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: min(70vh, 620px);
+  overflow-y: auto;
+}
 .topic-error {
   color: var(--warn);
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
 }
 .link-btn {
   border: 0;
@@ -5392,7 +5329,7 @@ button { font-family: inherit; }
 .topic-health-subtitle {
   margin: 0;
   color: var(--muted);
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
   line-height: 1.5;
 }
 .topic-health-stats {
@@ -5408,7 +5345,7 @@ button { font-family: inherit; }
 }
 .topic-health-stats span {
   color: var(--muted);
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
 }
 .topic-health-tags {
   list-style: none;
@@ -5423,8 +5360,8 @@ button { font-family: inherit; }
   flex-direction: column;
   gap: 4px;
   padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border: 1px solid var(--hair-strong);
+  border-radius: 7px;
 }
 .topic-health-tag.role-suspect_noise {
   border-color: var(--warn);
@@ -5445,7 +5382,7 @@ button { font-family: inherit; }
 .topic-health-bar {
   height: 4px;
   border-radius: 999px;
-  background: var(--bg-elev);
+  background: var(--panel);
   overflow: hidden;
 }
 .topic-health-bar-fill {
@@ -5467,15 +5404,15 @@ button { font-family: inherit; }
 }
 .topic-health-role {
   color: var(--muted);
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
   margin-right: auto;
 }
 .topic-health-tag-actions button {
-  border: 1px solid var(--border);
+  border: 1px solid var(--hair-strong);
   border-radius: 999px;
   background: transparent;
-  color: var(--fg);
-  font-size: var(--fs-xs);
+  color: var(--ink);
+  font-size: 11.5px;
   padding: 2px 8px;
   cursor: pointer;
 }
@@ -5488,11 +5425,11 @@ button { font-family: inherit; }
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
   color: var(--muted);
 }
 .topic-muted-chip {
-  border: 1px solid var(--border);
+  border: 1px solid var(--hair-strong);
   border-radius: 999px;
   background: transparent;
   color: var(--muted);
@@ -5500,7 +5437,7 @@ button { font-family: inherit; }
   cursor: pointer;
 }
 .topic-feedback {
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
   color: var(--accent);
 }
 
@@ -5542,9 +5479,9 @@ button { font-family: inherit; }
   gap: 10px;
   padding: 8px 10px;
   margin: 0 18px 10px;
-  border-radius: var(--radius-sm);
+  border-radius: 7px;
   background: var(--accent-soft);
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
   flex-shrink: 0;
 }
 .topic-timeline-hint button {
@@ -5558,11 +5495,11 @@ button { font-family: inherit; }
 .topic-timeline-date {
   margin: 0;
   padding: 14px 2px 5px;
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--muted);
   letter-spacing: 0.04em;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--hair-strong);
 }
 .topic-timeline-item {
   position: relative;
@@ -5627,7 +5564,7 @@ button { font-family: inherit; }
   max-width: 46%;
   padding-top: 2px;
   color: var(--muted);
-  font-size: var(--fs-xs);
+  font-size: 11.5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5638,7 +5575,7 @@ button { font-family: inherit; }
 .topic-milestone-note {
   margin: 0;
   padding: 0 8px 7px;
-  font-size: var(--fs-sm);
+  font-size: 13px;
   color: var(--muted);
 }
 /* Revealed on hover/focus only, absolutely positioned so it never adds a row. */
@@ -5652,7 +5589,7 @@ button { font-family: inherit; }
   width: 22px;
   height: 22px;
   padding: 0;
-  border: 1px solid var(--border);
+  border: 1px solid var(--hair-strong);
   border-radius: 6px;
   background: var(--panel-2);
   color: var(--muted);
@@ -5682,10 +5619,10 @@ button { font-family: inherit; }
 .topic-milestone-editor input {
   flex: 1;
   padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--fg);
+  border: 1px solid var(--hair-strong);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--ink);
   font: inherit;
 }
 .topic-empty-actions {
@@ -5711,11 +5648,11 @@ button { font-family: inherit; }
   align-items: center;
   gap: 5px;
   padding: 2px 9px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--hair-strong);
   border-radius: 999px;
   background: color-mix(in oklch, var(--tag-c) 12%, transparent);
-  color: var(--fg);
-  font-size: var(--fs-xs);
+  color: var(--ink);
+  font-size: 11.5px;
   cursor: pointer;
 }
 .article-topic-chip .tag-dot {
@@ -5738,17 +5675,17 @@ button { font-family: inherit; }
   gap: 8px;
   margin-top: 10px;
   padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg-elev);
-  font-size: var(--fs-xs);
+  border: 1px solid var(--hair-strong);
+  border-radius: 7px;
+  background: var(--panel);
+  font-size: 11.5px;
 }
 .topic-pin-bar input {
   flex: 1;
   padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: var(--fg);
+  border: 1px solid var(--hair-strong);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--ink);
   font: inherit;
 }

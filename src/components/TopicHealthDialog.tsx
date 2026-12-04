@@ -249,7 +249,7 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
                 </div>
               )}
 
-              <label className="topic-field">
+              <label className="integ-field">
                 <span>{t("topics.sensitivityLabel")}</span>
                 <input
                   type="range"

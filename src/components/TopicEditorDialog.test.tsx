@@ -50,7 +50,7 @@ describe("TopicEditorDialog", () => {
   it("runs one preview per typing pause and none for a colour change", async () => {
     vi.useFakeTimers();
     const { container } = render(<TopicEditorDialog onSaved={() => {}} onClose={() => {}} />);
-    const nameInput = container.querySelector<HTMLInputElement>(".topic-editor-body input")!;
+    const nameInput = container.querySelector<HTMLInputElement>(".topic-dialog-body input")!;
 
     for (const value of ["A", "AI", "AI A", "AI Agent"]) {
       fireEvent.change(nameInput, { target: { value } });
@@ -59,17 +59,20 @@ describe("TopicEditorDialog", () => {
     // Every keystroke re-arms the debounce; only the settled text is ranked.
     expect(h.preview).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(container.querySelectorAll(".topic-color-dot")[2]);
+    fireEvent.click(container.querySelectorAll(".hl-swatch")[2]);
     await vi.advanceTimersByTimeAsync(450);
     // Colour does not change the match set, so it must not re-rank the window.
     expect(h.preview).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps a fixed preview slot and puts the close button in the head", () => {
+  it("uses the settings shell, a fixed preview slot and the close button", () => {
     const { container } = render(<TopicEditorDialog onSaved={() => {}} onClose={() => {}} />);
     // Reserved even with no result yet: the dialog must not resize as the
     // preview fills in.
-    expect(container.querySelector(".topic-editor .topic-preview")).not.toBeNull();
-    expect(container.querySelector(".modal-head .icon-btn")).not.toBeNull();
+    expect(container.querySelector(".topic-dialog .topic-preview")).not.toBeNull();
+    // Same shell as the Settings dialog: header + close button + scroll body.
+    expect(container.querySelector(".settings-header h2")).not.toBeNull();
+    expect(container.querySelector(".settings-close")).not.toBeNull();
+    expect(container.querySelector(".settings-scroll.topic-dialog-body")).not.toBeNull();
   });
 });

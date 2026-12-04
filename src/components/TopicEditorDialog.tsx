@@ -8,6 +8,7 @@ import { useBackdropClose } from "../hooks/useBackdropClose";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { TAG_PALETTE } from "../lib/tagColors";
+import Icon from "./Icon";
 import type { Topic, TopicColor, TopicInput, TopicPreviewResult } from "../types";
 
 interface Props {
@@ -44,6 +45,7 @@ export default function TopicEditorDialog({
   const popTopicModal = useUi((s) => s.popTopicModal);
   const dialogRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const title = topic ? t("topics.editTitle") : t("topics.createNew");
   useFocusTrap(dialogRef);
   const backdropProps = useBackdropClose(onClose);
 
@@ -193,172 +195,193 @@ export default function TopicEditorDialog({
   };
 
   return (
-    <div className="modal-backdrop" {...backdropProps}>
+    <div className="settings-backdrop" {...backdropProps}>
       <div
-        className="modal topic-editor"
+        className="settings-window topic-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label={topic ? t("topics.editTitle") : t("topics.createNew")}
+        aria-label={title}
         ref={dialogRef}
+        onClick={(e) => e.stopPropagation()}
       >
-        <div className="modal-head">
-          <h2>{topic ? t("topics.editTitle") : t("topics.createNew")}</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label={t("common.close")}>
-            ×
-          </button>
-        </div>
-        <div className="modal-body topic-editor-body">
-          <label className="topic-field">
-            <span>{t("topics.nameLabel")}</span>
-            <input
-              ref={inputRef}
-              value={name}
-              placeholder={t("topics.namePlaceholder")}
-              onChange={(e) => setName(e.target.value)}
-              {...NO_AUTOCORRECT}
-            />
-          </label>
-
-          <div className="topic-field">
-            <span>{t("topics.colorLabel")}</span>
-            <div className="topic-color-row" role="radiogroup">
-              {COLORS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  className={`topic-color-dot ${color === c ? "on" : ""}`}
-                  style={{ background: TAG_PALETTE[c] }}
-                  aria-label={c}
-                  aria-pressed={color === c}
-                  onClick={() => setColor(c)}
-                />
-              ))}
-            </div>
+        <div className="settings-content">
+          <div className="settings-header">
+            <h2>{title}</h2>
           </div>
+          <button
+            type="button"
+            className="settings-close"
+            onClick={onClose}
+            title={t("common.close")}
+            aria-label={t("common.close")}
+          >
+            <Icon name="x" size={15} />
+          </button>
 
-          <div className="topic-field">
-            <span>{t("topics.seedTagsLabel")}</span>
-            <div className="topic-tag-input">
-              {seedTags.map((tag, idx) => (
-                <span key={`${tag}-${idx}`} className="topic-tag-chip">
-                  #{tag}
-                  <button type="button" aria-label={t("common.remove")} onClick={() => removeTag(idx)}>
-                    ×
-                  </button>
-                </span>
-              ))}
+          <div className="settings-scroll topic-dialog-body">
+            <label className="integ-field">
+              <span>{t("topics.nameLabel")}</span>
               <input
-                value={tagDraft}
-                placeholder={t("topics.seedTagsPlaceholder")}
-                onChange={(e) => setTagDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-                  e.preventDefault();
-                  addTag(tagDraft);
-                }}
+                ref={inputRef}
+                className="s-text-input"
+                value={name}
+                placeholder={t("topics.namePlaceholder")}
+                onChange={(e) => setName(e.target.value)}
                 {...NO_AUTOCORRECT}
               />
+            </label>
+
+            <div className="integ-field">
+              <span>{t("topics.colorLabel")}</span>
+              <div className="hl-swatch-row" role="radiogroup">
+                {COLORS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    className={`hl-swatch ${color === c ? "active" : ""}`}
+                    style={{ background: TAG_PALETTE[c] }}
+                    aria-label={c}
+                    aria-pressed={color === c}
+                    onClick={() => setColor(c)}
+                  />
+                ))}
+              </div>
             </div>
-            {recommendedTags && recommendedTags.length > 0 && seedTags.length === 0 && (
-              <div className="topic-recommended">
-                {recommendedTags.map((tag) => (
-                  <button key={tag} type="button" onClick={() => addTag(tag)}>
-                    + {tag}
+
+            <div className="integ-field">
+              <span>{t("topics.seedTagsLabel")}</span>
+              <div className="topic-dialog-tags">
+                {seedTags.map((tag, idx) => (
+                  <span key={`${tag}-${idx}`} className="tag">
+                    #{tag}
+                    <button
+                      type="button"
+                      aria-label={t("common.remove")}
+                      onClick={() => removeTag(idx)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+                <input
+                  className="s-text-input"
+                  value={tagDraft}
+                  placeholder={t("topics.seedTagsPlaceholder")}
+                  onChange={(e) => setTagDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                    e.preventDefault();
+                    addTag(tagDraft);
+                  }}
+                  {...NO_AUTOCORRECT}
+                />
+              </div>
+              {recommendedTags && recommendedTags.length > 0 && seedTags.length === 0 && (
+                <div className="topic-dialog-tags">
+                  {recommendedTags.map((tag) => (
+                    <button key={tag} type="button" className="tag" onClick={() => addTag(tag)}>
+                      + {tag}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <label className="integ-field">
+              <span>{t("topics.descriptionLabel")}</span>
+              <textarea
+                className="s-text-input topic-dialog-textarea"
+                value={description}
+                placeholder={t("topics.descriptionPlaceholder")}
+                rows={3}
+                onChange={(e) => setDescription(e.target.value)}
+                {...NO_AUTOCORRECT}
+              />
+            </label>
+
+            <div className="integ-field">
+              <span>{t("topics.sensitivityLabel")}</span>
+              <div className="s-seg" role="group">
+                {SENSITIVITY.map((s) => (
+                  <button
+                    key={s.key}
+                    type="button"
+                    className={Math.abs(threshold - s.value) < 0.001 ? "on" : ""}
+                    aria-pressed={Math.abs(threshold - s.value) < 0.001}
+                    onClick={() => setThreshold(s.value)}
+                  >
+                    {t(`topics.sensitivity${s.key[0].toUpperCase()}${s.key.slice(1)}`)}
                   </button>
                 ))}
               </div>
-            )}
-          </div>
-
-          <label className="topic-field">
-            <span>{t("topics.descriptionLabel")}</span>
-            <textarea
-              value={description}
-              placeholder={t("topics.descriptionPlaceholder")}
-              rows={3}
-              onChange={(e) => setDescription(e.target.value)}
-              {...NO_AUTOCORRECT}
-            />
-          </label>
-
-          <div className="topic-field">
-            <span>{t("topics.sensitivityLabel")}</span>
-            <div className="topic-sensitivity" role="radiogroup">
-              {SENSITIVITY.map((s) => (
-                <button
-                  key={s.key}
-                  type="button"
-                  className={`triage-pill ${Math.abs(threshold - s.value) < 0.001 ? "on" : ""}`}
-                  aria-pressed={Math.abs(threshold - s.value) < 0.001}
-                  onClick={() => setThreshold(s.value)}
-                >
-                  {t(`topics.sensitivity${s.key[0].toUpperCase()}${s.key.slice(1)}`)}
-                </button>
-              ))}
             </div>
-          </div>
 
-          <label className="topic-field topic-checkbox">
-            <input
-              type="checkbox"
-              checked={pinned}
-              onChange={(e) => setPinned(e.target.checked)}
-            />
-            <span>{t("topics.pinnedToBriefing")}</span>
-          </label>
+            <label className="topic-dialog-check">
+              <input
+                type="checkbox"
+                className="s-toggle"
+                checked={pinned}
+                onChange={(e) => setPinned(e.target.checked)}
+              />
+              <span>{t("topics.pinnedToBriefing")}</span>
+            </label>
 
-          {/* Fixed-height slot: the previous result stays on screen while the
-              next one computes (stale-while-fetching), so the dialog neither
-              resizes nor blanks out mid-typing. */}
-          <div className="topic-preview" aria-live="polite" aria-busy={previewLoading}>
-            <div className="topic-preview-head">
-              <span>
-                {preview && preview.totalMatches > 0
-                  ? t("topics.previewCount", {
-                      count: preview.totalMatches,
-                      tag: preview.tagMatches,
-                      vector: preview.vectorOnlyMatches,
-                    })
-                  : t("topics.previewHint")}
-              </span>
-              {previewLoading && <span className="topic-preview-status">{t("common.loading")}</span>}
-            </div>
-            {preview && preview.totalMatches > 0 && (
-              <ul>
-                {preview.sampleTitles.map(([id, title, feed]) => (
-                  <li key={id}>
-                    <span className="topic-preview-feed">{feed}</span> {title}
-                  </li>
-                ))}
-              </ul>
-            )}
-            {!previewLoading && preview && preview.totalMatches === 0 && (
-              <span className="topic-preview-muted">{t("topics.previewEmpty")}</span>
-            )}
-            {!previewLoading && preview && !preview.hasVectorEngine && (
-              <div className="topic-preview-muted">
-                {t("topics.noVectorFallbackHint")}{" "}
-                <button
-                  type="button"
-                  className="link-btn"
-                  onClick={() =>
-                    window.dispatchEvent(new CustomEvent("papr:open-settings", { detail: "search" }))
-                  }
-                >
-                  {t("topics.enableVectorCta")}
-                </button>
+            {/* Fixed-height slot: the previous result stays on screen while the
+                next one computes (stale-while-fetching), so the dialog neither
+                resizes nor blanks out mid-typing. */}
+            <div className="topic-preview" aria-live="polite" aria-busy={previewLoading}>
+              <div className="topic-preview-head">
+                <span>
+                  {preview && preview.totalMatches > 0
+                    ? t("topics.previewCount", {
+                        count: preview.totalMatches,
+                        tag: preview.tagMatches,
+                        vector: preview.vectorOnlyMatches,
+                      })
+                    : t("topics.previewHint")}
+                </span>
+                {previewLoading && <span className="topic-preview-status">{t("common.loading")}</span>}
               </div>
-            )}
+              {preview && preview.totalMatches > 0 && (
+                <ul>
+                  {preview.sampleTitles.map(([id, sampleTitle, feed]) => (
+                    <li key={id}>
+                      <span className="topic-preview-feed">{feed}</span> {sampleTitle}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {!previewLoading && preview && preview.totalMatches === 0 && (
+                <span className="topic-preview-muted">{t("topics.previewEmpty")}</span>
+              )}
+              {!previewLoading && preview && !preview.hasVectorEngine && (
+                <div className="topic-preview-muted">
+                  {t("topics.noVectorFallbackHint")}{" "}
+                  <button
+                    type="button"
+                    className="link-btn"
+                    onClick={() =>
+                      window.dispatchEvent(
+                        new CustomEvent("papr:open-settings", { detail: "search" }),
+                      )
+                    }
+                  >
+                    {t("topics.enableVectorCta")}
+                  </button>
+                </div>
+              )}
+            </div>
+            {error && <div className="topic-error" role="alert">{error}</div>}
           </div>
-          {error && <div className="topic-error" role="alert">{error}</div>}
-        </div>
-        <div className="modal-foot">
-          <button type="button" className="s-btn" onClick={onClose}>
-            {t("common.cancel")}
-          </button>
-          <button type="button" className="s-btn primary" disabled={saving} onClick={save}>
-            {topic ? t("topics.saveUpdate") : t("topics.saveCreate")}
-          </button>
+
+          <div className="topic-dialog-actions">
+            <button type="button" className="s-btn" onClick={onClose}>
+              {t("common.cancel")}
+            </button>
+            <button type="button" className="s-btn primary" disabled={saving} onClick={save}>
+              {topic ? t("topics.saveUpdate") : t("topics.saveCreate")}
+            </button>
+          </div>
         </div>
       </div>
     </div>
