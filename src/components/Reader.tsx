@@ -1349,7 +1349,9 @@ export default function Reader({ onToast }: Props) {
       const top = tags[0];
       if (top) {
         window.dispatchEvent(
-          new CustomEvent("papr:create-topic-from-tag", { detail: { tag: top } }),
+          new CustomEvent("papr:create-topic-from-tag", {
+            detail: { tag: top, articleId: a.id },
+          }),
         );
       }
     } catch (e) {

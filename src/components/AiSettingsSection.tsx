@@ -1259,8 +1259,12 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
 
   if (!seeded && autoQ.isFetched && highQ.isFetched && lowQ.isFetched) {
     setAuto(autoQ.data === "1");
-    const h = Number(highQ.data);
-    const l = Number(lowQ.data);
+    // An absent setting is `null`; `Number(null)` is 0, which would override
+    // the defaults with an out-of-range slider value.
+    const num = (v: string | null | undefined) =>
+      v == null || v === "" ? Number.NaN : Number(v);
+    const h = num(highQ.data);
+    const l = num(lowQ.data);
     if (Number.isFinite(h)) setHigh(h);
     if (Number.isFinite(l)) setLow(l);
     setSeeded(true);
@@ -1283,6 +1287,20 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
     void qc.invalidateQueries({ queryKey: ["triage-low"] });
   };
 
+  // Commit the high threshold on mouse/touch release or a keyboard change;
+  // when the clamp moved the low bound, save that alongside it.
+  const commitHigh = () => {
+    void persist("triage_high_threshold", String(high));
+    const safeLow = Math.min(low, Math.max(2, high - 1));
+    if (safeLow !== low) {
+      setLow(safeLow);
+      void persist("triage_low_threshold", String(safeLow));
+    }
+  };
+  const commitLow = () => {
+    void persist("triage_low_threshold", String(low));
+  };
+
   const addSignal = async (weight: number) => {
     const tag = newTag.trim();
     if (!tag) return;
@@ -1301,6 +1319,7 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
       <Row label={t("triage.autoOnRefresh")} desc={t("triage.autoOnRefreshDesc")}>
         <Toggle
           checked={auto}
+          disabled={!seeded}
           onChange={(v) => {
             setAuto(v);
             void persist("triage_auto_on_refresh", v ? "1" : "0");
@@ -1314,26 +1333,17 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           max={9}
           step={0.5}
           value={high}
+          disabled={!seeded}
           onChange={(e) => {
             const next = Math.min(9, Math.max(6, Number(e.target.value)));
             setHigh(next);
             if (next - 1 < low) setLow(Math.max(2, next - 1));
           }}
-          onMouseUp={() => {
-            void persist("triage_high_threshold", String(high));
-            // Keep low strictly below high even when dragging high down.
-            const safeLow = Math.min(low, Math.max(2, high - 1));
-            if (safeLow !== low) {
-              setLow(safeLow);
-              void persist("triage_low_threshold", String(safeLow));
-            }
-          }}
-          onTouchEnd={() => {
-            void persist("triage_high_threshold", String(high));
-            const safeLow = Math.min(low, Math.max(2, high - 1));
-            if (safeLow !== low) {
-              setLow(safeLow);
-              void persist("triage_low_threshold", String(safeLow));
+          onMouseUp={commitHigh}
+          onTouchEnd={commitHigh}
+          onKeyUp={(e) => {
+            if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") {
+              commitHigh();
             }
           }}
         />
@@ -1345,12 +1355,18 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           max={5.5}
           step={0.5}
           value={low}
+          disabled={!seeded}
           onChange={(e) => {
             const next = Math.min(high - 1, Math.max(2, Number(e.target.value)));
             setLow(next);
           }}
-          onMouseUp={() => void persist("triage_low_threshold", String(low))}
-          onTouchEnd={() => void persist("triage_low_threshold", String(low))}
+          onMouseUp={commitLow}
+          onTouchEnd={commitLow}
+          onKeyUp={(e) => {
+            if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") {
+              commitLow();
+            }
+          }}
         />
       </Row>
 

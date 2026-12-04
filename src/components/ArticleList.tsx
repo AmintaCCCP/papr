@@ -208,15 +208,22 @@ export default function ArticleList({ onToast }: Props) {
 
   useEffect(() => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen("triage-updated", () => {
       void qc.invalidateQueries({ queryKey: ["triage-counts"] });
       void qc.invalidateQueries({ queryKey: ["articles"] });
       void qc.invalidateQueries({ queryKey: ["triage-low"] });
     }).then((fn) => {
-      unlisten = fn;
+      // The component may unmount before `listen` resolves; in that case
+      // unregister immediately instead of leaking the listener.
+      if (disposed) fn();
+      else unlisten = fn;
     });
-    return () => unlisten?.();
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [qc]);
 
   const importanceOrder = useUi((s) => s.importanceOrder);

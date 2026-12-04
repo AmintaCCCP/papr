@@ -4978,10 +4978,22 @@ button { font-family: inherit; }
 .triage-dismiss-btn:hover,
 .triage-drawer-collapse:hover { background: var(--selected); color: var(--ink); }
 .triage-drawer.expanded .triage-drawer-list {
-  max-height: 42%;
+  /* A plain percentage max-height resolves to `none` when the drawer's own
+     height is auto; a viewport unit always caps the expanded list. */
+  max-height: 42vh;
   overflow-y: auto;
   border-top: 1px solid var(--hair);
 }
+.triage-drawer-more {
+  width: 100%;
+  padding: 6px 12px;
+  background: none;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+}
+.triage-drawer-more:hover { background: var(--selected); color: var(--ink); }
 .triage-drawer-row {
   display: flex;
   align-items: center;

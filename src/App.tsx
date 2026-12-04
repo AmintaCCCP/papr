@@ -434,6 +434,17 @@ export default function App() {
 
   // ── command-palette actions ──
   const handleCommand = (action: CommandAction) => {
+    // ArticleList owns the triage listener events. If the briefing view
+    // replaced it, close the briefing and deliver the command on the next
+    // tick, once ArticleList has mounted — otherwise it silently does nothing.
+    const dispatchToList = (name: string) => {
+      if (useUi.getState().briefingOpen) {
+        useUi.getState().setBriefingOpen(false);
+        window.setTimeout(() => window.dispatchEvent(new Event(name)), 0);
+      } else {
+        window.dispatchEvent(new Event(name));
+      }
+    };
     switch (action) {
       case "mark-all-read": markAllRead(); break;
       case "toggle-theme":
@@ -457,17 +468,17 @@ export default function App() {
       case "opml": openSettings("subscriptions"); break;
       case "open-settings": openSettings(); break;
       case "triage-run":
-        window.dispatchEvent(new Event("papr:triage-run"));
+        dispatchToList("papr:triage-run");
         break;
       case "triage-filter-all": useUi.getState().setTriageFilter("all"); break;
       case "triage-filter-pick": useUi.getState().setTriageFilter("pick"); break;
       case "triage-filter-untriaged": useUi.getState().setTriageFilter("untriaged"); break;
       case "triage-filter-low": useUi.getState().setTriageFilter("low"); break;
       case "triage-toggle-drawer":
-        window.dispatchEvent(new Event("papr:triage-toggle-drawer"));
+        dispatchToList("papr:triage-toggle-drawer");
         break;
       case "triage-rescue":
-        window.dispatchEvent(new Event("papr:triage-rescue"));
+        dispatchToList("papr:triage-rescue");
         break;
     }
   };

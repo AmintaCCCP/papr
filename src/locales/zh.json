@@ -1186,6 +1186,7 @@
     "drawerCollapse": "收起",
     "drawerDismissAll": "将这些标为已读 ({{count}})",
     "drawerDismissedUndo": "已将 {{count}} 篇低分待审标为已读",
+    "drawerLoadMore": "再看 {{count}} 篇",
     "drawerEmpty": "太棒了，当前没有被判为低相关度的文章。",
     "rescueShort": "救回",
     "rescueFull": "救回 · 并非低相关",

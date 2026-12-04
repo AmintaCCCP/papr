@@ -1186,6 +1186,7 @@
     "drawerCollapse": "Collapse",
     "drawerDismissAll": "Mark these as read ({{count}})",
     "drawerDismissedUndo": "Marked {{count}} low-relevance articles as read",
+    "drawerLoadMore": "Show {{count}} more",
     "drawerEmpty": "Nothing to review here.",
     "rescueShort": "Rescue",
     "rescueFull": "Rescue · not low relevance",

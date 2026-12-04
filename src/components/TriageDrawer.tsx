@@ -30,10 +30,13 @@ export default function TriageDrawer({
   const { t } = useTranslation();
   const qc = useQueryClient();
   const [expanded, setExpanded] = useState(false);
+  // The drawer pages rather than silently truncating at 100 rows.
+  const [limit, setLimit] = useState(100);
+  const listKey = ["triage-low", query, unreadOnly, limit];
 
   const lowQuery = useQuery({
-    queryKey: ["triage-low", query, unreadOnly],
-    queryFn: () => api.triageListLowReview(query, unreadOnly, 100),
+    queryKey: listKey,
+    queryFn: () => api.triageListLowReview(query, unreadOnly, limit),
     enabled: expanded,
   });
 
@@ -69,38 +72,56 @@ export default function TriageDrawer({
 
   const runDismiss = (ids: number[]) => {
     if (ids.length === 0) return;
-    const key = ["triage-low", query, unreadOnly];
     withUndo({
       text: t("triage.drawerDismissedUndo", { count: ids.length }),
       apply: () => {
-        qc.setQueryData<ArticleSummary[]>(key, []);
+        qc.setQueryData<ArticleSummary[]>(listKey, []);
         qc.setQueryData<TriageCounts>(["triage-counts", query, unreadOnly], (old) =>
           old ? { ...old, lowReview: Math.max(0, old.lowReview - ids.length) } : old,
         );
       },
       commit: () => {
-        void api.triageDismissLowBatch(ids).then(() => {
-          void qc.invalidateQueries({ queryKey: key });
-          void qc.invalidateQueries({ queryKey: ["triage-counts"] });
-          void qc.invalidateQueries({ queryKey: ["articles"] });
-        });
+        void api
+          .triageDismissLowBatch(ids)
+          .then(() => {
+            void qc.invalidateQueries({ queryKey: ["triage-low"] });
+            void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+            void qc.invalidateQueries({ queryKey: ["articles"] });
+          })
+          .catch((e) => {
+            // The optimistic removal is already on screen; restore server
+            // truth instead of leaving the drawer empty on a failed commit.
+            useToasts.getState().push({
+              text: String(e),
+              tone: "error",
+              duration: 7000,
+            });
+            void qc.invalidateQueries({ queryKey: ["triage-low"] });
+            void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+            void qc.invalidateQueries({ queryKey: ["articles"] });
+          });
       },
       revert: () => {
-        void qc.invalidateQueries({ queryKey: key });
+        void qc.invalidateQueries({ queryKey: ["triage-low"] });
         void qc.invalidateQueries({ queryKey: ["triage-counts"] });
       },
     });
   };
 
   // Collapsed, the list query has not loaded, so fetch and snapshot the ids
-  // now; the undo snapshot must be fixed at click time.
+  // now; the undo snapshot must be fixed at click time. The backend caps one
+  // dismiss at 500 rows, so the toast reports the ids actually captured.
   const dismiss = async () => {
     if (expanded) {
       runDismiss(rows.map((r) => r.id));
       return;
     }
     try {
-      const list = await api.triageListLowReview(query, unreadOnly, 500);
+      const list = await api.triageListLowReview(
+        query,
+        unreadOnly,
+        Math.min(lowCount, 500),
+      );
       runDismiss(list.map((r) => r.id));
     } catch (e) {
       useToasts.getState().push({
@@ -128,7 +149,9 @@ export default function TriageDrawer({
               label: t("triage.trackAsTopicCta", { tag: top }),
               run: () => {
                 window.dispatchEvent(
-                  new CustomEvent("papr:create-topic-from-tag", { detail: { tag: top } }),
+                  new CustomEvent("papr:create-topic-from-tag", {
+                    detail: { tag: top, articleId: article.id },
+                  }),
                 );
               },
             }
@@ -222,6 +245,15 @@ export default function TriageDrawer({
               </button>
             </div>
           ))}
+          {rows.length >= limit && rows.length < lowCount && (
+            <button
+              type="button"
+              className="triage-drawer-more"
+              onClick={() => setLimit((l) => Math.min(500, l + 100))}
+            >
+              {t("triage.drawerLoadMore", { count: lowCount - rows.length })}
+            </button>
+          )}
         </div>
       )}
     </div>
