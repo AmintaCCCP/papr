@@ -263,6 +263,34 @@ describe("AiSettingsSection", () => {
     expect(h.setSetting).toHaveBeenCalledTimes(1);
   });
 
+  it("saves a clear typed over unsaved text before settings finish loading", async () => {
+    // The reported sequence: type "B", then clear the field, then blur — all
+    // before the init read returns "A". The blur must still write "".
+    let release: (v: string | null) => void = () => {};
+    const pending = new Promise<string | null>((res) => {
+      release = res;
+    });
+    h.getSetting.mockImplementation(async (key: string) => {
+      if (key === "ai_summary_prompt") return pending;
+      return null;
+    });
+    const { container } = renderSection();
+    const area = await waitFor(() => {
+      const el = container.querySelector<HTMLTextAreaElement>(".ai-prompt-input");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.change(area, { target: { value: "B" } });
+    fireEvent.change(area, { target: { value: "" } });
+    fireEvent.blur(area);
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledWith("ai_summary_prompt", ""));
+
+    release("A");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(area.value).toBe("");
+  });
+
   it("keeps the prompt baseline on a failed save so the text can be resubmitted", async () => {
     h.setSetting.mockRejectedValueOnce(new Error("write failed"));
     const { container } = renderSection();
