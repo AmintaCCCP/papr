@@ -9,6 +9,7 @@
 //! the desktop app maps that to "the user closed the AI panel".
 
 use crate::error::{AppError, AppResult};
+use crate::models::{AiTier, OllamaModelInfo};
 use reqwest::{Client, Response};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -192,21 +193,48 @@ pub enum ConversationMessage {
     },
 }
 
+/// Token accounting for one AI call. When the provider reports usage over SSE
+/// this carries the exact numbers; otherwise [`estimate_tokens`] fills them in
+/// and `is_estimated` is set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub is_estimated: bool,
+}
+
 /// Result of one streamed model turn (text + any requested tool calls).
 pub struct TurnOutcome {
     pub text: String,
     pub tool_calls: Vec<ToolCallRequest>,
     pub completed: bool,
+    pub usage: TokenUsage,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Provider {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
     Anthropic,
     OpenAi,
     /// DeepSeek exposes an OpenAI-compatible API (same `/chat/completions`
     /// endpoint, request body and SSE shape), so it reuses the OpenAI request
     /// and parsing paths; only the default base URL and model differ.
     DeepSeek,
+    /// A local Ollama (or any OpenAI-compatible local server). No API key is
+    /// required; the default base URL is the loopback endpoint. Requests reuse
+    /// the OpenAI path; only the defaults and zero-cost classification differ.
+    Ollama,
+}
+
+/// A resolved `Provider` for callers that only hold the settings string (the
+/// CLI, the test command). Unknown values fall back to Anthropic, matching
+/// [`AiConfig::new`]'s long-standing behaviour.
+pub fn provider_from_str(s: &str) -> Provider {
+    match s {
+        "openai" => Provider::OpenAi,
+        "deepseek" => Provider::DeepSeek,
+        "ollama" => Provider::Ollama,
+        _ => Provider::Anthropic,
+    }
 }
 
 /// Resolved AI configuration read from the settings table.
@@ -225,6 +253,13 @@ pub struct AiConfig {
     /// official endpoint; an override points at any compatible provider
     /// (OpenRouter, Groq, DeepSeek, a local server, …).
     base_url: String,
+    /// True when the call targets a local model (Ollama, or any loopback
+    /// OpenAI-compatible server): always free, never subject to the cloud
+    /// budget cap, and sent without an auth header when the key is empty.
+    is_local: bool,
+    /// Which configured slot this config came from. The ledger records it so
+    /// the panel can show Fast/Strong spend separately.
+    tier: AiTier,
 }
 
 impl AiConfig {
@@ -235,21 +270,45 @@ impl AiConfig {
         model: Option<String>,
         base_url: Option<String>,
     ) -> AppResult<Self> {
+        Self::new_for_tier(provider, api_key, model, base_url, AiTier::Strong)
+    }
+
+    /// Build a config tagged with its routing slot. Same normalisation as
+    /// [`AiConfig::new`], plus the tier the usage ledger records.
+    pub fn new_for_tier(
+        provider: Option<String>,
+        api_key: Option<String>,
+        model: Option<String>,
+        base_url: Option<String>,
+        tier: AiTier,
+    ) -> AppResult<Self> {
+        let provider = provider_from_str(provider.as_deref().unwrap_or(""));
+        // Trim the base URL first: whether the endpoint counts as local depends
+        // on the final (post-default) URL, so normalise before classifying.
+        let base_url = base_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| provider.default_base_url().to_string());
+        // Locality is a property of the endpoint, not the provider: an Ollama
+        // pointed at a remote gateway is a network call like any other and must
+        // keep its key and count against the cloud budget. The default Ollama
+        // URL is loopback, so a plain `provider = ollama` stays zero-key.
+        let is_local = Self::is_loopback_url(&base_url);
+
         // Trim the key: it lands verbatim in an auth header (`x-api-key` /
         // `Authorization`). A pasted key routinely carries a trailing newline
         // or space from the clipboard — left in, that either trips reqwest's
         // header-value validation or earns a 401 from the provider. Trim like
         // `base_url` already does so the stored value is normalised at the one
         // chokepoint, independent of any frontend trimming.
-        let api_key = api_key
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| AppError::code("noAiKey"))?;
-        let provider = match provider.as_deref() {
-            Some("openai") => Provider::OpenAi,
-            Some("deepseek") => Provider::DeepSeek,
-            _ => Provider::Anthropic,
-        };
+        //
+        // A local endpoint (Ollama, or a loopback OpenAI-compatible server)
+        // legitimately has no key — accept an empty string there and send no
+        // auth header. Any remote endpoint still requires one.
+        let api_key = api_key.map(|k| k.trim().to_string()).unwrap_or_default();
+        if api_key.is_empty() && !is_local {
+            return Err(AppError::code("noAiKey"));
+        }
         // Likewise trim the model name — it is JSON-serialised into the
         // request body, and a stray space/newline yields a "model not found".
         let model = model
@@ -259,16 +318,15 @@ impl AiConfig {
                 Provider::Anthropic => "claude-sonnet-4-6".to_string(),
                 Provider::OpenAi => "gpt-4.1-mini".to_string(),
                 Provider::DeepSeek => "deepseek-chat".to_string(),
+                Provider::Ollama => "qwen2.5:7b".to_string(),
             });
-        let base_url = base_url
-            .map(|u| u.trim().trim_end_matches('/').to_string())
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| provider.default_base_url().to_string());
         Ok(AiConfig {
             provider,
             api_key,
             model,
             base_url,
+            is_local,
+            tier,
         })
     }
 
@@ -276,6 +334,43 @@ impl AiConfig {
     /// exposed.
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// The stored provider identifier (`anthropic` / `openai` / `deepseek` /
+    /// `ollama`), safe to log and persist.
+    pub fn provider_str(&self) -> &'static str {
+        match self.provider {
+            Provider::Anthropic => "anthropic",
+            Provider::OpenAi => "openai",
+            Provider::DeepSeek => "deepseek",
+            Provider::Ollama => "ollama",
+        }
+    }
+
+    /// Whether this config targets a free local model.
+    pub fn is_local(&self) -> bool {
+        self.is_local
+    }
+
+    /// The routing slot this config was resolved for.
+    pub fn tier(&self) -> AiTier {
+        self.tier
+    }
+
+    /// True when `url` points at the loopback interface (`localhost`,
+    /// `127.0.0.1`, `::1`) — the only place an empty API key is tolerated for a
+    /// non-Ollama provider. A malformed URL is not loopback.
+    ///
+    /// `Url::host_str()` returns the serialized host, and an IPv6 literal keeps
+    /// its brackets (`"[::1]"`), so both spellings are matched.
+    pub fn is_loopback_url(url: &str) -> bool {
+        let Ok(parsed) = url::Url::parse(url.trim()) else {
+            return false;
+        };
+        matches!(
+            parsed.host_str(),
+            Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
+        )
     }
 }
 
@@ -289,14 +384,31 @@ impl Provider {
             // DeepSeek serves the OpenAI-compatible API at this root; our code
             // appends `/chat/completions`.
             Provider::DeepSeek => "https://api.deepseek.com",
+            // Ollama's OpenAI-compatible surface lives under `/v1`.
+            Provider::Ollama => "http://127.0.0.1:11434/v1",
         }
     }
 
     /// Whether this provider speaks the Anthropic or the OpenAI wire format
-    /// (request body, endpoint path, and SSE shape). DeepSeek is
-    /// OpenAI-compatible, so it shares OpenAI's request and parsing paths.
+    /// (request body, endpoint path, and SSE shape). DeepSeek and Ollama are
+    /// OpenAI-compatible, so they share OpenAI's request and parsing paths.
     fn is_openai_compatible(self) -> bool {
-        matches!(self, Provider::OpenAi | Provider::DeepSeek)
+        matches!(
+            self,
+            Provider::OpenAi | Provider::DeepSeek | Provider::Ollama
+        )
+    }
+}
+
+/// Ensure a base URL ends in `/v1` for a `chat/completions` request. Ollama's
+/// OpenAI surface lives under `/v1`, and users routinely paste the bare root
+/// (`http://127.0.0.1:11434`). Non-Ollama URLs are returned untouched.
+fn openai_chat_base(cfg: &AiConfig) -> String {
+    let base = cfg.base_url.as_str();
+    if cfg.provider == Provider::Ollama && !base.ends_with("/v1") {
+        format!("{base}/v1")
+    } else {
+        base.to_string()
     }
 }
 
@@ -308,6 +420,8 @@ pub struct ChatOutcome {
     /// the channel mid-stream (the user closed the AI panel) — the text is then
     /// a truncated fragment that callers must not persist as a finished result.
     pub completed: bool,
+    /// Input/output token counts, reported by the provider or estimated.
+    pub usage: TokenUsage,
 }
 
 /// Stream a single-turn chat completion, forwarding each token to `sink`.
@@ -348,6 +462,7 @@ pub async fn stream_chat_cancellable(
     Ok(ChatOutcome {
         text: outcome.text,
         completed: outcome.completed,
+        usage: outcome.usage,
     })
 }
 
@@ -412,6 +527,48 @@ async fn send_cancellable(
     } else {
         Ok(Some(req.send().await?))
     }
+}
+
+/// POST an OpenAI-compatible streaming request, retrying once without
+/// `stream_options` if the server rejects it with HTTP 400 (some third-party
+/// gateways and older proxies do not know the field).
+async fn post_openai_chat(
+    client: &Client,
+    url: &str,
+    mut body: Value,
+    cfg: &AiConfig,
+    cancel: Option<&CancelSignal>,
+) -> AppResult<Option<Response>> {
+    let send = |body: &Value| {
+        let mut req = client
+            .post(url.to_string())
+            .timeout(AI_REQUEST_TIMEOUT)
+            .json(body);
+        if !cfg.api_key.is_empty() {
+            req = req.bearer_auth(&cfg.api_key);
+        }
+        send_cancellable(req, cancel)
+    };
+    let Some(resp) = send(&body).await? else {
+        return Ok(None);
+    };
+    if resp.status() == reqwest::StatusCode::BAD_REQUEST && body.get("stream_options").is_some() {
+        // Only a rejection that names `stream_options` means the gateway does
+        // not know the field. Any other 400 (bad model, context length, auth)
+        // must keep its original error instead of being retried and masked.
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if text.to_ascii_lowercase().contains("stream_options") {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("stream_options");
+            }
+            return send(&body).await;
+        }
+        // Keep the `ensure_success` prefix: `is_tool_unsupported_error` matches
+        // on "AI API error 400/422" to trigger the no-tools retry.
+        return Err(AppError::other(format!("AI API error {status}: {text}")));
+    }
+    Ok(Some(resp))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -531,21 +688,25 @@ async fn stream_anthropic_conversation(
         }
     }
 
-    let req = client
+    let mut req = client
         .post(format!("{}/messages", cfg.base_url))
-        .header("x-api-key", &cfg.api_key)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
         .timeout(AI_REQUEST_TIMEOUT)
         .json(&body);
+    if !cfg.api_key.is_empty() {
+        req = req.header("x-api-key", &cfg.api_key);
+    }
     let Some(resp) = send_cancellable(req, cancel).await? else {
         return Ok(TurnOutcome {
             text: String::new(),
             tool_calls: Vec::new(),
             completed: false,
+            usage: TokenUsage::default(),
         });
     };
-    consume_sse_turn(resp, sink, Provider::Anthropic, cancel).await
+    let input_text = conversation_input_text(system, messages, tools);
+    consume_sse_turn(resp, sink, Provider::Anthropic, &input_text, cancel).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -616,6 +777,7 @@ async fn stream_openai_conversation(
         "model": cfg.model,
         "max_tokens": max_tokens,
         "stream": true,
+        "stream_options": { "include_usage": true },
         "messages": wire_msgs,
     });
     if !tools.is_empty() {
@@ -638,19 +800,19 @@ async fn stream_openai_conversation(
         }
     }
 
-    let req = client
-        .post(format!("{}/chat/completions", cfg.base_url))
-        .bearer_auth(&cfg.api_key)
-        .timeout(AI_REQUEST_TIMEOUT)
-        .json(&body);
-    let Some(resp) = send_cancellable(req, cancel).await? else {
+    let url = format!("{}/chat/completions", openai_chat_base(cfg));
+    // A local model may legitimately carry no key; sending `Bearer ` (empty)
+    // makes some reverse proxies and Ollama reject the request outright.
+    let Some(resp) = post_openai_chat(client, &url, body, cfg, cancel).await? else {
         return Ok(TurnOutcome {
             text: String::new(),
             tool_calls: Vec::new(),
             completed: false,
+            usage: TokenUsage::default(),
         });
     };
-    consume_sse_turn(resp, sink, Provider::OpenAi, cancel).await
+    let input_text = conversation_input_text(system, messages, tools);
+    consume_sse_turn(resp, sink, Provider::OpenAi, &input_text, cancel).await
 }
 
 #[derive(Default)]
@@ -660,6 +822,7 @@ struct PartialToolCall {
     args_json: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_sse_turn_line(
     line: &str,
     provider: Provider,
@@ -667,6 +830,7 @@ fn handle_sse_turn_line(
     partials: &mut std::collections::BTreeMap<usize, PartialToolCall>,
     saw_end: &mut bool,
     truncated: &mut bool,
+    usage: &mut TokenUsage,
     sink: &mut DeltaSink<'_>,
 ) -> AppResult<LineOutcome> {
     let Some(data) = line.trim().strip_prefix("data:") else {
@@ -688,6 +852,9 @@ fn handle_sse_turn_line(
     if let Some(msg) = extract_error(&value, provider) {
         return Err(AppError::other(format!("AI stream error: {msg}")));
     }
+    // Usage can arrive on any frame; capture it whenever present so the last
+    // frame carrying it wins.
+    absorb_usage(&value, provider, usage);
     match provider {
         Provider::Anthropic => {
             let ev_type = value["type"].as_str().unwrap_or("");
@@ -729,7 +896,7 @@ fn handle_sse_turn_line(
                 }
             }
         }
-        Provider::OpenAi | Provider::DeepSeek => {
+        Provider::OpenAi | Provider::DeepSeek | Provider::Ollama => {
             if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
                 *saw_end = true;
                 // `finish_reason: "length"` = cut off by the output cap; the
@@ -766,10 +933,43 @@ fn handle_sse_turn_line(
     Ok(LineOutcome::Continue)
 }
 
+/// Flatten a conversation into one string for the token-estimate fallback.
+/// Tool definitions and tool-call arguments are part of the wire payload the
+/// provider bills for, so they are counted too, not just prose.
+fn conversation_input_text(
+    system: &str,
+    messages: &[ConversationMessage],
+    tools: &[ToolDef],
+) -> String {
+    let mut out = String::from(system);
+    for t in tools {
+        out.push('\n');
+        out.push_str(t.name);
+        out.push_str(t.description);
+        out.push_str(&t.input_schema.to_string());
+    }
+    for m in messages {
+        out.push('\n');
+        match m {
+            ConversationMessage::User(t) => out.push_str(t),
+            ConversationMessage::Assistant { text, tool_calls } => {
+                out.push_str(text);
+                for c in tool_calls {
+                    out.push_str(&c.name);
+                    out.push_str(&c.arguments.to_string());
+                }
+            }
+            ConversationMessage::ToolResult { content, .. } => out.push_str(content),
+        }
+    }
+    out
+}
+
 async fn consume_sse_turn(
     resp: reqwest::Response,
     sink: &mut DeltaSink<'_>,
     provider: Provider,
+    input_text: &str,
     cancel: Option<&CancelSignal>,
 ) -> AppResult<TurnOutcome> {
     let mut resp = ensure_success(resp, "AI API", cancel).await?;
@@ -779,23 +979,35 @@ async fn consume_sse_turn(
         std::collections::BTreeMap::new();
     let mut saw_end = false;
     let mut truncated = false;
+    // Unseen until a usage frame reports each counter (see USAGE_UNSEEN).
+    let mut usage = TokenUsage {
+        input_tokens: USAGE_UNSEEN,
+        output_tokens: USAGE_UNSEEN,
+        is_estimated: false,
+    };
 
     loop {
         let maybe_chunk = if let Some(sig) = cancel {
             if sig.is_cancelled() {
+                finalize_usage(&mut usage, input_text, &full);
                 return Ok(TurnOutcome {
                     text: full,
                     tool_calls: Vec::new(),
                     completed: false,
+                    usage,
                 });
             }
             tokio::select! {
                 biased;
                 _ = sig.cancelled() => {
+                    // Cancelled before a final usage frame: settle any counters
+                    // still unseen so a sentinel never reaches the ledger.
+                    finalize_usage(&mut usage, input_text, &full);
                     return Ok(TurnOutcome {
                         text: full,
                         tool_calls: Vec::new(),
                         completed: false,
+                        usage,
                     });
                 }
                 res = resp.chunk() => res?,
@@ -822,14 +1034,17 @@ async fn consume_sse_turn(
                 &mut partials,
                 &mut saw_end,
                 &mut truncated,
+                &mut usage,
                 &mut *sink,
             )? {
                 LineOutcome::Continue => {}
                 LineOutcome::ChannelClosed => {
+                    finalize_usage(&mut usage, input_text, &full);
                     return Ok(TurnOutcome {
                         text: full,
                         tool_calls: Vec::new(),
                         completed: false,
+                        usage,
                     });
                 }
             }
@@ -844,14 +1059,17 @@ async fn consume_sse_turn(
             &mut partials,
             &mut saw_end,
             &mut truncated,
+            &mut usage,
             &mut *sink,
         )? {
             LineOutcome::Continue => {}
             LineOutcome::ChannelClosed => {
+                finalize_usage(&mut usage, input_text, &full);
                 return Ok(TurnOutcome {
                     text: full,
                     tool_calls: Vec::new(),
                     completed: false,
+                    usage,
                 });
             }
         }
@@ -900,10 +1118,12 @@ async fn consume_sse_turn(
         Vec::new()
     };
 
+    finalize_usage(&mut usage, &input_text, &full);
     Ok(TurnOutcome {
         text: full,
         tool_calls,
         completed,
+        usage,
     })
 }
 
@@ -917,6 +1137,20 @@ pub async fn complete_chat(
     user: &str,
     max_tokens: u32,
 ) -> AppResult<String> {
+    Ok(complete_chat_usage(client, cfg, system, user, max_tokens)
+        .await?
+        .0)
+}
+
+/// Like [`complete_chat`], but also returns the token accounting so a caller
+/// that keeps the usage ledger (translation) does not have to re-estimate it.
+pub async fn complete_chat_usage(
+    client: &Client,
+    cfg: &AiConfig,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> AppResult<(String, TokenUsage)> {
     // A sink that discards deltas; `consume_sse` still accumulates the full text.
     let mut discard = |_: &str| true;
     let outcome = if cfg.provider.is_openai_compatible() {
@@ -924,7 +1158,7 @@ pub async fn complete_chat(
     } else {
         stream_anthropic(client, cfg, system, user, &mut discard, max_tokens).await
     }?;
-    Ok(outcome.text)
+    Ok((outcome.text, outcome.usage))
 }
 
 /// Run a completion to the end with wakeable cancellation support.
@@ -1019,16 +1253,18 @@ async fn stream_anthropic(
         "stream": true,
         "messages": [{ "role": "user", "content": user }],
     });
-    let resp = client
+    let mut req = client
         .post(format!("{}/messages", cfg.base_url))
-        .header("x-api-key", &cfg.api_key)
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
         .timeout(AI_REQUEST_TIMEOUT)
-        .json(&body)
-        .send()
-        .await?;
-    consume_sse(resp, sink, Provider::Anthropic).await
+        .json(&body);
+    if !cfg.api_key.is_empty() {
+        req = req.header("x-api-key", &cfg.api_key);
+    }
+    let resp = req.send().await?;
+    let input_text = format!("{system}\n{user}");
+    consume_sse(resp, sink, Provider::Anthropic, &input_text).await
 }
 
 async fn stream_openai(
@@ -1043,19 +1279,219 @@ async fn stream_openai(
         "model": cfg.model,
         "max_tokens": max_tokens,
         "stream": true,
+        "stream_options": { "include_usage": true },
         "messages": [
             { "role": "system", "content": system },
             { "role": "user", "content": user },
         ],
     });
-    let resp = client
-        .post(format!("{}/chat/completions", cfg.base_url))
-        .bearer_auth(&cfg.api_key)
-        .timeout(AI_REQUEST_TIMEOUT)
-        .json(&body)
-        .send()
-        .await?;
-    consume_sse(resp, sink, Provider::OpenAi).await
+    let url = format!("{}/chat/completions", openai_chat_base(cfg));
+    let Some(resp) = post_openai_chat(client, &url, body, cfg, None).await? else {
+        return Ok(ChatOutcome {
+            text: String::new(),
+            completed: false,
+            usage: TokenUsage::default(),
+        });
+    };
+    let input_text = format!("{system}\n{user}");
+    consume_sse(resp, sink, Provider::OpenAi, &input_text).await
+}
+
+/// Fold a provider usage frame into the running totals. Anthropic splits the
+/// numbers across two events (`message_start` carries input tokens,
+/// `message_delta` carries output); OpenAI-compatible servers emit a single
+/// final chunk with `usage` when `stream_options.include_usage` is honoured.
+/// Sentinel for a usage counter the server never reported. Distinct from a
+/// reported `0` (a real empty completion), so [`finalize_usage`] estimates
+/// only the fields actually missing.
+const USAGE_UNSEEN: u64 = u64::MAX;
+
+fn absorb_usage(value: &Value, provider: Provider, usage: &mut TokenUsage) {
+    match provider {
+        Provider::Anthropic => {
+            if let Some(n) = value["message"]["usage"]["input_tokens"].as_u64() {
+                usage.input_tokens = n;
+            }
+            if let Some(n) = value["usage"]["input_tokens"].as_u64() {
+                usage.input_tokens = n;
+            }
+            if let Some(n) = value["usage"]["output_tokens"].as_u64() {
+                usage.output_tokens = n;
+            }
+        }
+        Provider::OpenAi | Provider::DeepSeek | Provider::Ollama => {
+            if let Some(n) = value["usage"]["prompt_tokens"].as_u64() {
+                usage.input_tokens = n;
+            }
+            if let Some(n) = value["usage"]["completion_tokens"].as_u64() {
+                usage.output_tokens = n;
+            }
+        }
+    }
+}
+
+/// Deterministic local token estimate used when the provider reports none.
+/// ASCII runs at ~4 chars/token, CJK (everything non-ASCII) at ~1.5.
+pub fn estimate_tokens(text: &str) -> u64 {
+    let mut ascii: u64 = 0;
+    let mut non_ascii: u64 = 0;
+    for c in text.chars() {
+        if c.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    let a = (ascii as f64 / 4.0).ceil() as u64;
+    let n = (non_ascii as f64 / 1.5).ceil() as u64;
+    a + n
+}
+
+/// Fill any missing half of `usage` from the texts, flagging it as estimated.
+/// Replace any still-unreported counter sentinel with `0`. Guard for callers
+/// that record a usage value without running it through [`finalize_usage`]
+/// (e.g. a stream cancelled before its first usage frame).
+pub fn settle_usage(mut usage: TokenUsage) -> TokenUsage {
+    if usage.input_tokens == USAGE_UNSEEN {
+        usage.input_tokens = 0;
+    }
+    if usage.output_tokens == USAGE_UNSEEN {
+        usage.output_tokens = 0;
+    }
+    usage
+}
+
+fn finalize_usage(usage: &mut TokenUsage, input_text: &str, output_text: &str) {
+    if usage.input_tokens == USAGE_UNSEEN {
+        usage.input_tokens = estimate_tokens(input_text);
+        usage.is_estimated = true;
+    }
+    if usage.output_tokens == USAGE_UNSEEN {
+        usage.output_tokens = estimate_tokens(output_text);
+        usage.is_estimated = true;
+    }
+}
+
+/// USD price per 1M tokens for a model, as `(input, output)`. Local models are
+/// free; unknown cloud models fall back to a mid-range rate.
+fn model_rates(model: &str, is_local: bool) -> (f64, f64) {
+    if is_local {
+        return (0.0, 0.0);
+    }
+    let m = model.to_ascii_lowercase();
+    if m.contains("claude-sonnet-4")
+        || m.contains("claude-3-7-sonnet")
+        || m.contains("claude-3-5-sonnet")
+    {
+        (3.0, 15.0)
+    } else if m.contains("claude-haiku") {
+        (0.8, 4.0)
+    } else if m.contains("claude-opus") {
+        (15.0, 75.0)
+    } else if m.contains("gpt-4o-mini") {
+        (0.15, 0.60)
+    } else if m.contains("gpt-4.1-mini") {
+        (0.40, 1.60)
+    } else if m.contains("gpt-4o") {
+        (2.50, 10.0)
+    } else if m.contains("gpt-4.1") {
+        (2.0, 8.0)
+    } else if m.contains("deepseek-reasoner") {
+        (0.55, 2.19)
+    } else if m.contains("deepseek-chat") {
+        (0.27, 1.10)
+    } else {
+        (1.0, 3.0)
+    }
+}
+
+/// Estimated cost in USD for one call, rounded to 6 decimals.
+pub fn estimate_cost_usd(
+    model: &str,
+    is_local: bool,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> f64 {
+    let (in_rate, out_rate) = model_rates(model, is_local);
+    let usd = (input_tokens as f64 * in_rate + output_tokens as f64 * out_rate) / 1_000_000.0;
+    (usd * 1_000_000.0).round() / 1_000_000.0
+}
+
+/// Query a local Ollama server for its installed models. Uses a 3-second
+/// timeout and the root of `base_url` (the `/v1` suffix is stripped), so the
+/// same setting that drives chat also drives discovery.
+pub async fn detect_ollama_models(
+    client: &Client,
+    base_url: Option<&str>,
+    include_embeddings: bool,
+) -> AppResult<Vec<OllamaModelInfo>> {
+    let raw = base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http://127.0.0.1:11434");
+    let root = raw.trim_end_matches('/').trim_end_matches("/v1");
+    let url = format!("{root}/api/tags");
+    let resp = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.get(&url).timeout(Duration::from_secs(3)).send(),
+    )
+    .await
+    .map_err(|_| AppError::other("Ollama did not respond within 3s"))??;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(AppError::other(format!(
+            "Ollama returned HTTP {} for {url}",
+            status.as_u16()
+        )));
+    }
+    // Bound the body: a misconfigured URL can return an arbitrarily large page
+    // (or stream forever), and the model list is small.
+    const MAX_PROBE_BYTES: usize = 8 * 1024 * 1024;
+    let mut resp = resp;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if buf.len() + chunk.len() > MAX_PROBE_BYTES {
+            return Err(AppError::other(format!(
+                "Ollama response from {url} exceeds {MAX_PROBE_BYTES} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&buf).map_err(|e| {
+        AppError::other(format!("Ollama returned invalid JSON from {url}: {e}"))
+    })?;
+    // HTTP 200 with `{}` is a misconfigured endpoint, not "no models
+    // installed": require the `models` array so the UI can tell them apart.
+    let Some(models) = value.get("models").and_then(Value::as_array) else {
+        return Err(AppError::other(format!(
+            "Ollama response from {url} has no models array"
+        )));
+    };
+    let mut out = Vec::new();
+    for m in models {
+        let name = m["name"].as_str().unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        if !include_embeddings {
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("nomic-embed")
+                || lower.starts_with("bge-")
+                || lower.starts_with("mxbai-embed")
+            {
+                continue;
+            }
+        }
+        out.push(OllamaModelInfo {
+            name: name.to_string(),
+            size_bytes: m["size"].as_u64().unwrap_or(0),
+            parameter_size: m["details"]["parameter_size"]
+                .as_str()
+                .map(str::to_string),
+            family: m["details"]["family"].as_str().map(str::to_string),
+        });
+    }
+    Ok(out)
 }
 
 /// What to do after handling one SSE line.
@@ -1074,6 +1510,7 @@ fn handle_sse_line(
     line: &str,
     provider: Provider,
     full: &mut String,
+    usage: &mut TokenUsage,
     sink: &mut DeltaSink<'_>,
 ) -> AppResult<LineOutcome> {
     let Some(data) = line.trim().strip_prefix("data:") else {
@@ -1092,6 +1529,7 @@ fn handle_sse_line(
     if let Some(msg) = extract_error(&value, provider) {
         return Err(AppError::other(format!("AI stream error: {msg}")));
     }
+    absorb_usage(&value, provider, usage);
     if let Some(text) = extract_delta(&value, provider) {
         full.push_str(&text);
         // The sink returning `false` means the consumer went away (the desktop
@@ -1111,11 +1549,18 @@ async fn consume_sse(
     resp: reqwest::Response,
     sink: &mut DeltaSink<'_>,
     provider: Provider,
+    input_text: &str,
 ) -> AppResult<ChatOutcome> {
     let mut resp = ensure_success(resp, "AI API", None).await?;
 
     let mut buf: Vec<u8> = Vec::new();
     let mut full = String::new();
+    // Unseen until a usage frame reports each counter (see USAGE_UNSEEN).
+    let mut usage = TokenUsage {
+        input_tokens: USAGE_UNSEEN,
+        output_tokens: USAGE_UNSEEN,
+        is_estimated: false,
+    };
 
     while let Some(chunk) = resp.chunk().await? {
         buf.extend_from_slice(&chunk);
@@ -1130,12 +1575,14 @@ async fn consume_sse(
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let raw: Vec<u8> = buf.drain(..=pos).collect();
             let line = String::from_utf8_lossy(&raw);
-            match handle_sse_line(&line, provider, &mut full, &mut *sink)? {
+            match handle_sse_line(&line, provider, &mut full, &mut usage, &mut *sink)? {
                 LineOutcome::Continue => {}
                 LineOutcome::ChannelClosed => {
+                    finalize_usage(&mut usage, input_text, &full);
                     return Ok(ChatOutcome {
                         text: full,
                         completed: false,
+                        usage,
                     });
                 }
             }
@@ -1149,19 +1596,23 @@ async fn consume_sse(
     // response — would be left unprocessed in `buf` and silently dropped.
     if !buf.is_empty() {
         let line = String::from_utf8_lossy(&buf);
-        match handle_sse_line(&line, provider, &mut full, &mut *sink)? {
+        match handle_sse_line(&line, provider, &mut full, &mut usage, &mut *sink)? {
             LineOutcome::Continue => {}
             LineOutcome::ChannelClosed => {
+                finalize_usage(&mut usage, input_text, &full);
                 return Ok(ChatOutcome {
                     text: full,
                     completed: false,
+                    usage,
                 });
             }
         }
     }
+    finalize_usage(&mut usage, input_text, &full);
     Ok(ChatOutcome {
         text: full,
         completed: true,
+        usage,
     })
 }
 
@@ -1174,10 +1625,12 @@ async fn consume_sse(
 fn extract_error(v: &Value, provider: Provider) -> Option<String> {
     let err = match provider {
         Provider::Anthropic => (v["type"] == "error").then(|| &v["error"]),
-        // DeepSeek is OpenAI-compatible; in practice it always reaches this
-        // function tagged as `OpenAi` (see `stream_openai`), but handle it
-        // identically so the match stays exhaustive.
-        Provider::OpenAi | Provider::DeepSeek => v.get("error").filter(|e| e.is_object()),
+        // DeepSeek / Ollama are OpenAI-compatible; in practice they reach
+        // this function tagged as `OpenAi` (see `stream_openai`), but handle
+        // them identically so the match stays exhaustive.
+        Provider::OpenAi | Provider::DeepSeek | Provider::Ollama => {
+            v.get("error").filter(|e| e.is_object())
+        }
     }?;
     Some(
         err["message"]
@@ -1197,8 +1650,9 @@ fn extract_delta(v: &Value, provider: Provider) -> Option<String> {
                 None
             }
         }
-        // DeepSeek shares the OpenAI SSE shape; see the note in `extract_error`.
-        Provider::OpenAi | Provider::DeepSeek => v["choices"][0]["delta"]["content"]
+        // DeepSeek / Ollama share the OpenAI SSE shape; see `extract_error`.
+        Provider::OpenAi | Provider::DeepSeek | Provider::Ollama => v["choices"][0]["delta"]
+            ["content"]
             .as_str()
             .map(String::from),
     }
@@ -1206,7 +1660,10 @@ fn extract_delta(v: &Value, provider: Provider) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_delta, extract_error, handle_sse_turn_line, Provider};
+    use super::{
+        estimate_cost_usd, estimate_tokens, extract_delta, extract_error, finalize_usage,
+        handle_sse_turn_line, settle_usage, Provider, TokenUsage, USAGE_UNSEEN,
+    };
     use serde_json::json;
 
     #[test]
@@ -1216,6 +1673,7 @@ mod tests {
             let mut partials = Default::default();
             let mut saw_end = false;
             let mut truncated = false;
+            let mut usage = TokenUsage::default();
             let mut sink = |_: &str| true;
             handle_sse_turn_line(
                 line,
@@ -1224,6 +1682,7 @@ mod tests {
                 &mut partials,
                 &mut saw_end,
                 &mut truncated,
+                &mut usage,
                 &mut sink,
             )
             .unwrap();
@@ -1341,10 +1800,12 @@ mod tests {
         let mut got = Vec::new();
         let mut full = String::new();
         let line = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n";
+        let mut usage = TokenUsage::default();
         let out = handle_sse_line(
             line,
             Provider::OpenAi,
             &mut full,
+            &mut usage,
             &mut recording_sink(&mut got),
         )
         .unwrap();
@@ -1358,10 +1819,12 @@ mod tests {
         let mut got = Vec::new();
         let mut full = String::new();
         for line in [": keep-alive comment\n", "data: [DONE]\n", "\n"] {
+            let mut usage = TokenUsage::default();
             handle_sse_line(
                 line,
                 Provider::OpenAi,
                 &mut full,
+                &mut usage,
                 &mut recording_sink(&mut got),
             )
             .unwrap();
@@ -1373,9 +1836,16 @@ mod tests {
     #[test]
     fn sse_line_surfaces_a_mid_stream_error() {
         let mut full = String::new();
+        let mut usage = TokenUsage::default();
         let line = "data: {\"error\":{\"message\":\"rate limited\"}}\n";
-        let err =
-            handle_sse_line(line, Provider::OpenAi, &mut full, &mut |_: &str| true).unwrap_err();
+        let err = handle_sse_line(
+            line,
+            Provider::OpenAi,
+            &mut full,
+            &mut usage,
+            &mut |_: &str| true,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("rate limited"));
     }
 
@@ -1384,7 +1854,10 @@ mod tests {
         // A sink returning `false` (the consumer went away) must stop the stream.
         let mut full = String::new();
         let line = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n";
-        let out = handle_sse_line(line, Provider::OpenAi, &mut full, &mut |_: &str| false).unwrap();
+        let mut usage = TokenUsage::default();
+        let out =
+            handle_sse_line(line, Provider::OpenAi, &mut full, &mut usage, &mut |_: &str| false)
+                .unwrap();
         assert!(matches!(out, LineOutcome::ChannelClosed));
     }
 
@@ -1397,10 +1870,12 @@ mod tests {
         let mut got = Vec::new();
         let mut full = String::new();
         let last = "data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}";
+        let mut usage = TokenUsage::default();
         handle_sse_line(
             last,
             Provider::OpenAi,
             &mut full,
+            &mut usage,
             &mut recording_sink(&mut got),
         )
         .unwrap();
@@ -1447,6 +1922,95 @@ mod tests {
             Ok(_) => panic!("a whitespace-only key must not be accepted"),
             Err(e) => assert!(e.to_string().contains("noAiKey")),
         }
+    }
+
+    #[test]
+    fn ollama_accepts_an_empty_key_and_defaults_to_loopback() {
+        let cfg = AiConfig::new(Some("ollama".into()), Some("".into()), None, None)
+            .expect("a local Ollama server needs no API key");
+        assert!(cfg.is_local());
+        assert_eq!(cfg.model, "qwen2.5:7b");
+        assert_eq!(cfg.base_url, "http://127.0.0.1:11434/v1");
+        assert!(cfg.provider.is_openai_compatible());
+    }
+
+    #[test]
+    fn a_loopback_openai_base_url_allows_an_empty_key() {
+        // LM Studio / vLLM and similar local servers are OpenAI-compatible;
+        // their loopback base URL is what makes the empty key acceptable.
+        let cfg = AiConfig::new(
+            Some("openai".into()),
+            Some("".into()),
+            Some("local-model".into()),
+            Some("http://localhost:1234/v1".into()),
+        )
+        .expect("a loopback OpenAI-compatible endpoint needs no key");
+        assert!(cfg.is_local());
+        assert_eq!(cfg.base_url, "http://localhost:1234/v1");
+    }
+
+    #[test]
+    fn an_ipv6_loopback_base_url_allows_an_empty_key() {
+        // `Url::host_str()` keeps IPv6 brackets, so `http://[::1]:1234/v1` must
+        // still count as loopback (doc §6.2 names `"[::1]"` explicitly).
+        for url in [
+            "http://[::1]:1234/v1",
+            "http://127.0.0.1:1234/v1",
+            "http://localhost:1234/v1",
+        ] {
+            assert!(
+                AiConfig::is_loopback_url(url),
+                "{url} must be recognised as loopback"
+            );
+            let cfg = AiConfig::new(
+                Some("openai".into()),
+                Some("".into()),
+                Some("local-model".into()),
+                Some(url.into()),
+            )
+            .unwrap_or_else(|_| panic!("{url} is loopback and needs no key"));
+            assert!(cfg.is_local());
+        }
+        // A non-loopback host is not, and still requires a key.
+        assert!(!AiConfig::is_loopback_url("http://192.168.1.9:1234/v1"));
+        assert!(!AiConfig::is_loopback_url("not a url"));
+    }
+
+    #[test]
+    fn a_remote_endpoint_still_rejects_an_empty_key() {
+        match AiConfig::new(
+            Some("openai".into()),
+            Some("".into()),
+            None,
+            Some("https://api.example.com/v1".into()),
+        ) {
+            Ok(_) => panic!("a remote endpoint must require a key"),
+            Err(e) => assert!(e.to_string().contains("noAiKey")),
+        }
+    }
+
+    #[test]
+    fn a_remote_ollama_endpoint_is_not_local_and_needs_a_key() {
+        // Locality follows the endpoint, not the provider name: an Ollama
+        // proxied through a remote host is a network call that must be billed
+        // and must not accept an empty key.
+        match AiConfig::new(
+            Some("ollama".into()),
+            Some("".into()),
+            None,
+            Some("https://ollama.example.com/v1".into()),
+        ) {
+            Ok(_) => panic!("a remote Ollama endpoint must require a key"),
+            Err(e) => assert!(e.to_string().contains("noAiKey")),
+        }
+        let cfg = AiConfig::new(
+            Some("ollama".into()),
+            Some("sk-remote".into()),
+            None,
+            Some("https://ollama.example.com/v1".into()),
+        )
+        .unwrap();
+        assert!(!cfg.is_local());
     }
 
     #[test]
@@ -1675,5 +2239,314 @@ mod tests {
             "model={} base_url={} latency={}ms reply={:?}",
             outcome.model, outcome.base_url, outcome.latency_ms, outcome.reply
         );
+    }
+    #[test]
+    fn token_estimator_counts_ascii_and_cjk_deterministically() {
+        // 8 ASCII chars → ceil(8/4) = 2 tokens.
+        assert_eq!(estimate_tokens("abcdefgh"), 2);
+        // Empty input costs nothing.
+        assert_eq!(estimate_tokens(""), 0);
+        // 3 CJK chars → ceil(3/1.5) = 2 tokens.
+        assert_eq!(estimate_tokens("你好吗"), 2);
+        // Mixed: 4 ASCII (=1) + 3 CJK (=2) = 3.
+        assert_eq!(estimate_tokens("abcd你好吗"), 3);
+    }
+
+    #[test]
+    fn cost_estimate_uses_model_rates_and_is_zero_for_local() {
+        // Local models are free regardless of the model name.
+        assert_eq!(estimate_cost_usd("qwen2.5:7b", true, 1_000_000, 1_000_000), 0.0);
+        // claude-sonnet-4: $3 in / $15 out per 1M.
+        assert_eq!(
+            estimate_cost_usd("claude-sonnet-4-20250514", false, 1_000_000, 1_000_000),
+            18.0
+        );
+        // deepseek-chat: $0.27 in / $1.10 out per 1M.
+        assert_eq!(
+            estimate_cost_usd("deepseek-chat", false, 1_000_000, 1_000_000),
+            1.37
+        );
+        // OpenAI rates are per model family: mini is far cheaper than the
+        // flagship, and gpt-4o is not the same price as gpt-4.1.
+        assert_eq!(estimate_cost_usd("gpt-4o-mini", false, 1_000_000, 1_000_000), 0.75);
+        assert_eq!(estimate_cost_usd("gpt-4o", false, 1_000_000, 1_000_000), 12.5);
+        assert_eq!(estimate_cost_usd("gpt-4.1-mini", false, 1_000_000, 1_000_000), 2.0);
+        assert_eq!(estimate_cost_usd("gpt-4.1", false, 1_000_000, 1_000_000), 10.0);
+        // Unknown cloud model falls back to $1 / $3.
+        assert_eq!(estimate_cost_usd("mystery-model", false, 1_000_000, 0), 1.0);
+    }
+
+    #[test]
+    fn unreported_usage_settles_to_zero_not_a_sentinel() {
+        // A stream cancelled before its first usage frame still carries the
+        // unseen sentinel; recording it must not store u64::MAX tokens.
+        let usage = settle_usage(TokenUsage {
+            input_tokens: USAGE_UNSEEN,
+            output_tokens: USAGE_UNSEEN,
+            is_estimated: false,
+        });
+        assert_eq!(usage.input_tokens, 0);
+        assert_eq!(usage.output_tokens, 0);
+    }
+
+    #[test]
+    fn finalize_estimates_only_the_unreported_counter() {
+        // The server reported input 11 and output 0: both are real values, so
+        // neither is overwritten by an estimate.
+        let mut usage = TokenUsage {
+            input_tokens: 11,
+            output_tokens: 0,
+            is_estimated: false,
+        };
+        finalize_usage(&mut usage, "a prompt", "");
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 0);
+        assert!(!usage.is_estimated);
+
+        // Output missing: estimate it, keep the reported input.
+        let mut usage = TokenUsage {
+            input_tokens: 11,
+            output_tokens: USAGE_UNSEEN,
+            is_estimated: false,
+        };
+        finalize_usage(&mut usage, "", "hello world");
+        assert_eq!(usage.input_tokens, 11);
+        assert!(usage.output_tokens > 0);
+        assert!(usage.is_estimated);
+    }
+
+    #[test]
+    fn sse_usage_frames_are_captured_per_provider() {
+        let run = |line: &str, provider: Provider| {
+            let mut full = String::new();
+            let mut partials = Default::default();
+            let mut saw_end = false;
+            let mut truncated = false;
+            let mut usage = TokenUsage::default();
+            let mut sink = |_: &str| true;
+            handle_sse_turn_line(
+                line,
+                provider,
+                &mut full,
+                &mut partials,
+                &mut saw_end,
+                &mut truncated,
+                &mut usage,
+                &mut sink,
+            )
+            .unwrap();
+            usage
+        };
+        // OpenAI final usage chunk.
+        let u = run(
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7}}\n",
+            Provider::OpenAi,
+        );
+        assert_eq!((u.input_tokens, u.output_tokens), (11, 7));
+        // Anthropic splits across message_start and message_delta; run both.
+        let mut full = String::new();
+        let mut partials = Default::default();
+        let mut saw_end = false;
+        let mut truncated = false;
+        let mut usage = TokenUsage::default();
+        let mut sink = |_: &str| true;
+        for line in [
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n",
+        ] {
+            handle_sse_turn_line(
+                line,
+                Provider::Anthropic,
+                &mut full,
+                &mut partials,
+                &mut saw_end,
+                &mut truncated,
+                &mut usage,
+                &mut sink,
+            )
+            .unwrap();
+        }
+        assert_eq!((usage.input_tokens, usage.output_tokens), (20, 9));
+    }
+
+    /// Serve `responses` in order on a loopback listener and record each
+    /// request. Stops once the client has been idle for a moment after the
+    /// first request, so a client that (wrongly) does not retry cannot hang
+    /// the test.
+    fn serve_sequence(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = std::sync::Arc::clone(&log);
+        let server = std::thread::spawn(move || {
+            const IDLE_EXIT: std::time::Duration = std::time::Duration::from_millis(500);
+            const START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+            let started = std::time::Instant::now();
+            let mut served = 0usize;
+            let mut last_accept: Option<std::time::Instant> = None;
+            loop {
+                let socket = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        let done = match last_accept {
+                            Some(t) => t.elapsed() > IDLE_EXIT,
+                            None => started.elapsed() > START_DEADLINE,
+                        };
+                        if done {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                last_accept = Some(std::time::Instant::now());
+                let mut socket = socket;
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .ok();
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match socket.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            request.extend_from_slice(&chunk[..n]);
+                            if let Some(end) = find_header_end(&request) {
+                                let len = parse_content_length(&request[..end]);
+                                if request.len() >= end + len {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                requests
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).to_string());
+                let (status, body) = responses[served.min(responses.len() - 1)];
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                socket.flush().ok();
+                served += 1;
+            }
+        });
+        (format!("http://{address}"), log, server)
+    }
+
+    #[tokio::test]
+    async fn a_400_naming_stream_options_is_retried_without_the_field() {
+        let (base, log, server) = serve_sequence(vec![
+            (
+                "400 Bad Request",
+                "{\"error\":\"unknown field stream_options\"}",
+            ),
+            ("200 OK", "data: [DONE]\n\n"),
+        ]);
+        let cfg = super::AiConfig::new(
+            Some("openai".into()),
+            Some("k".into()),
+            Some("m".into()),
+            Some(format!("{base}/v1")),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({
+            "model": "m",
+            "messages": [],
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        let resp = super::post_openai_chat(
+            &client,
+            &format!("{base}/v1/chat/completions"),
+            body,
+            &cfg,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        server.join().unwrap();
+
+        let reqs = log.lock().unwrap();
+        assert_eq!(reqs.len(), 2, "the rejected request must be retried once");
+        assert!(reqs[0].contains("\"stream_options\""));
+        assert!(
+            !reqs[1].contains("stream_options"),
+            "the retry must drop stream_options"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_400_for_another_reason_is_not_masked_by_a_retry() {
+        let (base, log, server) = serve_sequence(vec![
+            ("400 Bad Request", "{\"error\":\"model not found\"}"),
+            ("200 OK", "data: [DONE]\n\n"),
+        ]);
+        let cfg = super::AiConfig::new(
+            Some("openai".into()),
+            Some("k".into()),
+            Some("m".into()),
+            Some(format!("{base}/v1")),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let body = json!({"stream": true, "stream_options": {"include_usage": true}});
+        let got = super::post_openai_chat(
+            &client,
+            &format!("{base}/v1/chat/completions"),
+            body,
+            &cfg,
+            None,
+        )
+        .await;
+        assert!(got.is_err(), "a non-stream_options 400 must surface as an error");
+        server.join().unwrap();
+        assert_eq!(
+            log.lock().unwrap().len(),
+            1,
+            "a different 400 must not be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_turn_finalizes_partial_usage_instead_of_zero() {
+        let (base, _log, server) = serve_sequence(vec![("200 OK", "data: [DONE]\n\n")]);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client.get(format!("{base}/x")).send().await.unwrap();
+        let sig = super::CancelSignal::new();
+        sig.cancel();
+        let prompt = "a prompt long enough to estimate a non-zero input";
+        let mut sink = |_: &str| true;
+        let out = super::consume_sse_turn(
+            resp,
+            &mut sink,
+            Provider::OpenAi,
+            prompt,
+            Some(&sig),
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert!(!out.completed);
+        assert!(out.usage.is_estimated);
+        assert_eq!(out.usage.input_tokens, super::estimate_tokens(prompt));
+        assert!(out.usage.input_tokens > 0);
+        assert_eq!(out.usage.output_tokens, 0);
     }
 }

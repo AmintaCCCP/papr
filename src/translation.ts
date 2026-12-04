@@ -6,6 +6,7 @@
 
 import { create } from "zustand";
 import * as api from "./api";
+import { useUi } from "./store";
 import { reportError } from "./toast";
 
 export type JobStatus = "translating" | "done" | "error";
@@ -91,30 +92,44 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
 
       let settled = false;
       api
-        .aiTranslate(articleId, lang, engine, (e) => {
-          if (e.type === "start") {
-            patchIfCurrent(articleId, token, (j) => ({ ...j, total: e.data.total }));
-          } else if (e.type === "title") {
-            patchIfCurrent(articleId, token, (j) => ({ ...j, title: e.data.title }));
-          } else if (e.type === "batch") {
-            patchIfCurrent(articleId, token, (j) => ({
-              ...j,
-              done: e.data.done,
-              html: j.html + e.data.html,
-            }));
-          } else if (e.type === "done") {
-            settled = true;
-            patchIfCurrent(articleId, token, (j) => ({ ...j, html: e.data.html, status: "done" }));
-          } else if (e.type === "discarded") {
-            settled = true;
-            patchIfCurrent(articleId, token, (j) => ({
-              ...j,
-              html: "",
-              title: "",
-              status: "error",
-            }));
-          }
-        })
+        .aiTranslate(
+          articleId,
+          lang,
+          engine,
+          (e) => {
+            if (e.type === "start") {
+              patchIfCurrent(articleId, token, (j) => ({ ...j, total: e.data.total }));
+            } else if (e.type === "title") {
+              patchIfCurrent(articleId, token, (j) => ({ ...j, title: e.data.title }));
+            } else if (e.type === "batch") {
+              patchIfCurrent(articleId, token, (j) => ({
+                ...j,
+                done: e.data.done,
+                html: j.html + e.data.html,
+              }));
+            } else if (e.type === "done") {
+              settled = true;
+              patchIfCurrent(articleId, token, (j) => ({
+                ...j,
+                html: e.data.html,
+                status: "done",
+              }));
+            } else if (e.type === "discarded") {
+              settled = true;
+              patchIfCurrent(articleId, token, (j) => ({
+                ...j,
+                html: "",
+                title: "",
+                status: "error",
+              }));
+            }
+          },
+          // Only the LLM engine passes the budget gate, so only it may claim
+          // the banner's one-shot bypass; google/bing/deepl would burn it
+          // without ever needing it.
+          !["google", "bing", "deepl"].includes(engine) &&
+            useUi.getState().takeBudgetBypass(),
+        )
         .then(() => {
           // Only a `done` event marks the translation complete. If the command
           // returned without emitting `done` (e.g. discarded or aborted), clear

@@ -56,6 +56,7 @@ papr opml import <file> | papr opml export
 papr folo import <share-link-or-id> [--folder <id>] [--token <t>]   # import a shared Folo list's feeds
 papr settings get <key> | papr settings set <key> <value>
 papr stats
+papr ai status | papr ai usage [--days 30] [--json]   # AI routing, Ollama, budget & usage ledger
 ```
 
 ## Sync

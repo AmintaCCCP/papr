@@ -22,6 +22,7 @@ import AIChatPanel from "./components/AIChatPanel";
 import AIBriefingView from "./components/AIBriefingView";
 import CommandPalette, { type CommandAction } from "./components/CommandPalette";
 import SettingsDialog from "./components/SettingsDialog";
+import BudgetGuardBanner from "./components/BudgetGuardBanner";
 import AddFeedDialog from "./components/AddFeedDialog";
 import EditFeedDialog from "./components/EditFeedDialog";
 import ExploreDialog from "./components/ExploreDialog";
@@ -373,6 +374,17 @@ export default function App() {
 
   const openSettings = (section?: string) => setSettings({ open: true, section });
 
+  // The budget banner lives outside the settings dialog; it asks App to open
+  // the AI section rather than owning that state itself.
+  useEffect(() => {
+    const onOpen = (e: Event) => {
+      const section = (e as CustomEvent<string>).detail;
+      setSettings({ open: true, section });
+    };
+    window.addEventListener("papr:open-settings", onOpen);
+    return () => window.removeEventListener("papr:open-settings", onOpen);
+  }, []);
+
   // Toggle the AI summary card. The card renders inline in the reading view,
   // so from the original-page view this first returns there — the same
   // behavior as the reader toolbar button; toggling blind from the web view
@@ -612,6 +624,7 @@ export default function App() {
   return (
     <>
       <div className="app-shell">
+        <BudgetGuardBanner />
         <div
           className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${briefingOpen ? "briefing-mode" : ""}`}
         >

@@ -325,7 +325,8 @@
       "notifications": "通知",
       "advanced": "詳細設定",
       "about": "情報",
-      "parsers": "パーサー"
+      "parsers": "パーサー",
+      "ai": "AI とモデル"
     },
     "sub": {
       "general": "フィードの更新、既定の動作、起動方法",
@@ -339,7 +340,8 @@
       "notifications": "新着記事の通知とバッジ",
       "advanced": "キャッシュ、ネットワーク、実験的機能",
       "about": "バージョン情報とクレジット",
-      "parsers": "内蔵パーサーと認証情報"
+      "parsers": "内蔵パーサーと認証情報",
+      "ai": "クラウド／ローカルモデル、タスク別ルーティング、月次予算ガード"
     },
     "general": {
       "refresh": "更新",
@@ -885,6 +887,52 @@
       "creditsFonts": "Inter Tight by Rasmus Andersson · Newsreader by Production Type",
       "creditsRender": "CJK テキストは PingFang SC で表示 · アクセントカラーは OKLCH 色空間から採用",
       "creditsThanks": "オープン標準を支えるすべての人に感謝します — RSS は独立した執筆を今も身近に保ちます。"
+    },
+    "ai": {
+      "strongTitle": "メインモデル（Strong · 深い読解 / ブリーフィング / チャット）",
+      "intro": "クラウド API を使うか、ローカルの Ollama（無料・キー不要）を利用できます。",
+      "fastTitle": "高速モデル（Fast · 要約 / 翻訳 / トリアージ / クラスタリング）",
+      "fastEnabled": "独立した高速モデルを使う",
+      "fastEnabledDesc": "オフのときは軽量タスクがすべてメインモデルを使います",
+      "fastFallbackHint": "軽量タスクは現在メインモデルを使っています。オンにすると安価またはローカルのモデルへ振り分けます。",
+      "providerOllama": "Ollama（ローカル・キー不要）",
+      "apiKeyLocalPlaceholder": "ローカルモデルでは不要",
+      "detectOllama": "↻ ローカルモデルを検出",
+      "detectingOllama": "検出中…",
+      "ollamaNotRunning": "Ollama に接続できません",
+      "ollamaEmpty": "モデルが見つかりません。Ollama を起動してモデルを取得し、再検出してください。",
+      "ollamaModelsFound": "{{count}} 個のモデルを検出",
+      "routingTitle": "タスクのルーティング",
+      "routingReset": "推奨ルーティングに戻す",
+      "tierFast": "高速 (Fast)",
+      "tierStrong": "メイン (Strong)",
+      "task": {
+        "summary": "記事の要約",
+        "translate": "LLM 翻訳",
+        "triage": "AI トリアージ採点",
+        "dedup_cluster": "重複のクラスタリング",
+        "dedup_merge": "重複の統合",
+        "chat": "チャット & RAG アシスタント",
+        "briefing": "デイリー／ウィークリーブリーフィング",
+        "topic_synthesize": "トピック・ノートの統合",
+        "compile_note": "ハイライトのノート化"
+      },
+      "budgetTitle": "月次予算と使用量台帳",
+      "budgetMonthlyLimit": "月次のクラウド予算 (USD)",
+      "budgetMonthlyLimitDesc": "0 は無制限",
+      "budgetWarnPct": "警告しきい値 (%)",
+      "budgetPolicy": "上限に達したとき",
+      "budgetPolicyBlock": "クラウド要求を停止",
+      "budgetPolicyFallback": "ローカル Ollama にフォールバック",
+      "budgetPolicyFallbackHint": "ローカル Ollama モデルが未設定です。プライマリまたは Fast スロットに設定すると、超過時にローカルで実行できます。",
+      "budgetUsedLabel": "使用 {{used}} / 上限 {{limit}}",
+      "budgetUnlimited": "上限なし",
+      "budgetLocalSaved": "ローカル節約: {{count}} 回",
+      "budgetTotals": "{{input}} 入力 · {{output}} 出力 · {{count}} リクエスト",
+      "budgetEmpty": "今月の使用記録はまだありません。",
+      "budgetExportCsv": "CSV をエクスポート",
+      "budgetClear": "台帳を消去",
+      "budgetClearConfirm": "記録された AI 使用量をすべて削除しますか？元に戻せません。"
     }
   },
   "sidebar": {
@@ -966,7 +1014,7 @@
     "opml": "OPML エラー：{{detail}}",
     "other": "{{detail}}",
     "unknown": "不明なエラーが発生しました",
-    "noAiKey": "AI API キーが未設定です。「設定 → 詳細」で入力してください",
+    "noAiKey": "AI API キーが未設定です。「設定 → AI とモデル」で入力してください",
     "aiTestEmpty": "プロバイダからテキストが返されませんでした。モデルとエンドポイントを確認してください",
     "aiTestTimeout": "プロバイダが 20 秒以内に応答しませんでした — Base URL とネットワークを確認してください",
     "emptyTagName": "タグ名を空にはできません",
@@ -1043,7 +1091,8 @@
     "dedupAlreadyRunning": "AI 重複整理がすでに実行中です",
     "dedupUnsupportedScope": "このビューでは AI 重複整理を利用できません",
     "aiDedupParseError": "AI のグループ化結果の解析に失敗しました。再試行してください",
-    "aiDedupIncomplete": "AI の応答が途中で切れたため、このグループをスキップしました"
+    "aiDedupIncomplete": "AI の応答が途中で切れたため、このグループをスキップしました",
+    "aiBudgetExceeded": "今月のクラウド AI 予算（{{detail}}）を使い切りました。上限を上げるか、ローカルモデルに切り替えるか、今回のみ許可してください。"
   },
   "highlights": {
     "toolbarLabel": "ハイライトの色",
@@ -1065,5 +1114,17 @@
     "upToDate": "最新バージョンです",
     "checking": "確認中…",
     "checkButton": "アップデートを確認"
+  },
+  "budget": {
+    "banner": {
+      "warning": "今月のクラウド AI 費用は {{used}} / {{limit}} ({{pct}}%) です",
+      "fallbackUsed": "今月のクラウド予算に達しました ({{limit}}) · 今回 はローカル {{model}} を使用しました",
+      "blocked": "今月のクラウド AI 予算 {{limit}} に達したため、クラウド要求を停止しました",
+      "allowOnce": "今回のみ許可",
+      "adjustBudget": "予算を調整",
+      "configureOllama": "Ollama を設定",
+      "openSettings": "台帳を見る",
+      "dismiss": "閉じる"
+    }
   }
 }

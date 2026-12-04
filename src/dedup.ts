@@ -8,6 +8,7 @@ import * as api from "./api";
 import { errorText } from "./lib/errors";
 import type { ArticleQuery, DedupEvent } from "./types";
 import { reportError } from "./toast";
+import { useUi } from "./store";
 
 export type DedupPhase = "idle" | "scanning" | "merging" | "done" | "error";
 
@@ -78,7 +79,13 @@ export const useDedupJob = create<DedupJobState>((set, get) => ({
 
     try {
       await api.aiDedupArticles(
-        { runId, query, windowHours: DEFAULT_DEDUP_WINDOW_HOURS },
+        {
+          runId,
+          query,
+          windowHours: DEFAULT_DEDUP_WINDOW_HOURS,
+          // An "Allow Once" from the budget banner bypasses the cap for this run.
+          bypassBudgetOnce: useUi.getState().takeBudgetBypass(),
+        },
         (ev: DedupEvent) => {
           if (get().runId !== runId) return;
           switch (ev.type) {

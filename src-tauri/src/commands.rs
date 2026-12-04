@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State, ipc::Channel};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State, ipc::Channel};
 use tauri_plugin_dialog::DialogExt;
 use url::Url;
 
@@ -2023,6 +2023,537 @@ async fn stream_to_channel(
     result
 }
 
+// ── AI task routing, budget gate and usage ledger ──────────────────────────
+
+/// A task resolved to a concrete model slot plus the budget verdict for it.
+pub struct ResolvedAiCall {
+    pub cfg: AiConfig,
+    pub task: AiTaskKind,
+    pub budget_status: BudgetStatus,
+}
+
+/// Read one model slot's settings. `prefix` is `""` for Strong (the legacy
+/// `ai_*` keys) or `"ai_fast_"` for Fast.
+fn read_ai_slot(conn: &rusqlite::Connection, prefix: &str) -> AppResult<AiConfig> {
+    let key = |name: &str| db::get_setting(conn, &format!("{prefix}{name}")).ok().flatten();
+    // The prefix names the routing slot; the ledger records this tier.
+    let tier = if prefix == "ai_fast_" {
+        AiTier::Fast
+    } else {
+        AiTier::Strong
+    };
+    AiConfig::new_for_tier(
+        key("ai_provider"),
+        key("ai_api_key"),
+        key("ai_model"),
+        key("ai_base_url"),
+        tier,
+    )
+}
+
+/// If a monthly cap is configured and recorded cloud spend has reached it,
+/// return the `(used, limit)` pair the check saw. Used to re-check the cap
+/// between tool rounds and translation batches, where the initial gate at call
+/// start is no longer sufficient.
+///
+/// Comparison is in whole micro-dollars (the ledger's 6-decimal precision), so
+/// a float sum of 0.70 + 0.10 = 0.7999999999999999 still blocks a 0.80 cap.
+fn monthly_cap_exceeded(conn: &rusqlite::Connection) -> Option<(f64, f64)> {
+    let limit = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
+    if limit <= 0.0 {
+        return None;
+    }
+    let used = match db::current_month_cloud_usd(conn) {
+        Ok(v) => v,
+        Err(e) => {
+            // Fail closed: a capped install must not keep spending because the
+            // ledger could not be read. Report the cap as reached so the
+            // caller blocks the next cloud call instead of treating it as $0.
+            log::warn!("monthly budget re-check: ledger read failed: {e}");
+            return Some((limit, limit));
+        }
+    };
+    let used_micros = (used * 1_000_000.0).round() as i64;
+    let limit_micros = (limit * 1_000_000.0).round() as i64;
+    (used_micros >= limit_micros).then_some((used, limit))
+}
+
+/// What the per-title / per-batch translation re-check should do once the
+/// cloud cap is reached: `fallback_local` switches the in-flight translation to
+/// the local slot; `block` stops it. An under-cap, local, or one-shot-bypassed
+/// call continues.
+enum TranslationBudgetAction {
+    Continue,
+    SwitchLocal { cfg: AiConfig, used: f64, limit: f64 },
+    Block { used: f64, limit: f64 },
+}
+
+/// Apply the budget policy at a translation checkpoint. Unlike the initial
+/// gate in `resolve_ai_for_task`, a long translation can cross the cap between
+/// batches, so this must honour `fallback_local` too instead of failing the
+/// whole article.
+fn translation_budget_action(
+    conn: &rusqlite::Connection,
+    stamp: Option<&UsageStamp>,
+    bypass: bool,
+) -> TranslationBudgetAction {
+    let Some(stamp) = stamp else {
+        return TranslationBudgetAction::Continue;
+    };
+    if bypass || stamp.is_local {
+        return TranslationBudgetAction::Continue;
+    }
+    let Some((used, limit)) = monthly_cap_exceeded(conn) else {
+        return TranslationBudgetAction::Continue;
+    };
+    let policy = db::get_setting(conn, "ai_budget_exceeded_policy")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "block".to_string());
+    if policy == "fallback_local" {
+        if let Some(cfg) = local_ollama_config(conn) {
+            return TranslationBudgetAction::SwitchLocal { cfg, used, limit };
+        }
+    }
+    TranslationBudgetAction::Block { used, limit }
+}
+
+/// Apply the per-batch budget action to an in-flight translation. On
+/// `fallback_local` this swaps the backend and the stamp to the local slot so
+/// the remaining batches run free; on `block` it returns the amounts for the
+/// error banner. `None` means keep translating.
+fn apply_translation_budget<R: Runtime>(
+    conn: &rusqlite::Connection,
+    backend: &mut translate::Backend,
+    stamp: &mut Option<UsageStamp>,
+    bypass: bool,
+    app: Option<&AppHandle<R>>,
+) -> Option<(f64, f64)> {
+    match translation_budget_action(conn, stamp.as_ref(), bypass) {
+        TranslationBudgetAction::Continue => None,
+        TranslationBudgetAction::SwitchLocal { cfg, used, limit } => {
+            // Rebuild the backend around the local config and re-point the
+            // stamp, so the ledger records the model actually used and the
+            // next checkpoint sees `is_local` and stops re-checking.
+            *backend = translate::Backend::Llm(cfg.clone());
+            if let Some(s) = stamp.as_mut() {
+                s.to_local(&cfg);
+            }
+            // Push the fallback verdict on the same channel the block path
+            // uses, so the banner flips to `exceeded_fallback` instead of
+            // keeping the previous (under-cap) state for the rest of the run.
+            if let Some(app) = app {
+                let mut status = BudgetStatus::ok(used, limit);
+                status.state = "exceeded_fallback".to_string();
+                status.fallback_model = Some(cfg.model().to_string());
+                emit_budget_status(app, &status);
+            }
+            None
+        }
+        TranslationBudgetAction::Block { used, limit } => Some((used, limit)),
+    }
+}
+
+/// A usable local Ollama slot (Strong preferred), for `fallback_local`.
+fn local_ollama_config(conn: &rusqlite::Connection) -> Option<AiConfig> {
+    for prefix in ["", "ai_fast_"] {
+        let provider = db::get_setting(conn, &format!("{prefix}ai_provider"))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if provider != "ollama" {
+            continue;
+        }
+        // Only a loopback Ollama is a free local fallback; a remote one would
+        // still spend network/cloud money and must not be auto-substituted.
+        if let Ok(cfg) = read_ai_slot(conn, prefix) {
+            if cfg.is_local() {
+                return Some(cfg);
+            }
+        }
+    }
+    None
+}
+
+/// Pick the Fast or Strong slot for `task`, apply the monthly cloud budget
+/// gate, and return everything the caller needs to run and log the call.
+///
+/// A Fast route that is disabled or incomplete silently falls back to Strong,
+/// so an existing install keeps working with no Fast slot configured. Local
+/// (free) models are never blocked by the cloud budget.
+pub(crate) fn resolve_ai_for_task(
+    conn: &rusqlite::Connection,
+    task: AiTaskKind,
+    bypass_budget_once: bool,
+) -> AppResult<ResolvedAiCall> {
+    let overrides: BTreeMap<String, String> = db::get_setting(conn, "ai_task_routes")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let tier = overrides
+        .get(task.as_str())
+        .map(|s| AiTier::parse(s))
+        .unwrap_or_else(|| task.default_tier());
+
+    let mut cfg = if tier == AiTier::Fast && db::setting_flag(conn, "ai_fast_enabled", false) {
+        // An unusable Fast slot (missing key, remote with no credentials)
+        // falls back to Strong rather than failing the task.
+        match read_ai_slot(conn, "ai_fast_") {
+            Ok(fast) => fast,
+            Err(_) => read_ai_slot(conn, "")?,
+        }
+    } else {
+        read_ai_slot(conn, "")?
+    };
+
+    let limit_usd = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
+    let warn_pct = db::setting_parsed::<u32>(conn, "ai_budget_warn_pct", 80).clamp(50, 99);
+    let policy = db::get_setting(conn, "ai_budget_exceeded_policy")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "block".to_string());
+    // Fail closed only when a cap is actually configured: a ledger read error
+    // must never let a capped install spend, but must not break AI when the
+    // budget is off (limit 0).
+    let used_usd = match db::current_month_cloud_usd(conn) {
+        Ok(v) => v,
+        Err(e) if limit_usd > 0.0 => return Err(e),
+        Err(_) => 0.0,
+    };
+    let mut status = BudgetStatus::ok(used_usd, limit_usd);
+
+    if !cfg.is_local() && !bypass_budget_once && limit_usd > 0.0 {
+        let pct = (used_usd / limit_usd * 100.0).clamp(0.0, 100.0);
+        // Compare in micro-dollars: binary float sums can land just under a
+        // cap that the ledger's 6-decimal values have actually reached.
+        let used_micros = (used_usd * 1_000_000.0).round() as i64;
+        let limit_micros = (limit_usd * 1_000_000.0).round() as i64;
+        if used_micros >= limit_micros {
+            match local_ollama_config(conn).filter(|_| policy == "fallback_local") {
+                Some(local) => {
+                    let model = local.model().to_string();
+                    cfg = local;
+                    status.state = "exceeded_fallback".to_string();
+                    status.pct = pct;
+                    status.fallback_model = Some(model);
+                }
+                None => {
+                    // The verdict is recomputed by the caller's reporting
+                    // wrapper so the "paused" banner can render; there is no
+                    // resolved call to carry it out of here.
+                    return Err(AppError::code("aiBudgetExceeded"));
+                }
+            }
+        } else if used_micros >= (limit_micros as f64 * warn_pct as f64 / 100.0).round() as i64 {
+            status.state = "warning".to_string();
+            status.pct = pct;
+        }
+    }
+
+    Ok(ResolvedAiCall {
+        cfg,
+        task,
+        budget_status: status,
+    })
+}
+
+/// Ledger status for a finished stream: only a real cancel signal means
+/// `cancelled`; an un-cancelled incomplete reply (e.g. `finish_reason:
+/// length`) is an `error`, so the ledger does not under-report failures.
+fn usage_status(completed: bool, cancelled: bool) -> &'static str {
+    if completed {
+        "ok"
+    } else if cancelled {
+        "cancelled"
+    } else {
+        "error"
+    }
+}
+
+/// Carries everything the ledger needs about one call, captured before the
+/// request starts so latency includes the whole round trip.
+#[derive(Clone)]
+pub(crate) struct UsageStamp {
+    task: AiTaskKind,
+    provider: &'static str,
+    model: String,
+    is_local: bool,
+    tier: AiTier,
+    started: std::time::Instant,
+}
+
+impl UsageStamp {
+    /// A fresh stamp sharing this call's metadata but timing from now. Used by
+    /// the title/batch calls of one translation.
+    fn restart(&self) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            ..self.clone()
+        }
+    }
+
+    /// Re-point the stamp at a local slot after a `fallback_local` switch, so
+    /// the remaining calls are billed (as free) to the model actually used.
+    fn to_local(&mut self, cfg: &AiConfig) {
+        self.provider = cfg.provider_str();
+        self.model = cfg.model().to_string();
+        self.is_local = cfg.is_local();
+        self.tier = cfg.tier();
+    }
+
+    pub(crate) fn new(resolved: &ResolvedAiCall) -> Self {
+        Self {
+            task: resolved.task,
+            provider: resolved.cfg.provider_str(),
+            model: resolved.cfg.model().to_string(),
+            is_local: resolved.cfg.is_local(),
+            tier: resolved.cfg.tier(),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// Append the call to the ledger. `status` is `"ok"`, `"cancelled"` or
+    /// `"error"`; failures never carry the API key (nothing here does).
+    pub(crate) fn record(&self, conn: &rusqlite::Connection, usage: ai::TokenUsage, status: &str) {
+        // A cancelled stream may carry the "unseen" sentinel; never let it
+        // reach the ledger as a huge token count.
+        let usage = ai::settle_usage(usage);
+        let input = usage.input_tokens as i64;
+        let output = usage.output_tokens as i64;
+        let log = db::NewAiUsageLog {
+            task_kind: self.task.as_str(),
+            tier: self.tier.as_str(),
+            provider: self.provider,
+            model: &self.model,
+            is_local: self.is_local,
+            input_tokens: input,
+            output_tokens: output,
+            estimated_usd: ai::estimate_cost_usd(
+                &self.model,
+                self.is_local,
+                usage.input_tokens,
+                usage.output_tokens,
+            ),
+            is_estimated: usage.is_estimated,
+            latency_ms: self.started.elapsed().as_millis() as i64,
+            status,
+        };
+        if let Err(e) = db::record_ai_usage(conn, &log) {
+            log::warn!("could not record AI usage: {e}");
+        }
+    }
+}
+
+/// Surface the budget verdict to the frontend banner. An `ok` verdict is
+/// emitted too: it is what clears a stale warning/block banner once spending
+/// resets (new month, raised limit, or a local call).
+fn emit_budget_status<R: Runtime>(app: &AppHandle<R>, status: &BudgetStatus) {
+    let _ = app.emit("ai:budget-status", status);
+}
+
+/// Resolve a task for a UI-triggered call, and when the gate hard-blocks it
+/// (no local fallback, policy `block`) push the red "cloud requests paused"
+/// banner before returning the error. Without this the §4.2 state-3 banner
+/// could never render — the only signal was the error toast.
+fn resolve_for_ui(
+    app: &AppHandle,
+    conn: &rusqlite::Connection,
+    task: AiTaskKind,
+    bypass: bool,
+) -> AppResult<ResolvedAiCall> {
+    // Snapshot the amounts for the block banner before the gate. The gate
+    // re-reads them itself when it makes the decision, so a concurrent write
+    // between these two reads can leave the banner showing a stale percentage
+    // (e.g. under 100%) even though the gate blocked. Snapshotting here at
+    // least avoids reporting $0 after a concurrent clear or month rollover.
+    let limit = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
+    let used = db::current_month_cloud_usd(conn).unwrap_or(0.0);
+    match resolve_ai_for_task(conn, task, bypass) {
+        Ok(resolved) => {
+            let status = &resolved.budget_status;
+            // An `ok` from a bypassed or local call must not clear a cloud
+            // block that is still in force; a normal cloud `ok` does (spend
+            // reset, limit raised).
+            if status.state != "ok" || (!bypass && !resolved.cfg.is_local()) {
+                emit_budget_status(app, status);
+            }
+            Ok(resolved)
+        }
+        Err(e) => {
+            if e.code_str() == "aiBudgetExceeded" {
+                emit_budget_status(app, &blocked_budget_status(used, limit));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// The verdict the hard-block path reports to the banner: the cap is reached
+/// and no local fallback could take the call. Takes the amounts the gate saw
+/// so the banner never disagrees with the decision.
+fn blocked_budget_status(used: f64, limit: f64) -> BudgetStatus {
+    let mut status = BudgetStatus::ok(used, limit);
+    status.state = "exceeded_blocked".to_string();
+    status.pct = if limit > 0.0 {
+        (used / limit * 100.0).clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    status
+}
+
+/// Probe a local Ollama server for its installed models.
+#[tauri::command]
+pub async fn ai_detect_ollama_models(
+    state: State<'_, AppState>,
+    base_url: Option<String>,
+    include_embeddings: Option<bool>,
+) -> AppResult<Vec<OllamaModelInfo>> {
+    let http = state.http();
+    ai::detect_ollama_models(
+        &http,
+        base_url.as_deref(),
+        include_embeddings.unwrap_or(false),
+    )
+    .await
+}
+
+fn slot_from_settings(conn: &rusqlite::Connection, prefix: &str) -> AiSlotConfig {
+    let key = |name: &str| {
+        db::get_setting(conn, &format!("{prefix}{name}"))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    AiSlotConfig {
+        provider: key("ai_provider"),
+        api_key: key("ai_api_key"),
+        model: key("ai_model"),
+        base_url: key("ai_base_url"),
+    }
+}
+
+/// The routing/budget configuration for the settings panel. This is the one
+/// place the API keys leave storage — the command is only reachable from the
+/// local frontend.
+#[tauri::command]
+pub async fn ai_get_routing_config(state: State<'_, AppState>) -> AppResult<AiRoutingConfigDto> {
+    let conn = state.read().await;
+    let task_routes: BTreeMap<String, String> = db::get_setting(&conn, "ai_task_routes")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    Ok(AiRoutingConfigDto {
+        strong: slot_from_settings(&conn, ""),
+        fast_enabled: db::setting_flag(&conn, "ai_fast_enabled", false),
+        fast: slot_from_settings(&conn, "ai_fast_"),
+        task_routes,
+        monthly_limit_usd: db::setting_parsed::<f64>(&conn, "ai_budget_monthly_usd", 0.0),
+        warn_pct: db::setting_parsed::<u32>(&conn, "ai_budget_warn_pct", 80).clamp(50, 99),
+        exceeded_policy: db::get_setting(&conn, "ai_budget_exceeded_policy")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "block".to_string()),
+    })
+}
+
+/// Reject a routing/budget config before any of it is persisted.
+///
+/// The Fast slot is only validated when it is enabled: the settings panel
+/// keeps the disabled slot's fields editable and may leave them blank.
+fn validate_routing_config(config: &AiRoutingConfigDto) -> AppResult<()> {
+    let slots: &[&AiSlotConfig] = if config.fast_enabled {
+        &[&config.strong, &config.fast]
+    } else {
+        &[&config.strong]
+    };
+    for slot in slots {
+        if !matches!(
+            slot.provider.as_str(),
+            "anthropic" | "openai" | "deepseek" | "ollama"
+        ) {
+            return Err(AppError::other("invalid AI provider"));
+        }
+    }
+    if !matches!(config.exceeded_policy.as_str(), "block" | "fallback_local") {
+        return Err(AppError::other("invalid budget policy"));
+    }
+    Ok(())
+}
+
+/// Persist the routing/budget configuration.
+#[tauri::command]
+pub async fn ai_save_routing_config(
+    state: State<'_, AppState>,
+    config: AiRoutingConfigDto,
+) -> AppResult<()> {
+    validate_routing_config(&config)?;
+    let conn = state.db.lock().await;
+    let tx = conn.unchecked_transaction()?;
+    for (prefix, slot) in [("", &config.strong), ("ai_fast_", &config.fast)] {
+        for (name, value) in [
+            ("ai_provider", slot.provider.as_str()),
+            ("ai_api_key", slot.api_key.as_str()),
+            ("ai_model", slot.model.as_str()),
+            ("ai_base_url", slot.base_url.as_str()),
+        ] {
+            db::set_setting(&tx, &format!("{prefix}{name}"), value)?;
+        }
+    }
+    db::set_setting(
+        &tx,
+        "ai_fast_enabled",
+        if config.fast_enabled { "true" } else { "false" },
+    )?;
+    db::set_setting(
+        &tx,
+        "ai_task_routes",
+        &serde_json::to_string(&config.task_routes).unwrap_or_else(|_| "{}".to_string()),
+    )?;
+    db::set_setting(
+        &tx,
+        "ai_budget_monthly_usd",
+        &format!("{:.2}", config.monthly_limit_usd.max(0.0)),
+    )?;
+    db::set_setting(
+        &tx,
+        "ai_budget_warn_pct",
+        &config.warn_pct.clamp(50, 99).to_string(),
+    )?;
+    db::set_setting(&tx, "ai_budget_exceeded_policy", &config.exceeded_policy)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Usage summary for the settings ledger card and `papr ai usage`.
+#[tauri::command]
+pub async fn ai_get_usage_summary(
+    state: State<'_, AppState>,
+    days: Option<i64>,
+) -> AppResult<AiUsageSummary> {
+    let conn = state.read().await;
+    db::get_ai_usage_summary(&conn, days.unwrap_or(0))
+}
+
+/// Delete every ledger row.
+#[tauri::command]
+pub async fn ai_clear_usage_logs(state: State<'_, AppState>) -> AppResult<usize> {
+    let conn = state.db.lock().await;
+    db::clear_ai_usage_logs(&conn)
+}
+
+/// CSV export of the ledger window.
+#[tauri::command]
+pub async fn ai_export_usage_csv(
+    state: State<'_, AppState>,
+    days: Option<i64>,
+) -> AppResult<String> {
+    let conn = state.read().await;
+    db::export_ai_usage_csv(&conn, days.unwrap_or(0))
+}
+
 /// Resolve a translation engine chosen by the caller (the reader's translate
 /// switcher) into what it needs. `engine` is one of `google` / `bing` / `deepl`
 /// / `llm`; anything else falls back to the LLM. Google, DeepL and Bing are
@@ -2036,7 +2567,36 @@ pub(crate) fn build_translate_selection(
         "google" => translate::Selection::Google,
         "bing" => translate::Selection::Bing,
         "deepl" => translate::Selection::Deepl,
-        _ => translate::Selection::Llm(load_ai_config(conn)?),
+        // The LAN/web-server translate path is not budget-gated (see PR scope):
+        // resolve with the one-shot bypass so it keeps its pre-budget behaviour
+        // instead of failing once the desktop's monthly cap is reached.
+        _ => translate::Selection::Llm(
+            resolve_ai_for_task(conn, AiTaskKind::Translate, true)?.cfg,
+        ),
+    })
+}
+
+/// The desktop UI's variant of [`build_translate_selection`]: it routes the LLM
+/// engine through the budget gate with the same banner reporting as every other
+/// AI command, and hands back the [`UsageStamp`] so the translation's tokens
+/// land in the ledger. Machine-translation engines cost nothing, so they get
+/// `None`.
+fn build_translate_selection_for_ui(
+    app: &AppHandle,
+    conn: &rusqlite::Connection,
+    engine: &str,
+    bypass_budget_once: bool,
+) -> AppResult<(translate::Selection, Option<UsageStamp>)> {
+    Ok(match engine {
+        "google" => (translate::Selection::Google, None),
+        "bing" => (translate::Selection::Bing, None),
+        "deepl" => (translate::Selection::Deepl, None),
+        _ => {
+            let resolved =
+                resolve_for_ui(app, conn, AiTaskKind::Translate, bypass_budget_once)?;
+            let stamp = UsageStamp::new(&resolved);
+            (translate::Selection::Llm(resolved.cfg), Some(stamp))
+        }
     })
 }
 
@@ -2082,15 +2642,25 @@ pub async fn ai_test(
     api_key: Option<String>,
     model: Option<String>,
     base_url: Option<String>,
+    slot: Option<String>,
 ) -> AppResult<ai::TestOutcome> {
     let cfg = {
         let conn = state.read().await;
-        let stored = |key: &str| db::get_setting(&conn, key).ok().flatten();
-        AiConfig::new(
+        // `slot: "fast"` reads the Fast slot's stored values as the fallback;
+        // omitted or anything else uses the Strong (legacy `ai_*`) slot.
+        let prefix = if slot.as_deref() == Some("fast") { "ai_fast_" } else { "" };
+        let stored = |key: &str| db::get_setting(&conn, &format!("{prefix}{key}")).ok().flatten();
+        let tier = if prefix == "ai_fast_" {
+            AiTier::Fast
+        } else {
+            AiTier::Strong
+        };
+        AiConfig::new_for_tier(
             provider.or_else(|| stored("ai_provider")),
             api_key.or_else(|| stored("ai_api_key")),
             model.or_else(|| stored("ai_model")),
             base_url.or_else(|| stored("ai_base_url")),
+            tier,
         )?
     };
     let http = state.http();
@@ -2102,17 +2672,24 @@ pub async fn ai_test(
 /// is set, else the built-in default (`summary_system_prompt`).
 #[tauri::command]
 pub async fn ai_summarize(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
+    bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
-    let (title, body, cfg, system) = {
+    let (title, body, resolved, system) = {
         let conn = state.read().await;
         let (title, body) = db::article_text(&conn, article_id)?;
         (
             title,
             body,
-            load_ai_config(&conn)?,
+            resolve_for_ui(
+                &app,
+                &conn,
+                AiTaskKind::Summary,
+                bypass_budget_once.unwrap_or(false),
+            )?,
             summary_system_prompt(&conn),
         )
     };
@@ -2130,7 +2707,20 @@ pub async fn ai_summarize(
     let user = summary_user_turn(&title, &body);
 
     let http = state.http();
-    let outcome = stream_to_channel(&http, &cfg, &system, &user, &on_token, ai::MAX_TOKENS).await?;
+    let stamp = UsageStamp::new(&resolved);
+    let result =
+        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
+    let outcome = match result {
+        Ok(outcome) => {
+            let status = if outcome.completed { "ok" } else { "cancelled" };
+            stamp.record(&*state.db.lock().await, outcome.usage, status);
+            outcome
+        }
+        Err(e) => {
+            stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+            return Err(e);
+        }
+    };
     // Persist only a summary that streamed to completion. If the user closed
     // the AI panel mid-stream the channel was dropped and `outcome.text` holds
     // just a truncated fragment — caching that would make the next open show a
@@ -2153,13 +2743,20 @@ pub fn default_summary_prompt() -> &'static str {
 /// Retrieval currently uses FTS5 keyword search (semantic search is Phase 5).
 #[tauri::command]
 pub async fn ai_ask(
+    app: AppHandle,
     state: State<'_, AppState>,
     question: String,
+    bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
-    let (cfg, context, lang) = {
+    let (resolved, context, lang) = {
         let conn = state.read().await;
-        let cfg = load_ai_config(&conn)?;
+        let resolved = resolve_for_ui(
+            &app,
+            &conn,
+            AiTaskKind::Chat,
+            bypass_budget_once.unwrap_or(false),
+        )?;
         // RAG retrieval is recall-oriented: match articles that share *any* of
         // the question's keywords. `list_articles` AND-joins every search word,
         // which for a natural-language question matches nothing.
@@ -2174,7 +2771,7 @@ pub async fn ai_ask(
                 truncate(&body, 1200)
             ));
         }
-        (cfg, context, response_language(&conn))
+        (resolved, context, response_language(&conn))
     };
 
     let system = format!(
@@ -2190,7 +2787,17 @@ pub async fn ai_ask(
     };
 
     let http = state.http();
-    stream_to_channel(&http, &cfg, &system, &user, &on_token, ai::MAX_TOKENS).await?;
+    let stamp = UsageStamp::new(&resolved);
+    let result =
+        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
+    match &result {
+        Ok(outcome) => {
+            let status = if outcome.completed { "ok" } else { "cancelled" };
+            stamp.record(&*state.db.lock().await, outcome.usage, status);
+        }
+        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+    }
+    result?;
     Ok(())
 }
 
@@ -2222,15 +2829,25 @@ pub struct AiRating {
 /// Scores are not persisted — the ordering is a client-side view state.
 #[tauri::command]
 pub async fn ai_rate_articles(
+    app: AppHandle,
     state: State<'_, AppState>,
     articles: Vec<AiRateInput>,
+    bypass_budget_once: Option<bool>,
 ) -> AppResult<Vec<AiRating>> {
     if articles.is_empty() {
         return Ok(vec![]);
     }
-    let (cfg, lang) = {
+    let (resolved, lang) = {
         let conn = state.read().await;
-        (load_ai_config(&conn)?, response_language(&conn))
+        (
+            resolve_for_ui(
+                &app,
+                &conn,
+                AiTaskKind::Triage,
+                bypass_budget_once.unwrap_or(false),
+            )?,
+            response_language(&conn),
+        )
     };
     // Feed titles / article titles / snippets are attacker-controlled strings,
     // so they ride as one JSON array — pure data, never interleaved with the
@@ -2270,7 +2887,18 @@ pub async fn ai_rate_articles(
     // The translation-budget MAX_TOKENS (1024) truncates that once a model
     // pretty-prints, and a truncated array can never parse, so give it the
     // chat budget instead.
-    let text = ai::complete_chat(&http, &cfg, &system, &user, ai::CHAT_MAX_TOKENS).await?;
+    let stamp = UsageStamp::new(&resolved);
+    let outcome =
+        ai::complete_chat_cancellable(&http, &resolved.cfg, &system, &user, ai::CHAT_MAX_TOKENS, None)
+            .await;
+    match &outcome {
+        Ok(o) => {
+            let status = if o.completed { "ok" } else { "cancelled" };
+            stamp.record(&*state.db.lock().await, o.usage, status);
+        }
+        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+    }
+    let text = outcome?.text;
     let ratings = parse_ai_ratings(&text).ok_or_else(|| AppError::code("aiRateUnparseable"))?;
     Ok(complete_ratings(&articles, ratings))
 }
@@ -2358,17 +2986,24 @@ pub struct ChatTurn {
 /// short — a chat session about a single article).
 #[tauri::command]
 pub async fn ai_article_chat(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
     history: Vec<ChatTurn>,
     question: String,
+    bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
-    let ((title, body), cfg, lang) = {
+    let ((title, body), resolved, lang) = {
         let conn = state.read().await;
         (
             db::article_text(&conn, article_id)?,
-            load_ai_config(&conn)?,
+            resolve_for_ui(
+                &app,
+                &conn,
+                AiTaskKind::Chat,
+                bypass_budget_once.unwrap_or(false),
+            )?,
             response_language(&conn),
         )
     };
@@ -2411,7 +3046,18 @@ pub async fn ai_article_chat(
     ));
 
     let http = state.http();
-    stream_to_channel(&http, &cfg, &system, &user, &on_token, ai::CHAT_MAX_TOKENS).await?;
+    let stamp = UsageStamp::new(&resolved);
+    let result =
+        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::CHAT_MAX_TOKENS)
+            .await;
+    match &result {
+        Ok(outcome) => {
+            let status = if outcome.completed { "ok" } else { "cancelled" };
+            stamp.record(&*state.db.lock().await, outcome.usage, status);
+        }
+        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+    }
+    result?;
     Ok(())
 }
 
@@ -2427,11 +3073,21 @@ const CHAT_QUESTION_BUDGET: usize = 4000;
 
 /// Stream an AI briefing that synthesizes the most recent articles by theme.
 #[tauri::command]
-pub async fn ai_digest(state: State<'_, AppState>, on_token: Channel<AiEvent>) -> AppResult<()> {
-    let (cfg, articles, lang) = {
+pub async fn ai_digest(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bypass_budget_once: Option<bool>,
+    on_token: Channel<AiEvent>,
+) -> AppResult<()> {
+    let (resolved, articles, lang) = {
         let conn = state.read().await;
         (
-            load_ai_config(&conn)?,
+            resolve_for_ui(
+                &app,
+                &conn,
+                AiTaskKind::Briefing,
+                bypass_budget_once.unwrap_or(false),
+            )?,
             db::digest_source(&conn, 30)?,
             response_language(&conn),
         )
@@ -2454,7 +3110,17 @@ pub async fn ai_digest(state: State<'_, AppState>, on_token: Channel<AiEvent>) -
     let user = format!("Recent articles from my feeds:\n\n{corpus}");
 
     let http = state.http();
-    stream_to_channel(&http, &cfg, &system, &user, &on_token, ai::MAX_TOKENS).await?;
+    let stamp = UsageStamp::new(&resolved);
+    let result =
+        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
+    match &result {
+        Ok(outcome) => {
+            let status = if outcome.completed { "ok" } else { "cancelled" };
+            stamp.record(&*state.db.lock().await, outcome.usage, status);
+        }
+        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+    }
+    result?;
     Ok(())
 }
 
@@ -2958,22 +3624,26 @@ const MAX_AGENT_TOOL_ROUNDS: usize = 5;
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ai_global_chat(
+    app: AppHandle,
     state: State<'_, AppState>,
     run_id: String,
     session_id: Option<String>,
     contexts: Vec<AiContextRef>,
     history: Vec<ChatTurn>,
     question: String,
+    bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
     let cancel_flag = state.register_ai_run(&run_id, session_id.as_deref());
     let result = ai_global_chat_inner(
+        &app,
         &state,
         &cancel_flag,
         session_id.as_deref(),
         &contexts,
         &history,
         &question,
+        bypass_budget_once.unwrap_or(false),
         &on_token,
     )
     .await;
@@ -2990,22 +3660,25 @@ fn escape_context_boundary(raw: &str) -> String {
 }
 
 async fn ai_global_chat_inner(
+    app: &AppHandle,
     state: &State<'_, AppState>,
     cancel: &std::sync::Arc<ai::CancelSignal>,
     session_id: Option<&str>,
     contexts: &[AiContextRef],
     history: &[ChatTurn],
     question: &str,
+    bypass_budget_once: bool,
     on_token: &Channel<AiEvent>,
 ) -> AppResult<()> {
-    let (cfg, lang, context_text) = {
+    let (resolved, lang, context_text) = {
         let conn = state.read().await;
         (
-            load_ai_config(&conn)?,
+            resolve_for_ui(app, &conn, AiTaskKind::Chat, bypass_budget_once)?,
             response_language(&conn),
             build_context_block(&conn, contexts),
         )
     };
+    let cfg = resolved.cfg.clone();
 
     let attached_section = if context_text.trim().is_empty() {
         String::new()
@@ -3057,6 +3730,7 @@ async fn ai_global_chat_inner(
     let mut use_tools = true;
     let mut emitted_any_text = false;
     let mut finished_cleanly = false;
+    let stamp = UsageStamp::new(&resolved);
 
     for round in 0..=MAX_AGENT_TOOL_ROUNDS {
         if cancel.is_cancelled() {
@@ -3167,6 +3841,18 @@ async fn ai_global_chat_inner(
             }
         };
 
+        // Settle this round into the ledger immediately. A later round that
+        // fails or trips the cap must not erase the spend already incurred, and
+        // the between-round budget recheck below needs it visible in the DB.
+        let round_status = if outcome.completed {
+            "ok"
+        } else if cancel.is_cancelled() {
+            "cancelled"
+        } else {
+            "error"
+        };
+        stamp.record(&*state.db.lock().await, outcome.usage, round_status);
+
         if !outcome.text.is_empty() {
             if !all_text.is_empty() && !all_text.ends_with('\n') {
                 all_text.push('\n');
@@ -3190,6 +3876,18 @@ async fn ai_global_chat_inner(
             );
             let _ = on_token.send(AiEvent::Error(err.to_string()));
             return Err(err);
+        }
+
+        // The cap is monthly and cumulative: the first round passed the gate
+        // before any spend, so each further tool round must re-check it or one
+        // long agent loop can blow past the limit.
+        if !cfg.is_local() && !bypass_budget_once {
+            if let Some((used, limit)) = monthly_cap_exceeded(&*state.read().await) {
+                emit_budget_status(app, &blocked_budget_status(used, limit));
+                let err = AppError::code("aiBudgetExceeded");
+                let _ = on_token.send(AiEvent::Error(err.to_string()));
+                return Err(err);
+            }
         }
 
         conv.push(ai::ConversationMessage::Assistant {
@@ -3288,6 +3986,7 @@ pub async fn ai_delete_briefing(state: State<'_, AppState>, id: i64) -> AppResul
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ai_generate_briefing(
+    app: AppHandle,
     state: State<'_, AppState>,
     run_id: String,
     days: i64,
@@ -3296,15 +3995,21 @@ pub async fn ai_generate_briefing(
     unread_only: bool,
     starred_only: bool,
     scope_label: String,
+    bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<Option<AiBriefing>> {
     let days = days.clamp(1, 30);
     let cancel = state.register_ai_run(&run_id, None);
     let res = async {
-        let (cfg, articles, lang) = {
+        let (resolved, articles, lang) = {
             let conn = state.read().await;
             (
-                load_ai_config(&conn)?,
+                resolve_for_ui(
+                    &app,
+                    &conn,
+                    AiTaskKind::Briefing,
+                    bypass_budget_once.unwrap_or(false),
+                )?,
                 db::tool_list_recent_articles(
                     &conn,
                     feed_id,
@@ -3355,9 +4060,10 @@ pub async fn ai_generate_briefing(
             }
             on_token.send(AiEvent::Delta(tok.to_string())).is_ok()
         };
+        let stamp = UsageStamp::new(&resolved);
         let outcome = match ai::stream_chat_cancellable(
             &http,
-            &cfg,
+            &resolved.cfg,
             &system,
             &user,
             &mut sink,
@@ -3366,8 +4072,13 @@ pub async fn ai_generate_briefing(
         )
         .await
         {
-            Ok(o) => o,
+            Ok(o) => {
+                let status = usage_status(o.completed, cancel.is_cancelled());
+                stamp.record(&*state.db.lock().await, o.usage, status);
+                o
+            }
             Err(e) => {
+                stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
                 let _ = on_token.send(AiEvent::Error(e.to_string()));
                 return Err(e);
             }
@@ -3446,6 +4157,23 @@ impl Drop for DedupRunGuard {
     }
 }
 
+/// Resolve Stage 1 only once the candidate list has merge work. Kept separate
+/// so the ordering is explicit: a hard budget cap must not fail a dedup run
+/// that would make no LLM call at all.
+async fn resolve_stage1_for_candidates<F, Fut>(
+    candidate_count: usize,
+    resolve: F,
+) -> AppResult<Option<ResolvedAiCall>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AppResult<ResolvedAiCall>>,
+{
+    if candidate_count < 2 {
+        return Ok(None);
+    }
+    resolve().await.map(Some)
+}
+
 /// What one Stage 2 task reports back on success, folded into the run totals.
 struct MergedClusterOutcome {
     merged_article_id: i64,
@@ -3483,6 +4211,7 @@ pub async fn ai_dedup_articles(
     run_id: String,
     query: ArticleQuery,
     window_hours: Option<i64>,
+    bypass_budget_once: Option<bool>,
     on_event: Channel<DedupEvent>,
 ) -> AppResult<()> {
     // Saved / read-later / AI-digest views are never dedup fodder.
@@ -3506,15 +4235,15 @@ pub async fn ai_dedup_articles(
     }
     let _dedup_guard = DedupRunGuard(Arc::clone(&state.dedup_running));
     let cancel = state.register_ai_run(&run_id, None);
+    let bypass = bypass_budget_once.unwrap_or(false);
     let res: AppResult<()> = async {
         let window_hours = window_hours
             .unwrap_or(dedup::DEFAULT_WINDOW_HOURS)
             .clamp(12, 168);
 
         // One read-lock block for config, language labels and the candidates.
-        let (cfg, target_lang, references_heading, virtual_feed_title, candidates) = {
+        let (target_lang, references_heading, virtual_feed_title, candidates) = {
             let conn = state.read().await;
-            let cfg = Arc::new(load_ai_config(&conn)?);
             let ui_language = db::get_setting(&conn, "language")
                 .ok()
                 .flatten()
@@ -3546,20 +4275,23 @@ pub async fn ai_dedup_articles(
                         .as_deref(),
                 ),
             )?;
-            (
-                cfg,
-                target_lang,
-                references_heading,
-                virtual_feed_title,
-                candidates,
-            )
+            (target_lang, references_heading, virtual_feed_title, candidates)
         };
         let candidate_count = candidates.len();
         let _ = on_event.send(DedupEvent::Scanning {
             run_id: run_id.clone(),
             candidate_count,
         });
-        if candidate_count < 2 {
+        // Resolve Stage 1 only when there is merge work. Resolving it up front
+        // would let a hard budget cap fail a zero/one-candidate run that makes
+        // no LLM call at all. `resolve_for_ui` pushes the red "paused" banner
+        // when the gate hard-blocks, so the UI can explain the refusal.
+        let stage1_resolved = resolve_stage1_for_candidates(candidate_count, || async {
+            let conn = state.read().await;
+            resolve_for_ui(&app, &conn, AiTaskKind::DedupCluster, bypass)
+        })
+        .await?;
+        let Some(stage1_resolved) = stage1_resolved else {
             // Nothing to compare — zero tokens spent, zero writes.
             let _ = on_event.send(DedupEvent::Done {
                 run_id: run_id.clone(),
@@ -3571,7 +4303,7 @@ pub async fn ai_dedup_articles(
                 first_merged_article_id: None,
             });
             return Ok(());
-        }
+        };
 
         let (scope_kind, scope_id): (&str, Option<i64>) = match &query {
             ArticleQuery::All => ("all", None),
@@ -3600,9 +4332,10 @@ pub async fn ai_dedup_articles(
         // leave a terminal run status (`failed`) behind — nothing else would
         // ever move the `running` row out of that state.
         let http = state.http();
+        let stage1_stamp = UsageStamp::new(&stage1_resolved);
         let stage1_outcome = match ai::complete_chat_cancellable(
             &http,
-            &cfg,
+            &stage1_resolved.cfg,
             dedup::STAGE1_SYSTEM_PROMPT,
             &dedup::build_stage1_user_prompt(&candidates),
             ai::DEDUP_CLUSTER_MAX_TOKENS,
@@ -3610,9 +4343,18 @@ pub async fn ai_dedup_articles(
         )
         .await
         {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                let status = usage_status(outcome.completed, cancel.is_cancelled());
+                stage1_stamp.record(&*state.db.lock().await, outcome.usage, status);
+                outcome
+            }
             Err(e) => {
                 {
+                    stage1_stamp.record(
+                        &*state.db.lock().await,
+                        ai::TokenUsage::default(),
+                        "error",
+                    );
                     let conn = state.db.lock().await;
                     let _ = db::finish_dedup_run(&conn, &run_id, "failed", 0, 0);
                 }
@@ -3687,9 +4429,9 @@ pub async fn ai_dedup_articles(
             let app_task = app.clone();
             let on_event_task = on_event.clone();
             let http_task = http.clone();
-            let cfg_task = Arc::clone(&cfg);
             let cancel_task = Arc::clone(&cancel);
             let sem_task = Arc::clone(&sem);
+            let bypass_task = bypass;
             let run_id_task = run_id.clone();
             let query_task = query.clone();
             let total_task = total;
@@ -3712,6 +4454,23 @@ pub async fn ai_dedup_articles(
                     if cancel_task.is_cancelled() {
                         return Ok(None);
                     }
+                    // Re-resolve for every merge: a long run must not spend
+                    // past the monthly cap just because Stage 2 resolved once
+                    // at the start. A hard block skips the cluster and reports
+                    // it, never a silent overshoot.
+                    let resolved = {
+                        let state_task = app_task.state::<AppState>();
+                        let conn = state_task.db.lock().await;
+                        match resolve_for_ui(&app_task, &conn, AiTaskKind::DedupMerge, bypass_task) {
+                            Ok(r) => r,
+                            // The cap was reached mid-run: the banner is up,
+                            // so skip this cluster rather than overspend or
+                            // count it as a failure.
+                            Err(e) if e.code_str() == "aiBudgetExceeded" => return Ok(None),
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    let stamp_task = UsageStamp::new(&resolved);
                     let _ = on_event_task.send(DedupEvent::ClusterStarted {
                         run_id: run_id_task.clone(),
                         index,
@@ -3721,13 +4480,30 @@ pub async fn ai_dedup_articles(
                     let images = dedup::extract_cluster_images(&sources_task);
                     let outcome = ai::complete_chat_cancellable(
                         &http_task,
-                        &cfg_task,
+                        &resolved.cfg,
                         &dedup::build_stage2_system_prompt(lang_task),
                         &dedup::build_stage2_user_prompt(&cluster, &sources_task, &images),
                         ai::DEDUP_MERGE_MAX_TOKENS,
                         Some(cancel_task.as_ref()),
                     )
-                    .await?;
+                    .await;
+                    {
+                        let state_task = app_task.state::<AppState>();
+                        let conn = state_task.db.lock().await;
+                        match &outcome {
+                            Ok(o) => {
+                                let status =
+                                    usage_status(o.completed, cancel_task.is_cancelled());
+                                stamp_task.record(&conn, o.usage, status);
+                            }
+                            Err(_) => stamp_task.record(
+                                &conn,
+                                ai::TokenUsage::default(),
+                                "error",
+                            ),
+                        }
+                    }
+                    let outcome = outcome?;
                     // Cancellation skips the cluster outright; an un-cancelled
                     // but truncated stream is a failed cluster, never a silent
                     // skip — the run's failedCount must tell the truth.
@@ -3945,17 +4721,19 @@ pub(crate) fn text_for_selector(fragment: &str, selector: &str) -> String {
 /// as rows enter the virtualized viewport.
 #[tauri::command]
 pub async fn translate_article_preview(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
     lang: String,
     engine: String,
+    bypass_budget_once: Option<bool>,
 ) -> AppResult<ArticlePreviewTranslation> {
     let engine = if engine.trim().is_empty() {
         "llm".to_string()
     } else {
         engine
     };
-    let (title, snippet, sel, target) = {
+    let (title, snippet, sel, stamp, target) = {
         let conn = state.read().await;
         let target = if lang.trim().is_empty() {
             translate_target_lang(&conn)
@@ -3974,10 +4752,17 @@ pub async fn translate_article_preview(
             });
         }
         let (title, body) = db::article_preview_text(&conn, article_id)?;
+        let (sel, stamp) = build_translate_selection_for_ui(
+            &app,
+            &conn,
+            &engine,
+            bypass_budget_once.unwrap_or(false),
+        )?;
         (
             title,
             truncate(body.trim(), db::PREVIEW_SNIPPET_CHARS),
-            build_translate_selection(&conn, &engine)?,
+            sel,
+            stamp,
             target,
         )
     };
@@ -3992,9 +4777,23 @@ pub async fn translate_article_preview(
     // tag" covers it, and a single prompt can never drift between the two paths.
     let system = translate::translate_system_prompt(translate::language_name(&target));
     let source = preview_translation_html(&title, &snippet);
-    let raw = backend
-        .translate_batch(&http, &system, &source, &target)
-        .await?;
+    let (raw, usage) = match backend
+        .translate_batch_usage(&http, &system, &source, &target)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            // A failed cloud request is still a ledger entry (status error),
+            // so the run and its failure are visible in the usage history.
+            if let Some(s) = &stamp {
+                s.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+            }
+            return Err(e);
+        }
+    };
+    if let (Some(stamp), Some(usage)) = (&stamp, usage) {
+        stamp.record(&*state.db.lock().await, usage, "ok");
+    }
     let clean = sanitize::sanitize(raw.trim(), None);
     let translated_title = text_for_selector(&clean, "h1");
     let translated_snippet = text_for_selector(&clean, "p");
@@ -4039,13 +4838,16 @@ pub async fn translate_article_preview(
 /// interrupting any of them.
 #[tauri::command]
 pub async fn ai_translate(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
     lang: String,
     engine: String,
+    bypass_budget_once: Option<bool>,
     on_event: Channel<TranslateEvent>,
 ) -> AppResult<()> {
-    let (source_html, article_title, sel, target) = {
+    let bypass = bypass_budget_once.unwrap_or(false);
+    let (source_html, article_title, sel, stamp, target) = {
         let conn = state.read().await;
         let detail = db::get_article(&conn, article_id)?;
         // Translate the richest body available: the extracted full text when the
@@ -4062,12 +4864,8 @@ pub async fn ai_translate(
         } else {
             lang
         };
-        (
-            source,
-            detail.title,
-            build_translate_selection(&conn, &engine)?,
-            target,
-        )
+        let (sel, stamp) = build_translate_selection_for_ui(&app, &conn, &engine, bypass)?;
+        (source, detail.title, sel, stamp, target)
     };
     if source_html.trim().is_empty() {
         return Err(AppError::code("noArticleBody"));
@@ -4077,7 +4875,10 @@ pub async fn ai_translate(
     // Resolve the chosen engine into its backend before the loop, so a bad
     // engine choice surfaces before any progress is reported rather than
     // mid-stream.
-    let backend = translate::ready(sel)?;
+    let mut backend = translate::ready(sel)?;
+    // The stamp tracks which model produced the remaining calls; a mid-article
+    // `fallback_local` switch re-points it at the local slot.
+    let mut stamp = stamp;
 
     // A parser-rendered tweet card translates differently: only its bodies are
     // content. Chrome (author head, handle, date, the RT marker) is metadata —
@@ -4106,20 +4907,34 @@ pub async fn ai_translate(
     // those without a heading, so the extra request buys nothing. A failed
     // title request must not sink the body translation either: the reader
     // keeps the original title and the body still translates.
+    let title_budget = {
+        let conn = state.read().await;
+        apply_translation_budget(&conn, &mut backend, &mut stamp, bypass, Some(&app))
+    };
     let translated_title = if is_card || article_title.trim().is_empty() {
         None
+    } else if let Some((used, limit)) = title_budget {
+        emit_budget_status(&app, &blocked_budget_status(used, limit));
+        return Err(AppError::code("aiBudgetExceeded"));
     } else {
         let title_source = format!("<h1>{}</h1>", escape_preview_text(article_title.trim()));
+        let title_stamp = stamp.as_ref().map(UsageStamp::restart);
         match backend
-            .translate_batch(&http, &system, &title_source, &target)
+            .translate_batch_usage(&http, &system, &title_source, &target)
             .await
         {
-            Ok(raw) => {
+            Ok((raw, usage)) => {
+                if let (Some(s), Some(u)) = (&title_stamp, usage) {
+                    s.record(&*state.db.lock().await, u, "ok");
+                }
                 let clean = sanitize::sanitize(raw.trim(), None);
                 let text = text_for_selector(&clean, "h1");
                 (!text.trim().is_empty()).then_some(text)
             }
             Err(e) => {
+                if let Some(s) = &title_stamp {
+                    s.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+                }
                 log::warn!("article title translation skipped: {e}");
                 None
             }
@@ -4134,9 +4949,33 @@ pub async fn ai_translate(
     // Translated tweet bodies, in document order, for the splice below.
     let mut bodies: Vec<String> = Vec::new();
     for (i, batch) in batches.iter().enumerate() {
-        let raw = backend
-            .translate_batch(&http, &system, batch, &target)
-            .await?;
+        // The cap is checked once before the title, then again before every
+        // batch: a long article is many cloud calls and must not run past the
+        // limit just because the first one fit.
+        let exceeded = {
+            let conn = state.read().await;
+            apply_translation_budget(&conn, &mut backend, &mut stamp, bypass, Some(&app))
+        };
+        if let Some((used, limit)) = exceeded {
+            emit_budget_status(&app, &blocked_budget_status(used, limit));
+            return Err(AppError::code("aiBudgetExceeded"));
+        }
+        let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
+        let (raw, usage) = match backend
+            .translate_batch_usage(&http, &system, batch, &target)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(s) = &batch_stamp {
+                    s.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+                }
+                return Err(e);
+            }
+        };
+        if let (Some(s), Some(u)) = (&batch_stamp, usage) {
+            s.record(&*state.db.lock().await, u, "ok");
+        }
         // Engine output (LLM or machine translation) is untrusted, so each batch
         // passes through a sanitizer before it reaches the webview or the
         // database. Source URLs are already absolute (sanitized at ingestion),
@@ -4777,6 +5616,8 @@ pub async fn delete_highlight(state: State<'_, AppState>, id: i64) -> AppResult<
 mod tests {
     use super::*;
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use tauri::{Listener, test::mock_app};
 
     // --- summary prompt: custom-prompt fallback + language directive ---
 
@@ -5067,5 +5908,536 @@ mod tests {
         // Article link identical to the image origin would be a wasted retry.
         let got = referer_candidates("https://ex.com/a.png", Some("https://ex.com/"));
         assert_eq!(got, vec![None, Some("https://ex.com/".to_string())]);
+    }
+
+    // --- AI routing & budget gate ---
+
+    fn routing_conn() -> rusqlite::Connection {
+        crate::db::open(Path::new(":memory:")).unwrap()
+    }
+
+    fn cloud_slot(conn: &rusqlite::Connection, prefix: &str) {
+        db::set_setting(conn, &format!("{prefix}ai_provider"), "openai").unwrap();
+        db::set_setting(conn, &format!("{prefix}ai_api_key"), "sk-test").unwrap();
+        db::set_setting(conn, &format!("{prefix}ai_model"), "gpt-4o-mini").unwrap();
+    }
+
+    fn local_slot(conn: &rusqlite::Connection, prefix: &str) {
+        db::set_setting(conn, &format!("{prefix}ai_provider"), "ollama").unwrap();
+        db::set_setting(conn, &format!("{prefix}ai_api_key"), "").unwrap();
+        db::set_setting(conn, &format!("{prefix}ai_model"), "qwen2.5:7b").unwrap();
+    }
+
+    fn spend(conn: &rusqlite::Connection, usd: f64) {
+        db::record_ai_usage(
+            conn,
+            &db::NewAiUsageLog {
+                task_kind: "chat",
+                tier: "strong",
+                provider: "openai",
+                model: "gpt-4o-mini",
+                is_local: false,
+                input_tokens: 10,
+                output_tokens: 10,
+                estimated_usd: usd,
+                is_estimated: false,
+                latency_ms: 1,
+                status: "ok",
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn fast_route_uses_the_fast_slot_only_when_enabled() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        cloud_slot(&conn, "ai_fast_");
+        db::set_setting(&conn, "ai_fast_ai_model", "gpt-4o-mini").unwrap();
+
+        // Fast disabled (the default): a Fast task still runs on Strong.
+        let off = resolve_ai_for_task(&conn, AiTaskKind::Summary, false).unwrap();
+        assert_eq!(off.cfg.tier(), AiTier::Strong);
+
+        db::set_setting(&conn, "ai_fast_enabled", "true").unwrap();
+        let on = resolve_ai_for_task(&conn, AiTaskKind::Summary, false).unwrap();
+        assert_eq!(on.cfg.tier(), AiTier::Fast);
+
+        // A Strong task never uses the Fast slot.
+        let strong = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert_eq!(strong.cfg.tier(), AiTier::Strong);
+    }
+
+    #[test]
+    fn an_unusable_fast_slot_falls_back_to_strong() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        // Fast enabled but its slot has no key — a remote provider with a
+        // blank key is unusable, so the call must silently use Strong.
+        db::set_setting(&conn, "ai_fast_enabled", "true").unwrap();
+        db::set_setting(&conn, "ai_fast_ai_provider", "openai").unwrap();
+        db::set_setting(&conn, "ai_fast_ai_api_key", "").unwrap();
+
+        let got = resolve_ai_for_task(&conn, AiTaskKind::Summary, false).unwrap();
+        assert_eq!(got.cfg.tier(), AiTier::Strong);
+    }
+
+    #[test]
+    fn a_task_route_override_beats_the_default_table() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_fast_enabled", "true").unwrap();
+        cloud_slot(&conn, "ai_fast_");
+        db::set_setting(
+            &conn,
+            "ai_task_routes",
+            r#"{"chat":"fast","summary":"strong"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_ai_for_task(&conn, AiTaskKind::Chat, false)
+                .unwrap()
+                .cfg
+                .tier(),
+            AiTier::Fast
+        );
+        assert_eq!(
+            resolve_ai_for_task(&conn, AiTaskKind::Summary, false)
+                .unwrap()
+                .cfg
+                .tier(),
+            AiTier::Strong
+        );
+    }
+
+    #[test]
+    fn routing_config_ignores_a_blank_disabled_fast_slot() {
+        let slot = |provider: &str| AiSlotConfig {
+            provider: provider.to_string(),
+            api_key: String::new(),
+            model: String::new(),
+            base_url: String::new(),
+        };
+        let config = |fast_enabled: bool, fast_provider: &str| AiRoutingConfigDto {
+            strong: slot("anthropic"),
+            fast_enabled,
+            fast: slot(fast_provider),
+            task_routes: BTreeMap::new(),
+            monthly_limit_usd: 10.0,
+            warn_pct: 80,
+            exceeded_policy: "block".to_string(),
+        };
+
+        // Disabled Fast slot with a blank provider: the settings panel allows
+        // editing it, so saving must not reject it.
+        assert!(validate_routing_config(&config(false, "")).is_ok());
+        // Enabled: the same blank provider is a real misconfiguration.
+        assert!(validate_routing_config(&config(true, "")).is_err());
+        assert!(validate_routing_config(&config(true, "ollama")).is_ok());
+    }
+
+    #[test]
+    fn budget_warns_then_blocks_cloud_calls() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "10").unwrap();
+        db::set_setting(&conn, "ai_budget_warn_pct", "80").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+
+        // 8.5 / 10 = 85% — past the warn threshold but under the cap.
+        spend(&conn, 8.5);
+        let warned = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert_eq!(warned.budget_status.state, "warning");
+        assert!((warned.budget_status.pct - 85.0).abs() < 1e-9);
+
+        // Past the cap: blocked with the documented error code.
+        spend(&conn, 2.0);
+        match resolve_ai_for_task(&conn, AiTaskKind::Chat, false) {
+            Ok(_) => panic!("a spent budget must block a cloud call"),
+            Err(e) => assert!(e.to_string().contains("aiBudgetExceeded")),
+        }
+
+        // The one-shot bypass lets the user deliberately overspend.
+        let bypass = resolve_ai_for_task(&conn, AiTaskKind::Chat, true).unwrap();
+        assert_eq!(bypass.cfg.tier(), AiTier::Strong);
+    }
+
+    #[test]
+    fn budget_falls_back_to_local_when_configured() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        local_slot(&conn, "ai_fast_");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "1").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "fallback_local").unwrap();
+        spend(&conn, 1.5);
+
+        let got = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert_eq!(got.budget_status.state, "exceeded_fallback");
+        assert!(got.cfg.is_local());
+        assert_eq!(got.cfg.model(), "qwen2.5:7b");
+        assert_eq!(
+            got.budget_status.fallback_model.as_deref(),
+            Some("qwen2.5:7b")
+        );
+    }
+
+    #[test]
+    fn a_local_call_is_never_subject_to_the_cloud_budget() {
+        let conn = routing_conn();
+        local_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "1").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+        spend(&conn, 5.0);
+
+        let got = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert!(got.cfg.is_local());
+        assert_eq!(got.budget_status.state, "ok");
+    }
+
+    #[test]
+    fn budget_blocks_at_exactly_the_limit_not_only_over_it() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+        // Spent exactly the cap: `used >= limit` must block, not warn.
+        spend(&conn, 5.0);
+        assert!(resolve_ai_for_task(&conn, AiTaskKind::Chat, false).is_err());
+
+        // One cent under the cap still runs (warning only).
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        db::set_setting(&conn, "ai_budget_warn_pct", "80").unwrap();
+        spend(&conn, 4.99);
+        let ok = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert_eq!(ok.budget_status.state, "warning");
+    }
+
+    #[test]
+    fn micro_dollar_rounding_blocks_a_float_sum_just_under_the_cap() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "0.80").unwrap();
+        // 0.70 + 0.10 sums to 0.7999999999999999 in binary float, so a plain
+        // `used >= limit` would miss the cap. The ledger's 6-dp values round
+        // to 800_000 micro-dollars and must block.
+        spend(&conn, 0.70);
+        spend(&conn, 0.10);
+        assert!(
+            monthly_cap_exceeded(&conn).is_some(),
+            "0.70 + 0.10 must reach an 0.80 cap at micro-dollar precision"
+        );
+    }
+
+    #[test]
+    fn a_ledger_read_error_fails_closed_when_a_cap_is_set() {
+        let conn = routing_conn();
+        db::set_setting(&conn, "ai_budget_monthly_usd", "4").unwrap();
+        // Break the ledger so current_month_cloud_usd returns an error.
+        conn.execute("DROP TABLE ai_usage_logs", []).unwrap();
+        let (used, limit) = monthly_cap_exceeded(&conn).expect("a capped read error must block");
+        assert_eq!(used, limit);
+        assert_eq!(limit, 4.0);
+
+        // With no cap configured, the same read error must not break AI.
+        let conn = routing_conn();
+        conn.execute("DROP TABLE ai_usage_logs", []).unwrap();
+        assert!(monthly_cap_exceeded(&conn).is_none());
+    }
+
+    #[test]
+    fn prior_month_spend_does_not_count_against_this_month() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "1").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+        spend(&conn, 9.0);
+        // Backdate the only row into the previous month: the new month starts
+        // from zero and the call is not blocked.
+        conn.execute(
+            // Pin to the previous month's start: `-1 month` from the 31st can
+            // land back in the current month (Mar 31 -> Mar 3).
+            "UPDATE ai_usage_logs SET created_at = datetime('now', 'start of month', '-1 month')",
+            [],
+        )
+        .unwrap();
+        assert!(db::current_month_cloud_usd(&conn).unwrap() < 1e-9);
+        let got = resolve_ai_for_task(&conn, AiTaskKind::Chat, false).unwrap();
+        assert_eq!(got.budget_status.state, "ok");
+    }
+
+    #[test]
+    fn usage_stamp_writes_one_ledger_row_with_estimated_cost() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        cloud_slot(&conn, "ai_fast_");
+        db::set_setting(&conn, "ai_fast_enabled", "true").unwrap();
+        let resolved = resolve_ai_for_task(&conn, AiTaskKind::Summary, false).unwrap();
+        let stamp = UsageStamp::new(&resolved);
+        stamp.record(
+            &conn,
+            ai::TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: 500,
+                is_estimated: false,
+            },
+            "ok",
+        );
+        let rows = db::list_ai_usage(&conn, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].task_kind, "summary");
+        assert_eq!(rows[0].tier, "fast");
+        assert_eq!(rows[0].provider, "openai");
+        assert_eq!(rows[0].input_tokens, 1_000);
+        assert_eq!(rows[0].output_tokens, 500);
+        assert_eq!(rows[0].status, "ok");
+        assert!(rows[0].estimated_usd > 0.0);
+    }
+
+    #[test]
+    fn a_blocked_call_reports_the_exceeded_blocked_verdict() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "4").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+        spend(&conn, 5.0);
+
+        // Drive the real gate: the cap is exceeded via the ledger, so the
+        // resolve path must refuse with aiBudgetExceeded. If the gate stops
+        // blocking, the `Ok(_)` arm panics.
+        let err = match resolve_ai_for_task(&conn, AiTaskKind::Chat, false) {
+            Ok(_) => panic!("the gate did not block a call over the cap"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code_str(), "aiBudgetExceeded");
+
+        // The banner verdict and amounts come from the same re-check the
+        // resolve path used to make that decision.
+        let (used, limit) = monthly_cap_exceeded(&conn).expect("over the cap");
+        let status = blocked_budget_status(used, limit);
+        assert_eq!(status.state, "exceeded_blocked");
+        assert_eq!(status.used_usd, 5.0);
+        assert_eq!(status.limit_usd, 4.0);
+        assert!((status.pct - 100.0).abs() < 1e-9);
+        assert!(status.fallback_model.is_none());
+    }
+
+    #[test]
+    fn a_local_translation_route_is_not_blocked_by_the_cloud_cap() {
+        let conn = routing_conn();
+        db::set_setting(&conn, "ai_budget_monthly_usd", "4").unwrap();
+        spend(&conn, 5.0);
+
+        let stamp = |is_local| UsageStamp {
+            task: AiTaskKind::Translate,
+            provider: if is_local { "ollama" } else { "openai" },
+            model: "test-model".to_string(),
+            is_local,
+            tier: AiTier::Strong,
+            started: std::time::Instant::now(),
+        };
+        // The same over-cap state still stops a cloud route under `block`
+        // (the default policy).
+        assert!(matches!(
+            translation_budget_action(&conn, Some(&stamp(false)), false),
+            TranslationBudgetAction::Block { .. }
+        ));
+        // A local route is never blocked by cloud spend.
+        assert!(matches!(
+            translation_budget_action(&conn, Some(&stamp(true)), false),
+            TranslationBudgetAction::Continue
+        ));
+        // A bypass or a non-LLM engine (no stamp) is likewise unaffected.
+        assert!(matches!(
+            translation_budget_action(&conn, Some(&stamp(false)), true),
+            TranslationBudgetAction::Continue
+        ));
+        assert!(matches!(
+            translation_budget_action(&conn, None, false),
+            TranslationBudgetAction::Continue
+        ));
+    }
+
+    #[test]
+    fn an_over_cap_translation_switches_to_local_under_fallback_local() {
+        let conn = routing_conn();
+        // The in-flight translation starts on the cloud slot; the local Ollama
+        // lives in the other slot, which `local_ollama_config` falls back to.
+        cloud_slot(&conn, "");
+        local_slot(&conn, "ai_fast_");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "fallback_local").unwrap();
+        // $4.99 of the $5 cap: the title request books $0.02 and pushes the
+        // next batch over. That batch must move to the local model, not error.
+        spend(&conn, 4.99);
+
+        let stamp = |is_local| UsageStamp {
+            task: AiTaskKind::Translate,
+            provider: if is_local { "ollama" } else { "openai" },
+            model: "test-model".to_string(),
+            is_local,
+            tier: AiTier::Strong,
+            started: std::time::Instant::now(),
+        };
+        let mut backend = translate::Backend::Llm(read_ai_slot(&conn, "").unwrap());
+        let mut stamp = Some(stamp(false));
+        // Precondition: the backend really is the cloud model, so the swap
+        // below is observable rather than already-local from the start.
+        assert!(matches!(backend, translate::Backend::Llm(ref cfg) if !cfg.is_local()));
+
+        // Title: still under the cap, so the cloud runs and books the overflow.
+        assert!(
+            apply_translation_budget(&conn, &mut backend, &mut stamp, false, None::<&AppHandle>).is_none()
+        );
+
+        spend(&conn, 0.02);
+
+        // Next batch: over the cap, a local slot exists, so the call switches
+        // to the local model instead of returning `aiBudgetExceeded`.
+        assert!(
+            apply_translation_budget(&conn, &mut backend, &mut stamp, false, None::<&AppHandle>).is_none()
+        );
+        // Both the metadata and the model actually called must be local.
+        assert!(stamp.as_ref().unwrap().is_local);
+        assert!(matches!(backend, translate::Backend::Llm(ref cfg) if cfg.is_local()));
+        // The next checkpoint sees a local route and keeps translating.
+        assert!(matches!(
+            translation_budget_action(&conn, stamp.as_ref(), false),
+            TranslationBudgetAction::Continue
+        ));
+    }
+
+    #[test]
+    fn a_fallback_switch_emits_the_budget_banner() {
+        // The banner must flip to `exceeded_fallback` when a mid-translation
+        // switch happens, not keep showing the pre-switch state.
+        let app = mock_app();
+        let seen: Arc<Mutex<Vec<BudgetStatus>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        app.listen("ai:budget-status", move |event| {
+            let status: BudgetStatus = serde_json::from_str(event.payload()).unwrap();
+            sink.lock().unwrap().push(status);
+        });
+
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        local_slot(&conn, "ai_fast_");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "fallback_local").unwrap();
+        spend(&conn, 5.0);
+
+        let stamp = Some(UsageStamp {
+            task: AiTaskKind::Translate,
+            provider: "openai",
+            model: "test-model".to_string(),
+            is_local: false,
+            tier: AiTier::Strong,
+            started: std::time::Instant::now(),
+        });
+        let mut backend = translate::Backend::Llm(read_ai_slot(&conn, "").unwrap());
+        let mut stamp = stamp;
+        assert!(apply_translation_budget(&conn, &mut backend, &mut stamp, false, Some(app.handle())).is_none());
+
+        let got = seen.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].state, "exceeded_fallback");
+        assert_eq!(got[0].fallback_model.as_deref(), Some("qwen2.5:7b"));
+    }
+
+    #[test]
+    fn an_over_cap_translation_still_blocks_without_a_local_slot() {
+        let conn = routing_conn();
+        cloud_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        // `fallback_local` but no local slot configured: the escape hatch is
+        // unavailable, so the batch must still stop with the block verdict.
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "fallback_local").unwrap();
+        spend(&conn, 5.0);
+
+        let stamp = Some(UsageStamp {
+            task: AiTaskKind::Translate,
+            provider: "openai",
+            model: "test-model".to_string(),
+            is_local: false,
+            tier: AiTier::Strong,
+            started: std::time::Instant::now(),
+        });
+        let mut backend = translate::Backend::Llm(read_ai_slot(&conn, "").unwrap());
+        let mut stamp = stamp;
+        assert!(matches!(
+            apply_translation_budget(&conn, &mut backend, &mut stamp, false, None::<&AppHandle>),
+            Some(_)
+        ));
+    }
+
+    #[test]
+    fn an_over_cap_translation_blocks_under_the_block_policy() {
+        let conn = routing_conn();
+        local_slot(&conn, "");
+        db::set_setting(&conn, "ai_budget_monthly_usd", "5").unwrap();
+        db::set_setting(&conn, "ai_budget_exceeded_policy", "block").unwrap();
+        spend(&conn, 5.0);
+
+        let stamp = Some(UsageStamp {
+            task: AiTaskKind::Translate,
+            provider: "openai",
+            model: "test-model".to_string(),
+            is_local: false,
+            tier: AiTier::Strong,
+            started: std::time::Instant::now(),
+        });
+        let mut backend = translate::Backend::Llm(read_ai_slot(&conn, "").unwrap());
+        let mut stamp = stamp;
+        // A local slot exists, but `block` must not use it.
+        assert!(matches!(
+            apply_translation_budget(&conn, &mut backend, &mut stamp, false, None::<&AppHandle>),
+            Some(_)
+        ));
+        assert!(!stamp.as_ref().unwrap().is_local);
+    }
+
+    #[tokio::test]
+    async fn a_hard_cap_does_not_fail_a_one_candidate_dedup_run() {
+        // The resolver must not run when there is no merge work. If it does,
+        // this closure returns the hard-block error and the test fails.
+        let called = std::cell::Cell::new(false);
+        let got = resolve_stage1_for_candidates(1, || async {
+            called.set(true);
+            Err(AppError::code("aiBudgetExceeded"))
+        })
+        .await
+        .unwrap();
+        assert!(got.is_none());
+        assert!(!called.get(), "stage 1 resolved with fewer than 2 candidates");
+
+        // With work to do the resolver runs and its result is carried out.
+        let got = resolve_stage1_for_candidates(2, || async {
+            Err(AppError::code("resolverRan"))
+        })
+        .await;
+        assert_eq!(got.err().unwrap().code_str(), "resolverRan");
+    }
+
+    #[test]
+    fn a_local_usage_stamp_records_zero_cost() {
+        let conn = routing_conn();
+        local_slot(&conn, "");
+        let resolved = resolve_ai_for_task(&conn, AiTaskKind::Translate, false).unwrap();
+        UsageStamp::new(&resolved).record(
+            &conn,
+            ai::TokenUsage {
+                input_tokens: 2_000,
+                output_tokens: 1_000,
+                is_estimated: true,
+            },
+            "ok",
+        );
+        let rows = db::list_ai_usage(&conn, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_local);
+        assert_eq!(rows[0].estimated_usd, 0.0);
+        assert_eq!(db::current_month_cloud_usd(&conn).unwrap(), 0.0);
     }
 }

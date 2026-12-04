@@ -255,13 +255,30 @@ impl Backend {
         batch: &str,
         target: &str,
     ) -> AppResult<String> {
+        Ok(self
+            .translate_batch_usage(client, system, batch, target)
+            .await?
+            .0)
+    }
+
+    /// Same as [`Self::translate_batch`], but also returns the LLM's token
+    /// usage so the desktop app can bill it against the monthly budget.
+    /// Machine-translation engines report `None`.
+    pub async fn translate_batch_usage(
+        &self,
+        client: &Client,
+        system: &str,
+        batch: &str,
+        target: &str,
+    ) -> AppResult<(String, Option<ai::TokenUsage>)> {
         match self {
             Backend::Llm(cfg) => {
-                let text =
-                    ai::complete_chat(client, cfg, system, batch, ai::TRANSLATE_MAX_TOKENS).await?;
-                Ok(strip_code_fence(&text))
+                let (text, usage) =
+                    ai::complete_chat_usage(client, cfg, system, batch, ai::TRANSLATE_MAX_TOKENS)
+                        .await?;
+                Ok((strip_code_fence(&text), Some(usage)))
             }
-            _ => translate_fragment(client, self, batch, target).await,
+            _ => Ok((translate_fragment(client, self, batch, target).await?, None)),
         }
     }
 }

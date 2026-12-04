@@ -80,7 +80,15 @@ export const useListTranslation = create<ListTranslationState>((set, get) => {
     }));
 
     api
-      .translateArticlePreview(next.articleId, next.lang, next.engine)
+      .translateArticlePreview(
+        next.articleId,
+        next.lang,
+        next.engine,
+        // Background previews never consume the banner's one-shot "Allow
+        // Once" — that is reserved for an explicit user-initiated job, which
+        // would otherwise have its bypass silently spent on a list preview.
+        false,
+      )
       .then((result: ArticlePreviewTranslation) => {
         set((s) => ({
           jobs: {

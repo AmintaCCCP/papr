@@ -8,6 +8,8 @@ import type {
   AiChatSession,
   AiContextRef,
   AiEvent,
+  AiRoutingConfig,
+  AiUsageSummary,
   ArticleDetail,
   ArticlePreviewTranslation,
   ArticleQuery,
@@ -21,6 +23,7 @@ import type {
   Highlight,
   NewsletterInput,
   NewsletterSource,
+  OllamaModelInfo,
   ParserTestResult,
   RefreshProgress,
   Rule,
@@ -201,10 +204,15 @@ export const importFoloList = (
 export function aiSummarize(
   articleId: number,
   onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
 ): Promise<void> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
-  return invoke<void>("ai_summarize", { articleId, onToken: channel });
+  return invoke<void>("ai_summarize", {
+    articleId,
+    onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 }
 
 export function aiAsk(
@@ -231,16 +239,29 @@ export function aiArticleChat(
   history: ChatTurn[],
   question: string,
   onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
 ): Promise<void> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
-  return invoke<void>("ai_article_chat", { articleId, history, question, onToken: channel });
+  return invoke<void>("ai_article_chat", {
+    articleId,
+    history,
+    question,
+    onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 }
 
-export function aiDigest(onToken: (e: AiEvent) => void): Promise<void> {
+export function aiDigest(
+  onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
+): Promise<void> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
-  return invoke<void>("ai_digest", { onToken: channel });
+  return invoke<void>("ai_digest", {
+    onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 }
 
 export function aiGlobalChat(
@@ -250,6 +271,7 @@ export function aiGlobalChat(
   history: ChatTurn[],
   question: string,
   onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
 ): Promise<void> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
@@ -259,6 +281,7 @@ export function aiGlobalChat(
     contexts,
     history,
     question,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
     onToken: channel,
   });
 }
@@ -293,8 +316,8 @@ export interface AiRating {
 /** Score article importance for the reader's empty-state "sort by
  *  importance" quick action. One one-shot completion; the strict-JSON reply
  *  is parsed backend-side so callers get clean typed data. */
-export const aiRateArticles = (articles: AiRateInput[]) =>
-  invoke<AiRating[]>("ai_rate_articles", { articles });
+export const aiRateArticles = (articles: AiRateInput[], bypassBudgetOnce?: boolean) =>
+  invoke<AiRating[]>("ai_rate_articles", { articles, bypassBudgetOnce: bypassBudgetOnce ?? null });
 
 export const aiListBriefings = () =>
   invoke<AiBriefing[]>("ai_list_briefings");
@@ -311,12 +334,14 @@ export function aiGenerateBriefing(
     scopeLabel: string;
   },
   onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
 ): Promise<AiBriefing | null> {
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
   return invoke<AiBriefing | null>("ai_generate_briefing", {
     ...args,
     onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
   });
 }
 
@@ -327,7 +352,12 @@ export function aiGenerateBriefing(
  *  when the run finishes. Scoped server-side to the last `windowHours` and
  *  capped at 100 candidates / 8 sources per cluster. */
 export function aiDedupArticles(
-  args: { runId: string; query: ArticleQuery; windowHours?: number },
+  args: {
+    runId: string;
+    query: ArticleQuery;
+    windowHours?: number;
+    bypassBudgetOnce?: boolean;
+  },
   onEvent: (ev: DedupEvent) => void,
 ): Promise<void> {
   const ch = new Channel<DedupEvent>();
@@ -336,6 +366,7 @@ export function aiDedupArticles(
     runId: args.runId,
     query: args.query,
     windowHours: args.windowHours ?? 72,
+    bypassBudgetOnce: args.bypassBudgetOnce ?? null,
     onEvent: ch,
   });
 }
@@ -361,16 +392,33 @@ export function aiTranslate(
   lang: string,
   engine: string,
   onEvent: (e: TranslateEvent) => void,
+  bypassBudgetOnce?: boolean,
 ): Promise<void> {
   const channel = new Channel<TranslateEvent>();
   channel.onmessage = onEvent;
-  return invoke<void>("ai_translate", { articleId, lang, engine, onEvent: channel });
+  return invoke<void>("ai_translate", {
+    articleId,
+    lang,
+    engine,
+    onEvent: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 }
 
 /** Translate only the list preview fields for an article and persist them in the
  *  preview cache. */
-export const translateArticlePreview = (articleId: number, lang: string, engine: string) =>
-  invoke<ArticlePreviewTranslation>("translate_article_preview", { articleId, lang, engine });
+export const translateArticlePreview = (
+  articleId: number,
+  lang: string,
+  engine: string,
+  bypassBudgetOnce?: boolean,
+) =>
+  invoke<ArticlePreviewTranslation>("translate_article_preview", {
+    articleId,
+    lang,
+    engine,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 
 // ── RSSHub route marketplace ──
 /** The whole bundled route catalog (slim JSON). Cached for the session —
@@ -445,7 +493,35 @@ export const testAi = (args: {
   apiKey: string;
   model: string;
   baseUrl: string;
-}) => invoke<AiTestOutcome>("ai_test", args);
+  /** `"fast"` tests the Fast slot's stored values as its fallback. */
+  slot?: "fast" | "strong";
+}) => invoke<AiTestOutcome>("ai_test", { slot: null, ...args });
+
+// ── AI routing, budget & usage ledger ──
+/** Probe a local Ollama server for its installed models (3s timeout). */
+export const detectOllamaModels = (baseUrl?: string) =>
+  invoke<OllamaModelInfo[]>("ai_detect_ollama_models", {
+    baseUrl: baseUrl ?? null,
+    includeEmbeddings: false,
+  });
+
+/** The routing/budget configuration. The only call that returns API keys —
+ *  the backend never logs or exports them. */
+export const getAiRoutingConfig = () =>
+  invoke<AiRoutingConfig>("ai_get_routing_config");
+
+export const saveAiRoutingConfig = (config: AiRoutingConfig) =>
+  invoke<void>("ai_save_routing_config", { config });
+
+/** Usage ledger summary: `days` of 0 = the current calendar month. */
+export const getAiUsageSummary = (days = 0) =>
+  invoke<AiUsageSummary>("ai_get_usage_summary", { days });
+
+export const clearAiUsageLogs = () => invoke<number>("ai_clear_usage_logs");
+
+/** The ledger as CSV text, ready for `saveTextFile`. */
+export const exportAiUsageCsv = (days = 0) =>
+  invoke<string>("ai_export_usage_csv", { days });
 
 // ── storage ──
 export interface StorageStats {

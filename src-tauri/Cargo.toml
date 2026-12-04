@@ -122,3 +122,8 @@ objc2-foundation = "0.3"
 # objc2 to keep a single copy in the tree.
 objc2-web-kit = { version = "0.3", features = ["WKWebView"] }
 objc2-app-kit = { version = "0.3", features = ["NSColor", "NSWindow", "NSView", "NSResponder"] }
+
+[dev-dependencies]
+# `test` unlocks `tauri::test::mock_app`, used to assert the budget banner
+# event is emitted on a mid-translation fallback switch.
+tauri = { version = "2", features = ["test"] }

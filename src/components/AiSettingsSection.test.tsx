@@ -1,0 +1,326 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import AiSettingsSection from "./AiSettingsSection";
+import i18n from "../i18n";
+import type { AiRoutingConfig } from "../types";
+
+const h = vi.hoisted(() => {
+  if (
+    typeof globalThis.localStorage === "undefined" ||
+    typeof globalThis.localStorage?.getItem !== "function"
+  ) {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+        clear: () => store.clear(),
+      },
+    });
+  }
+
+  const config: AiRoutingConfig = {
+    strong: { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" },
+    fastEnabled: false,
+    fast: { provider: "ollama", apiKey: "", model: "qwen2.5:7b", baseUrl: "http://127.0.0.1:11434/v1" },
+    taskRoutes: {},
+    monthlyLimitUsd: 8,
+    warnPct: 80,
+    exceededPolicy: "block",
+  };
+
+  return {
+    config,
+    getAiRoutingConfig: vi.fn(async () => config),
+    saveAiRoutingConfig: vi.fn(async () => {}),
+    getAiUsageSummary: vi.fn(async () => ({
+      periodLabel: "2026-12",
+      totalRequests: 3,
+      localRequests: 1,
+      totalInputTokens: 1200,
+      totalOutputTokens: 300,
+      cloudEstimatedUsd: 3.42,
+      monthlyLimitUsd: 8,
+      warnPct: 80,
+      exceededPolicy: "block" as const,
+      byTask: [],
+    })),
+    detectOllamaModels: vi.fn(async () => [
+      { name: "qwen2.5:7b", sizeBytes: 4_700_000_000, parameterSize: "7B", family: "qwen2" },
+    ]),
+    testAi: vi.fn(async () => ({ model: "qwen2.5:7b", baseUrl: "", latencyMs: 92, reply: "ok" })),
+    getSetting: vi.fn(async (_key: string): Promise<string | null> => null),
+    setSetting: vi.fn(async (_key: string, _value: string) => {}),
+    defaultSummaryPrompt: vi.fn(async () => "default"),
+    reportError: vi.fn(),
+  };
+});
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    getAiRoutingConfig: h.getAiRoutingConfig,
+    saveAiRoutingConfig: h.saveAiRoutingConfig,
+    getAiUsageSummary: h.getAiUsageSummary,
+    detectOllamaModels: h.detectOllamaModels,
+    testAi: h.testAi,
+    getSetting: h.getSetting,
+    setSetting: h.setSetting,
+    defaultSummaryPrompt: h.defaultSummaryPrompt,
+  };
+});
+
+vi.mock("../toast", () => ({
+  toast: { error: vi.fn() },
+  reportError: (...args: unknown[]) => h.reportError(...args),
+}));
+
+function renderSection() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <AiSettingsSection onToast={() => {}} />
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  h.config.strong = { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" };
+  h.config.fast = {
+    provider: "ollama",
+    apiKey: "",
+    model: "qwen2.5:7b",
+    baseUrl: "http://127.0.0.1:11434/v1",
+  };
+  h.config.fastEnabled = false;
+  h.config.monthlyLimitUsd = 8;
+  h.config.exceededPolicy = "block";
+  h.getAiRoutingConfig.mockImplementation(async () => ({ ...h.config }));
+  h.saveAiRoutingConfig.mockClear();
+  h.detectOllamaModels.mockClear();
+  h.setSetting.mockClear();
+});
+
+afterEach(cleanup);
+
+describe("AiSettingsSection", () => {
+  it("allows testing an Ollama slot with an empty API key", async () => {
+    const { container } = renderSection();
+    const provider = await waitFor(() => {
+      const el = container.querySelector<HTMLSelectElement>("#ai-strong-provider");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.change(provider, { target: { value: "ollama" } });
+
+    const key = container.querySelector<HTMLInputElement>("#ai-strong-apikey")!;
+    expect(key.value).toBe("");
+    const testBtn = [...container.querySelectorAll("button")].find(
+      (b) => b.textContent === i18n.t("settings.advanced.aiTest"),
+    )!;
+    expect(testBtn.disabled).toBe(false);
+
+    fireEvent.click(testBtn);
+    await waitFor(() => expect(h.testAi).toHaveBeenCalled());
+    expect(h.testAi).toHaveBeenCalledWith(
+      expect.objectContaining({ provider: "ollama", apiKey: "" }),
+    );
+  });
+
+  it("expands and collapses the Fast slot form with the toggle", async () => {
+    const { container } = renderSection();
+    const toggle = await waitFor(() => {
+      const el = container.querySelector<HTMLInputElement>("#ai-fast-toggle");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    expect(container.querySelector("#ai-fast-provider")).toBeNull();
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(container.querySelector("#ai-fast-provider")).not.toBeNull());
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(container.querySelector("#ai-fast-provider")).toBeNull());
+  });
+
+  it("persists the monthly budget limit on blur", async () => {
+    const { container } = renderSection();
+    await waitFor(() =>
+      expect(container.querySelector<HTMLInputElement>('input[type="number"]')).not.toBeNull(),
+    );
+    const limit = container.querySelector<HTMLInputElement>('input[type="number"]')!;
+    expect(limit.value).toBe("8");
+
+    fireEvent.change(limit, { target: { value: "20" } });
+    fireEvent.blur(limit);
+
+    await waitFor(() =>
+      expect(h.saveAiRoutingConfig).toHaveBeenCalledWith(
+        expect.objectContaining({ monthlyLimitUsd: 20 }),
+      ),
+    );
+  });
+
+  it("shows the empty-ledger message when nothing was recorded", async () => {
+    h.getAiUsageSummary.mockImplementationOnce(async () => ({
+      periodLabel: "2026-12",
+      totalRequests: 0,
+      localRequests: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      cloudEstimatedUsd: 0,
+      monthlyLimitUsd: 8,
+      warnPct: 80,
+      exceededPolicy: "block" as const,
+      byTask: [],
+    }));
+    const { container } = renderSection();
+    await waitFor(() =>
+      expect(container.textContent).toContain(i18n.t("settings.ai.budgetEmpty")),
+    );
+  });
+
+  it("guides the user to configure a local model when fallback has none", async () => {
+    h.config.strong = { provider: "anthropic", apiKey: "sk-test", model: "", baseUrl: "" };
+    h.config.fast = { provider: "openai", apiKey: "sk-test", model: "", baseUrl: "" };
+    h.config.exceededPolicy = "fallback_local";
+    const { container } = renderSection();
+    await waitFor(() =>
+      expect(container.textContent).toContain(i18n.t("settings.ai.budgetPolicyFallbackHint")),
+    );
+  });
+
+  it("does not overwrite prompt text typed before settings finish loading", async () => {
+    // Hold the init read open so the user can type and save first.
+    let release: (v: string | null) => void = () => {};
+    const pending = new Promise<string | null>((res) => {
+      release = res;
+    });
+    h.getSetting.mockImplementation(async (key: string) => {
+      if (key === "ai_summary_prompt") return pending;
+      return null;
+    });
+    const { container } = renderSection();
+    const area = await waitFor(() => {
+      const el = container.querySelector<HTMLTextAreaElement>(".ai-prompt-input");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // User types B and blurs before the init callback returns.
+    fireEvent.change(area, { target: { value: "B" } });
+    fireEvent.blur(area);
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledWith("ai_summary_prompt", "B"));
+
+    // Init finally returns A: it must not revert the text or baseline.
+    release("A");
+    // Let the init promise chain (and any state update it triggers) settle.
+    await new Promise((r) => setTimeout(r, 20));
+    expect(area.value).toBe("B");
+    // Blur again: text already matches the saved baseline, no second write.
+    fireEvent.blur(area);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.setSetting).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves an explicit clear typed before settings finish loading", async () => {
+    // The stored prompt is "A" but the init read has not returned yet, so the
+    // component's baseline is unknown rather than "" — clearing the field and
+    // blurring must persist the empty string, not silently match the baseline.
+    let release: (v: string | null) => void = () => {};
+    const pending = new Promise<string | null>((res) => {
+      release = res;
+    });
+    h.getSetting.mockImplementation(async (key: string) => {
+      if (key === "ai_summary_prompt") return pending;
+      return null;
+    });
+    const { container } = renderSection();
+    const area = await waitFor(() => {
+      const el = container.querySelector<HTMLTextAreaElement>(".ai-prompt-input");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.change(area, { target: { value: "" } });
+    fireEvent.blur(area);
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledWith("ai_summary_prompt", ""));
+
+    // The late init result must not resurrect "A" over the explicit clear.
+    release("A");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(area.value).toBe("");
+    expect(h.setSetting).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves a clear typed over unsaved text before settings finish loading", async () => {
+    // The reported sequence: type "B", then clear the field, then blur — all
+    // before the init read returns "A". The blur must still write "".
+    let release: (v: string | null) => void = () => {};
+    const pending = new Promise<string | null>((res) => {
+      release = res;
+    });
+    h.getSetting.mockImplementation(async (key: string) => {
+      if (key === "ai_summary_prompt") return pending;
+      return null;
+    });
+    const { container } = renderSection();
+    const area = await waitFor(() => {
+      const el = container.querySelector<HTMLTextAreaElement>(".ai-prompt-input");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.change(area, { target: { value: "B" } });
+    fireEvent.change(area, { target: { value: "" } });
+    fireEvent.blur(area);
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledWith("ai_summary_prompt", ""));
+
+    release("A");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(area.value).toBe("");
+  });
+
+  it("keeps the prompt baseline on a failed save so the text can be resubmitted", async () => {
+    h.setSetting.mockRejectedValueOnce(new Error("write failed"));
+    const { container } = renderSection();
+    const area = await waitFor(() => {
+      const el = container.querySelector<HTMLTextAreaElement>(".ai-prompt-input");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    fireEvent.change(area, { target: { value: "Be brief" } });
+    fireEvent.blur(area);
+    // First save fails; the baseline must not move.
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledTimes(1));
+
+    // The same unchanged text blurred again must resubmit rather than compare
+    // equal to a baseline that was never persisted.
+    fireEvent.blur(area);
+    await waitFor(() => expect(h.setSetting).toHaveBeenCalledTimes(2));
+    expect(h.setSetting).toHaveBeenLastCalledWith("ai_summary_prompt", "Be brief");
+  });
+
+  it("probes Ollama as soon as the provider switches to it", async () => {
+    const { container } = renderSection();
+    const provider = await waitFor(() => {
+      const el = container.querySelector<HTMLSelectElement>("#ai-strong-provider");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    h.detectOllamaModels.mockClear();
+    fireEvent.change(provider, { target: { value: "ollama" } });
+    await waitFor(() => expect(h.detectOllamaModels).toHaveBeenCalled());
+  });
+});
