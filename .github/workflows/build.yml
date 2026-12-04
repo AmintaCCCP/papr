@@ -134,7 +134,7 @@ jobs:
           echo "macos=$(echo "$macos" | jq -c .)" >> "$GITHUB_OUTPUT"
 
   # Linux + Windows legs. Independent of the mac queue, so they run in
-  # parallel while the mac legs take turns below.
+  # parallel with everything else.
   build:
     needs: [plan, frontend]
     # An empty picker result expands to zero legs; skip instead of erroring.
@@ -277,9 +277,12 @@ jobs:
           path: ${{ startsWith(matrix.platform, 'macos') && format('target/{0}/release/bundle/**', matrix.target) || 'target/release/bundle/**' }}
           if-no-files-found: error
 
-  # macOS legs, arm64 first. `max-parallel: 1` makes the x64 leg wait for the
-  # arm64 one instead of both competing for a scarce hosted macOS runner; arm64
-  # is the architecture that matters now that Intel Macs are being phased out.
+  # macOS legs, one per arch, both queued at once. They used to run
+  # `max-parallel: 1`; measured across Build runs the x64 leg's queue then
+  # equalled the arm64 leg's build time exactly (10m, 14m, 16m), i.e. every run
+  # paid a second full macOS build in wall-clock for no reason. Requests for a
+  # hosted mac runner queue independently, so running both at once does not
+  # consume more macOS minutes — it just stops the x64 leg from starting late.
   # Steps are shared with `build` above via the YAML anchor, so the two jobs
   # cannot drift apart.
   build-macos:
@@ -290,7 +293,6 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.macos) }}
     runs-on: ${{ matrix.platform }}
