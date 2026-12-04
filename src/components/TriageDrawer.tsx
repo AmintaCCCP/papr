@@ -1,7 +1,8 @@
 // The Anti-FOMO safety net: a collapsible bottom drawer listing every article
 // the model scored low. Nothing in it is hidden or deleted; reading it is
-// optional, and the only destructive action (mark read) is user-confirmed and
-// wrapped in the global 6-second undo window.
+// optional, and the only destructive action (mark read) runs only on a
+// deliberate click and is wrapped in the global 6-second undo window (PRD
+// In-Scope 3). There is intentionally no extra confirm dialog.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
