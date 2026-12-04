@@ -2,9 +2,10 @@ name: Build
 
 # Desktop packaging: builds the Tauri bundles (dmg/app, msi/nsis, AppImage/
 # deb) for every platform and uploads them as workflow artifacts. No release
-# is created — every code push to any branch gets a compiled client per target,
-# and the workflow can still be dispatched manually to package a subset of
-# platforms or to grab an installable build of a specific branch.
+# is created. Pushes build Linux, Windows and the arm64 mac dmg; the x64 mac
+# bundle comes from a dispatch or from the Release workflow. A dispatch can
+# still package any subset of platforms or grab an installable build of a
+# specific branch.
 #
 # The web frontend (tsc + vite) is built once in `frontend` and shared as the
 # `frontend-dist` artifact; every platform leg downloads it instead of running
@@ -87,6 +88,10 @@ jobs:
   # below so arm64 can run before x64.
   plan:
     runs-on: ubuntu-latest
+    # The cache prune below deletes caches; the repo's default token is
+    # read-only, so without this the DELETE is a silent 403.
+    permissions:
+      actions: write
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
@@ -97,6 +102,7 @@ jobs:
         # payload can break out into shell syntax.
         env:
           PLATFORMS: ${{ inputs.platforms }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           mac='[
@@ -118,10 +124,19 @@ jobs:
               non_mac="[$windows]"
               macos='[]'
               ;;
-            # Push events carry no input at all — same as picking "all".
+            # Push events carry no input at all — "all" for linux/windows, but
+            # only the arm64 mac leg. Intel is the architecture the team no
+            # longer ships day to day, and its leg costs 10-19 minutes plus a
+            # second request for a scarce mac runner on every push (measured:
+            # 9 of 16 recent Build runs waited on a mac runner at all, 5 of
+            # them 25m+). Dispatches and tags still build it.
             all | "")
               non_mac="[$linux,$windows]"
-              macos=$mac
+              if [ "$EVENT" = "push" ]; then
+                macos='[{"platform":"macos-26","target":"aarch64-apple-darwin"}]'
+              else
+                macos=$mac
+              fi
               ;;
             *)
               echo "::error::unknown platform selection: $PLATFORMS"
@@ -133,8 +148,31 @@ jobs:
           echo "matrix=$(echo "$non_mac" | jq -c .)" >> "$GITHUB_OUTPUT"
           echo "macos=$(echo "$macos" | jq -c .)" >> "$GITHUB_OUTPUT"
 
+      # GitHub keeps at most 10 GB of caches per repo and evicts LRU. This
+      # repo sat at 9.65 GB across 16 entries, so a routine Cargo.lock bump
+      # pushed the entry the next build needed out of the budget — 4 of the 6
+      # mac arm64 jobs sampled logged "No cache found" and recompiled every
+      # dependency. Drop rust caches nobody has restored for 3 days; a
+      # permission problem only skips the prune, it never fails the build.
+      - name: Prune stale Rust caches
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          cutoff=$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          gh api "repos/$REPO/actions/caches?per_page=100" \
+            --jq ".actions_caches[]
+                   | select(.key | startswith(\"v0-rust-\"))
+                   | select(.last_accessed_at < \"$cutoff\")
+                   | \"\(.id) \(.key)\"" |
+          while read -r id key; do
+            gh api -X DELETE "repos/$REPO/actions/caches/$id" >/dev/null \
+              && echo "pruned $key" || echo "skip $key"
+          done
+
   # Linux + Windows legs. Independent of the mac queue, so they run in
-  # parallel while the mac legs take turns below.
+  # parallel with everything else.
   build:
     needs: [plan, frontend]
     # An empty picker result expands to zero legs; skip instead of erroring.
@@ -190,6 +228,11 @@ jobs:
         with:
           workspaces: .
           key: ${{ matrix.target }}
+          # Only main writes. Every branch writing its own copy is what filled
+          # the 10 GB repo cache budget and made the next build start cold;
+          # branch runs still restore main's entry, which is the part that
+          # saves the dependency compile.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # tauri-action shells out to `pnpm tauri build`, so node_modules must
       # exist even though the frontend is not rebuilt here.
@@ -277,9 +320,13 @@ jobs:
           path: ${{ startsWith(matrix.platform, 'macos') && format('target/{0}/release/bundle/**', matrix.target) || 'target/release/bundle/**' }}
           if-no-files-found: error
 
-  # macOS legs, arm64 first. `max-parallel: 1` makes the x64 leg wait for the
-  # arm64 one instead of both competing for a scarce hosted macOS runner; arm64
-  # is the architecture that matters now that Intel Macs are being phased out.
+  # macOS legs. A push carries one leg (arm64); a dispatch or Release may carry
+  # both, and then they run at the same time. They used to run `max-parallel: 1`;
+  # measured across Build runs the x64 leg's queue then equalled the arm64
+  # leg's build time exactly (10m, 14m, 16m), i.e. every run paid a second full
+  # macOS build in wall-clock for no reason. Requests for a hosted mac runner
+  # queue independently, so running both at once does not consume more macOS
+  # minutes — it just stops the x64 leg from starting late.
   # Steps are shared with `build` above via the YAML anchor, so the two jobs
   # cannot drift apart.
   build-macos:
@@ -290,7 +337,6 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.macos) }}
     runs-on: ${{ matrix.platform }}

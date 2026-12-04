@@ -14,8 +14,10 @@ name: Retry runner-cancelled runs
 # that never got a runner, while a job cancelled mid-run (by `concurrency`
 # from a newer push, or by hand) still lists the steps it completed. Those
 # are deliberate cancellations and are left alone. The supersede check below
-# skips runs the branch has already moved past, and `run_attempt < 2` caps
-# this at a single automatic retry, so a retried run can never loop.
+# skips runs the branch has already moved past, and `run_attempt < 3` caps
+# this at two automatic retries, so a retried run can never loop. Two, not one:
+# the retry re-enters the same starved macOS queue, so a single retry
+# frequently loses its runner again and leaves the run red for no code reason.
 #
 # NB: `on: workflow_run` always executes the version of this file that sits
 # on the default branch, not the one on the branch that produced the run —
@@ -35,7 +37,7 @@ jobs:
     if: >-
       (github.event.workflow_run.conclusion == 'failure' ||
        github.event.workflow_run.conclusion == 'cancelled') &&
-      github.event.workflow_run.run_attempt < 2
+      github.event.workflow_run.run_attempt < 3
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
