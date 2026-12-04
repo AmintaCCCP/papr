@@ -2,6 +2,7 @@
 //! commands as `tauri::State<AppState>`.
 
 use papr_core::ai::CancelSignal;
+use papr_core::embeddings::EmbeddingManager;
 use papr_core::ingestion::rsshub::engine::EngineManager;
 use reqwest::Client;
 use rusqlite::Connection;
@@ -100,6 +101,9 @@ pub struct AppState {
     pub web_server: std::sync::Mutex<Option<crate::web_server::WebServerHandle>>,
     /// Serializes web server start/stop operations so rapid restarts never race.
     pub web_server_lock: Mutex<()>,
+    /// Offline embedding engine + model download/status. Shared with the
+    /// background indexer and every search/related command.
+    pub embeddings: Arc<EmbeddingManager>,
 }
 
 impl AppState {
@@ -109,6 +113,7 @@ impl AppState {
         readers: Vec<Connection>,
         http: Client,
         engine: Arc<EngineManager>,
+        embeddings: Arc<EmbeddingManager>,
     ) -> Self {
         assert!(
             !readers.is_empty(),
@@ -127,6 +132,7 @@ impl AppState {
             dedup_web_job: std::sync::Mutex::new(None),
             web_server: std::sync::Mutex::new(None),
             web_server_lock: Mutex::new(()),
+            embeddings,
         }
     }
 

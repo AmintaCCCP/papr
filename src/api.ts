@@ -16,16 +16,19 @@ import type {
   ArticleSummary,
   DedupEvent,
   DiscoveryResult,
+  EmbeddingIndexStatus,
   Feed,
   FoloImportReport,
   FoloListPreview,
   Folder,
   Highlight,
+  HybridSearchHit,
   NewsletterInput,
   NewsletterSource,
   OllamaModelInfo,
   ParserTestResult,
   RefreshProgress,
+  RelatedArticle,
   Rule,
   RuleAction,
   RuleCondition,
@@ -36,6 +39,7 @@ import type {
   RsshubEngineStatus,
   RsshubEngineUpdateInfo,
   RsshubRouteRow,
+  SearchMode,
   SmartCounts,
   Tag,
   TranslateEvent,
@@ -138,6 +142,28 @@ export const listArticles = (
     limit,
     offset,
   });
+
+/** Hybrid / keyword / semantic search: returns article summaries with the leg
+ *  that surfaced each hit, so ⌘K can label it. Empty query → empty list. */
+export const searchArticlesHybrid = (
+  query: string,
+  mode: SearchMode,
+  limit = 10,
+) => invoke<HybridSearchHit[]>("search_articles_hybrid", { query, mode, limit });
+
+/** Related older articles from cached vectors (empty until the index is warm). */
+export const getRelatedArticles = (articleId: number, limit = 5) =>
+  invoke<RelatedArticle[]>("get_related_articles", { articleId, limit });
+
+export const embeddingGetStatus = () =>
+  invoke<EmbeddingIndexStatus>("embedding_get_status");
+export const embeddingDownloadModel = () =>
+  invoke<void>("embedding_download_model");
+export const embeddingDeleteModel = () => invoke<void>("embedding_delete_model");
+export const embeddingSetPaused = (paused: boolean) =>
+  invoke<void>("embedding_set_paused", { paused });
+export const embeddingRebuildIndex = () =>
+  invoke<void>("embedding_rebuild_index");
 
 /** 0-based position of `articleId` in the list these filters produce, or null
  *  when it isn't in that list (filtered out / different feed). Drives paging the

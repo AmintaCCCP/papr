@@ -49,6 +49,17 @@ clap = { version = "4", features = ["derive", "env"] }
 # false` drops its bundled TUI/CLI (clap, ratatui, tiktoken, …) — we only want
 # the library encoder at the agent CLI's output boundary.
 toon-format = { version = "0.5", default-features = false }
+# Offline multilingual embeddings. `ort` links a prebuilt ONNX Runtime at build
+# time (no system library, no runtime download of the *model*); the 118MB INT8
+# E5 weights are fetched on demand into the user data dir (embeddings.rs).
+# NOTE: ort 2.0.0-rc.15 publishes no prebuilt runtime for x86_64-apple-darwin,
+# so `builtin-embeddings` (papr-core) is opt-in and enabled per target by the
+# desktop/CLI crates — never on Intel macOS. `tokenizers` uses fancy-regex
+# instead of onig to avoid the C regex engine (its Unigram model still builds
+# the small esaxx C++ helper).
+ort = { version = "=2.0.0-rc.15", features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-31"] }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+async-trait = "0.1"
 
 # The desktop bundle is size-optimized and stripped; the agent CLI inherits the
 # same release profile (one static binary to drop on an agent's PATH).

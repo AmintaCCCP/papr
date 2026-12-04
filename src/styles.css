@@ -4670,3 +4670,158 @@ button { font-family: inherit; }
   gap: 8px;
   flex-shrink: 0;
 }
+
+/* ── hybrid search: mode pills, hit badges, index footer ── */
+.cp-mode-tabs {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--hair);
+  border-radius: 999px;
+  background: var(--panel);
+  flex-shrink: 0;
+}
+.cp-mode-tab {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.cp-mode-tab.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.cp-hit-badge {
+  font-size: 10px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--hair);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.cp-hit-badge.is-both {
+  color: var(--success);
+  border-color: var(--success);
+  background: transparent;
+}
+.cp-hit-badge.is-semantic {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.cp-hit-badge.is-lexical {
+  color: var(--muted);
+}
+.cp-index-footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 14px;
+  border-top: 1px solid var(--hair);
+  font-size: 11px;
+  color: var(--muted);
+}
+.cp-index-footer span { display: inline-flex; align-items: center; gap: 6px; }
+.cp-enable-semantic {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+
+/* ── reader: related-in-library strip ── */
+.reader-related {
+  margin: 28px auto 8px;
+  max-width: 720px;
+  padding: 0 4px;
+}
+.reader-related-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--hair);
+  background: transparent;
+  color: var(--muted);
+  padding: 14px 2px 8px;
+  cursor: pointer;
+  text-align: left;
+}
+.reader-related-title { color: var(--ink); font-size: 13px; font-weight: 600; }
+.reader-related-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.reader-related-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px;
+  padding: 4px 0 8px;
+}
+.reader-related-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-align: left;
+  padding: 11px 12px;
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  background: var(--panel);
+  cursor: pointer;
+  color: var(--ink);
+}
+.reader-related-card:hover { border-color: var(--accent); }
+.reader-related-card.is-read { opacity: 0.72; }
+.reader-related-feed {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: var(--muted);
+}
+.reader-related-card-title {
+  font-size: 13px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.reader-related-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+  color: var(--muted);
+}
+.reader-related-similarity { color: var(--accent); font-family: var(--mono); }
+
+/* ── settings: local semantic index card ── */
+.semantic-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--hair);
+  overflow: hidden;
+  margin: 6px 0 10px;
+}
+.semantic-progress span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.semantic-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}

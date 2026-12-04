@@ -194,7 +194,18 @@
     "footerSelect": "选择",
     "footerOpen": "打开",
     "footerClose": "关闭",
-    "footerHint": "支持文章 · 订阅源 · 命令"
+    "footerHint": "支持文章 · 订阅源 · 命令",
+    "modeHybrid": "混合",
+    "modeExact": "关键词",
+    "modeSemantic": "语义",
+    "matchBoth": "双命中 {{pct}}%",
+    "matchSemantic": "语义 {{pct}}%",
+    "matchLexical": "精确匹配",
+    "indexReady": "本地语义索引 · 已索引 {{indexed}}/{{total}}",
+    "indexProgress": "正在下载语义模型 {{pct}}%",
+    "indexEnableCta": "启用离线语义搜索",
+    "semanticEmpty": "没有语义相关的文章",
+    "semanticNeedsModel": "语义模型尚未下载"
   },
   "ai": {
     "title": "AI 助手",
@@ -308,7 +319,10 @@
     "integrationDoneWithLink": "已保存到 {{name}} — {{url}}",
     "aiCopy": "复制摘要",
     "aiCopied": "摘要已复制",
-    "aiRegenerate": "重新生成摘要"
+    "aiRegenerate": "重新生成摘要",
+    "relatedTitle": "库内相关文章",
+    "relatedRefresh": "展开/收起",
+    "relatedSimilarity": "相似度 {{pct}}%"
   },
   "settings": {
     "title": "设置",
@@ -932,7 +946,26 @@
       "budgetEmpty": "本月暂无用量记录。",
       "budgetExportCsv": "导出 CSV",
       "budgetClear": "清空账本",
-      "budgetClearConfirm": "删除全部 AI 用量记录？此操作无法撤销。"
+      "budgetClearConfirm": "删除全部 AI 用量记录？此操作无法撤销。",
+      "semanticTitle": "本地语义索引",
+      "semanticDesc": "完全离线运行，首次使用时下载多语种模型（约 118MB）；无需 API Key，文章不会离开本机。",
+      "semanticUnsupported": "此构建（Intel macOS）不支持内置模型。Ollama 向量、中文关键词检索与相关文章仍可正常使用。",
+      "semanticEngine": "向量引擎",
+      "semanticEngineBuiltin": "内置离线模型（E5 Small）",
+      "semanticEngineOllama": "Ollama 本地模型",
+      "semanticEngineDisabled": "关闭",
+      "semanticDownload": "下载离线模型（约 118MB）",
+      "semanticDownloading": "下载中",
+      "semanticDeleteModel": "删除模型",
+      "semanticModelReady": "模型已就绪",
+      "semanticIndexProgress": "已索引 {{indexed}} / {{total}} 篇 · {{pct}}%",
+      "semanticPause": "暂停索引",
+      "semanticResume": "恢复索引",
+      "semanticRebuild": "重建索引",
+      "semanticScope": "索引范围",
+      "semanticScope90d": "最近 90 天",
+      "semanticScope365d": "最近一年",
+      "semanticScopeAll": "全部文章"
     }
   },
   "sidebar": {

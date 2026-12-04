@@ -194,7 +194,18 @@
     "footerSelect": "Select",
     "footerOpen": "Open",
     "footerClose": "Close",
-    "footerHint": "Articles · Feeds · Commands"
+    "footerHint": "Articles · Feeds · Commands",
+    "modeHybrid": "Hybrid",
+    "modeExact": "Keyword",
+    "modeSemantic": "Semantic",
+    "matchBoth": "Both {{pct}}%",
+    "matchSemantic": "Semantic {{pct}}%",
+    "matchLexical": "Exact match",
+    "indexReady": "Semantic index · {{indexed}}/{{total}} indexed",
+    "indexProgress": "Downloading semantic model {{pct}}%",
+    "indexEnableCta": "Enable offline semantic search",
+    "semanticEmpty": "No semantically related articles",
+    "semanticNeedsModel": "The semantic model is not downloaded yet"
   },
   "ai": {
     "title": "AI Assistant",
@@ -308,7 +319,10 @@
     "integrationDoneWithLink": "Saved to {{name}} — {{url}}",
     "aiCopy": "Copy summary",
     "aiCopied": "Summary copied",
-    "aiRegenerate": "Regenerate summary"
+    "aiRegenerate": "Regenerate summary",
+    "relatedTitle": "Related in Your Library",
+    "relatedRefresh": "Toggle",
+    "relatedSimilarity": "Similarity {{pct}}%"
   },
   "settings": {
     "title": "Settings",
@@ -932,7 +946,26 @@
       "budgetEmpty": "No usage recorded yet this month.",
       "budgetExportCsv": "Export CSV",
       "budgetClear": "Clear ledger",
-      "budgetClearConfirm": "Delete every recorded AI usage entry? This cannot be undone."
+      "budgetClearConfirm": "Delete every recorded AI usage entry? This cannot be undone.",
+      "semanticTitle": "Local semantic index",
+      "semanticDesc": "Runs entirely offline. The multilingual model is downloaded on first use (~118MB); no API key, no article leaves this Mac.",
+      "semanticUnsupported": "The built-in model is unavailable in this build (Intel macOS). Ollama embeddings, Chinese keyword search and related articles still work.",
+      "semanticEngine": "Embedding engine",
+      "semanticEngineBuiltin": "Built-in offline model (E5 Small)",
+      "semanticEngineOllama": "Ollama local model",
+      "semanticEngineDisabled": "Disabled",
+      "semanticDownload": "Download offline model (~118MB)",
+      "semanticDownloading": "Downloading",
+      "semanticDeleteModel": "Delete model",
+      "semanticModelReady": "Model ready",
+      "semanticIndexProgress": "Indexed {{indexed}} / {{total}} · {{pct}}%",
+      "semanticPause": "Pause indexing",
+      "semanticResume": "Resume indexing",
+      "semanticRebuild": "Rebuild index",
+      "semanticScope": "Index scope",
+      "semanticScope90d": "Last 90 days",
+      "semanticScope365d": "Last year",
+      "semanticScopeAll": "All articles"
     }
   },
   "sidebar": {

@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
 import {
   cloneElement,
   isValidElement,
@@ -20,6 +21,7 @@ import type {
   AiSlotConfig,
   AiTaskKind,
   AiTier,
+  EmbeddingIndexStatus,
   OllamaModelInfo,
 } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
@@ -378,12 +380,17 @@ export default function AiSettingsSection({
     // visible error and a retry instead of a silently blank section.
     if (routing.isError) {
       return (
-        <div className="settings-group">
-          <p className="settings-group-desc">{errorText(routing.error)}</p>
-          <button className="s-btn" type="button" onClick={() => routing.refetch()}>
-            {t("common.retry")}
-          </button>
-        </div>
+        <>
+          <div className="settings-group">
+            <p className="settings-group-desc">{errorText(routing.error)}</p>
+            <button className="s-btn" type="button" onClick={() => routing.refetch()}>
+              {t("common.retry")}
+            </button>
+          </div>
+          {/* The semantic index does not depend on the routing table, so a
+              routing load failure must not take its controls away. */}
+          <SemanticIndexSection onToast={onToast} />
+        </>
       );
     }
     return null;
@@ -753,6 +760,8 @@ export default function AiSettingsSection({
         </Row>
       </div>
 
+      <SemanticIndexSection onToast={onToast} />
+
       {confirmClear && (
         <ConfirmDialog
           title={t("settings.ai.budgetClear")}
@@ -763,6 +772,190 @@ export default function AiSettingsSection({
         />
       )}
     </>
+  );
+}
+
+/** Local semantic index management: engine choice, on-demand model download,
+ *  pause/resume and rebuild. Model weights are never bundled with the app. */
+function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const status = useQuery({
+    queryKey: ["embedding-status"],
+    queryFn: api.embeddingGetStatus,
+    refetchInterval: (q) =>
+      q.state.data?.downloading ? 1500 : false,
+  });
+  const scope = useQuery({
+    queryKey: ["setting", "embedding_scope_days"],
+    queryFn: () => api.getSetting("embedding_scope_days"),
+  });
+
+  // Live progress events push straight into the cached status query.
+  useEffect(() => {
+    // Unit tests and browser previews have no Tauri IPC bridge; the query's
+    // own polling still keeps the card usable there.
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    const download = listen<number>("embedding:download-progress", (event) => {
+      qc.setQueryData<EmbeddingIndexStatus>(["embedding-status"], (old) =>
+        old
+          ? { ...old, downloading: true, downloadPct: event.payload }
+          : old,
+      );
+    });
+    const indexed = listen<EmbeddingIndexStatus>("embedding:index-progress", (event) => {
+      // A batch that was already running for the previous engine can land after
+      // the user switched engines; keep the newer status instead of regressing it.
+      qc.setQueryData<EmbeddingIndexStatus>(["embedding-status"], (old) =>
+        old && old.modelId !== event.payload.modelId ? old : event.payload,
+      );
+    });
+    return () => {
+      download.then((f) => f());
+      indexed.then((f) => f());
+    };
+  }, [qc]);
+
+  const refresh = () => qc.invalidateQueries({ queryKey: ["embedding-status"] });
+  const run = async (action: () => Promise<unknown>) => {
+    try {
+      await action();
+      refresh();
+    } catch (e) {
+      onToast(errorText(e));
+    }
+  };
+
+  const data = status.data;
+  const engine = data?.engine ?? "builtin";
+  const builtinSupported = data?.builtinSupported ?? true;
+  const scopeValue = scope.data ?? "90";
+  const pct = Math.round(data?.indexedCount && data.totalEligible
+    ? (data.indexedCount / data.totalEligible) * 100
+    : 0);
+
+  return (
+    <div className="settings-group">
+      <h3 className="settings-group-title">{t("settings.ai.semanticTitle")}</h3>
+      <p className="settings-group-desc">{t("settings.ai.semanticDesc")}</p>
+      {status.isError && (
+        <p className="settings-group-desc">
+          {errorText(status.error)}{" "}
+          <button type="button" className="s-btn" onClick={() => status.refetch()}>
+            {t("common.retry")}
+          </button>
+        </p>
+      )}
+      <Row label={t("settings.ai.semanticEngine")}>
+        <Select
+          value={engine}
+          options={[
+            { value: "builtin", label: t("settings.ai.semanticEngineBuiltin") },
+            { value: "ollama", label: t("settings.ai.semanticEngineOllama") },
+            { value: "disabled", label: t("settings.ai.semanticEngineDisabled") },
+          ]}
+          onChange={(value) =>
+            run(
+              () =>
+                api
+                  .setSetting("embedding_engine", value)
+                  .then(() => qc.invalidateQueries({ queryKey: ["embedding-status"] })),
+            )
+          }
+        />
+      </Row>
+      <Row label={t("settings.ai.semanticScope")}>
+        <Select
+          value={scopeValue}
+          options={[
+            { value: "90", label: t("settings.ai.semanticScope90d") },
+            { value: "365", label: t("settings.ai.semanticScope365d") },
+            { value: "0", label: t("settings.ai.semanticScopeAll") },
+          ]}
+          onChange={(value) =>
+            run(
+              () =>
+                api
+                  .setSetting("embedding_scope_days", value)
+                  .then(() =>
+                    qc.invalidateQueries({ queryKey: ["setting", "embedding_scope_days"] }),
+                  ),
+            )
+          }
+        />
+      </Row>
+
+      {!builtinSupported && (
+        <div className="settings-group-desc">
+          {t("settings.ai.semanticUnsupported")}
+        </div>
+      )}
+      <div className="settings-group-desc" role="status">
+        {data?.lastError
+          ? data.lastError
+          : t("settings.ai.semanticIndexProgress", {
+              indexed: data?.indexedCount ?? 0,
+              total: data?.totalEligible ?? 0,
+              pct,
+            })}
+      </div>
+      {data && data.totalEligible > 0 && (
+        <div className="semantic-progress" aria-hidden="true">
+          <span style={{ width: `${pct}%` }} />
+        </div>
+      )}
+
+      <div className="semantic-actions">
+        {engine === "builtin" && builtinSupported && !data?.modelReady && (
+          <button
+            type="button"
+            className="s-btn"
+            disabled={data?.downloading}
+            onClick={() => run(api.embeddingDownloadModel)}
+          >
+            {data?.downloading
+              ? `${t("settings.ai.semanticDownloading")} ${Math.round(data.downloadPct)}%`
+              : t("settings.ai.semanticDownload")}
+          </button>
+        )}
+        {engine === "builtin" && data?.modelReady && (
+          <>
+            <span className="settings-group-desc">{t("settings.ai.semanticModelReady")}</span>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => run(api.embeddingDeleteModel)}
+            >
+              {t("settings.ai.semanticDeleteModel")}
+            </button>
+          </>
+        )}
+        {engine !== "disabled" && (
+          <>
+            <button
+              type="button"
+              className="s-btn"
+              // Without loaded status we cannot know the current pause state,
+              // so toggling would guess (and always "pause").
+              disabled={!data}
+              onClick={() =>
+                run(() => api.embeddingSetPaused(!data?.paused))
+              }
+            >
+              {data?.paused ? t("settings.ai.semanticResume") : t("settings.ai.semanticPause")}
+            </button>
+            <button
+              type="button"
+              className="s-btn"
+              disabled={!data}
+              onClick={() => run(api.embeddingRebuildIndex)}
+            >
+              {t("settings.ai.semanticRebuild")}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
   );
 }
 

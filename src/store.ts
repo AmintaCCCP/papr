@@ -5,7 +5,7 @@
 import { create } from "zustand";
 import i18n from "./i18n";
 import * as api from "./api";
-import type { AiBriefing, AiContextRef, ArticleQuery, BudgetStatus } from "./types";
+import type { AiBriefing, AiContextRef, ArticleQuery, BudgetStatus, SearchMode } from "./types";
 
 /** Appearance is two independent axes: a colour `Palette` (the family — warm
  *  Paper, cool Frost, high-contrast) and a light/dark `Mode`. Their product is
@@ -100,6 +100,10 @@ export interface Prefs {
   /** Load the AI summary automatically when an article opens — a cached one
    *  shows instantly, a missing one generates in the background. */
   autoSummarize: boolean;
+  /** ⌘K retrieval mode, persisted across launches. */
+  searchMode: SearchMode;
+  /** Reader's "related articles" strip starts collapsed. */
+  relatedCollapsed: boolean;
 }
 
 const ls = {
@@ -359,6 +363,8 @@ const PREF_KEYS: (keyof Prefs)[] = [
   "hideReadOnStartup",
   "sidebarUnreadOnly",
   "autoSummarize",
+  "searchMode",
+  "relatedCollapsed",
 ];
 
 /** Mirror the active palette + mode into the backend settings table so the Rust
@@ -423,6 +429,12 @@ function loadPrefs(): Prefs {
     hideReadOnStartup: ls.bool("pref.hideReadOnStartup", false),
     sidebarUnreadOnly: ls.bool("pref.sidebarUnreadOnly", false),
     autoSummarize: ls.bool("pref.autoSummarize", false),
+    searchMode: ls.oneOf<SearchMode>(
+      "pref.searchMode",
+      ["hybrid", "exact", "semantic"],
+      "hybrid",
+    ),
+    relatedCollapsed: ls.bool("pref.relatedCollapsed", false),
   };
 }
 

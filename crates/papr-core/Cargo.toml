@@ -7,6 +7,15 @@ description = "Papr's UI-free core: SQLite data layer, feed ingestion, and conte
 [lib]
 name = "papr_core"
 
+[features]
+default = []
+# In-process ONNX Runtime. Orthogonal to the rest of the search stack: with it
+# off the app still has Porter FTS, CJK trigram, Ollama embeddings, RRF and
+# related articles. `ort` 2.0.0-rc.15 has no prebuilt runtime for
+# x86_64-apple-darwin, so this feature is enabled per-target by the desktop and
+# CLI crates rather than globally.
+builtin-embeddings = ["dep:ort", "dep:tokenizers"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
@@ -30,6 +39,9 @@ chrono.workspace = true
 rand.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
+ort = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
+async-trait.workspace = true
 
 # Rule conditions: the `regex` operator compiles user patterns (memoised in
 # `models::RuleCondition::compile`, shared with the SQL `regexp()` function).

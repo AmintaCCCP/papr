@@ -14,7 +14,9 @@ use crate::ingestion::sources::{self, Normalized};
 use crate::ingestion::{fetch, parse};
 
 use crate::folo;
+use crate::embeddings::EmbeddingSettings;
 use crate::models::*;
+use crate::search::{self, HybridSearchHit, RelatedArticle, SearchMode};
 use crate::opml;
 use crate::sanitize;
 use crate::scheduler;
@@ -2021,6 +2023,155 @@ async fn stream_to_channel(
         }
     }
     result
+}
+
+// ── semantic search & related articles ────────────────────────────────────
+
+/// Hybrid `⌘K` search. Degrades to lexical when the model is absent, and to an
+/// empty list in semantic mode — never an error.
+#[tauri::command]
+pub async fn search_articles_hybrid(
+    state: State<'_, AppState>,
+    query: String,
+    mode: SearchMode,
+    limit: Option<usize>,
+) -> AppResult<Vec<HybridSearchHit>> {
+    let limit = limit.unwrap_or(10).clamp(1, 50);
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let want_lexical = mode != SearchMode::Semantic;
+    let want_vector = mode != SearchMode::Exact;
+    let settings = {
+        let conn = state.read().await;
+        EmbeddingSettings::from_conn(&conn)
+    };
+    // Do the (potentially slow) inference before taking the read snapshot, so
+    // the DB lock is never held across an await.
+    let query_vec = if want_vector {
+        state.embeddings.embed_query(&settings, &query).await
+    } else {
+        None
+    };
+    // One read transaction so candidate ids, cached vectors, and the hydrated
+    // summaries all come from the same snapshot: an id deleted and reused
+    // mid-search cannot pair a stale vector with a different article.
+    let conn = state.read().await;
+    let tx = conn.unchecked_transaction()?;
+    let lexical = if want_lexical {
+        search::lexical_search_ranked(&tx, &query, limit * 2)?
+    } else {
+        Vec::new()
+    };
+    let min_similarity = if mode == SearchMode::Semantic {
+        search::SEMANTIC_VECTOR_MIN_SIMILARITY
+    } else {
+        search::HYBRID_VECTOR_MIN_SIMILARITY
+    };
+    let vector_ranks = match query_vec {
+        Some(query_vec) => {
+            let all_vecs = db::load_all_embeddings_for_model(&tx, &settings.model_id())?;
+            if all_vecs.is_empty() {
+                Vec::new()
+            } else {
+                search::vector_ranks_for_query(&query_vec, &all_vecs, limit * 2, min_similarity)
+            }
+        }
+        None => Vec::new(),
+    };
+    let exact = if want_lexical {
+        db::exact_title_article_ids(&tx, &query)?
+    } else {
+        HashSet::new()
+    };
+    search::build_hits(&tx, &lexical, &vector_ranks, &exact, want_lexical, limit)
+}
+
+#[tauri::command]
+pub async fn get_related_articles(
+    state: State<'_, AppState>,
+    article_id: i64,
+    limit: Option<usize>,
+) -> AppResult<Vec<RelatedArticle>> {
+    let limit = limit.unwrap_or(5).clamp(1, 10);
+    let conn = state.read().await;
+    let settings = EmbeddingSettings::from_conn(&conn);
+    if settings.engine == "disabled" {
+        return Ok(Vec::new());
+    }
+    search::related_articles(&conn, &settings.model_id(), article_id, limit)
+}
+
+#[tauri::command]
+pub async fn embedding_get_status(
+    state: State<'_, AppState>,
+) -> AppResult<crate::embeddings::EmbeddingIndexStatus> {
+    let (settings, indexed, total) = {
+        let conn = state.read().await;
+        let settings = EmbeddingSettings::from_conn(&conn);
+        let (indexed, total) =
+            db::embedding_counts(&conn, &settings.model_id(), settings.scope_days)?;
+        (settings, indexed, total)
+    };
+    Ok(state.embeddings.status(&settings, indexed, total))
+}
+
+#[tauri::command]
+pub async fn embedding_download_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<()> {
+    let manager = state.embeddings.clone();
+    tauri::async_runtime::spawn(async move {
+        let emitter = app.clone();
+        let result = manager
+            .download_builtin_with_progress(move |pct| {
+                let _ = emitter.emit("embedding:download-progress", pct);
+            })
+            .await;
+        if let Err(e) = &result {
+            log::warn!("embedding model download failed: {e}");
+        }
+        // Final status so the settings card can flip to ready/error without a
+        // second poll round-trip.
+        if let Some(state) = app.try_state::<AppState>() {
+            let conn = state.read().await;
+            let settings = EmbeddingSettings::from_conn(&conn);
+            if let Ok((indexed, total)) =
+                db::embedding_counts(&conn, &settings.model_id(), settings.scope_days)
+            {
+                let status = state.embeddings.status(&settings, indexed, total);
+                let _ = app.emit("embedding:index-progress", status);
+            }
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn embedding_delete_model(state: State<'_, AppState>) -> AppResult<()> {
+    state.embeddings.delete_builtin()
+}
+
+#[tauri::command]
+pub async fn embedding_set_paused(state: State<'_, AppState>, paused: bool) -> AppResult<()> {
+    state.embeddings.set_paused(paused);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn embedding_rebuild_index(state: State<'_, AppState>) -> AppResult<()> {
+    let model_id = {
+        let conn = state.db.lock().await;
+        let settings = EmbeddingSettings::from_conn(&conn);
+        db::delete_embeddings_for_model(&conn, &settings.model_id())?;
+        settings.model_id()
+    };
+    state.embeddings.invalidate();
+    state.embeddings.set_paused(false);
+    state.embeddings.wake.notify_waiters();
+    log::info!("cleared embedding vectors for {model_id}; indexer woken");
+    Ok(())
 }
 
 // ── AI task routing, budget gate and usage ledger ──────────────────────────

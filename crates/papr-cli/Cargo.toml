@@ -17,3 +17,8 @@ chrono.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 toon-format.workspace = true
+
+# See src-tauri/Cargo.toml: ort has no prebuilt runtime for Intel macOS, and
+# its Linux prebuilt requires glibc >= 2.38 (we package on Ubuntu 22.04).
+[target.'cfg(not(any(all(target_os = "macos", target_arch = "x86_64"), target_os = "linux")))'.dependencies]
+papr-core = { path = "../papr-core", features = ["builtin-embeddings"] }
