@@ -480,6 +480,22 @@ impl Drop for DownloadFlagGuard<'_> {
     }
 }
 
+/// Removes an unfinished download's `.part` file unless disarmed. A drop guard
+/// (rather than an `is_err()` check) also cleans up when the download future is
+/// cancelled mid-flight, e.g. when the app quits.
+struct PartCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for PartCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Owns the active embedder, the on-demand model download, and the pause flag
 /// the background indexer observes.
 pub struct EmbeddingManager {
@@ -535,6 +551,17 @@ impl EmbeddingManager {
     fn set_error(&self, error: Option<String>) {
         if let Ok(mut inner) = self.inner.write() {
             inner.last_error = error;
+        }
+    }
+
+    /// Record an error only while `model_id` is still the resolved engine, so a
+    /// late failure from a swapped-out endpoint/model cannot paint the current
+    /// one red.
+    fn set_error_for(&self, model_id: &str, error: Option<String>) {
+        if let Ok(mut inner) = self.inner.write() {
+            if inner.key == model_id {
+                inner.last_error = error;
+            }
         }
     }
 
@@ -704,7 +731,12 @@ impl EmbeddingManager {
         let part = self.model_dir.join(format!("{file_name}.part"));
         // Any failure mid-download (network drop, short write, failed rename)
         // leaves a partial file behind; remove exactly this attempt's `.part`,
-        // never an already-verified published file (rename moves it away).
+        // never an already-verified published file (rename moves it away). The
+        // guard also fires when this future is dropped mid-download.
+        let mut cleanup = PartCleanup {
+            path: part.clone(),
+            armed: true,
+        };
         let result: AppResult<u64> = async {
             let mut response = self.http.get(url).send().await?;
             if !response.status().is_success() {
@@ -748,8 +780,8 @@ impl EmbeddingManager {
             Ok(written)
         }
         .await;
-        if result.is_err() {
-            let _ = tokio::fs::remove_file(&part).await;
+        if result.is_ok() {
+            cleanup.armed = false;
         }
         result
     }
@@ -768,34 +800,61 @@ impl EmbeddingManager {
 
     /// Embed one query with the E5 query prefix, if the engine needs one.
     pub async fn embed_query(&self, settings: &EmbeddingSettings, query: &str) -> Option<Vec<f32>> {
+        let key = settings.model_id();
         let embedder = self.embedder(settings)?;
         let input = build_query_input(query, embedder.uses_e5_prefix());
         match embedder.embed_batch(&[input]).await {
             Ok(mut vectors) => vectors.pop(),
             Err(e) => {
-                self.set_error(Some(e.to_string()));
+                self.set_error_for(&key, Some(e.to_string()));
                 None
             }
         }
     }
 
-    /// Embed a batch of passages for indexing.
+    /// Embed a batch of passages for indexing. The result is aligned with
+    /// `passages`: an empty vector marks one passage that could not be embedded
+    /// while the rest of the batch succeeded (Ollama rejects a whole request for
+    /// one bad input, so a failed batch is retried item by item).
     pub async fn embed_passages(
         &self,
         settings: &EmbeddingSettings,
         passages: &[String],
     ) -> AppResult<Vec<Vec<f32>>> {
+        let key = settings.model_id();
         let embedder = self
             .embedder(settings)
             .ok_or_else(|| AppError::code("embeddingModelNotReady"))?;
         match embedder.embed_batch(passages).await {
             Ok(vectors) => {
-                self.set_error(None);
+                self.set_error_for(&key, None);
                 Ok(vectors)
             }
-            Err(e) => {
-                self.set_error(Some(e.to_string()));
-                Err(e)
+            Err(batch_err) => {
+                // One poison passage must not stall the whole index: retry one
+                // at a time and keep the survivors. Two consecutive failures
+                // mean the engine itself is down, so stop instead of hammering
+                // it once per article.
+                let mut vectors = Vec::with_capacity(passages.len());
+                let mut streak = 0usize;
+                for passage in passages {
+                    match embedder.embed_batch(std::slice::from_ref(passage)).await {
+                        Ok(mut one) if one.len() == 1 => {
+                            vectors.push(one.pop().unwrap_or_default());
+                            streak = 0;
+                        }
+                        Ok(_) | Err(_) => {
+                            vectors.push(Vec::new());
+                            streak += 1;
+                            if streak >= 2 {
+                                self.set_error_for(&key, Some(batch_err.to_string()));
+                                return Err(batch_err);
+                            }
+                        }
+                    }
+                }
+                self.set_error_for(&key, None);
+                Ok(vectors)
             }
         }
     }

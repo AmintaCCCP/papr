@@ -1114,8 +1114,16 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
                 db::embedding_counts(&conn, &settings.model_id(), settings.scope_days)
                     .map_err(db_err)?
             } else {
+                // Same scope window as `embedding_counts`: the eligible total
+                // must describe the articles this model would index.
+                let cutoff = format!("-{} days", settings.scope_days.max(0));
                 let total = conn
-                    .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
+                    .query_row(
+                        "SELECT COUNT(*) FROM articles
+                         WHERE ?1 <= 0 OR fetched_at >= datetime('now', ?2)",
+                        params![settings.scope_days, cutoff],
+                        |r| r.get(0),
+                    )
                     .map_err(|e| AxiError::runtime(format!("db: {e}")))?;
                 (0, total)
             };
@@ -1150,10 +1158,75 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
             manager.embedder(&settings).ok_or_else(|| {
                 AxiError::runtime("embedding model is not ready (download it in Settings → AI)")
             })?;
+            // Ollama's client is created without a round trip, so embed the
+            // first batch before deleting anything: an endpoint that is down
+            // must not cost the user the vectors they already have.
+            let mut batch = db::list_articles_needing_embedding(
+                &conn,
+                &settings.model_id(),
+                settings.scope_days,
+                16,
+            )
+            .map_err(db_err)?;
+            let mut vectors = if batch.is_empty() {
+                Vec::new()
+            } else {
+                let passages: Vec<String> = batch
+                    .iter()
+                    .map(|(_, title, feed_title, body)| {
+                        embeddings::build_passage_input(
+                            title,
+                            feed_title,
+                            body,
+                            settings.uses_e5_prefix(),
+                        )
+                    })
+                    .collect();
+                manager
+                    .embed_passages(&settings, &passages)
+                    .await
+                    .map_err(db_err)?
+            };
             db::delete_embeddings_for_model(&conn, &settings.model_id()).map_err(db_err)?;
             let mut indexed = 0usize;
+            let mut stalls = 0u32;
             loop {
-                let batch = db::list_articles_needing_embedding(
+                if batch.is_empty() {
+                    break;
+                }
+                let mut wrote = 0usize;
+                for ((id, title, feed_title, body), vector) in batch.iter().zip(vectors) {
+                    // Empty vectors mark passages that failed on their own; they
+                    // stay pending and are retried by a later batch.
+                    if vector.is_empty() {
+                        continue;
+                    }
+                    let hash = embeddings::content_hash_for_embedding(title, feed_title, body);
+                    wrote += db::upsert_article_embedding(
+                        &conn,
+                        *id,
+                        &settings.model_id(),
+                        vector.len(),
+                        &hash,
+                        &embeddings::encode_f32_le(&vector),
+                    )
+                    .map_err(db_err)?;
+                }
+                indexed += wrote;
+                if wrote == 0 {
+                    // Everything was skipped (changed or deleted during
+                    // inference). Re-query with fresh hashes; give up after a
+                    // few stalls rather than re-fetching the same batch forever.
+                    stalls += 1;
+                    if stalls >= 3 {
+                        return Err(AxiError::runtime(
+                            "index rebuild made no progress (articles kept changing); rerun `papr index rebuild`",
+                        ));
+                    }
+                } else {
+                    stalls = 0;
+                }
+                batch = db::list_articles_needing_embedding(
                     &conn,
                     &settings.model_id(),
                     settings.scope_days,
@@ -1174,29 +1247,10 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
                         )
                     })
                     .collect();
-                let vectors = manager
+                vectors = manager
                     .embed_passages(&settings, &passages)
                     .await
                     .map_err(db_err)?;
-                let mut wrote = 0usize;
-                for ((id, title, feed_title, body), vector) in batch.iter().zip(vectors) {
-                    let hash = embeddings::content_hash_for_embedding(title, feed_title, body);
-                    wrote += db::upsert_article_embedding(
-                        &conn,
-                        *id,
-                        &settings.model_id(),
-                        vector.len(),
-                        &hash,
-                        &embeddings::encode_f32_le(&vector),
-                    )
-                    .map_err(db_err)?;
-                }
-                indexed += wrote;
-                // No row landed (all were changed/deleted during inference);
-                // stop instead of re-fetching the same stale batch forever.
-                if wrote == 0 {
-                    break;
-                }
             }
             let mut d = Doc::new();
             d.set("model", settings.model_id());

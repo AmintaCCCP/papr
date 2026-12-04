@@ -153,7 +153,12 @@ pub fn lexical_search_ranked(
         return Ok(Vec::new());
     }
     let limit = limit as i64;
-    let terms: Vec<&str> = trimmed.split_whitespace().filter(|t| !t.is_empty()).collect();
+    // Split like `porter_query` does (on non-alphanumerics, not just spaces),
+    // so "AI, Go" checks "AI"/"Go" for length instead of a bogus "AI," term.
+    let terms: Vec<&str> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
     let has_short_term = terms.iter().any(|t| t.chars().count() < 3);
     // A read-only handle may point at a pre-v28 database (the CLI opens the
     // reader without migrating). Without the trigram table, CJK falls back to
@@ -410,17 +415,34 @@ pub fn related_articles(
     target_id: i64,
     limit: usize,
 ) -> AppResult<Vec<RelatedArticle>> {
-    let target_blob: Option<Vec<u8>> = conn
+    let target: Option<(Vec<u8>, String)> = conn
         .query_row(
-            "SELECT vector FROM article_embeddings
+            "SELECT vector, content_hash FROM article_embeddings
              WHERE article_id = ?1 AND model_id = ?2",
             params![target_id, model_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((target_blob, stored_hash)) = target else {
+        return Ok(Vec::new());
+    };
+    // A vector computed from an older title/body/feed is not a description of
+    // the article the reader is looking at: comparing against it would surface
+    // neighbours of the previous text. Report none until the indexer catches up.
+    let current_hash: Option<String> = conn
+        .query_row(
+            "SELECT papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text))
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             LEFT JOIN articles_fts fts ON fts.rowid = a.id
+             WHERE a.id = ?1",
+            params![target_id],
             |r| r.get(0),
         )
         .optional()?;
-    let Some(target_blob) = target_blob else {
+    if current_hash.as_deref() != Some(stored_hash.as_str()) {
         return Ok(Vec::new());
-    };
+    }
     let Some(target_vec) = crate::embeddings::decode_f32_le(&target_blob) else {
         return Ok(Vec::new());
     };
@@ -666,5 +688,24 @@ mod tests {
         assert!(related.iter().all(|r| r.similarity_pct >= 62));
         assert_eq!(related.iter().filter(|r| r.feed_id == feed_a).count(), 2);
         assert!(related.iter().any(|r| r.id == other_feed));
+    }
+
+    #[test]
+    fn related_articles_ignore_a_stale_target_vector() {
+        let tmp = TempDb::new("related-stale");
+        let conn = tmp.open();
+        let feed = seed(&conn, "a");
+        let target = add_article(&conn, feed, "target", "target body");
+        let other = add_article(&conn, feed, "other", "other body");
+        let model = "test-model";
+        seed_vector(&conn, target, model, &[1.0f32, 0.0]);
+        seed_vector(&conn, other, model, &[1.0f32, 0.0]);
+        assert!(!related_articles(&conn, model, target, 5).unwrap().is_empty());
+
+        // Extraction rewrites the text the vector was computed from. Until the
+        // indexer re-embeds it, the stored vector describes the old article, so
+        // its neighbours must not be shown.
+        db::set_extracted_html(&conn, target, "<p>a rewritten body</p>", None).unwrap();
+        assert!(related_articles(&conn, model, target, 5).unwrap().is_empty());
     }
 }

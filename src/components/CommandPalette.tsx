@@ -133,6 +133,9 @@ export default function CommandPalette({
     queryFn: api.embeddingGetStatus,
     enabled: open,
     staleTime: 15_000,
+    // The background indexer keeps making progress while the palette is open;
+    // without polling the footer would stay at the count from opening it.
+    refetchInterval: open ? 5_000 : false,
   });
 
   const cycleMode = () => {

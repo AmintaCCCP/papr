@@ -175,13 +175,13 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
             }
             let hash = embeddings::content_hash_for_embedding(title, feed_title, body);
             let blob = embeddings::encode_f32_le(&vector);
-            // Rows are 0 when the guard skipped a stale row (article deleted or
-            // changed during inference); only count real writes.
-            if db::upsert_article_embedding(&conn, *id, &model_id, vector.len(), &hash, &blob)
-                .unwrap_or(0)
-                > 0
-            {
-                written += 1;
+            // A skipped row (0 rows: article deleted or changed during
+            // inference) is not an error; a real database error must be logged
+            // rather than silently treated as "nothing to do".
+            match db::upsert_article_embedding(&conn, *id, &model_id, vector.len(), &hash, &blob) {
+                Ok(0) => {}
+                Ok(_) => written += 1,
+                Err(e) => log::warn!("embedding write failed for article {id}: {e}"),
             }
         }
     }

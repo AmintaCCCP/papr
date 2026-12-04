@@ -380,12 +380,17 @@ export default function AiSettingsSection({
     // visible error and a retry instead of a silently blank section.
     if (routing.isError) {
       return (
-        <div className="settings-group">
-          <p className="settings-group-desc">{errorText(routing.error)}</p>
-          <button className="s-btn" type="button" onClick={() => routing.refetch()}>
-            {t("common.retry")}
-          </button>
-        </div>
+        <>
+          <div className="settings-group">
+            <p className="settings-group-desc">{errorText(routing.error)}</p>
+            <button className="s-btn" type="button" onClick={() => routing.refetch()}>
+              {t("common.retry")}
+            </button>
+          </div>
+          {/* The semantic index does not depend on the routing table, so a
+              routing load failure must not take its controls away. */}
+          <SemanticIndexSection onToast={onToast} />
+        </>
       );
     }
     return null;
@@ -799,7 +804,11 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
       );
     });
     const indexed = listen<EmbeddingIndexStatus>("embedding:index-progress", (event) => {
-      qc.setQueryData(["embedding-status"], event.payload);
+      // A batch that was already running for the previous engine can land after
+      // the user switched engines; keep the newer status instead of regressing it.
+      qc.setQueryData<EmbeddingIndexStatus>(["embedding-status"], (old) =>
+        old && old.modelId !== event.payload.modelId ? old : event.payload,
+      );
     });
     return () => {
       download.then((f) => f());
@@ -829,6 +838,14 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
     <div className="settings-group">
       <h3 className="settings-group-title">{t("settings.ai.semanticTitle")}</h3>
       <p className="settings-group-desc">{t("settings.ai.semanticDesc")}</p>
+      {status.isError && (
+        <p className="settings-group-desc">
+          {errorText(status.error)}{" "}
+          <button type="button" className="s-btn" onClick={() => status.refetch()}>
+            {t("common.retry")}
+          </button>
+        </p>
+      )}
       <Row label={t("settings.ai.semanticEngine")}>
         <Select
           value={engine}

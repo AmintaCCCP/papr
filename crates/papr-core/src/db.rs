@@ -2537,15 +2537,21 @@ pub fn embedding_counts(
     let cutoff = format!("-{} days", scope_days.max(0));
     // Both counts run in one statement, so they share a snapshot and the same
     // `datetime('now')` evaluation; otherwise an insert between the two queries
-    // could make "indexed" exceed "eligible" for a frame.
+    // could make "indexed" exceed "eligible" for a frame. "Indexed" uses the
+    // same effective-body hash as the pending query: a vector whose article was
+    // edited after indexing is stale and must not count as done.
     let (indexed, total) = conn.query_row(
         "WITH scope AS (SELECT ?2 AS days, datetime('now', ?3) AS cutoff)
          SELECT
            (SELECT COUNT(*)
               FROM article_embeddings e
               JOIN articles a ON a.id = e.article_id
+              JOIN feeds f ON f.id = a.feed_id
+              LEFT JOIN articles_fts fts ON fts.rowid = a.id
              WHERE e.model_id = ?1
-               AND (scope.days <= 0 OR a.fetched_at >= scope.cutoff)),
+               AND (scope.days <= 0 OR a.fetched_at >= scope.cutoff)
+               AND e.content_hash = papr_content_hash(
+                     a.title, f.title, COALESCE(fts.body, a.body_text))),
            (SELECT COUNT(*)
               FROM articles a
              WHERE scope.days <= 0 OR a.fetched_at >= scope.cutoff)
@@ -2661,7 +2667,11 @@ pub fn exact_title_article_ids(
         return Ok(std::collections::HashSet::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT id FROM articles WHERE unicode_lower(trim(title)) = ?1",
+        // Same whitespace set as Rust's `str::trim` for the common cases: a
+        // plain `trim()` only strips spaces, so a stored "\tCAFÉ" would never
+        // match a query of "café".
+        "SELECT id FROM articles
+         WHERE unicode_lower(trim(title, ' ' || char(9) || char(10) || char(13))) = ?1",
     )?;
     let rows = stmt
         .query_map(params![needle], |r| r.get::<_, i64>(0))?
@@ -10043,5 +10053,44 @@ mod tests {
         // the "indexed" count past "eligible".
         assert_eq!(embedding_counts(&conn, "m", 90).unwrap(), (1, 1));
         assert_eq!(embedding_counts(&conn, "m", 0).unwrap(), (2, 2));
+
+        // A vector computed from the previous body is stale once extraction
+        // rewrites it: it must stop counting as indexed until recomputed.
+        let new_id: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'new'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        set_extracted_html(&conn, new_id, "<p>extracted body</p>", None).unwrap();
+        assert_eq!(embedding_counts(&conn, "m", 90).unwrap(), (0, 1));
+        let hash = crate::embeddings::content_hash_for_embedding("T", "Feed", "extracted body");
+        upsert_article_embedding(&conn, new_id, "m", 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0])
+            .unwrap();
+        assert_eq!(embedding_counts(&conn, "m", 90).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn exact_title_ids_trim_tabs_and_case() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://example.com/feed', 'Feed')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text)
+             VALUES (?1, 'g', char(9) || 'CAFÉ', 'body')",
+            params![feed_id],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        // Stored title has a leading tab; the query has surrounding spaces. Both
+        // sides must normalise the same whitespace set (a plain SQL `trim()`
+        // only removes spaces and would miss this row).
+        assert_eq!(
+            exact_title_article_ids(&conn, "  café  ").unwrap(),
+            std::collections::HashSet::from([id])
+        );
     }
 }
