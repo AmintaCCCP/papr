@@ -1428,11 +1428,20 @@ pub async fn mark_read(app: AppHandle, id: i64, read: bool) -> AppResult<()> {
 pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<()> {
     let state = app.state::<AppState>();
     let conn = state.db.lock().await;
+    let was_starred: bool = conn
+        .query_row(
+            "SELECT is_starred FROM articles WHERE id = ?1",
+            rusqlite::params![id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
     db::set_starred(&conn, id, starred)?;
     enqueue_if_connected(&conn, id, "starred", starred);
-    // A star is a strong positive interest signal; the write already holds the
-    // lock, so the few tag upserts ride along rather than spawning a task.
-    if starred {
+    // Only a transition into starred is a new interest signal: repeated
+    // `starred=true` writes must not keep inflating the same tag weights.
+    let newly_starred = starred && !was_starred;
+    if newly_starred {
         bump_article_tags(&conn, id, 0.9);
         // Other unread articles sharing these tags may now deserve a higher
         // score. Recompute with zero LLM calls; a failure here must not undo
@@ -1442,7 +1451,7 @@ pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<(
         }
     }
     drop(conn);
-    if starred {
+    if newly_starred {
         let _ = app.emit("triage-updated", ());
     }
     Ok(())
@@ -6030,7 +6039,15 @@ pub(crate) async fn run_triage_batch_inner(
     if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
         set.remove(&run_id);
     }
-    let _ = app.emit("triage-updated", ());
+    // Tell the frontend whether this run was user-initiated (has a progress
+    // channel) or the silent post-refresh run. A background finish must not
+    // refetch the visible list under a user who is mid-read.
+    let trigger = if on_event.is_some() {
+        "manual"
+    } else {
+        "background"
+    };
+    let _ = app.emit("triage-updated", trigger);
     Ok(())
 }
 
