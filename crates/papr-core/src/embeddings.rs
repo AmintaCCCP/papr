@@ -837,11 +837,13 @@ impl EmbeddingManager {
                 // it once per article.
                 let mut vectors = Vec::with_capacity(passages.len());
                 let mut streak = 0usize;
+                let mut succeeded = 0usize;
                 for passage in passages {
                     match embedder.embed_batch(std::slice::from_ref(passage)).await {
                         Ok(mut one) if one.len() == 1 => {
                             vectors.push(one.pop().unwrap_or_default());
                             streak = 0;
+                            succeeded += 1;
                         }
                         Ok(_) | Err(_) => {
                             vectors.push(Vec::new());
@@ -852,6 +854,12 @@ impl EmbeddingManager {
                             }
                         }
                     }
+                }
+                if succeeded == 0 {
+                    // A one-item batch never reaches the two-failure cutoff, but
+                    // a total miss is still an engine failure, not "nothing to do".
+                    self.set_error_for(&key, Some(batch_err.to_string()));
+                    return Err(batch_err);
                 }
                 self.set_error_for(&key, None);
                 Ok(vectors)
