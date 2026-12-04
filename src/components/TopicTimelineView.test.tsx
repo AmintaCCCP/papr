@@ -109,4 +109,68 @@ describe("TopicTimelineView", () => {
     expect(pending?.contexts).toEqual([{ kind: "topic", topicId: 4, name: "Agents" }]);
     expect(useUi.getState().aiChatOpen).toBe(true);
   });
+
+  it("opens the article from a whole-row button, not just the title", async () => {
+    h.timeline.mockResolvedValue(days);
+    const onOpen = vi.fn();
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { findByText } = render(
+      <QueryClientProvider client={qc}>
+        <TopicTimelineView
+          topicId={4}
+          topicName="Agents"
+          days={14}
+          onDaysChange={() => {}}
+          onOpenArticle={onOpen}
+          selectedArticleId={1}
+        />
+      </QueryClientProvider>,
+    );
+
+    const title = await findByText("Agent frameworks");
+    // The title lives inside the row's <button>; a native button is what gives
+    // the row Enter/Space activation and a focus ring for free.
+    const row = title.closest("button");
+    expect(row).not.toBeNull();
+    expect(row?.querySelector(".topic-timeline-meta")).not.toBeNull();
+    fireEvent.click(row!);
+    expect(onOpen).toHaveBeenCalledWith(1);
+    // The selected row carries the active style.
+    expect(title.closest(".topic-timeline-item")?.className).toContain("active");
+  });
+
+  it("mounts only a window of rows for a long timeline", async () => {
+    const many: TopicTimelineDay[] = [
+      {
+        date: "2026-01-10",
+        items: Array.from({ length: 300 }, (_, i) => ({
+          article: article(i + 1, `Article ${i + 1}`),
+          matchScore: 0.8,
+          matchSource: "vector" as const,
+          matchedTag: null,
+          milestone: null,
+        })),
+      },
+    ];
+    h.timeline.mockResolvedValue(many);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container, findByText } = render(
+      <QueryClientProvider client={qc}>
+        <TopicTimelineView
+          topicId={4}
+          topicName="Agents"
+          days={14}
+          onDaysChange={() => {}}
+          onOpenArticle={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    await findByText("Article 1");
+    const mounted = container.querySelectorAll(".topic-timeline-item").length;
+    expect(mounted).toBeGreaterThan(0);
+    expect(mounted).toBeLessThan(300);
+  });
 });

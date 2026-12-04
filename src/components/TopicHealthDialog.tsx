@@ -290,7 +290,7 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
           )}
         </div>
         <div className="modal-foot">
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="s-btn" onClick={onClose}>
             {t("common.close")}
           </button>
         </div>

@@ -1243,6 +1243,7 @@
     "pinnedToBriefing": "デイリーブリーフィングに固定",
     "saveCreate": "作成",
     "saveUpdate": "保存",
+    "previewHint": "このレーンが一致する記事のプレビュー",
     "previewCount": "直近の一致 {{count}} 件 · タグ {{tag}} · ベクトル {{vector}}",
     "previewEmpty": "最近の記事はまだ一致していません",
     "noVectorFallbackHint": "現在はタグとキーワードの一致のみです。ローカルベクトルを有効にすると言語をまたぐ意味検索が使えます。",

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useUi } from "../store";
@@ -20,6 +20,10 @@ interface Props {
 }
 
 const COLORS = Object.keys(TAG_PALETTE) as TopicColor[];
+
+/** Long enough that ordinary typing settles first: each preview scans the whole
+ *  candidate window, so firing per paused keystroke would queue up re-ranks. */
+const PREVIEW_DEBOUNCE_MS = 400;
 
 const SENSITIVITY: { key: "loose" | "balanced" | "strict"; value: number }[] = [
   { key: "loose", value: 0.52 },
@@ -93,37 +97,66 @@ export default function TopicEditorDialog({
     [name, description, color, seedTags, threshold, pinned, topic],
   );
 
-  // Live, zero-write preview. Debounced so typing a name does not fire an
-  // embedding call per keystroke.
+  // Preview pipeline state: latest payload for the debounced fire, one request
+  // in flight at a time (a newer payload queues in its place), and a sequence
+  // number so a slow answer never overwrites a newer one.
+  const latestInputRef = useRef(input);
+  latestInputRef.current = input;
+  const previewSeq = useRef(0);
+  const previewBusy = useRef(false);
+  const previewQueued = useRef<TopicInput | null>(null);
+  const seedTagsKey = seedTags.join("\u0000");
+
+  const enqueuePreview = useCallback(function run(next: TopicInput) {
+    if (previewBusy.current) {
+      previewQueued.current = next;
+      return;
+    }
+    previewBusy.current = true;
+    const seq = ++previewSeq.current;
+    api
+      .topicPreviewMatches(next)
+      .then((result) => {
+        if (seq === previewSeq.current) setPreview(result);
+      })
+      .catch(() => {
+        if (seq === previewSeq.current) setPreview(null);
+      })
+      .finally(() => {
+        previewBusy.current = false;
+        const queued = previewQueued.current;
+        previewQueued.current = null;
+        if (queued) run(queued);
+        else if (seq === previewSeq.current) setPreviewLoading(false);
+      });
+  }, []);
+
+  // Live, zero-write preview. Each call scans the candidate window and re-ranks
+  // it, so it must never run once per keystroke and never run twice at once:
+  // requests are debounced, coalesced to a single in-flight call, and stale
+  // answers are dropped by sequence number. Only fields that change the match
+  // set (name / description / tags / threshold) trigger it — recolouring or
+  // pinning the lane must not re-rank anything.
   useEffect(() => {
     const trimmed = name.trim();
     if (!trimmed) {
+      // Invalidate anything in flight; nothing else would clear the flag and
+      // the status would stay "loading" forever on an empty name.
+      previewSeq.current += 1;
+      previewQueued.current = null;
       setPreview(null);
-      // The debounced request (if any) is cancelled below; nothing else will
-      // clear the flag, and the spinner would run forever on an empty name.
       setPreviewLoading(false);
       return;
     }
-    let cancelled = false;
     setPreviewLoading(true);
     const handle = window.setTimeout(() => {
-      api
-        .topicPreviewMatches(input)
-        .then((result) => {
-          if (!cancelled) setPreview(result);
-        })
-        .catch(() => {
-          if (!cancelled) setPreview(null);
-        })
-        .finally(() => {
-          if (!cancelled) setPreviewLoading(false);
-        });
-    }, 250);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(handle);
-    };
-  }, [input, name]);
+      // The payload carries the latest non-triggering fields too (colour,
+      // pinned), so read them at fire time rather than at effect time.
+      enqueuePreview(latestInputRef.current);
+    }, PREVIEW_DEBOUNCE_MS);
+    return () => window.clearTimeout(handle);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [name, description, seedTagsKey, threshold]);
 
   const addTag = (raw: string) => {
     const tag = raw.trim().replace(/^#/, "");
@@ -274,25 +307,30 @@ export default function TopicEditorDialog({
             <span>{t("topics.pinnedToBriefing")}</span>
           </label>
 
-          <div className="topic-preview" aria-live="polite">
-            {previewLoading && <span className="topic-preview-muted">{t("common.loading")}</span>}
-            {!previewLoading && preview && preview.totalMatches > 0 && (
-              <>
-                <span>
-                  {t("topics.previewCount", {
-                    count: preview.totalMatches,
-                    tag: preview.tagMatches,
-                    vector: preview.vectorOnlyMatches,
-                  })}
-                </span>
-                <ul>
-                  {preview.sampleTitles.map(([id, title, feed]) => (
-                    <li key={id}>
-                      <span className="topic-preview-feed">{feed}</span> {title}
-                    </li>
-                  ))}
-                </ul>
-              </>
+          {/* Fixed-height slot: the previous result stays on screen while the
+              next one computes (stale-while-fetching), so the dialog neither
+              resizes nor blanks out mid-typing. */}
+          <div className="topic-preview" aria-live="polite" aria-busy={previewLoading}>
+            <div className="topic-preview-head">
+              <span>
+                {preview && preview.totalMatches > 0
+                  ? t("topics.previewCount", {
+                      count: preview.totalMatches,
+                      tag: preview.tagMatches,
+                      vector: preview.vectorOnlyMatches,
+                    })
+                  : t("topics.previewHint")}
+              </span>
+              {previewLoading && <span className="topic-preview-status">{t("common.loading")}</span>}
+            </div>
+            {preview && preview.totalMatches > 0 && (
+              <ul>
+                {preview.sampleTitles.map(([id, title, feed]) => (
+                  <li key={id}>
+                    <span className="topic-preview-feed">{feed}</span> {title}
+                  </li>
+                ))}
+              </ul>
             )}
             {!previewLoading && preview && preview.totalMatches === 0 && (
               <span className="topic-preview-muted">{t("topics.previewEmpty")}</span>
@@ -315,10 +353,10 @@ export default function TopicEditorDialog({
           {error && <div className="topic-error" role="alert">{error}</div>}
         </div>
         <div className="modal-foot">
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="s-btn" onClick={onClose}>
             {t("common.cancel")}
           </button>
-          <button type="button" className="btn primary" disabled={saving} onClick={save}>
+          <button type="button" className="s-btn primary" disabled={saving} onClick={save}>
             {topic ? t("topics.saveUpdate") : t("topics.saveCreate")}
           </button>
         </div>

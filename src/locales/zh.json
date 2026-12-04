@@ -1243,6 +1243,7 @@
     "pinnedToBriefing": "置顶到每日简报",
     "saveCreate": "创建",
     "saveUpdate": "保存",
+    "previewHint": "实时预览：这条泳道会命中哪些文章",
     "previewCount": "近 30 天命中 {{count}} 篇 · 标签 {{tag}} · 向量 {{vector}}",
     "previewEmpty": "暂未命中近期文章",
     "noVectorFallbackHint": "当前仅启用标签与关键词匹配；开启本地向量后可解锁跨语言语义召回。",

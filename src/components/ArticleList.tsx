@@ -958,7 +958,7 @@ export default function ArticleList({ onToast }: Props) {
                   aria-label={t("topics.healthBtn")}
                   onClick={() => setTopicHealthId(topicId)}
                 >
-                  🩺
+                  <Icon name="flask" size={14} />
                 </button>
                 <button
                   type="button"
@@ -968,7 +968,7 @@ export default function ArticleList({ onToast }: Props) {
                   disabled={!currentTopic}
                   onClick={() => setTopicEditId(topicId)}
                 >
-                  ⚙
+                  <Icon name="settings" size={14} />
                 </button>
               </span>
             )}
@@ -1237,6 +1237,7 @@ export default function ArticleList({ onToast }: Props) {
           days={topicDays}
           onDaysChange={setTopicDays}
           onOpenArticle={(id) => openArticle(id)}
+          selectedArticleId={selectedId}
         />
       )}
       <div
@@ -1456,7 +1457,9 @@ export default function ArticleList({ onToast }: Props) {
         <div style={{ height: 60 }} />
       </div>
 
-      {!triageProtected && triageFilter === "all" && (
+      {/* The drawer is a second full list; in timeline mode there is nothing
+          for it to page through, and keeping it mounted only burns layout. */}
+      {!triageProtected && triageFilter === "all" && !timelineMode && (
         <TriageDrawer
           query={query}
           unreadOnly={unreadOnly}

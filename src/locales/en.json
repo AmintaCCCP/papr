@@ -1243,6 +1243,7 @@
     "pinnedToBriefing": "Pin to the daily briefing",
     "saveCreate": "Create",
     "saveUpdate": "Save",
+    "previewHint": "Live preview of what this lane matches",
     "previewCount": "{{count}} recent matches · {{tag}} by tag · {{vector}} by vector",
     "previewEmpty": "No recent articles match yet",
     "noVectorFallbackHint": "Tag and keyword matching only — enable local vectors for cross-language semantic recall.",

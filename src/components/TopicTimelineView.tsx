@@ -1,9 +1,11 @@
-import { useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type Key } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useUi } from "../store";
 import { reportError } from "../toast";
+import Icon from "./Icon";
 import type { TopicTimelineItem } from "../types";
 
 interface Props {
@@ -12,9 +14,110 @@ interface Props {
   days: 14 | 30;
   onDaysChange: (days: 14 | 30) => void;
   onOpenArticle: (id: number) => void;
+  /** Row to render as selected; the reader can already be open on a hit. */
+  selectedArticleId?: number | null;
 }
 
 const HINT_KEY = "topicTimelineHintDismissed";
+
+/** A lane can match thousands of articles over the window, so the view is one
+ *  flat virtualized list: day headers and rows in a single indexed array. */
+type Row =
+  | { kind: "day"; key: string; date: string }
+  | { kind: "item"; key: string; item: TopicTimelineItem };
+
+const DAY_ROW_HEIGHT = 34;
+const ITEM_ROW_HEIGHT = 52;
+
+interface RowProps {
+  item: TopicTimelineItem;
+  active: boolean;
+  editing: boolean;
+  /** Empty for every row but the one whose pin editor is open, so the draft
+   *  text cannot invalidate the memo on the other rows. */
+  noteDraft: string;
+  onOpen: (id: number) => void;
+  onStartPin: (item: TopicTimelineItem) => void;
+  onUnpin: (item: TopicTimelineItem) => void;
+  onSavePin: (item: TopicTimelineItem) => void;
+  onCancelPin: () => void;
+  onNoteChange: (value: string) => void;
+}
+
+const TimelineRow = memo(function TimelineRow({
+  item,
+  active,
+  editing,
+  noteDraft,
+  onOpen,
+  onStartPin,
+  onUnpin,
+  onSavePin,
+  onCancelPin,
+  onNoteChange,
+}: RowProps) {
+  const { t } = useTranslation();
+  const article = item.article;
+  const pinned = item.milestone != null;
+  return (
+    <div
+      className={`topic-timeline-item ${pinned ? "is-milestone" : ""} ${
+        article.isRead ? "is-read" : ""
+      } ${active ? "active" : ""}`}
+    >
+      <button
+        type="button"
+        className="topic-timeline-row"
+        title={article.title}
+        onClick={() => onOpen(article.id)}
+      >
+        <span className="topic-timeline-title">{article.title}</span>
+        <span className="topic-timeline-meta">
+          <span>{article.feedTitle}</span>
+          <span className={`topic-match-source source-${item.matchSource}`}>
+            {Math.round(item.matchScore * 100)}%
+            {item.matchedTag ? ` · #${item.matchedTag}` : ""}
+          </span>
+        </span>
+      </button>
+      <button
+        type="button"
+        className={`topic-pin-btn ${pinned ? "is-pinned" : ""}`}
+        aria-pressed={pinned}
+        title={pinned ? t("topics.unpinMilestone") : t("topics.pinMilestone")}
+        aria-label={pinned ? t("topics.unpinMilestone") : t("topics.pinMilestone")}
+        onClick={() => (pinned ? onUnpin(item) : onStartPin(item))}
+      >
+        <Icon name="pin" size={12} />
+      </button>
+      {pinned && item.milestone?.note && <p className="topic-milestone-note">{item.milestone.note}</p>}
+
+      {editing && (
+        <div className="topic-milestone-editor">
+          <input
+            autoFocus
+            value={noteDraft}
+            maxLength={100}
+            placeholder={t("topics.milestoneNotePlaceholder")}
+            onChange={(e) => onNoteChange(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                onSavePin(item);
+              }
+              if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+                onCancelPin();
+              }
+            }}
+          />
+          <button type="button" className="s-btn" onClick={() => onSavePin(item)}>
+            {t("common.save")}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});
 
 /** Day-grouped timeline of a topic's matched articles, with user-pinned
  *  milestone cards and a one-click "summarize the last 14 days" handoff. */
@@ -24,6 +127,7 @@ export default function TopicTimelineView({
   days,
   onDaysChange,
   onOpenArticle,
+  selectedArticleId,
 }: Props) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -44,6 +148,17 @@ export default function TopicTimelineView({
     queryFn: () => api.topicListTimeline(topicId, days),
   });
 
+  const rows = useMemo<Row[]>(() => {
+    const out: Row[] = [];
+    for (const day of timeline.data ?? []) {
+      out.push({ kind: "day", key: `day-${day.date}`, date: day.date });
+      for (const item of day.items) {
+        out.push({ kind: "item", key: `item-${item.article.id}`, item });
+      }
+    }
+    return out;
+  }, [timeline.data]);
+
   const total = useMemo(
     () => (timeline.data ?? []).reduce((n, day) => n + day.items.length, 0),
     [timeline.data],
@@ -53,40 +168,63 @@ export default function TopicTimelineView({
     [timeline.data],
   );
 
-  const startPin = (item: TopicTimelineItem) => {
+  // Callbacks handed to memoized rows must not change identity when this
+  // component re-renders (a keystroke in the note editor, a pin, a hint
+  // dismissal) or every mounted row re-renders with it.
+  const openRef = useRef(onOpenArticle);
+  openRef.current = onOpenArticle;
+  const openArticle = useCallback((id: number) => openRef.current(id), []);
+
+  const draftRef = useRef(noteDraft);
+  draftRef.current = noteDraft;
+
+  const startPin = useCallback((item: TopicTimelineItem) => {
     editSessionRef.current += 1;
     setPinningArticleId(item.article.id);
     setNoteDraft(item.milestone?.note ?? "");
-  };
+  }, []);
 
-  const savePin = async (item: TopicTimelineItem) => {
-    const target = item.article.id;
-    const session = editSessionRef.current;
-    try {
-      await api.topicPinMilestone(topicId, target, noteDraft.trim());
-      // Only the editor session that started this save may be cleared; if the
-      // user reopened the editor while the request ran, its draft stays.
-      if (editSessionRef.current === session) {
-        editSessionRef.current = 0;
-        setPinningArticleId(null);
-        setNoteDraft("");
+  const cancelPin = useCallback(() => {
+    // Cancel invalidates the session too: a save still in flight must not
+    // clear the next draft.
+    editSessionRef.current += 1;
+    setPinningArticleId(null);
+  }, []);
+
+  const savePin = useCallback(
+    async (item: TopicTimelineItem) => {
+      const target = item.article.id;
+      const session = editSessionRef.current;
+      try {
+        await api.topicPinMilestone(topicId, target, draftRef.current.trim());
+        // Only the editor session that started this save may be cleared; if the
+        // user reopened the editor while the request ran, its draft stays.
+        if (editSessionRef.current === session) {
+          editSessionRef.current = 0;
+          setPinningArticleId(null);
+          setNoteDraft("");
+        }
+        void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topics"] });
+      } catch (e) {
+        reportError(e);
       }
-      void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
-      void qc.invalidateQueries({ queryKey: ["topics"] });
-    } catch (e) {
-      reportError(e);
-    }
-  };
+    },
+    [topicId, qc],
+  );
 
-  const unpin = async (item: TopicTimelineItem) => {
-    try {
-      await api.topicUnpinMilestone(topicId, item.article.id);
-      void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
-      void qc.invalidateQueries({ queryKey: ["topics"] });
-    } catch (e) {
-      reportError(e);
-    }
-  };
+  const unpin = useCallback(
+    async (item: TopicTimelineItem) => {
+      try {
+        await api.topicUnpinMilestone(topicId, item.article.id);
+        void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topics"] });
+      } catch (e) {
+        reportError(e);
+      }
+    },
+    [topicId, qc],
+  );
 
   const summarize = async () => {
     if (summarizing) return;
@@ -109,6 +247,38 @@ export default function TopicTimelineView({
     localStorage.setItem(HINT_KEY, "1");
     setHintDismissed(true);
   };
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const virt = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    // Only the window in view is mounted; rows are measured once so two-line
+    // titles keep the scrollbar honest.
+    estimateSize: (i) => (rows[i]?.kind === "day" ? DAY_ROW_HEIGHT : ITEM_ROW_HEIGHT),
+    overscan: 10,
+    getItemKey: (i) => rows[i]?.key ?? i,
+  });
+
+  // Switching window or lane starts a fresh list; keep the old offset out of it.
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [topicId, days]);
+
+  // The window is empty until the scroll container has been measured (the
+  // first frame, and any environment without layout such as jsdom). Render a
+  // first page at the estimated offsets so the list is never blank.
+  const measured = virt.getVirtualItems();
+  let renderItems: { index: number; start: number; key: Key }[];
+  if (measured.length > 0) {
+    renderItems = measured.map((vi) => ({ index: vi.index, start: vi.start, key: vi.key }));
+  } else {
+    let offset = 0;
+    renderItems = rows.slice(0, 24).map((row, index) => {
+      const start = offset;
+      offset += row.kind === "day" ? DAY_ROW_HEIGHT : ITEM_ROW_HEIGHT;
+      return { index, start, key: row.key };
+    });
+  }
 
   return (
     <div className="topic-timeline" role="region" aria-label={t("topics.viewTimeline")}>
@@ -133,7 +303,7 @@ export default function TopicTimelineView({
         </div>
         <button
           type="button"
-          className="btn primary topic-summarize-btn"
+          className="s-btn primary topic-summarize-btn"
           disabled={summarizing || total === 0}
           onClick={summarize}
         >
@@ -170,84 +340,46 @@ export default function TopicTimelineView({
         </div>
       )}
 
-      {(timeline.data ?? []).map((day) => (
-        <section key={day.date} className="topic-timeline-day">
-          <h3 className="topic-timeline-date">{day.date}</h3>
-          <ul>
-            {day.items.map((item) => {
-              const pinned = item.milestone != null;
+      {rows.length > 0 && (
+        <div className="topic-timeline-scroll" ref={scrollRef}>
+          <div style={{ height: virt.getTotalSize(), position: "relative", width: "100%" }}>
+            {renderItems.map((vi) => {
+              const row = rows[vi.index];
               return (
-                <li
-                  key={item.article.id}
-                  className={`topic-timeline-item ${pinned ? "is-milestone" : ""} ${
-                    item.article.isRead ? "is-read" : ""
-                  }`}
+                <div
+                  key={vi.key}
+                  data-index={vi.index}
+                  ref={virt.measureElement}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${vi.start}px)`,
+                  }}
                 >
-                  <div className="topic-timeline-item-head">
-                    <button
-                      type="button"
-                      className="topic-timeline-title"
-                      onClick={() => onOpenArticle(item.article.id)}
-                    >
-                      {item.article.title}
-                    </button>
-                    {pinned && <span className="topic-milestone-badge">📌 {t("topics.milestoneBadge")}</span>}
-                  </div>
-                  <div className="topic-timeline-meta">
-                    <span>{item.article.feedTitle}</span>
-                    <span className={`topic-match-source source-${item.matchSource}`}>
-                      {Math.round(item.matchScore * 100)}%
-                      {item.matchedTag ? ` · #${item.matchedTag}` : ""}
-                    </span>
-                  </div>
-                  {pinned && item.milestone?.note && (
-                    <p className="topic-milestone-note">{item.milestone.note}</p>
-                  )}
-
-                  {pinningArticleId === item.article.id ? (
-                    <div className="topic-milestone-editor">
-                      <input
-                        autoFocus
-                        value={noteDraft}
-                        maxLength={100}
-                        placeholder={t("topics.milestoneNotePlaceholder")}
-                        onChange={(e) => setNoteDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                            e.preventDefault();
-                            void savePin(item);
-                          }
-                          if (e.key === "Escape" && !e.nativeEvent.isComposing) {
-                            // Cancel invalidates the session too: a save still
-                            // in flight must not clear the next draft.
-                            editSessionRef.current += 1;
-                            setPinningArticleId(null);
-                          }
-                        }}
-                      />
-                      <button type="button" onClick={() => void savePin(item)}>
-                        {t("common.save")}
-                      </button>
-                    </div>
+                  {row.kind === "day" ? (
+                    <h3 className="topic-timeline-date">{row.date}</h3>
                   ) : (
-                    <div className="topic-timeline-actions">
-                      {pinned ? (
-                        <button type="button" onClick={() => void unpin(item)}>
-                          {t("topics.unpinMilestone")}
-                        </button>
-                      ) : (
-                        <button type="button" onClick={() => startPin(item)}>
-                          📌 {t("topics.pinMilestone")}
-                        </button>
-                      )}
-                    </div>
+                    <TimelineRow
+                      item={row.item}
+                      active={selectedArticleId === row.item.article.id}
+                      editing={pinningArticleId === row.item.article.id}
+                      noteDraft={pinningArticleId === row.item.article.id ? noteDraft : ""}
+                      onOpen={openArticle}
+                      onStartPin={startPin}
+                      onUnpin={unpin}
+                      onSavePin={savePin}
+                      onCancelPin={cancelPin}
+                      onNoteChange={setNoteDraft}
+                    />
                   )}
-                </li>
+                </div>
               );
             })}
-          </ul>
-        </section>
-      ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
