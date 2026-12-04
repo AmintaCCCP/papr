@@ -369,7 +369,8 @@ export default function CommandPalette({
                 ? t("commandPalette.searching")
                 : articleResults.isError && debounced.length > 0
                   ? t("commandPalette.searchError")
-                  : searchMode === "semantic" && !indexStatus.data?.modelReady
+                  : searchMode === "semantic" &&
+                      indexStatus.data && !indexStatus.data.modelReady
                     ? t("commandPalette.semanticNeedsModel")
                     : searchMode === "semantic"
                       ? t("commandPalette.semanticEmpty")

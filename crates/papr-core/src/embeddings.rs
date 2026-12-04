@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "builtin-embeddings")]
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use tokio::io::AsyncWriteExt;
 
 /// Stable id stored in `article_embeddings.model_id` for the built-in engine.
@@ -121,7 +121,14 @@ impl EmbeddingSettings {
     /// The `model_id` that isolates this engine's vectors in the database.
     pub fn model_id(&self) -> String {
         match self.engine.as_str() {
-            "ollama" => format!("ollama:{}", self.ollama_model),
+            // The endpoint is part of the identity: two servers can serve the
+            // same model name with different vectors, so their stored vectors
+            // and cached clients must never be mixed.
+            "ollama" => format!(
+                "ollama:{}@{}",
+                self.ollama_model,
+                self.ollama_url.trim_end_matches('/')
+            ),
             "disabled" => "disabled".to_string(),
             _ => BUILTIN_E5_MODEL_ID.to_string(),
         }
@@ -134,13 +141,17 @@ impl EmbeddingSettings {
 
 // ─────────────────────────── pure helpers ───────────────────────────
 
-/// Hash of everything that feeds an article vector. If full-text extraction
-/// later rewrites the body, the hash changes and the indexer re-embeds it.
-/// Only the first 1200 characters are embedded, so only those are hashed —
-/// a style-only edit past the cut must not trigger a pointless re-embed.
-pub fn content_hash_for_embedding(title: &str, body_text: &str) -> String {
+/// Hash of everything that feeds an article vector, matching
+/// [`build_passage_input`]: title, feed title, and the body slice. If
+/// full-text extraction later rewrites the body, or the feed is renamed, the
+/// hash changes and the indexer re-embeds it. Only the first 1200 characters
+/// are embedded, so only those are hashed — a style-only edit past the cut
+/// must not trigger a pointless re-embed.
+pub fn content_hash_for_embedding(title: &str, feed_title: &str, body_text: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(title.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(feed_title.as_bytes());
     hasher.update(b"\0");
     hasher.update(truncate_chars(body_text.trim(), 1200).as_bytes());
     hasher
@@ -236,22 +247,23 @@ pub trait Embedder: Send + Sync {
 
 #[cfg(feature = "builtin-embeddings")]
 fn environment() -> AppResult<ort::environment::Environment> {
-    static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
-    if let Some(env) = ENV.get() {
+    // Serialise first-time init: ORT registers a process-global environment
+    // inside `build()`, so a second racing build would fail. The mutex makes
+    // concurrent callers wait for the first result; on a real failure the slot
+    // stays empty, so the next call retries.
+    static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
+    let mut slot = ENV.lock().map_err(|_| {
+        AppError::other("ONNX Runtime init lock poisoned")
+    })?;
+    if let Some(env) = slot.as_ref() {
         return Ok(env.clone());
     }
-    // A racing initialisation can lose both the build (ORT allows only one
-    // environment) and the OnceLock; return whichever env the process ended
-    // up with instead of surfacing a spurious init failure.
-    match ort::init().with_name("papr-embeddings").build() {
-        Ok(env) => {
-            let _ = ENV.set(env.clone());
-            Ok(ENV.get().cloned().unwrap_or(env))
-        }
-        Err(e) => ENV.get().cloned().ok_or_else(|| {
-            AppError::other(format!("ONNX Runtime init failed: {e}"))
-        }),
-    }
+    let env = ort::init()
+        .with_name("papr-embeddings")
+        .build()
+        .map_err(|e| AppError::other(format!("ONNX Runtime init failed: {e}")))?;
+    *slot = Some(env.clone());
+    Ok(env)
 }
 
 /// The in-process multilingual E5 engine.
@@ -458,6 +470,16 @@ struct ManagerInner {
     last_error: Option<String>,
 }
 
+/// Releases the `downloading` flag on drop, so a cancelled download future
+/// cannot leave the manager stuck claiming a download that no longer runs.
+struct DownloadFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for DownloadFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Owns the active embedder, the on-demand model download, and the pause flag
 /// the background indexer observes.
 pub struct EmbeddingManager {
@@ -530,10 +552,12 @@ impl EmbeddingManager {
                 #[cfg(feature = "builtin-embeddings")]
                 {
                     if !builtin_model_files_ready(&self.model_dir) {
-                        // Not an error: the model is downloaded on demand. Keep
-                        // `last_error` for real load/checksum failures so the UI
-                        // can tell "not enabled yet" from "broken".
-                        None
+                        // Not an error: the model is downloaded on demand. Do
+                        // NOT cache this `None` — a concurrent download may
+                        // finish right after the check, and a cached miss would
+                        // keep the engine unusable for the rest of the session.
+                        self.invalidate();
+                        return None;
                     } else {
                         match BuiltinE5Embedder::load(&self.model_dir) {
                             Ok(embedder) => Some(Arc::new(embedder) as Arc<dyn Embedder>),
@@ -618,13 +642,16 @@ impl EmbeddingManager {
         on_progress: F,
     ) -> AppResult<()> {
         if self.downloading.swap(true, Ordering::SeqCst) {
-            return Ok(());
+            // A download is already running. This method returns the outcome of
+            // a download, not "accepted", so a second caller must not be told
+            // it succeeded when the first may still fail verification.
+            return Err(AppError::other("model download already in progress"));
         }
+        let _guard = DownloadFlagGuard(&self.downloading);
         self.download_pct.store(0f32.to_bits(), Ordering::SeqCst);
         self.set_error(None);
         on_progress(0.0);
         let result = self.download_builtin_inner(&on_progress).await;
-        self.downloading.store(false, Ordering::SeqCst);
         match &result {
             Ok(()) => {
                 self.download_pct.store(100f32.to_bits(), Ordering::SeqCst);
@@ -675,47 +702,56 @@ impl EmbeddingManager {
     ) -> AppResult<u64> {
         let target = self.model_dir.join(file_name);
         let part = self.model_dir.join(format!("{file_name}.part"));
-        let mut response = self.http.get(url).send().await?;
-        if !response.status().is_success() {
-            return Err(AppError::other(format!(
-                "model download failed: HTTP {} for {file_name}",
-                response.status()
-            )));
-        }
-        let mut file = tokio::fs::File::create(&part)
-            .await
-            .map_err(|e| AppError::other(format!("failed to create model file: {e}")))?;
-        let mut hasher = Sha256::new();
-        let mut written = 0u64;
-        while let Some(chunk) = response.chunk().await? {
-            hasher.update(&chunk);
-            file.write_all(&chunk)
+        // Any failure mid-download (network drop, short write, failed rename)
+        // leaves a partial file behind; remove exactly this attempt's `.part`,
+        // never an already-verified published file (rename moves it away).
+        let result: AppResult<u64> = async {
+            let mut response = self.http.get(url).send().await?;
+            if !response.status().is_success() {
+                return Err(AppError::other(format!(
+                    "model download failed: HTTP {} for {file_name}",
+                    response.status()
+                )));
+            }
+            let mut file = tokio::fs::File::create(&part)
                 .await
-                .map_err(|e| AppError::other(format!("model write failed: {e}")))?;
-            written += chunk.len() as u64;
-            let pct = ((already + written) as f32 / total as f32 * 100.0).clamp(0.0, 100.0);
-            self.download_pct.store(pct.to_bits(), Ordering::SeqCst);
-            on_progress(pct);
+                .map_err(|e| AppError::other(format!("failed to create model file: {e}")))?;
+            let mut hasher = Sha256::new();
+            let mut written = 0u64;
+            while let Some(chunk) = response.chunk().await? {
+                hasher.update(&chunk);
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| AppError::other(format!("model write failed: {e}")))?;
+                written += chunk.len() as u64;
+                let pct = ((already + written) as f32 / total as f32 * 100.0).clamp(0.0, 100.0);
+                self.download_pct.store(pct.to_bits(), Ordering::SeqCst);
+                on_progress(pct);
+            }
+            file.flush()
+                .await
+                .map_err(|e| AppError::other(format!("model flush failed: {e}")))?;
+            drop(file);
+            let digest = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            if digest != expected_sha {
+                return Err(AppError::other(format!(
+                    "checksum mismatch for {file_name}"
+                )));
+            }
+            tokio::fs::rename(&part, &target)
+                .await
+                .map_err(|e| AppError::other(format!("failed to finalise model file: {e}")))?;
+            Ok(written)
         }
-        file.flush()
-            .await
-            .map_err(|e| AppError::other(format!("model flush failed: {e}")))?;
-        drop(file);
-        let digest = hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
-        if digest != expected_sha {
+        .await;
+        if result.is_err() {
             let _ = tokio::fs::remove_file(&part).await;
-            return Err(AppError::other(format!(
-                "checksum mismatch for {file_name}"
-            )));
         }
-        tokio::fs::rename(&part, &target)
-            .await
-            .map_err(|e| AppError::other(format!("failed to finalise model file: {e}")))?;
-        Ok(written)
+        result
     }
 
     pub fn delete_builtin(&self) -> AppResult<()> {
@@ -752,7 +788,16 @@ impl EmbeddingManager {
         let embedder = self
             .embedder(settings)
             .ok_or_else(|| AppError::code("embeddingModelNotReady"))?;
-        embedder.embed_batch(passages).await
+        match embedder.embed_batch(passages).await {
+            Ok(vectors) => {
+                self.set_error(None);
+                Ok(vectors)
+            }
+            Err(e) => {
+                self.set_error(Some(e.to_string()));
+                Err(e)
+            }
+        }
     }
 }
 
@@ -776,15 +821,20 @@ mod tests {
 
     #[test]
     fn content_hash_changes_when_body_changes() {
-        let first = content_hash_for_embedding("Title", "old body");
-        let second = content_hash_for_embedding("Title", "new body");
+        let first = content_hash_for_embedding("Title", "Feed", "old body");
+        let second = content_hash_for_embedding("Title", "Feed", "new body");
         assert_ne!(first, second);
-        assert_eq!(first, content_hash_for_embedding("Title", "old body"));
+        assert_eq!(first, content_hash_for_embedding("Title", "Feed", "old body"));
+        // A feed rename changes the passage input, so the hash must change too.
+        assert_ne!(
+            first,
+            content_hash_for_embedding("Title", "Renamed Feed", "old body")
+        );
         // Only the first 1200 chars are embedded, so later edits don't count.
         let prefix = "x".repeat(1200);
         assert_eq!(
-            content_hash_for_embedding("Title", &format!("{prefix}old")),
-            content_hash_for_embedding("Title", &format!("{prefix}new"))
+            content_hash_for_embedding("Title", "Feed", &format!("{prefix}old")),
+            content_hash_for_embedding("Title", "Feed", &format!("{prefix}new"))
         );
     }
 

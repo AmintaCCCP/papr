@@ -2042,38 +2042,49 @@ pub async fn search_articles_hybrid(
     }
     let want_lexical = mode != SearchMode::Semantic;
     let want_vector = mode != SearchMode::Exact;
-    let (settings, lexical, all_vecs) = {
+    let settings = {
         let conn = state.read().await;
-        let settings = EmbeddingSettings::from_conn(&conn);
-        let lexical = if want_lexical {
-            search::lexical_search_ranked(&conn, &query, limit * 2)?
-        } else {
-            Vec::new()
-        };
-        let all_vecs = if want_vector {
-            db::load_all_embeddings_for_model(&conn, &settings.model_id())?
-        } else {
-            Vec::new()
-        };
-        (settings, lexical, all_vecs)
+        EmbeddingSettings::from_conn(&conn)
     };
-    let mut vector_ranks = Vec::new();
-    if want_vector && !all_vecs.is_empty() {
-        if let Some(query_vec) = state.embeddings.embed_query(&settings, &query).await {
-            let min_similarity = if mode == SearchMode::Semantic {
-                search::SEMANTIC_VECTOR_MIN_SIMILARITY
-            } else {
-                search::HYBRID_VECTOR_MIN_SIMILARITY
-            };
-            vector_ranks =
-                search::vector_ranks_for_query(&query_vec, &all_vecs, limit * 2, min_similarity);
-        }
-    }
-    let mut candidate_ids: Vec<i64> = lexical.iter().map(|(id, _)| *id).collect();
-    candidate_ids.extend(vector_ranks.iter().map(|(id, ..)| *id));
+    // Do the (potentially slow) inference before taking the read snapshot, so
+    // the DB lock is never held across an await.
+    let query_vec = if want_vector {
+        state.embeddings.embed_query(&settings, &query).await
+    } else {
+        None
+    };
+    // One read transaction so candidate ids, cached vectors, and the hydrated
+    // summaries all come from the same snapshot: an id deleted and reused
+    // mid-search cannot pair a stale vector with a different article.
     let conn = state.read().await;
-    let exact = db::exact_title_article_ids(&conn, &query, &candidate_ids)?;
-    search::build_hits(&conn, &lexical, &vector_ranks, &exact, limit)
+    let tx = conn.unchecked_transaction()?;
+    let lexical = if want_lexical {
+        search::lexical_search_ranked(&tx, &query, limit * 2)?
+    } else {
+        Vec::new()
+    };
+    let min_similarity = if mode == SearchMode::Semantic {
+        search::SEMANTIC_VECTOR_MIN_SIMILARITY
+    } else {
+        search::HYBRID_VECTOR_MIN_SIMILARITY
+    };
+    let vector_ranks = match query_vec {
+        Some(query_vec) => {
+            let all_vecs = db::load_all_embeddings_for_model(&tx, &settings.model_id())?;
+            if all_vecs.is_empty() {
+                Vec::new()
+            } else {
+                search::vector_ranks_for_query(&query_vec, &all_vecs, limit * 2, min_similarity)
+            }
+        }
+        None => Vec::new(),
+    };
+    let exact = if want_lexical {
+        db::exact_title_article_ids(&tx, &query)?
+    } else {
+        HashSet::new()
+    };
+    search::build_hits(&tx, &lexical, &vector_ranks, &exact, want_lexical, limit)
 }
 
 #[tauri::command]

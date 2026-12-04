@@ -78,8 +78,12 @@ describe("RelatedArticles", () => {
   afterEach(cleanup);
 
   it("renders nothing when there are no related articles", async () => {
+    h.getRelatedArticles.mockResolvedValue([]);
     const { container } = renderStrip();
     await waitFor(() => expect(h.getRelatedArticles).toHaveBeenCalled());
+    // Let the resolved empty array settle; otherwise this asserts the initial
+    // "no data yet" state and would pass even without the length check.
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(container.firstChild).toBeNull();
   });
 

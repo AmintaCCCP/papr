@@ -757,7 +757,8 @@ export default function AiSettingsSection({
 
       <SemanticIndexSection onToast={onToast} />
 
-      {confirmClear && (        <ConfirmDialog
+      {confirmClear && (
+        <ConfirmDialog
           title={t("settings.ai.budgetClear")}
           message={t("settings.ai.budgetClearConfirm")}
           confirmLabel={t("settings.ai.budgetClear")}
@@ -917,6 +918,9 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
             <button
               type="button"
               className="s-btn"
+              // Without loaded status we cannot know the current pause state,
+              // so toggling would guess (and always "pause").
+              disabled={!data}
               onClick={() =>
                 run(() => api.embeddingSetPaused(!data?.paused))
               }
@@ -926,6 +930,7 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
             <button
               type="button"
               className="s-btn"
+              disabled={!data}
               onClick={() => run(api.embeddingRebuildIndex)}
             >
               {t("settings.ai.semanticRebuild")}

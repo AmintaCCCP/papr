@@ -459,8 +459,13 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 tokenize = 'trigram'
             );
 
+            -- Seed from the Porter index's body when present: for articles
+            -- with extracted full text that body IS the effective text, while
+            -- `articles.body_text` still holds only the feed summary.
             INSERT INTO articles_fts_trigram(rowid, title, body)
-            SELECT id, title, COALESCE(body_text, '') FROM articles;
+            SELECT a.id, a.title, COALESCE(f.body, a.body_text, '')
+            FROM articles a
+            LEFT JOIN articles_fts f ON f.rowid = a.id;
 
             CREATE TRIGGER articles_fts_trigram_ad AFTER DELETE ON articles BEGIN
                 DELETE FROM articles_fts_trigram WHERE rowid = old.id;
@@ -531,15 +536,18 @@ fn register_functions(conn: &Connection) -> AppResult<()> {
     // `content_hash` with a hash of the current title + body. Doing it in SQL
     // keeps the pending query O(rows in scope) instead of pulling every body
     // into Rust just to hash it.
+    // Three inputs, mirroring `build_passage_input`: title, feed title, body.
     conn.create_scalar_function(
         "papr_content_hash",
-        2,
+        3,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
         |ctx| {
             let title: Option<String> = ctx.get(0)?;
-            let body: Option<String> = ctx.get(1)?;
+            let feed_title: Option<String> = ctx.get(1)?;
+            let body: Option<String> = ctx.get(2)?;
             Ok(crate::embeddings::content_hash_for_embedding(
                 &title.unwrap_or_default(),
+                &feed_title.unwrap_or_default(),
                 &body.unwrap_or_default(),
             ))
         },
@@ -2439,6 +2447,12 @@ pub fn sync_article_fts(
 
 /// Insert or replace one article vector. Model ids are part of the key so
 /// switching engines never mixes dimensions.
+/// Store a freshly computed vector. The write is guarded: it only lands if the
+/// article still exists AND its current effective passage input hashes to
+/// `content_hash`. Between reading a batch and finishing inference the row can
+/// be deleted and its id reused by another article; the guard keeps a stale
+/// vector from attaching to the new owner. Mismatches are simply skipped and
+/// picked up by a later batch.
 pub fn upsert_article_embedding(
     conn: &Connection,
     article_id: i64,
@@ -2446,18 +2460,17 @@ pub fn upsert_article_embedding(
     dim: usize,
     content_hash: &str,
     vector_blob: &[u8],
-) -> AppResult<()> {
-    conn.execute(
-        "INSERT INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(article_id, model_id) DO UPDATE SET
-             dim = excluded.dim,
-             content_hash = excluded.content_hash,
-             vector = excluded.vector,
-             updated_at = datetime('now')",
+) -> AppResult<usize> {
+    Ok(conn.execute(
+        "INSERT OR REPLACE INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
+         SELECT a.id, ?2, ?3, ?4, ?5
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN articles_fts fts ON fts.rowid = a.id
+         WHERE a.id = ?1
+           AND papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text)) = ?4",
         params![article_id, model_id, dim as i64, content_hash, vector_blob],
-    )?;
-    Ok(())
+    )?)
 }
 
 /// All stored vectors for one model, decoded and ready for cosine scoring.
@@ -2491,15 +2504,19 @@ pub fn list_articles_needing_embedding(
     limit: i64,
 ) -> AppResult<Vec<(i64, String, String, String)>> {
     let cutoff = format!("-{} days", scope_days.max(0));
+    // The effective body is the one the FTS index holds: extracted full text
+    // where `set_extracted_html` replaced it, otherwise the feed summary. Both
+    // the pending check and the text handed to the model must use it.
     let mut stmt = conn.prepare(
-        "SELECT a.id, a.title, f.title, COALESCE(a.body_text, '')
+        "SELECT a.id, a.title, f.title, COALESCE(fts.body, a.body_text, '')
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN articles_fts fts ON fts.rowid = a.id
          LEFT JOIN article_embeddings e
                 ON e.article_id = a.id AND e.model_id = ?1
          WHERE (?2 <= 0 OR a.fetched_at >= datetime('now', ?3))
            AND (e.article_id IS NULL
-                OR e.content_hash <> papr_content_hash(a.title, a.body_text))
+                OR e.content_hash <> papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text)))
          ORDER BY a.fetched_at DESC, a.id DESC
          LIMIT ?4",
     )?;
@@ -2518,22 +2535,23 @@ pub fn embedding_counts(
     scope_days: i64,
 ) -> AppResult<(i64, i64)> {
     let cutoff = format!("-{} days", scope_days.max(0));
-    // Count only in-scope vectors: old rows outside the window would otherwise
-    // push the UI's "indexed / eligible" counter past 100%.
-    let indexed: i64 = conn.query_row(
-        "SELECT COUNT(*)
-         FROM article_embeddings e
-         JOIN articles a ON a.id = e.article_id
-         WHERE e.model_id = ?1
-           AND (?2 <= 0 OR a.fetched_at >= datetime('now', ?3))",
+    // Both counts run in one statement, so they share a snapshot and the same
+    // `datetime('now')` evaluation; otherwise an insert between the two queries
+    // could make "indexed" exceed "eligible" for a frame.
+    let (indexed, total) = conn.query_row(
+        "WITH scope AS (SELECT ?2 AS days, datetime('now', ?3) AS cutoff)
+         SELECT
+           (SELECT COUNT(*)
+              FROM article_embeddings e
+              JOIN articles a ON a.id = e.article_id
+             WHERE e.model_id = ?1
+               AND (scope.days <= 0 OR a.fetched_at >= scope.cutoff)),
+           (SELECT COUNT(*)
+              FROM articles a
+             WHERE scope.days <= 0 OR a.fetched_at >= scope.cutoff)
+         FROM scope",
         params![model_id, scope_days, cutoff],
-        |r| r.get(0),
-    )?;
-    let total: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM articles
-         WHERE ?1 <= 0 OR fetched_at >= datetime('now', ?2)",
-        params![scope_days, cutoff],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     Ok((indexed, total))
 }
@@ -2630,29 +2648,25 @@ pub fn article_summaries_by_ids(
 
 /// Candidates whose title exactly equals the query (case-insensitive), used
 /// to give an exact title match a deterministic boost in RRF.
+/// Articles whose title equals the query exactly. This is looked up over the
+/// whole library, not just the already-ranked candidates: an exact-title match
+/// must enter fusion even when neither the lexical nor the vector leg returned
+/// it (e.g. the FTS query missed it or the similarity gate excluded it).
 pub fn exact_title_article_ids(
     conn: &Connection,
     query: &str,
-    ids: &[i64],
 ) -> AppResult<std::collections::HashSet<i64>> {
     let needle = query.trim().to_lowercase();
-    if needle.is_empty() || ids.is_empty() {
+    if needle.is_empty() {
         return Ok(std::collections::HashSet::new());
     }
-    let mut out = std::collections::HashSet::new();
-    let mut stmt = conn.prepare("SELECT unicode_lower(title) FROM articles WHERE id = ?1")?;
-    for &id in ids {
-        if let Some(title) = stmt
-            .query_row(params![id], |r| r.get::<_, Option<String>>(0))
-            .optional()?
-            .flatten()
-        {
-            if title.trim() == needle {
-                out.insert(id);
-            }
-        }
-    }
-    Ok(out)
+    let mut stmt = conn.prepare(
+        "SELECT id FROM articles WHERE unicode_lower(trim(title)) = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![needle], |r| r.get::<_, i64>(0))?
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    Ok(rows)
 }
 
 pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
@@ -9864,28 +9878,72 @@ mod tests {
         )
         .unwrap();
         let feed_id = conn.last_insert_rowid();
-        for (title, body) in [("端侧推理实践", "手机上的模型部署"), ("Redis queues", "production")]
-        {
+        // v27 wrote the effective body (feed summary or extracted full text)
+        // into the Porter index only; `body_text` kept the feed summary.
+        for (title, body, fts_body) in [
+            (
+                "端侧推理实践",
+                "手机上的模型部署",
+                "手机上的模型部署 量子计算",
+            ),
+            ("Redis queues", "production", "production"),
+        ] {
             conn.execute(
                 "INSERT INTO articles(feed_id, guid, title, body_text, content_html)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![feed_id, title, title, body, format!("<p>{body}</p>")],
             )
             .unwrap();
+            let id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO articles_fts(rowid, title, body) VALUES (?1, ?2, ?3)",
+                params![id, title, fts_body],
+            )
+            .unwrap();
         }
 
         MIGRATIONS.to_latest(&mut conn).unwrap();
+        register_functions(&conn).unwrap();
         let backfilled: i64 = conn
             .query_row("SELECT COUNT(*) FROM articles_fts_trigram", [], |r| r.get(0))
             .unwrap();
         assert_eq!(backfilled, 2);
+        // The trigram index must carry the effective (extracted) body, not the
+        // stale feed summary — "量子计算" exists only in the Porter body.
+        let extracted: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles_fts_trigram WHERE articles_fts_trigram MATCH '\"量子计算\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(extracted, 1);
 
         // The v28 delete trigger must clear both FTS tables and the vector row.
         let id: i64 = conn
             .query_row("SELECT id FROM articles LIMIT 1", [], |r| r.get(0))
             .unwrap();
-        upsert_article_embedding(&conn, id, "m", 2, "h", &[0, 0, 128, 63, 0, 0, 0, 0])
+        let (title, feed_title, effective_body): (String, String, String) = conn
+            .query_row(
+                "SELECT a.title, f.title, COALESCE(fts.body, a.body_text, '')
+                 FROM articles a JOIN feeds f ON f.id = a.feed_id
+                 LEFT JOIN articles_fts fts ON fts.rowid = a.id WHERE a.id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .unwrap();
+        let hash =
+            crate::embeddings::content_hash_for_embedding(&title, &feed_title, &effective_body);
+        upsert_article_embedding(&conn, id, "m", 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0])
+            .unwrap();
+        let seeded: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM article_embeddings WHERE article_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(seeded, 1);
         conn.execute("DELETE FROM articles WHERE id = ?1", params![id])
             .unwrap();
         let fts: i64 = conn
@@ -9937,23 +9995,21 @@ mod tests {
                 .len(),
             1
         );
-        let hash = crate::embeddings::content_hash_for_embedding("Title", "short body");
+        let hash = crate::embeddings::content_hash_for_embedding("Title", "Feed", "short body");
         upsert_article_embedding(&conn, id, model, 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0])
             .unwrap();
         assert!(list_articles_needing_embedding(&conn, model, 0, 10)
             .unwrap()
             .is_empty());
 
-        // Full-text extraction rewrites the body → re-embed.
-        conn.execute(
-            "UPDATE articles SET body_text = 'a much longer extracted body' WHERE id = ?1",
-            params![id],
-        )
-        .unwrap();
-        sync_article_fts(&conn, id, "Title", "a much longer extracted body").unwrap();
+        // Full-text extraction rewrites the effective body (Porter index only,
+        // leaving `body_text` alone) → the article must be re-embedded, and the
+        // pending row must hand the model the extracted text.
+        set_extracted_html(&conn, id, "<p>a much longer extracted body</p>", None).unwrap();
         let pending = list_articles_needing_embedding(&conn, model, 0, 10).unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].0, id);
+        assert_eq!(pending[0].3, "a much longer extracted body");
     }
 
     #[test]
@@ -9978,7 +10034,9 @@ mod tests {
             )
             .unwrap();
             let id = conn.last_insert_rowid();
-            upsert_article_embedding(&conn, id, "m", 2, "h", &[0, 0, 128, 63, 0, 0, 0, 0])
+            sync_article_fts(&conn, id, "T", "body").unwrap();
+            let hash = crate::embeddings::content_hash_for_embedding("T", "Feed", "body");
+            upsert_article_embedding(&conn, id, "m", 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0])
                 .unwrap();
         }
         // The old vector is outside the 90-day window, so it must not inflate

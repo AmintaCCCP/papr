@@ -155,20 +155,31 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
         Ok(vectors) => vectors,
         Err(e) => {
             log::warn!("embedding batch failed: {e}");
+            // Push the recorded `last_error` to the settings card so a failing
+            // engine is visible without waiting for another refresh trigger.
+            let (indexed, total) = {
+                let conn = state.read().await;
+                db::embedding_counts(&conn, &model_id, settings.scope_days).unwrap_or((0, 0))
+            };
+            let status = state.embeddings.status(&settings, indexed, total);
+            let _ = app.emit("embedding:index-progress", status);
             return 0;
         }
     };
     let mut written = 0usize;
     {
         let conn = state.db.lock().await;
-        for ((id, title, _, body), vector) in batch.iter().zip(vectors) {
+        for ((id, title, feed_title, body), vector) in batch.iter().zip(vectors) {
             if vector.is_empty() {
                 continue;
             }
-            let hash = embeddings::content_hash_for_embedding(title, body);
+            let hash = embeddings::content_hash_for_embedding(title, feed_title, body);
             let blob = embeddings::encode_f32_le(&vector);
+            // Rows are 0 when the guard skipped a stale row (article deleted or
+            // changed during inference); only count real writes.
             if db::upsert_article_embedding(&conn, *id, &model_id, vector.len(), &hash, &blob)
-                .is_ok()
+                .unwrap_or(0)
+                > 0
             {
                 written += 1;
             }

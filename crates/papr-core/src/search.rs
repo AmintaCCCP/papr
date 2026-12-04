@@ -92,11 +92,56 @@ fn trigram_query(input: &str) -> String {
     }
 }
 
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
+/// Bounded substring scan requiring every term. Used when FTS tokenizers cannot
+/// serve the query (1–2 character terms, or a mixed CJK query where a short
+/// term would make the whole trigram `MATCH` empty). It reads the Porter index,
+/// which holds the effective body (extracted full text where present), and is
+/// available on every schema version.
+fn like_terms_ranked(conn: &Connection, terms: &[&str], limit: i64) -> AppResult<Vec<i64>> {
+    let mut sql = String::from(
+        "SELECT fts.rowid
+         FROM articles_fts fts
+         JOIN articles a ON a.id = fts.rowid
+         WHERE ",
+    );
+    for (index, _) in terms.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(" AND ");
+        }
+        let p = index + 1;
+        sql.push_str(&format!(
+            "(fts.title LIKE ?{p} ESCAPE '\\' OR fts.body LIKE ?{p} ESCAPE '\\')"
+        ));
+    }
+    sql.push_str(&format!(
+        " ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC LIMIT ?{}",
+        terms.len() + 1
+    ));
+    let mut values: Vec<rusqlite::types::Value> = terms
+        .iter()
+        .map(|term| rusqlite::types::Value::Text(format!("%{}%", escape_like(term))))
+        .collect();
+    values.push(rusqlite::types::Value::Integer(limit));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(values), |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Lexical search over both indexes, ranked 1-based.
 ///
-/// * 1–2 character queries fall back to a bounded `LIKE` scan: FTS5's trigram
-///   tokenizer cannot match a string shorter than three characters.
-/// * CJK queries use `articles_fts_trigram` (substring semantics).
+/// * Queries with any term shorter than three characters use a bounded `LIKE`
+///   scan (AND across terms): FTS5's trigram tokenizer cannot match a shorter
+///   string, and a mixed query like `芯片 AI` would otherwise match nothing.
+/// * CJK queries made only of ≥3-character terms use `articles_fts_trigram`
+///   (substring semantics).
 /// * Everything else uses the existing Porter `articles_fts` (stemming).
 pub fn lexical_search_ranked(
     conn: &Connection,
@@ -108,27 +153,24 @@ pub fn lexical_search_ranked(
         return Ok(Vec::new());
     }
     let limit = limit as i64;
-    let ids: Vec<i64> = if trimmed.chars().count() < 3 {
-        let escaped = trimmed
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
-        let mut stmt = conn.prepare(
-            "SELECT a.id
-             FROM articles a
-             WHERE a.title LIKE ?1 ESCAPE '\\'
-                OR COALESCE(a.body_text, '') LIKE ?1 ESCAPE '\\'
-             ORDER BY (CASE WHEN a.title LIKE ?1 ESCAPE '\\' THEN 0 ELSE 1 END),
-                      datetime(COALESCE(a.published_at, a.fetched_at)) DESC,
-                      a.id DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![pattern, limit], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    } else if contains_cjk(trimmed) {
+    let terms: Vec<&str> = trimmed.split_whitespace().filter(|t| !t.is_empty()).collect();
+    let has_short_term = terms.iter().any(|t| t.chars().count() < 3);
+    // A read-only handle may point at a pre-v28 database (the CLI opens the
+    // reader without migrating). Without the trigram table, CJK falls back to
+    // the Porter index's substring scan rather than erroring.
+    let has_trigram = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'articles_fts_trigram')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n != 0)
+        .unwrap_or(false);
+    let ids: Vec<i64> = if terms.is_empty() {
+        Vec::new()
+    } else if has_short_term {
+        like_terms_ranked(conn, &terms, limit)?
+    } else if contains_cjk(trimmed) && has_trigram {
         let mut stmt = conn.prepare(
             "SELECT fts.rowid
              FROM articles_fts_trigram fts
@@ -140,6 +182,8 @@ pub fn lexical_search_ranked(
             .query_map(params![trigram_query(trimmed), limit], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
         rows
+    } else if contains_cjk(trimmed) {
+        like_terms_ranked(conn, &terms, limit)?
     } else {
         let mut stmt = conn.prepare(
             "SELECT fts.rowid
@@ -206,6 +250,7 @@ pub fn rrf_fuse(
     lexical_ranks: &[(i64, usize)],
     vector_ranks: &[(i64, usize, f32)],
     exact_title_ids: &HashSet<i64>,
+    lexical_active: bool,
     limit: usize,
 ) -> Vec<(i64, String, Option<u8>, f64)> {
     #[derive(Default)]
@@ -228,7 +273,12 @@ pub fn rrf_fuse(
     for &id in exact_title_ids {
         let entry = fused.entry(id).or_default();
         entry.score += EXACT_TITLE_BOOST;
-        entry.lexical = true;
+        // The boost is a tie-breaker, not evidence of a lexical match: in
+        // pure-semantic mode no lexical query ran, so a boosted row must stay
+        // labelled `semantic` rather than `both`.
+        if lexical_active {
+            entry.lexical = true;
+        }
     }
 
     let mut ranked: Vec<(i64, String, Option<u8>, f64)> = fused
@@ -258,9 +308,16 @@ pub fn build_hits(
     lexical_ranks: &[(i64, usize)],
     vector_ranks: &[(i64, usize, f32)],
     exact_title_ids: &HashSet<i64>,
+    lexical_active: bool,
     limit: usize,
 ) -> AppResult<Vec<HybridSearchHit>> {
-    let fused = rrf_fuse(lexical_ranks, vector_ranks, exact_title_ids, limit);
+    let fused = rrf_fuse(
+        lexical_ranks,
+        vector_ranks,
+        exact_title_ids,
+        lexical_active,
+        limit,
+    );
     let ids: Vec<i64> = fused.iter().map(|(id, ..)| *id).collect();
     let mut summaries: HashMap<i64, ArticleSummary> = db::article_summaries_by_ids(conn, &ids)?
         .into_iter()
@@ -440,6 +497,31 @@ mod tests {
         id
     }
 
+    /// Store a test vector with the content hash the guarded upsert expects.
+    fn seed_vector(conn: &Connection, id: i64, model: &str, vec: &[f32]) {
+        let (title, feed_title, body): (String, String, String) = conn
+            .query_row(
+                "SELECT a.title, f.title, COALESCE(fts.body, a.body_text, '')
+                 FROM articles a
+                 JOIN feeds f ON f.id = a.feed_id
+                 LEFT JOIN articles_fts fts ON fts.rowid = a.id
+                 WHERE a.id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let hash = crate::embeddings::content_hash_for_embedding(&title, &feed_title, &body);
+        db::upsert_article_embedding(
+            conn,
+            id,
+            model,
+            vec.len(),
+            &hash,
+            &crate::embeddings::encode_f32_le(vec),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn cjk_search_trigram_and_short_query_fallback() {
         let tmp = TempDb::new("cjk");
@@ -458,13 +540,26 @@ mod tests {
             "Replacing Redis queues",
             "production queues with SQLite",
         );
+        add_article(&conn, feed, "芯片 AI 的未来", "on-device AI");
 
         // 4-char Chinese query → trigram.
         let hits = lexical_search_ranked(&conn, "端侧推理", 10).unwrap();
         assert_eq!(hits.len(), 1);
         // 2-char Chinese query → LIKE fallback.
         let hits = lexical_search_ranked(&conn, "芯片", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        // Mixed CJK/ASCII where each term is < 3 chars: trigram MATCH would
+        // return nothing, so the per-term LIKE path must require both.
+        let hits = lexical_search_ranked(&conn, "芯片 AI", 10).unwrap();
         assert_eq!(hits.len(), 1);
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM articles WHERE id = ?1",
+                params![hits[0].0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(title, "芯片 AI 的未来");
         // English stemming → porter FTS.
         let hits = lexical_search_ranked(&conn, "queue", 10).unwrap();
         assert_eq!(hits.len(), 1);
@@ -475,7 +570,7 @@ mod tests {
         let lexical = vec![(1, 1), (2, 2)];
         let vector = vec![(3, 1, 0.9), (2, 2, 0.8)];
         let exact = HashSet::from([2]);
-        let fused = rrf_fuse(&lexical, &vector, &exact, 10);
+        let fused = rrf_fuse(&lexical, &vector, &exact, true, 10);
         assert_eq!(fused[0].0, 2, "dual hit + exact title ranks first");
         assert_eq!(fused[0].1, "both");
         assert_eq!(fused[0].2, Some(80));
@@ -488,6 +583,13 @@ mod tests {
         assert!((fused[0].3 - dual_expected).abs() < 1e-9);
         assert!((semantic_only.3 - 0.45 / 61.0).abs() < 1e-9);
         assert!((lexical_only.3 - 0.55 / 61.0).abs() < 1e-9);
+
+        // Pure semantic mode: the exact-title boost still applies, but it must
+        // not relabel a semantic hit as `both` (no lexical query ran).
+        let semantic_exact = HashSet::from([3]);
+        let fused = rrf_fuse(&[], &vector, &semantic_exact, false, 10);
+        let boosted = fused.iter().find(|row| row.0 == 3).unwrap();
+        assert_eq!(boosted.1, "semantic");
     }
 
     #[test]
@@ -536,55 +638,13 @@ mod tests {
         let weak = add_article(&conn, feed_c, "weak", "weak body");
 
         let model = "test-model";
-        let target_vec = vec![1.0f32, 0.0];
-        db::upsert_article_embedding(
-            &conn,
-            target,
-            model,
-            2,
-            "h",
-            &crate::embeddings::encode_f32_le(&target_vec),
-        )
-        .unwrap();
+        seed_vector(&conn, target, model, &[1.0f32, 0.0]);
         for (index, id) in articles.iter().enumerate() {
-            let vec = vec![0.99f32, (index as f32) * 0.001];
-            db::upsert_article_embedding(
-                &conn,
-                *id,
-                model,
-                2,
-                "h",
-                &crate::embeddings::encode_f32_le(&vec),
-            )
-            .unwrap();
+            seed_vector(&conn, *id, model, &[0.99f32, (index as f32) * 0.001]);
         }
-        db::upsert_article_embedding(
-            &conn,
-            other_feed,
-            model,
-            2,
-            "h",
-            &crate::embeddings::encode_f32_le(&[0.95f32, 0.0]),
-        )
-        .unwrap();
-        db::upsert_article_embedding(
-            &conn,
-            dedup_sibling,
-            model,
-            2,
-            "h",
-            &crate::embeddings::encode_f32_le(&[1.0f32, 0.0]),
-        )
-        .unwrap();
-        db::upsert_article_embedding(
-            &conn,
-            weak,
-            model,
-            2,
-            "h",
-            &crate::embeddings::encode_f32_le(&[0.1f32, 0.0]),
-        )
-        .unwrap();
+        seed_vector(&conn, other_feed, model, &[0.95f32, 0.0]);
+        seed_vector(&conn, dedup_sibling, model, &[1.0f32, 0.0]);
+        seed_vector(&conn, weak, model, &[0.1f32, 0.0]);
 
         conn.execute(
             "INSERT INTO dedup_merges(merged_article_id, cluster_title) VALUES (?1, 'cluster')",

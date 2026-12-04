@@ -17,7 +17,7 @@ use papr_core::ingestion::{fetch, parse, refresh};
 use papr_core::models::{ArticleQuery, RuleCondition, RuleRewrite};
 use papr_core::search::{self, SearchMode};
 use papr_core::sync;
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -979,38 +979,51 @@ async fn cmd_search(
     let limit = clamp_limit(limit) as usize;
     let conn = open_ro(path)?;
     let settings = EmbeddingSettings::from_conn(&conn);
-    let lexical = if mode != SearchMode::Semantic {
-        search::lexical_search_ranked(&conn, query, limit * 2).map_err(db_err)?
-    } else {
-        Vec::new()
-    };
-    let all_vecs = if mode != SearchMode::Exact {
-        db::load_all_embeddings_for_model(&conn, &settings.model_id()).map_err(db_err)?
-    } else {
-        Vec::new()
-    };
-    let mut vector_ranks = Vec::new();
-    if mode != SearchMode::Exact && !all_vecs.is_empty() {
+    // A reader opened before the app upgraded is still schema v27: skip the
+    // vector leg rather than querying a missing table. Lexical search falls
+    // back to the Porter index inside `lexical_search_ranked`.
+    let want_vector = mode != SearchMode::Exact && table_exists(&conn, "article_embeddings");
+    let query_vec = if want_vector {
         let manager = EmbeddingManager::new(models_dir(), http_client()?);
-        if let Some(query_vec) = manager.embed_query(&settings, query).await {
+        manager.embed_query(&settings, query).await
+    } else {
+        None
+    };
+    // Snapshot: candidate ids and hydrated summaries must describe the same
+    // rows even if another process writes mid-search.
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| AxiError::runtime(format!("db: {e}")))?;
+    let lexical = if mode != SearchMode::Semantic {
+        search::lexical_search_ranked(&tx, query, limit * 2).map_err(db_err)?
+    } else {
+        Vec::new()
+    };
+    let vector_ranks = match query_vec {
+        Some(query_vec) => {
+            let all_vecs =
+                db::load_all_embeddings_for_model(&tx, &settings.model_id()).map_err(db_err)?;
             let min_similarity = if mode == SearchMode::Semantic {
                 search::SEMANTIC_VECTOR_MIN_SIMILARITY
             } else {
                 search::HYBRID_VECTOR_MIN_SIMILARITY
             };
-            vector_ranks = search::vector_ranks_for_query(
-                &query_vec,
-                &all_vecs,
-                limit * 2,
-                min_similarity,
-            );
+            if all_vecs.is_empty() {
+                Vec::new()
+            } else {
+                search::vector_ranks_for_query(&query_vec, &all_vecs, limit * 2, min_similarity)
+            }
         }
-    }
-    let mut candidate_ids: Vec<i64> = lexical.iter().map(|(id, _)| *id).collect();
-    candidate_ids.extend(vector_ranks.iter().map(|(id, ..)| *id));
-    let exact =
-        db::exact_title_article_ids(&conn, query, &candidate_ids).map_err(db_err)?;
-    let hits = search::build_hits(&conn, &lexical, &vector_ranks, &exact, limit).map_err(db_err)?;
+        None => Vec::new(),
+    };
+    let exact = if mode != SearchMode::Semantic {
+        db::exact_title_article_ids(&tx, query).map_err(db_err)?
+    } else {
+        std::collections::HashSet::new()
+    };
+    let lexical_active = mode != SearchMode::Semantic;
+    let hits = search::build_hits(&tx, &lexical, &vector_ranks, &exact, lexical_active, limit)
+        .map_err(db_err)?;
     if json {
         return serde_json::to_string_pretty(&hits)
             .map(|s| format!("{s}\n"))
@@ -1055,7 +1068,8 @@ fn cmd_related(path: &Path, id: i64, limit: i64, json: bool) -> Result<String, A
     let conn = open_ro(path)?;
     let settings = EmbeddingSettings::from_conn(&conn);
     let limit = clamp_limit(limit) as usize;
-    let related = if settings.engine == "disabled" {
+    // Old (pre-v28) or disabled index: there are no stored vectors to compare.
+    let related = if settings.engine == "disabled" || !table_exists(&conn, "article_embeddings") {
         Vec::new()
     } else {
         search::related_articles(&conn, &settings.model_id(), id, limit).map_err(db_err)?
@@ -1094,8 +1108,17 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
         IndexCmd::Status => {
             let conn = open_ro(path)?;
             let settings = EmbeddingSettings::from_conn(&conn);
-            let (indexed, total) = db::embedding_counts(&conn, &settings.model_id(), settings.scope_days)
-                .map_err(db_err)?;
+            // An old (pre-v28) reader has no vector table yet; report zero
+            // indexed instead of failing the command.
+            let (indexed, total) = if table_exists(&conn, "article_embeddings") {
+                db::embedding_counts(&conn, &settings.model_id(), settings.scope_days)
+                    .map_err(db_err)?
+            } else {
+                let total = conn
+                    .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
+                    .map_err(|e| AxiError::runtime(format!("db: {e}")))?;
+                (0, total)
+            };
             let ready = match settings.engine.as_str() {
                 "builtin" => embeddings::builtin_model_files_ready(&models_dir()),
                 "ollama" => true,
@@ -1121,11 +1144,13 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
                     "semantic index is disabled in Settings → AI",
                 ));
             }
-            db::delete_embeddings_for_model(&conn, &settings.model_id()).map_err(db_err)?;
+            // Resolve the embedder BEFORE clearing the index: if the model is
+            // missing we must not destroy vectors that still power `related`.
             let manager = EmbeddingManager::new(models_dir(), http_client()?);
-            manager
-                .embedder(&settings)
-                .ok_or_else(|| AxiError::runtime("embedding model is not ready (download it in Settings → AI)"))?;
+            manager.embedder(&settings).ok_or_else(|| {
+                AxiError::runtime("embedding model is not ready (download it in Settings → AI)")
+            })?;
+            db::delete_embeddings_for_model(&conn, &settings.model_id()).map_err(db_err)?;
             let mut indexed = 0usize;
             loop {
                 let batch = db::list_articles_needing_embedding(
@@ -1153,9 +1178,10 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
                     .embed_passages(&settings, &passages)
                     .await
                     .map_err(db_err)?;
-                for ((id, title, _, body), vector) in batch.iter().zip(vectors) {
-                    let hash = embeddings::content_hash_for_embedding(title, body);
-                    db::upsert_article_embedding(
+                let mut wrote = 0usize;
+                for ((id, title, feed_title, body), vector) in batch.iter().zip(vectors) {
+                    let hash = embeddings::content_hash_for_embedding(title, feed_title, body);
+                    wrote += db::upsert_article_embedding(
                         &conn,
                         *id,
                         &settings.model_id(),
@@ -1164,7 +1190,12 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
                         &embeddings::encode_f32_le(&vector),
                     )
                     .map_err(db_err)?;
-                    indexed += 1;
+                }
+                indexed += wrote;
+                // No row landed (all were changed/deleted during inference);
+                // stop instead of re-fetching the same stale batch forever.
+                if wrote == 0 {
+                    break;
                 }
             }
             let mut d = Doc::new();
@@ -2562,6 +2593,18 @@ fn open_ro(path: &Path) -> Result<Connection, AxiError> {
 fn open_rw(path: &Path) -> Result<Connection, AxiError> {
     ensure_db(path)?;
     db::open(path).map_err(db_err)
+}
+
+/// Whether a schema-v28 table exists. `open_ro` never migrates, so a reader may
+/// be pointed at a database written by an older release.
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n != 0)
+    .unwrap_or(false)
 }
 
 fn ensure_db(path: &Path) -> Result<(), AxiError> {
