@@ -1434,6 +1434,16 @@ pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<(
     // lock, so the few tag upserts ride along rather than spawning a task.
     if starred {
         bump_article_tags(&conn, id, 0.9);
+        // Other unread articles sharing these tags may now deserve a higher
+        // score. Recompute with zero LLM calls; a failure here must not undo
+        // the star, so it is logged rather than propagated.
+        if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
+            log::warn!("triage recompute after star failed: {e}");
+        }
+    }
+    drop(conn);
+    if starred {
+        let _ = app.emit("triage-updated", ());
     }
     Ok(())
 }
@@ -5719,6 +5729,7 @@ pub async fn remove_newsletter_source(state: State<'_, AppState>, feed_id: i64) 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn create_highlight(
+    app: AppHandle,
     state: State<'_, AppState>,
     article_id: i64,
     quote: String,
@@ -5746,6 +5757,13 @@ pub async fn create_highlight(
     )?;
     // Highlighting is a deep-reading signal on the article's extracted tags.
     bump_article_tags(&conn, article_id, 0.6);
+    // Re-score other unread articles sharing those tags, then refresh the list.
+    // A recompute failure must not lose the highlight, so log it.
+    if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
+        log::warn!("triage recompute after highlight failed: {e}");
+    }
+    drop(conn);
+    let _ = app.emit("triage-updated", ());
     Ok(id)
 }
 
