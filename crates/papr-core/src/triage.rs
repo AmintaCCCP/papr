@@ -40,15 +40,17 @@ pub struct TriageBatchStats {
     pub failed: usize,
 }
 
-/// Strip a leading `#`, trim, drop control characters and cap at 24 chars.
-/// Returns `(normalized_lowercase, display)`; `None` for an empty tag.
+/// Strip control characters first, then a leading `#`, trim, and cap at 24
+/// chars. Stripping control chars before the prefix matters: otherwise
+/// `"\u{0}#Rust"` keeps the `#` and normalizes to `#rust`, a different key
+/// from `Rust`. Returns `(normalized_lowercase, display)`; `None` when empty.
 pub fn normalize_tag(raw: &str) -> Option<(String, String)> {
-    let cleaned: String = raw
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = stripped
         .trim()
         .trim_start_matches('#')
         .trim()
         .chars()
-        .filter(|c| !c.is_control())
         .take(24)
         .collect();
     if cleaned.is_empty() {
@@ -153,11 +155,23 @@ pub fn resolve_triage_status(
 /// Read the user's thresholds (settings override the defaults), enforcing
 /// `low <= high - 1.0` so the bands can never overlap or invert.
 pub fn triage_thresholds(conn: &rusqlite::Connection) -> (f64, f64) {
-    let high = db::setting_parsed(conn, "triage_high_threshold", DEFAULT_HIGH_THRESHOLD)
-        .clamp(6.0, 9.0);
-    let low = db::setting_parsed(conn, "triage_low_threshold", DEFAULT_LOW_THRESHOLD)
-        .clamp(2.0, 5.5)
-        .min(high - 1.0);
+    // A NaN/Inf setting survives `clamp` and would make every comparison false,
+    // so a non-finite override falls back to the default before clamping.
+    let raw_high = db::setting_parsed(conn, "triage_high_threshold", DEFAULT_HIGH_THRESHOLD);
+    let raw_low = db::setting_parsed(conn, "triage_low_threshold", DEFAULT_LOW_THRESHOLD);
+    let high = if raw_high.is_finite() {
+        raw_high
+    } else {
+        DEFAULT_HIGH_THRESHOLD
+    }
+    .clamp(6.0, 9.0);
+    let low = if raw_low.is_finite() {
+        raw_low
+    } else {
+        DEFAULT_LOW_THRESHOLD
+    }
+    .clamp(2.0, 5.5)
+    .min(high - 1.0);
     (high, low)
 }
 
@@ -192,7 +206,53 @@ pub fn build_triage_messages(items: &[TriageArticleInput]) -> (String, String) {
     (system, payload.to_string())
 }
 
-/// Extract the first `[...]` JSON array and keep only well-formed items whose
+/// Find and parse the first complete top-level JSON array in `raw`. Bracket
+/// characters inside strings are ignored, and trailing prose such as `[done]`
+/// after the array is not pulled into the slice.
+fn parse_json_array(raw: &str) -> Option<Vec<serde_json::Value>> {
+    let mut search_from = 0;
+    while let Some(rel) = raw[search_from..].find('[') {
+        let start = search_from + rel;
+        let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+        let mut end = None;
+        for (off, ch) in raw[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(start + off + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = end {
+            if let Ok(serde_json::Value::Array(items)) =
+                serde_json::from_str::<serde_json::Value>(&raw[start..end])
+            {
+                return Some(items);
+            }
+        }
+        // Not a valid array (prose bracket, etc.) — try the next `[`.
+        search_from = start + 1;
+    }
+    None
+}
+
+/// Parse the first complete JSON array and keep only well-formed items whose
 /// id was actually in the input. Missing or malformed ids never appear in the
 /// map — the caller records them as `failed` (Fail-Open), so they stay visible.
 pub fn parse_triage_llm_json(
@@ -200,18 +260,7 @@ pub fn parse_triage_llm_json(
     expected_ids: &HashSet<i64>,
 ) -> HashMap<i64, ParsedTriageItem> {
     let mut out = HashMap::new();
-    let Some(start) = raw.find('[') else {
-        return out;
-    };
-    let Some(end) = raw.rfind(']') else {
-        return out;
-    };
-    if end <= start {
-        return out;
-    }
-    let slice = &raw[start..=end];
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(slice)
-    else {
+    let Some(items) = parse_json_array(raw) else {
         return out;
     };
     for item in items {
@@ -227,11 +276,14 @@ pub fn parse_triage_llm_json(
             .map(|v| round1(v.clamp(0.0, 10.0)));
         let Some(base_score) = score else { continue };
         let mut tags: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         if let Some(arr) = item.get("tags").and_then(|v| v.as_array()) {
             for raw_tag in arr {
                 if let Some(s) = raw_tag.as_str() {
-                    if let Some((_, display)) = normalize_tag(s) {
-                        if !tags.iter().any(|t| t.to_lowercase() == display.to_lowercase()) {
+                    // Dedupe by the normalized key, so `#Rust` and `Rust`
+                    // (or control-prefixed variants) count once.
+                    if let Some((norm, display)) = normalize_tag(s) {
+                        if seen.insert(norm) {
                             tags.push(display);
                         }
                     }
@@ -245,11 +297,16 @@ pub fn parse_triage_llm_json(
             // Tags are required (1-4); a tagless item is malformed output.
             continue;
         }
-        let reason = item
+        // A missing / non-string / empty `why` is a malformed item: skip it so
+        // the article is recorded as `failed` rather than saved with no reason.
+        let Some(reason) = item
             .get("why")
             .and_then(|v| v.as_str())
             .map(sanitize_reason)
-            .unwrap_or_default();
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
         out.insert(
             id,
             ParsedTriageItem {
@@ -280,6 +337,20 @@ pub fn apply_triage_results(
             stats.failed += 1;
             continue;
         };
+        // The article may have been deleted (or its rowid reused) while the
+        // model request was in flight. Only write when the row is still the
+        // same article the prompt was built from.
+        let still_same: Option<i64> = conn
+            .query_row(
+                "SELECT title = ?2 FROM articles WHERE id = ?1",
+                rusqlite::params![article.id, article.title],
+                |r| r.get(0),
+            )
+            .ok();
+        if still_same != Some(1) {
+            stats.failed += 1;
+            continue;
+        }
         // The input row carries no feed id, so resolve it from the article.
         let feed_bonus = db::feed_star_bonus_for_article(conn, article.id).unwrap_or(0.0);
         let (interest_delta, final_score) =
@@ -289,10 +360,12 @@ pub fn apply_triage_results(
             .map(|m| m.user_rescued)
             .unwrap_or(false);
         let status = resolve_triage_status(final_score, rescued, high_th, low_th);
+        let mut seen: HashSet<String> = HashSet::new();
         let tags: Vec<(String, String)> = item
             .tags
             .iter()
             .filter_map(|t| normalize_tag(t))
+            .filter(|(norm, _)| seen.insert(norm.clone()))
             .collect();
         db::upsert_article_triage(
             conn,
@@ -329,9 +402,14 @@ pub fn recompute_unread_triage_scores(conn: &rusqlite::Connection) -> AppResult<
     let mut feed_bonus: HashMap<i64, f64> = HashMap::new();
     let mut updates: Vec<(i64, f64, f64, String)> = Vec::with_capacity(rows.len());
     for (article_id, base_score, tags, rescued, feed_id) in rows {
-        let bonus = *feed_bonus
-            .entry(feed_id)
-            .or_insert(db::feed_star_bonus(conn, feed_id)?);
+        // Only query the (potentially expensive) star-rate on a cache miss;
+        // `or_insert(expr)` would evaluate `expr` on every hit too.
+        let bonus = match feed_bonus.entry(feed_id) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                *e.insert(db::feed_star_bonus(conn, feed_id)?)
+            }
+        };
         let tags_display: Vec<String> = tags.into_iter().map(|(_, d)| d).collect();
         let (interest_delta, final_score) =
             compute_final_score(base_score, &tags_display, &signals, bonus, 0.0);
@@ -455,6 +533,30 @@ mod tests {
     }
 
     #[test]
+    fn triage_parse_handles_brackets_in_strings_and_trailing_prose() {
+        let expected: HashSet<i64> = [1].into_iter().collect();
+        // A `[done]` suffix and a `]` inside a tag must not corrupt the slice.
+        let raw = r#"prefix [done] [{"id":1,"base_score":6.0,"tags":["a]b"],"why":"ok"}] trailing [done]"#;
+        let parsed_map = parse_triage_llm_json(raw, &expected);
+        assert_eq!(parsed_map.get(&1).unwrap().base_score, 6.0);
+        assert_eq!(parsed_map.get(&1).unwrap().tags, vec!["a]b".to_string()]);
+
+        // A non-string `why` is a malformed item, not an empty-reason success.
+        let raw = r#"[{"id":1,"base_score":6.0,"tags":["a"],"why":5}]"#;
+        assert!(!parse_triage_llm_json(raw, &expected).contains_key(&1));
+    }
+
+    #[test]
+    fn triage_non_finite_threshold_falls_back_to_default() {
+        let conn = test_conn();
+        db::set_setting(&conn, "triage_high_threshold", "NaN").unwrap();
+        db::set_setting(&conn, "triage_low_threshold", "inf").unwrap();
+        let (high, low) = triage_thresholds(&conn);
+        assert_eq!(high, DEFAULT_HIGH_THRESHOLD);
+        assert!(low <= high - 1.0);
+    }
+
+    #[test]
     fn triage_rescue_updates_status_boosts_signals_and_recomputes_unread() {
         let conn = test_conn();
         let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
@@ -552,6 +654,11 @@ mod tests {
             Some(("sqlite".to_string(), "SQLite".to_string()))
         );
         assert_eq!(normalize_tag("   "), None);
+        // A control char before the `#` must still normalize to the same key.
+        assert_eq!(
+            normalize_tag("\u{0}#Rust"),
+            Some(("rust".to_string(), "Rust".to_string()))
+        );
         assert_eq!(sanitize_reason("line1\nline2\tcontrol").contains('\n'), false);
         let long = "中".repeat(40);
         assert_eq!(sanitize_reason(&long).chars().count(), 25);

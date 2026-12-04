@@ -5886,31 +5886,44 @@ pub fn get_triage_counts(
         query,
         ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
     );
-    let count = |extra: &str| -> AppResult<i64> {
-        let (mut clauses, binds) = article_filter(query, unread_only);
-        if !extra.is_empty() {
-            clauses.push(extra.to_string());
-        }
-        let sql = format!(
-            "SELECT COUNT(*) FROM articles a
-             JOIN feeds f ON f.id = a.feed_id
-             LEFT JOIN article_triage t ON t.article_id = a.id
-             WHERE {}",
-            clauses.join(" AND ")
-        );
-        Ok(conn.query_row(&sql, params_from_iter(binds.iter()), |r| r.get(0))?)
-    };
-    let all_visible = if protected_view {
-        count("")?
+    // One conditional aggregate reads every pill count from the same snapshot,
+    // so an article cannot be reported as both `pick` and `low_review` when a
+    // concurrent write flips its status between two queries.
+    let visible = if protected_view {
+        "1=1"
     } else {
-        count("(t.status IS NULL OR t.status != 'low')")?
+        "(t.status IS NULL OR t.status != 'low')"
     };
+    let (clauses, binds) = article_filter(query, unread_only);
+    let sql = format!(
+        "SELECT
+             COALESCE(SUM(CASE WHEN {visible} THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN t.status IN ('high', 'rescued') THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN (t.status IS NULL OR t.status = 'failed') THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN t.status = 'low' THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END), 0)
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE {}",
+        clauses.join(" AND ")
+    );
+    let (all_visible, pick, untriaged, low_review, failed) =
+        conn.query_row(&sql, params_from_iter(binds.iter()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
     Ok(TriageCounts {
         all_visible,
-        pick: count("t.status IN ('high', 'rescued')")?,
-        untriaged: count("(t.status IS NULL OR t.status = 'failed')")?,
-        low_review: count("t.status = 'low'")?,
-        failed: count("t.status = 'failed'")?,
+        pick,
+        untriaged,
+        low_review,
+        failed,
     })
 }
 
@@ -5968,6 +5981,19 @@ pub fn dismiss_low_triage_articles(
         if !applied.insert(norm.clone()) {
             continue;
         }
+        // A learned weight already below the -2.0 floor must not be *raised*
+        // to the floor by the clamp: leave such tags untouched.
+        let current: Option<f64> = tx
+            .query_row(
+                "SELECT weight FROM user_interest_signals
+                 WHERE tag_norm = ?1 AND source = 'learned'",
+                params![norm],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.map(|w| w < -2.0).unwrap_or(false) {
+            continue;
+        }
         bump_interest_signal(&tx, &norm, &display, -0.15, "learned", -2.0, 3.0)?;
     }
     tx.commit()?;
@@ -5982,16 +6008,21 @@ pub fn rescue_article_triage(
     article_id: i64,
     high_threshold: f64,
 ) -> AppResult<Vec<String>> {
-    let tags = article_ai_tags(conn, article_id)?;
     let tx = conn.unchecked_transaction()?;
+    // Read tags and the existing row through the same transaction snapshot as
+    // the writes below, so a concurrent triage commit cannot leave the rescue
+    // scoring with one version of the tags and persisting another.
+    let tags = article_ai_tags(&tx, article_id)?;
     let existing = tx
         .query_row(
-            "SELECT final_score FROM article_triage WHERE article_id = ?1",
+            "SELECT final_score, user_rescued FROM article_triage WHERE article_id = ?1",
             params![article_id],
-            |r| r.get::<_, Option<f64>>(0),
+            |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, i64>(1)?)),
         )
         .optional()?;
-    let base = existing.flatten().unwrap_or(0.0);
+    let (base, already_rescued) = existing
+        .map(|(score, rescued)| (score.unwrap_or(0.0), rescued != 0))
+        .unwrap_or((0.0, false));
     let lifted = base.max(high_threshold);
     // A saved article always has a triage row; create one if the model never
     // reached it so the rescue still sticks.
@@ -6008,8 +6039,12 @@ pub fn rescue_article_triage(
              updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
         params![article_id, lifted],
     )?;
-    for (norm, display) in &tags {
-        bump_interest_signal(&tx, norm, display, 1.8, "learned", -3.0, 3.0)?;
+    // A repeated rescue is a no-op: boosting the same tags again would inflate
+    // the profile on every duplicate request.
+    if !already_rescued {
+        for (norm, display) in &tags {
+            bump_interest_signal(&tx, norm, display, 1.8, "learned", -3.0, 3.0)?;
+        }
     }
     tx.commit()?;
     Ok(tags.into_iter().map(|(_, display)| display).collect())
