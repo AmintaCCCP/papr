@@ -13,6 +13,7 @@
 pub mod ai;
 pub mod db;
 pub mod dedup;
+pub mod embeddings;
 pub mod error;
 pub mod extraction;
 pub mod folo;
@@ -20,4 +21,5 @@ pub mod ingestion;
 pub mod models;
 pub mod opml;
 pub mod sanitize;
+pub mod search;
 pub mod sync;

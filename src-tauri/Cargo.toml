@@ -127,3 +127,9 @@ objc2-app-kit = { version = "0.3", features = ["NSColor", "NSWindow", "NSView", 
 # `test` unlocks `tauri::test::mock_app`, used to assert the budget banner
 # event is emitted on a mid-translation fallback switch.
 tauri = { version = "2", features = ["test"] }
+
+# `ort` 2.0.0-rc.15 ships no prebuilt ONNX Runtime for Intel macOS, so the
+# built-in embedding engine is enabled on every target except
+# x86_64-apple-darwin. Ollama + Porter/CJK search stay available there.
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+papr-core = { path = "../crates/papr-core", features = ["builtin-embeddings"] }

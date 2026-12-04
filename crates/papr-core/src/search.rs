@@ -1,0 +1,610 @@
+//! Hybrid retrieval: Porter FTS5 + CJK trigram lexical search, in-memory
+//! cosine vector search, Reciprocal Rank Fusion, and related-article
+//! recommendations. Pure `rusqlite` + Rust — no native SQLite extension.
+
+use crate::db;
+use crate::embeddings::{dot_product, Embedder};
+use crate::error::AppResult;
+use crate::models::ArticleSummary;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+/// Related articles below this cosine similarity are not close enough to show.
+pub const RELATED_MIN_SIMILARITY: f32 = 0.62;
+/// At most this many recommendations from any single feed, so one prolific
+/// source cannot fill the whole strip.
+pub const RELATED_MAX_PER_FEED: usize = 2;
+/// Vector candidates below this cosine score are not worth fusing in hybrid
+/// mode (`⌘K` still has lexical hits to fall back on).
+pub const HYBRID_VECTOR_MIN_SIMILARITY: f32 = 0.45;
+/// Pure semantic mode has no lexical safety net, so it is stricter.
+pub const SEMANTIC_VECTOR_MIN_SIMILARITY: f32 = 0.52;
+/// Reciprocal Rank Fusion constant (the standard 60 from the RRF paper).
+const RRF_K: f64 = 60.0;
+/// RRF leg weights from the PRD: lexical 0.55, semantic 0.45.
+const RRF_LEXICAL_WEIGHT: f64 = 0.55;
+const RRF_VECTOR_WEIGHT: f64 = 0.45;
+/// Deterministic nudge for an exact title match.
+const EXACT_TITLE_BOOST: f64 = 0.015;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    Hybrid,
+    Exact,
+    Semantic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HybridSearchHit {
+    pub article: ArticleSummary,
+    /// `"both"` | `"lexical"` | `"semantic"`.
+    pub match_source: String,
+    /// Cosine similarity 0..=100 when the vector leg surfaced this row.
+    pub similarity_pct: Option<u8>,
+    pub score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedArticle {
+    pub id: i64,
+    pub feed_id: i64,
+    pub feed_title: String,
+    pub title: String,
+    pub published_at: Option<String>,
+    pub is_read: bool,
+    pub is_starred: bool,
+    pub similarity_pct: u8,
+}
+
+/// Any CJK / Japanese kana / Hangul character means the porter tokenizer will
+/// treat a whole sentence as one useless token, so route to trigram FTS.
+pub fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(c as u32,
+            0x3400..=0x4DBF      // CJK Extension A
+            | 0x4E00..=0x9FFF    // CJK Unified Ideographs
+            | 0xF900..=0xFAFF    // CJK Compatibility Ideographs
+            | 0x3040..=0x30FF    // Hiragana + Katakana
+            | 0xAC00..=0xD7AF    // Hangul syllables
+        )
+    })
+}
+
+fn fts_phrase(input: &str) -> String {
+    format!("\"{}\"", input.replace('"', "\"\""))
+}
+
+/// Trigram MATCH takes literal phrases, not Porter prefix terms.
+fn trigram_query(input: &str) -> String {
+    let terms: Vec<String> = input
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(fts_phrase)
+        .collect();
+    if terms.is_empty() {
+        "\"\"".into()
+    } else {
+        terms.join(" ")
+    }
+}
+
+/// Lexical search over both indexes, ranked 1-based.
+///
+/// * 1–2 character queries fall back to a bounded `LIKE` scan: FTS5's trigram
+///   tokenizer cannot match a string shorter than three characters.
+/// * CJK queries use `articles_fts_trigram` (substring semantics).
+/// * Everything else uses the existing Porter `articles_fts` (stemming).
+pub fn lexical_search_ranked(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
+) -> AppResult<Vec<(i64, usize)>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = limit as i64;
+    let ids: Vec<i64> = if trimmed.chars().count() < 3 {
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let mut stmt = conn.prepare(
+            "SELECT a.id
+             FROM articles a
+             WHERE a.title LIKE ?1 ESCAPE '\\'
+                OR COALESCE(a.body_text, '') LIKE ?1 ESCAPE '\\'
+             ORDER BY (CASE WHEN a.title LIKE ?1 ESCAPE '\\' THEN 0 ELSE 1 END),
+                      datetime(COALESCE(a.published_at, a.fetched_at)) DESC,
+                      a.id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![pattern, limit], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    } else if contains_cjk(trimmed) {
+        let mut stmt = conn.prepare(
+            "SELECT fts.rowid
+             FROM articles_fts_trigram fts
+             WHERE articles_fts_trigram MATCH ?1
+             ORDER BY fts.rank
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![trigram_query(trimmed), limit], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT fts.rowid
+             FROM articles_fts fts
+             WHERE articles_fts MATCH ?1
+             ORDER BY fts.rank
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![porter_query(trimmed), limit], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    Ok(ids
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| (id, index + 1))
+        .collect())
+}
+
+/// The same AND-join prefix query `db::list_articles` uses, kept local so this
+/// module has no private-helper dependency.
+fn porter_query(input: &str) -> String {
+    let terms: Vec<String> = input
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{t}\"*"))
+        .collect();
+    if terms.is_empty() {
+        "\"\"".into()
+    } else {
+        terms.join(" ")
+    }
+}
+
+/// Rank the cached vectors against a query vector. Dimension-mismatched rows
+/// are skipped, not scored as zero — switching engines must never pollute the
+/// ranking with incompatible vectors.
+pub fn vector_ranks_for_query(
+    query_vec: &[f32],
+    all_vecs: &[(i64, Vec<f32>)],
+    limit: usize,
+    min_similarity: f32,
+) -> Vec<(i64, usize, f32)> {
+    let mut scored: Vec<(i64, f32)> = all_vecs
+        .iter()
+        .filter(|(_, vec)| vec.len() == query_vec.len())
+        .map(|(id, vec)| (*id, dot_product(query_vec, vec)))
+        .filter(|(_, similarity)| *similarity >= min_similarity)
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(limit);
+    scored
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, similarity))| (id, index + 1, similarity))
+        .collect()
+}
+
+/// Fuse the two ranked lists. Returns `(id, match_source, similarity_pct, score)`
+/// sorted best first. Exact title matches also land in the lexical leg (even
+/// if the FTS query itself missed them) and get a deterministic boost.
+pub fn rrf_fuse(
+    lexical_ranks: &[(i64, usize)],
+    vector_ranks: &[(i64, usize, f32)],
+    exact_title_ids: &HashSet<i64>,
+    limit: usize,
+) -> Vec<(i64, String, Option<u8>, f64)> {
+    #[derive(Default)]
+    struct Fused {
+        score: f64,
+        lexical: bool,
+        semantic: Option<f32>,
+    }
+    let mut fused: HashMap<i64, Fused> = HashMap::new();
+    for &(id, rank) in lexical_ranks {
+        let entry = fused.entry(id).or_default();
+        entry.score += RRF_LEXICAL_WEIGHT / (RRF_K + rank as f64);
+        entry.lexical = true;
+    }
+    for &(id, rank, similarity) in vector_ranks {
+        let entry = fused.entry(id).or_default();
+        entry.score += RRF_VECTOR_WEIGHT / (RRF_K + rank as f64);
+        entry.semantic = Some(similarity);
+    }
+    for &id in exact_title_ids {
+        let entry = fused.entry(id).or_default();
+        entry.score += EXACT_TITLE_BOOST;
+        entry.lexical = true;
+    }
+
+    let mut ranked: Vec<(i64, String, Option<u8>, f64)> = fused
+        .into_iter()
+        .map(|(id, entry)| {
+            let source = if entry.lexical && entry.semantic.is_some() {
+                "both"
+            } else if entry.lexical {
+                "lexical"
+            } else {
+                "semantic"
+            };
+            let pct = entry
+                .semantic
+                .map(|s| (s.clamp(0.0, 1.0) * 100.0).round() as u8);
+            (id, source.to_string(), pct, entry.score)
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+    ranked.truncate(limit);
+    ranked
+}
+
+/// Hydrate fused ranks into article summaries, preserving the fused order.
+pub fn build_hits(
+    conn: &Connection,
+    lexical_ranks: &[(i64, usize)],
+    vector_ranks: &[(i64, usize, f32)],
+    exact_title_ids: &HashSet<i64>,
+    limit: usize,
+) -> AppResult<Vec<HybridSearchHit>> {
+    let fused = rrf_fuse(lexical_ranks, vector_ranks, exact_title_ids, limit);
+    let ids: Vec<i64> = fused.iter().map(|(id, ..)| *id).collect();
+    let mut summaries: HashMap<i64, ArticleSummary> = db::article_summaries_by_ids(conn, &ids)?
+        .into_iter()
+        .map(|summary| (summary.id, summary))
+        .collect();
+    Ok(fused
+        .into_iter()
+        .filter_map(|(id, match_source, similarity_pct, score)| {
+            summaries.remove(&id).map(|article| HybridSearchHit {
+                article,
+                match_source,
+                similarity_pct,
+                score,
+            })
+        })
+        .collect())
+}
+
+/// Score cached vectors against one target article's vector, filtering self,
+/// dedup siblings, weak matches and same-feed flooding.
+pub fn find_related_from_cache(
+    conn: &Connection,
+    target_id: i64,
+    target_vec: &[f32],
+    all_vecs: &[(i64, Vec<f32>)],
+    limit: usize,
+) -> AppResult<Vec<RelatedArticle>> {
+    let siblings = db::dedup_sibling_article_ids(conn, target_id)?;
+    let mut candidates: Vec<(i64, f32)> = all_vecs
+        .iter()
+        .filter(|(id, _)| *id != target_id && !siblings.contains(id))
+        .filter(|(_, vec)| vec.len() == target_vec.len())
+        .map(|(id, vec)| (*id, dot_product(target_vec, vec)))
+        .filter(|(_, similarity)| *similarity >= RELATED_MIN_SIMILARITY)
+        .collect();
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut per_feed: HashMap<i64, usize> = HashMap::new();
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare(
+        "SELECT a.feed_id, f.title, a.title, a.published_at, a.is_read, a.is_starred
+         FROM articles a JOIN feeds f ON f.id = a.feed_id
+         WHERE a.id = ?1",
+    )?;
+    for (id, similarity) in candidates {
+        if out.len() >= limit {
+            break;
+        }
+        let row = stmt
+            .query_row(params![id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, bool>(5)?,
+                ))
+            })
+            .optional()?;
+        let Some((feed_id, feed_title, title, published_at, is_read, is_starred)) = row else {
+            continue;
+        };
+        let seen = per_feed.entry(feed_id).or_insert(0);
+        if *seen >= RELATED_MAX_PER_FEED {
+            continue;
+        }
+        *seen += 1;
+        out.push(RelatedArticle {
+            id,
+            feed_id,
+            feed_title,
+            title,
+            published_at,
+            is_read,
+            is_starred,
+            similarity_pct: (similarity.clamp(0.0, 1.0) * 100.0).round() as u8,
+        });
+    }
+    Ok(out)
+}
+
+use rusqlite::OptionalExtension;
+
+/// Related articles for one article, using only vectors already in the DB.
+/// Returns an empty list when the article has not been embedded yet.
+pub fn related_articles(
+    conn: &Connection,
+    model_id: &str,
+    target_id: i64,
+    limit: usize,
+) -> AppResult<Vec<RelatedArticle>> {
+    let target_blob: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT vector FROM article_embeddings
+             WHERE article_id = ?1 AND model_id = ?2",
+            params![target_id, model_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(target_blob) = target_blob else {
+        return Ok(Vec::new());
+    };
+    let Some(target_vec) = crate::embeddings::decode_f32_le(&target_blob) else {
+        return Ok(Vec::new());
+    };
+    let all_vecs = db::load_all_embeddings_for_model(conn, model_id)?;
+    find_related_from_cache(conn, target_id, &target_vec, &all_vecs, limit)
+}
+
+/// Convenience for callers that hold an embedder: the model id the vectors
+/// must be looked up under.
+pub fn model_id_for(embedder: &dyn Embedder) -> &str {
+    embedder.model_id()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db;
+    use std::path::PathBuf;
+
+    struct TempDb {
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "papr-search-{tag}-{}-{nanos}.db",
+                std::process::id()
+            ));
+            Self { path }
+        }
+        fn open(&self) -> Connection {
+            db::open(&self.path).expect("open test db")
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let _ = std::fs::remove_file(self.path.with_extension("db-wal"));
+            let _ = std::fs::remove_file(self.path.with_extension("db-shm"));
+        }
+    }
+
+    fn seed(conn: &Connection, feed_title: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES (?1, ?2)",
+            params![format!("https://{feed_title}.example/feed"), feed_title],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn add_article(conn: &Connection, feed_id: i64, title: &str, body: &str) -> i64 {
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text, content_html,
+                                  published_at, is_read, is_starred)
+             VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'), 0, 0)",
+            params![
+                feed_id,
+                format!("{title}-{}", conn.last_insert_rowid()),
+                title,
+                body,
+                format!("<p>{body}</p>")
+            ],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        db::sync_article_fts(conn, id, title, body).unwrap();
+        id
+    }
+
+    #[test]
+    fn cjk_search_trigram_and_short_query_fallback() {
+        let tmp = TempDb::new("cjk");
+        let conn = tmp.open();
+        let feed = seed(&conn, "tech");
+        add_article(
+            &conn,
+            feed,
+            "端侧推理的工程实践",
+            "本文讨论手机端模型的部署",
+        );
+        add_article(&conn, feed, "大模型幻觉", "关于芯片与算力的思考");
+        add_article(
+            &conn,
+            feed,
+            "Replacing Redis queues",
+            "production queues with SQLite",
+        );
+
+        // 4-char Chinese query → trigram.
+        let hits = lexical_search_ranked(&conn, "端侧推理", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        // 2-char Chinese query → LIKE fallback.
+        let hits = lexical_search_ranked(&conn, "芯片", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        // English stemming → porter FTS.
+        let hits = lexical_search_ranked(&conn, "queue", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn rrf_fusion_boosts_dual_hits_and_exact_title() {
+        let lexical = vec![(1, 1), (2, 2)];
+        let vector = vec![(3, 1, 0.9), (2, 2, 0.8)];
+        let exact = HashSet::from([2]);
+        let fused = rrf_fuse(&lexical, &vector, &exact, 10);
+        assert_eq!(fused[0].0, 2, "dual hit + exact title ranks first");
+        assert_eq!(fused[0].1, "both");
+        assert_eq!(fused[0].2, Some(80));
+        let semantic_only = fused.iter().find(|row| row.0 == 3).unwrap();
+        assert_eq!(semantic_only.1, "semantic");
+        let lexical_only = fused.iter().find(|row| row.0 == 1).unwrap();
+        assert_eq!(lexical_only.1, "lexical");
+        // PRD weights: lexical 0.55, semantic 0.45, exact-title nudge 0.015.
+        let dual_expected = 0.55 / 62.0 + 0.45 / 62.0 + 0.015;
+        assert!((fused[0].3 - dual_expected).abs() < 1e-9);
+        assert!((semantic_only.3 - 0.45 / 61.0).abs() < 1e-9);
+        assert!((lexical_only.3 - 0.55 / 61.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn vector_ranks_honour_the_mode_similarity_threshold() {
+        let query = [1.0f32, 0.0];
+        let vecs = vec![
+            (1, vec![1.0f32, 0.0]),          // 1.00
+            (2, vec![0.50f32, 0.8660254]),   // 0.50
+            (3, vec![0.30f32, 0.9539392]),   // 0.30
+        ];
+        let hybrid = vector_ranks_for_query(&query, &vecs, 10, HYBRID_VECTOR_MIN_SIMILARITY);
+        assert_eq!(
+            hybrid.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+            vec![1, 2],
+            "hybrid keeps >= 0.45 but drops 0.30"
+        );
+        let semantic = vector_ranks_for_query(&query, &vecs, 10, SEMANTIC_VECTOR_MIN_SIMILARITY);
+        assert_eq!(
+            semantic.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+            vec![1],
+            "semantic mode drops anything below 0.52"
+        );
+    }
+
+    #[test]
+    fn related_articles_filters_self_dedup_siblings_and_caps_same_feed() {
+        let tmp = TempDb::new("related");
+        let conn = tmp.open();
+        let feed_a = seed(&conn, "a");
+        let feed_b = seed(&conn, "b");
+        let feed_c = seed(&conn, "c");
+        let target = add_article(&conn, feed_a, "target", "target body");
+
+        let mut articles = Vec::new();
+        // Four same-feed near-duplicates: only two may survive the cap.
+        for i in 0..4 {
+            articles.push(add_article(
+                &conn,
+                feed_a,
+                &format!("same feed {i}"),
+                &format!("body {i}"),
+            ));
+        }
+        let other_feed = add_article(&conn, feed_b, "other feed", "other body");
+        let dedup_sibling = add_article(&conn, feed_c, "dedup sibling", "sibling body");
+        let weak = add_article(&conn, feed_c, "weak", "weak body");
+
+        let model = "test-model";
+        let target_vec = vec![1.0f32, 0.0];
+        db::upsert_article_embedding(
+            &conn,
+            target,
+            model,
+            2,
+            "h",
+            &crate::embeddings::encode_f32_le(&target_vec),
+        )
+        .unwrap();
+        for (index, id) in articles.iter().enumerate() {
+            let vec = vec![0.99f32, (index as f32) * 0.001];
+            db::upsert_article_embedding(
+                &conn,
+                *id,
+                model,
+                2,
+                "h",
+                &crate::embeddings::encode_f32_le(&vec),
+            )
+            .unwrap();
+        }
+        db::upsert_article_embedding(
+            &conn,
+            other_feed,
+            model,
+            2,
+            "h",
+            &crate::embeddings::encode_f32_le(&[0.95f32, 0.0]),
+        )
+        .unwrap();
+        db::upsert_article_embedding(
+            &conn,
+            dedup_sibling,
+            model,
+            2,
+            "h",
+            &crate::embeddings::encode_f32_le(&[1.0f32, 0.0]),
+        )
+        .unwrap();
+        db::upsert_article_embedding(
+            &conn,
+            weak,
+            model,
+            2,
+            "h",
+            &crate::embeddings::encode_f32_le(&[0.1f32, 0.0]),
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO dedup_merges(merged_article_id, cluster_title) VALUES (?1, 'cluster')",
+            params![target],
+        )
+        .unwrap();
+        let merge_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO dedup_merge_sources(merge_id, source_article_id, position,
+                                             source_title, source_feed_title)
+             VALUES (?1, ?2, 0, 'sibling', 'c')",
+            params![merge_id, dedup_sibling],
+        )
+        .unwrap();
+
+        let related = related_articles(&conn, model, target, 5).unwrap();
+        assert!(related.iter().all(|r| r.id != target));
+        assert!(related.iter().all(|r| r.id != dedup_sibling));
+        assert!(related.iter().all(|r| r.similarity_pct >= 62));
+        assert_eq!(related.iter().filter(|r| r.feed_id == feed_a).count(), 2);
+        assert!(related.iter().any(|r| r.id == other_feed));
+    }
+}

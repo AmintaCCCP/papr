@@ -586,3 +586,37 @@ export interface BudgetStatus {
   pct: number;
   fallbackModel?: string | null;
 }
+
+export type SearchMode = "hybrid" | "exact" | "semantic";
+
+export interface HybridSearchHit {
+  article: ArticleSummary;
+  matchSource: "both" | "lexical" | "semantic";
+  similarityPct?: number | null;
+  score: number;
+}
+
+export interface RelatedArticle {
+  id: number;
+  feedId: number;
+  feedTitle: string;
+  title: string;
+  publishedAt?: string | null;
+  isRead: boolean;
+  isStarred: boolean;
+  similarityPct: number;
+}
+
+export interface EmbeddingIndexStatus {
+  engine: "builtin" | "ollama" | "disabled";
+  modelId: string;
+  /** False on builds/platforms without the ONNX runtime (Intel macOS). */
+  builtinSupported: boolean;
+  modelReady: boolean;
+  downloading: boolean;
+  downloadPct: number;
+  indexedCount: number;
+  totalEligible: number;
+  paused: boolean;
+  lastError?: string | null;
+}

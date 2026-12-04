@@ -12,8 +12,10 @@ mod toon;
 use clap::{Parser, Subcommand};
 use papr_core::ai;
 use papr_core::db;
+use papr_core::embeddings::{self, EmbeddingManager, EmbeddingSettings};
 use papr_core::ingestion::{fetch, parse, refresh};
 use papr_core::models::{ArticleQuery, RuleCondition, RuleRewrite};
+use papr_core::search::{self, SearchMode};
 use papr_core::sync;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -81,13 +83,35 @@ enum Cmd {
     List(ListArgs),
     /// Read one or more articles as plain text (truncated unless --full).
     Read(ReadArgs),
-    /// Full-text search across every article (FTS5).
+    /// Full-text / semantic search across every article.
     Search {
         /// The search query.
         query: String,
+        /// Retrieval mode: hybrid (default), exact (keyword only), semantic.
+        #[arg(long, default_value = "hybrid", value_parser = ["hybrid", "exact", "semantic"])]
+        mode: String,
         /// Maximum matches to return.
         #[arg(long, default_value_t = SEARCH_LIMIT)]
         limit: i64,
+        /// Emit JSON instead of TOON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Related articles already in the library, from cached vectors.
+    Related {
+        /// The article id.
+        id: i64,
+        /// Maximum matches to return.
+        #[arg(long, default_value_t = 5)]
+        limit: i64,
+        /// Emit JSON instead of TOON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect or rebuild the local embedding index.
+    Index {
+        #[command(subcommand)]
+        cmd: IndexCmd,
     },
     /// Change article state: read | unread | star | unstar | later | unlater.
     Mark {
@@ -253,6 +277,14 @@ struct FilterArgs {
     starred: bool,
     #[arg(long)]
     later: bool,
+}
+
+#[derive(Subcommand)]
+enum IndexCmd {
+    /// Show engine, model readiness and indexed/eligible counts.
+    Status,
+    /// Delete this model's vectors and re-embed the eligible articles.
+    Rebuild,
 }
 
 #[derive(Subcommand)]
@@ -554,7 +586,14 @@ async fn run(cli: Cli) -> Result<String, AxiError> {
         Some(Cmd::Feeds) => cmd_feeds(&path),
         Some(Cmd::List(args)) => cmd_list(&path, args),
         Some(Cmd::Read(args)) => cmd_read(&path, args),
-        Some(Cmd::Search { query, limit }) => cmd_search(&path, &query, limit),
+        Some(Cmd::Search {
+            query,
+            mode,
+            limit,
+            json,
+        }) => cmd_search(&path, &query, &mode, limit, json).await,
+        Some(Cmd::Related { id, limit, json }) => cmd_related(&path, id, limit, json),
+        Some(Cmd::Index { cmd }) => cmd_index(&path, cmd).await,
         Some(Cmd::Mark { state, ids }) => cmd_mark(&path, &state, &ids),
         Some(Cmd::Tags) => cmd_tags(&path),
         Some(Cmd::Subscribe { url, folder }) => cmd_subscribe(&path, &url, folder).await,
@@ -919,23 +958,230 @@ fn cmd_read(path: &Path, args: ReadArgs) -> Result<String, AxiError> {
     Ok(d.into_toon())
 }
 
-fn cmd_search(path: &Path, query: &str, limit: i64) -> Result<String, AxiError> {
+async fn cmd_search(
+    path: &Path,
+    query: &str,
+    mode: &str,
+    limit: i64,
+    json: bool,
+) -> Result<String, AxiError> {
+    let mode = match mode {
+        "hybrid" => SearchMode::Hybrid,
+        "exact" => SearchMode::Exact,
+        "semantic" => SearchMode::Semantic,
+        other => {
+            return Err(AxiError::usage(
+                format!("unknown search mode `{other}`"),
+                vec!["Use --mode hybrid|exact|semantic".into()],
+            ))
+        }
+    };
+    let limit = clamp_limit(limit) as usize;
     let conn = open_ro(path)?;
-    let hits = db::search_articles_for_rag(&conn, query, clamp_limit(limit)).map_err(db_err)?;
+    let settings = EmbeddingSettings::from_conn(&conn);
+    let lexical = if mode != SearchMode::Semantic {
+        search::lexical_search_ranked(&conn, query, limit * 2).map_err(db_err)?
+    } else {
+        Vec::new()
+    };
+    let all_vecs = if mode != SearchMode::Exact {
+        db::load_all_embeddings_for_model(&conn, &settings.model_id()).map_err(db_err)?
+    } else {
+        Vec::new()
+    };
+    let mut vector_ranks = Vec::new();
+    if mode != SearchMode::Exact && !all_vecs.is_empty() {
+        let manager = EmbeddingManager::new(models_dir(), http_client()?);
+        if let Some(query_vec) = manager.embed_query(&settings, query).await {
+            let min_similarity = if mode == SearchMode::Semantic {
+                search::SEMANTIC_VECTOR_MIN_SIMILARITY
+            } else {
+                search::HYBRID_VECTOR_MIN_SIMILARITY
+            };
+            vector_ranks = search::vector_ranks_for_query(
+                &query_vec,
+                &all_vecs,
+                limit * 2,
+                min_similarity,
+            );
+        }
+    }
+    let mut candidate_ids: Vec<i64> = lexical.iter().map(|(id, _)| *id).collect();
+    candidate_ids.extend(vector_ranks.iter().map(|(id, ..)| *id));
+    let exact =
+        db::exact_title_article_ids(&conn, query, &candidate_ids).map_err(db_err)?;
+    let hits = search::build_hits(&conn, &lexical, &vector_ranks, &exact, limit).map_err(db_err)?;
+    if json {
+        return serde_json::to_string_pretty(&hits)
+            .map(|s| format!("{s}\n"))
+            .map_err(|e| AxiError::runtime(format!("json: {e}")));
+    }
     let mut d = Doc::new();
     d.set("query", query);
+    d.set("mode", mode_str(mode));
     d.set("count", hits.len());
     let rows: Vec<Value> = hits
         .iter()
-        .map(|(id, title, feed)| json!({ "id": id, "feed": feed, "title": cap(title, 80) }))
+        .map(|hit| {
+            let mut row = serde_json::Map::new();
+            row.insert("id".into(), json!(hit.article.id));
+            row.insert("feed".into(), json!(hit.article.feed_title));
+            row.insert("title".into(), json!(cap(&hit.article.title, 80)));
+            row.insert("match".into(), json!(hit.match_source));
+            if let Some(pct) = hit.similarity_pct {
+                row.insert("similarity".into(), json!(pct));
+            }
+            Value::Object(row)
+        })
         .collect();
     d.set("matches", Value::Array(rows));
     d.help(vec![if hits.is_empty() {
-        "Run `papr refresh` to fetch new articles, then search again".into()
+        "No matches: try --mode exact, or run `papr refresh` for new articles".into()
     } else {
-        "Run `papr read <id>` to read a match in full".into()
+        "Run `papr read <id>` or `papr related <id>` to continue".into()
     }]);
     Ok(d.into_toon())
+}
+
+fn mode_str(mode: SearchMode) -> &'static str {
+    match mode {
+        SearchMode::Hybrid => "hybrid",
+        SearchMode::Exact => "exact",
+        SearchMode::Semantic => "semantic",
+    }
+}
+
+fn cmd_related(path: &Path, id: i64, limit: i64, json: bool) -> Result<String, AxiError> {
+    let conn = open_ro(path)?;
+    let settings = EmbeddingSettings::from_conn(&conn);
+    let limit = clamp_limit(limit) as usize;
+    let related = if settings.engine == "disabled" {
+        Vec::new()
+    } else {
+        search::related_articles(&conn, &settings.model_id(), id, limit).map_err(db_err)?
+    };
+    if json {
+        return serde_json::to_string_pretty(&related)
+            .map(|s| format!("{s}\n"))
+            .map_err(|e| AxiError::runtime(format!("json: {e}")));
+    }
+    let mut d = Doc::new();
+    d.set("article", id);
+    d.set("count", related.len());
+    let rows: Vec<Value> = related
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "feed": r.feed_title,
+                "title": cap(&r.title, 80),
+                "similarity": r.similarity_pct,
+                "read": r.is_read,
+            })
+        })
+        .collect();
+    d.set("related", Value::Array(rows));
+    d.help(vec![if related.is_empty() {
+        "No related articles yet — run `papr index rebuild` after downloading the model".into()
+    } else {
+        "Run `papr read <id>` to open a related article".into()
+    }]);
+    Ok(d.into_toon())
+}
+
+async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
+    match cmd {
+        IndexCmd::Status => {
+            let conn = open_ro(path)?;
+            let settings = EmbeddingSettings::from_conn(&conn);
+            let (indexed, total) = db::embedding_counts(&conn, &settings.model_id(), settings.scope_days)
+                .map_err(db_err)?;
+            let ready = match settings.engine.as_str() {
+                "builtin" => embeddings::builtin_model_files_ready(&models_dir()),
+                "ollama" => true,
+                _ => false,
+            };
+            let mut d = Doc::new();
+            d.set("engine", settings.engine.clone());
+            d.set("model", settings.model_id());
+            d.set("ready", ready);
+            d.set("indexed", indexed);
+            d.set("eligible", total);
+            d.set("scopeDays", settings.scope_days);
+            d.help(vec![
+                "Download the built-in model in Settings → AI → Local semantic index".into(),
+            ]);
+            Ok(d.into_toon())
+        }
+        IndexCmd::Rebuild => {
+            let conn = open_rw(path)?;
+            let settings = EmbeddingSettings::from_conn(&conn);
+            if settings.engine == "disabled" {
+                return Err(AxiError::runtime(
+                    "semantic index is disabled in Settings → AI",
+                ));
+            }
+            db::delete_embeddings_for_model(&conn, &settings.model_id()).map_err(db_err)?;
+            let manager = EmbeddingManager::new(models_dir(), http_client()?);
+            manager
+                .embedder(&settings)
+                .ok_or_else(|| AxiError::runtime("embedding model is not ready (download it in Settings → AI)"))?;
+            let mut indexed = 0usize;
+            loop {
+                let batch = db::list_articles_needing_embedding(
+                    &conn,
+                    &settings.model_id(),
+                    settings.scope_days,
+                    16,
+                )
+                .map_err(db_err)?;
+                if batch.is_empty() {
+                    break;
+                }
+                let passages: Vec<String> = batch
+                    .iter()
+                    .map(|(_, title, feed_title, body)| {
+                        embeddings::build_passage_input(
+                            title,
+                            feed_title,
+                            body,
+                            settings.uses_e5_prefix(),
+                        )
+                    })
+                    .collect();
+                let vectors = manager
+                    .embed_passages(&settings, &passages)
+                    .await
+                    .map_err(db_err)?;
+                for ((id, title, _, body), vector) in batch.iter().zip(vectors) {
+                    let hash = embeddings::content_hash_for_embedding(title, body);
+                    db::upsert_article_embedding(
+                        &conn,
+                        *id,
+                        &settings.model_id(),
+                        vector.len(),
+                        &hash,
+                        &embeddings::encode_f32_le(&vector),
+                    )
+                    .map_err(db_err)?;
+                    indexed += 1;
+                }
+            }
+            let mut d = Doc::new();
+            d.set("model", settings.model_id());
+            d.set("indexed", indexed);
+            d.help(vec!["Run `papr search <query>` to use the vectors".into()]);
+            Ok(d.into_toon())
+        }
+    }
+}
+
+/// The model directory shared with the desktop app.
+fn models_dir() -> PathBuf {
+    app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(APP_IDENTIFIER)
+        .join("models")
 }
 
 fn cmd_mark(path: &Path, state: &str, ids: &[i64]) -> Result<String, AxiError> {

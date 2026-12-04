@@ -7,10 +7,11 @@
 //! in `papr-core` so the agent CLI can drive the same code headlessly.
 
 use crate::error::AppResult;
+use crate::embeddings::{self, EmbeddingSettings};
 use crate::ingestion::refresh;
 use crate::models::RefreshProgress;
 use crate::state::AppState;
-use crate::{notify, sync, tray};
+use crate::{db, notify, sync, tray};
 use std::time::Duration;
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
 
@@ -106,6 +107,105 @@ pub fn spawn_scheduler(app: AppHandle) {
                 log::warn!("scheduled refresh failed: {e}");
             }
             tokio::time::sleep(SCHEDULER_TICK).await;
+        }
+    });
+}
+
+/// How often the embedding indexer looks for pending articles. Low priority:
+/// one small batch per tick, never on the startup critical path.
+///
+/// ponytail: 20s, not the PRD's 150ms, because the pending query hashes every
+/// in-scope body to detect edits; a sub-second tick would burn a core on a
+/// large library. Drop the tick only after the hash check gets its own cheap
+/// change marker.
+const EMBEDDING_TICK: Duration = Duration::from_secs(20);
+const EMBEDDING_BATCH: i64 = 16;
+
+/// Eat one chunk of the pending vector backlog. Returns how many rows were
+/// written. Callers check `paused` between batches so a user toggle is honoured
+/// promptly even on a large backfill.
+pub async fn run_embedding_batch(app: &AppHandle) -> usize {
+    let state = app.state::<AppState>();
+    if state.embeddings.is_paused() {
+        return 0;
+    }
+    let settings: EmbeddingSettings = {
+        let conn = state.read().await;
+        EmbeddingSettings::from_conn(&conn)
+    };
+    if settings.engine == "disabled" || state.embeddings.embedder(&settings).is_none() {
+        return 0;
+    }
+    let model_id = settings.model_id();
+    let batch = {
+        let conn = state.read().await;
+        db::list_articles_needing_embedding(&conn, &model_id, settings.scope_days, EMBEDDING_BATCH)
+            .unwrap_or_default()
+    };
+    if batch.is_empty() {
+        return 0;
+    }
+    let passages: Vec<String> = batch
+        .iter()
+        .map(|(_, title, feed_title, body)| {
+            embeddings::build_passage_input(title, feed_title, body, settings.uses_e5_prefix())
+        })
+        .collect();
+    let vectors = match state.embeddings.embed_passages(&settings, &passages).await {
+        Ok(vectors) => vectors,
+        Err(e) => {
+            log::warn!("embedding batch failed: {e}");
+            return 0;
+        }
+    };
+    let mut written = 0usize;
+    {
+        let conn = state.db.lock().await;
+        for ((id, title, _, body), vector) in batch.iter().zip(vectors) {
+            if vector.is_empty() {
+                continue;
+            }
+            let hash = embeddings::content_hash_for_embedding(title, body);
+            let blob = embeddings::encode_f32_le(&vector);
+            if db::upsert_article_embedding(&conn, *id, &model_id, vector.len(), &hash, &blob)
+                .is_ok()
+            {
+                written += 1;
+            }
+        }
+    }
+    if written > 0 {
+        let (indexed, total) = {
+            let conn = state.read().await;
+            db::embedding_counts(&conn, &model_id, settings.scope_days).unwrap_or((0, 0))
+        };
+        let status = state.embeddings.status(&settings, indexed, total);
+        let _ = app.emit("embedding:index-progress", status);
+    }
+    written
+}
+
+/// Spawn the low-priority incremental vector indexer. Wakes on a fixed tick or
+/// immediately after a rebuild / pause toggle.
+pub fn spawn_embedding_indexer(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        loop {
+            let state = app.state::<AppState>();
+            tokio::select! {
+                _ = tokio::time::sleep(EMBEDDING_TICK) => {}
+                _ = state.embeddings.wake.notified() => {}
+            }
+            // Drain up to a few batches per wake, then yield to the refresh
+            // scheduler and UI. A paused indexer stops between batches.
+            for _ in 0..4 {
+                if state.embeddings.is_paused() {
+                    break;
+                }
+                if run_embedding_batch(&app).await == 0 {
+                    break;
+                }
+            }
         }
     });
 }

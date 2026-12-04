@@ -7,7 +7,7 @@ import { feedHost, relTime } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
 import { modCombo } from "../lib/platform";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
-import type { ArticleSummary, Feed } from "../types";
+import type { ArticleSummary, Feed, SearchMode } from "../types";
 import Icon, { type IconName } from "./Icon";
 import FeedAvatar from "./FeedAvatar";
 import { useFocusTrap } from "../hooks/useFocusTrap";
@@ -41,8 +41,14 @@ interface Item {
   feed?: Feed;
   label: string;
   hint?: string;
+  /** Retrieval leg label for an article hit ("both"/"semantic"/"lexical"). */
+  matchSource?: "both" | "semantic" | "lexical";
+  similarityPct?: number | null;
   run: () => void;
 }
+
+/** Hybrid → exact → semantic, in the Tab / pill cycle order. */
+const SEARCH_MODES: SearchMode[] = ["hybrid", "exact", "semantic"];
 
 const ACTIONS: { icon: IconName; labelKey: string; hint: string; action: CommandAction }[] = [
   { icon: "check-all", labelKey: "commandPalette.actionMarkAllRead", hint: "⇧A", action: "mark-all-read" },
@@ -71,6 +77,8 @@ export default function CommandPalette({
   // would let the user pick a command that silently does nothing — so hide it
   // when there is no article to summarise.
   const hasArticle = useUi((s) => s.selectedArticleId != null);
+  const searchMode = useUi((s) => s.prefs.searchMode);
+  const setPref = useUi((s) => s.setPref);
   const [query, setQuery] = useState("");
   const [debounced, setDebounced] = useState("");
   const [active, setActive] = useState(0);
@@ -113,11 +121,29 @@ export default function CommandPalette({
   });
 
   const articleResults = useQuery({
-    queryKey: ["cp-search", debounced],
-    queryFn: () =>
-      api.listArticles({ kind: "all" }, false, debounced, false, 8, 0),
+    queryKey: ["cp-search", debounced, searchMode],
+    queryFn: () => api.searchArticlesHybrid(debounced, searchMode, 10),
     enabled: open && debounced.length > 0,
   });
+
+  // Lightweight index status for the footer strip; the model download itself
+  // is managed in Settings → AI.
+  const indexStatus = useQuery({
+    queryKey: ["embedding-status"],
+    queryFn: api.embeddingGetStatus,
+    enabled: open,
+    staleTime: 15_000,
+  });
+
+  const cycleMode = () => {
+    const index = SEARCH_MODES.indexOf(searchMode);
+    setPref({ searchMode: SEARCH_MODES[(index + 1) % SEARCH_MODES.length] });
+  };
+
+  const openSemanticSettings = () => {
+    onClose();
+    window.dispatchEvent(new CustomEvent("papr:open-settings", { detail: "ai" }));
+  };
 
   const items: Item[] = useMemo(() => {
     const q = debounced.toLowerCase();
@@ -159,13 +185,16 @@ export default function CommandPalette({
     }
 
     if (q) {
-      for (const a of articleResults.data ?? []) {
+      for (const hit of articleResults.data ?? []) {
+        const a = hit.article;
         out.push({
           id: `article-${a.id}`,
           group: "article",
           icon: a.isStarred ? "star-fill" : "rss",
           label: a.title,
           hint: relTime(a.publishedAt),
+          matchSource: hit.matchSource,
+          similarityPct: hit.similarityPct,
           run: () => onNavigateArticle(a),
         });
       }
@@ -209,7 +238,18 @@ export default function CommandPalette({
   };
 
   const handleKey = (e: React.KeyboardEvent) => {
-    if (e.key === "ArrowDown") {
+    if (
+      e.key === "Tab" &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !isComposingKey(e.nativeEvent)
+    ) {
+      // Tab cycles the retrieval mode; IME candidate navigation stays intact.
+      e.preventDefault();
+      cycleMode();
+    } else if (e.key === "ArrowDown") {
       e.preventDefault();
       keyboardNav.current = true;
       setActive((i) => (i + 1) % Math.max(items.length, 1));
@@ -266,6 +306,18 @@ export default function CommandPalette({
                 )}
               </span>
               <span className="cp-label">{it.label}</span>
+              {it.matchSource && (
+                <span
+                  className={`cp-hit-badge is-${it.matchSource}`}
+                  title={t("commandPalette.groupArticles")}
+                >
+                  {it.matchSource === "both"
+                    ? t("commandPalette.matchBoth", { pct: it.similarityPct ?? 0 })
+                    : it.matchSource === "semantic"
+                      ? t("commandPalette.matchSemantic", { pct: it.similarityPct ?? 0 })
+                      : t("commandPalette.matchLexical")}
+                </span>
+              )}
               {it.hint && <span className="cp-hint">{it.hint}</span>}
             </div>
           );
@@ -295,6 +347,19 @@ export default function CommandPalette({
             }
             aria-autocomplete="list"
           />
+          <div className="cp-mode-tabs" role="group" aria-label={t("commandPalette.modeHybrid")}>
+            {SEARCH_MODES.map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                className={`cp-mode-tab ${searchMode === mode ? "on" : ""}`}
+                aria-pressed={searchMode === mode}
+                onClick={() => setPref({ searchMode: mode })}
+              >
+                {t(`commandPalette.mode${mode[0].toUpperCase()}${mode.slice(1)}`)}
+              </button>
+            ))}
+          </div>
           <span className="cp-esc">ESC</span>
         </div>
         <div className="cp-list" id="cp-listbox" role="listbox" ref={listRef}>
@@ -304,7 +369,11 @@ export default function CommandPalette({
                 ? t("commandPalette.searching")
                 : articleResults.isError && debounced.length > 0
                   ? t("commandPalette.searchError")
-                  : t("commandPalette.noResults")}
+                  : searchMode === "semantic" && !indexStatus.data?.modelReady
+                    ? t("commandPalette.semanticNeedsModel")
+                    : searchMode === "semantic"
+                      ? t("commandPalette.semanticEmpty")
+                      : t("commandPalette.noResults")}
             </div>
           ) : (
             <>
@@ -326,6 +395,30 @@ export default function CommandPalette({
             </>
           )}
         </div>
+        {indexStatus.data && (
+          <div className="cp-index-footer">
+            {indexStatus.data.downloading ? (
+              <span>
+                <Icon name="sparkle" size={12} />
+                {t("commandPalette.indexProgress", {
+                  pct: Math.round(indexStatus.data.downloadPct),
+                })}
+              </span>
+            ) : indexStatus.data.modelReady ? (
+              <span>
+                <Icon name="sparkle" size={12} />
+                {t("commandPalette.indexReady", {
+                  indexed: indexStatus.data.indexedCount,
+                  total: indexStatus.data.totalEligible,
+                })}
+              </span>
+            ) : (
+              <button type="button" className="cp-enable-semantic" onClick={openSemanticSettings}>
+                {t("commandPalette.indexEnableCta")}
+              </button>
+            )}
+          </div>
+        )}
         <div className="cp-footer">
           <span>
             <kbd>↑</kbd>

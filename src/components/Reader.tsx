@@ -38,6 +38,7 @@ import TagPicker from "./TagPicker";
 import HighlightLayer from "./HighlightLayer";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import Lightbox from "./Lightbox";
+import RelatedArticles from "./RelatedArticles";
 
 interface Props {
   onToast: (msg: string) => void;
@@ -1839,6 +1840,21 @@ export default function Reader({ onToast }: Props) {
             }}
           />
         </article>
+        {a && (
+          <RelatedArticles
+            articleId={a.id}
+            onSelectArticle={(item) => {
+              // Push the current position onto the reader back stack so ←
+              // returns here; don't touch the list filters/selection.
+              useUi.getState().jumpToCitedArticle(item.id, {
+                articleId: a.id,
+                title: a.title,
+                scrollTop: scrollRef.current?.scrollTop ?? 0,
+                isMergedDigest: a.articleKind === "ai_merged",
+              });
+            }}
+          />
+        )}
       </div>
       )}
 

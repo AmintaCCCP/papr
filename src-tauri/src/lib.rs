@@ -6,7 +6,7 @@
 // `papr-core` (shared with the agent CLI). Re-export them under their original
 // crate paths so the rest of the app keeps referring to `crate::db`,
 // `crate::ingestion`, etc. unchanged.
-pub use papr_core::{ai, db, dedup, error, extraction, folo, ingestion, models, opml, sanitize, sync};
+pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, models, opml, sanitize, search, sync};
 
 mod backing;
 mod commands;
@@ -138,7 +138,13 @@ pub fn run() {
             let theme = db::get_setting(&conn, "theme").ok().flatten();
             let dark_shade = db::get_setting(&conn, "dark_shade").ok().flatten();
 
-            app.manage(AppState::new(conn, readers, http, engine));
+            // Offline embedding engine: model files live next to the database.
+            let embeddings = std::sync::Arc::new(embeddings::EmbeddingManager::new(
+                app.path().app_data_dir()?.join("models"),
+                http.clone(),
+            ));
+
+            app.manage(AppState::new(conn, readers, http, engine, embeddings));
 
             // ── papr:// deep links (feature F6) ───────────────────────
             // Registered after `app.manage` so the handler can always reach
@@ -217,6 +223,7 @@ pub fn run() {
 
             // ── Background refresh scheduler ──────────────────────────
             scheduler::spawn_scheduler(app.handle().clone());
+            scheduler::spawn_embedding_indexer(app.handle().clone());
 
             // Reflect the current unread count on the Dock badge at launch.
             let badge_handle = app.handle().clone();
@@ -341,6 +348,13 @@ pub fn run() {
             commands::ai_translate,
             commands::translate_article_preview,
             commands::storage_stats,
+            commands::search_articles_hybrid,
+            commands::get_related_articles,
+            commands::embedding_get_status,
+            commands::embedding_download_model,
+            commands::embedding_delete_model,
+            commands::embedding_set_paused,
+            commands::embedding_rebuild_index,
             commands::cleanup_articles,
             commands::vacuum_db,
             commands::reset_settings,

@@ -447,6 +447,39 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 ON ai_usage_logs(is_local, created_at DESC);
             "#,
         ),
+        // v28 — CJK trigram FTS5 index + offline multilingual article embeddings.
+        // Note: v2 is a historical no-op placeholder from an older removed
+        // sqlite-vec experiment; this migration uses pure SQLite BLOB storage
+        // + in-process cosine search with zero native SQLite extensions.
+        M::up(
+            r#"
+            CREATE VIRTUAL TABLE articles_fts_trigram USING fts5(
+                title,
+                body,
+                tokenize = 'trigram'
+            );
+
+            INSERT INTO articles_fts_trigram(rowid, title, body)
+            SELECT id, title, COALESCE(body_text, '') FROM articles;
+
+            CREATE TRIGGER articles_fts_trigram_ad AFTER DELETE ON articles BEGIN
+                DELETE FROM articles_fts_trigram WHERE rowid = old.id;
+            END;
+
+            CREATE TABLE article_embeddings (
+                article_id   INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                model_id     TEXT NOT NULL,
+                dim          INTEGER NOT NULL,
+                content_hash TEXT NOT NULL,
+                vector       BLOB NOT NULL,
+                updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (article_id, model_id)
+            );
+
+            CREATE INDEX idx_article_embeddings_model_updated
+                ON article_embeddings(model_id, updated_at DESC);
+            "#,
+        ),
     ])
 });
 
@@ -492,6 +525,23 @@ fn register_functions(conn: &Connection) -> AppResult<()> {
                 return Ok(false);
             };
             Ok(RuleCondition::compile(&pattern).is_some_and(|re| re.is_match(&text)))
+        },
+    )?;
+    // The embedding indexer's "needs re-embedding" check compares the stored
+    // `content_hash` with a hash of the current title + body. Doing it in SQL
+    // keeps the pending query O(rows in scope) instead of pulling every body
+    // into Rust just to hash it.
+    conn.create_scalar_function(
+        "papr_content_hash",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            let title: Option<String> = ctx.get(0)?;
+            let body: Option<String> = ctx.get(1)?;
+            Ok(crate::embeddings::content_hash_for_embedding(
+                &title.unwrap_or_default(),
+                &body.unwrap_or_default(),
+            ))
         },
     )?;
     Ok(())
@@ -1479,10 +1529,7 @@ pub fn refresh_parser_article_with_status(
             )?;
         }
     }
-    tx.execute(
-        "UPDATE articles_fts SET title = ?2, body = ?3 WHERE rowid = ?1",
-        params![id, a.title, effective_body],
-    )?;
+    sync_article_fts(&tx, id, &a.title, &effective_body)?;
     tx.commit()?;
     Ok(ParserRefreshOutcome::Updated)
 }
@@ -2076,10 +2123,7 @@ pub fn insert_article_row(
         return Ok(false);
     }
     let id = tx.last_insert_rowid();
-    tx.execute(
-        "INSERT INTO articles_fts(rowid, title, body) VALUES (?1, ?2, ?3)",
-        params![id, a.title, a.body_text],
-    )?;
+    sync_article_fts(tx, id, &a.title, &a.body_text)?;
     for e in &a.enclosures {
         tx.execute(
             "INSERT INTO enclosures(article_id, url, mime_type, length) VALUES (?1,?2,?3,?4)",
@@ -2368,6 +2412,249 @@ pub fn digest_source(conn: &Connection, limit: i64) -> AppResult<Vec<(String, St
     Ok(rows)
 }
 
+/// Rewrite one article's row in both FTS indexes. Every ingestion path that
+/// manually maintained `articles_fts` calls this instead, so the CJK trigram
+/// table can never drift from the Porter table.
+pub fn sync_article_fts(
+    conn: &Connection,
+    id: i64,
+    title: &str,
+    body_text: &str,
+) -> AppResult<()> {
+    conn.execute("DELETE FROM articles_fts WHERE rowid = ?1", params![id])?;
+    conn.execute(
+        "INSERT INTO articles_fts(rowid, title, body) VALUES (?1, ?2, ?3)",
+        params![id, title, body_text],
+    )?;
+    conn.execute(
+        "DELETE FROM articles_fts_trigram WHERE rowid = ?1",
+        params![id],
+    )?;
+    conn.execute(
+        "INSERT INTO articles_fts_trigram(rowid, title, body) VALUES (?1, ?2, ?3)",
+        params![id, title, body_text],
+    )?;
+    Ok(())
+}
+
+/// Insert or replace one article vector. Model ids are part of the key so
+/// switching engines never mixes dimensions.
+pub fn upsert_article_embedding(
+    conn: &Connection,
+    article_id: i64,
+    model_id: &str,
+    dim: usize,
+    content_hash: &str,
+    vector_blob: &[u8],
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(article_id, model_id) DO UPDATE SET
+             dim = excluded.dim,
+             content_hash = excluded.content_hash,
+             vector = excluded.vector,
+             updated_at = datetime('now')",
+        params![article_id, model_id, dim as i64, content_hash, vector_blob],
+    )?;
+    Ok(())
+}
+
+/// All stored vectors for one model, decoded and ready for cosine scoring.
+pub fn load_all_embeddings_for_model(
+    conn: &Connection,
+    model_id: &str,
+) -> AppResult<Vec<(i64, Vec<f32>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT article_id, vector FROM article_embeddings WHERE model_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![model_id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, blob) = row?;
+        if let Some(vec) = crate::embeddings::decode_f32_le(&blob) {
+            out.push((id, vec));
+        }
+    }
+    Ok(out)
+}
+
+/// Articles that still need (or need a refreshed) vector for `model_id`,
+/// newest first. `scope_days <= 0` means the whole library. The content hash
+/// catches full-text extraction updating a body after it was indexed.
+pub fn list_articles_needing_embedding(
+    conn: &Connection,
+    model_id: &str,
+    scope_days: i64,
+    limit: i64,
+) -> AppResult<Vec<(i64, String, String, String)>> {
+    let cutoff = format!("-{} days", scope_days.max(0));
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.title, f.title, COALESCE(a.body_text, '')
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_embeddings e
+                ON e.article_id = a.id AND e.model_id = ?1
+         WHERE (?2 <= 0 OR a.fetched_at >= datetime('now', ?3))
+           AND (e.article_id IS NULL
+                OR e.content_hash <> papr_content_hash(a.title, a.body_text))
+         ORDER BY a.fetched_at DESC, a.id DESC
+         LIMIT ?4",
+    )?;
+    let rows = stmt
+        .query_map(params![model_id, scope_days, cutoff, limit], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// `(indexed, eligible)` counts for the settings progress UI.
+pub fn embedding_counts(
+    conn: &Connection,
+    model_id: &str,
+    scope_days: i64,
+) -> AppResult<(i64, i64)> {
+    let cutoff = format!("-{} days", scope_days.max(0));
+    // Count only in-scope vectors: old rows outside the window would otherwise
+    // push the UI's "indexed / eligible" counter past 100%.
+    let indexed: i64 = conn.query_row(
+        "SELECT COUNT(*)
+         FROM article_embeddings e
+         JOIN articles a ON a.id = e.article_id
+         WHERE e.model_id = ?1
+           AND (?2 <= 0 OR a.fetched_at >= datetime('now', ?3))",
+        params![model_id, scope_days, cutoff],
+        |r| r.get(0),
+    )?;
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM articles
+         WHERE ?1 <= 0 OR fetched_at >= datetime('now', ?2)",
+        params![scope_days, cutoff],
+        |r| r.get(0),
+    )?;
+    Ok((indexed, total))
+}
+
+pub fn delete_embeddings_for_model(conn: &Connection, model_id: &str) -> AppResult<usize> {
+    Ok(conn.execute(
+        "DELETE FROM article_embeddings WHERE model_id = ?1",
+        params![model_id],
+    )?)
+}
+
+/// Ids folded into the same dedup cluster as `article_id` (including the
+/// cluster's digest row), excluding the article itself. Related-article
+/// suggestions must not point at copies of the article being read.
+pub fn dedup_sibling_article_ids(
+    conn: &Connection,
+    article_id: i64,
+) -> AppResult<std::collections::HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT member_id FROM (
+             SELECT dm.merged_article_id AS member_id
+             FROM dedup_merges dm
+             WHERE dm.id IN (
+                 SELECT id FROM dedup_merges WHERE merged_article_id = ?1
+                 UNION
+                 SELECT merge_id FROM dedup_merge_sources WHERE source_article_id = ?1
+             )
+             UNION
+             SELECT dms.source_article_id AS member_id
+             FROM dedup_merge_sources dms
+             WHERE dms.merge_id IN (
+                 SELECT id FROM dedup_merges WHERE merged_article_id = ?1
+                 UNION
+                 SELECT merge_id FROM dedup_merge_sources WHERE source_article_id = ?1
+             )
+         )
+         WHERE member_id IS NOT NULL AND member_id <> ?1",
+    )?;
+    let ids = stmt
+        .query_map(params![article_id], |r| r.get::<_, i64>(0))?
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Hydrate search hits into the same summary shape the article list uses.
+pub fn article_summaries_by_ids(
+    conn: &Connection,
+    ids: &[i64],
+) -> AppResult<Vec<ArticleSummary>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let summary = conn
+            .query_row(
+                &format!(
+                    "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author,
+                            substr(a.body_text,1,{snippet_len}), a.image_url, a.url,
+                            a.published_at, a.is_read, a.is_starred, a.read_later,
+                            a.article_kind,
+                            (SELECT COUNT(*) FROM dedup_merges dm
+                             JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
+                             WHERE dm.merged_article_id = a.id)
+                     FROM articles a JOIN feeds f ON f.id = a.feed_id
+                     WHERE a.id = ?1",
+                    snippet_len = PREVIEW_SNIPPET_CHARS,
+                ),
+                params![id],
+                |r| {
+                    Ok(ArticleSummary {
+                        id: r.get(0)?,
+                        feed_id: r.get(1)?,
+                        feed_title: r.get(2)?,
+                        source_type: r.get(3)?,
+                        title: r.get(4)?,
+                        author: r.get(5)?,
+                        snippet: r.get(6)?,
+                        image_url: r.get(7)?,
+                        url: r.get(8)?,
+                        published_at: r.get(9)?,
+                        is_read: r.get(10)?,
+                        is_starred: r.get(11)?,
+                        read_later: r.get(12)?,
+                        article_kind: r.get(13)?,
+                        merged_source_count: r.get(14)?,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(summary) = summary {
+            out.push(summary);
+        }
+    }
+    Ok(out)
+}
+
+/// Candidates whose title exactly equals the query (case-insensitive), used
+/// to give an exact title match a deterministic boost in RRF.
+pub fn exact_title_article_ids(
+    conn: &Connection,
+    query: &str,
+    ids: &[i64],
+) -> AppResult<std::collections::HashSet<i64>> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let mut out = std::collections::HashSet::new();
+    let mut stmt = conn.prepare("SELECT unicode_lower(title) FROM articles WHERE id = ?1")?;
+    for &id in ids {
+        if let Some(title) = stmt
+            .query_row(params![id], |r| r.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten()
+        {
+            if title.trim() == needle {
+                out.insert(id);
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
     let mut detail = conn.query_row(
         "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author, a.url,
@@ -2514,10 +2801,13 @@ pub fn set_extracted_html(
          WHERE id = ?1",
         params![id, html, image_url],
     )?;
-    tx.execute(
-        "UPDATE articles_fts SET body = ?2 WHERE rowid = ?1",
-        params![id, crate::sanitize::html_to_text(html)],
+    let title: String = tx.query_row(
+        "SELECT title FROM articles WHERE id = ?1",
+        params![id],
+        |r| r.get(0),
     )?;
+    let body = crate::sanitize::html_to_text(html);
+    sync_article_fts(&tx, id, &title, &body)?;
     tx.commit()?;
     Ok(())
 }
@@ -3329,6 +3619,24 @@ pub fn apply_rule_to_existing(
             tx.execute(
                 "UPDATE articles_fts SET
                     title = (SELECT title FROM articles WHERE id = articles_fts.rowid)
+                 WHERE rowid IN (SELECT id FROM rule_changed)
+                   AND rowid IN (SELECT id FROM articles WHERE extracted_html IS NOT NULL)",
+                [],
+            )?;
+            // The CJK trigram twin follows the same rules: rewrite the body
+            // only for rows indexed from feed text, otherwise refresh the
+            // title alone.
+            tx.execute(
+                "UPDATE articles_fts_trigram SET
+                    title = (SELECT title     FROM articles WHERE id = articles_fts_trigram.rowid),
+                    body  = (SELECT body_text FROM articles WHERE id = articles_fts_trigram.rowid)
+                 WHERE rowid IN (SELECT id FROM rule_changed)
+                   AND rowid IN (SELECT id FROM articles WHERE extracted_html IS NULL)",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE articles_fts_trigram SET
+                    title = (SELECT title FROM articles WHERE id = articles_fts_trigram.rowid)
                  WHERE rowid IN (SELECT id FROM rule_changed)
                    AND rowid IN (SELECT id FROM articles WHERE extracted_html IS NOT NULL)",
                 [],
@@ -4876,11 +5184,9 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
     )?;
     let merged_id = tx.last_insert_rowid();
 
-    // 3. Full-text index, so ⌘K search covers the merged body.
-    tx.execute(
-        "INSERT INTO articles_fts(rowid, title, body) VALUES (?1, ?2, ?3)",
-        params![merged_id, params.title, params.body_text],
-    )?;
+    // 3. Full-text indexes, so ⌘K search covers the merged body in both the
+    //    Porter and the CJK trigram table.
+    sync_article_fts(&tx, merged_id, &params.title, &params.body_text)?;
 
     // 4. Tag-scope inheritance: a digest produced in tag view carries the tag.
     if let ArticleQuery::Tag(tid) = &params.query {
@@ -5076,7 +5382,7 @@ mod tests {
 
     #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28] {
+        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -5087,7 +5393,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(27)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(28)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -5099,27 +5405,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 28 {
+            if version == 29 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 28).unwrap();
+                conn.pragma_update(None, "user_version", 29).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 28 {
+            if version == 29 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    28
+                    29
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    27
+                    28
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -9544,5 +9850,140 @@ mod tests {
         // A real name must pass through unchanged — no false apostrophe.
         assert!(csv.contains("\"gpt-4o-mini\""));
         assert!(!csv.contains("\"'gpt-4o-mini\""));
+    }
+
+    #[test]
+    fn migration_v27_to_v28_backfills_trigram_and_creates_embeddings() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 27).unwrap();
+
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://example.com/feed', 'Feed')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        for (title, body) in [("端侧推理实践", "手机上的模型部署"), ("Redis queues", "production")]
+        {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, body_text, content_html)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![feed_id, title, title, body, format!("<p>{body}</p>")],
+            )
+            .unwrap();
+        }
+
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let backfilled: i64 = conn
+            .query_row("SELECT COUNT(*) FROM articles_fts_trigram", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(backfilled, 2);
+
+        // The v28 delete trigger must clear both FTS tables and the vector row.
+        let id: i64 = conn
+            .query_row("SELECT id FROM articles LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        upsert_article_embedding(&conn, id, "m", 2, "h", &[0, 0, 128, 63, 0, 0, 0, 0])
+            .unwrap();
+        conn.execute("DELETE FROM articles WHERE id = ?1", params![id])
+            .unwrap();
+        let fts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles_fts WHERE rowid = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let trigram: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles_fts_trigram WHERE rowid = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let vectors: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM article_embeddings WHERE article_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!((fts, trigram, vectors), (0, 0, 0));
+    }
+
+    #[test]
+    fn content_hash_detects_fulltext_extraction_update() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://example.com/feed', 'Feed')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text, content_html)
+             VALUES (?1, 'g', 'Title', 'short body', '<p>short body</p>')",
+            params![feed_id],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        sync_article_fts(&conn, id, "Title", "short body").unwrap();
+
+        let model = "test-model";
+        assert_eq!(
+            list_articles_needing_embedding(&conn, model, 0, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        let hash = crate::embeddings::content_hash_for_embedding("Title", "short body");
+        upsert_article_embedding(&conn, id, model, 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0])
+            .unwrap();
+        assert!(list_articles_needing_embedding(&conn, model, 0, 10)
+            .unwrap()
+            .is_empty());
+
+        // Full-text extraction rewrites the body → re-embed.
+        conn.execute(
+            "UPDATE articles SET body_text = 'a much longer extracted body' WHERE id = ?1",
+            params![id],
+        )
+        .unwrap();
+        sync_article_fts(&conn, id, "Title", "a much longer extracted body").unwrap();
+        let pending = list_articles_needing_embedding(&conn, model, 0, 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, id);
+    }
+
+    #[test]
+    fn embedding_counts_respect_the_scope_window() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://example.com/feed', 'Feed')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        for (guid, fetched_at) in [
+            ("old", "datetime('now', '-200 days')"),
+            ("new", "datetime('now')"),
+        ] {
+            conn.execute(
+                &format!(
+                    "INSERT INTO articles(feed_id, guid, title, body_text, fetched_at)
+                     VALUES (?1, ?2, 'T', 'body', {fetched_at})"
+                ),
+                params![feed_id, guid],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            upsert_article_embedding(&conn, id, "m", 2, "h", &[0, 0, 128, 63, 0, 0, 0, 0])
+                .unwrap();
+        }
+        // The old vector is outside the 90-day window, so it must not inflate
+        // the "indexed" count past "eligible".
+        assert_eq!(embedding_counts(&conn, "m", 90).unwrap(), (1, 1));
+        assert_eq!(embedding_counts(&conn, "m", 0).unwrap(), (2, 2));
     }
 }
