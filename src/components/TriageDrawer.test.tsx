@@ -1,0 +1,139 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import TriageDrawer from "./TriageDrawer";
+import i18n from "../i18n";
+import type { ArticleSummary } from "../types";
+
+vi.hoisted(() => {
+  if (
+    typeof globalThis.localStorage === "undefined" ||
+    typeof globalThis.localStorage?.getItem !== "function"
+  ) {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => void store.set(k, String(v)),
+        removeItem: (k: string) => void store.delete(k),
+        clear: () => store.clear(),
+      },
+    });
+  }
+});
+
+const h = vi.hoisted(() => ({
+  listLow: vi.fn(),
+  dismiss: vi.fn(async () => 1),
+  rescue: vi.fn(async () => ["木工"]),
+}));
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    triageListLowReview: h.listLow,
+    triageDismissLowBatch: h.dismiss,
+    triageRescueArticle: h.rescue,
+  };
+});
+
+const lowArticle = (id: number, title: string): ArticleSummary => ({
+  id,
+  feedId: 1,
+  feedTitle: "Feed",
+  sourceType: "rss",
+  title,
+  author: null,
+  snippet: null,
+  imageUrl: null,
+  url: null,
+  publishedAt: null,
+  isRead: false,
+  isStarred: false,
+  readLater: false,
+  articleKind: "standard",
+  mergedSourceCount: 0,
+  triage: {
+    status: "low",
+    baseScore: 3.4,
+    interestDelta: 0,
+    finalScore: 3.4,
+    aiTags: ["木工"],
+    reason: "与近期关注主题无关",
+    userRescued: false,
+  },
+});
+
+function renderDrawer(onRescued = vi.fn()) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  const utils = render(
+    <QueryClientProvider client={qc}>
+      <TriageDrawer
+        query={{ kind: "all" }}
+        unreadOnly
+        lowCount={2}
+        onOpenArticle={vi.fn()}
+        onRescued={onRescued}
+      />
+    </QueryClientProvider>,
+  );
+  return { ...utils, qc, onRescued };
+}
+
+beforeEach(async () => {
+  h.listLow.mockReset();
+  h.dismiss.mockClear();
+  h.rescue.mockClear();
+  h.listLow.mockResolvedValue([lowArticle(1, "榫卯书桌"), lowArticle(2, "促销软文")]);
+  await i18n.changeLanguage("en");
+});
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("TriageDrawer", () => {
+  it("starts collapsed and lazily loads rows when expanded", async () => {
+    const { queryByText, getByText } = renderDrawer();
+    expect(queryByText("榫卯书桌")).toBeNull();
+    expect(h.listLow).not.toHaveBeenCalled();
+
+    fireEvent.click(getByText(/Low relevance review/));
+    await waitFor(() => expect(getByText("榫卯书桌")).toBeTruthy());
+    expect(h.listLow).toHaveBeenCalledTimes(1);
+  });
+
+  it("rescues a row and reports the learned tags", async () => {
+    const onRescued = vi.fn();
+    const { getByText, getAllByText } = renderDrawer(onRescued);
+    fireEvent.click(getByText(/Low relevance review/));
+    await waitFor(() => expect(getByText("榫卯书桌")).toBeTruthy());
+
+    fireEvent.click(getAllByText("Rescue")[0]);
+    await waitFor(() => expect(h.rescue).toHaveBeenCalledWith(1));
+    await waitFor(() => expect(onRescued).toHaveBeenCalledWith(["木工"]));
+  });
+
+  it("defers the bulk mark-read behind the undo window", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { getByText } = renderDrawer();
+    fireEvent.click(getByText(/Low relevance review/));
+    await waitFor(() => expect(getByText("榫卯书桌")).toBeTruthy());
+
+    // The undo toast itself is proof the action is deferred: the backend call
+    // must not have run yet.
+    fireEvent.click(getByText(/Mark these as read/));
+    await waitFor(() => expect(h.dismiss).not.toHaveBeenCalled());
+
+    await act(async () => {
+      vi.advanceTimersByTime(6100);
+    });
+    await waitFor(() => expect(h.dismiss).toHaveBeenCalledWith([1, 2]));
+  });
+});

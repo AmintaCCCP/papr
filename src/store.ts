@@ -5,7 +5,7 @@
 import { create } from "zustand";
 import i18n from "./i18n";
 import * as api from "./api";
-import type { AiBriefing, AiContextRef, ArticleQuery, BudgetStatus, SearchMode } from "./types";
+import type { AiBriefing, AiContextRef, ArticleQuery, BudgetStatus, SearchMode, TriageFilter } from "./types";
 
 /** Appearance is two independent axes: a colour `Palette` (the family — warm
  *  Paper, cool Frost, high-contrast) and a light/dark `Mode`. Their product is
@@ -189,6 +189,9 @@ interface UiState {
   unreadOnly: boolean;
   /** Sort the list oldest-first instead of newest-first. */
   sortOldest: boolean;
+  /** AI triage slice shown in the middle pane. `all` folds low rows into the
+   *  review drawer; the other three are explicit filter pills. */
+  triageFilter: TriageFilter;
   /** Offset of the first page the middle-pane list loads — its paging anchor.
    *  Normally 0 (newest first). Opening an article from search that lives far
    *  down the list jumps the anchor to that article's page so the list loads
@@ -300,6 +303,7 @@ interface UiState {
   toggleUnreadOnly: () => void;
   toggleSort: () => void;
   setListAnchor: (offset: number) => void;
+  setTriageFilter: (filter: TriageFilter) => void;
 
   setPalette: (p: Palette) => void;
   setMode: (m: Mode) => void;
@@ -444,6 +448,7 @@ export const useUi = create<UiState>((set, get) => ({
   selectedArticleId: null,
   unreadOnly: false,
   sortOldest: false,
+  triageFilter: "all",
   listAnchor: 0,
 
   palette: ls.oneOf<Palette>("palette", PALETTES, "paper"),
@@ -495,11 +500,16 @@ export const useUi = create<UiState>((set, get) => ({
     // Reset the paging anchor: a new selection always opens at the newest page.
     // The citation back stack belongs to the previous article context — a
     // sidebar selection leaves it behind too, so no stale back bar survives.
+    // Saved views never fold low-score rows into a drawer, so their filter
+    // must be the neutral `all`; other views keep the user's current pill.
+    const protectedView =
+      query.kind === "starred" || query.kind === "readLater" || query.kind === "aiDedup";
     set({
       query,
       queryLabel: label,
       selectedArticleId: null,
       listAnchor: 0,
+      triageFilter: protectedView ? "all" : get().triageFilter,
       briefingOpen: false,
       readerBackStack: [],
       pendingRestoreScrollTop: null,
@@ -551,6 +561,7 @@ export const useUi = create<UiState>((set, get) => ({
     }),
   // Toggling a filter/sort rebuilds the list, so re-anchor to the newest page.
   toggleUnreadOnly: () => set((s) => ({ unreadOnly: !s.unreadOnly, listAnchor: 0 })),
+  setTriageFilter: (filter) => set({ triageFilter: filter, listAnchor: 0 }),
   toggleSort: () => set((s) => ({ sortOldest: !s.sortOldest, listAnchor: 0 })),
   setListAnchor: (listAnchor) => set({ listAnchor }),
 

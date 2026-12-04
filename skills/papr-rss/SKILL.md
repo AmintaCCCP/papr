@@ -62,6 +62,8 @@ papr folo import <share-link-or-id> [--folder <id>] [--token <t>]   # import a s
 papr settings get <key> | papr settings set <key> <value>
 papr stats
 papr ai status | papr ai usage [--days 30] [--json]   # AI routing, Ollama, budget & usage ledger
+papr triage status | papr triage run [--limit 40] [--retry-failed] | papr triage rescue <id>
+papr list --triage low      # review-only slice: all | pick | untriaged | low (never auto-marks read)
 ```
 
 ## Sync

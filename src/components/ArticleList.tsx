@@ -21,9 +21,12 @@ import { relTime } from "../lib/feedMeta";
 import { isMac, modCombo } from "../lib/platform";
 import { reportError, toast } from "../toast";
 import { clampToViewport } from "../lib/viewport";
-import type { ArticleSummary, Feed } from "../types";
+import type { ArticleSummary, Feed, TriageFilter } from "../types";
 import Icon from "./Icon";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
+import TriageBadge from "./TriageBadge";
+import TriageDrawer from "./TriageDrawer";
+import { listen } from "@tauri-apps/api/event";
 
 const PAGE = 60;
 
@@ -51,6 +54,8 @@ export default function ArticleList({ onToast }: Props) {
   const viewMode = useUi((s) => s.viewMode);
   const density = useUi((s) => s.density);
   const showCardThumbs = useUi((s) => s.prefs.showCardThumbs);
+  const triageFilter = useUi((s) => s.triageFilter);
+  const setTriageFilter = useUi((s) => s.setTriageFilter);
   const selectedId = useUi((s) => s.selectedArticleId);
   const openArticle = useUi((s) => s.openArticle);
   // A non-empty citation back stack means the reader is parked on an article
@@ -101,10 +106,18 @@ export default function ArticleList({ onToast }: Props) {
   // Opening a deep article from search anchors here so the list loads only that
   // article's page; the user can then page newer (up) or older (down) from it.
   const browse = useInfiniteQuery({
-    queryKey: ["articles", query, unreadOnly, sortOldest, listAnchor],
+    queryKey: ["articles", query, unreadOnly, sortOldest, listAnchor, triageFilter],
     initialPageParam: listAnchor,
     queryFn: ({ pageParam }) =>
-      api.listArticles(query, unreadOnly, null, sortOldest, PAGE, pageParam as number),
+      api.listArticles(
+        query,
+        unreadOnly,
+        null,
+        sortOldest,
+        PAGE,
+        pageParam as number,
+        triageFilter,
+      ),
     getNextPageParam: (last, _all, lastParam) =>
       last.length < PAGE ? undefined : (lastParam as number) + PAGE,
     getPreviousPageParam: (_first, _all, firstParam) =>
@@ -116,6 +129,71 @@ export default function ArticleList({ onToast }: Props) {
   // scored rows are shown score-descending ahead of the rest — a client-side
   // reorder of the loaded pages only; paging and the cache stay untouched.
   // `readCurrentItems` applies the same order, so J/K agrees with the view.
+  // AI triage: a protected view (saved / read-later / dedup) never folds low
+  // rows, and its pills are not rendered at all.
+  const triageProtected =
+    query.kind === "starred" || query.kind === "readLater" || query.kind === "aiDedup";
+  const triageCounts = useQuery({
+    queryKey: ["triage-counts", query, unreadOnly],
+    queryFn: () => api.triageGetCounts(query, unreadOnly),
+    enabled: !triageProtected,
+  });
+  const [triageRun, setTriageRun] = useState<{
+    running: boolean;
+    done: number;
+    total: number;
+    runId: string | null;
+  }>({ running: false, done: 0, total: 0, runId: null });
+
+  const startTriage = () => {
+    if (triageRun.running) {
+      if (triageRun.runId) void api.triageCancelRun(triageRun.runId);
+      return;
+    }
+    const runId =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `triage-${Date.now()}`;
+    setTriageRun({ running: true, done: 0, total: 0, runId });
+    void api
+      .triageRunBatch(runId, query, unreadOnly, false, 40, (e) => {
+        if (e.type === "started") {
+          setTriageRun((s) => ({ ...s, total: e.data.total }));
+        } else if (e.type === "batchDone") {
+          setTriageRun((s) => ({ ...s, done: e.data.done, total: e.data.total }));
+          void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+          void qc.invalidateQueries({ queryKey: ["articles"] });
+        } else if (e.type === "budgetPaused") {
+          onToast(t("triage.budgetPaused"));
+        } else if (e.type === "done") {
+          setTriageRun((s) => ({ running: false, done: e.data.done, total: s.total, runId: null }));
+          void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+          void qc.invalidateQueries({ queryKey: ["articles"] });
+          void qc.invalidateQueries({ queryKey: ["triage-low"] });
+          if (e.data.done > 0) {
+            onToast(t("triage.doneToast", { count: e.data.done, high: e.data.high }));
+          }
+        }
+      })
+      .catch((err) => {
+        setTriageRun({ running: false, done: 0, total: 0, runId: null });
+        reportError(err);
+      });
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let unlisten: (() => void) | undefined;
+    void listen("triage-updated", () => {
+      void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+      void qc.invalidateQueries({ queryKey: ["articles"] });
+      void qc.invalidateQueries({ queryKey: ["triage-low"] });
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => unlisten?.();
+  }, [qc]);
+
   const importanceOrder = useUi((s) => s.importanceOrder);
   const items: ArticleSummary[] = useMemo(() => {
     // Offset paging can return a row the cache already holds when a
@@ -125,7 +203,7 @@ export default function ArticleList({ onToast }: Props) {
     const flat = dedupeById(browse.data?.pages.flat() ?? []);
     if (
       importanceOrder &&
-      importanceOrder.key === currentListKey(query, unreadOnly, sortOldest)
+      importanceOrder.key === currentListKey(query, unreadOnly, sortOldest, triageFilter)
     ) {
       return applyIdOrder(flat, importanceOrder.ids);
     }
@@ -716,6 +794,18 @@ export default function ArticleList({ onToast }: Props) {
             {unreadOnly ? t("articleList.unreadOnly") : t("smart.all")}
           </button>
           <div style={{ flex: 1 }} />
+          {!triageProtected && (
+            <button
+              className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
+              onClick={startTriage}
+              title={t("triage.runBtn")}
+            >
+              <Icon name="sparkle" size={12} />
+              {triageRun.running
+                ? t("triage.running", { done: triageRun.done, total: triageRun.total })
+                : t("triage.runBtn")}
+            </button>
+          )}
           <button
             className="list-meta-btn"
             onClick={markAll}
@@ -725,6 +815,42 @@ export default function ArticleList({ onToast }: Props) {
             {t("articleList.markRead")}
           </button>
         </div>
+
+        {!triageProtected && (
+          <div className="triage-filter-bar" role="group" aria-label={t("triage.runBtn")}>
+            {(
+              [
+                ["all", t("triage.filterAll"), triageCounts.data?.allVisible ?? 0],
+                ["pick", t("triage.filterPick"), triageCounts.data?.pick ?? 0],
+                ["untriaged", t("triage.filterUntriaged"), triageCounts.data?.untriaged ?? 0],
+                ["low", t("triage.filterLow"), triageCounts.data?.lowReview ?? 0],
+              ] as [TriageFilter, string, number][]
+            ).map(([key, label, count]) => (
+              <button
+                key={key}
+                type="button"
+                className={`triage-pill ${triageFilter === key ? "on" : ""}`}
+                aria-pressed={triageFilter === key}
+                disabled={key === "low" && count === 0}
+                onClick={() => setTriageFilter(key)}
+              >
+                {key === "pick" ? "✦ " : ""}
+                {label} {count}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {triageRun.running && (
+          <div className="triage-progress-bar" role="status">
+            <span>
+              {t("triage.running", { done: triageRun.done, total: triageRun.total })}
+            </span>
+            <button type="button" onClick={startTriage}>
+              {t("triage.cancel")}
+            </button>
+          </div>
+        )}
 
         {dedup.phase !== "idle" && (
           <div className="list-dedup-bar" role="status">
@@ -1011,9 +1137,15 @@ export default function ArticleList({ onToast }: Props) {
                         </span>
                       )}
                     </div>
-                    <h3 className="art-title" title={rt.hasTranslation ? a.title : undefined}>
-                      {rt.title}
-                    </h3>
+                    <div className="art-title-row">
+                      <h3
+                        className="art-title"
+                        title={rt.hasTranslation ? a.title : undefined}
+                      >
+                        {rt.title}
+                      </h3>
+                      <TriageBadge triage={a.triage} variant="row" />
+                    </div>
                     {rt.snippet && (
                       <p
                         className="art-snippet"
@@ -1030,6 +1162,19 @@ export default function ArticleList({ onToast }: Props) {
         )}
         <div style={{ height: 60 }} />
       </div>
+
+      {!triageProtected && triageFilter === "all" && (
+        <TriageDrawer
+          query={query}
+          unreadOnly={unreadOnly}
+          lowCount={triageCounts.data?.lowReview ?? 0}
+          onOpenArticle={(id) => openArticle(id)}
+          onRescued={() => {
+            void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+            void qc.invalidateQueries({ queryKey: ["articles"] });
+          }}
+        />
+      )}
 
       {hover && <HoverPreview {...hover} feedTitle={hover.article.feedTitle} />}
 

@@ -337,6 +337,8 @@ export interface ArticleSummary {
   articleKind: "standard" | "ai_merged";
   /** Number of source articles merged into this item (0 for standard ones). */
   mergedSourceCount: number;
+  /** AI triage metadata, or null when the article has not been triaged. */
+  triage?: ArticleTriageMeta | null;
 }
 
 /** One original article merged into an AI-deduplicated digest (mirrors
@@ -381,6 +383,8 @@ export interface ArticleDetail {
   articleKind: "standard" | "ai_merged";
   /** Non-empty when `articleKind === "ai_merged"`. */
   mergedSources: MergedSourceRef[];
+  /** AI triage metadata, or null when the article has not been triaged. */
+  triage?: ArticleTriageMeta | null;
 }
 
 export interface SmartCounts {
@@ -402,6 +406,64 @@ export interface Highlight {
   note: string;
   createdAt: string;
 }
+
+/** The list filter pill. `all` folds low-score rows into the drawer. */
+export type TriageFilter = "all" | "pick" | "untriaged" | "low";
+
+export interface ArticleTriageMeta {
+  /** "high" | "normal" | "low" | "rescued" | "failed" */
+  status: string;
+  baseScore: number | null;
+  interestDelta: number;
+  finalScore: number | null;
+  aiTags: string[];
+  reason: string;
+  userRescued: boolean;
+}
+
+export interface InterestSignal {
+  tagNorm: string;
+  tagDisplay: string;
+  weight: number;
+  /** "learned" | "manual" */
+  source: string;
+  hitCount: number;
+  updatedAt: string;
+}
+
+export interface TriageCounts {
+  allVisible: number;
+  pick: number;
+  untriaged: number;
+  lowReview: number;
+  failed: number;
+}
+
+export type TriageProgressEvent =
+  | { type: "started"; data: { runId: string; total: number } }
+  | {
+      type: "batchDone";
+      data: {
+        runId: string;
+        done: number;
+        total: number;
+        high: number;
+        low: number;
+        failed: number;
+      };
+    }
+  | { type: "budgetPaused"; data: { runId: string; done: number; remaining: number } }
+  | {
+      type: "done";
+      data: {
+        runId: string;
+        done: number;
+        high: number;
+        low: number;
+        failed: number;
+        cancelled: boolean;
+      };
+    };
 
 // Mirrors the adjacently-tagged Rust `ArticleQuery` enum.
 export type ArticleQuery =

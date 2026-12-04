@@ -22,6 +22,7 @@ use crate::sanitize;
 use crate::scheduler;
 use crate::state::AppState;
 use crate::translate;
+use papr_core::triage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -1352,6 +1353,7 @@ pub async fn list_articles(
     oldest_first: bool,
     limit: i64,
     offset: i64,
+    triage_filter: Option<TriageFilter>,
 ) -> AppResult<Vec<ArticleSummary>> {
     let conn = state.read().await;
     db::list_articles(
@@ -1362,6 +1364,7 @@ pub async fn list_articles(
         oldest_first,
         limit,
         offset,
+        triage_filter.unwrap_or_default(),
     )
 }
 
@@ -1419,6 +1422,11 @@ pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<(
     let conn = state.db.lock().await;
     db::set_starred(&conn, id, starred)?;
     enqueue_if_connected(&conn, id, "starred", starred);
+    // A star is a strong positive interest signal; the write already holds the
+    // lock, so the few tag upserts ride along rather than spawning a task.
+    if starred {
+        bump_article_tags(&conn, id, 0.9);
+    }
     Ok(())
 }
 
@@ -3662,7 +3670,7 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     // recent-articles tool (which lists real feeds) would miss
                     // them and show every other article instead.
                     if let Ok(hits) =
-                        db::list_articles(conn, &ArticleQuery::AiDedup, false, None, false, 10, 0)
+                        db::list_articles(conn, &ArticleQuery::AiDedup, false, None, false, 10, 0, TriageFilter::All)
                     {
                         for h in hits {
                             out.push_str(&format!(
@@ -5704,7 +5712,7 @@ pub async fn create_highlight(
         return Err(AppError::code("emptyHighlight"));
     }
     let conn = state.db.lock().await;
-    db::insert_highlight(
+    let id = db::insert_highlight(
         &conn,
         &db::NewHighlight {
             article_id,
@@ -5715,7 +5723,10 @@ pub async fn create_highlight(
             color: &color,
             note: &note,
         },
-    )
+    )?;
+    // Highlighting is a deep-reading signal on the article's extracted tags.
+    bump_article_tags(&conn, article_id, 0.6);
+    Ok(id)
 }
 
 /// Every highlight on one article, in reading order.
@@ -5761,6 +5772,335 @@ pub async fn set_highlight_color(
 pub async fn delete_highlight(state: State<'_, AppState>, id: i64) -> AppResult<()> {
     let conn = state.db.lock().await;
     db::delete_highlight(&conn, id)
+}
+
+// ─────────────────────────── AI triage (PR-03) ───────────────────────────
+
+/// Run ids the user cancelled. A Tauri `Channel` is one-way, so cancellation
+/// is a shared flag the batch loop checks between slices.
+static TRIAGE_CANCELLED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+fn triage_is_cancelled(run_id: &str) -> bool {
+    TRIAGE_CANCELLED
+        .lock()
+        .map(|s| s.contains(run_id))
+        .unwrap_or(false)
+}
+
+/// Cancel an in-flight triage run. Completed batches stay persisted.
+#[tauri::command]
+pub async fn triage_cancel_run(run_id: String) -> AppResult<()> {
+    if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
+        set.insert(run_id);
+    }
+    Ok(())
+}
+
+/// Run triage over the pending articles of one view, in batches of 12. Each
+/// batch is gated by the PR-01 budget router and its usage recorded; a hard
+/// budget block stops the run with `BudgetPaused` instead of failing. Low
+/// scores are persisted; `articles.is_read` is never touched.
+fn triage_emit(ch: &Option<Channel<TriageProgressEvent>>, event: TriageProgressEvent) {
+    if let Some(channel) = ch {
+        let _ = channel.send(event);
+    }
+}
+
+/// The triage loop shared by the Tauri command and the post-refresh task.
+/// `on_event` is `None` for the silent background run.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_triage_batch_inner(
+    app: &AppHandle,
+    state: &AppState,
+    run_id: String,
+    query: ArticleQuery,
+    unread_only: bool,
+    include_failed: bool,
+    limit: i64,
+    on_event: Option<Channel<TriageProgressEvent>>,
+) -> AppResult<()> {
+    let limit = limit.clamp(1, triage::MAX_TRIAGE_LIMIT);
+    if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
+        set.remove(&run_id);
+    }
+    let items = {
+        let conn = state.read().await;
+        db::pending_triage_articles(&conn, &query, unread_only, include_failed, limit)?
+    };
+    let total = items.len();
+    triage_emit(
+        &on_event,
+        TriageProgressEvent::Started {
+            run_id: run_id.clone(),
+            total,
+        },
+    );
+    if total == 0 {
+        triage_emit(
+            &on_event,
+            TriageProgressEvent::Done {
+                run_id,
+                done: 0,
+                high: 0,
+                low: 0,
+                failed: 0,
+                cancelled: false,
+            },
+        );
+        return Ok(());
+    }
+
+    let (high_th, low_th) = {
+        let conn = state.read().await;
+        triage::triage_thresholds(&conn)
+    };
+    let http = state.http();
+    let (mut done, mut high, mut low, mut failed) = (0usize, 0usize, 0usize, 0usize);
+    let mut cancelled = false;
+
+    for batch in items.chunks(triage::TRIAGE_BATCH_SIZE) {
+        if triage_is_cancelled(&run_id) {
+            cancelled = true;
+            break;
+        }
+        let resolved = {
+            let conn = state.read().await;
+            match resolve_for_ui(app, &conn, AiTaskKind::Triage, false) {
+                Ok(r) => r,
+                Err(e) if e.code_str() == "aiBudgetExceeded" => {
+                    triage_emit(
+                        &on_event,
+                        TriageProgressEvent::BudgetPaused {
+                            run_id: run_id.clone(),
+                            done,
+                            remaining: total - done,
+                        },
+                    );
+                    triage_emit(
+                        &on_event,
+                        TriageProgressEvent::Done {
+                            run_id: run_id.clone(),
+                            done,
+                            high,
+                            low,
+                            failed,
+                            cancelled: false,
+                        },
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let (system, user) = triage::build_triage_messages(batch);
+        let stamp = UsageStamp::new(&resolved);
+        let model = resolved.cfg.model().to_string();
+        let outcome =
+            ai::complete_chat_usage(&http, &resolved.cfg, &system, &user, ai::CHAT_MAX_TOKENS).await;
+        let parsed = match outcome {
+            Ok((text, usage)) => {
+                stamp.record(&*state.db.lock().await, usage, "ok");
+                let expected: HashSet<i64> = batch.iter().map(|a| a.id).collect();
+                triage::parse_triage_llm_json(&text, &expected)
+            }
+            Err(e) => {
+                log::debug!("triage batch failed: {e}");
+                stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+                HashMap::new()
+            }
+        };
+        let stats = {
+            let conn = state.db.lock().await;
+            triage::apply_triage_results(&conn, batch, &parsed, &model, high_th, low_th)?
+        };
+        done += batch.len();
+        high += stats.high;
+        low += stats.low;
+        failed += stats.failed;
+        triage_emit(
+            &on_event,
+            TriageProgressEvent::BatchDone {
+                run_id: run_id.clone(),
+                done,
+                total,
+                high,
+                low,
+                failed,
+            },
+        );
+    }
+
+    triage_emit(
+        &on_event,
+        TriageProgressEvent::Done {
+            run_id: run_id.clone(),
+            done,
+            high,
+            low,
+            failed,
+            cancelled,
+        },
+    );
+    if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
+        set.remove(&run_id);
+    }
+    let _ = app.emit("triage-updated", ());
+    Ok(())
+}
+
+/// Run triage over the pending articles of one view, in batches of 12. Each
+/// batch is gated by the PR-01 budget router and its usage recorded; a hard
+/// budget block stops the run with `BudgetPaused` instead of failing. Low
+/// scores are persisted; `articles.is_read` is never touched.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn triage_run_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+    query: ArticleQuery,
+    unread_only: bool,
+    include_failed: Option<bool>,
+    limit: Option<i64>,
+    on_event: Channel<TriageProgressEvent>,
+) -> AppResult<()> {
+    run_triage_batch_inner(
+        &app,
+        state.inner(),
+        run_id,
+        query,
+        unread_only,
+        include_failed.unwrap_or(false),
+        limit.unwrap_or(40),
+        Some(on_event),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn triage_get_counts(
+    state: State<'_, AppState>,
+    query: ArticleQuery,
+    unread_only: bool,
+) -> AppResult<TriageCounts> {
+    let conn = state.read().await;
+    db::get_triage_counts(&conn, &query, unread_only)
+}
+
+#[tauri::command]
+pub async fn triage_list_low_review(
+    state: State<'_, AppState>,
+    query: ArticleQuery,
+    unread_only: bool,
+    limit: Option<i64>,
+) -> AppResult<Vec<ArticleSummary>> {
+    let conn = state.read().await;
+    db::list_articles(
+        &conn,
+        &query,
+        unread_only,
+        None,
+        false,
+        limit.unwrap_or(100).clamp(1, 500),
+        0,
+        TriageFilter::Low,
+    )
+}
+
+/// Rescue one low-score article and return its display tags for the toast CTA.
+#[tauri::command]
+pub async fn triage_rescue_article(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<Vec<String>> {
+    let tags = {
+        let conn = state.db.lock().await;
+        let (high_th, _) = triage::triage_thresholds(&conn);
+        db::rescue_article_triage(&conn, article_id, high_th)?
+    };
+    let _ = app.emit("feeds-updated", 0);
+    refresh_unread_surfaces(&app).await;
+    Ok(tags)
+}
+
+/// User-confirmed bulk read of low-score review rows. The frontend delays this
+/// behind a 6-second undo window, so the undo never needs a backend rollback.
+#[tauri::command]
+pub async fn triage_dismiss_low_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_ids: Vec<i64>,
+) -> AppResult<usize> {
+    let changed = {
+        let conn = state.db.lock().await;
+        let connected = db::is_freshrss_connected(&conn);
+        db::dismiss_low_triage_articles(&conn, &article_ids, connected)?
+    };
+    let _ = app.emit("feeds-updated", 0);
+    refresh_unread_surfaces(&app).await;
+    Ok(changed)
+}
+
+#[tauri::command]
+pub async fn triage_list_interest_signals(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<InterestSignal>> {
+    let conn = state.read().await;
+    db::list_interest_signals(&conn, 100)
+}
+
+/// Add or edit a manual interest tag. Manual signals never decay.
+#[tauri::command]
+pub async fn triage_upsert_interest_signal(
+    state: State<'_, AppState>,
+    tag: String,
+    weight: f64,
+) -> AppResult<()> {
+    let Some((norm, display)) = triage::normalize_tag(&tag) else {
+        return Err(AppError::code("emptyTag"));
+    };
+    let conn = state.db.lock().await;
+    db::upsert_manual_interest_signal(&conn, &norm, &display, weight)?;
+    triage::recompute_unread_triage_scores(&conn)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn triage_delete_interest_signal(
+    state: State<'_, AppState>,
+    tag_norm: String,
+) -> AppResult<()> {
+    let conn = state.db.lock().await;
+    db::delete_interest_signal(&conn, &tag_norm)?;
+    triage::recompute_unread_triage_scores(&conn)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn triage_clear_interest_signals(state: State<'_, AppState>) -> AppResult<()> {
+    let conn = state.db.lock().await;
+    db::clear_interest_signals(&conn)?;
+    triage::recompute_unread_triage_scores(&conn)?;
+    Ok(())
+}
+
+/// Bump every extracted tag of an article by `delta` (star / highlight
+/// feedback). Runs inline under the writer lock — a handful of tiny upserts.
+fn bump_article_tags(conn: &rusqlite::Connection, article_id: i64, delta: f64) {
+    match db::article_ai_tags(conn, article_id) {
+        Ok(tags) => {
+            for (norm, display) in tags {
+                if let Err(e) = db::bump_interest_signal(
+                    conn, &norm, &display, delta, "learned", -3.0, 3.0,
+                ) {
+                    log::debug!("interest signal bump failed: {e}");
+                }
+            }
+        }
+        Err(e) => log::debug!("interest signal read failed: {e}"),
+    }
 }
 
 #[cfg(test)]

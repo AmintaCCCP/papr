@@ -207,6 +207,7 @@ const mountAndAwaitTrigger = async () => {
       false,
       PAGE,
       0,
+      "all",
     );
   });
   return { container, el };

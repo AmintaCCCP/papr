@@ -11,10 +11,11 @@ mod toon;
 
 use clap::{Parser, Subcommand};
 use papr_core::ai;
+use papr_core::triage;
 use papr_core::db;
 use papr_core::embeddings::{self, EmbeddingManager, EmbeddingSettings};
 use papr_core::ingestion::{fetch, parse, refresh};
-use papr_core::models::{ArticleQuery, RuleCondition, RuleRewrite};
+use papr_core::models::{ArticleQuery, RuleCondition, RuleRewrite, TriageFilter};
 use papr_core::search::{self, SearchMode};
 use papr_core::sync;
 use rusqlite::{params, Connection};
@@ -124,6 +125,11 @@ enum Cmd {
     },
     /// List tags with their article counts.
     Tags,
+    /// AI triage: status | run | rescue (anti-FOMO, never auto-marks read).
+    Triage {
+        #[command(subcommand)]
+        cmd: TriageCmd,
+    },
     /// Subscribe to a feed by URL (auto-discovers the feed, then fetches it).
     Subscribe {
         /// A feed URL, or a site URL to auto-discover a feed from.
@@ -515,6 +521,26 @@ enum AdminCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum TriageCmd {
+    /// Show triage counts and the strongest interest signals.
+    Status,
+    /// Triage pending articles with the configured AI model.
+    Run {
+        /// Maximum articles to triage (default 40, cap 120).
+        #[arg(long, default_value_t = 40)]
+        limit: i64,
+        /// Also retry articles whose last triage attempt failed.
+        #[arg(long)]
+        retry_failed: bool,
+    },
+    /// Rescue one low-score article and learn its tags as interests.
+    Rescue {
+        /// The article id.
+        id: i64,
+    },
+}
+
 #[derive(clap::Args)]
 struct ListArgs {
     /// Only this feed id.
@@ -545,6 +571,9 @@ struct ListArgs {
     /// separated: author, url, snippet, type, feed_id, published.
     #[arg(long, value_name = "F1,F2")]
     fields: Option<String>,
+    /// AI triage slice: all (default; low rows hidden), pick, untriaged, low.
+    #[arg(long, default_value = "all", value_parser = ["all", "pick", "untriaged", "low"])]
+    triage: String,
 }
 
 #[derive(clap::Args)]
@@ -596,6 +625,7 @@ async fn run(cli: Cli) -> Result<String, AxiError> {
         Some(Cmd::Index { cmd }) => cmd_index(&path, cmd).await,
         Some(Cmd::Mark { state, ids }) => cmd_mark(&path, &state, &ids),
         Some(Cmd::Tags) => cmd_tags(&path),
+        Some(Cmd::Triage { cmd }) => cmd_triage(&path, cmd).await,
         Some(Cmd::Subscribe { url, folder }) => cmd_subscribe(&path, &url, folder).await,
         Some(Cmd::Refresh { feed, folder }) => cmd_refresh(&path, feed, folder).await,
         Some(Cmd::Unsubscribe { id, yes }) => cmd_unsubscribe(&path, id, yes),
@@ -720,10 +750,10 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
 
     // Most recent unread first; fall back to recent reads when the inbox is clear.
     let recent =
-        db::list_articles(&conn, &ArticleQuery::All, true, None, false, 10, 0).map_err(db_err)?;
+        db::list_articles(&conn, &ArticleQuery::All, true, None, false, 10, 0, TriageFilter::All).map_err(db_err)?;
     let inbox_clear = recent.is_empty();
     let recent = if inbox_clear {
-        db::list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0).map_err(db_err)?
+        db::list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
     } else {
         recent
     };
@@ -824,8 +854,23 @@ fn cmd_list(path: &Path, args: ListArgs) -> Result<String, AxiError> {
     let (query, unread_only) = resolve_query(&args);
     let limit = clamp_limit(args.limit);
     let offset = clamp_offset(args.offset);
-    let rows = db::list_articles(&conn, &query, unread_only, None, false, limit, offset)
-        .map_err(db_err)?;
+    let triage_filter = match args.triage.as_str() {
+        "pick" => TriageFilter::Pick,
+        "untriaged" => TriageFilter::Untriaged,
+        "low" => TriageFilter::Low,
+        _ => TriageFilter::All,
+    };
+    let rows = db::list_articles(
+        &conn,
+        &query,
+        unread_only,
+        None,
+        false,
+        limit,
+        offset,
+        triage_filter,
+    )
+    .map_err(db_err)?;
     let total = count_articles(&conn, &query, unread_only).map_err(db_err)?;
 
     let shown = rows.len();
@@ -886,6 +931,7 @@ fn cmd_read(path: &Path, args: ReadArgs) -> Result<String, AxiError> {
             false,
             clamp_limit(args.limit),
             0,
+            TriageFilter::All,
         )
         .map_err(db_err)?
         .into_iter()
@@ -2175,6 +2221,165 @@ fn cmd_settings(path: &Path, cmd: SettingsCmd) -> Result<String, AxiError> {
             } else {
                 ok_line(format!("{key}: {value}"))
             }
+        }
+    }
+}
+
+/// Build the main AI slot config from settings, mirroring the desktop's
+/// Strong slot. The CLI has no task router; triage uses this one slot.
+fn triage_ai_config(conn: &Connection) -> Result<ai::AiConfig, AxiError> {
+    let get = |name: &str| {
+        db::get_setting(conn, name)
+            .map_err(db_err)
+            .map(|v| v.unwrap_or_default())
+    };
+    ai::AiConfig::new(
+        Some(get("ai_provider")?),
+        Some(get("ai_api_key")?),
+        Some(get("ai_model")?),
+        Some(get("ai_base_url")?),
+    )
+    .map_err(|e| AxiError::runtime(format!("AI is not configured: {e}")))
+}
+
+fn triage_run_status(conn: &Connection) -> Result<String, AxiError> {
+    let counts = db::get_triage_counts(conn, &ArticleQuery::All, true).map_err(db_err)?;
+    let signals = db::list_interest_signals(conn, 10).map_err(db_err)?;
+    let mut d = Doc::new();
+    d.set("visible", counts.all_visible);
+    d.set("pick", counts.pick);
+    d.set("untriaged", counts.untriaged);
+    d.set("low_review", counts.low_review);
+    d.set("failed", counts.failed);
+    d.set(
+        "interest_signals",
+        serde_json::Value::Array(
+            signals
+                .iter()
+                .map(|s| {
+                    json!({
+                        "tag": s.tag_display,
+                        "weight": (s.weight * 10.0).round() / 10.0,
+                        "source": s.source,
+                        "hits": s.hit_count,
+                    })
+                })
+                .collect(),
+        ),
+    );
+    d.help(vec![
+        "Run `papr triage run --limit 40` to triage pending articles".into(),
+        "Run `papr triage rescue <id>` to rescue a low-score article".into(),
+    ]);
+    Ok(d.into_toon())
+}
+
+async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
+    match cmd {
+        TriageCmd::Status => {
+            let conn = open_ro(path)?;
+            triage_run_status(&conn)
+        }
+        TriageCmd::Rescue { id } => {
+            let conn = open_rw(path)?;
+            let (high_th, _) = triage::triage_thresholds(&conn);
+            let tags = db::rescue_article_triage(&conn, id, high_th).map_err(db_err)?;
+            triage::recompute_unread_triage_scores(&conn).map_err(db_err)?;
+            let mut d = Doc::new();
+            d.set("rescued", id);
+            d.set("tags", serde_json::Value::Array(tags.into_iter().map(Value::String).collect()));
+            Ok(d.into_toon())
+        }
+        TriageCmd::Run { limit, retry_failed } => {
+            let conn = open_rw(path)?;
+            let cfg = triage_ai_config(&conn)?;
+            let budget_limit = db::setting_parsed::<f64>(&conn, "ai_budget_monthly_usd", 0.0);
+            let used = db::current_month_cloud_usd(&conn).unwrap_or(0.0);
+            if !cfg.is_local() && budget_limit > 0.0 && used >= budget_limit {
+                return Err(AxiError::usage(
+                    "monthly AI budget reached; raise it in settings or use a local model",
+                    vec!["Run `papr settings set ai_budget_monthly_usd <usd>`".into()],
+                ));
+            }
+            let limit = limit.clamp(1, triage::MAX_TRIAGE_LIMIT);
+            let items = db::pending_triage_articles(
+                &conn,
+                &ArticleQuery::All,
+                true,
+                retry_failed,
+                limit,
+            )
+            .map_err(db_err)?;
+            if items.is_empty() {
+                return ok_line("no pending articles to triage".into());
+            }
+            let (high_th, low_th) = triage::triage_thresholds(&conn);
+            let client = http_client()?;
+            let model = cfg.model().to_string();
+            let mut done = 0usize;
+            let mut high = 0usize;
+            let mut low = 0usize;
+            let mut failed = 0usize;
+            for batch in items.chunks(triage::TRIAGE_BATCH_SIZE) {
+                let (system, user) = triage::build_triage_messages(batch);
+                let started = std::time::Instant::now();
+                let (text, usage) = ai::complete_chat_usage(
+                    &client,
+                    &cfg,
+                    &system,
+                    &user,
+                    ai::CHAT_MAX_TOKENS,
+                )
+                .await
+                .map_err(|e| AxiError::runtime(format!("AI request failed: {e}")))?;
+                let cost = ai::estimate_cost_usd(
+                    &model,
+                    cfg.is_local(),
+                    usage.input_tokens,
+                    usage.output_tokens,
+                );
+                db::record_ai_usage(
+                    &conn,
+                    &db::NewAiUsageLog {
+                        task_kind: "triage",
+                        tier: cfg.tier().as_str(),
+                        provider: cfg.provider_str(),
+                        model: &model,
+                        is_local: cfg.is_local(),
+                        input_tokens: usage.input_tokens as i64,
+                        output_tokens: usage.output_tokens as i64,
+                        estimated_usd: cost,
+                        is_estimated: usage.is_estimated,
+                        latency_ms: started.elapsed().as_millis() as i64,
+                        status: "ok",
+                    },
+                )
+                .map_err(db_err)?;
+                let expected: std::collections::HashSet<i64> =
+                    batch.iter().map(|a| a.id).collect();
+                let parsed = triage::parse_triage_llm_json(&text, &expected);
+                let stats = triage::apply_triage_results(
+                    &conn, batch, &parsed, &model, high_th, low_th,
+                )
+                .map_err(db_err)?;
+                done += batch.len();
+                high += stats.high;
+                low += stats.low;
+                failed += stats.failed;
+            }
+            let mut d = Doc::new();
+            d.set("done", done);
+            d.set("high", high);
+            d.set("low", low);
+            d.set("failed", failed);
+            d.set("model", model);
+            if low > 0 {
+                d.help(vec![
+                    "Run `papr list --triage low` to review low-score articles".into(),
+                    "Run `papr triage rescue <id>` to rescue one".into(),
+                ]);
+            }
+            Ok(d.into_toon())
         }
     }
 }

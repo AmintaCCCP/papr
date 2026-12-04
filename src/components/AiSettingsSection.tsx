@@ -760,6 +760,8 @@ export default function AiSettingsSection({
         </Row>
       </div>
 
+      <TriageSettingsSection onToast={onToast} />
+
       <SemanticIndexSection onToast={onToast} />
 
       {confirmClear && (
@@ -1223,5 +1225,190 @@ function Select<T extends string>({
         </option>
       ))}
     </select>
+  );
+}
+
+/** "AI triage & interest profile" settings group. Kept beside the routing
+ *  controls because triage consumes the Fast/local slot configured above. */
+function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const autoQ = useQuery({
+    queryKey: ["setting", "triage_auto_on_refresh"],
+    queryFn: () => api.getSetting("triage_auto_on_refresh"),
+  });
+  const highQ = useQuery({
+    queryKey: ["setting", "triage_high_threshold"],
+    queryFn: () => api.getSetting("triage_high_threshold"),
+  });
+  const lowQ = useQuery({
+    queryKey: ["setting", "triage_low_threshold"],
+    queryFn: () => api.getSetting("triage_low_threshold"),
+  });
+  const signalsQ = useQuery({
+    queryKey: ["triage-interest-signals"],
+    queryFn: api.triageListInterestSignals,
+  });
+
+  const [auto, setAuto] = useState(false);
+  const [high, setHigh] = useState(7.5);
+  const [low, setLow] = useState(4.0);
+  const [seeded, setSeeded] = useState(false);
+  const [newTag, setNewTag] = useState("");
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  if (!seeded && autoQ.isFetched && highQ.isFetched && lowQ.isFetched) {
+    setAuto(autoQ.data === "1");
+    const h = Number(highQ.data);
+    const l = Number(lowQ.data);
+    if (Number.isFinite(h)) setHigh(h);
+    if (Number.isFinite(l)) setLow(l);
+    setSeeded(true);
+  }
+
+  const persist = async (key: string, value: string) => {
+    try {
+      await api.setSetting(key, value);
+      await qc.invalidateQueries({ queryKey: ["setting", key] });
+      onToast(t("settings.advanced.aiSaved", { label: t("triage.settingsHeading") }));
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const refreshAfterProfile = () => {
+    void qc.invalidateQueries({ queryKey: ["triage-interest-signals"] });
+    void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+    void qc.invalidateQueries({ queryKey: ["articles"] });
+    void qc.invalidateQueries({ queryKey: ["triage-low"] });
+  };
+
+  const addSignal = async (weight: number) => {
+    const tag = newTag.trim();
+    if (!tag) return;
+    try {
+      await api.triageUpsertInterestSignal(tag, weight);
+      setNewTag("");
+      refreshAfterProfile();
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  return (
+    <div className="settings-group triage-settings">
+      <h3 className="settings-group-title">{t("triage.settingsHeading")}</h3>
+      <Row label={t("triage.autoOnRefresh")} desc={t("triage.autoOnRefreshDesc")}>
+        <Toggle
+          checked={auto}
+          onChange={(v) => {
+            setAuto(v);
+            void persist("triage_auto_on_refresh", v ? "1" : "0");
+          }}
+        />
+      </Row>
+      <Row label={t("triage.highThreshold")} desc={t("triage.highThresholdDesc")}>
+        <input
+          type="range"
+          min={6}
+          max={9}
+          step={0.5}
+          value={high}
+          onChange={(e) => {
+            const next = Math.min(9, Math.max(6, Number(e.target.value)));
+            setHigh(next);
+            if (next - 1 < low) setLow(Math.max(2, next - 1));
+          }}
+          onMouseUp={() => void persist("triage_high_threshold", String(high))}
+          onTouchEnd={() => void persist("triage_high_threshold", String(high))}
+        />
+      </Row>
+      <Row label={t("triage.lowThreshold")} desc={t("triage.lowThresholdDesc")}>
+        <input
+          type="range"
+          min={2}
+          max={5.5}
+          step={0.5}
+          value={low}
+          onChange={(e) => {
+            const next = Math.min(high - 1, Math.max(2, Number(e.target.value)));
+            setLow(next);
+          }}
+          onMouseUp={() => void persist("triage_low_threshold", String(low))}
+          onTouchEnd={() => void persist("triage_low_threshold", String(low))}
+        />
+      </Row>
+
+      <h4 className="settings-subtitle">{t("triage.interestProfileHeading")}</h4>
+      <div className="triage-signal-list">
+        {(signalsQ.data ?? []).map((s) => (
+          <span
+            key={s.tagNorm}
+            className={`triage-signal-chip ${s.weight < 0 ? "negative" : "positive"}`}
+          >
+            #{s.tagDisplay} {s.weight >= 0 ? "+" : ""}
+            {s.weight.toFixed(1)}
+            <button
+              type="button"
+              aria-label={t("triage.removeSignal")}
+              onClick={() => {
+                void api
+                  .triageDeleteInterestSignal(s.tagNorm)
+                  .then(refreshAfterProfile)
+                  .catch(reportError);
+              }}
+            >
+              ×
+            </button>
+          </span>
+        ))}
+        {(signalsQ.data ?? []).length === 0 && (
+          <span className="settings-group-desc">{t("triage.profileEmpty")}</span>
+        )}
+      </div>
+      <div className="triage-signal-add">
+        <input
+          className="s-text-input"
+          type="text"
+          value={newTag}
+          placeholder={t("triage.addSignalPlaceholder")}
+          onChange={(e) => setNewTag(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void addSignal(1.5);
+          }}
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+        />
+        <button type="button" className="s-btn" onClick={() => void addSignal(1.5)}>
+          {t("triage.addSignal")}
+        </button>
+        <button type="button" className="s-btn" onClick={() => void addSignal(-2.0)}>
+          {t("triage.blockSignal")}
+        </button>
+        <button
+          type="button"
+          className="s-btn ghost"
+          onClick={() => setConfirmReset(true)}
+        >
+          {t("triage.resetProfile")}
+        </button>
+      </div>
+      {confirmReset && (
+        <ConfirmDialog
+          title={t("triage.resetProfile")}
+          message={t("triage.resetConfirm")}
+          confirmLabel={t("triage.resetProfile")}
+          onClose={() => setConfirmReset(false)}
+          onConfirm={() => {
+            setConfirmReset(false);
+            void api
+              .triageClearInterestSignals()
+              .then(refreshAfterProfile)
+              .catch(reportError);
+          }}
+        />
+      )}
+    </div>
   );
 }

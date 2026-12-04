@@ -44,6 +44,10 @@ import type {
   Tag,
   TranslateEvent,
   UndoDedupResult,
+  TriageCounts,
+  TriageFilter,
+  InterestSignal,
+  TriageProgressEvent,
 } from "./types";
 
 // ── folders ──
@@ -133,6 +137,7 @@ export const listArticles = (
   oldestFirst: boolean,
   limit: number,
   offset: number,
+  triageFilter: TriageFilter = "all",
 ) =>
   invoke<ArticleSummary[]>("list_articles", {
     query,
@@ -141,7 +146,59 @@ export const listArticles = (
     oldestFirst,
     limit,
     offset,
+    triageFilter,
   });
+
+// ── AI triage (PR-03) ──
+export function triageRunBatch(
+  runId: string,
+  query: ArticleQuery,
+  unreadOnly: boolean,
+  includeFailed: boolean,
+  limit: number,
+  onEvent: (e: TriageProgressEvent) => void,
+): Promise<void> {
+  const channel = new Channel<TriageProgressEvent>();
+  channel.onmessage = onEvent;
+  return invoke<void>("triage_run_batch", {
+    runId,
+    query,
+    unreadOnly,
+    includeFailed,
+    limit,
+    onEvent: channel,
+  });
+}
+
+export const triageCancelRun = (runId: string) =>
+  invoke<void>("triage_cancel_run", { runId });
+
+export const triageGetCounts = (query: ArticleQuery, unreadOnly: boolean) =>
+  invoke<TriageCounts>("triage_get_counts", { query, unreadOnly });
+
+export const triageListLowReview = (
+  query: ArticleQuery,
+  unreadOnly: boolean,
+  limit = 100,
+) => invoke<ArticleSummary[]>("triage_list_low_review", { query, unreadOnly, limit });
+
+export const triageRescueArticle = (articleId: number) =>
+  invoke<string[]>("triage_rescue_article", { articleId });
+
+export const triageDismissLowBatch = (articleIds: number[]) =>
+  invoke<number>("triage_dismiss_low_batch", { articleIds });
+
+export const triageListInterestSignals = () =>
+  invoke<InterestSignal[]>("triage_list_interest_signals");
+
+export const triageUpsertInterestSignal = (tag: string, weight: number) =>
+  invoke<void>("triage_upsert_interest_signal", { tag, weight });
+
+export const triageDeleteInterestSignal = (tagNorm: string) =>
+  invoke<void>("triage_delete_interest_signal", { tagNorm });
+
+export const triageClearInterestSignals = () =>
+  invoke<void>("triage_clear_interest_signals");
 
 /** Hybrid / keyword / semantic search: returns article summaries with the leg
  *  that surfaced each hit, so ⌘K can label it. Empty query → empty list. */

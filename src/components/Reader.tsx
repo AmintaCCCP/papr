@@ -37,6 +37,7 @@ import { IntegrationIcon } from "./SettingsDialog";
 import TagPicker from "./TagPicker";
 import HighlightLayer from "./HighlightLayer";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
+import TriageBadge from "./TriageBadge";
 import Lightbox from "./Lightbox";
 import RelatedArticles from "./RelatedArticles";
 
@@ -1337,6 +1338,25 @@ export default function Reader({ onToast }: Props) {
     setShowTranslation(true);
   };
 
+  const rescueFromTriage = async () => {
+    try {
+      const tags = await api.triageRescueArticle(a.id);
+      void qc.invalidateQueries({ queryKey: ["article", a.id] });
+      void qc.invalidateQueries({ queryKey: ["articles"] });
+      void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+      void qc.invalidateQueries({ queryKey: ["triage-low"] });
+      toast.show(t("triage.rescuedToast"));
+      const top = tags[0];
+      if (top) {
+        window.dispatchEvent(
+          new CustomEvent("papr:create-topic-from-tag", { detail: { tag: top } }),
+        );
+      }
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
   const ytId = a.sourceType === "youtube" ? youtubeId(a.url) : null;
   // (`isXPost` is computed above, alongside the body selection it also gates:
   // an X article is a single rendered tweet card, so the generic title line —
@@ -1638,6 +1658,8 @@ export default function Reader({ onToast }: Props) {
               )}
             </div>
           )}
+
+          <TriageBadge triage={a.triage} variant="reader" onRescue={rescueFromTriage} />
 
           {a.tags.length > 0 && (
             <div className="article-tags">
