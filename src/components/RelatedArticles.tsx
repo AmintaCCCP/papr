@@ -32,7 +32,7 @@ export default function RelatedArticles({ articleId, onSelectArticle }: Props) {
   // batch lands, refresh every mounted related strip so a row that was empty
   // (not yet embedded) appears without reopening the article.
   useEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     const unlisten = listen("embedding:index-progress", () => {
       void qc.invalidateQueries({ queryKey: ["related"] });
     });
