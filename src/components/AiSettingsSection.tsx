@@ -12,6 +12,7 @@ import * as api from "../api";
 import { useUi } from "../store";
 import { LANGUAGES, type Language } from "../i18n";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { isComposingKey } from "../lib/ime";
 import { saveTextFile } from "../lib/save";
 import { errorText } from "../lib/errors";
 import { reportError } from "../toast";
@@ -1257,7 +1258,10 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
   const [newTag, setNewTag] = useState("");
   const [confirmReset, setConfirmReset] = useState(false);
 
-  if (!seeded && autoQ.isFetched && highQ.isFetched && lowQ.isFetched) {
+  const settingsError = autoQ.isError || highQ.isError || lowQ.isError;
+  // Seed only after every query succeeds: `isFetched` is also true on error,
+  // which would lock the defaults in until the component remounts.
+  if (!seeded && autoQ.isSuccess && highQ.isSuccess && lowQ.isSuccess) {
     setAuto(autoQ.data === "1");
     // An absent setting is `null`; `Number(null)` is 0, which would override
     // the defaults with an out-of-range slider value.
@@ -1290,12 +1294,12 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
   // Commit the high threshold on mouse/touch release or a keyboard change;
   // when the clamp moved the low bound, save that alongside it.
   const commitHigh = () => {
-    void persist("triage_high_threshold", String(high));
+    // Always persist the low bound too: onChange may already have lowered the
+    // local value while the stored setting still holds the old, higher one.
     const safeLow = Math.min(low, Math.max(2, high - 1));
-    if (safeLow !== low) {
-      setLow(safeLow);
-      void persist("triage_low_threshold", String(safeLow));
-    }
+    if (safeLow !== low) setLow(safeLow);
+    void persist("triage_high_threshold", String(high));
+    void persist("triage_low_threshold", String(safeLow));
   };
   const commitLow = () => {
     void persist("triage_low_threshold", String(low));
@@ -1306,7 +1310,9 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
     if (!tag) return;
     try {
       await api.triageUpsertInterestSignal(tag, weight);
-      setNewTag("");
+      // Only clear the field if the user has not typed a new tag meanwhile;
+      // a late response must not discard an unsubmitted draft.
+      setNewTag((cur) => (cur.trim() === tag ? "" : cur));
       refreshAfterProfile();
     } catch (e) {
       reportError(e);
@@ -1316,6 +1322,21 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
   return (
     <div className="settings-group triage-settings">
       <h3 className="settings-group-title">{t("triage.settingsHeading")}</h3>
+      {settingsError && (
+        <div className="settings-group-desc">
+          {t("common.loadFailed")}{" "}
+          <button
+            type="button"
+            onClick={() => {
+              if (autoQ.isError) void autoQ.refetch();
+              if (highQ.isError) void highQ.refetch();
+              if (lowQ.isError) void lowQ.refetch();
+            }}
+          >
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
       <Row label={t("triage.autoOnRefresh")} desc={t("triage.autoOnRefreshDesc")}>
         <Toggle
           checked={auto}
@@ -1405,7 +1426,10 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           placeholder={t("triage.addSignalPlaceholder")}
           onChange={(e) => setNewTag(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") void addSignal(1.5);
+            // Enter that confirms an IME candidate must not submit the tag.
+            if (e.key === "Enter" && !isComposingKey(e.nativeEvent)) {
+              void addSignal(1.5);
+            }
           }}
           autoCorrect="off"
           autoCapitalize="off"
