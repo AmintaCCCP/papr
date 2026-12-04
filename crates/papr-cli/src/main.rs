@@ -749,12 +749,22 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
     let feeds = db::list_feeds(&conn).map_err(db_err)?;
 
     // Most recent unread first. Low-score rows are folded into the review
-    // drawer, so an empty list does not mean the inbox is clear.
-    let visible_unread =
-        db::list_articles_with_triage(&conn, &ArticleQuery::All, true, None, false, 10, 0, TriageFilter::All).map_err(db_err)?;
+    // drawer, so an empty list does not mean the inbox is clear. A pre-triage
+    // (v28) database has no article_triage table, so fall back to the plain
+    // query exactly like `cmd_list`.
+    let has_triage = table_exists(&conn, "article_triage");
+    let visible_unread = if has_triage {
+        db::list_articles_with_triage(&conn, &ArticleQuery::All, true, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
+    } else {
+        db::list_articles(&conn, &ArticleQuery::All, true, None, false, 10, 0).map_err(db_err)?
+    };
     let inbox_clear = unread == 0;
     let recent = if inbox_clear {
-        db::list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
+        if has_triage {
+            db::list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
+        } else {
+            db::list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0).map_err(db_err)?
+        }
     } else {
         visible_unread
     };
@@ -779,7 +789,7 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
     if !inbox_clear && unread > recent.len() as i64 {
         help.push(format!("Run `papr list` to see all {unread} unread"));
     }
-    if !inbox_clear && recent.is_empty() {
+    if !inbox_clear && recent.is_empty() && has_triage {
         help.push(
             "All unread articles are in the low-score review drawer; \
              run `papr list --triage low` to review them"
