@@ -103,6 +103,7 @@ export default function TriageBadge({ triage, variant, onRescue }: Props) {
       <span
         ref={anchor}
         className={`triage-badge ${triage.status === "rescued" ? "rescued" : ""}`}
+        data-no-hover-preview
         tabIndex={0}
         aria-describedby={open ? id : undefined}
         onMouseEnter={show}

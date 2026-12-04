@@ -136,4 +136,21 @@ describe("TriageDrawer", () => {
     });
     await waitFor(() => expect(h.dismiss).toHaveBeenCalledWith([1, 2]));
   });
+
+  it("dismisses from the collapsed bar by snapshotting the low ids", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { getByText, queryByText } = renderDrawer();
+    // Still collapsed: the list never rendered, so the ids come from a fetch.
+    expect(queryByText("榫卯书桌")).toBeNull();
+    expect(h.listLow).not.toHaveBeenCalled();
+
+    fireEvent.click(getByText(/Mark these as read/));
+    await waitFor(() => expect(h.listLow).toHaveBeenCalled());
+    expect(h.dismiss).not.toHaveBeenCalled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(6100);
+    });
+    await waitFor(() => expect(h.dismiss).toHaveBeenCalledWith([1, 2]));
+  });
 });

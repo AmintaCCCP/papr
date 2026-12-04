@@ -114,6 +114,8 @@ pub async fn refresh_all(
                     true,
                     false,
                     crate::triage::REFRESH_TRIAGE_LIMIT,
+                    false,
+                    None,
                     None,
                 )
                 .await

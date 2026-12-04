@@ -1319,8 +1319,23 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
             setHigh(next);
             if (next - 1 < low) setLow(Math.max(2, next - 1));
           }}
-          onMouseUp={() => void persist("triage_high_threshold", String(high))}
-          onTouchEnd={() => void persist("triage_high_threshold", String(high))}
+          onMouseUp={() => {
+            void persist("triage_high_threshold", String(high));
+            // Keep low strictly below high even when dragging high down.
+            const safeLow = Math.min(low, Math.max(2, high - 1));
+            if (safeLow !== low) {
+              setLow(safeLow);
+              void persist("triage_low_threshold", String(safeLow));
+            }
+          }}
+          onTouchEnd={() => {
+            void persist("triage_high_threshold", String(high));
+            const safeLow = Math.min(low, Math.max(2, high - 1));
+            if (safeLow !== low) {
+              setLow(safeLow);
+              void persist("triage_low_threshold", String(safeLow));
+            }
+          }}
         />
       </Row>
       <Row label={t("triage.lowThreshold")} desc={t("triage.lowThresholdDesc")}>

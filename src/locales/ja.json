@@ -15,7 +15,8 @@
     "justNow": "たった今",
     "relMinutes": "{{count}}分",
     "relHours": "{{count}}時間",
-    "relDays": "{{count}}日"
+    "relDays": "{{count}}日",
+    "loadFailed": "読み込めませんでした。再試行してください。"
   },
   "crash": {
     "title": "問題が発生しました",
@@ -205,7 +206,14 @@
     "indexProgress": "意味モデルをダウンロード中 {{pct}}%",
     "indexEnableCta": "オフライン意味検索を有効にする",
     "semanticEmpty": "意味的に関連する記事はありません",
-    "semanticNeedsModel": "意味モデルはまだダウンロードされていません"
+    "semanticNeedsModel": "意味モデルはまだダウンロードされていません",
+    "actionTriageRun": "このビューで AI トリアージを実行",
+    "actionTriageFilterAll": "トリアージ絞り込み：すべて",
+    "actionTriageFilterPick": "トリアージ絞り込み：高シグナル",
+    "actionTriageFilterUntriaged": "トリアージ絞り込み：未トリアージ",
+    "actionTriageFilterLow": "トリアージ絞り込み：低スコア確認",
+    "actionTriageToggleDrawer": "低スコア確認ドロワーの開閉",
+    "actionTriageRescue": "選択中の低スコア記事を救済"
   },
   "ai": {
     "title": "AIアシスタント",
@@ -1169,7 +1177,7 @@
     "running": "トリアージ中 {{done}}/{{total}}",
     "cancel": "キャンセル",
     "doneToast": "{{count}} 件をトリアージ · ピックアップ {{high}} 件",
-    "budgetPaused": "本日のトリアージ上限に達しました。残りは未トリアージのままです",
+    "budgetPaused": "今月のトリアージ上限に達しました。残りは未トリアージのままです",
     "partialFailed": "{{count}} 件を解析できませんでした",
     "retryFailed": "失敗を再試行",
     "drawerTitle": "低関連度の確認待ち · {{count}} 件",
@@ -1201,6 +1209,14 @@
     "resetProfile": "プロフィールをリセット",
     "resetConfirm": "学習済みおよび手動の興味シグナルをすべて消去しますか？",
     "profileEmpty": "興味シグナルはまだありません。",
-    "removeSignal": "シグナルを削除"
+    "removeSignal": "シグナルを削除",
+    "emptyLow": "レビューする低関連記事はありません。",
+    "emptyPick": "高シグナルの記事はまだありません。",
+    "emptyUntriaged": "すべての記事がトリアージ済みです。",
+    "noAiConfigured": "AI が未設定です。クラウドキーかローカル Ollama モデルを設定してから実行してください。",
+    "openAiSettings": "AI 設定を開く",
+    "cancelledToast": "トリアージを停止しました。完了したバッチは保存されています。",
+    "nothingToTriage": "トリアージする新しい記事はありません。",
+    "taggedFallbackToast": "#{{tag}} をタグに追加しました"
   }
 }

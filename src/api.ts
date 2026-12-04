@@ -230,12 +230,14 @@ export const articleIndex = (
   unreadOnly: boolean,
   oldestFirst: boolean,
   articleId: number,
+  triageFilter: TriageFilter = "all",
 ) =>
   invoke<number | null>("article_index", {
     query,
     unreadOnly,
     oldestFirst,
     articleId,
+    triageFilter,
   });
 
 export const getArticle = (id: number) =>

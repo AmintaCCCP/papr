@@ -4876,6 +4876,35 @@ button { font-family: inherit; }
   cursor: pointer;
 }
 
+.triage-notice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+  padding: 4px 14px;
+  font: 11px var(--mono);
+  color: var(--muted);
+  border-bottom: 1px solid var(--hair);
+}
+.triage-notice.is-warn {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--accent-ink) 7%, transparent);
+}
+.triage-notice.is-budget {
+  color: var(--muted);
+}
+.triage-notice button {
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink);
+  font: 500 11px var(--mono);
+  cursor: pointer;
+}
+.triage-notice .triage-notice-close {
+  margin-left: auto;
+  color: var(--muted);
+}
+
 .triage-badge {
   display: inline-flex;
   align-items: center;

@@ -750,10 +750,10 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
 
     // Most recent unread first; fall back to recent reads when the inbox is clear.
     let recent =
-        db::list_articles(&conn, &ArticleQuery::All, true, None, false, 10, 0, TriageFilter::All).map_err(db_err)?;
+        db::list_articles_with_triage(&conn, &ArticleQuery::All, true, None, false, 10, 0, TriageFilter::All).map_err(db_err)?;
     let inbox_clear = recent.is_empty();
     let recent = if inbox_clear {
-        db::list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
+        db::list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
     } else {
         recent
     };
@@ -860,7 +860,7 @@ fn cmd_list(path: &Path, args: ListArgs) -> Result<String, AxiError> {
         "low" => TriageFilter::Low,
         _ => TriageFilter::All,
     };
-    let rows = db::list_articles(
+    let rows = db::list_articles_with_triage(
         &conn,
         &query,
         unread_only,
@@ -923,7 +923,7 @@ fn cmd_read(path: &Path, args: ReadArgs) -> Result<String, AxiError> {
         } else {
             ArticleQuery::Tag(args.tag.unwrap())
         };
-        db::list_articles(
+        db::list_articles_with_triage(
             &conn,
             &query,
             args.unread,

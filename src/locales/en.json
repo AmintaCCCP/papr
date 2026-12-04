@@ -15,7 +15,8 @@
     "justNow": "just now",
     "relMinutes": "{{count}}m",
     "relHours": "{{count}}h",
-    "relDays": "{{count}}d"
+    "relDays": "{{count}}d",
+    "loadFailed": "Couldn't load — try again."
   },
   "crash": {
     "title": "Something went wrong",
@@ -205,7 +206,14 @@
     "indexProgress": "Downloading semantic model {{pct}}%",
     "indexEnableCta": "Enable offline semantic search",
     "semanticEmpty": "No semantically related articles",
-    "semanticNeedsModel": "The semantic model is not downloaded yet"
+    "semanticNeedsModel": "The semantic model is not downloaded yet",
+    "actionTriageRun": "Run AI triage for this view",
+    "actionTriageFilterAll": "Triage filter: all",
+    "actionTriageFilterPick": "Triage filter: high signal",
+    "actionTriageFilterUntriaged": "Triage filter: untriaged",
+    "actionTriageFilterLow": "Triage filter: low review",
+    "actionTriageToggleDrawer": "Toggle low-score review drawer",
+    "actionTriageRescue": "Rescue selected low-score article"
   },
   "ai": {
     "title": "AI Assistant",
@@ -1169,7 +1177,7 @@
     "running": "Triaging {{done}}/{{total}}",
     "cancel": "Cancel",
     "doneToast": "Triaged {{count}} articles · {{high}} picked",
-    "budgetPaused": "Daily triage budget reached — remaining articles stay untriaged",
+    "budgetPaused": "Monthly triage budget reached — remaining articles stay untriaged",
     "partialFailed": "{{count}} articles could not be parsed",
     "retryFailed": "Retry failed",
     "drawerTitle": "Low relevance review · {{count}}",
@@ -1201,6 +1209,14 @@
     "resetProfile": "Reset profile",
     "resetConfirm": "Clear every learned and manual interest signal?",
     "profileEmpty": "No interest signals yet.",
-    "removeSignal": "Remove signal"
+    "removeSignal": "Remove signal",
+    "emptyLow": "No low-relevance articles to review.",
+    "emptyPick": "No high-signal picks yet.",
+    "emptyUntriaged": "Everything is triaged.",
+    "noAiConfigured": "AI isn't configured yet. Set a cloud key or local Ollama model, then run triage.",
+    "openAiSettings": "Open AI settings",
+    "cancelledToast": "Triage stopped — completed batches are saved.",
+    "nothingToTriage": "Nothing new to triage.",
+    "taggedFallbackToast": "Added #{{tag}} as a tag"
   }
 }

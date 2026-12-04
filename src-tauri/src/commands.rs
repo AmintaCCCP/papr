@@ -1356,7 +1356,7 @@ pub async fn list_articles(
     triage_filter: Option<TriageFilter>,
 ) -> AppResult<Vec<ArticleSummary>> {
     let conn = state.read().await;
-    db::list_articles(
+    db::list_articles_with_triage(
         &conn,
         &query,
         unread_only,
@@ -1379,9 +1379,17 @@ pub async fn article_index(
     unread_only: bool,
     oldest_first: bool,
     article_id: i64,
+    triage_filter: Option<TriageFilter>,
 ) -> AppResult<Option<i64>> {
     let conn = state.read().await;
-    db::article_index(&conn, &query, unread_only, oldest_first, article_id)
+    db::article_index(
+        &conn,
+        &query,
+        unread_only,
+        oldest_first,
+        article_id,
+        triage_filter,
+    )
 }
 
 #[tauri::command]
@@ -1942,9 +1950,21 @@ pub async fn get_setting(state: State<'_, AppState>, key: String) -> AppResult<O
 }
 
 #[tauri::command]
-pub async fn set_setting(state: State<'_, AppState>, key: String, value: String) -> AppResult<()> {
+pub async fn set_setting(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    key: String,
+    value: String,
+) -> AppResult<()> {
     let conn = state.db.lock().await;
-    db::set_setting(&conn, &key, &value)
+    db::set_setting(&conn, &key, &value)?;
+    // Reclassifying by threshold is a pure re-score: no model call, and the
+    // list/counts must refresh so the new pills take effect immediately.
+    if key == "triage_high_threshold" || key == "triage_low_threshold" {
+        triage::recompute_unread_triage_scores(&conn)?;
+        let _ = app.emit("triage-updated", ());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3670,7 +3690,7 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     // recent-articles tool (which lists real feeds) would miss
                     // them and show every other article instead.
                     if let Ok(hits) =
-                        db::list_articles(conn, &ArticleQuery::AiDedup, false, None, false, 10, 0, TriageFilter::All)
+                        db::list_articles_with_triage(conn, &ArticleQuery::AiDedup, false, None, false, 10, 0, TriageFilter::All)
                     {
                         for h in hits {
                             out.push_str(&format!(
@@ -5781,6 +5801,31 @@ pub async fn delete_highlight(state: State<'_, AppState>, id: i64) -> AppResult<
 static TRIAGE_CANCELLED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
+/// Process-wide single-flight gate: two triage loops would double-spend the
+/// model budget and interleave writes for the same articles.
+static TRIAGE_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct TriageRunGuard;
+
+impl Drop for TriageRunGuard {
+    fn drop(&mut self) {
+        TRIAGE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn acquire_triage_run() -> Option<TriageRunGuard> {
+    TRIAGE_RUNNING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .ok()
+        .map(|_| TriageRunGuard)
+}
+
 fn triage_is_cancelled(run_id: &str) -> bool {
     TRIAGE_CANCELLED
         .lock()
@@ -5790,10 +5835,15 @@ fn triage_is_cancelled(run_id: &str) -> bool {
 
 /// Cancel an in-flight triage run. Completed batches stay persisted.
 #[tauri::command]
-pub async fn triage_cancel_run(run_id: String) -> AppResult<()> {
+pub async fn triage_cancel_run(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> AppResult<()> {
     if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
-        set.insert(run_id);
+        set.insert(run_id.clone());
     }
+    // Wake the model stream too, so a long batch stops promptly.
+    state.cancel_ai_run(&run_id);
     Ok(())
 }
 
@@ -5818,9 +5868,18 @@ pub(crate) async fn run_triage_batch_inner(
     unread_only: bool,
     include_failed: bool,
     limit: i64,
+    bypass_budget_once: bool,
     on_event: Option<Channel<TriageProgressEvent>>,
+    cancel: Option<Arc<ai::CancelSignal>>,
 ) -> AppResult<()> {
     let limit = limit.clamp(1, triage::MAX_TRIAGE_LIMIT);
+    let _run_guard = acquire_triage_run().ok_or_else(|| AppError::code("triageAlreadyRunning"))?;
+    if matches!(
+        query,
+        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
+    ) {
+        return Err(AppError::code("triageUnsupportedScope"));
+    }
     if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
         set.remove(&run_id);
     }
@@ -5866,7 +5925,7 @@ pub(crate) async fn run_triage_batch_inner(
         }
         let resolved = {
             let conn = state.read().await;
-            match resolve_for_ui(app, &conn, AiTaskKind::Triage, false) {
+            match resolve_for_ui(app, &conn, AiTaskKind::Triage, bypass_budget_once) {
                 Ok(r) => r,
                 Err(e) if e.code_str() == "aiBudgetExceeded" => {
                     triage_emit(
@@ -5896,13 +5955,26 @@ pub(crate) async fn run_triage_batch_inner(
         let (system, user) = triage::build_triage_messages(batch);
         let stamp = UsageStamp::new(&resolved);
         let model = resolved.cfg.model().to_string();
-        let outcome =
-            ai::complete_chat_usage(&http, &resolved.cfg, &system, &user, ai::CHAT_MAX_TOKENS).await;
+        let outcome = ai::complete_chat_cancellable(
+            &http,
+            &resolved.cfg,
+            &system,
+            &user,
+            ai::CHAT_MAX_TOKENS,
+            cancel.as_deref(),
+        )
+        .await;
         let parsed = match outcome {
-            Ok((text, usage)) => {
-                stamp.record(&*state.db.lock().await, usage, "ok");
+            Ok(o) => {
+                stamp.record(&*state.db.lock().await, o.usage, if o.completed { "ok" } else { "error" });
+                // A half-streamed reply is not a result: stop the run and keep
+                // this slice pending rather than marking it `failed`.
+                if !o.completed {
+                    cancelled = true;
+                    break;
+                }
                 let expected: HashSet<i64> = batch.iter().map(|a| a.id).collect();
-                triage::parse_triage_llm_json(&text, &expected)
+                triage::parse_triage_llm_json(&o.text, &expected)
             }
             Err(e) => {
                 log::debug!("triage batch failed: {e}");
@@ -5963,19 +6035,27 @@ pub async fn triage_run_batch(
     unread_only: bool,
     include_failed: Option<bool>,
     limit: Option<i64>,
+    bypass_budget_once: Option<bool>,
     on_event: Channel<TriageProgressEvent>,
 ) -> AppResult<()> {
-    run_triage_batch_inner(
+    // Registered so the shared `ai_chat_abort` command can stop a batch
+    // mid-stream, exactly like every other AI run.
+    let cancel = state.register_ai_run(&run_id, None);
+    let result = run_triage_batch_inner(
         &app,
         state.inner(),
-        run_id,
+        run_id.clone(),
         query,
         unread_only,
         include_failed.unwrap_or(false),
-        limit.unwrap_or(40),
+        limit.unwrap_or(48),
+        bypass_budget_once.unwrap_or(false),
         Some(on_event),
+        Some(Arc::clone(&cancel)),
     )
-    .await
+    .await;
+    state.finish_ai_run(&run_id, &cancel);
+    result
 }
 
 #[tauri::command]
@@ -5995,8 +6075,15 @@ pub async fn triage_list_low_review(
     unread_only: bool,
     limit: Option<i64>,
 ) -> AppResult<Vec<ArticleSummary>> {
+    // Saved views never fold low rows, so there is no review pile there.
+    if matches!(
+        query,
+        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
+    ) {
+        return Ok(Vec::new());
+    }
     let conn = state.read().await;
-    db::list_articles(
+    db::list_articles_with_triage(
         &conn,
         &query,
         unread_only,
@@ -6018,7 +6105,11 @@ pub async fn triage_rescue_article(
     let tags = {
         let conn = state.db.lock().await;
         let (high_th, _) = triage::triage_thresholds(&conn);
-        db::rescue_article_triage(&conn, article_id, high_th)?
+        let tags = db::rescue_article_triage(&conn, article_id, high_th)?;
+        // The rescue bumps this article's tags, so other unread articles that
+        // share them may now deserve a higher score. Zero LLM calls.
+        triage::recompute_unread_triage_scores(&conn)?;
+        tags
     };
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
@@ -6036,7 +6127,11 @@ pub async fn triage_dismiss_low_batch(
     let changed = {
         let conn = state.db.lock().await;
         let connected = db::is_freshrss_connected(&conn);
-        db::dismiss_low_triage_articles(&conn, &article_ids, connected)?
+        let changed = db::dismiss_low_triage_articles(&conn, &article_ids, connected)?;
+        // Dismissing lowers the ignored tags, which can re-rank other unread
+        // articles. Zero LLM calls.
+        triage::recompute_unread_triage_scores(&conn)?;
+        changed
     };
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;

@@ -21,7 +21,7 @@ use crate::commands::{
 };
 use crate::error::{AppError, AppResult};
 use crate::integrations::{run_integration_with_state, IntegrationConfig};
-use crate::models::{ArticleQuery, TriageFilter};
+use crate::models::ArticleQuery;
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
 use crate::{ai, db, dedup, sanitize, translate};
 use bytes::Bytes;
@@ -1426,7 +1426,6 @@ async fn handle_request(
                 false,
                 limit,
                 offset,
-                TriageFilter::All,
             ) {
                 Ok(list) => json_resp(StatusCode::OK, &list),
                 Err(e) => err_resp(e),

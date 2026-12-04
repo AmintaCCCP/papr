@@ -374,6 +374,38 @@ export default function App() {
 
   const openSettings = (section?: string) => setSettings({ open: true, section });
 
+  // The rescue toast's "track as topic" CTA asks PR-04 for topic swimlanes.
+  // Until that ships, fall back to a plain tag so the button is never dead.
+  useEffect(() => {
+    const onCreateTopic = (e: Event) => {
+      if (e.defaultPrevented) return;
+      const detail = (e as CustomEvent<{ tag?: string; articleId?: number }>).detail;
+      const tag = detail?.tag?.trim();
+      if (!tag) return;
+      e.preventDefault();
+      const articleId = detail?.articleId ?? useUi.getState().selectedArticleId;
+      void (async () => {
+        try {
+          const existing = await api.listTags();
+          const found = existing.find(
+            (t) => t.name.toLowerCase() === tag.toLowerCase(),
+          );
+          const tagId = found ? found.id : await api.createTag(tag);
+          if (articleId != null) {
+            await api.setArticleTag(articleId, tagId, true);
+            void qc.invalidateQueries({ queryKey: ["article", articleId] });
+            void qc.invalidateQueries({ queryKey: ["articles"] });
+          }
+          toastApi.show(t("triage.taggedFallbackToast", { tag }));
+        } catch (err) {
+          reportError(err);
+        }
+      })();
+    };
+    window.addEventListener("papr:create-topic-from-tag", onCreateTopic);
+    return () => window.removeEventListener("papr:create-topic-from-tag", onCreateTopic);
+  }, [qc, t]);
+
   // The budget banner lives outside the settings dialog; it asks App to open
   // the AI section rather than owning that state itself.
   useEffect(() => {
@@ -424,6 +456,19 @@ export default function App() {
       case "new-folder": setNewFolder(true); break;
       case "opml": openSettings("subscriptions"); break;
       case "open-settings": openSettings(); break;
+      case "triage-run":
+        window.dispatchEvent(new Event("papr:triage-run"));
+        break;
+      case "triage-filter-all": useUi.getState().setTriageFilter("all"); break;
+      case "triage-filter-pick": useUi.getState().setTriageFilter("pick"); break;
+      case "triage-filter-untriaged": useUi.getState().setTriageFilter("untriaged"); break;
+      case "triage-filter-low": useUi.getState().setTriageFilter("low"); break;
+      case "triage-toggle-drawer":
+        window.dispatchEvent(new Event("papr:triage-toggle-drawer"));
+        break;
+      case "triage-rescue":
+        window.dispatchEvent(new Event("papr:triage-rescue"));
+        break;
     }
   };
 

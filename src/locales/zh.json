@@ -15,7 +15,8 @@
     "justNow": "刚刚",
     "relMinutes": "{{count}} 分钟",
     "relHours": "{{count}} 小时",
-    "relDays": "{{count}} 天"
+    "relDays": "{{count}} 天",
+    "loadFailed": "加载失败，请重试。"
   },
   "crash": {
     "title": "出了点问题",
@@ -205,7 +206,14 @@
     "indexProgress": "正在下载语义模型 {{pct}}%",
     "indexEnableCta": "启用离线语义搜索",
     "semanticEmpty": "没有语义相关的文章",
-    "semanticNeedsModel": "语义模型尚未下载"
+    "semanticNeedsModel": "语义模型尚未下载",
+    "actionTriageRun": "对当前视图运行 AI 分诊",
+    "actionTriageFilterAll": "分诊筛选：全部",
+    "actionTriageFilterPick": "分诊筛选：高信号精选",
+    "actionTriageFilterUntriaged": "分诊筛选：未分诊",
+    "actionTriageFilterLow": "分诊筛选：低分待审",
+    "actionTriageToggleDrawer": "展开/收起低分待审抽屉",
+    "actionTriageRescue": "救回所选低分文章"
   },
   "ai": {
     "title": "AI 助手",
@@ -1169,7 +1177,7 @@
     "running": "正在分诊 {{done}}/{{total}}",
     "cancel": "取消",
     "doneToast": "已完成 {{count}} 篇分诊 · 精选 {{high}} 篇",
-    "budgetPaused": "已达今日分诊额度，剩余文章保持未分诊",
+    "budgetPaused": "已达本月分诊额度，剩余文章保持未分诊",
     "partialFailed": "{{count}} 篇解析失败",
     "retryFailed": "重试失败",
     "drawerTitle": "低相关度待审 · {{count}} 篇",
@@ -1201,6 +1209,14 @@
     "resetProfile": "重置画像",
     "resetConfirm": "清空全部已学习与手动添加的兴趣信号？",
     "profileEmpty": "暂无兴趣信号。",
-    "removeSignal": "删除兴趣信号"
+    "removeSignal": "删除兴趣信号",
+    "emptyLow": "没有待审的低相关度文章。",
+    "emptyPick": "暂无高信号精选。",
+    "emptyUntriaged": "所有文章都已分诊。",
+    "noAiConfigured": "尚未配置 AI。请先设置云端 Key 或本地 Ollama 模型，再运行分诊。",
+    "openAiSettings": "打开 AI 设置",
+    "cancelledToast": "已停止分诊，已完成批次已保存。",
+    "nothingToTriage": "没有需要分诊的新文章。",
+    "taggedFallbackToast": "已添加标签 #{{tag}}"
   }
 }

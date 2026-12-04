@@ -4,9 +4,10 @@
 // wrapped in the global 6-second undo window.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { isComposingKey } from "../lib/ime";
 import { useToasts, withUndo } from "../toast";
 import type { ArticleQuery, ArticleSummary, TriageCounts } from "../types";
 
@@ -35,11 +36,37 @@ export default function TriageDrawer({
     enabled: expanded,
   });
 
-  if (lowCount <= 0) return null;
   const rows = lowQuery.data ?? [];
 
-  const dismiss = () => {
-    const ids = rows.map((r) => r.id);
+  // `Alt+D` and the command palette both toggle the drawer.
+  useEffect(() => {
+    if (lowCount <= 0) return;
+    const toggle = () => setExpanded((v) => !v);
+    const onKey = (e: KeyboardEvent) => {
+      if (isComposingKey(e)) return;
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.code !== "KeyD") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) {
+        return;
+      }
+      e.preventDefault();
+      toggle();
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("papr:triage-toggle-drawer", toggle);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("papr:triage-toggle-drawer", toggle);
+    };
+  }, [lowCount]);
+
+  if (lowCount <= 0) return null;
+
+  const runDismiss = (ids: number[]) => {
     if (ids.length === 0) return;
     const key = ["triage-low", query, unreadOnly];
     withUndo({
@@ -62,6 +89,25 @@ export default function TriageDrawer({
         void qc.invalidateQueries({ queryKey: ["triage-counts"] });
       },
     });
+  };
+
+  // Collapsed, the list query has not loaded, so fetch and snapshot the ids
+  // now; the undo snapshot must be fixed at click time.
+  const dismiss = async () => {
+    if (expanded) {
+      runDismiss(rows.map((r) => r.id));
+      return;
+    }
+    try {
+      const list = await api.triageListLowReview(query, unreadOnly, 500);
+      runDismiss(list.map((r) => r.id));
+    } catch (e) {
+      useToasts.getState().push({
+        text: String(e),
+        tone: "error",
+        duration: 7000,
+      });
+    }
   };
 
   const rescue = async (article: ArticleSummary) => {
@@ -110,16 +156,14 @@ export default function TriageDrawer({
           <span className="triage-drawer-subtitle">{t("triage.drawerSubtitle")}</span>
         </button>
         <span className="triage-drawer-actions">
-          {expanded && (
-            <button
-              type="button"
-              className="triage-dismiss-btn"
-              onClick={dismiss}
-              disabled={rows.length === 0}
-            >
-              {t("triage.drawerDismissAll", { count: rows.length })}
-            </button>
-          )}
+          <button
+            type="button"
+            className="triage-dismiss-btn"
+            onClick={() => void dismiss()}
+            disabled={expanded ? rows.length === 0 : lowCount === 0}
+          >
+            {t("triage.drawerDismissAll", { count: expanded ? rows.length : lowCount })}
+          </button>
           <button
             type="button"
             className="triage-drawer-collapse"
@@ -134,7 +178,15 @@ export default function TriageDrawer({
           {lowQuery.isLoading && (
             <div className="triage-drawer-empty">{t("common.loading")}</div>
           )}
-          {!lowQuery.isLoading && rows.length === 0 && (
+          {lowQuery.isError && !lowQuery.isLoading && (
+            <div className="triage-drawer-empty">
+              {t("common.loadFailed")}{" "}
+              <button type="button" onClick={() => void lowQuery.refetch()}>
+                {t("common.retry")}
+              </button>
+            </div>
+          )}
+          {!lowQuery.isLoading && !lowQuery.isError && rows.length === 0 && (
             <div className="triage-drawer-empty">{t("triage.drawerEmpty")}</div>
           )}
           {rows.map((a) => (
