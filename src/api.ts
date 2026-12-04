@@ -47,6 +47,7 @@ import type {
   TriageCounts,
   TriageFilter,
   InterestSignal,
+  TagSuggestion,
   TriageProgressEvent,
   Topic,
   TopicHealthReport,
@@ -829,6 +830,11 @@ export const reorderTopics = (ids: number[]) =>
 export const topicRematchAll = () => invoke<number>("topic_rematch_all");
 export const topicPreviewMatches = (input: TopicInput) =>
   invoke<TopicPreviewResult>("topic_preview_matches", { input });
+export const topicSuggestTags = (
+  query: string | undefined,
+  selectedTags: string[],
+  limit = 40,
+) => invoke<TagSuggestion[]>("topic_suggest_tags", { query, selectedTags, limit });
 export const topicGetHealth = (topicId: number, windowDays = 30) =>
   invoke<TopicHealthReport>("topic_get_health", { topicId, windowDays });
 export const topicToggleTagRule = (

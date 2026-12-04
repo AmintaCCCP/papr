@@ -725,6 +725,17 @@ export interface TopicInput {
   pinned: boolean;
 }
 
+/** One existing AI tag offered when picking a lane's seed tags. */
+export interface TagSuggestion {
+  tagNorm: string;
+  tagDisplay: string;
+  articleCount: number;
+  /** `YYYY-MM-DDTHH:MM:SSZ` (UTC), empty when the article has no date. */
+  lastUsedAt: string;
+  /** Articles carrying this tag together with an already-picked tag. */
+  coOccurringCount: number;
+}
+
 export interface TopicHealthTag {
   tagNorm: string;
   tagDisplay: string;

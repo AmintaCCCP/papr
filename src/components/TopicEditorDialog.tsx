@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useUi } from "../store";
@@ -9,13 +16,12 @@ import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { TAG_PALETTE } from "../lib/tagColors";
 import Icon from "./Icon";
-import type { Topic, TopicColor, TopicInput, TopicPreviewResult } from "../types";
+import type { TagSuggestion, Topic, TopicColor, TopicInput, TopicPreviewResult } from "../types";
 
 interface Props {
   topic?: Topic | null;
   initialName?: string;
   initialSeedTag?: string;
-  recommendedTags?: string[];
   onSaved: (topic: Topic) => void;
   onClose: () => void;
 }
@@ -25,6 +31,14 @@ const COLORS = Object.keys(TAG_PALETTE) as TopicColor[];
 /** Long enough that ordinary typing settles first: each preview scans the whole
  *  candidate window, so firing per paused keystroke would queue up re-ranks. */
 const PREVIEW_DEBOUNCE_MS = 400;
+
+/** A lane with more seeds than this stops being a lane and starts being a
+ *  second feed list; the backend caps nothing, so the editor does. */
+const MAX_SEED_TAGS = 20;
+
+/** Short: the tag list is a cheap indexed aggregation, and the previous rows
+ *  stay on screen while the next query lands. */
+const TAG_SEARCH_DEBOUNCE_MS = 180;
 
 const SENSITIVITY: { key: "loose" | "balanced" | "strict"; value: number }[] = [
   { key: "loose", value: 0.52 },
@@ -36,7 +50,6 @@ export default function TopicEditorDialog({
   topic,
   initialName,
   initialSeedTag,
-  recommendedTags,
   onSaved,
   onClose,
 }: Props) {
@@ -54,7 +67,17 @@ export default function TopicEditorDialog({
   const [seedTags, setSeedTags] = useState<string[]>(
     topic?.seedTags ?? (initialSeedTag ? [initialSeedTag] : []),
   );
-  const [tagDraft, setTagDraft] = useState("");
+  const [tagSearch, setTagSearch] = useState("");
+  // Settled search text: what the visible suggestion list was ranked for.
+  const [tagQuery, setTagQuery] = useState("");
+  const [suggestions, setSuggestions] = useState<TagSuggestion[] | null>(null);
+  const [suggestLoading, setSuggestLoading] = useState(false);
+  const [suggestError, setSuggestError] = useState(false);
+  const [suggestRetry, setSuggestRetry] = useState(0);
+  const [activeTagIndex, setActiveTagIndex] = useState(0);
+  // Display spelling per norm, so a chip picked from the list keeps the
+  // library's casing instead of the normalized key.
+  const [tagDisplay, setTagDisplay] = useState<Record<string, string>>({});
   const [description, setDescription] = useState(topic?.description ?? "");
   const [threshold, setThreshold] = useState(topic?.threshold ?? 0.6);
   const [pinned, setPinned] = useState(topic?.pinned ?? true);
@@ -160,17 +183,106 @@ export default function TopicEditorDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [name, description, seedTagsKey, threshold]);
 
+  // Tag suggestions: typing is debounced, and the picked tags are part of the
+  // query because they decide which tags co-occur. The previous rows stay on
+  // screen while the next answer lands, and a late answer for an older query
+  // is dropped, so the 148px list never blanks or reflows mid-typing.
+  useEffect(() => {
+    const handle = window.setTimeout(
+      () => setTagQuery(tagSearch.trim()),
+      TAG_SEARCH_DEBOUNCE_MS,
+    );
+    return () => window.clearTimeout(handle);
+  }, [tagSearch]);
+
+  const suggestSeq = useRef(0);
+  useEffect(() => {
+    const seq = ++suggestSeq.current;
+    setSuggestLoading(true);
+    setSuggestError(false);
+    api
+      .topicSuggestTags(tagQuery || undefined, seedTags, 40)
+      .then((rows) => {
+        if (seq !== suggestSeq.current) return;
+        setSuggestions(rows);
+        setTagDisplay((prev) => {
+          const next = { ...prev };
+          for (const row of rows) next[row.tagNorm] = row.tagDisplay;
+          return next;
+        });
+      })
+      .catch(() => {
+        if (seq === suggestSeq.current) setSuggestError(true);
+      })
+      .finally(() => {
+        if (seq === suggestSeq.current) setSuggestLoading(false);
+      });
+  }, [tagQuery, seedTags, suggestRetry]);
+
+  useEffect(() => setActiveTagIndex(0), [tagQuery]);
+
   const addTag = (raw: string) => {
-    const tag = raw.trim().replace(/^#/, "");
+    const tag = raw.trim().replace(/^#+/, "").trim();
     if (!tag) return;
     setSeedTags((prev) =>
-      prev.some((x) => x.toLowerCase() === tag.toLowerCase()) ? prev : [...prev, tag],
+      prev.length >= MAX_SEED_TAGS || prev.some((x) => x.toLowerCase() === tag.toLowerCase())
+        ? prev
+        : [...prev, tag],
     );
-    setTagDraft("");
   };
 
-  const removeTag = (idx: number) =>
-    setSeedTags((prev) => prev.filter((_, i) => i !== idx));
+  const removeTag = (norm: string) =>
+    setSeedTags((prev) => prev.filter((tag) => tag !== norm));
+
+  const toggleSeedTag = (norm: string) => {
+    setSeedTags((prev) => {
+      if (prev.includes(norm)) return prev.filter((tag) => tag !== norm);
+      if (prev.length >= MAX_SEED_TAGS) return prev;
+      return [...prev, norm];
+    });
+  };
+
+  const addCustomTag = () => {
+    addTag(tagSearch);
+    setTagSearch("");
+    setTagQuery("");
+  };
+
+  const trimmedSearch = tagSearch.trim();
+  // The visible list belongs to the settled query; while a newer one is in
+  // flight, keep showing the old rows and do not claim "no match" for text
+  // that has not been searched yet.
+  const listCurrent = trimmedSearch === tagQuery;
+  const tagRows = suggestions ?? [];
+  const activeTag =
+    tagRows.length > 0 ? tagRows[Math.min(activeTagIndex, tagRows.length - 1)] : null;
+  const draftNorm = trimmedSearch.replace(/^#+/, "").trim().toLowerCase();
+  const maxSeedReached = seedTags.length >= MAX_SEED_TAGS;
+  const showCustomAdd =
+    listCurrent &&
+    trimmedSearch.length > 0 &&
+    !tagRows.some((row) => row.tagNorm === draftNorm);
+
+  const onTagSearchKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    // An IME candidate window owns the arrow keys and Enter until it closes.
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActiveTagIndex((i) => Math.min(i + 1, Math.max(tagRows.length - 1, 0)));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActiveTagIndex((i) => Math.max(i - 1, 0));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (!listCurrent) {
+        if (trimmedSearch) addCustomTag();
+      } else if (activeTag) {
+        toggleSeedTag(activeTag.tagNorm);
+      } else if (trimmedSearch) {
+        addCustomTag();
+      }
+    }
+  };
 
   const save = async () => {
     if (saving) return;
@@ -251,40 +363,125 @@ export default function TopicEditorDialog({
             <div className="integ-field">
               <span>{t("topics.seedTagsLabel")}</span>
               <div className="topic-dialog-tags">
-                {seedTags.map((tag, idx) => (
-                  <span key={`${tag}-${idx}`} className="tag">
-                    #{tag}
+                {seedTags.map((tag) => (
+                  <span key={tag} className="tag">
+                    #{tagDisplay[tag] ?? tag}
                     <button
                       type="button"
                       aria-label={t("common.remove")}
-                      onClick={() => removeTag(idx)}
+                      onClick={() => removeTag(tag)}
                     >
                       ×
                     </button>
                   </span>
                 ))}
-                <input
-                  className="s-text-input"
-                  value={tagDraft}
-                  placeholder={t("topics.seedTagsPlaceholder")}
-                  onChange={(e) => setTagDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
-                    e.preventDefault();
-                    addTag(tagDraft);
-                  }}
-                  {...NO_AUTOCORRECT}
-                />
               </div>
-              {recommendedTags && recommendedTags.length > 0 && seedTags.length === 0 && (
-                <div className="topic-dialog-tags">
-                  {recommendedTags.map((tag) => (
-                    <button key={tag} type="button" className="tag" onClick={() => addTag(tag)}>
-                      + {tag}
+
+              <div className="topic-tag-picker">
+                <div className="topic-tag-search">
+                  <input
+                    className="s-text-input"
+                    value={tagSearch}
+                    placeholder={t("topics.seedTagsSearchPlaceholder")}
+                    role="combobox"
+                    aria-expanded={true}
+                    aria-controls="topic-tag-listbox"
+                    aria-autocomplete="list"
+                    aria-activedescendant={
+                      activeTag ? `topic-tag-option-${activeTag.tagNorm}` : undefined
+                    }
+                    onChange={(e) => setTagSearch(e.target.value)}
+                    onKeyDown={onTagSearchKeyDown}
+                    {...NO_AUTOCORRECT}
+                  />
+                  {tagSearch.length > 0 && (
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={t("common.clear")}
+                      onClick={() => {
+                        setTagSearch("");
+                        setTagQuery("");
+                      }}
+                    >
+                      <Icon name="x" size={12} />
                     </button>
-                  ))}
+                  )}
                 </div>
-              )}
+
+                <div
+                  id="topic-tag-listbox"
+                  className="topic-tag-list"
+                  role="listbox"
+                  aria-multiselectable="true"
+                  aria-busy={suggestLoading}
+                  aria-label={
+                    suggestLoading ? t("topics.seedTagsLoading") : t("topics.seedTagsLabel")
+                  }
+                >
+                  {suggestLoading &&
+                    suggestions === null &&
+                    [0, 1, 2, 3].map((i) => (
+                      <div key={i} className="sk-line" style={{ width: `${88 - i * 12}%` }} />
+                    ))}
+                  {suggestions !== null && tagRows.length === 0 && (
+                    <p className="topic-tag-empty">
+                      {trimmedSearch ? t("topics.seedTagsNoMatch") : t("topics.seedTagsEmptyDb")}
+                    </p>
+                  )}
+                  {tagRows.map((row) => {
+                    const selected = seedTags.includes(row.tagNorm);
+                    const disabled = !selected && maxSeedReached;
+                    return (
+                      <button
+                        key={row.tagNorm}
+                        id={`topic-tag-option-${row.tagNorm}`}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        aria-disabled={disabled || undefined}
+                        className={`topic-tag-option ${selected ? "is-selected" : ""} ${
+                          row === activeTag ? "is-active" : ""
+                        }`}
+                        onClick={() => {
+                          if (!disabled) toggleSeedTag(row.tagNorm);
+                        }}
+                      >
+                        <span>#{row.tagDisplay}</span>
+                        <span className="topic-tag-meta">
+                          {row.articleCount}
+                          {t("topics.seedTagsCountUnit")}
+                          {row.lastUsedAt ? ` · ${row.lastUsedAt.slice(0, 10)}` : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {showCustomAdd && (
+                  <button
+                    type="button"
+                    className="topic-tag-custom"
+                    disabled={maxSeedReached}
+                    onClick={addCustomTag}
+                  >
+                    + {t("topics.seedTagsAddCustom", { tag: draftNorm })}
+                  </button>
+                )}
+                {maxSeedReached && <p className="integ-hint">{t("topics.seedTagsMaxHint")}</p>}
+                {suggestError && (
+                  <div className="topic-error" role="alert">
+                    {t("articleList.loadError")}{" "}
+                    <button
+                      type="button"
+                      className="link-btn"
+                      onClick={() => setSuggestRetry((n) => n + 1)}
+                    >
+                      {t("common.retry")}
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             <label className="integ-field">

@@ -1,6 +1,7 @@
 {
   "common": {
     "cancel": "キャンセル",
+    "clear": "クリア",
     "confirm": "OK",
     "save": "保存",
     "delete": "削除",
@@ -1238,6 +1239,13 @@
     "colorLabel": "色",
     "seedTagsLabel": "シードタグ",
     "seedTagsPlaceholder": "タグを入力して Enter",
+    "seedTagsSearchPlaceholder": "既存タグを検索…",
+    "seedTagsLoading": "タグを読み込み中…",
+    "seedTagsEmptyDb": "ライブラリに AI タグがまだありません。先に記事の AI トリアージを実行するか、カスタムタグを入力して Enter で追加してください。",
+    "seedTagsNoMatch": "一致する既存タグがありません",
+    "seedTagsAddCustom": "カスタムタグ「#{{tag}}」を追加",
+    "seedTagsMaxHint": "シードタグは最大 20 個まで",
+    "seedTagsCountUnit": " 件",
     "descriptionLabel": "説明",
     "descriptionPlaceholder": "このトピックには何を含めますか？",
     "pinnedToBriefing": "デイリーブリーフィングに固定",

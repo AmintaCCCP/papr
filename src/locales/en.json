@@ -1,6 +1,7 @@
 {
   "common": {
     "cancel": "Cancel",
+    "clear": "Clear",
     "confirm": "OK",
     "save": "Save",
     "delete": "Delete",
@@ -1238,6 +1239,13 @@
     "colorLabel": "Color",
     "seedTagsLabel": "Seed tags",
     "seedTagsPlaceholder": "Type a tag and press Enter",
+    "seedTagsSearchPlaceholder": "Search existing tags…",
+    "seedTagsLoading": "Loading tags…",
+    "seedTagsEmptyDb": "No AI tags in the library yet. Run AI triage on articles first, or type a custom tag and press Enter.",
+    "seedTagsNoMatch": "No matching existing tag",
+    "seedTagsAddCustom": "Add custom tag \"#{{tag}}\"",
+    "seedTagsMaxHint": "Up to 20 seed tags",
+    "seedTagsCountUnit": " articles",
     "descriptionLabel": "Description",
     "descriptionPlaceholder": "What belongs in this swimlane?",
     "pinnedToBriefing": "Pin to the daily briefing",

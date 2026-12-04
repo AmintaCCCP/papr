@@ -385,6 +385,7 @@ pub fn run() {
             commands::reorder_topics,
             commands::topic_rematch_all,
             commands::topic_preview_matches,
+            commands::topic_suggest_tags,
             commands::topic_get_health,
             commands::topic_toggle_tag_rule,
             commands::topic_list_timeline,

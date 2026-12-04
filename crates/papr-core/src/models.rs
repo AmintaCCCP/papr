@@ -935,6 +935,20 @@ fn default_topic_pinned() -> bool {
     true
 }
 
+/// One existing AI tag offered when picking a lane's seed tags, aggregated from
+/// `article_ai_tags`. `co_occurring_count` is the number of articles that carry
+/// this tag together with at least one already-picked tag.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagSuggestion {
+    pub tag_norm: String,
+    pub tag_display: String,
+    pub article_count: i64,
+    /// Most recent article carrying the tag, `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+    pub last_used_at: String,
+    pub co_occurring_count: i64,
+}
+
 /// One tag's contribution to a topic's recent matches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

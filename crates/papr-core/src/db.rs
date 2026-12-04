@@ -6636,6 +6636,67 @@ pub fn article_tag_map(
     Ok(out)
 }
 
+/// Rank the AI tags already in the library for the lane editor. Tags that
+/// co-occur with an already-picked tag (same article) come first, then the
+/// most common, then the most recently used. `query` is a case-insensitive
+/// substring filter on the normalized tag; the display form comes from the
+/// most recent article carrying it.
+pub fn suggest_tags(
+    conn: &Connection,
+    query: Option<&str>,
+    selected: &[String],
+    limit: usize,
+) -> AppResult<Vec<TagSuggestion>> {
+    let limit = limit.clamp(1, 200) as i64;
+    let selected_json = serde_json::to_string(selected).unwrap_or_else(|_| "[]".into());
+    let query = query.map(str::trim).filter(|q| !q.is_empty());
+    let mut stmt = conn.prepare(
+        "WITH picked(tag_norm) AS (SELECT value FROM json_each(?1)),
+         co AS (
+             SELECT t.tag_norm, COUNT(DISTINCT t.article_id) AS n
+             FROM picked p
+             JOIN article_ai_tags s ON s.tag_norm = p.tag_norm
+             JOIN article_ai_tags t ON t.article_id = s.article_id
+             JOIN articles a ON a.id = t.article_id
+             WHERE a.article_kind = 'standard'
+             GROUP BY t.tag_norm
+         )
+         SELECT t.tag_norm,
+                (SELECT t2.tag_display
+                   FROM article_ai_tags t2
+                   JOIN articles a2 ON a2.id = t2.article_id
+                  WHERE t2.tag_norm = t.tag_norm AND a2.article_kind = 'standard'
+                  ORDER BY datetime(COALESCE(a2.published_at, a2.fetched_at)) DESC,
+                           t2.article_id DESC
+                  LIMIT 1) AS tag_display,
+                COUNT(DISTINCT t.article_id) AS article_count,
+                strftime('%Y-%m-%dT%H:%M:%SZ',
+                         MAX(datetime(COALESCE(a.published_at, a.fetched_at)))) AS last_used_at,
+                COALESCE(co.n, 0) AS co_occurring_count
+         FROM article_ai_tags t
+         JOIN articles a ON a.id = t.article_id
+         LEFT JOIN co ON co.tag_norm = t.tag_norm
+         WHERE a.article_kind = 'standard'
+           AND (?2 IS NULL OR instr(unicode_lower(t.tag_norm), unicode_lower(?2)) > 0)
+         GROUP BY t.tag_norm
+         ORDER BY co_occurring_count DESC, article_count DESC, last_used_at DESC,
+                  t.tag_norm ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map(params![selected_json, query, limit], |r| {
+            Ok(TagSuggestion {
+                tag_norm: r.get(0)?,
+                tag_display: r.get(1)?,
+                article_count: r.get(2)?,
+                last_used_at: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                co_occurring_count: r.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// The stored vector for one article under one model id, only when it still
 /// matches the article's current content hash.
 pub fn article_embedding_for_model(
@@ -7020,6 +7081,149 @@ mod tests {
             .unwrap();
         assert_eq!((matches, milestones), (0, 0));
         assert_eq!((read, starred), (0, 1));
+    }
+
+    /// Insert one article and its AI tags; returns the article id.
+    fn add_tagged_article(
+        conn: &Connection,
+        feed_id: i64,
+        guid: &str,
+        published_at: &str,
+        tags: &[(&str, &str)],
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, published_at)
+             VALUES (?1, ?2, ?2, ?3)",
+            params![feed_id, guid, published_at],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        for (norm, display) in tags {
+            conn.execute(
+                "INSERT INTO article_ai_tags(article_id, tag_norm, tag_display)
+                 VALUES (?1, ?2, ?3)",
+                params![id, norm, display],
+            )
+            .unwrap();
+        }
+        id
+    }
+
+    fn tag_norms(rows: Vec<TagSuggestion>) -> Vec<String> {
+        rows.into_iter().map(|r| r.tag_norm).collect()
+    }
+
+    #[test]
+    fn suggest_tags_ranks_cooccurrence_then_count_then_recency() {
+        let conn = test_conn();
+        let feed = insert_feed(
+            &conn,
+            "https://example.com/tags.xml",
+            None,
+            "Tags",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        add_tagged_article(
+            &conn,
+            feed,
+            "a1",
+            "2026-01-01T00:00:00Z",
+            &[("rust", "Rust"), ("sqlite", "SQLite")],
+        );
+        add_tagged_article(
+            &conn,
+            feed,
+            "a2",
+            "2026-02-01T00:00:00Z",
+            &[("rust", "Rust"), ("tauri", "Tauri")],
+        );
+        add_tagged_article(
+            &conn,
+            feed,
+            "a3",
+            "2026-03-01T00:00:00Z",
+            &[("sqlite", "SQLite"), ("postgres", "Postgres")],
+        );
+
+        // No selection: most common first, ties broken by recency.
+        let all = suggest_tags(&conn, None, &[], 40).unwrap();
+        assert_eq!(tag_norms(all.clone()), vec!["sqlite", "rust", "postgres", "tauri"]);
+        assert_eq!(all[0].last_used_at, "2026-03-01T00:00:00Z");
+        assert_eq!(all[0].article_count, 2);
+        assert_eq!(all[0].co_occurring_count, 0);
+
+        // A picked tag pulls its co-occurring tags ahead of more common ones.
+        let near_tauri = suggest_tags(&conn, None, &["tauri".into()], 40).unwrap();
+        assert_eq!(tag_norms(near_tauri.clone()), vec!["rust", "tauri", "sqlite", "postgres"]);
+        assert_eq!(near_tauri[0].co_occurring_count, 1);
+
+        // Case-insensitive substring filter, matching `unicode_lower`.
+        assert_eq!(
+            tag_norms(suggest_tags(&conn, Some("SQL"), &[], 40).unwrap()),
+            vec!["sqlite"]
+        );
+    }
+
+    #[test]
+    fn suggest_tags_dedupes_by_norm_and_uses_latest_display() {
+        let conn = test_conn();
+        let feed = insert_feed(
+            &conn,
+            "https://example.com/dedupe.xml",
+            None,
+            "Dedupe",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        add_tagged_article(&conn, feed, "a1", "2026-01-01T00:00:00Z", &[("sqlite", "SQLite")]);
+        add_tagged_article(&conn, feed, "a2", "2026-02-01T00:00:00Z", &[("sqlite", "sqlite")]);
+
+        let rows = suggest_tags(&conn, None, &[], 40).unwrap();
+        assert_eq!(rows.len(), 1, "one row per normalized tag");
+        assert_eq!(rows[0].tag_display, "sqlite", "newest article's spelling wins");
+        assert_eq!(rows[0].article_count, 2);
+    }
+
+    #[test]
+    fn suggest_tags_empty_library_and_non_standard_articles() {
+        let conn = test_conn();
+        assert!(suggest_tags(&conn, None, &[], 40).unwrap().is_empty());
+
+        let feed = insert_feed(
+            &conn,
+            "https://example.com/kind.xml",
+            None,
+            "Kind",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        add_tagged_article(&conn, feed, "a1", "2026-01-01T00:00:00Z", &[("rust", "Rust")]);
+        // AI-merged digests are never lane candidates, so their tags must not
+        // be suggested either.
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, article_kind)
+             VALUES (?1, 'merged', 'Merged', 'ai_merged')",
+            params![feed],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO article_ai_tags(article_id, tag_norm, tag_display)
+             VALUES (?1, 'digest', 'Digest')",
+            params![conn.last_insert_rowid()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            tag_norms(suggest_tags(&conn, None, &[], 40).unwrap()),
+            vec!["rust"]
+        );
     }
 
     #[test]

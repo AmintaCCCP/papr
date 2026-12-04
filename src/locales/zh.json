@@ -1,6 +1,7 @@
 {
   "common": {
     "cancel": "取消",
+    "clear": "清空",
     "confirm": "确定",
     "save": "保存",
     "delete": "删除",
@@ -1238,6 +1239,13 @@
     "colorLabel": "颜色",
     "seedTagsLabel": "种子标签",
     "seedTagsPlaceholder": "输入标签后回车",
+    "seedTagsSearchPlaceholder": "搜索现有标签…",
+    "seedTagsLoading": "正在加载标签…",
+    "seedTagsEmptyDb": "库里还没有 AI 标签。可以先对文章运行 AI 分诊，或直接输入自定义标签后回车添加。",
+    "seedTagsNoMatch": "未找到匹配的已有标签",
+    "seedTagsAddCustom": "自定义添加「#{{tag}}」",
+    "seedTagsMaxHint": "最多选择 20 个种子标签",
+    "seedTagsCountUnit": " 篇",
     "descriptionLabel": "描述",
     "descriptionPlaceholder": "这条泳道关注什么？",
     "pinnedToBriefing": "置顶到每日简报",

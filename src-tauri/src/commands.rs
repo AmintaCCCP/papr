@@ -5788,6 +5788,24 @@ pub async fn topic_preview_matches(
 }
 
 #[tauri::command]
+pub async fn topic_suggest_tags(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    selected_tags: Option<Vec<String>>,
+    limit: Option<usize>,
+) -> AppResult<Vec<TagSuggestion>> {
+    // The editor sends norms, but re-normalize so the co-occurrence join can
+    // never miss on case or a stray `#`.
+    let selected = selected_tags
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|raw| triage::normalize_tag(raw).map(|(norm, _)| norm))
+        .collect::<Vec<_>>();
+    let conn = state.read().await;
+    db::suggest_tags(&conn, query.as_deref(), &selected, limit.unwrap_or(40))
+}
+
+#[tauri::command]
 pub async fn topic_get_health(
     state: State<'_, AppState>,
     topic_id: i64,
