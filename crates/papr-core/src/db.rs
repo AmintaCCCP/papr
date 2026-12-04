@@ -2100,7 +2100,7 @@ pub fn upsert_article(
     // together — a partial insert leaves an unsearchable or enclosure-less
     // article. Wrap them in a transaction so a mid-loop failure rolls back.
     let tx = conn.unchecked_transaction()?;
-    let inserted = if effects.rewrites.is_empty() {
+    let new_id = if effects.rewrites.is_empty() {
         insert_article_row(&tx, feed_id, a, effects.read, effects.starred)?
     } else {
         let mut rewritten = a.clone();
@@ -2108,23 +2108,17 @@ pub fn upsert_article(
         insert_article_row(&tx, feed_id, &rewritten, effects.read, effects.starred)?
     };
     tx.commit()?;
-    if inserted {
+    if let Some(article_id) = new_id {
         // Zero-LLM topic attribution at ingest: a new article has no AI tags
         // yet, so only the seeded-title fallback can place it in a swimlane.
-        // Best effort — a matching failure must never lose the article we
-        // just committed.
-        if let Ok(Some(article_id)) = conn
-            .query_row(
-                "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
-                params![feed_id, a.guid],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()
-        {
-            let _ = crate::topics::match_single_article_all_topics(conn, article_id);
-        }
+        // A `read` rule pre-marking the row read must not skip this — the row
+        // landed and belongs in its lanes even though it is not countably new.
+        // Best effort — a matching failure must never lose the article we just
+        // committed.
+        let _ = crate::topics::match_single_article_all_topics(conn, article_id);
     }
-    Ok(inserted)
+    // "New" for the user means a landed row that was not pre-marked read.
+    Ok(new_id.is_some() && !effects.read)
 }
 
 /// Apply literal from→to replacements to an article's user-visible text:
@@ -2214,14 +2208,16 @@ pub fn article_precheck(
 /// The write half of [`upsert_article`]: the article row, its FTS index entry
 /// and its enclosures. Must run inside a caller-owned transaction (rusqlite
 /// has no nested BEGIN, so this never opens one of its own) — `upsert_article`
-/// is the standalone, transaction-wrapping entry point.
+/// is the standalone, transaction-wrapping entry point. Returns the new row id
+/// when the insert landed, or `None` for an existing (feed_id, guid) pair; the
+/// caller decides whether a landed row counts as "new" for the user.
 pub fn insert_article_row(
     tx: &Connection,
     feed_id: i64,
     a: &NewArticle,
     start_read: bool,
     start_starred: bool,
-) -> AppResult<bool> {
+) -> AppResult<Option<i64>> {
     let n = tx.execute(
         "INSERT INTO articles
             (feed_id, guid, url, title, author, summary, content_html, body_text,
@@ -2244,7 +2240,7 @@ pub fn insert_article_row(
         ],
     )?;
     if n == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let id = tx.last_insert_rowid();
     sync_article_fts(tx, id, &a.title, &a.body_text)?;
@@ -2254,10 +2250,7 @@ pub fn insert_article_row(
             params![id, e.url, e.mime_type, e.length],
         )?;
     }
-    // A row inserted but pre-marked read by a `read` rule is not "new" from
-    // the user's point of view — report it as not-inserted so it is excluded
-    // from new-article tallies.
-    Ok(!start_read)
+    Ok(Some(id))
 }
 
 /// Build and run the article-list query for the given sidebar selection.
@@ -2761,6 +2754,46 @@ pub fn load_all_embeddings_for_model(
     Ok(out)
 }
 
+/// Vectors for `article_ids` only, with the same staleness guard as
+/// [`load_all_embeddings_for_model`]. Topic matching already knows its window
+/// candidates; reading (and hashing the body of) the rest of the library would
+/// make a per-topic rematch scale with the whole index instead of the window.
+pub fn load_embeddings_for_articles(
+    conn: &Connection,
+    model_id: &str,
+    article_ids: &[i64],
+) -> AppResult<Vec<(i64, Vec<f32>)>> {
+    if article_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = vec!["?"; article_ids.len()].join(",");
+    let sql = format!(
+        "SELECT e.article_id, e.vector
+         FROM article_embeddings e
+         JOIN articles a ON a.id = e.article_id
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN articles_fts fts ON fts.rowid = a.id
+         WHERE e.model_id = ?1
+           AND e.article_id IN ({placeholders})
+           AND e.content_hash = papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text))"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut binds: Vec<Value> = Vec::with_capacity(article_ids.len() + 1);
+    binds.push(Value::Text(model_id.to_string()));
+    binds.extend(article_ids.iter().map(|id| Value::Integer(*id)));
+    let rows = stmt.query_map(params_from_iter(binds), |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, blob) = row?;
+        if let Some(vec) = crate::embeddings::decode_f32_le(&blob) {
+            out.push((id, vec));
+        }
+    }
+    Ok(out)
+}
+
 /// Articles that still need (or need a refreshed) vector for `model_id`,
 /// newest first. `scope_days <= 0` means the whole library. The content hash
 /// catches full-text extraction updating a body after it was indexed.
@@ -2774,6 +2807,13 @@ pub fn list_articles_needing_embedding(
     // The effective body is the one the FTS index holds: extracted full text
     // where `set_extracted_html` replaced it, otherwise the feed summary. Both
     // the pending check and the text handed to the model must use it.
+    //
+    // A row whose stored hash no longer matches (`e.article_id IS NOT NULL` in
+    // the second OR branch) is queued regardless of `scope_days`: the passage
+    // input changed under an already-indexed article (a feed rename, an edited
+    // body), and leaving it outside the window would silently drop its vector
+    // from semantic search and topic recall for good. Missing vectors still
+    // honour the scope so a fresh install does not embed the whole archive.
     let mut stmt = conn.prepare(
         "SELECT a.id, a.title, f.title, COALESCE(fts.body, a.body_text, '')
          FROM articles a
@@ -2781,9 +2821,10 @@ pub fn list_articles_needing_embedding(
          LEFT JOIN articles_fts fts ON fts.rowid = a.id
          LEFT JOIN article_embeddings e
                 ON e.article_id = a.id AND e.model_id = ?1
-         WHERE (?2 <= 0 OR a.fetched_at >= datetime('now', ?3))
-           AND (e.article_id IS NULL
-                OR e.content_hash <> papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text)))
+         WHERE (e.article_id IS NOT NULL
+                AND e.content_hash <> papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text)))
+            OR ((?2 <= 0 OR a.fetched_at >= datetime('now', ?3))
+                AND e.article_id IS NULL)
          ORDER BY a.fetched_at DESC, a.id DESC
          LIMIT ?4",
     )?;
@@ -6526,27 +6567,40 @@ pub fn delete_topic_match(conn: &Connection, topic_id: i64, article_id: i64) -> 
 }
 
 /// Article ids matched by at least one pinned topic — the `+1.0` triage
-/// bonus set, loaded once so recompute is not N+1.
-pub fn pinned_topic_article_ids(conn: &Connection) -> AppResult<HashSet<i64>> {
+/// bonus set, loaded once so a full recompute is not N+1. The age window is
+/// the matcher's (`REMATCH_WINDOW_DAYS`): a membership the next full rematch
+/// would drop must not keep contributing a bonus.
+pub fn pinned_topic_article_ids(conn: &Connection, window_days: i64) -> AppResult<HashSet<i64>> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT ta.article_id FROM topic_articles ta
-         JOIN topics t ON t.id = ta.topic_id WHERE t.pinned = 1",
+         JOIN topics t ON t.id = ta.topic_id
+         JOIN articles a ON a.id = ta.article_id
+         WHERE t.pinned = 1
+           AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', '-' || ?1 || ' days')",
     )?;
     let ids = stmt
-        .query_map([], |r| r.get::<_, i64>(0))?
+        .query_map(params![window_days], |r| r.get::<_, i64>(0))?
         .collect::<Result<HashSet<_>, _>>()?;
     Ok(ids)
 }
 
-pub fn article_has_pinned_topic(conn: &Connection, article_id: i64) -> AppResult<bool> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM topic_articles ta
-         JOIN topics t ON t.id = ta.topic_id
-         WHERE ta.article_id = ?1 AND t.pinned = 1",
-        params![article_id],
-        |r| r.get(0),
-    )?;
-    Ok(n > 0)
+/// Per-article counterpart of [`pinned_topic_article_ids`], with the same age
+/// window: a single rescore must not read the whole library to qualify one id.
+pub fn article_has_pinned_topic(
+    conn: &Connection,
+    article_id: i64,
+    window_days: i64,
+) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM topic_articles ta
+             JOIN topics t ON t.id = ta.topic_id
+             JOIN articles a ON a.id = ta.article_id
+             WHERE ta.article_id = ?1 AND t.pinned = 1
+               AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', '-' || ?2 || ' days'))",
+        params![article_id, window_days],
+        |r| r.get::<_, bool>(0),
+    )?)
 }
 
 /// Recent standard articles a topic can match, newest first:
@@ -6612,16 +6666,16 @@ pub fn topic_health_rows(
     window_days: i64,
     limit: i64,
 ) -> AppResult<(i64, i64, i64, Vec<(String, String, i64, i64, f64)>)> {
-    // One fixed lower bound and one read snapshot for both queries: otherwise
-    // a background match landing in between could report `total = 0` next to
-    // a tag hit, and the two time floors would differ by up to a second.
+    // One fixed lower bound for both queries: otherwise a background match
+    // landing in between could report `total = 0` next to a tag hit, and the
+    // two time floors would differ by up to a second. The caller owns the
+    // snapshot (no nested BEGIN — it may already be in a read transaction).
     let cutoff: String = conn.query_row(
         "SELECT datetime('now', '-' || ?1 || ' days')",
         params![window_days],
         |r| r.get(0),
     )?;
-    let tx = conn.unchecked_transaction()?;
-    let (total, tag_matches, vector_only): (i64, i64, i64) = tx.query_row(
+    let (total, tag_matches, vector_only): (i64, i64, i64) = conn.query_row(
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN ta.match_source IN ('tag','both') THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN ta.match_source = 'vector' THEN 1 ELSE 0 END), 0)
@@ -6632,7 +6686,7 @@ pub fn topic_health_rows(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let tags = {
-        let mut stmt = tx.prepare(
+        let mut stmt = conn.prepare(
             "SELECT t.tag_norm, MAX(t.tag_display), COUNT(*) AS hits,
                     SUM(CASE WHEN ta.match_source = 'vector' THEN 1 ELSE 0 END) AS vec,
                     AVG(ta.match_score)
@@ -6650,7 +6704,6 @@ pub fn topic_health_rows(
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    tx.commit()?;
     Ok((total, tag_matches, vector_only, tags))
 }
 
@@ -11585,6 +11638,73 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].0, id);
         assert_eq!(pending[0].3, "a much longer extracted body");
+    }
+
+    #[test]
+    fn stale_vector_outside_the_scope_window_is_still_requeued() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://e.com/f', 'Feed')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text, fetched_at)
+             VALUES (?1, 'old', 'Title', 'body', datetime('now', '-200 days'))",
+            params![feed_id],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        let model = "m";
+        let hash = crate::embeddings::content_hash_for_embedding("Title", "Feed", "body");
+        upsert_article_embedding(&conn, id, model, 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0])
+            .unwrap();
+        // Indexed and far outside the 30-day scope: nothing to do.
+        assert!(list_articles_needing_embedding(&conn, model, 30, 10)
+            .unwrap()
+            .is_empty());
+
+        // A feed rename changes the passage input of an already-indexed article.
+        // That row must be re-embedded even though it is outside the scope, or
+        // its vector silently drops out of semantic search for good.
+        conn.execute(
+            "UPDATE feeds SET title = 'Renamed' WHERE id = ?1",
+            params![feed_id],
+        )
+        .unwrap();
+        let pending = list_articles_needing_embedding(&conn, model, 30, 10).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].0, id);
+    }
+
+    #[test]
+    fn candidate_scoped_embedding_load_returns_only_requested_articles() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://e.com/f', 'Feed')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        let model = "m";
+        let mut ids = Vec::new();
+        for (guid, title) in [("a", "First"), ("b", "Second")] {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, body_text) VALUES (?1, ?2, ?3, 'body')",
+                params![feed_id, guid, title],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            let hash = crate::embeddings::content_hash_for_embedding(title, "Feed", "body");
+            upsert_article_embedding(&conn, id, model, 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0])
+                .unwrap();
+            ids.push(id);
+        }
+        let got = load_embeddings_for_articles(&conn, model, &ids[..1]).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, ids[0]);
+        assert!(load_embeddings_for_articles(&conn, model, &[]).unwrap().is_empty());
     }
 
     #[test]

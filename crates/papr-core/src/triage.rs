@@ -53,7 +53,10 @@ pub fn normalize_tag(raw: &str) -> Option<(String, String)> {
     while let Some(next) = rest.strip_prefix('#') {
         rest = next.trim_start();
     }
-    let cleaned: String = rest.chars().take(24).collect();
+    // Truncation can leave a trailing space (`24 a's` + ` b`), and that space
+    // would make the key differ from a later re-normalization that trims it.
+    // Trim again after the cap so both passes produce the same key.
+    let cleaned: String = rest.chars().take(24).collect::<String>().trim_end().to_string();
     if cleaned.is_empty() {
         return None;
     }
@@ -412,7 +415,7 @@ pub fn apply_triage_results(
 /// edit cannot drop a rescued article's badge back below the threshold.
 pub fn recompute_unread_triage_scores(conn: &rusqlite::Connection) -> AppResult<usize> {
     let rows = db::triaged_unread_rows(conn)?;
-    rescore_rows(conn, rows)
+    rescore_rows(conn, rows, true)
 }
 
 /// Recompute a single article's personal component. Used where a change can
@@ -424,19 +427,30 @@ pub fn recompute_article_triage_score(
     article_id: i64,
 ) -> AppResult<usize> {
     match db::triaged_unread_row(conn, article_id)? {
-        Some(row) => rescore_rows(conn, vec![row]),
+        Some(row) => rescore_rows(conn, vec![row], false),
         None => Ok(0),
     }
 }
 
+/// `bulk` distinguishes a full unread rescore (load the pinned-membership set
+/// once) from a single-article rescore (one `EXISTS`), so the per-article path
+/// does not re-read the whole set for every background write. Both use the
+/// same qualification: a pinned-topic membership inside the matcher's window.
 fn rescore_rows(
     conn: &rusqlite::Connection,
     rows: Vec<(i64, f64, Vec<(String, String)>, bool, i64)>,
+    bulk: bool,
 ) -> AppResult<usize> {
     let (high_th, low_th) = triage_thresholds(conn);
     let signals = db::interest_signal_map(conn)?;
-    // One set load instead of one query per article.
-    let pinned_topic_articles = db::pinned_topic_article_ids(conn)?;
+    let pinned_topic_articles = if bulk {
+        Some(db::pinned_topic_article_ids(
+            conn,
+            crate::topics::REMATCH_WINDOW_DAYS,
+        )?)
+    } else {
+        None
+    };
     let mut feed_bonus: HashMap<i64, f64> = HashMap::new();
     let mut updates: Vec<(i64, f64, f64, String)> = Vec::with_capacity(rows.len());
     for (article_id, base_score, tags, rescued, feed_id) in rows {
@@ -449,10 +463,25 @@ fn rescore_rows(
             }
         };
         let tags_display: Vec<String> = tags.into_iter().map(|(_, d)| d).collect();
-        let topic_bonus = if pinned_topic_articles.contains(&article_id) {
-            1.0
-        } else {
-            0.0
+        let topic_bonus = match &pinned_topic_articles {
+            Some(set) => {
+                if set.contains(&article_id) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            None => {
+                if db::article_has_pinned_topic(
+                    conn,
+                    article_id,
+                    crate::topics::REMATCH_WINDOW_DAYS,
+                )? {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
         };
         let (interest_delta, final_score) =
             compute_final_score(base_score, &tags_display, &signals, bonus, topic_bonus);
@@ -739,6 +768,64 @@ mod tests {
         );
         let once = normalize_tag("# #rust").unwrap().0;
         assert_eq!(normalize_tag(&once).unwrap().0, once);
+    }
+
+    #[test]
+    fn normalize_tag_has_no_trailing_space_after_truncation() {
+        // 23 a's + space + b: the 24-char cap leaves the space, which would
+        // make this key differ from a later re-normalization that trims it.
+        let raw = format!("{} b", "a".repeat(23));
+        let (key, display) = normalize_tag(&raw).unwrap();
+        let expected = "a".repeat(23);
+        assert_eq!((key.as_str(), display.as_str()), (expected.as_str(), expected.as_str()));
+        // Re-normalizing the saved display must be a no-op (stable key).
+        assert_eq!(normalize_tag(&display), Some((expected.clone(), expected)));
+        // The leading-`#` rule still holds.
+        assert_eq!(
+            normalize_tag("# #rust"),
+            Some(("rust".to_string(), "rust".to_string()))
+        );
+    }
+
+    #[test]
+    fn pinned_bonus_ignores_matches_outside_the_rematch_window() {
+        let conn = test_conn();
+        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
+            .unwrap();
+        let article = add_article(&conn, feed, "aging", "Aging");
+        let topic = db::create_topic(
+            &conn,
+            &db::TopicWrite {
+                name: "AI",
+                description: "agentic",
+                color: "clay",
+                seed_tags: &["ai".to_string()],
+                muted_tags: &[],
+                threshold: 0.60,
+                pinned: true,
+            },
+        )
+        .unwrap();
+        db::upsert_topic_match(&conn, topic, article, 0.9, "tag", Some("ai")).unwrap();
+        let mut map = HashMap::new();
+        map.insert(article, parsed(5.0, "ai"));
+        apply_triage_results(&conn, &[input(article, "Aging")], &map, "m", 7.5, 4.0).unwrap();
+        let scored = triage_meta(&conn, article).final_score.unwrap();
+
+        // Age the article past the matcher's window. The stale membership row
+        // stays (a full rematch would drop it), but it must stop adding +1.0 —
+        // both rescore entry points must agree with the initial gate.
+        conn.execute(
+            "UPDATE articles SET published_at = datetime('now', '-100 days') WHERE id = ?1",
+            rusqlite::params![article],
+        )
+        .unwrap();
+        assert_eq!(recompute_article_triage_score(&conn, article).unwrap(), 1);
+        let single = triage_meta(&conn, article).final_score.unwrap();
+        assert!(single < scored, "out-of-window membership kept its bonus: {single} vs {scored}");
+        recompute_unread_triage_scores(&conn).unwrap();
+        let bulk = triage_meta(&conn, article).final_score.unwrap();
+        assert_eq!(bulk, single, "single-article and bulk rescore must agree");
     }
 
     #[test]

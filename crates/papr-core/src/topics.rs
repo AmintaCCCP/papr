@@ -227,6 +227,10 @@ pub fn stale_centroid_topics(
 /// Persist recomputed centroids and rematch each topic immediately, so vector
 /// recall recovers in the same call. Returns `(centroids applied, matches
 /// rebuilt)`; a topic edited or deleted while inference ran is skipped.
+///
+/// The caller owns the transaction: centroid, rematch and any score rescue
+/// writes must commit together, so a failure cannot leave a centroid the drift
+/// check trusts next to stale matches.
 pub fn apply_recomputed_centroids(
     conn: &Connection,
     items: &[RecomputedCentroid],
@@ -237,21 +241,18 @@ pub fn apply_recomputed_centroids(
     for item in items {
         // Inference ran outside the lock, so the topic may have been edited or
         // deleted meanwhile. Only write a centroid that still describes the
-        // saved definition, and make the write + its rematch atomic: a failed
-        // rematch must not leave a centroid the drift check would trust.
+        // saved definition.
         if !centroid_write_is_current(conn, item.topic_id, &item.embed_text, &item.model)? {
             continue;
         }
-        let tx = conn.unchecked_transaction()?;
         db::set_topic_centroid(
-            &tx,
+            conn,
             item.topic_id,
             Some(&item.blob),
             Some(&item.model),
             Some(item.dim),
         )?;
-        total += rematch_topic(&tx, item.topic_id, window_days)?;
-        tx.commit()?;
+        total += rematch_topic(conn, item.topic_id, window_days)?;
         applied += 1;
     }
     Ok((applied, total))
@@ -286,6 +287,11 @@ pub fn drop_unusable_centroids_and_rematch(
     let mut cleared = 0usize;
     let mut rebuilt = 0usize;
     for &id in topic_ids {
+        // Deleted while inference ran: nothing to clear, and rematch would
+        // abort the whole batch with `topicNotFound`.
+        if db::get_topic(conn, id)?.is_none() {
+            continue;
+        }
         // Re-checked under the write lock: a concurrent refresh may have saved a
         // usable centroid for the live model while we were giving up.
         let usable = match current_model {
@@ -295,10 +301,8 @@ pub fn drop_unusable_centroids_and_rematch(
         if usable {
             continue;
         }
-        let tx = conn.unchecked_transaction()?;
-        db::set_topic_centroid(&tx, id, None, None, None)?;
-        rebuilt += rematch_topic(&tx, id, REMATCH_WINDOW_DAYS)?;
-        tx.commit()?;
+        db::set_topic_centroid(conn, id, None, None, None)?;
+        rebuilt += rematch_topic(conn, id, REMATCH_WINDOW_DAYS)?;
         cleared += 1;
     }
     Ok((cleared, rebuilt))
@@ -637,7 +641,7 @@ pub fn preview_matches(
     let ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
     let tag_map = db::article_tag_map(conn, &ids)?;
     let stored = match centroid {
-        Some((_, model, _)) => db::load_all_embeddings_for_model(conn, model)?
+        Some((_, model, _)) => db::load_embeddings_for_articles(conn, model, &ids)?
             .into_iter()
             .collect::<HashMap<i64, Vec<f32>>>(),
         None => HashMap::new(),
@@ -736,9 +740,11 @@ pub fn rematch_topic(conn: &Connection, topic_id: i64, window_days: i64) -> AppR
     let candidates = db::topic_candidate_articles(conn, window_days)?;
     let ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
     let tag_map = db::article_tag_map(conn, &ids)?;
-    // Load this model's vectors once, then score in memory.
+    // Load this model's vectors for the window candidates only, then score in
+    // memory. Reading the whole model index would hash the body of every
+    // article in the library for each topic rematch.
     let stored = match def.centroid_model.as_deref() {
-        Some(model) => db::load_all_embeddings_for_model(conn, model)?
+        Some(model) => db::load_embeddings_for_articles(conn, model, &ids)?
             .into_iter()
             .collect::<HashMap<i64, Vec<f32>>>(),
         None => HashMap::new(),
@@ -786,12 +792,17 @@ pub fn compute_health(
     window_days: i64,
     has_vector_engine: bool,
 ) -> AppResult<TopicHealthReport> {
-    let Some(topic) = db::get_topic(conn, topic_id)? else {
+    // One read snapshot for the definition, its milestone count (read by
+    // `get_topic`) and the match statistics: a seed edit landing between two
+    // reads could otherwise classify a tag as "seed" after its matches were
+    // already rebuilt without it.
+    let tx = conn.unchecked_transaction()?;
+    let Some(topic) = db::get_topic(&tx, topic_id)? else {
         return Err(AppError::code("topicNotFound"));
     };
     let window = window_days.clamp(1, 3650);
     let (total_matches, tag_matches, vector_only_matches, rows) =
-        db::topic_health_rows(conn, topic_id, window, 15)?;
+        db::topic_health_rows(&tx, topic_id, window, 15)?;
     let seeds: HashSet<&str> = topic.seed_tags.iter().map(|s| s.as_str()).collect();
     let top_tags = rows
         .into_iter()
@@ -820,7 +831,7 @@ pub fn compute_health(
             }
         })
         .collect();
-    Ok(TopicHealthReport {
+    let report = TopicHealthReport {
         topic_id,
         total_matches,
         tag_matches,
@@ -829,19 +840,15 @@ pub fn compute_health(
         has_vector_engine,
         top_tags,
         muted_tags: topic.muted_tags,
-    })
+    };
+    tx.commit()?;
+    Ok(report)
 }
 
-/// Apply one tag rule from the health dialog, then rematch the topic.
-pub fn toggle_tag_rule(
-    conn: &Connection,
-    topic_id: i64,
-    tag: &str,
-    action: &str,
-) -> AppResult<()> {
-    let Some(topic) = db::get_topic(conn, topic_id)? else {
-        return Err(AppError::code("topicNotFound"));
-    };
+/// The definition one tag rule would produce, computed without writing
+/// anything. The toggle command builds its centroid from this outside the
+/// lock, then persists it together with the rule in one transaction.
+pub fn planned_tag_rule(topic: &Topic, tag: &str, action: &str) -> AppResult<NormalizedTopic> {
     let Some((norm, _)) = triage::normalize_tag(tag) else {
         return Err(AppError::code("emptyTag"));
     };
@@ -867,25 +874,48 @@ pub fn toggle_tag_rule(
         _ => return Err(AppError::other(format!("unknown tag action: {action}"))),
     }
     let input = TopicInput {
-        name: topic.name,
-        description: topic.description,
-        color: topic.color,
+        name: topic.name.clone(),
+        description: topic.description.clone(),
+        color: topic.color.clone(),
         seed_tags: seeds,
         muted_tags: muted,
         threshold: topic.threshold,
         pinned: topic.pinned,
     };
-    let normalized = normalize_input(&input)?;
+    normalize_input(&input)
+}
+
+/// Persist an already-computed tag rule (definition only; the caller rematches
+/// in the same transaction).
+pub fn write_tag_rule(
+    conn: &Connection,
+    topic_id: i64,
+    planned: &NormalizedTopic,
+) -> AppResult<()> {
     let write = db::TopicWrite {
-        name: &normalized.name,
-        description: &normalized.description,
-        color: &normalized.color,
-        seed_tags: &normalized.seed_tags,
-        muted_tags: &normalized.muted_tags,
-        threshold: normalized.threshold,
-        pinned: normalized.pinned,
+        name: &planned.name,
+        description: &planned.description,
+        color: &planned.color,
+        seed_tags: &planned.seed_tags,
+        muted_tags: &planned.muted_tags,
+        threshold: planned.threshold,
+        pinned: planned.pinned,
     };
-    db::update_topic(conn, topic_id, &write)?;
+    db::update_topic(conn, topic_id, &write)
+}
+
+/// Apply one tag rule from the health dialog, then rematch the topic.
+pub fn toggle_tag_rule(
+    conn: &Connection,
+    topic_id: i64,
+    tag: &str,
+    action: &str,
+) -> AppResult<()> {
+    let Some(topic) = db::get_topic(conn, topic_id)? else {
+        return Err(AppError::code("topicNotFound"));
+    };
+    let planned = planned_tag_rule(&topic, tag, action)?;
+    write_tag_rule(conn, topic_id, &planned)?;
     rematch_topic(conn, topic_id, REMATCH_WINDOW_DAYS)?;
     Ok(())
 }
@@ -1248,6 +1278,66 @@ mod tests {
         approx(pinned_topic_bonus_for_tags(&conn, old, &tags), 0.0);
         assert_eq!(match_single_article_all_topics(&conn, old).unwrap(), 0);
         approx(pinned_topic_bonus_for_tags(&conn, old, &tags), 0.0);
+    }
+
+    #[test]
+    fn read_rule_premarked_insert_is_still_matched_at_ingest() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        db::create_rule(
+            &conn,
+            "mark-read",
+            None,
+            &[vec![RuleCondition {
+                field: "title".into(),
+                operator: "contains".into(),
+                value: "Sponsored".into(),
+            }]],
+            "read",
+            &[],
+        )
+        .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let article = db::NewArticle {
+            guid: "sponsored".into(),
+            url: None,
+            title: "Sponsored ai picks".into(),
+            author: None,
+            summary: None,
+            content_html: None,
+            body_text: "body".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        let rules = db::active_rules(&conn).unwrap();
+        // The read rule pre-marks it, so it must not count as "new unread"…
+        assert!(!db::upsert_article(&conn, feed, &article, false, &rules).unwrap());
+        // …but the row landed, so ingest must still place it in its swimlane.
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM articles WHERE feed_id = ?1 AND guid = 'sponsored'",
+                params![feed],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM topic_articles WHERE topic_id = ?1 AND article_id = ?2",
+                params![topic, id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
     }
 
     fn set_embedding_engine(conn: &Connection, engine: &str, ollama_model: &str) {
