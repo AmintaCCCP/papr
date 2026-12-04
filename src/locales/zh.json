@@ -1214,6 +1214,7 @@
     "emptyLow": "没有待审的低相关度文章。",
     "runUnavailable": "当前视图不支持 AI 分诊，请切换到时间线后再运行。",
     "selectLowFirst": "请选择一篇低相关度文章再执行救回。",
+    "drawerUnavailable": "低相关抽屉仅在「全部」时间线中可用。",
     "emptyPick": "暂无高信号精选。",
     "emptyUntriaged": "所有文章都已分诊。",
     "noAiConfigured": "尚未配置 AI。请先设置云端 Key 或本地 Ollama 模型，再运行分诊。",

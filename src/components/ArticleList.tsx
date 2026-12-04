@@ -320,6 +320,16 @@ export default function ArticleList({ onToast }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items, selectedId, triageProtected, setTriageFilter, qc, t, triageRun.running]);
 
+  // The palette can toggle the drawer from any view. When the drawer is not
+  // rendered at all (protected view or a triage pill), TriageDrawer has no
+  // listener, so answer here instead of the palette command doing nothing.
+  useEffect(() => {
+    if (!triageProtected && triageFilter === "all") return;
+    const onToggle = () => toast.show(t("triage.drawerUnavailable"));
+    window.addEventListener("papr:triage-toggle-drawer", onToggle);
+    return () => window.removeEventListener("papr:triage-toggle-drawer", onToggle);
+  }, [triageProtected, triageFilter, t]);
+
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowEstimate =
     viewMode === "card"

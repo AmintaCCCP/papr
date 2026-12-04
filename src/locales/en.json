@@ -1214,6 +1214,7 @@
     "emptyLow": "No low-relevance articles to review.",
     "runUnavailable": "AI triage is not available in this view. Switch to a timeline to run it.",
     "selectLowFirst": "Select a low-relevance article to rescue.",
+    "drawerUnavailable": "The low-relevance drawer is only available in the All timeline.",
     "emptyPick": "No high-signal picks yet.",
     "emptyUntriaged": "Everything is triaged.",
     "noAiConfigured": "AI isn't configured yet. Set a cloud key or local Ollama model, then run triage.",
