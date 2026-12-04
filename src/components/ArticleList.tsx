@@ -24,6 +24,7 @@ import { clampToViewport } from "../lib/viewport";
 import { isComposingKey } from "../lib/ime";
 import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
 import TopicTimelineView from "./TopicTimelineView";
+import TopicDetailList from "./TopicDetailList";
 import TopicEditorDialog from "./TopicEditorDialog";
 import TopicHealthDialog from "./TopicHealthDialog";
 import Icon from "./Icon";
@@ -70,6 +71,9 @@ export default function ArticleList({ onToast }: Props) {
   const currentTopic: Topic | undefined =
     topicId != null ? topicsQuery.data?.find((tp) => tp.id === topicId) : undefined;
   const timelineMode = topicId != null && topicViewMode === "timeline";
+  // The topic detail list owns its own query, stats and filters, so the
+  // generic browse list and its sort/unread/triage controls step aside.
+  const topicDetailMode = topicId != null && !timelineMode;
   const editTopic =
     topicEditId != null ? topicsQuery.data?.find((tp) => tp.id === topicEditId) : undefined;
 
@@ -895,7 +899,11 @@ export default function ArticleList({ onToast }: Props) {
           </span>
           <span className="list-title-meta">
             <span className="count">
-              {browse.isLoading ? t("common.loading") : showCount}
+              {topicDetailMode
+                ? null
+                : browse.isLoading
+                  ? t("common.loading")
+                  : showCount}
             </span>
             <span
               className="list-translate-toggle"
@@ -1001,6 +1009,7 @@ export default function ArticleList({ onToast }: Props) {
             )}
           </span>
         </h1>
+        {!topicDetailMode && (
         <div className="list-meta">
           {/* The timeline has its own day-window query and ignores the browse
               filters, so offering sort/unread there would silently not apply. */}
@@ -1046,8 +1055,9 @@ export default function ArticleList({ onToast }: Props) {
             {t("articleList.markRead")}
           </button>
         </div>
+        )}
 
-        {!triageProtected && !timelineMode && (
+        {!triageProtected && !timelineMode && !topicDetailMode && (
           <div className="triage-filter-bar" role="group" aria-label={t("triage.runBtn")}>
             {(
               [
@@ -1240,10 +1250,11 @@ export default function ArticleList({ onToast }: Props) {
           selectedArticleId={selectedId}
         />
       )}
+      {topicDetailMode && topicId != null && <TopicDetailList topicId={topicId} />}
       <div
         className="list-scroll"
         ref={scrollRef}
-        style={timelineMode ? { display: "none" } : undefined}
+        style={timelineMode || topicDetailMode ? { display: "none" } : undefined}
       >
         {browse.isLoading && (
           <div>
@@ -1459,7 +1470,7 @@ export default function ArticleList({ onToast }: Props) {
 
       {/* The drawer is a second full list; in timeline mode there is nothing
           for it to page through, and keeping it mounted only burns layout. */}
-      {!triageProtected && triageFilter === "all" && !timelineMode && (
+      {!triageProtected && triageFilter === "all" && !timelineMode && !topicDetailMode && (
         <TriageDrawer
           query={query}
           unreadOnly={unreadOnly}
@@ -1506,6 +1517,8 @@ export default function ArticleList({ onToast }: Props) {
             void qc.invalidateQueries({ queryKey: ["topics"] });
             void qc.invalidateQueries({ queryKey: ["articles"] });
             void qc.invalidateQueries({ queryKey: ["topic-timeline", editTopic.id] });
+            void qc.invalidateQueries({ queryKey: ["topic-articles", editTopic.id] });
+            void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
           }}
           onClose={() => setTopicEditId(null)}
         />

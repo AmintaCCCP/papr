@@ -57,6 +57,10 @@ import type {
   TopicMilestone,
   TopicPreviewResult,
   TopicTimelineDay,
+  TopicArticlePage,
+  TopicArticleSort,
+  TopicBriefingFilter,
+  TopicEvidenceFilter,
 } from "./types";
 
 // ── folders ──
@@ -847,6 +851,22 @@ export const topicToggleTagRule = (
 ) => invoke<TopicHealthReport>("topic_toggle_tag_rule", { topicId, tag, action });
 export const topicListTimeline = (topicId: number, days: number) =>
   invoke<TopicTimelineDay[]>("topic_list_timeline", { topicId, days });
+export const topicListArticles = (
+  topicId: number,
+  evidenceFilter: TopicEvidenceFilter,
+  briefingFilter: TopicBriefingFilter,
+  sortBy: TopicArticleSort,
+  limit = 60,
+  offset = 0,
+) =>
+  invoke<TopicArticlePage>("topic_list_articles", {
+    topicId,
+    evidenceFilter,
+    briefingFilter,
+    sortBy,
+    limit,
+    offset,
+  });
 export const topicListForArticle = (articleId: number) =>
   invoke<TopicMatch[]>("topic_list_for_article", { articleId });
 export const topicPinMilestone = (

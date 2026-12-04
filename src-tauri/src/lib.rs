@@ -390,6 +390,7 @@ pub fn run() {
             commands::topic_get_health,
             commands::topic_toggle_tag_rule,
             commands::topic_list_timeline,
+            commands::topic_list_articles,
             commands::topic_list_for_article,
             commands::topic_pin_milestone,
             commands::topic_unpin_milestone,

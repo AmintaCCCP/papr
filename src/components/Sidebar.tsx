@@ -15,6 +15,7 @@ import FeedAvatar from "./FeedAvatar";
 import PromptDialog from "./PromptDialog";
 import TopicEditorDialog from "./TopicEditorDialog";
 import TopicHealthDialog from "./TopicHealthDialog";
+import TopicHeatStrip from "./TopicHeatStrip";
 
 interface Props {
   onAddFeed: () => void;
@@ -130,6 +131,12 @@ export default function Sidebar({
   const counts = useQuery({ queryKey: ["counts"], queryFn: api.smartCounts });
   const tags = useQuery({ queryKey: ["tags"], queryFn: api.listTags });
   const topicsQuery = useQuery({ queryKey: ["topics"], queryFn: api.listTopics });
+  // Shared with the topic board; only the 14-day counts are read here for the
+  // compact heat strip on each sidebar lane row.
+  const overviewsQuery = useQuery({
+    queryKey: ["topic-overviews"],
+    queryFn: api.listTopicOverviews,
+  });
   const [topicEditor, setTopicEditor] = useState<{
     topic?: Topic | null;
     seedTag?: string;
@@ -553,7 +560,10 @@ export default function Sidebar({
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     // These come from the Rust scheduler / commands over Tauri's event bus; a
     // DOM window listener would never receive them.
-    const refresh = () => void qc.invalidateQueries({ queryKey: ["topics"] });
+    const refresh = () => {
+      void qc.invalidateQueries({ queryKey: ["topics"] });
+      void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
+    };
     let disposed = false;
     const unlisteners: Array<() => void> = [];
     const subs = ["topics-updated", "feeds-updated", "triage-updated"].map((name) =>
@@ -571,6 +581,7 @@ export default function Sidebar({
 
   const refreshTopics = () => {
     void qc.invalidateQueries({ queryKey: ["topics"] });
+    void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
     actions.refreshAfterBulk();
   };
 
@@ -684,6 +695,10 @@ export default function Sidebar({
         aria-hidden
       />
       <span className="sb-label">{topic.name}</span>
+      {(() => {
+        const counts = overviewsQuery.data?.find((o) => o.id === topic.id)?.dailyCounts14d;
+        return counts ? <TopicHeatStrip counts={counts} mini /> : null;
+      })()}
       {showCounts && topic.unreadCount > 0 && (
         <span className="sb-count">{topic.unreadCount}</span>
       )}

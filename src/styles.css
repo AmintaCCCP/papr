@@ -5400,6 +5400,75 @@ button { font-family: inherit; }
 .topic-heat-cell.l3 { background: color-mix(in oklch, var(--accent) 82%, transparent); }
 .topic-heat-strip.mini { gap: 1px; }
 .topic-heat-strip.mini .topic-heat-cell { width: 2px; height: 12px; border-radius: 1px; }
+
+/* ===== Topic detail list (§9.3) ===== */
+.topic-detail { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.topic-detail-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px var(--list-px) 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.topic-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px var(--list-px) 10px;
+  border-bottom: 1px solid var(--hair);
+}
+.topic-filter-bar .s-seg button { padding: 4px 8px; font-size: 11.5px; }
+.topic-sort-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 4px 2px;
+}
+.topic-sort-toggle:hover { color: var(--ink-2); }
+.topic-evidence-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 7px;
+}
+.topic-evidence-row .tag {
+  cursor: default;
+  background: var(--panel);
+  border: 1px solid var(--hair-strong);
+  color: var(--ink-2);
+}
+.topic-evidence-row .tag.seed {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-ink);
+}
+.topic-evidence-more { font-size: 11px; color: var(--muted-2); }
+.topic-strongest {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.topic-strongest.is-tag { color: var(--success); }
+.topic-strongest.is-vector { color: var(--accent-ink); }
+.topic-strongest.is-weak,
+.topic-strongest.is-milestone { color: var(--muted); }
+.topic-briefing-badge {
+  font-size: 10.5px;
+  color: var(--muted-2);
+  white-space: nowrap;
+}
+.topic-briefing-badge.in { color: var(--success); }
 /* .s-seg is intrinsic-width in Settings (it sits in a row control); as a
    column child here it would stretch to the full field width. */
 .topic-dialog .s-seg { align-self: flex-start; }

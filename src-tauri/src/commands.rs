@@ -5929,6 +5929,28 @@ pub async fn topic_list_timeline(
 }
 
 #[tauri::command]
+pub async fn topic_list_articles(
+    state: State<'_, AppState>,
+    topic_id: i64,
+    evidence_filter: Option<String>,
+    briefing_filter: Option<String>,
+    sort_by: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> AppResult<TopicArticlePage> {
+    let conn = state.read().await;
+    topics::list_articles(
+        &conn,
+        topic_id,
+        evidence_filter.as_deref().unwrap_or("all"),
+        briefing_filter.as_deref().unwrap_or("all"),
+        sort_by.as_deref().unwrap_or("score"),
+        limit.unwrap_or(60),
+        offset.unwrap_or(0),
+    )
+}
+
+#[tauri::command]
 pub async fn topic_list_for_article(
     state: State<'_, AppState>,
     article_id: i64,

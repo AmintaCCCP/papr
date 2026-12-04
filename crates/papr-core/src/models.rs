@@ -1040,6 +1040,55 @@ pub struct TopicTimelineDay {
     pub items: Vec<TopicTimelineItem>,
 }
 
+/// One AI tag on a matched article, flagged when it is a seed tag of the lane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicEvidenceTag {
+    pub tag_norm: String,
+    pub tag_display: String,
+    pub is_seed: bool,
+}
+
+/// One row of the topic detail list: the article plus why it matched and
+/// whether a recent AI briefing already cited it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicArticleRow {
+    pub article: ArticleSummary,
+    pub match_score: f64,
+    pub match_source: String,
+    pub matched_tag: Option<String>,
+    /// Seed tags first, then the article's other AI tags.
+    pub evidence_tags: Vec<TopicEvidenceTag>,
+    pub is_milestone: bool,
+    pub in_briefing: bool,
+}
+
+/// Topic-wide composition shown in the detail header. Counted over every
+/// match, independent of the active filters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicDetailStats {
+    pub total: i64,
+    pub tag_matched: i64,
+    pub vector_only: i64,
+    pub weak: i64,
+    pub unread: i64,
+    pub milestones: i64,
+    pub in_briefing: i64,
+    pub not_in_briefing: i64,
+}
+
+/// One page of the topic detail list plus the unfiltered stats.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicArticlePage {
+    pub items: Vec<TopicArticleRow>,
+    pub stats: TopicDetailStats,
+    /// Rows matching the active filters, before paging.
+    pub total_filtered: i64,
+}
+
 /// Zero-write preview of how many recent articles a topic definition would
 /// match. `sample_titles` is `(article_id, title, feed_title)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

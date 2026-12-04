@@ -7011,6 +7011,77 @@ pub fn topic_timeline_rows(
     Ok(rows)
 }
 
+/// Article ids cited by recent AI briefings. Briefings persist their citations
+/// as `[Title](papr://article/<id>)` Markdown links (v25+), so no relation
+/// table is needed. Scans the newest 200 briefings; a stress case of 200 × 40
+/// references (662 KB) measured ~2.7 ms in a release build (~7 ms debug), and
+/// a typical briefing is far smaller — comfortably inside the interactive
+/// budget, and this only runs when the topic detail list is opened.
+pub fn briefed_article_ids(conn: &Connection) -> AppResult<HashSet<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT content FROM ai_briefings
+         ORDER BY datetime(created_at) DESC, id DESC LIMIT 200",
+    )?;
+    let mut out = HashSet::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let content: String = row.get(0)?;
+        let mut rest = content.as_str();
+        while let Some(pos) = rest.find("papr://article/") {
+            let tail = &rest[pos + "papr://article/".len()..];
+            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(id) = digits.parse::<i64>() {
+                out.insert(id);
+            }
+            rest = tail;
+        }
+    }
+    Ok(out)
+}
+
+/// One article's relationship to a topic, before the summary is fetched.
+pub struct TopicMatchRow {
+    pub article_id: i64,
+    pub match_score: f64,
+    pub match_source: String,
+    pub matched_tag: Option<String>,
+    pub is_milestone: bool,
+    pub is_read: bool,
+    /// `COALESCE(published_at, fetched_at)` — the list's sort key.
+    pub sort_time: String,
+}
+
+/// Every article matched to a topic (seed/vector) or pinned as a milestone.
+pub fn topic_match_rows(conn: &Connection, topic_id: i64) -> AppResult<Vec<TopicMatchRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id,
+                COALESCE(ta.match_score, 0.0),
+                COALESCE(ta.match_source, 'milestone'),
+                ta.matched_tag,
+                CASE WHEN m.id IS NULL THEN 0 ELSE 1 END,
+                a.is_read,
+                COALESCE(a.published_at, a.fetched_at, '')
+         FROM articles a
+         LEFT JOIN topic_articles ta ON ta.topic_id = ?1 AND ta.article_id = a.id
+         LEFT JOIN topic_milestones m ON m.topic_id = ?1 AND m.article_id = a.id
+         WHERE ta.article_id IS NOT NULL OR m.id IS NOT NULL",
+    )?;
+    let rows = stmt
+        .query_map(params![topic_id], |r| {
+            Ok(TopicMatchRow {
+                article_id: r.get(0)?,
+                match_score: r.get(1)?,
+                match_source: r.get(2)?,
+                matched_tag: r.get(3)?,
+                is_milestone: r.get::<_, i64>(4)? != 0,
+                is_read: r.get(5)?,
+                sort_time: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Topics one article currently belongs to, for the reader's chips.
 pub fn topics_for_article(conn: &Connection, article_id: i64) -> AppResult<Vec<TopicMatch>> {
     let mut stmt = conn.prepare(
@@ -7086,6 +7157,7 @@ pub(crate) fn test_conn() -> Connection {
 mod tests {
     use super::*;
     use crate::dedup::MAX_CANDIDATES;
+
 
     #[test]
     fn migration_v29_applies_cleanly_from_v28() {

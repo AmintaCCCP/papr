@@ -957,6 +957,137 @@ pub fn timeline(conn: &Connection, topic_id: i64, days: i64) -> AppResult<Vec<To
     Ok(out)
 }
 
+/// A vector-only match below this score is shown as "weak evidence".
+pub const WEAK_SCORE: f64 = 0.65;
+
+/// One page of a topic's detail list. Filters combine with AND: evidence
+/// (`all` / `tag` / `weak` / `unread`) × briefing (`all` / `in_briefing` /
+/// `not_in_briefing`). `stats` always describes the whole topic so the header
+/// stays stable while filters narrow the list.
+pub fn list_articles(
+    conn: &Connection,
+    topic_id: i64,
+    evidence_filter: &str,
+    briefing_filter: &str,
+    sort_by: &str,
+    limit: usize,
+    offset: usize,
+) -> AppResult<TopicArticlePage> {
+    let Some(topic) = db::get_topic(conn, topic_id)? else {
+        return Err(AppError::code("topicNotFound"));
+    };
+    let seed: HashSet<String> = topic.seed_tags.into_iter().collect();
+    let briefed = db::briefed_article_ids(conn)?;
+    let matches = db::topic_match_rows(conn, topic_id)?;
+
+    let is_weak = |m: &db::TopicMatchRow| m.match_source == "vector" && m.match_score < WEAK_SCORE;
+
+    let mut stats = TopicDetailStats::default();
+    for m in &matches {
+        stats.total += 1;
+        match m.match_source.as_str() {
+            "tag" | "both" => stats.tag_matched += 1,
+            "vector" => {
+                stats.vector_only += 1;
+                if is_weak(m) {
+                    stats.weak += 1;
+                }
+            }
+            _ => {}
+        }
+        if !m.is_read {
+            stats.unread += 1;
+        }
+        if m.is_milestone {
+            stats.milestones += 1;
+        }
+        if briefed.contains(&m.article_id) {
+            stats.in_briefing += 1;
+        }
+    }
+    stats.not_in_briefing = stats.total - stats.in_briefing;
+
+    let evidence = evidence_filter.trim();
+    let briefing = briefing_filter.trim();
+    let mut filtered: Vec<&db::TopicMatchRow> = matches
+        .iter()
+        .filter(|m| {
+            let ev_ok = match evidence {
+                "tag" => m.match_source == "tag" || m.match_source == "both",
+                "weak" => is_weak(m),
+                "unread" => !m.is_read,
+                _ => true,
+            };
+            let br_ok = match briefing {
+                "in_briefing" => briefed.contains(&m.article_id),
+                "not_in_briefing" => !briefed.contains(&m.article_id),
+                _ => true,
+            };
+            ev_ok && br_ok
+        })
+        .collect();
+    let total_filtered = filtered.len() as i64;
+
+    if sort_by == "newest" {
+        filtered.sort_by(|a, b| {
+            b.sort_time
+                .cmp(&a.sort_time)
+                .then(b.article_id.cmp(&a.article_id))
+        });
+    } else {
+        filtered.sort_by(|a, b| {
+            b.match_score
+                .partial_cmp(&a.match_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.sort_time.cmp(&a.sort_time))
+                .then(b.article_id.cmp(&a.article_id))
+        });
+    }
+
+    let page: Vec<&db::TopicMatchRow> = filtered
+        .into_iter()
+        .skip(offset)
+        .take(limit.clamp(1, 200))
+        .collect();
+    let ids: Vec<i64> = page.iter().map(|m| m.article_id).collect();
+    let by_id: HashMap<i64, ArticleSummary> = db::article_summaries_by_ids(conn, &ids)?
+        .into_iter()
+        .map(|a| (a.id, a))
+        .collect();
+
+    let mut items = Vec::with_capacity(page.len());
+    for m in page {
+        let Some(article) = by_id.get(&m.article_id).cloned() else {
+            continue;
+        };
+        let mut evidence_tags: Vec<TopicEvidenceTag> = db::article_ai_tags(conn, m.article_id)?
+            .into_iter()
+            .map(|(tag_norm, tag_display)| TopicEvidenceTag {
+                is_seed: seed.contains(&tag_norm),
+                tag_norm,
+                tag_display,
+            })
+            .collect();
+        // Seed tags first, keeping the extraction order otherwise.
+        evidence_tags.sort_by_key(|t| !t.is_seed);
+        items.push(TopicArticleRow {
+            article,
+            match_score: m.match_score,
+            match_source: m.match_source.clone(),
+            matched_tag: m.matched_tag.clone(),
+            evidence_tags,
+            is_milestone: m.is_milestone,
+            in_briefing: briefed.contains(&m.article_id),
+        });
+    }
+
+    Ok(TopicArticlePage {
+        items,
+        stats,
+        total_filtered,
+    })
+}
+
 /// Build the structured "summarize the last 14 days" prompt handed to the AI
 /// assistant. Deterministic and LLM-free — the chat model only runs when the
 /// user presses send.
@@ -1046,6 +1177,109 @@ mod tests {
 
     fn conn() -> Connection {
         db::test_conn()
+    }
+
+    fn match_article(conn: &Connection, topic: i64, id: i64, score: f64, source: &str) {
+        conn.execute(
+            "INSERT INTO topic_articles(topic_id, article_id, match_score, match_source)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![topic, id, score, source],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn topic_briefing_status_reflects_saved_briefings_without_fake_hits() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.6);
+        let a1 = seed_article(&conn, "briefed", "Briefed agent", 0);
+        let a2 = seed_article(&conn, "loose", "Unbriefed agent", 0);
+        set_tags(&conn, a1, &["ai"]);
+        set_tags(&conn, a2, &["ai"]);
+        match_article(&conn, topic, a1, 0.9, "tag");
+        match_article(&conn, topic, a2, 0.9, "tag");
+
+        // No briefings yet: honest zeros, never invented hits.
+        let page = list_articles(&conn, topic, "all", "all", "score", 50, 0).unwrap();
+        assert_eq!(page.stats.in_briefing, 0);
+        assert_eq!(page.stats.not_in_briefing, 2);
+        assert!(page.items.iter().all(|r| !r.in_briefing));
+
+        db::save_ai_briefing(
+            &conn,
+            "Daily",
+            "all",
+            1,
+            1,
+            &format!("[A](papr://article/{a1})"),
+        )
+        .unwrap();
+
+        let page = list_articles(&conn, topic, "all", "all", "score", 50, 0).unwrap();
+        assert_eq!(page.stats.in_briefing, 1);
+        assert_eq!(page.stats.not_in_briefing, 1);
+        let briefed = |id: i64| {
+            page.items
+                .iter()
+                .find(|r| r.article.id == id)
+                .unwrap()
+                .in_briefing
+        };
+        assert!(briefed(a1));
+        assert!(!briefed(a2));
+
+        let in_briefing =
+            list_articles(&conn, topic, "all", "in_briefing", "score", 50, 0).unwrap();
+        assert_eq!(in_briefing.total_filtered, 1);
+        assert_eq!(in_briefing.items[0].article.id, a1);
+        let not_in_briefing =
+            list_articles(&conn, topic, "all", "not_in_briefing", "score", 50, 0).unwrap();
+        assert_eq!(not_in_briefing.total_filtered, 1);
+        assert_eq!(not_in_briefing.items[0].article.id, a2);
+    }
+
+    #[test]
+    fn topic_orthogonal_filters_combine_evidence_and_briefing() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.6);
+        let tag_loose = seed_article(&conn, "tag-loose", "Tag loose", 0);
+        let tag_briefed = seed_article(&conn, "tag-briefed", "Tag briefed", 1);
+        let weak = seed_article(&conn, "weak", "Weak recall", 2);
+        let strong_vec = seed_article(&conn, "vec", "Strong recall", 3);
+        set_tags(&conn, tag_loose, &["ai"]);
+        set_tags(&conn, tag_briefed, &["ai"]);
+        match_article(&conn, topic, tag_loose, 0.9, "tag");
+        match_article(&conn, topic, tag_briefed, 0.9, "tag");
+        match_article(&conn, topic, weak, 0.5, "vector");
+        match_article(&conn, topic, strong_vec, 0.8, "vector");
+
+        db::save_ai_briefing(
+            &conn,
+            "Daily",
+            "all",
+            1,
+            2,
+            &format!(
+                "[A](papr://article/{tag_briefed}) [B](papr://article/{strong_vec})"
+            ),
+        )
+        .unwrap();
+
+        let page = list_articles(&conn, topic, "tag", "not_in_briefing", "score", 50, 0).unwrap();
+        assert_eq!(page.total_filtered, 1);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].article.id, tag_loose);
+        assert_eq!(page.stats.total, 4);
+        assert_eq!(page.stats.tag_matched, 2);
+        assert_eq!(page.stats.vector_only, 2);
+        assert_eq!(page.stats.weak, 1);
+        assert_eq!(page.stats.in_briefing, 2);
+        assert_eq!(page.stats.not_in_briefing, 2);
+
+        let weak_page = list_articles(&conn, topic, "weak", "all", "score", 50, 0).unwrap();
+        assert_eq!(weak_page.total_filtered, 1);
+        assert_eq!(weak_page.items[0].article.id, weak);
+        assert_eq!(weak_page.items[0].match_source, "vector");
     }
 
     fn seed_article(conn: &Connection, id_hint: &str, title: &str, days_ago: i64) -> i64 {

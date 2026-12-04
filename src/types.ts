@@ -799,6 +799,47 @@ export interface TopicTimelineDay {
   items: TopicTimelineItem[];
 }
 
+/** One AI tag on a matched article, flagged when it is a lane seed tag. */
+export interface TopicEvidenceTag {
+  tagNorm: string;
+  tagDisplay: string;
+  isSeed: boolean;
+}
+
+/** One row of the topic detail list (mirrors models::TopicArticleRow). */
+export interface TopicArticleRow {
+  article: ArticleSummary;
+  matchScore: number;
+  matchSource: "tag" | "vector" | "both" | "milestone";
+  matchedTag: string | null;
+  /** Seed tags first, then the article's other AI tags. */
+  evidenceTags: TopicEvidenceTag[];
+  isMilestone: boolean;
+  inBriefing: boolean;
+}
+
+export interface TopicDetailStats {
+  total: number;
+  tagMatched: number;
+  vectorOnly: number;
+  weak: number;
+  unread: number;
+  milestones: number;
+  inBriefing: number;
+  notInBriefing: number;
+}
+
+export interface TopicArticlePage {
+  items: TopicArticleRow[];
+  stats: TopicDetailStats;
+  /** Rows matching the active filters, before paging. */
+  totalFiltered: number;
+}
+
+export type TopicEvidenceFilter = "all" | "tag" | "weak" | "unread";
+export type TopicBriefingFilter = "all" | "in_briefing" | "not_in_briefing";
+export type TopicArticleSort = "score" | "newest";
+
 export interface TopicPreviewResult {
   totalMatches: number;
   tagMatches: number;
