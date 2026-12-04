@@ -140,8 +140,64 @@ describe("TopicTimelineView", () => {
     expect(title.closest(".topic-timeline-item")?.className).toContain("active");
   });
 
-  it("mounts only a window of rows for a long timeline", async () => {
-    const many: TopicTimelineDay[] = [
+  it("focuses one day from the 14-cell strip and restores all on a second click", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    h.timeline.mockResolvedValue([
+      {
+        date: today,
+        items: [
+          {
+            article: article(2, "Today article"),
+            matchScore: 0.8,
+            matchSource: "tag" as const,
+            matchedTag: "ai",
+            milestone: null,
+          },
+        ],
+      },
+      {
+        date: yesterday,
+        items: [
+          {
+            article: article(3, "Yesterday article"),
+            matchScore: 0.8,
+            matchSource: "tag" as const,
+            matchedTag: "ai",
+            milestone: null,
+          },
+        ],
+      },
+    ]);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { findByText, getByTitle, queryByText, container } = render(
+      <QueryClientProvider client={qc}>
+        <TopicTimelineView
+          topicId={4}
+          topicName="Agents"
+          days={14}
+          onDaysChange={() => {}}
+          onOpenArticle={() => {}}
+          selectedArticleId={null}
+        />
+      </QueryClientProvider>,
+    );
+
+    await findByText("Yesterday article");
+    expect(container.querySelectorAll(".topic-daystrip-cell")).toHaveLength(14);
+
+    const cell = getByTitle(`${today} · 1`);
+    fireEvent.click(cell);
+    expect(queryByText("Yesterday article")).toBeNull();
+    expect(container.querySelector(".topic-day-focus")?.textContent).toContain(today);
+
+    fireEvent.click(getByTitle(`${today} · 1`));
+    await findByText("Yesterday article");
+    expect(container.querySelector(".topic-day-focus")).toBeNull();
+  });
+
+  it("mounts only a window of rows for a long timeline", async () => {    const many: TopicTimelineDay[] = [
       {
         date: "2026-01-10",
         items: Array.from({ length: 300 }, (_, i) => ({

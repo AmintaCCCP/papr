@@ -10,6 +10,7 @@ import Icon from "./Icon";
 import TopicEditorDialog from "./TopicEditorDialog";
 import TopicHealthDialog from "./TopicHealthDialog";
 import TopicHeatStrip from "./TopicHeatStrip";
+import TopicAxisView from "./TopicAxisView";
 import type { Topic, TopicOverview } from "../types";
 
 /** Full-width management board for every lane: real 14-day activity, the
@@ -27,6 +28,7 @@ export default function TopicOverviewView() {
   const [creating, setCreating] = useState(false);
   const [health, setHealth] = useState<Topic | null>(null);
   const [rematching, setRematching] = useState(false);
+  const [tab, setTab] = useState<"grid" | "axis">("grid");
   const [menu, setMenu] = useState<{ x: number; y: number; topic: Topic } | null>(null);
 
   const refresh = () => {
@@ -114,6 +116,24 @@ export default function TopicOverviewView() {
           </div>
         </div>
         <div className="topic-overview-head-actions">
+          <div className="s-seg" role="group" aria-label={t("topics.overviewTitle")}>
+            <button
+              type="button"
+              className={tab === "grid" ? "on" : ""}
+              aria-pressed={tab === "grid"}
+              onClick={() => setTab("grid")}
+            >
+              {t("topics.overviewTabGrid")}
+            </button>
+            <button
+              type="button"
+              className={tab === "axis" ? "on" : ""}
+              aria-pressed={tab === "axis"}
+              onClick={() => setTab("axis")}
+            >
+              {t("topics.overviewTabTimeline")}
+            </button>
+          </div>
           <button type="button" className="s-btn" disabled={rematching} onClick={rematchAll}>
             <Icon name="refresh" size={13} /> {t("topics.rematchAllBtn")}
           </button>
@@ -123,7 +143,9 @@ export default function TopicOverviewView() {
         </div>
       </div>
 
-      <div className="topic-overview-scroll">
+      {/* Loading / error / empty states live in the board's scroll area, so
+          only a populated board is hidden behind the axis tab. */}
+      <div className="topic-overview-scroll" hidden={tab === "axis" && rows.length > 0}>
         {overviews.isLoading && (
           <div className="topic-overview-skeleton">
             {[0, 1, 2, 3, 4].map((i) => (
@@ -247,6 +269,10 @@ export default function TopicOverviewView() {
           </>
         )}
       </div>
+
+      {tab === "axis" && rows.length > 0 && (
+        <TopicAxisView rows={rows} onEnter={enter} />
+      )}
 
       {menu && (
         <ContextMenu

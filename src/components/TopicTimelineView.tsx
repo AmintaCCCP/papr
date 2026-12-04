@@ -142,22 +142,43 @@ export default function TopicTimelineView({
     () => localStorage.getItem(HINT_KEY) === "1",
   );
   const [summarizing, setSummarizing] = useState(false);
+  const [focusDate, setFocusDate] = useState<string | null>(null);
 
   const timeline = useQuery({
     queryKey: ["topic-timeline", topicId, days],
     queryFn: () => api.topicListTimeline(topicId, days),
   });
 
+  // The strip is always the last 14 calendar days, even in the 30-day list
+  // window: it is the focus control, not the list itself.
+  const strip = useMemo(() => {
+    const byDate = new Map<string, { count: number; milestone: boolean }>();
+    for (const day of timeline.data ?? []) {
+      const entry = byDate.get(day.date) ?? { count: 0, milestone: false };
+      entry.count += day.items.length;
+      entry.milestone ||= day.items.some((i) => i.milestone != null);
+      byDate.set(day.date, entry);
+    }
+    const now = Date.now();
+    return Array.from({ length: 14 }, (_, i) => {
+      const date = new Date(now - (13 - i) * 86_400_000).toISOString().slice(0, 10);
+      const entry = byDate.get(date);
+      return { date, count: entry?.count ?? 0, milestone: entry?.milestone ?? false };
+    });
+  }, [timeline.data]);
+  const focusCount = strip.find((c) => c.date === focusDate)?.count ?? 0;
+
   const rows = useMemo<Row[]>(() => {
     const out: Row[] = [];
     for (const day of timeline.data ?? []) {
+      if (focusDate && day.date !== focusDate) continue;
       out.push({ kind: "day", key: `day-${day.date}`, date: day.date });
       for (const item of day.items) {
         out.push({ kind: "item", key: `item-${item.article.id}`, item });
       }
     }
     return out;
-  }, [timeline.data]);
+  }, [timeline.data, focusDate]);
 
   const total = useMemo(
     () => (timeline.data ?? []).reduce((n, day) => n + day.items.length, 0),
@@ -205,6 +226,8 @@ export default function TopicTimelineView({
           setNoteDraft("");
         }
         void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
         void qc.invalidateQueries({ queryKey: ["topics"] });
       } catch (e) {
         reportError(e);
@@ -218,6 +241,8 @@ export default function TopicTimelineView({
       try {
         await api.topicUnpinMilestone(topicId, item.article.id);
         void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
         void qc.invalidateQueries({ queryKey: ["topics"] });
       } catch (e) {
         reportError(e);
@@ -261,8 +286,8 @@ export default function TopicTimelineView({
 
   // Switching window or lane starts a fresh list; keep the old offset out of it.
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: 0 });
-  }, [topicId, days]);
+    scrollRef.current?.scrollTo?.({ top: 0 });
+  }, [topicId, days, focusDate]);
 
   // The window is empty until the scroll container has been measured (the
   // first frame, and any environment without layout such as jsdom). Render a
@@ -311,6 +336,44 @@ export default function TopicTimelineView({
         </button>
       </div>
 
+      {!timeline.isLoading && !timeline.isError && (
+        <div className="topic-daystrip" role="group" aria-label={t("topics.dayStripLabel")}>
+          {strip.map((cell, i) => {
+            const level = cell.count === 0 ? "" : cell.count <= 2 ? "l1" : cell.count <= 5 ? "l2" : "l3";
+            // Fourteen `MM-DD` labels cannot fit a 388px column, so the month
+            // is spelled out only on the first cell and when it changes.
+            const newMonth = i === 0 || cell.date.slice(5, 7) !== strip[i - 1].date.slice(5, 7);
+            return (
+              <button
+                key={cell.date}
+                type="button"
+                className={`topic-daystrip-cell ${level === "" ? "is-empty" : level} ${
+                  focusDate === cell.date ? "on" : ""
+                }`}
+                aria-pressed={focusDate === cell.date}
+                title={`${cell.date} · ${cell.count}`}
+                onClick={() => setFocusDate((d) => (d === cell.date ? null : cell.date))}
+              >
+                <span className="topic-daystrip-date">
+                  {newMonth ? cell.date.slice(5) : cell.date.slice(8)}
+                </span>
+                <span className="topic-daystrip-count">{cell.count}</span>
+                {cell.milestone && <span className="topic-daystrip-milestone" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {focusDate && (
+        <div className="topic-day-focus" role="status">
+          <span>{t("topics.daySelectedBanner", { date: focusDate, count: focusCount })}</span>
+          <button type="button" onClick={() => setFocusDate(null)}>
+            {t("topics.clearDayFilter")}
+          </button>
+        </div>
+      )}
+
       {!hintDismissed && !hasMilestones && total > 0 && (
         <div className="topic-timeline-hint" role="status">
           <span>{t("topics.milestoneHintBanner")}</span>
@@ -337,6 +400,11 @@ export default function TopicTimelineView({
       {!timeline.isLoading && !timeline.isError && total === 0 && (
         <div className="empty-state topic-timeline-empty">
           <p>{t("topics.emptyArticles")}</p>
+        </div>
+      )}
+      {!timeline.isLoading && !timeline.isError && total > 0 && rows.length === 0 && (
+        <div className="empty-state topic-timeline-empty">
+          <p>{t("topics.dayFocusEmpty")}</p>
         </div>
       )}
 

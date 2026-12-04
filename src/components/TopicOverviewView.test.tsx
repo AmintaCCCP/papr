@@ -28,6 +28,7 @@ const h = vi.hoisted(() => ({
   rematch: vi.fn(),
   remove: vi.fn(),
   markAll: vi.fn(),
+  timeline: vi.fn(),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -39,6 +40,7 @@ vi.mock("../api", async (importOriginal) => {
     topicRematchAll: h.rematch,
     deleteTopic: h.remove,
     markAllRead: h.markAll,
+    topicListTimeline: h.timeline,
   };
 });
 
@@ -109,6 +111,8 @@ describe("TopicOverviewView", () => {
     h.rematch.mockReset();
     h.remove.mockReset();
     h.markAll.mockReset();
+    h.timeline.mockReset();
+    h.timeline.mockResolvedValue([]);
     useUi.getState().setTopicsOverviewOpen(true);
   });
   afterEach(cleanup);
@@ -138,5 +142,73 @@ describe("TopicOverviewView", () => {
     await waitFor(() => expect(h.update).toHaveBeenCalledTimes(1));
     expect(h.update.mock.calls[0][0]).toBe(1);
     expect(h.update.mock.calls[0][1].pinned).toBe(false);
+  });
+
+  it("opens the cross-topic axis tab and expands a day's clues into the Reader", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    h.overviews.mockResolvedValue([
+      overview({
+        milestones14d: [{ articleId: 9, title: "Milestone hit", date: today, note: "key" }],
+        dailyCounts14d: Array.from({ length: 14 }, (_, i) => (i === 13 ? 2 : 0)),
+      }),
+    ]);
+    h.timeline.mockResolvedValue([
+      {
+        date: today,
+        items: [
+          {
+            article: {
+              id: 9,
+              feedId: 1,
+              feedTitle: "Feed",
+              sourceType: "rss",
+              title: "Milestone hit",
+              author: null,
+              snippet: null,
+              imageUrl: null,
+              url: null,
+              publishedAt: `${today}T00:00:00Z`,
+              isRead: false,
+              isStarred: false,
+              readLater: false,
+              articleKind: "standard",
+              mergedSourceCount: 0,
+              triage: null,
+            },
+            matchScore: 0.9,
+            matchSource: "tag" as const,
+            matchedTag: "rust",
+            milestone: { id: 1, topicId: 1, articleId: 9, note: "key", pinnedAt: "" },
+          },
+        ],
+      },
+    ]);
+
+    const { findByText, getByRole, container } = renderView();
+    await findByText("Rust");
+
+    // Baseline: the axis tab is not mounted until selected.
+    expect(container.querySelector(".topic-axis")).toBeNull();
+    fireEvent.click(getByRole("button", { name: "14-day timeline" }));
+
+    const cell = await waitFor(() => {
+      const c = container.querySelector<HTMLButtonElement>(
+        `.topic-axis-row .topic-axis-cell[title^="${today}"]`,
+      );
+      expect(c).not.toBeNull();
+      return c!;
+    });
+    // The milestone renders as the hollow ring on its date column.
+    expect(cell.querySelector(".topic-axis-dot")).not.toBeNull();
+
+    fireEvent.click(cell);
+    await waitFor(() => expect(h.timeline).toHaveBeenCalledWith(1, 14));
+    const article = await findByText("Milestone hit");
+    expect(container.querySelector(".topic-axis-clues")).not.toBeNull();
+
+    fireEvent.click(article.closest("button")!);
+    const st = useUi.getState();
+    expect(st.selectedArticleId).toBe(9);
+    expect(st.topicsOverviewOpen).toBe(false);
   });
 });
