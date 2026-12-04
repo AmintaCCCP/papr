@@ -1976,18 +1976,37 @@ pub async fn set_setting(
     key: String,
     value: String,
 ) -> AppResult<()> {
-    let conn = state.db.lock().await;
+    let embedding_changed = matches!(
+        key.as_str(),
+        crate::embeddings::SETTING_ENGINE
+            | crate::embeddings::SETTING_OLLAMA_MODEL
+            | crate::embeddings::SETTING_OLLAMA_URL
+            | crate::embeddings::SETTING_SCOPE_DAYS
+    );
     if key == "triage_high_threshold" || key == "triage_low_threshold" {
         // Write and re-score in one transaction: if the recompute fails, the
         // setting must roll back too, or later batches would read a new
         // threshold that the existing rows never saw.
+        let conn = state.db.lock().await;
         let tx = conn.unchecked_transaction()?;
         db::set_setting(&tx, &key, &value)?;
         triage::recompute_unread_triage_scores(&tx)?;
         tx.commit()?;
+        drop(conn);
         let _ = app.emit("triage-updated", ());
     } else {
-        db::set_setting(&conn, &key, &value)?;
+        {
+            let conn = state.db.lock().await;
+            db::set_setting(&conn, &key, &value)?;
+        }
+        if embedding_changed {
+            // The saved config may now name a different embedding model.
+            // Recompute drifted topic centroids with it and rematch in this
+            // call, so vector recall does not silently disappear until the
+            // user edits each topic.
+            refresh_stale_topic_centroids(state.inner()).await?;
+            emit_topics_changed(&app);
+        }
     }
     Ok(())
 }
@@ -5440,9 +5459,69 @@ pub async fn take_pending_deep_link(state: State<'_, AppState>) -> AppResult<Opt
 
 // ─────────────────────────── topic swimlanes (PR-04) ───────────────────────────
 
-fn emit_topics_changed(app: &AppHandle) {
+pub(crate) fn emit_topics_changed(app: &AppHandle) {
     let _ = app.emit("topics-updated", ());
     let _ = app.emit("triage-updated", "manual");
+}
+
+/// Recompute every topic centroid whose cached model/dim no longer matches the
+/// current embedding settings, then rematch those topics immediately.
+///
+/// The embedding calls run outside the DB lock (inference can be slow); only
+/// the final persist + rematch takes the write lock. A topic whose embedding
+/// still cannot be produced (engine ready but model missing) is logged and
+/// left stale so a later pass can retry it — never silently dropped.
+pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult<usize> {
+    let (settings, stale) = {
+        let conn = state.read().await;
+        let settings = EmbeddingSettings::from_conn(&conn);
+        if settings.engine == "disabled" {
+            return Ok(0);
+        }
+        let model = settings.model_id();
+        let stale = topics::stale_centroid_topics(&conn, &model)?;
+        (settings, stale)
+    };
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let mut items = Vec::with_capacity(stale.len());
+    for topic in &stale {
+        match topics::compute_centroid(
+            &state.embeddings,
+            &settings,
+            &topic.name,
+            &topic.description,
+            &topic.seed_tags,
+        )
+        .await
+        {
+            Some((blob, model, dim)) => items.push(topics::RecomputedCentroid {
+                topic_id: topic.id,
+                blob,
+                model,
+                dim,
+            }),
+            None => log::warn!(
+                "topic {} centroid not refreshed: embedding engine unavailable for {}",
+                topic.id,
+                settings.model_id()
+            ),
+        }
+    }
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let conn = state.db.lock().await;
+    let rebuilt = topics::apply_recomputed_centroids(&conn, &items, topics::REMATCH_WINDOW_DAYS)?;
+    triage::recompute_unread_triage_scores(&conn)?;
+    log::info!(
+        "recomputed {} topic centroid(s) for {} after model drift; {} matches rebuilt",
+        items.len(),
+        settings.model_id(),
+        rebuilt
+    );
+    Ok(rebuilt)
 }
 
 /// Embed the topic definition into its centroid vector. Runs outside any DB
@@ -5558,6 +5637,9 @@ pub async fn reorder_topics(state: State<'_, AppState>, ids: Vec<i64>) -> AppRes
 
 #[tauri::command]
 pub async fn topic_rematch_all(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
+    // A model switch invalidates every cached centroid; heal that first so the
+    // rematch below runs with vectors from the current engine.
+    refresh_stale_topic_centroids(state.inner()).await?;
     let count = {
         let conn = state.db.lock().await;
         let count = topics::rematch_all(&conn)?;
@@ -5595,12 +5677,17 @@ pub async fn topic_get_health(
     window_days: Option<i64>,
 ) -> AppResult<TopicHealthReport> {
     let conn = state.read().await;
-    let has_engine = EmbeddingSettings::from_conn(&conn).engine != "disabled";
+    let settings = EmbeddingSettings::from_conn(&conn);
+    // Report vector availability per topic, not just "an engine is on": a cached
+    // centroid from another model means vector recall is dead until it is
+    // recomputed, so `has_vector_engine` must reflect that.
+    let has_vectors = settings.engine != "disabled"
+        && topics::centroid_usable(&conn, topic_id, &settings.model_id())?;
     topics::compute_health(
         &conn,
         topic_id,
         window_days.unwrap_or(topics::HEALTH_WINDOW_DAYS),
-        has_engine,
+        has_vectors,
     )
 }
 

@@ -139,6 +139,91 @@ pub async fn compute_centroid(
     Some((blob, settings.model_id(), vec.len() as i64))
 }
 
+/// A centroid recomputed for the current embedding model, ready to be
+/// persisted and rematched. Produced by the command layer (which owns the
+/// async `EmbeddingManager`) and applied under a single write lock.
+pub struct RecomputedCentroid {
+    pub topic_id: i64,
+    pub blob: Vec<u8>,
+    pub model: String,
+    pub dim: i64,
+}
+
+/// Whether a topic's cached centroid cannot be used with `current_model`.
+///
+/// A topic is stale when its stored model differs from the current one, no
+/// centroid was stored (it was created while the engine was off), or the
+/// stored blob/dim no longer decode to a consistent vector. Comparing the
+/// model id is what prevents a 384-dim centroids being dotted with 768-dim
+/// article vectors after the user switches engines.
+pub fn centroid_is_stale(
+    conn: &Connection,
+    topic_id: i64,
+    current_model: &str,
+) -> AppResult<bool> {
+    if current_model.is_empty() || current_model == "disabled" {
+        return Ok(false);
+    }
+    let Some((blob, model, dim)) = db::topic_centroid(conn, topic_id)? else {
+        return Ok(true);
+    };
+    if model.as_deref() != Some(current_model) {
+        return Ok(true);
+    }
+    let Some(dim) = dim else {
+        return Ok(true);
+    };
+    let Some(vec) = embeddings::decode_f32_le(&blob) else {
+        return Ok(true);
+    };
+    Ok(dim <= 0 || dim as usize != vec.len())
+}
+
+/// True when this topic's centroid matches `current_model` and decodes, i.e.
+/// vector recall can actually run for it right now.
+pub fn centroid_usable(
+    conn: &Connection,
+    topic_id: i64,
+    current_model: &str,
+) -> AppResult<bool> {
+    Ok(!centroid_is_stale(conn, topic_id, current_model)?)
+}
+
+/// Topics whose centroid must be recomputed before their next match pass.
+pub fn stale_centroid_topics(
+    conn: &Connection,
+    current_model: &str,
+) -> AppResult<Vec<Topic>> {
+    let mut out = Vec::new();
+    for topic in db::list_topics(conn)? {
+        if centroid_is_stale(conn, topic.id, current_model)? {
+            out.push(topic);
+        }
+    }
+    Ok(out)
+}
+
+/// Persist recomputed centroids and rematch each topic immediately, so vector
+/// recall recovers in the same call. Returns the number of matches rebuilt.
+pub fn apply_recomputed_centroids(
+    conn: &Connection,
+    items: &[RecomputedCentroid],
+    window_days: i64,
+) -> AppResult<usize> {
+    let mut total = 0usize;
+    for item in items {
+        db::set_topic_centroid(
+            conn,
+            item.topic_id,
+            Some(&item.blob),
+            Some(&item.model),
+            Some(item.dim),
+        )?;
+        total += rematch_topic(conn, item.topic_id, window_days)?;
+    }
+    Ok(total)
+}
+
 /// The hybrid score for one article against one topic.
 ///
 /// Returns `(match_score, match_source, matched_tag)` or `None` when the
@@ -854,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn muted_tag_overrides_high_vector_similarity() {
+    fn topic_muted_tag_overrides_high_vector_similarity() {
         let mut tags = HashSet::new();
         tags.insert("spam".to_string());
         let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
@@ -868,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_language_vector_recall_without_tag_overlap() {
+    fn topic_cross_language_vector_recall_without_tag_overlap() {
         let tags = HashSet::new();
         let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
         let muted = HashSet::new();
@@ -901,7 +986,7 @@ mod tests {
     }
 
     #[test]
-    fn literal_fallback_without_embeddings() {
+    fn topic_fallback_literal_match_when_no_embeddings_present() {
         let tags = HashSet::new();
         let seeds: HashSet<String> = ["rust"].iter().map(|s| s.to_string()).collect();
         let muted = HashSet::new();
@@ -914,7 +999,7 @@ mod tests {
     }
 
     #[test]
-    fn health_identifies_top_tags_and_mute_removes_matches() {
+    fn topic_health_identifies_top_tags_and_instant_mute_removes_articles() {
         let conn = conn();
         let a1 = seed_article(&conn, "a1", "AI agents", 2);
         let a2 = seed_article(&conn, "a2", "More agents", 1);
@@ -963,7 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_cascades_without_touching_articles() {
+    fn topic_delete_cascades_matches_and_milestones_without_touching_articles() {
         let conn = conn();
         let a = seed_article(&conn, "d1", "AI", 1);
         set_tags(&conn, a, &["ai"]);
@@ -995,6 +1080,85 @@ mod tests {
         conn.execute("UPDATE topics SET pinned=0 WHERE id=?1", params![topic])
             .unwrap();
         approx(pinned_topic_bonus_for_tags(&conn, a, &tags), 0.0);
+    }
+
+    #[test]
+    fn centroid_staleness_tracks_embedding_model_drift() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        let vec = [1.0f32, 0.0];
+        db::set_topic_centroid(
+            &conn,
+            topic,
+            Some(&embeddings::encode_f32_le(&vec)),
+            Some("builtin:old"),
+            Some(2),
+        )
+        .unwrap();
+
+        assert!(centroid_is_stale(&conn, topic, "builtin:new").unwrap());
+        assert!(!centroid_is_stale(&conn, topic, "builtin:old").unwrap());
+        assert!(!centroid_usable(&conn, topic, "builtin:new").unwrap());
+        assert!(centroid_usable(&conn, topic, "builtin:old").unwrap());
+
+        let stale = stale_centroid_topics(&conn, "builtin:new").unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].id, topic);
+        assert!(stale_centroid_topics(&conn, "builtin:old").unwrap().is_empty());
+    }
+
+    #[test]
+    fn recomputed_centroid_restores_vector_recall_and_rematches() {
+        let conn = conn();
+        let article = seed_article(&conn, "drift", "Totally different headline", 1);
+        set_tags(&conn, article, &["unrelated"]);
+        let topic = new_topic(&conn, &["ai"], 0.60);
+
+        // Cached centroid belongs to the old model, so vector recall is dead.
+        db::set_topic_centroid(
+            &conn,
+            topic,
+            Some(&embeddings::encode_f32_le(&[0.0, 1.0])),
+            Some("old-model"),
+            Some(2),
+        )
+        .unwrap();
+        set_vec(&conn, article, "new-model", &[1.0, 0.0]);
+        rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap();
+        let before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM topic_articles WHERE topic_id=?1",
+                params![topic],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 0);
+
+        // Current-model centroid computed, persisted and rematched in one pass.
+        let items = [RecomputedCentroid {
+            topic_id: topic,
+            blob: embeddings::encode_f32_le(&[1.0, 0.0]),
+            model: "new-model".into(),
+            dim: 2,
+        }];
+        let rebuilt = apply_recomputed_centroids(&conn, &items, REMATCH_WINDOW_DAYS).unwrap();
+        assert_eq!(rebuilt, 1);
+
+        let stored = db::topic_centroid(&conn, topic).unwrap().unwrap();
+        assert_eq!(stored.1.as_deref(), Some("new-model"));
+        assert_eq!(stored.2, Some(2));
+        assert!(!centroid_is_stale(&conn, topic, "new-model").unwrap());
+
+        let (source, score): (String, f64) = conn
+            .query_row(
+                "SELECT match_source, match_score FROM topic_articles
+                 WHERE topic_id=?1 AND article_id=?2",
+                params![topic, article],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(source, "vector");
+        approx(score, 1.0);
     }
 
     #[test]

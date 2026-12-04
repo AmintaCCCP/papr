@@ -236,6 +236,23 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
 /// Spawn the low-priority incremental vector indexer. Wakes on a fixed tick or
 /// immediately after a rebuild / pause toggle.
 pub fn spawn_embedding_indexer(app: AppHandle) {
+    // Heal topic centroids cached for a previous embedding model on startup.
+    // Own task: loading a new model can be slow, and indexing must not wait.
+    {
+        let refresh_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let state = refresh_app.state::<AppState>();
+            match crate::commands::refresh_stale_topic_centroids(state.inner()).await {
+                Ok(n) if n > 0 => {
+                    log::info!("startup topic centroid refresh rebuilt {n} matches");
+                    crate::commands::emit_topics_changed(&refresh_app);
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("startup topic centroid refresh failed: {e}"),
+            }
+        });
+    }
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(12)).await;
         loop {
