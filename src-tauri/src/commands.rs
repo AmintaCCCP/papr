@@ -5928,10 +5928,6 @@ pub(crate) async fn run_triage_batch_inner(
         return Ok(());
     }
 
-    let (high_th, low_th) = {
-        let conn = state.read().await;
-        triage::triage_thresholds(&conn)
-    };
     let http = state.http();
     let (mut done, mut high, mut low, mut failed) = (0usize, 0usize, 0usize, 0usize);
     let mut cancelled = false;
@@ -6002,6 +5998,9 @@ pub(crate) async fn run_triage_batch_inner(
         };
         let stats = {
             let conn = state.db.lock().await;
+            // Read the thresholds at apply time: the user may have moved them
+            // in Settings while this batch was in flight.
+            let (high_th, low_th) = triage::triage_thresholds(&conn);
             triage::apply_triage_results(&conn, batch, &parsed, &model, high_th, low_th)?
         };
         done += batch.len();
