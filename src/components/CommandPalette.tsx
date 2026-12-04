@@ -24,7 +24,14 @@ export type CommandAction =
   | "add-feed"
   | "new-folder"
   | "opml"
-  | "open-settings";
+  | "open-settings"
+  | "triage-run"
+  | "triage-filter-all"
+  | "triage-filter-pick"
+  | "triage-filter-untriaged"
+  | "triage-filter-low"
+  | "triage-toggle-drawer"
+  | "triage-rescue";
 
 interface Props {
   open: boolean;
@@ -62,6 +69,13 @@ const ACTIONS: { icon: IconName; labelKey: string; hint: string; action: Command
   { icon: "folder", labelKey: "commandPalette.actionNewFolder", hint: "", action: "new-folder" },
   { icon: "open", labelKey: "commandPalette.actionOpml", hint: "", action: "opml" },
   { icon: "settings", labelKey: "commandPalette.actionOpenSettings", hint: modCombo(","), action: "open-settings" },
+  { icon: "sparkle", labelKey: "commandPalette.actionTriageRun", hint: "", action: "triage-run" },
+  { icon: "sparkle", labelKey: "commandPalette.actionTriageFilterAll", hint: "⌥1", action: "triage-filter-all" },
+  { icon: "sparkle", labelKey: "commandPalette.actionTriageFilterPick", hint: "⌥2", action: "triage-filter-pick" },
+  { icon: "sparkle", labelKey: "commandPalette.actionTriageFilterUntriaged", hint: "⌥3", action: "triage-filter-untriaged" },
+  { icon: "sparkle", labelKey: "commandPalette.actionTriageFilterLow", hint: "⌥4", action: "triage-filter-low" },
+  { icon: "sort", labelKey: "commandPalette.actionTriageToggleDrawer", hint: "⌥D", action: "triage-toggle-drawer" },
+  { icon: "pin", labelKey: "commandPalette.actionTriageRescue", hint: "⇧R", action: "triage-rescue" },
 ];
 
 export default function CommandPalette({

@@ -89,6 +89,43 @@ pub async fn refresh_all(
 
     notify::update_badge(app).await;
     tray::refresh(app).await;
+
+    // Opt-in AI triage for freshly ingested articles. It runs detached so a
+    // slow local model never delays the refresh result; the run is budget
+    // gated and non-blocking exactly like a manual run.
+    if total_new > 0 {
+        let auto = {
+            let conn = state.read().await;
+            db::setting_flag(&conn, "triage_auto_on_refresh", false)
+        };
+        if auto {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let state = app.state::<AppState>();
+                let run_id = format!(
+                    "auto-{}",
+                    chrono::Utc::now().timestamp_millis()
+                );
+                match crate::commands::run_triage_batch_inner(
+                    &app,
+                    state.inner(),
+                    run_id,
+                    crate::models::ArticleQuery::All,
+                    true,
+                    false,
+                    crate::triage::REFRESH_TRIAGE_LIMIT,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(e) => log::debug!("auto triage after refresh failed: {e}"),
+                }
+            });
+        }
+    }
     Ok(total_new)
 }
 

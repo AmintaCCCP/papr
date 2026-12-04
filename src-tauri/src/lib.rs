@@ -6,7 +6,7 @@
 // `papr-core` (shared with the agent CLI). Re-export them under their original
 // crate paths so the rest of the app keeps referring to `crate::db`,
 // `crate::ingestion`, etc. unchanged.
-pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, models, opml, sanitize, search, sync};
+pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, models, opml, sanitize, search, sync, triage};
 
 mod backing;
 mod commands;
@@ -339,6 +339,16 @@ pub fn run() {
             commands::ai_chat_get_messages,
             commands::ai_digest,
             commands::ai_rate_articles,
+            commands::triage_run_batch,
+            commands::triage_cancel_run,
+            commands::triage_get_counts,
+            commands::triage_list_low_review,
+            commands::triage_rescue_article,
+            commands::triage_dismiss_low_batch,
+            commands::triage_list_interest_signals,
+            commands::triage_upsert_interest_signal,
+            commands::triage_delete_interest_signal,
+            commands::triage_clear_interest_signals,
             commands::ai_list_briefings,
             commands::ai_delete_briefing,
             commands::ai_generate_briefing,

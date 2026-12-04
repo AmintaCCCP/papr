@@ -330,6 +330,9 @@ pub struct ArticleSummary {
     pub article_kind: String,
     /// Number of source articles merged into this item (0 for standard articles).
     pub merged_source_count: i64,
+    /// AI triage metadata, or `None` when the article has not been triaged.
+    #[serde(default)]
+    pub triage: Option<ArticleTriageMeta>,
 }
 
 /// One original article folded into an AI-merged digest, in list order.
@@ -384,6 +387,9 @@ pub struct ArticleDetail {
     pub article_kind: String,
     /// Non-empty when `article_kind == "ai_merged"`.
     pub merged_sources: Vec<MergedSourceRef>,
+    /// AI triage metadata, or `None` when the article has not been triaged.
+    #[serde(default)]
+    pub triage: Option<ArticleTriageMeta>,
 }
 
 /// A user highlight / annotation pinned to a span of an article's rendered
@@ -775,4 +781,101 @@ pub struct AiRoutingConfigDto {
     pub monthly_limit_usd: f64,
     pub warn_pct: u32,
     pub exceeded_policy: String,
+}
+
+// ─────────────────────────── AI triage (PR-03) ───────────────────────────
+
+/// Which slice of the article list a view is showing, mirroring the frontend
+/// filter pills. `All` folds `low` rows into the bottom review drawer; the
+/// other three are explicit filters. Every starred / read-later / AI-dedup
+/// view ignores the fold so it can never hide a saved article.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TriageFilter {
+    #[default]
+    All,
+    Pick,
+    Untriaged,
+    Low,
+}
+
+/// Per-article triage metadata, shared by the list and reader panes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArticleTriageMeta {
+    /// "high" | "normal" | "low" | "rescued" | "failed"
+    pub status: String,
+    pub base_score: Option<f64>,
+    pub interest_delta: f64,
+    pub final_score: Option<f64>,
+    pub ai_tags: Vec<String>,
+    pub reason: String,
+    pub user_rescued: bool,
+}
+
+/// One learned or manually edited interest tag and its weight.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterestSignal {
+    pub tag_norm: String,
+    pub tag_display: String,
+    pub weight: f64,
+    /// "learned" | "manual"
+    pub source: String,
+    pub hit_count: i64,
+    pub updated_at: String,
+}
+
+/// Counts for the four filter pills, computed with the same visibility rules
+/// the list query uses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriageCounts {
+    pub all_visible: i64,
+    pub pick: i64,
+    pub untriaged: i64,
+    pub low_review: i64,
+    pub failed: i64,
+}
+
+/// Progress streamed over an ipc::Channel while a triage run is in flight.
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "type",
+    content = "data"
+)]
+pub enum TriageProgressEvent {
+    Started { run_id: String, total: usize },
+    BatchDone {
+        run_id: String,
+        done: usize,
+        total: usize,
+        high: usize,
+        low: usize,
+        failed: usize,
+    },
+    BudgetPaused {
+        run_id: String,
+        done: usize,
+        remaining: usize,
+    },
+    Done {
+        run_id: String,
+        done: usize,
+        high: usize,
+        low: usize,
+        failed: usize,
+        cancelled: bool,
+    },
+}
+
+/// One article's prompt-sized text, as the triage batch hands it to the model.
+#[derive(Debug, Clone)]
+pub struct TriageArticleInput {
+    pub id: i64,
+    pub feed_title: String,
+    pub title: String,
+    pub snippet: String,
 }

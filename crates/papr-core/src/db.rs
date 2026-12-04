@@ -485,6 +485,53 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 ON article_embeddings(model_id, updated_at DESC);
             "#,
         ),
+        // v29 — Anti-FOMO AI triage & user interest profile. Article triage
+        // results are advisory only: nothing here is ever auto-deleted or
+        // auto-marked-read; the frontend folds `low` rows into a review drawer
+        // and the user decides what to do with them.
+        M::up(
+            r#"
+            CREATE TABLE IF NOT EXISTS article_triage (
+                article_id     INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+                status         TEXT NOT NULL CHECK (status IN ('high', 'normal', 'low', 'rescued', 'failed')),
+                base_score     REAL,
+                interest_delta REAL NOT NULL DEFAULT 0.0,
+                final_score    REAL,
+                ai_tags_json   TEXT NOT NULL DEFAULT '[]',
+                reason         TEXT NOT NULL DEFAULT '',
+                model_used     TEXT NOT NULL DEFAULT '',
+                user_rescued   INTEGER NOT NULL DEFAULT 0,
+                error_code     TEXT,
+                triaged_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_article_triage_status_score
+                ON article_triage(status, final_score DESC);
+
+            CREATE TABLE IF NOT EXISTS article_ai_tags (
+                article_id     INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                tag_norm       TEXT NOT NULL,
+                tag_display    TEXT NOT NULL,
+                PRIMARY KEY (article_id, tag_norm)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_article_ai_tags_norm
+                ON article_ai_tags(tag_norm, article_id);
+
+            CREATE TABLE IF NOT EXISTS user_interest_signals (
+                tag_norm       TEXT PRIMARY KEY,
+                tag_display    TEXT NOT NULL,
+                weight         REAL NOT NULL DEFAULT 0.0,
+                source         TEXT NOT NULL DEFAULT 'learned' CHECK (source IN ('learned', 'manual')),
+                hit_count      INTEGER NOT NULL DEFAULT 1,
+                updated_at     TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_user_interest_signals_weight
+                ON user_interest_signals(weight DESC);
+            "#,
+        ),
     ])
 });
 
@@ -2202,13 +2249,20 @@ pub fn article_index(
     unread_only: bool,
     oldest_first: bool,
     article_id: i64,
+    triage_filter: Option<TriageFilter>,
 ) -> AppResult<Option<i64>> {
-    let (where_clauses, mut binds) = article_filter(query, unread_only);
+    let (mut where_clauses, mut binds) = article_filter(query, unread_only);
+    // Must mirror `list_articles_impl` exactly, or paging lands on a different
+    // row than the visible window (e.g. folded `low` rows inflate the index).
+    if let Some(cond) = triage_condition(query, triage_filter) {
+        where_clauses.push(cond.into());
+    }
     let sql = format!(
         "SELECT pos FROM (
              SELECT a.id AS aid,
                     ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS pos
              FROM articles a JOIN feeds f ON f.id = a.feed_id
+             LEFT JOIN article_triage t ON t.article_id = a.id
              WHERE {where_sql}
          ) WHERE aid = ?",
         order = article_order(oldest_first),
@@ -2222,6 +2276,33 @@ pub fn article_index(
     Ok(pos)
 }
 
+/// Build an `ArticleTriageMeta` from the seven columns a triage-aware query
+/// appends starting at `base` (`status, base_score, interest_delta,
+/// final_score, ai_tags_json, reason, user_rescued`). A NULL status means the
+/// article has no triage row.
+fn triage_meta_from_row(
+    r: &rusqlite::Row<'_>,
+    base: usize,
+) -> rusqlite::Result<Option<ArticleTriageMeta>> {
+    let status: Option<String> = r.get(base)?;
+    let Some(status) = status else {
+        return Ok(None);
+    };
+    let tags_json: String = r.get(base + 4)?;
+    let ai_tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    Ok(Some(ArticleTriageMeta {
+        status,
+        base_score: r.get(base + 1)?,
+        interest_delta: r.get::<_, Option<f64>>(base + 2)?.unwrap_or(0.0),
+        final_score: r.get(base + 3)?,
+        ai_tags,
+        reason: r.get(base + 5)?,
+        user_rescued: r.get::<_, i64>(base + 6)? != 0,
+    }))
+}
+
+/// Unfiltered list: EVERY article in the view, low scores included. The LAN web
+/// client has no review drawer, so it must never lose rows to the triage fold.
 pub fn list_articles(
     conn: &Connection,
     query: &ArticleQuery,
@@ -2231,7 +2312,96 @@ pub fn list_articles(
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<ArticleSummary>> {
+    list_articles_impl(conn, query, unread_only, search, oldest_first, limit, offset, None)
+}
+
+/// Triage-aware list for the desktop app and CLI: `All` folds `low` rows into
+/// the review drawer, the other filters narrow to one pill.
+pub fn list_articles_with_triage(
+    conn: &Connection,
+    query: &ArticleQuery,
+    unread_only: bool,
+    search: Option<&str>,
+    oldest_first: bool,
+    limit: i64,
+    offset: i64,
+    triage_filter: TriageFilter,
+) -> AppResult<Vec<ArticleSummary>> {
+    list_articles_impl(
+        conn,
+        query,
+        unread_only,
+        search,
+        oldest_first,
+        limit,
+        offset,
+        Some(triage_filter),
+    )
+}
+
+/// The triage WHERE predicate for a filter pill. `None` when there is no
+/// triage filter or the view is saved/merged (those ignore the pill entirely).
+/// `TriageFilter::All` folds `low` rows into the visible review drawer rather
+/// than listing them inline, which is why the count must mirror it exactly.
+fn triage_condition(
+    query: &ArticleQuery,
+    triage_filter: Option<TriageFilter>,
+) -> Option<&'static str> {
+    if matches!(
+        query,
+        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
+    ) {
+        return None;
+    }
+    match triage_filter? {
+        TriageFilter::All => Some("(t.status IS NULL OR t.status != 'low')"),
+        TriageFilter::Pick => Some("t.status IN ('high', 'rescued')"),
+        TriageFilter::Untriaged => Some("(t.status IS NULL OR t.status = 'failed')"),
+        TriageFilter::Low => Some("t.status = 'low'"),
+    }
+}
+
+/// Count the rows [`list_articles_with_triage`] would page through for the same
+/// scope. Mirrors its triage predicate so a slice's total is not the whole view.
+pub fn count_articles_with_triage(
+    conn: &Connection,
+    query: &ArticleQuery,
+    unread_only: bool,
+    triage_filter: TriageFilter,
+) -> AppResult<i64> {
+    let (mut where_clauses, binds) = article_filter(query, unread_only);
+    if let Some(cond) = triage_condition(query, Some(triage_filter)) {
+        where_clauses.push(cond.into());
+    }
+    let sql = format!(
+        "SELECT COUNT(*) FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE {}",
+        where_clauses.join(" AND ")
+    );
+    Ok(conn.query_row(&sql, params_from_iter(binds.iter()), |r| r.get(0))?)
+}
+
+fn list_articles_impl(
+    conn: &Connection,
+    query: &ArticleQuery,
+    unread_only: bool,
+    search: Option<&str>,
+    oldest_first: bool,
+    limit: i64,
+    offset: i64,
+    triage_filter: Option<TriageFilter>,
+) -> AppResult<Vec<ArticleSummary>> {
     let (mut where_clauses, mut binds) = article_filter(query, unread_only);
+
+    // Saved / merged views must never fold `low` rows into a drawer: the user
+    // explicitly kept these articles, so hiding them would defeat the point.
+    // A leftover pill filter must not hide them either, so every filter is
+    // ignored for these views.
+    if let Some(cond) = triage_condition(query, triage_filter) {
+        where_clauses.push(cond.into());
+    }
 
     let searching = search.map(|s| !s.trim().is_empty()).unwrap_or(false);
     let mut sql = format!(
@@ -2241,8 +2411,12 @@ pub fn list_articles(
                 a.article_kind,
                 (SELECT COUNT(*) FROM dedup_merges dm
                  JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
-                 WHERE dm.merged_article_id = a.id)
-         FROM articles a JOIN feeds f ON f.id = a.feed_id ",
+                 WHERE dm.merged_article_id = a.id),
+                t.status, t.base_score, t.interest_delta, t.final_score,
+                t.ai_tags_json, t.reason, t.user_rescued
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id ",
         snippet_len = PREVIEW_SNIPPET_CHARS,
     );
     if searching {
@@ -2292,6 +2466,7 @@ pub fn list_articles(
                 read_later: r.get(12)?,
                 article_kind: r.get(13)?,
                 merged_source_count: r.get(14)?,
+                triage: triage_meta_from_row(&r, 15)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -2641,6 +2816,7 @@ pub fn article_summaries_by_ids(
                         read_later: r.get(12)?,
                         article_kind: r.get(13)?,
                         merged_source_count: r.get(14)?,
+                        triage: None,
                     })
                 },
             )
@@ -2712,6 +2888,7 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 tags: Vec::new(),
                 article_kind: r.get(18)?,
                 merged_sources: Vec::new(),
+                triage: None,
             })
         },
     )?;
@@ -2727,6 +2904,7 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
         })?
         .collect::<Result<Vec<_>, _>>()?;
     detail.tags = tags_for_article(conn, id)?;
+    detail.triage = article_triage_meta(conn, id)?;
     // AI-merged digests carry their provenance: the ordered list of original
     // articles (snapshot title/feed/url survive the original's deletion via
     // `ON DELETE SET NULL`), driving the reader's in-app citation jumps.
@@ -5387,6 +5565,577 @@ pub fn undo_dedup_run(conn: &Connection, run_id: &str) -> AppResult<UndoDedupRes
     })
 }
 
+// ─────────────────────────── AI triage (PR-03) ───────────────────────────
+
+/// One article's result ready to persist. `ai_tags` carries display strings;
+/// the normalized lookup rows are passed alongside in `upsert_article_triage`.
+pub struct NewArticleTriage<'a> {
+    pub status: &'a str,
+    pub base_score: Option<f64>,
+    pub interest_delta: f64,
+    pub final_score: Option<f64>,
+    pub ai_tags: Vec<String>,
+    pub reason: &'a str,
+    pub model_used: &'a str,
+}
+
+/// Persist one triage result and replace the article's tag rows, atomically.
+/// Never touches `articles.is_read` — that is the core Anti-FOMO invariant.
+pub fn upsert_article_triage(
+    conn: &Connection,
+    article_id: i64,
+    row: &NewArticleTriage<'_>,
+    tags: &[(String, String)],
+) -> AppResult<()> {
+    let tags_json = serde_json::to_string(&row.ai_tags).unwrap_or_else(|_| "[]".into());
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO article_triage
+             (article_id, status, base_score, interest_delta, final_score,
+              ai_tags_json, reason, model_used, user_rescued, error_code, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                 COALESCE((SELECT user_rescued FROM article_triage WHERE article_id = ?1), 0),
+                 NULL, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         ON CONFLICT(article_id) DO UPDATE SET
+             status = CASE WHEN article_triage.user_rescued = 1
+                           THEN article_triage.status ELSE excluded.status END,
+             base_score = excluded.base_score,
+             interest_delta = excluded.interest_delta,
+             final_score = CASE WHEN article_triage.user_rescued = 1
+                                THEN article_triage.final_score ELSE excluded.final_score END,
+             ai_tags_json = excluded.ai_tags_json,
+             reason = excluded.reason,
+             model_used = excluded.model_used,
+             error_code = NULL,
+             updated_at = excluded.updated_at",
+        params![
+            article_id,
+            row.status,
+            row.base_score,
+            row.interest_delta,
+            row.final_score,
+            tags_json,
+            row.reason,
+            row.model_used,
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM article_ai_tags WHERE article_id = ?1",
+        params![article_id],
+    )?;
+    for (norm, display) in tags {
+        tx.execute(
+            "INSERT OR REPLACE INTO article_ai_tags(article_id, tag_norm, tag_display)
+             VALUES (?1, ?2, ?3)",
+            params![article_id, norm, display],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Record a Fail-Open parse/model failure. The article stays fully visible in
+/// every list view (no triage row would be equivalent); a rescued row is never
+/// downgraded to failed.
+pub fn mark_article_triage_failed(
+    conn: &Connection,
+    article_id: i64,
+    error_code: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO article_triage
+             (article_id, status, interest_delta, ai_tags_json, reason,
+              model_used, user_rescued, error_code, updated_at)
+         VALUES (?1, 'failed', 0.0, '[]', '', '', 0, ?2,
+                 strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         ON CONFLICT(article_id) DO UPDATE SET
+             status = CASE WHEN article_triage.user_rescued = 1
+                           THEN article_triage.status ELSE 'failed' END,
+             error_code = CASE WHEN article_triage.user_rescued = 1
+                               THEN article_triage.error_code ELSE excluded.error_code END,
+             updated_at = excluded.updated_at",
+        params![article_id, error_code],
+    )?;
+    Ok(())
+}
+
+/// The stored triage row for one article, if any.
+pub fn article_triage_meta(
+    conn: &Connection,
+    article_id: i64,
+) -> AppResult<Option<ArticleTriageMeta>> {
+    conn.query_row(
+        "SELECT status, base_score, interest_delta, final_score, ai_tags_json,
+                reason, user_rescued
+         FROM article_triage WHERE article_id = ?1",
+        params![article_id],
+        |r| {
+            let tags_json: String = r.get(4)?;
+            Ok(ArticleTriageMeta {
+                status: r.get(0)?,
+                base_score: r.get(1)?,
+                interest_delta: r.get(2)?,
+                final_score: r.get(3)?,
+                ai_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+                reason: r.get(5)?,
+                user_rescued: r.get::<_, i64>(6)? != 0,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// The `(normalized, display)` tags extracted for one article.
+pub fn article_ai_tags(conn: &Connection, article_id: i64) -> AppResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT tag_norm, tag_display FROM article_ai_tags
+         WHERE article_id = ?1 ORDER BY rowid",
+    )?;
+    let rows = stmt
+        .query_map(params![article_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Add `delta` to one interest tag. New tags start at `delta`; existing
+/// weights are clamped to `[lo, hi]`. `source = 'learned'` rows decay later,
+/// `manual` rows never do.
+pub fn bump_interest_signal(
+    conn: &Connection,
+    tag_norm: &str,
+    tag_display: &str,
+    delta: f64,
+    source: &str,
+    lo: f64,
+    hi: f64,
+) -> AppResult<()> {
+    let existing: Option<(f64, String)> = conn
+        .query_row(
+            "SELECT weight, source FROM user_interest_signals WHERE tag_norm = ?1",
+            params![tag_norm],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    // A tag the user pinned by hand is exempt from every learned bump (both
+    // rescue +1.8 and dismiss -0.15): manual weight never drifts.
+    if let Some((_, existing_source)) = &existing {
+        if existing_source == "manual" && source == "learned" {
+            return Ok(());
+        }
+    }
+    let current = existing.map(|(weight, _)| weight).unwrap_or(0.0);
+    let next = (current + delta).clamp(lo, hi);
+    conn.execute(
+        "INSERT INTO user_interest_signals
+             (tag_norm, tag_display, weight, source, hit_count, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         ON CONFLICT(tag_norm) DO UPDATE SET
+             weight = ?3,
+             tag_display = ?2,
+             source = CASE WHEN user_interest_signals.source = 'manual'
+                           THEN 'manual' ELSE ?4 END,
+             hit_count = user_interest_signals.hit_count + 1,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+        params![tag_norm, tag_display, next, source],
+    )?;
+    Ok(())
+}
+
+/// Learned tags decay with a 60-day half-life, so the profile tracks drifting
+/// interests. Manual tags are pinned. The map value is
+/// `(weight, source, age_days)`.
+pub fn interest_signal_map(
+    conn: &Connection,
+) -> AppResult<std::collections::HashMap<String, (f64, String, f64)>> {
+    let mut stmt =
+        conn.prepare("SELECT tag_norm, weight, source, updated_at FROM user_interest_signals")?;
+    let now = chrono::Utc::now();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
+    for (norm, weight, source, updated_at) in rows {
+        let age_days = chrono::DateTime::parse_from_rfc3339(&updated_at)
+            .map(|t| (now - t.with_timezone(&chrono::Utc)).num_seconds() as f64 / 86_400.0)
+            .unwrap_or(0.0)
+            .max(0.0);
+        map.insert(norm, (weight, source, age_days));
+    }
+    Ok(map)
+}
+
+pub fn list_interest_signals(conn: &Connection, limit: i64) -> AppResult<Vec<InterestSignal>> {
+    let mut stmt = conn.prepare(
+        "SELECT tag_norm, tag_display, weight, source, hit_count, updated_at
+         FROM user_interest_signals ORDER BY weight DESC, hit_count DESC LIMIT ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![limit], |r| {
+            Ok(InterestSignal {
+                tag_norm: r.get(0)?,
+                tag_display: r.get(1)?,
+                weight: r.get(2)?,
+                source: r.get(3)?,
+                hit_count: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Insert or replace a user-authored signal (`source = 'manual'`, never decays).
+pub fn upsert_manual_interest_signal(
+    conn: &Connection,
+    tag_norm: &str,
+    tag_display: &str,
+    weight: f64,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO user_interest_signals
+             (tag_norm, tag_display, weight, source, hit_count, updated_at)
+         VALUES (?1, ?2, ?3, 'manual', 1, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         ON CONFLICT(tag_norm) DO UPDATE SET
+             tag_display = ?2,
+             weight = ?3,
+             source = 'manual',
+             hit_count = user_interest_signals.hit_count + 1,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+        params![tag_norm, tag_display, weight.clamp(-3.0, 3.0)],
+    )?;
+    Ok(())
+}
+
+pub fn delete_interest_signal(conn: &Connection, tag_norm: &str) -> AppResult<()> {
+    conn.execute(
+        "DELETE FROM user_interest_signals WHERE tag_norm = ?1",
+        params![tag_norm],
+    )?;
+    Ok(())
+}
+
+pub fn clear_interest_signals(conn: &Connection) -> AppResult<()> {
+    conn.execute("DELETE FROM user_interest_signals", [])?;
+    Ok(())
+}
+
+/// +0.5 when this feed's 30-day star rate is at least 20% over at least five
+/// articles, else 0.0. A feed-level prior for "things I tend to keep".
+pub fn feed_star_bonus(conn: &Connection, feed_id: i64) -> AppResult<f64> {
+    let (total, starred): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(is_starred), 0) FROM articles
+         WHERE feed_id = ?1 AND fetched_at >= datetime('now', '-30 days')",
+        params![feed_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if total >= 5 && (starred as f64) / (total as f64) >= 0.2 {
+        Ok(0.5)
+    } else {
+        Ok(0.0)
+    }
+}
+
+/// [`feed_star_bonus`] resolved through an article id.
+pub fn feed_star_bonus_for_article(conn: &Connection, article_id: i64) -> AppResult<f64> {
+    let feed_id: Option<i64> = conn
+        .query_row(
+            "SELECT feed_id FROM articles WHERE id = ?1",
+            params![article_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match feed_id {
+        Some(feed_id) => feed_star_bonus(conn, feed_id),
+        None => Ok(0.0),
+    }
+}
+
+/// Counts behind the four filter pills. `all_visible` honours the saved-view
+/// protection: starred / read-later / AI-dedup views count every row.
+pub fn get_triage_counts(
+    conn: &Connection,
+    query: &ArticleQuery,
+    unread_only: bool,
+) -> AppResult<TriageCounts> {
+    let protected_view = matches!(
+        query,
+        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
+    );
+    // One conditional aggregate reads every pill count from the same snapshot,
+    // so an article cannot be reported as both `pick` and `low_review` when a
+    // concurrent write flips its status between two queries.
+    let visible = if protected_view {
+        "1=1"
+    } else {
+        "(t.status IS NULL OR t.status != 'low')"
+    };
+    let (clauses, binds) = article_filter(query, unread_only);
+    let sql = format!(
+        "SELECT
+             COALESCE(SUM(CASE WHEN {visible} THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN t.status IN ('high', 'rescued') THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN (t.status IS NULL OR t.status = 'failed') THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN t.status = 'low' THEN 1 ELSE 0 END), 0),
+             COALESCE(SUM(CASE WHEN t.status = 'failed' THEN 1 ELSE 0 END), 0)
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE {}",
+        clauses.join(" AND ")
+    );
+    let (all_visible, pick, untriaged, low_review, failed) =
+        conn.query_row(&sql, params_from_iter(binds.iter()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+    Ok(TriageCounts {
+        all_visible,
+        pick,
+        untriaged,
+        low_review,
+        failed,
+    })
+}
+
+/// Mark the given *low, unread* articles read after the user explicitly
+/// confirms. This is the ONLY triage path that writes `articles.is_read`, and
+/// it is never reached without a user action. Returns how many rows changed
+/// and applies a gentle -0.15 to the ignored tags (floor -2.0).
+pub fn dismiss_low_triage_articles(
+    conn: &Connection,
+    article_ids: &[i64],
+    freshrss_connected: bool,
+) -> AppResult<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let mut changed = 0usize;
+    let mut ignored_tags: Vec<(String, String)> = Vec::new();
+    for &id in article_ids {
+        let row: Option<(String, i64, String)> = tx
+            .query_row(
+                "SELECT t.status, a.is_read, a.article_kind FROM article_triage t
+                 JOIN articles a ON a.id = t.article_id
+                 WHERE t.article_id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((status, is_read, article_kind)) = row else {
+            continue;
+        };
+        if status != "low" || is_read != 0 {
+            continue;
+        }
+        let n = tx.execute(
+            "UPDATE articles SET is_read = 1 WHERE id = ?1 AND is_read = 0",
+            params![id],
+        )?;
+        if n == 0 {
+            continue;
+        }
+        changed += 1;
+        // AI-merged digests have no remote row: queueing them would strand an
+        // entry that `take_sync_queue` can never push.
+        if freshrss_connected && article_kind != "ai_merged" {
+            enqueue_sync(&tx, id, "read", true)?;
+        }
+        let mut stmt = tx.prepare(
+            "SELECT tag_norm, tag_display FROM article_ai_tags WHERE article_id = ?1",
+        )?;
+        let tags = stmt
+            .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?;
+        ignored_tags.extend(tags);
+    }
+    let mut applied: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (norm, display) in ignored_tags {
+        if !applied.insert(norm.clone()) {
+            continue;
+        }
+        // A learned weight already below the -2.0 floor must not be *raised*
+        // to the floor by the clamp: leave such tags untouched.
+        let current: Option<f64> = tx
+            .query_row(
+                "SELECT weight FROM user_interest_signals
+                 WHERE tag_norm = ?1 AND source = 'learned'",
+                params![norm],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.map(|w| w < -2.0).unwrap_or(false) {
+            continue;
+        }
+        bump_interest_signal(&tx, &norm, &display, -0.15, "learned", -2.0, 3.0)?;
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
+/// Rescue a low-score article: mark it permanently `rescued`, lift its final
+/// score to the high threshold, and boost every extracted tag by +1.8. Returns
+/// the display tags for the follow-up "track as topic?" toast.
+pub fn rescue_article_triage(
+    conn: &Connection,
+    article_id: i64,
+    high_threshold: f64,
+) -> AppResult<Vec<String>> {
+    let tx = conn.unchecked_transaction()?;
+    // Read tags and the existing row through the same transaction snapshot as
+    // the writes below, so a concurrent triage commit cannot leave the rescue
+    // scoring with one version of the tags and persisting another.
+    let tags = article_ai_tags(&tx, article_id)?;
+    let existing = tx
+        .query_row(
+            "SELECT final_score, user_rescued FROM article_triage WHERE article_id = ?1",
+            params![article_id],
+            |r| Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let (base, already_rescued) = existing
+        .map(|(score, rescued)| (score.unwrap_or(0.0), rescued != 0))
+        .unwrap_or((0.0, false));
+    let lifted = base.max(high_threshold);
+    // A saved article always has a triage row; create one if the model never
+    // reached it so the rescue still sticks.
+    tx.execute(
+        "INSERT INTO article_triage
+             (article_id, status, interest_delta, final_score, ai_tags_json,
+              reason, model_used, user_rescued, updated_at)
+         VALUES (?1, 'rescued', 0.0, ?2, '[]', '', '', 1,
+                 strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+         ON CONFLICT(article_id) DO UPDATE SET
+             status = 'rescued',
+             final_score = MAX(COALESCE(article_triage.final_score, ?2), ?2),
+             user_rescued = 1,
+             updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
+        params![article_id, lifted],
+    )?;
+    // A repeated rescue is a no-op: boosting the same tags again would inflate
+    // the profile on every duplicate request.
+    if !already_rescued {
+        for (norm, display) in &tags {
+            bump_interest_signal(&tx, norm, display, 1.8, "learned", -3.0, 3.0)?;
+        }
+    }
+    tx.commit()?;
+    Ok(tags.into_iter().map(|(_, display)| display).collect())
+}
+
+/// Untriaged / failed articles in one view, as prompt-sized inputs. `failed`
+/// rows are included only when `include_failed` is set (the retry action).
+pub fn pending_triage_articles(
+    conn: &Connection,
+    query: &ArticleQuery,
+    unread_only: bool,
+    include_failed: bool,
+    limit: i64,
+) -> AppResult<Vec<TriageArticleInput>> {
+    let (mut clauses, binds) = article_filter(query, unread_only);
+    let status_clause = if include_failed {
+        "(t.status IS NULL OR t.status = 'failed')"
+    } else {
+        "t.status IS NULL"
+    };
+    clauses.push(status_clause.into());
+    let sql = format!(
+        "SELECT a.id, f.title, a.title, substr(a.body_text, 1, 240)
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE {}
+         ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC
+         LIMIT ?{}",
+        clauses.join(" AND "),
+        binds.len() + 1
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let params_vec: Vec<Value> = binds.into_iter().chain(std::iter::once(Value::Integer(limit))).collect();
+    let rows = stmt
+        .query_map(params_from_iter(params_vec.iter()), |r| {
+            Ok(TriageArticleInput {
+                id: r.get(0)?,
+                feed_title: r.get(1)?,
+                title: r.get(2)?,
+                snippet: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Every triaged-unread row's `(article_id, base_score, ai_tags, user_rescued)`
+/// for the zero-LLM score recompute.
+pub fn triaged_unread_rows(
+    conn: &Connection,
+) -> AppResult<Vec<(i64, f64, Vec<(String, String)>, bool, i64)>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.article_id, COALESCE(t.base_score, 0.0), t.user_rescued, a.feed_id
+         FROM article_triage t
+         JOIN articles a ON a.id = t.article_id
+         WHERE a.is_read = 0 AND t.status != 'failed'",
+    )?;
+    let base_rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::with_capacity(base_rows.len());
+    for (id, base, rescued, feed_id) in base_rows {
+        out.push((id, base, article_ai_tags(conn, id)?, rescued, feed_id));
+    }
+    Ok(out)
+}
+
+/// Apply a whole recompute atomically. Rows are
+/// `(article_id, interest_delta, final_score, status)`.
+///
+/// Uses a SAVEPOINT rather than `BEGIN`, so it composes inside a caller's
+/// transaction (the settings command writes the threshold and recomputes in one
+/// tx); a plain `unchecked_transaction()` there would fail with a nested BEGIN.
+pub fn update_triage_scores_batch(
+    conn: &Connection,
+    rows: &[(i64, f64, f64, String)],
+) -> AppResult<usize> {
+    conn.execute_batch("SAVEPOINT triage_rescore")?;
+    let result = (|| -> AppResult<()> {
+        for (article_id, interest_delta, final_score, status) in rows {
+            conn.execute(
+                "UPDATE article_triage
+                 SET interest_delta = ?2, final_score = ?3, status = ?4,
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE article_id = ?1",
+                params![article_id, interest_delta, final_score, status],
+            )?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("RELEASE triage_rescore")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO triage_rescore; RELEASE triage_rescore");
+            return Err(e);
+        }
+    }
+    Ok(rows.len())
+}
+
 /// A fully-migrated in-memory connection for tests in other modules that
 /// exercise settings-backed behaviour (parsers, sync, …). Test-only: the
 /// migrations and function registration here mirror [`open`]'s setup.
@@ -5405,8 +6154,38 @@ mod tests {
     use crate::dedup::MAX_CANDIDATES;
 
     #[test]
+    fn migration_v29_applies_cleanly_from_v28() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 28).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 29);
+        for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    params![table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "v29 creates {table}");
+        }
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_article_triage_status_score'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1, "v29 creates the triage status index");
+    }
+
+    #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29] {
+        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -5417,7 +6196,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(28)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(29)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -5429,27 +6208,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 29 {
+            if version == 30 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 29).unwrap();
+                conn.pragma_update(None, "user_version", 30).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 29 {
+            if version == 30 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    29
+                    30
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    28
+                    29
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -8345,12 +9124,12 @@ mod tests {
 
         // The list surfaces kind + source count, and the folder's unread count
         // includes the unread digest (its virtual feed is hidden elsewhere).
-        let all = list_articles(&conn, &ArticleQuery::All, false, None, false, 50, 0).unwrap();
+        let all = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 50, 0, TriageFilter::All).unwrap();
         let row = all.iter().find(|a| a.id == merged_id).unwrap();
         assert_eq!(row.article_kind, "ai_merged");
         assert_eq!(row.merged_source_count, 2);
         let unread_in_folder =
-            list_articles(&conn, &ArticleQuery::Folder(folder), true, None, false, 50, 0).unwrap();
+            list_articles_with_triage(&conn, &ArticleQuery::Folder(folder), true, None, false, 50, 0, TriageFilter::All).unwrap();
         assert_eq!(unread_in_folder.len(), 1);
         assert_eq!(unread_in_folder[0].id, merged_id);
         let folders = list_folders(&conn).unwrap();
@@ -9088,7 +9867,7 @@ mod tests {
 
         // Newest-first: the dateless row (fetched 12:00) precedes the dated
         // row (published 10:00).
-        let newest = list_articles(&conn, &ArticleQuery::All, false, None, false, 50, 0).unwrap();
+        let newest = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 50, 0, TriageFilter::All).unwrap();
         let newest_guids: Vec<i64> = newest.iter().map(|a| a.id).collect();
         let dated_id: i64 = conn
             .query_row("SELECT id FROM articles WHERE guid = 'dated'", [], |r| {
@@ -9107,7 +9886,7 @@ mod tests {
         );
 
         // Oldest-first is the exact mirror.
-        let oldest = list_articles(&conn, &ArticleQuery::All, false, None, true, 50, 0).unwrap();
+        let oldest = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, true, 50, 0, TriageFilter::All).unwrap();
         let oldest_guids: Vec<i64> = oldest.iter().map(|a| a.id).collect();
         assert_eq!(
             oldest_guids,

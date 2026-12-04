@@ -4,7 +4,7 @@
 
 import type { QueryClient } from "@tanstack/react-query";
 import { useUi } from "../store";
-import type { ArticleQuery, ArticleSummary } from "../types";
+import type { ArticleQuery, ArticleSummary, TriageFilter } from "../types";
 
 /** Canonical signature of a list context (view + filters, not the paging
  *  anchor). Everything that asks "is this still the same list the user was
@@ -15,8 +15,9 @@ export function currentListKey(
   query: ArticleQuery,
   unreadOnly: boolean,
   sortOldest: boolean,
+  triageFilter: TriageFilter,
 ): string {
-  return `${JSON.stringify(query)}|${unreadOnly}|${sortOldest}`;
+  return `${JSON.stringify(query)}|${unreadOnly}|${sortOldest}|${triageFilter}`;
 }
 
 /** Reorder `items` into the id sequence `ids` (the AI importance ordering).
@@ -111,25 +112,27 @@ export function scrollCompensation(
  *  actually intersect what the user sees, never a fixed first page the
  *  paging anchor has moved away from. */
 export function loadedListRows(qc: QueryClient): ArticleSummary[] {
-  const { query, unreadOnly, sortOldest, listAnchor } = useUi.getState();
+  const { query, unreadOnly, sortOldest, listAnchor, triageFilter } = useUi.getState();
   const inf = qc.getQueryData([
     "articles",
     query,
     unreadOnly,
     sortOldest,
     listAnchor,
+    triageFilter,
   ]) as { pages: ArticleSummary[][] } | undefined;
   return dedupeById(inf?.pages.flat() ?? []);
 }
 
 export function readCurrentItems(qc: QueryClient): ArticleSummary[] {
-  const { query, unreadOnly, sortOldest, importanceOrder } = useUi.getState();
+  const { query, unreadOnly, sortOldest, importanceOrder, triageFilter } =
+    useUi.getState();
   const items = loadedListRows(qc);
   // J/K must follow what the user sees: when the importance ordering is
   // active for this list, navigation walks the reordered window too.
   if (
     importanceOrder &&
-    importanceOrder.key === currentListKey(query, unreadOnly, sortOldest)
+    importanceOrder.key === currentListKey(query, unreadOnly, sortOldest, triageFilter)
   ) {
     return applyIdOrder(items, importanceOrder.ids);
   }

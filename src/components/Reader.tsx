@@ -37,6 +37,7 @@ import { IntegrationIcon } from "./SettingsDialog";
 import TagPicker from "./TagPicker";
 import HighlightLayer from "./HighlightLayer";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
+import TriageBadge from "./TriageBadge";
 import Lightbox from "./Lightbox";
 import RelatedArticles from "./RelatedArticles";
 
@@ -236,6 +237,7 @@ export default function Reader({ onToast }: Props) {
   const query = useUi((s) => s.query);
   const unreadOnly = useUi((s) => s.unreadOnly);
   const sortOldest = useUi((s) => s.sortOldest);
+  const triageFilter = useUi((s) => s.triageFilter);
   const importanceOrder = useUi((s) => s.importanceOrder);
   const setImportanceOrder = useUi((s) => s.setImportanceOrder);
   const [importanceSorting, setImportanceSorting] = useState(false);
@@ -293,6 +295,9 @@ export default function Reader({ onToast }: Props) {
   // events near the foot doesn't fire `setRead` repeatedly before the
   // optimistic cache patch lands.
   const scrollMarkedRef = useRef<number | null>(null);
+  // Single-flight guard for the rescue banner: a rapid double click must not
+  // fire two requests, two toasts and two create-topic events.
+  const rescuingFromTriageRef = useRef(false);
   // Article id we already auto-loaded the summary for (see the auto-summarize
   // effect), so dismissing the card keeps it closed for this article.
   const autoSummarizedRef = useRef<number | null>(null);
@@ -1120,7 +1125,7 @@ export default function Reader({ onToast }: Props) {
   // Both act on the timeline currently selected in the sidebar; they only
   // make sense with an explicit list context, which every query kind here is
   // (all / unread / starred / readLater / feed / folder / tag).
-  const listKey = currentListKey(query, unreadOnly, sortOldest);
+  const listKey = currentListKey(query, unreadOnly, sortOldest, triageFilter);
   const importanceActive =
     importanceOrder != null &&
     importanceOrder.key === listKey &&
@@ -1176,7 +1181,7 @@ export default function Reader({ onToast }: Props) {
         .sort((x, y) => y.score - x.score || x.i - y.i)
         .map((e) => e.id);
       setImportanceOrder({
-        key: currentListKey(st.query, st.unreadOnly, st.sortOldest),
+        key: currentListKey(st.query, st.unreadOnly, st.sortOldest, st.triageFilter),
         ids: ranked,
       });
     } catch (e) {
@@ -1335,6 +1340,31 @@ export default function Reader({ onToast }: Props) {
     if (!canTranslate) return;
     startTranslate(a.id, lang, eng);
     setShowTranslation(true);
+  };
+
+  const rescueFromTriage = async () => {
+    if (rescuingFromTriageRef.current) return;
+    rescuingFromTriageRef.current = true;
+    try {
+      const tags = await api.triageRescueArticle(a.id);
+      void qc.invalidateQueries({ queryKey: ["article", a.id] });
+      void qc.invalidateQueries({ queryKey: ["articles"] });
+      void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+      void qc.invalidateQueries({ queryKey: ["triage-low"] });
+      toast.show(t("triage.rescuedToast"));
+      const top = tags[0];
+      if (top) {
+        window.dispatchEvent(
+          new CustomEvent("papr:create-topic-from-tag", {
+            detail: { tag: top, articleId: a.id },
+          }),
+        );
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      rescuingFromTriageRef.current = false;
+    }
   };
 
   const ytId = a.sourceType === "youtube" ? youtubeId(a.url) : null;
@@ -1638,6 +1668,8 @@ export default function Reader({ onToast }: Props) {
               )}
             </div>
           )}
+
+          <TriageBadge triage={a.triage} variant="reader" onRescue={rescueFromTriage} />
 
           {a.tags.length > 0 && (
             <div className="article-tags">
