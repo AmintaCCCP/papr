@@ -117,6 +117,8 @@ export default function Sidebar({
   const select = useUi((s) => s.select);
   const briefingOpen = useUi((s) => s.briefingOpen);
   const setBriefingOpen = useUi((s) => s.setBriefingOpen);
+  const topicsOverviewOpen = useUi((s) => s.topicsOverviewOpen);
+  const setTopicsOverviewOpen = useUi((s) => s.setTopicsOverviewOpen);
   const aiChatOpen = useUi((s) => s.aiChatOpen);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
   const showCounts = useUi((s) => s.prefs.showSidebarCounts);
@@ -233,7 +235,8 @@ export default function Sidebar({
   const allFeeds = feeds.data ?? [];
   const allFolders = folders.data ?? [];
   const allTags = tags.data ?? [];
-  const isActive = (q: ArticleQuery) => !briefingOpen && sameQuery(q, query);
+  const isActive = (q: ArticleQuery) =>
+    !briefingOpen && !topicsOverviewOpen && sameQuery(q, query);
 
   // Keep the selected feed in view. Opening an article from search jumps the
   // selection to a feed that may be scrolled out of sight — or hidden inside a
@@ -785,6 +788,12 @@ export default function Sidebar({
           count={showCounts ? counts.data?.aiDedup : undefined}
           active={isActive({ kind: "aiDedup" })}
           onClick={() => select({ kind: "aiDedup" }, t("smart.aiDedup"))}
+        />
+        <SbItem
+          icon="grid"
+          label={t("topics.libraryNav")}
+          active={topicsOverviewOpen}
+          onClick={() => setTopicsOverviewOpen(true)}
         />
         <SbItem
           icon="sparkle"

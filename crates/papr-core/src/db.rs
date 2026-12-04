@@ -6387,6 +6387,132 @@ pub fn list_topics(conn: &Connection) -> AppResult<Vec<Topic>> {
     Ok(rows)
 }
 
+/// One row per lane for the library's topic overview: real 14-day aggregates
+/// on top of `list_topics`. Day buckets match the timeline's
+/// `substr(COALESCE(published_at, fetched_at), 1, 10)` so the heat strip and
+/// the timeline agree on which day an article belongs to.
+pub fn list_topic_overviews(conn: &Connection) -> AppResult<Vec<TopicOverview>> {
+    let topics = list_topics(conn)?;
+    if topics.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut daily: HashMap<i64, [i64; 14]> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT ta.topic_id,
+                CAST(julianday(date('now')) -
+                     julianday(substr(COALESCE(a.published_at, a.fetched_at), 1, 10))
+                     AS INTEGER) AS ago,
+                COUNT(*)
+           FROM topic_articles ta
+           JOIN articles a ON a.id = ta.article_id
+          WHERE substr(COALESCE(a.published_at, a.fetched_at), 1, 10) >= date('now', '-13 days')
+          GROUP BY ta.topic_id, ago",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+    })?;
+    for row in rows {
+        let (topic_id, ago, n) = row?;
+        // A future-dated article counts as today rather than falling outside.
+        let idx = 13 - ago.clamp(0, 13);
+        daily.entry(topic_id).or_insert([0; 14])[idx as usize] += n;
+    }
+
+    // Unread high-signal backlog: triage `high` or a pinned milestone.
+    let mut signal: HashMap<i64, i64> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT ta.topic_id, COUNT(DISTINCT ta.article_id)
+           FROM topic_articles ta
+           JOIN articles a ON a.id = ta.article_id
+           LEFT JOIN article_triage tr ON tr.article_id = ta.article_id
+           LEFT JOIN topic_milestones m
+                  ON m.topic_id = ta.topic_id AND m.article_id = ta.article_id
+          WHERE a.is_read = 0
+            AND substr(COALESCE(a.published_at, a.fetched_at), 1, 10) >= date('now', '-13 days')
+            AND (tr.status = 'high' OR m.article_id IS NOT NULL)
+          GROUP BY ta.topic_id",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+    for row in rows {
+        let (topic_id, n) = row?;
+        signal.insert(topic_id, n);
+    }
+
+    let mut top_tags: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT ta.topic_id, MAX(t.tag_display), COUNT(*) AS n
+           FROM topic_articles ta
+           JOIN articles a ON a.id = ta.article_id
+           JOIN article_ai_tags t ON t.article_id = ta.article_id
+          WHERE substr(COALESCE(a.published_at, a.fetched_at), 1, 10) >= date('now', '-13 days')
+          GROUP BY ta.topic_id, t.tag_norm
+          ORDER BY ta.topic_id, n DESC, t.tag_norm",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (topic_id, display) = row?;
+        let list = top_tags.entry(topic_id).or_default();
+        if list.len() < 3 {
+            list.push(display);
+        }
+    }
+
+    let mut milestones: HashMap<i64, Vec<TopicOverviewMilestone>> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT m.topic_id, m.article_id, a.title,
+                substr(COALESCE(a.published_at, a.fetched_at), 1, 10), m.note
+           FROM topic_milestones m
+           JOIN articles a ON a.id = m.article_id
+          WHERE substr(COALESCE(a.published_at, a.fetched_at), 1, 10) >= date('now', '-13 days')
+          ORDER BY m.topic_id, a.id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            TopicOverviewMilestone {
+                article_id: r.get(1)?,
+                title: r.get(2)?,
+                date: r.get(3)?,
+                note: r.get(4)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (topic_id, milestone) = row?;
+        milestones.entry(topic_id).or_default().push(milestone);
+    }
+
+    let mut out = Vec::with_capacity(topics.len());
+    for topic in topics {
+        let topic_id = topic.id;
+        let counts = daily.remove(&topic_id).unwrap_or([0; 14]);
+        let today_count = counts[13];
+        let recent_3d_count: i64 = counts[10..].iter().sum();
+        let prev_3d_count: i64 = counts[7..10].iter().sum();
+        let delta_pct = (prev_3d_count > 0).then(|| {
+            ((recent_3d_count - prev_3d_count) as f64 / prev_3d_count as f64 * 1000.0).round()
+                / 10.0
+        });
+        let attention_score = crate::topics::attention_score(
+            recent_3d_count,
+            signal.remove(&topic_id).unwrap_or(0),
+        );
+        out.push(TopicOverview {
+            topic,
+            daily_counts_14d: counts.to_vec(),
+            today_count,
+            recent_3d_count,
+            prev_3d_count,
+            delta_pct,
+            attention_score,
+            top_tags: top_tags.remove(&topic_id).unwrap_or_default(),
+            milestones_14d: milestones.remove(&topic_id).unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
 pub fn get_topic(conn: &Connection, id: i64) -> AppResult<Option<Topic>> {
     Ok(conn
         .prepare(&format!("{TOPIC_SELECT} WHERE t.id = ?1"))?
@@ -7224,6 +7350,111 @@ mod tests {
             tag_norms(suggest_tags(&conn, None, &[], 40).unwrap()),
             vec!["rust"]
         );
+    }
+
+    #[test]
+    fn topic_overviews_report_real_14_day_aggregates() {
+        let conn = test_conn();
+        let feed = insert_feed(
+            &conn,
+            "https://example.com/overview.xml",
+            None,
+            "Overview",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        conn.execute("INSERT INTO topics(name) VALUES ('Rust')", [])
+            .unwrap();
+        let topic = conn.last_insert_rowid();
+        let add = |guid: &str, days_ago: i64, is_read: i64, tags: &[&str]| -> i64 {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, published_at, is_read)
+                 VALUES (?1, ?2, ?2,
+                         strftime('%Y-%m-%dT%H:%M:%SZ','now','-' || ?3 || ' days'), ?4)",
+                params![feed, guid, days_ago, is_read],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            for tag in tags {
+                conn.execute(
+                    "INSERT INTO article_ai_tags(article_id, tag_norm, tag_display)
+                     VALUES (?1, ?2, ?2)",
+                    params![id, tag],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO topic_articles(topic_id, article_id, match_score, match_source)
+                 VALUES (?1, ?2, 0.9, 'tag')",
+                params![topic, id],
+            )
+            .unwrap();
+            id
+        };
+
+        let high = add("today-high", 0, 0, &["rust", "sqlite"]);
+        let read_today = add("today-read", 0, 1, &["rust"]);
+        let pinned = add("two-days", 2, 0, &["rust"]);
+        add("five-days", 5, 1, &["sqlite"]);
+        add("old", 20, 0, &["rust"]);
+
+        conn.execute(
+            "INSERT INTO article_triage(article_id, status, base_score, final_score)
+             VALUES (?1, 'high', 0.9, 0.9)",
+            params![high],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO topic_milestones(topic_id, article_id, note) VALUES (?1, ?2, 'note')",
+            params![topic, pinned],
+        )
+        .unwrap();
+
+        // A second lane whose previous three days are empty: no percentage.
+        conn.execute("INSERT INTO topics(name) VALUES ('Quiet')", [])
+            .unwrap();
+        let quiet = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO topic_articles(topic_id, article_id, match_score, match_source)
+             VALUES (?1, ?2, 0.8, 'vector')",
+            params![quiet, read_today],
+        )
+        .unwrap();
+
+        let rows = list_topic_overviews(&conn).unwrap();
+        assert_eq!(rows.len(), 2);
+        let row = &rows[0];
+        assert_eq!(row.topic.id, topic);
+        // The base topic counts still cover every match, window or not.
+        assert_eq!(row.topic.article_count, 5);
+        assert_eq!(row.daily_counts_14d.len(), 14);
+        assert_eq!(row.daily_counts_14d[13], 2, "today");
+        assert_eq!(row.daily_counts_14d[11], 1, "two days ago");
+        assert_eq!(row.daily_counts_14d[8], 1, "five days ago");
+        assert_eq!(row.daily_counts_14d.iter().sum::<i64>(), 4);
+        assert_eq!(
+            (row.today_count, row.recent_3d_count, row.prev_3d_count),
+            (2, 3, 1)
+        );
+        assert_eq!(row.delta_pct, Some(200.0));
+        // 3 recent matches + 2 unread high-signal articles (triage high, and
+        // the unread pinned milestone) at 0.5 each.
+        assert_eq!(row.attention_score, 4.0);
+        assert_eq!(row.top_tags, vec!["rust", "sqlite"]);
+        assert_eq!(row.milestones_14d.len(), 1);
+        assert_eq!(row.milestones_14d[0].article_id, pinned);
+        assert_eq!(row.milestones_14d[0].note, "note");
+
+        let quiet_row = &rows[1];
+        assert_eq!(quiet_row.topic.id, quiet);
+        assert_eq!(
+            (quiet_row.today_count, quiet_row.recent_3d_count, quiet_row.prev_3d_count),
+            (1, 1, 0)
+        );
+        assert_eq!(quiet_row.delta_pct, None, "no previous window to compare");
+        assert_eq!(quiet_row.attention_score, 1.0);
     }
 
     #[test]

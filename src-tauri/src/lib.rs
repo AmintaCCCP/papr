@@ -379,6 +379,7 @@ pub fn run() {
             commands::set_native_backing,
             commands::take_pending_deep_link,
             commands::list_topics,
+            commands::list_topic_overviews,
             commands::create_topic,
             commands::update_topic,
             commands::delete_topic,

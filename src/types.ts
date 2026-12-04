@@ -725,6 +725,28 @@ export interface TopicInput {
   pinned: boolean;
 }
 
+export interface TopicOverviewMilestone {
+  articleId: number;
+  title: string;
+  /** `YYYY-MM-DD` of the article — the day cell the dot sits on. */
+  date: string;
+  note: string;
+}
+
+/** A lane row in the library overview: `Topic` plus real 14-day aggregates. */
+export interface TopicOverview extends Topic {
+  /** 14 entries, `[today-13 .. today]` ascending (UTC day buckets). */
+  dailyCounts14d: number[];
+  todayCount: number;
+  recent3dCount: number;
+  prev3dCount: number;
+  /** `null` when the previous three days were empty (the UI shows "new"). */
+  deltaPct: number | null;
+  attentionScore: number;
+  topTags: string[];
+  milestones14d: TopicOverviewMilestone[];
+}
+
 /** One existing AI tag offered when picking a lane's seed tags. */
 export interface TagSuggestion {
   tagNorm: string;

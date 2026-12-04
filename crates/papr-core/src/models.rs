@@ -949,6 +949,39 @@ pub struct TagSuggestion {
     pub co_occurring_count: i64,
 }
 
+/// One lane row in the library's topic overview: the base `Topic` plus real
+/// 14-day aggregates. Nothing is invented — a lane with no matches reports
+/// zeroes, and no briefing state is implied.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicOverview {
+    #[serde(flatten)]
+    pub topic: Topic,
+    /// 14 entries, `[today-13 .. today]` ascending (UTC day buckets).
+    pub daily_counts_14d: Vec<i64>,
+    pub today_count: i64,
+    pub recent_3d_count: i64,
+    pub prev_3d_count: i64,
+    /// `(recent - prev) / prev * 100`, one decimal; `None` when the previous
+    /// three days were empty (the UI shows "new" rather than a bogus +∞).
+    pub delta_pct: Option<f64>,
+    pub attention_score: f64,
+    /// Top 3 tag displays among the lane's matches in the same 14 days.
+    pub top_tags: Vec<String>,
+    pub milestones_14d: Vec<TopicOverviewMilestone>,
+}
+
+/// A user-pinned milestone that falls inside the overview's 14-day window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicOverviewMilestone {
+    pub article_id: i64,
+    pub title: String,
+    /// `YYYY-MM-DD` of the article — the day cell the dot sits on.
+    pub date: String,
+    pub note: String,
+}
+
 /// One tag's contribution to a topic's recent matches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

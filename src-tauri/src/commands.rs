@@ -5636,6 +5636,14 @@ pub async fn list_topics(state: State<'_, AppState>) -> AppResult<Vec<Topic>> {
 }
 
 #[tauri::command]
+pub async fn list_topic_overviews(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<TopicOverview>> {
+    let conn = state.read().await;
+    db::list_topic_overviews(&conn)
+}
+
+#[tauri::command]
 pub async fn create_topic(
     app: AppHandle,
     state: State<'_, AppState>,

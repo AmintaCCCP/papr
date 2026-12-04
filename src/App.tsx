@@ -20,6 +20,7 @@ import ArticleList from "./components/ArticleList";
 import Reader from "./components/Reader";
 import AIChatPanel from "./components/AIChatPanel";
 import AIBriefingView from "./components/AIBriefingView";
+import TopicOverviewView from "./components/TopicOverviewView";
 import CommandPalette, { type CommandAction } from "./components/CommandPalette";
 import SettingsDialog from "./components/SettingsDialog";
 import BudgetGuardBanner from "./components/BudgetGuardBanner";
@@ -103,6 +104,7 @@ export default function App() {
   const aiChatOpen = useUi((s) => s.aiChatOpen);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
   const briefingOpen = useUi((s) => s.briefingOpen);
+  const topicsOverviewOpen = useUi((s) => s.topicsOverviewOpen);
   const reduceMotion = useUi((s) => s.prefs.reduceMotion);
   const focusMode = useUi((s) => s.focusMode);
 
@@ -454,8 +456,10 @@ export default function App() {
     // replaced it, close the briefing and deliver the command on the next
     // tick, once ArticleList has mounted — otherwise it silently does nothing.
     const dispatchToList = (name: string) => {
-      if (useUi.getState().briefingOpen) {
-        useUi.getState().setBriefingOpen(false);
+      const st = useUi.getState();
+      if (st.briefingOpen || st.topicsOverviewOpen) {
+        st.setBriefingOpen(false);
+        st.setTopicsOverviewOpen(false);
         window.setTimeout(() => window.dispatchEvent(new Event(name)), 0);
       } else {
         window.dispatchEvent(new Event(name));
@@ -615,9 +619,10 @@ export default function App() {
 
       const st = useUi.getState();
 
-      if (st.briefingOpen) {
+      if (st.briefingOpen || st.topicsOverviewOpen) {
         if (e.key.toLowerCase() === "escape" && !isComposingKey(e)) {
           st.setBriefingOpen(false);
+          st.setTopicsOverviewOpen(false);
         } else if (e.key.toLowerCase() === "d" && e.shiftKey) {
           e.preventDefault();
           st.setMode(resolveMode(st.mode) === "dark" ? "light" : "dark");
@@ -698,7 +703,7 @@ export default function App() {
       <div className="app-shell">
         <BudgetGuardBanner />
         <div
-          className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${briefingOpen ? "briefing-mode" : ""}`}
+          className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${briefingOpen || topicsOverviewOpen ? "briefing-mode" : ""}`}
         >
           <Sidebar
             onAddFeed={() => setAddFeed(true)}
@@ -712,6 +717,8 @@ export default function App() {
           />
           {briefingOpen ? (
             <AIBriefingView />
+          ) : topicsOverviewOpen ? (
+            <TopicOverviewView />
           ) : (
             <>
               <ArticleList onToast={showToast} />

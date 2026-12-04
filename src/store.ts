@@ -233,6 +233,8 @@ interface UiState {
   aiChatOpen: boolean;
   /** The AI Briefing view is active in the main area instead of list+reader. */
   briefingOpen: boolean;
+  /** The library's topic overview is active in the main area. */
+  topicsOverviewOpen: boolean;
   /** Active persisted AI chat session ID (null = fresh unsaved session). */
   aiActiveSessionId: string | null;
   /** Manually pinned / attached context chips in the global AI composer. */
@@ -330,6 +332,7 @@ interface UiState {
   setAiOpen: (v: boolean) => void;
   setAiChatOpen: (v: boolean) => void;
   setBriefingOpen: (v: boolean) => void;
+  setTopicsOverviewOpen: (v: boolean) => void;
   setAiActiveSessionId: (id: string | null) => void;
   addAiContext: (ctx: AiContextRef) => void;
   removeAiContext: (index: number) => void;
@@ -497,6 +500,7 @@ export const useUi = create<UiState>((set, get) => ({
   aiOpen: false,
   aiChatOpen: false,
   briefingOpen: false,
+  topicsOverviewOpen: false,
   aiActiveSessionId: null,
   aiPinnedContexts: [],
   aiPendingPrompt: null,
@@ -528,6 +532,7 @@ export const useUi = create<UiState>((set, get) => ({
       listAnchor: 0,
       triageFilter: protectedView ? "all" : get().triageFilter,
       briefingOpen: false,
+      topicsOverviewOpen: false,
       readerBackStack: [],
       pendingRestoreScrollTop: null,
     });
@@ -536,6 +541,7 @@ export const useUi = create<UiState>((set, get) => ({
     set((s) => ({
       selectedArticleId: id,
       briefingOpen: id != null ? false : s.briefingOpen,
+      topicsOverviewOpen: id != null ? false : s.topicsOverviewOpen,
       // A plain article open (list click, J/K, search) is not a citation hop —
       // drop any back stack so the reader never shows a back bar for it.
       readerBackStack: [],
@@ -642,7 +648,14 @@ export const useUi = create<UiState>((set, get) => ({
   setBriefingOpen: (briefingOpen) =>
     set((s) => ({
       briefingOpen,
+      topicsOverviewOpen: briefingOpen ? false : s.topicsOverviewOpen,
       focusMode: briefingOpen ? false : s.focusMode,
+    })),
+  setTopicsOverviewOpen: (topicsOverviewOpen) =>
+    set((s) => ({
+      topicsOverviewOpen,
+      briefingOpen: topicsOverviewOpen ? false : s.briefingOpen,
+      focusMode: topicsOverviewOpen ? false : s.focusMode,
     })),
   setAiActiveSessionId: (aiActiveSessionId) => set({ aiActiveSessionId }),
   addAiContext: (ctx) =>

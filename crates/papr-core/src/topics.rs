@@ -97,6 +97,15 @@ fn normalize_tag_list(raw: &[String]) -> AppResult<Vec<String>> {
     Ok(out)
 }
 
+/// Deterministic attention score for the library overview: a match in the last
+/// three days counts 1.0, an unread high-signal article (triage `high`, or a
+/// pinned milestone) counts 0.5. Kept here, not in SQL, so the formula has one
+/// home and one test.
+pub fn attention_score(recent_3d: i64, unread_high_or_pinned: i64) -> f64 {
+    let raw = recent_3d as f64 + unread_high_or_pinned as f64 * 0.5;
+    (raw * 10.0).round() / 10.0
+}
+
 /// Text the topic centroid is embedded from.
 pub fn build_topic_embed_text(name: &str, description: &str, seed_tags: &[String]) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -1025,6 +1034,15 @@ pub fn build_timeline_summary_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_score_weights_recent_hits_and_unread_signal() {
+        assert_eq!(attention_score(0, 0), 0.0);
+        assert_eq!(attention_score(3, 0), 3.0);
+        assert_eq!(attention_score(0, 2), 1.0);
+        assert_eq!(attention_score(1, 1), 1.5);
+        assert_eq!(attention_score(4, 3), 5.5);
+    }
 
     fn conn() -> Connection {
         db::test_conn()
