@@ -30,6 +30,7 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
   const backdropProps = useBackdropClose(onClose);
 
   const [busyTag, setBusyTag] = useState<string | null>(null);
+  const [savingThreshold, setSavingThreshold] = useState(false);
   const [lastFeedback, setLastFeedback] = useState<string | null>(null);
   const [thresholdDraft, setThresholdDraft] = useState<number | null>(null);
 
@@ -52,8 +53,9 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
 
   const threshold = thresholdDraft ?? savedThreshold;
   // A tag rule changing seed/muted tags must land (and the topic row refresh)
-  // before a threshold write reuses those lists.
-  const thresholdReady = savedThreshold != null && busyTag == null;
+  // before a threshold write reuses those lists — and vice versa: the threshold
+  // write sends the whole definition, so it must not race a tag rule either.
+  const thresholdReady = savedThreshold != null && busyTag == null && !savingThreshold;
 
   // Escape closes the dialog wherever focus sits inside it; an IME candidate
   // cancel (isComposingKey) must not.
@@ -75,7 +77,9 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
   };
 
   const applyTag = async (tag: string, action: TagAction) => {
-    if (busyTag) return;
+    // A threshold save in flight carries the pre-edit tag lists; refusing here
+    // keeps it from overwriting this rule when it lands.
+    if (busyTag || savingThreshold) return;
     setBusyTag(tag);
     try {
       const updated: TopicHealthReport = await api.topicToggleTagRule(topicId, tag, action);
@@ -98,7 +102,8 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
   };
 
   const commitThreshold = async (value: number) => {
-    if (busyTag || !topic) return;
+    if (busyTag || savingThreshold || !topic) return;
+    setSavingThreshold(true);
     setThresholdDraft(value);
     try {
       await api.updateTopic(topicId, {
@@ -110,10 +115,14 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
         threshold: value,
         pinned: topic.pinned,
       });
-      void refreshAll();
+      // Await the refetch: the flag stays set until the topic row reflects the
+      // saved threshold, so a tag action cannot race a stale list meanwhile.
+      await refreshAll();
       void qc.invalidateQueries({ queryKey: ["topic-health", topicId] });
     } catch (e) {
       reportError(e);
+    } finally {
+      setSavingThreshold(false);
     }
   };
 

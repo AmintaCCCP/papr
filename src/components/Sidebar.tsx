@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { listen } from "@tauri-apps/api/event";
 import * as api from "../api";
 import { useUi } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
@@ -546,14 +547,22 @@ export default function Sidebar({
   }, []);
 
   useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    // These come from the Rust scheduler / commands over Tauri's event bus; a
+    // DOM window listener would never receive them.
     const refresh = () => void qc.invalidateQueries({ queryKey: ["topics"] });
-    window.addEventListener("topics-updated", refresh);
-    window.addEventListener("feeds-updated", refresh);
-    window.addEventListener("triage-updated", refresh);
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const subs = ["topics-updated", "feeds-updated", "triage-updated"].map((name) =>
+      listen(name, refresh).then((fn) => {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      }),
+    );
+    void Promise.all(subs);
     return () => {
-      window.removeEventListener("topics-updated", refresh);
-      window.removeEventListener("feeds-updated", refresh);
-      window.removeEventListener("triage-updated", refresh);
+      disposed = true;
+      for (const fn of unlisteners) fn();
     };
   }, [qc]);
 

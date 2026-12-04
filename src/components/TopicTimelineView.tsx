@@ -31,9 +31,9 @@ export default function TopicTimelineView({
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
   const [pinningArticleId, setPinningArticleId] = useState<number | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
-  // Which article the open editor belongs to. A save that completes after the
-  // editor moved on must not clear the other article's draft.
-  const editSessionRef = useRef<number | null>(null);
+  // Which open of the editor a save belongs to. An article id reused by a
+  // reopened editor would let an old save clear the new session's draft.
+  const editSessionRef = useRef(0);
   const [hintDismissed, setHintDismissed] = useState(
     () => localStorage.getItem(HINT_KEY) === "1",
   );
@@ -54,19 +54,20 @@ export default function TopicTimelineView({
   );
 
   const startPin = (item: TopicTimelineItem) => {
-    editSessionRef.current = item.article.id;
+    editSessionRef.current += 1;
     setPinningArticleId(item.article.id);
     setNoteDraft(item.milestone?.note ?? "");
   };
 
   const savePin = async (item: TopicTimelineItem) => {
     const target = item.article.id;
+    const session = editSessionRef.current;
     try {
       await api.topicPinMilestone(topicId, target, noteDraft.trim());
-      // Only the editor that started this save may be cleared; if the user
-      // switched to another article while the request ran, its draft stays.
-      if (editSessionRef.current === target) {
-        editSessionRef.current = null;
+      // Only the editor session that started this save may be cleared; if the
+      // user reopened the editor while the request ran, its draft stays.
+      if (editSessionRef.current === session) {
+        editSessionRef.current = 0;
         setPinningArticleId(null);
         setNoteDraft("");
       }
@@ -217,6 +218,9 @@ export default function TopicTimelineView({
                             void savePin(item);
                           }
                           if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+                            // Cancel invalidates the session too: a save still
+                            // in flight must not clear the next draft.
+                            editSessionRef.current += 1;
                             setPinningArticleId(null);
                           }
                         }}

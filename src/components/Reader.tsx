@@ -314,15 +314,16 @@ export default function Reader({ onToast }: Props) {
 
   const pinTopicMilestone = (topicId: number) => {
     if (id == null) return;
-    // The save runs against this article; its callback must not clear a draft
-    // the user has since opened for another one.
+    // The save runs against this article and this editor session; its callback
+    // must not clear a draft the user has since opened for another one.
     const savedFor = id;
+    const session = pinSessionRef.current;
     const note = topicNote.trim();
     void api
       .topicPinMilestone(topicId, savedFor, note)
       .then(() => {
         onToast(t("topics.milestoneSaved"));
-        if (idRef.current === savedFor) {
+        if (idRef.current === savedFor && pinSessionRef.current === session) {
           setTopicPinId(null);
           setTopicNote("");
         }
@@ -353,6 +354,15 @@ export default function Reader({ onToast }: Props) {
   });
   const [topicPinId, setTopicPinId] = useState<number | null>(null);
   const [topicNote, setTopicNote] = useState("");
+  // Which open of the milestone editor a save belongs to. The article id alone
+  // is not enough: reopening the editor (even for the same article) starts a
+  // new session whose draft an older save must not clear.
+  const pinSessionRef = useRef(0);
+  const openPinEditor = (topicId: number) => {
+    pinSessionRef.current += 1;
+    setTopicPinId(topicId);
+    setTopicNote("");
+  };
   // Latest article id for async callbacks that must not act on a stale one.
   const idRef = useRef(id);
   idRef.current = id;
@@ -378,8 +388,7 @@ export default function Reader({ onToast }: Props) {
         query.kind === "topic"
           ? topics.find((tp) => tp.topicId === query.value)
           : undefined;
-      setTopicPinId((preferred ?? topics[0]).topicId);
-      setTopicNote("");
+      openPinEditor((preferred ?? topics[0]).topicId);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1772,10 +1781,7 @@ export default function Reader({ onToast }: Props) {
                     className="article-topic-pin"
                     title={t("topics.pinMilestone")}
                     aria-label={t("topics.pinMilestone")}
-                    onClick={() => {
-                      setTopicPinId(tp.topicId);
-                      setTopicNote("");
-                    }}
+                    onClick={() => openPinEditor(tp.topicId)}
                   >
                     📌
                   </button>

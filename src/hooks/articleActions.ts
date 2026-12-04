@@ -61,8 +61,11 @@ export function useArticleActions(onError?: (msg: string) => void) {
     qc.invalidateQueries({ queryKey: ["search"], refetchType: "none" });
     qc.invalidateQueries({ queryKey: ["cp-search"], refetchType: "none" });
     // Topic lanes carry their own unread counts; a single read changes them
-    // too, and the backend sends no topic event for a plain mark-read.
+    // too, and the backend sends no topic event for a plain mark-read. The
+    // 14-day timeline is topic-derived as well, and a manual read can flip
+    // what it shows.
     qc.invalidateQueries({ queryKey: ["topics"] });
+    qc.invalidateQueries({ queryKey: ["topic-timeline"] });
   };
 
   // The query keys an article-state change can affect. A bare
@@ -76,6 +79,10 @@ export function useArticleActions(onError?: (msg: string) => void) {
       ["folders"],
       ["tags"],
       ["topics"],
+      // The 14-day topic timeline is derived from read state too (a bulk
+      // mark-read moves articles between its days), and the backend emits no
+      // topic event for plain reads.
+      ["topic-timeline"],
       ["articles"],
       ["article"],
       ["search"],

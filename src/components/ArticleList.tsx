@@ -74,14 +74,23 @@ export default function ArticleList({ onToast }: Props) {
     topicEditId != null ? topicsQuery.data?.find((tp) => tp.id === topicEditId) : undefined;
 
   // A topic edit / rematch changes this list's membership; refetch the rows
-  // and the article chips without disturbing unrelated caches.
+  // and the article chips without disturbing unrelated caches. The backend
+  // emits this through Tauri's event bus, so a DOM window listener never fires.
   useEffect(() => {
-    const refresh = () => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("topics-updated", () => {
       void qc.invalidateQueries({ queryKey: ["articles"] });
       void qc.invalidateQueries({ queryKey: ["article-topics"] });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
     };
-    window.addEventListener("topics-updated", refresh);
-    return () => window.removeEventListener("topics-updated", refresh);
   }, [qc]);
   const selectedId = useUi((s) => s.selectedArticleId);
   const openArticle = useUi((s) => s.openArticle);
