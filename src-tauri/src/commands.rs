@@ -6146,8 +6146,11 @@ pub async fn triage_dismiss_low_batch(
         let connected = db::is_freshrss_connected(&conn);
         let changed = db::dismiss_low_triage_articles(&conn, &article_ids, connected)?;
         // Dismissing lowers the ignored tags, which can re-rank other unread
-        // articles. Zero LLM calls.
-        triage::recompute_unread_triage_scores(&conn)?;
+        // articles. The read state is already committed, so a recompute failure
+        // is reported rather than rejecting the call and hiding `changed`.
+        if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
+            log::warn!("triage recompute after dismiss failed: {e}");
+        }
         changed
     };
     let _ = app.emit("feeds-updated", 0);
