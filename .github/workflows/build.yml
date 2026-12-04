@@ -88,6 +88,10 @@ jobs:
   # below so arm64 can run before x64.
   plan:
     runs-on: ubuntu-latest
+    # The cache prune below deletes caches; the repo's default token is
+    # read-only, so without this the DELETE is a silent 403.
+    permissions:
+      actions: write
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
