@@ -354,8 +354,21 @@ pub fn apply_triage_results(
         };
         // The input row carries no feed id, so resolve it from the article.
         let feed_bonus = db::feed_star_bonus_for_article(conn, article.id).unwrap_or(0.0);
+        // Topic bonus must use the tags we are about to write, not the stale
+        // rows: otherwise a freshly extracted seed tag only earns its +1.0 on
+        // the next recompute. Normalize the same way `article_ai_tags` does.
+        let topic_tag_norms: HashSet<String> = item
+            .tags
+            .iter()
+            .filter_map(|t| normalize_tag(t).map(|(n, _)| n))
+            .collect();
+        let topic_bonus = crate::topics::pinned_topic_bonus_for_tags(
+            conn,
+            article.id,
+            &topic_tag_norms,
+        );
         let (interest_delta, final_score) =
-            compute_final_score(item.base_score, &item.tags, &signals, feed_bonus, 0.0);
+            compute_final_score(item.base_score, &item.tags, &signals, feed_bonus, topic_bonus);
         // A user rescue is sticky: never let a retry relabel it `low`.
         let rescued = db::article_triage_meta(conn, article.id)?
             .map(|m| m.user_rescued)
@@ -400,6 +413,8 @@ pub fn recompute_unread_triage_scores(conn: &rusqlite::Connection) -> AppResult<
     let (high_th, low_th) = triage_thresholds(conn);
     let signals = db::interest_signal_map(conn)?;
     let rows = db::triaged_unread_rows(conn)?;
+    // One set load instead of one query per article.
+    let pinned_topic_articles = db::pinned_topic_article_ids(conn)?;
     let mut feed_bonus: HashMap<i64, f64> = HashMap::new();
     let mut updates: Vec<(i64, f64, f64, String)> = Vec::with_capacity(rows.len());
     for (article_id, base_score, tags, rescued, feed_id) in rows {
@@ -412,8 +427,13 @@ pub fn recompute_unread_triage_scores(conn: &rusqlite::Connection) -> AppResult<
             }
         };
         let tags_display: Vec<String> = tags.into_iter().map(|(_, d)| d).collect();
+        let topic_bonus = if pinned_topic_articles.contains(&article_id) {
+            1.0
+        } else {
+            0.0
+        };
         let (interest_delta, final_score) =
-            compute_final_score(base_score, &tags_display, &signals, bonus, 0.0);
+            compute_final_score(base_score, &tags_display, &signals, bonus, topic_bonus);
         // A rescue lifted this row to the high threshold; recomputing must not
         // undo that floor just because the learned weight is small.
         let final_score = if rescued {

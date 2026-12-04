@@ -26,7 +26,7 @@ most useful next commands, so you can orient without reading a manual.
 papr                        # home: unread/starred counts + recent unread + next steps
 papr feeds                  # subscriptions grouped by folder, with unread counts
 papr list --feed <id>       # articles in a feed (defaults to unread; --all for read too)
-papr list --starred         # smart views: --starred / --later / --tag <id> / --folder <id>
+papr list --starred         # smart views: --starred / --later / --tag <id> / --folder <id> / --topic <id>
 papr list --fields author,url   # add columns: author,url,snippet,type,feed_id,published
 papr read <id> [<id>...]    # plain-text body, truncated; pass several ids to batch
 papr read --feed <id> --unread --limit 5   # read a feed's latest unread in one call
@@ -64,6 +64,17 @@ papr stats
 papr ai status | papr ai usage [--days 30] [--json]   # AI routing, Ollama, budget & usage ledger
 papr triage status | papr triage run [--limit 40] [--retry-failed] | papr triage rescue <id>
 papr list --triage low      # review-only slice: all | pick | untriaged | low (never auto-marks read)
+```
+
+## Topics (syntopica swimlanes)
+
+```sh
+papr topics                                    # list topics with match counts
+papr topics create --name "<name>" --tags "ai,mcp"   # tag matching only; the app adds vectors
+papr topics health <topic_id> [--days 30]      # top tags, noise suspects, match breakdown
+papr topics timeline <topic_id> [--days 14]    # matched articles grouped by day + milestones
+papr topics pin <topic_id> <article_id> [--note "<text>"]   # pin an article as a milestone
+papr list --topic <id>                         # articles in a topic swimlane
 ```
 
 ## Sync

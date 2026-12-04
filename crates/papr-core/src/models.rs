@@ -426,6 +426,8 @@ pub enum ArticleQuery {
     Feed(i64),
     Folder(i64),
     Tag(i64),
+    /// One topic swimlane's matched articles (materialized in `topic_articles`).
+    Topic(i64),
     /// Every AI-merged digest, wherever it lives (the sidebar's "AI Dedup"
     /// view). Read/unread state comes from the rows themselves, so the list's
     /// unread filter and the read dots work unchanged.
@@ -878,4 +880,138 @@ pub struct TriageArticleInput {
     pub feed_title: String,
     pub title: String,
     pub snippet: String,
+}
+
+// ────────────────────── topic swimlanes (PR-04) ──────────────────────
+
+/// One progressive topic swimlane. `seed_tags` / `muted_tags` are normalized
+/// lowercase strings (`triage::normalize_tag`) so they compare equal to
+/// `article_ai_tags.tag_norm`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Topic {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub color: String,
+    pub seed_tags: Vec<String>,
+    pub muted_tags: Vec<String>,
+    pub threshold: f64,
+    pub pinned: bool,
+    pub position: i64,
+    pub article_count: i64,
+    pub unread_count: i64,
+    pub milestone_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Create / update payload for a topic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_topic_color")]
+    pub color: String,
+    #[serde(default)]
+    pub seed_tags: Vec<String>,
+    #[serde(default)]
+    pub muted_tags: Vec<String>,
+    #[serde(default = "default_topic_threshold")]
+    pub threshold: f64,
+    #[serde(default = "default_topic_pinned")]
+    pub pinned: bool,
+}
+
+fn default_topic_color() -> String {
+    "clay".into()
+}
+fn default_topic_threshold() -> f64 {
+    0.60
+}
+fn default_topic_pinned() -> bool {
+    true
+}
+
+/// One tag's contribution to a topic's recent matches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicHealthTag {
+    pub tag_norm: String,
+    pub tag_display: String,
+    pub hit_count: i64,
+    pub vector_only_count: i64,
+    pub avg_score: f64,
+    /// "seed" | "organic" | "suspect_noise"
+    pub role: String,
+}
+
+/// Top-15 tag health report for the "topic health check" dialog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicHealthReport {
+    pub topic_id: i64,
+    pub total_matches: i64,
+    pub tag_matches: i64,
+    pub vector_only_matches: i64,
+    pub milestone_count: i64,
+    pub has_vector_engine: bool,
+    pub top_tags: Vec<TopicHealthTag>,
+    pub muted_tags: Vec<String>,
+}
+
+/// A user-pinned timeline milestone. Never auto-inserted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicMilestone {
+    pub id: i64,
+    pub topic_id: i64,
+    pub article_id: i64,
+    pub note: String,
+    pub pinned_at: String,
+}
+
+/// One matched article in a topic timeline, with its match explanation and any
+/// pinned milestone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicTimelineItem {
+    pub article: ArticleSummary,
+    pub match_score: f64,
+    pub match_source: String,
+    pub matched_tag: Option<String>,
+    pub milestone: Option<TopicMilestone>,
+}
+
+/// A day bucket in a topic timeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicTimelineDay {
+    pub date: String,
+    pub items: Vec<TopicTimelineItem>,
+}
+
+/// Zero-write preview of how many recent articles a topic definition would
+/// match. `sample_titles` is `(article_id, title, feed_title)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicPreviewResult {
+    pub total_matches: usize,
+    pub tag_matches: usize,
+    pub vector_only_matches: usize,
+    pub has_vector_engine: bool,
+    pub sample_titles: Vec<(i64, String, String)>,
+}
+
+/// A topic an article belongs to, as shown as a chip in the reader.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicMatch {
+    pub topic_id: i64,
+    pub topic_name: String,
+    pub color: String,
+    pub match_score: f64,
+    pub match_source: String,
 }

@@ -130,11 +130,27 @@ export default function App() {
   // DOM, so it would occlude a dialog opened over the reader (issue #54). The
   // reader watches this flag and tears the view down while a modal is up.
   const setModalOpen = useUi((s) => s.setModalOpen);
+  const topicModalCount = useUi((s) => s.topicModalCount);
   useEffect(() => {
     setModalOpen(
-      cpOpen || settings.open || addFeed || explore || newFolder || !!editFeed,
+      cpOpen ||
+        settings.open ||
+        addFeed ||
+        explore ||
+        newFolder ||
+        !!editFeed ||
+        topicModalCount > 0,
     );
-  }, [cpOpen, settings.open, addFeed, explore, newFolder, editFeed, setModalOpen]);
+  }, [
+    cpOpen,
+    settings.open,
+    addFeed,
+    explore,
+    newFolder,
+    editFeed,
+    topicModalCount,
+    setModalOpen,
+  ]);
 
   // ── apply appearance to the document root ──
   useEffect(() => {

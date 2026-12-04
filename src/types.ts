@@ -474,7 +474,8 @@ export type ArticleQuery =
   | { kind: "aiDedup" }
   | { kind: "feed"; value: number }
   | { kind: "folder"; value: number }
-  | { kind: "tag"; value: number };
+  | { kind: "tag"; value: number }
+  | { kind: "topic"; value: number };
 
 export type AiEvent =
   | { type: "delta"; data: string }
@@ -490,6 +491,7 @@ export type AiContextRef =
   | { kind: "folder"; folderId: number; name: string }
   | { kind: "tag"; tagId: number; name: string }
   | { kind: "view"; query: ArticleQuery; label: string }
+  | { kind: "topic"; topicId: number; name: string }
   | { kind: "briefing"; briefingId: number; title: string; content: string };
 
 export interface AiToolTrace {
@@ -681,4 +683,102 @@ export interface EmbeddingIndexStatus {
   totalEligible: number;
   paused: boolean;
   lastError?: string | null;
+}
+
+// ────────────────────── topic swimlanes (PR-04) ──────────────────────
+
+export type TopicColor =
+  | "clay"
+  | "amber"
+  | "pine"
+  | "teal"
+  | "indigo"
+  | "violet"
+  | "rose"
+  | "slate";
+
+export interface Topic {
+  id: number;
+  name: string;
+  description: string;
+  color: TopicColor;
+  /** Normalized lowercase tag norms. */
+  seedTags: string[];
+  mutedTags: string[];
+  threshold: number;
+  pinned: boolean;
+  position: number;
+  articleCount: number;
+  unreadCount: number;
+  milestoneCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TopicInput {
+  name: string;
+  description: string;
+  color: TopicColor;
+  seedTags: string[];
+  mutedTags: string[];
+  threshold: number;
+  pinned: boolean;
+}
+
+export interface TopicHealthTag {
+  tagNorm: string;
+  tagDisplay: string;
+  hitCount: number;
+  vectorOnlyCount: number;
+  avgScore: number;
+  role: "seed" | "organic" | "suspect_noise";
+}
+
+export interface TopicHealthReport {
+  topicId: number;
+  totalMatches: number;
+  tagMatches: number;
+  vectorOnlyMatches: number;
+  milestoneCount: number;
+  hasVectorEngine: boolean;
+  topTags: TopicHealthTag[];
+  mutedTags: string[];
+}
+
+export interface TopicMilestone {
+  id: number;
+  topicId: number;
+  articleId: number;
+  note: string;
+  pinnedAt: string;
+}
+
+export interface TopicTimelineItem {
+  article: ArticleSummary;
+  matchScore: number;
+  matchSource: "tag" | "vector" | "both";
+  matchedTag: string | null;
+  milestone: TopicMilestone | null;
+}
+
+export interface TopicTimelineDay {
+  date: string;
+  items: TopicTimelineItem[];
+}
+
+export interface TopicPreviewResult {
+  totalMatches: number;
+  tagMatches: number;
+  vectorOnlyMatches: number;
+  hasVectorEngine: boolean;
+  sampleTitles: [number, string, string][];
+}
+
+/** A topic an article belongs to (reader chip). */
+export interface TopicMatch {
+  topicId: number;
+  topicName: string;
+  color: TopicColor;
+  matchScore: number;
+  matchSource: "tag" | "vector" | "both";
 }

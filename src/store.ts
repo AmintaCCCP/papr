@@ -175,6 +175,9 @@ export function timelineContextRef(
   if (query.kind === "tag") {
     return { kind: "tag", tagId: query.value, name: label };
   }
+  if (query.kind === "topic") {
+    return { kind: "topic", topicId: query.value, name: label };
+  }
   return { kind: "view", query, label };
 }
 
@@ -245,6 +248,14 @@ interface UiState {
    *  scored ids drive `applyIdOrder` in lib/currentList.ts; scores are
    *  session-only and never persisted. */
   importanceOrder: { key: string; ids: number[] } | null;
+  /** Topic middle pane mode: the regular virtual list or the day-grouped
+   *  timeline. Persisted so switching topics keeps the chosen mode. */
+  topicViewMode: "list" | "timeline";
+  /** Number of topic dialogs (editor / health) currently mounted. The reader
+   *  treats a non-zero count like `modalOpen` so the native original-page
+   *  webview cannot occlude them (issue #54). A counter, not a boolean: two
+   *  surfaces can own a dialog at once. */
+  topicModalCount: number;
   /** Whether the reader shows the reading view or the article's original
    *  page (native child webview). Lives here, not in the reader component,
    *  so the keyboard / command-palette AI-summary toggle can return to the
@@ -323,6 +334,7 @@ interface UiState {
   addAiContext: (ctx: AiContextRef) => void;
   removeAiContext: (index: number) => void;
   clearAiContexts: () => void;
+  setAiPendingPrompt: (p: AiPendingPrompt | null) => void;
   consumeAiPendingPrompt: () => AiPendingPrompt | null;
   askAiAboutSelection: (articleId: number, title: string, quote: string) => void;
   askAiAboutBriefing: (briefing: AiBriefing) => void;
@@ -336,6 +348,9 @@ interface UiState {
   setImportanceOrder: (order: { key: string; ids: number[] } | null) => void;
   setReaderView: (v: "reader" | "web") => void;
   setModalOpen: (v: boolean) => void;
+  setTopicViewMode: (v: "list" | "timeline") => void;
+  pushTopicModal: () => void;
+  popTopicModal: () => void;
   setMenuOpen: (v: boolean) => void;
   /** The latest AI budget state pushed over `ai:budget-status`, or null when
    *  there is nothing to report (under the warn threshold / no limit set). */
@@ -487,6 +502,8 @@ export const useUi = create<UiState>((set, get) => ({
   aiPendingPrompt: null,
   importanceOrder: null,
   readerView: "reader",
+  topicViewMode: localStorage.getItem("topicViewMode") === "timeline" ? "timeline" : "list",
+  topicModalCount: 0,
   modalOpen: false,
   menuOpen: false,
   pendingListRefresh: false,
@@ -691,6 +708,14 @@ export const useUi = create<UiState>((set, get) => ({
   setImportanceOrder: (importanceOrder) => set({ importanceOrder }),
   setReaderView: (readerView) => set({ readerView }),
   setModalOpen: (modalOpen) => set({ modalOpen }),
+  setAiPendingPrompt: (aiPendingPrompt) => set({ aiPendingPrompt }),
+  setTopicViewMode: (topicViewMode) => {
+    localStorage.setItem("topicViewMode", topicViewMode);
+    set({ topicViewMode });
+  },
+  pushTopicModal: () => set((s) => ({ topicModalCount: s.topicModalCount + 1 })),
+  popTopicModal: () =>
+    set((s) => ({ topicModalCount: Math.max(0, s.topicModalCount - 1) })),
   setMenuOpen: (menuOpen) => set({ menuOpen }),
   budgetBanner: null,
   budgetWarningDismissed: sessionStorage.getItem("budgetWarningDismissed") === "1",

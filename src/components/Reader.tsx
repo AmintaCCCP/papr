@@ -10,6 +10,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import * as api from "../api";
+import { isComposingKey } from "../lib/ime";
 import { LANGUAGES } from "../i18n";
 import { useUi } from "../store";
 import { usePlayer } from "../player";
@@ -310,6 +311,71 @@ export default function Reader({ onToast }: Props) {
     enabled: id != null,
   });
   const a: ArticleDetail | undefined = article.data;
+
+  const pinTopicMilestone = (topicId: number) => {
+    if (id == null) return;
+    const note = topicNote.trim();
+    void api
+      .topicPinMilestone(topicId, id, note)
+      .then(() => {
+        onToast(t("topics.milestoneSaved"));
+        setTopicPinId(null);
+        setTopicNote("");
+        void qc.invalidateQueries({ queryKey: ["article-topics", id] });
+        void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topics"] });
+      })
+      .catch(reportError);
+  };
+
+  const unpinTopicMilestone = (topicId: number) => {
+    if (id == null) return;
+    void api
+      .topicUnpinMilestone(topicId, id)
+      .then(() => {
+        onToast(t("topics.milestoneRemoved"));
+        void qc.invalidateQueries({ queryKey: ["article-topics", id] });
+        void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topics"] });
+      })
+      .catch(reportError);
+  };
+
+  const articleTopics = useQuery({
+    queryKey: ["article-topics", id],
+    queryFn: () => api.topicListForArticle(id as number),
+    enabled: id != null,
+  });
+  const [topicPinId, setTopicPinId] = useState<number | null>(null);
+  const [topicNote, setTopicNote] = useState("");
+
+  // `M` pins the open article as a milestone. In a topic view the current
+  // topic wins; otherwise the first matched topic is used.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isComposingKey(e)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.key.toLowerCase() !== "m") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) {
+        return;
+      }
+      const topics = articleTopics.data;
+      if (!topics || topics.length === 0) return;
+      e.preventDefault();
+      const preferred =
+        query.kind === "topic"
+          ? topics.find((tp) => tp.topicId === query.value)
+          : undefined;
+      setTopicPinId((preferred ?? topics[0]).topicId);
+      setTopicNote("");
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [articleTopics.data, query]);
 
   // Enabled integrations — the toolbar renders one button each. The raw
   // settings blob is shared with the settings dialog's query key, so an edit
@@ -1670,6 +1736,71 @@ export default function Reader({ onToast }: Props) {
           )}
 
           <TriageBadge triage={a.triage} variant="reader" onRescue={rescueFromTriage} />
+
+          {articleTopics.data && articleTopics.data.length > 0 && (
+            <div className="article-topics">
+              {articleTopics.data.map((tp) => (
+                <span key={tp.topicId} className="article-topic-chip-wrap">
+                  <button
+                    type="button"
+                    className="article-topic-chip"
+                    style={{ "--tag-c": tagColor(tp.color) } as React.CSSProperties}
+                    onClick={() =>
+                      useUi.getState().select({ kind: "topic", value: tp.topicId }, tp.topicName)
+                    }
+                  >
+                    <span className="tag-dot" />
+                    {tp.topicName}
+                  </button>
+                  <button
+                    type="button"
+                    className="article-topic-pin"
+                    title={t("topics.pinMilestone")}
+                    aria-label={t("topics.pinMilestone")}
+                    onClick={() => {
+                      setTopicPinId(tp.topicId);
+                      setTopicNote("");
+                    }}
+                  >
+                    📌
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+
+          {topicPinId != null && (
+            <div className="topic-pin-bar" role="group" aria-label={t("topics.pinMilestone")}>
+              <span>
+                {t("topics.pinMilestone")} ·{" "}
+                {articleTopics.data?.find((tp) => tp.topicId === topicPinId)?.topicName}
+              </span>
+              <input
+                autoFocus
+                value={topicNote}
+                maxLength={100}
+                placeholder={t("topics.milestoneNotePlaceholder")}
+                onChange={(e) => setTopicNote(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    pinTopicMilestone(topicPinId);
+                  }
+                  if (e.key === "Escape" && !e.nativeEvent.isComposing) setTopicPinId(null);
+                }}
+              />
+              <button type="button" onClick={() => pinTopicMilestone(topicPinId)}>
+                {t("common.save")}
+              </button>
+              <button
+                type="button"
+                onClick={() => unpinTopicMilestone(topicPinId)}
+              >
+                {t("topics.unpinMilestone")}
+              </button>
+            </div>
+          )}
 
           {a.tags.length > 0 && (
             <div className="article-tags">

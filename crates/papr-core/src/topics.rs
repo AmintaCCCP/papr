@@ -1,0 +1,1014 @@
+//! Syntopica-style progressive topic swimlanes.
+//!
+//! Matching is 100% local and deterministic: seed-tag intersection, a literal
+//! title fallback when an article carries no AI tags, and (when the PR-02
+//! embedding engine has vectors for the same model) a cosine similarity check.
+//! Nothing in this module calls a chat model — editing a topic, running the
+//! health check, or pinning a milestone costs zero tokens.
+
+use crate::db;
+use crate::embeddings::{self, EmbeddingManager, EmbeddingSettings};
+use crate::error::{AppError, AppResult};
+use crate::models::*;
+use crate::triage;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+
+/// Threshold bounds the UI slider / presets may use.
+pub const MIN_THRESHOLD: f64 = 0.45;
+pub const MAX_THRESHOLD: f64 = 0.80;
+pub const DEFAULT_THRESHOLD: f64 = 0.60;
+/// How far back a rematch scans. Bounds the cost on a very large library.
+pub const REMATCH_WINDOW_DAYS: i64 = 90;
+/// Recent window used by the zero-write preview.
+pub const PREVIEW_WINDOW_DAYS: i64 = 30;
+/// The score a tag / literal match contributes.
+const TAG_SCORE_ONE: f64 = 0.82;
+const TAG_SCORE_TWO: f64 = 1.00;
+const LITERAL_SCORE: f64 = 0.72;
+/// Both channels agreeing get a small, capped boost.
+const BOTH_BOOST: f64 = 0.12;
+/// Recent window the health check aggregates over by default.
+pub const HEALTH_WINDOW_DAYS: i64 = 30;
+
+/// A normalized topic input, ready to write.
+pub struct NormalizedTopic {
+    pub name: String,
+    pub description: String,
+    pub color: String,
+    pub seed_tags: Vec<String>,
+    pub muted_tags: Vec<String>,
+    pub threshold: f64,
+    pub pinned: bool,
+}
+
+/// Validate and normalize a topic definition. Seed and muted tags go through
+/// the same `normalize_tag` as `article_ai_tags.tag_norm` so equality holds.
+pub fn normalize_input(input: &TopicInput) -> AppResult<NormalizedTopic> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(AppError::code("emptyTopicName"));
+    }
+    if !input.threshold.is_finite() {
+        return Err(AppError::code("invalidTopicThreshold"));
+    }
+    let threshold = input.threshold.clamp(MIN_THRESHOLD, MAX_THRESHOLD);
+    let seeds = normalize_tag_list(&input.seed_tags)?;
+    let muted = normalize_tag_list(&input.muted_tags)?;
+    Ok(NormalizedTopic {
+        name: name.to_string(),
+        description: input.description.trim().to_string(),
+        color: normalize_color(&input.color),
+        seed_tags: seeds,
+        muted_tags: muted,
+        threshold,
+        pinned: input.pinned,
+    })
+}
+
+/// `terracotta` is a historical alias of the `clay` palette entry.
+fn normalize_color(raw: &str) -> String {
+    const PALETTE: &[&str] = &["clay", "amber", "pine", "teal", "indigo", "violet", "rose", "slate"];
+    let color = raw.trim().to_ascii_lowercase();
+    if color == "terracotta" {
+        return "clay".into();
+    }
+    if PALETTE.contains(&color.as_str()) {
+        color
+    } else {
+        "clay".into()
+    }
+}
+
+fn normalize_tag_list(raw: &[String]) -> AppResult<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tag in raw {
+        if tag.trim().is_empty() {
+            continue;
+        }
+        let Some((norm, _)) = triage::normalize_tag(tag) else {
+            return Err(AppError::code("emptyTag"));
+        };
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+/// Text the topic centroid is embedded from.
+pub fn build_topic_embed_text(name: &str, description: &str, seed_tags: &[String]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let name = name.trim();
+    if !name.is_empty() {
+        parts.push(name);
+    }
+    let description = description.trim();
+    if !description.is_empty() {
+        parts.push(description);
+    }
+    let seed_text = seed_tags.join(", ");
+    if !seed_text.is_empty() {
+        parts.push(&seed_text);
+    }
+    // Avoid a dangling `. ` between empty parts while keeping readable prose.
+    let joined = parts.join(". ");
+    if joined.is_empty() {
+        String::new()
+    } else {
+        format!("{joined}.")
+    }
+}
+
+/// Compute and normalize a topic centroid, if the embedding engine is ready.
+pub async fn compute_centroid(
+    manager: &EmbeddingManager,
+    settings: &EmbeddingSettings,
+    name: &str,
+    description: &str,
+    seed_tags: &[String],
+) -> Option<(Vec<u8>, String, i64)> {
+    let text = build_topic_embed_text(name, description, seed_tags);
+    if text.is_empty() {
+        return None;
+    }
+    let mut vec = manager.embed_query(settings, &text).await?;
+    embeddings::l2_normalize(&mut vec);
+    let blob = embeddings::encode_f32_le(&vec);
+    Some((blob, settings.model_id(), vec.len() as i64))
+}
+
+/// The hybrid score for one article against one topic.
+///
+/// Returns `(match_score, match_source, matched_tag)` or `None` when the
+/// article does not belong to the topic.
+pub fn score_article_for_topic(
+    article_tags: &HashSet<String>,
+    article_title_lower: &str,
+    article_vec: Option<&[f32]>,
+    topic_seeds: &HashSet<String>,
+    topic_muted: &HashSet<String>,
+    topic_vec: Option<&[f32]>,
+    threshold: f64,
+) -> Option<(f64, &'static str, Option<String>)> {
+    // 1. Hard mute wins even over a 0.95 vector similarity.
+    if article_tags.iter().any(|t| topic_muted.contains(t)) {
+        return None;
+    }
+    let threshold = if threshold.is_finite() {
+        threshold.clamp(MIN_THRESHOLD, MAX_THRESHOLD)
+    } else {
+        DEFAULT_THRESHOLD
+    };
+
+    // Deterministic order so the reported `matched_tag` never flip-flops.
+    let mut ordered_seeds: Vec<&String> = topic_seeds.iter().collect();
+    ordered_seeds.sort();
+
+    let matched_seed = ordered_seeds
+        .iter()
+        .find(|seed| article_tags.contains(**seed))
+        .map(|s| (*s).clone());
+
+    let literal_seed = if article_tags.is_empty() {
+        // Not triaged yet: degrade to a literal title match on seeds of at
+        // least two characters.
+        ordered_seeds
+            .iter()
+            .find(|seed| {
+                seed.chars().count() >= 2 && article_title_lower.contains(seed.as_str())
+            })
+            .map(|s| (*s).clone())
+    } else {
+        None
+    };
+    let tag_score = if article_tags.is_empty() {
+        if literal_seed.is_some() {
+            LITERAL_SCORE
+        } else {
+            0.0
+        }
+    } else {
+        let matches = ordered_seeds
+            .iter()
+            .filter(|seed| article_tags.contains(**seed))
+            .count();
+        match matches {
+            0 => 0.0,
+            1 => TAG_SCORE_ONE,
+            _ => TAG_SCORE_TWO,
+        }
+    };
+
+    let vector_score = match (topic_vec, article_vec) {
+        (Some(a), Some(b)) if a.len() == b.len() => {
+            f64::from(embeddings::dot_product(a, b)).max(0.0)
+        }
+        _ => 0.0,
+    };
+
+    let tag_hit = tag_score >= LITERAL_SCORE;
+    let vector_hit = vector_score >= threshold;
+    if !tag_hit && !vector_hit {
+        return None;
+    }
+
+    let base = tag_score.max(vector_score);
+    let boosted = if tag_hit && vector_hit {
+        base + BOTH_BOOST
+    } else {
+        base
+    };
+    let score = boosted.clamp(0.0, 1.0);
+    let matched = matched_seed.or(literal_seed);
+    let (source, matched_tag) = if tag_hit && vector_hit {
+        ("both", matched)
+    } else if tag_hit {
+        ("tag", matched)
+    } else {
+        ("vector", None)
+    };
+    Some((score, source, matched_tag))
+}
+
+struct TopicDef {
+    id: i64,
+    seeds: HashSet<String>,
+    muted: HashSet<String>,
+    threshold: f64,
+    pinned: bool,
+    centroid: Option<Vec<f32>>,
+    centroid_model: Option<String>,
+    centroid_dim: Option<i64>,
+}
+
+fn load_defs(conn: &Connection) -> AppResult<Vec<TopicDef>> {
+    let mut defs = Vec::new();
+    for topic in db::list_topics(conn)? {
+        let centroid = db::topic_centroid(conn, topic.id)?;
+        let (blob, model, dim) = match centroid {
+            Some((blob, model, dim)) => (Some(blob), model, dim),
+            None => (None, None, None),
+        };
+        let vec = blob
+            .as_ref()
+            .and_then(|b| embeddings::decode_f32_le(b))
+            .filter(|v| dim.map(|d| d as usize == v.len()).unwrap_or(true));
+        defs.push(TopicDef {
+            id: topic.id,
+            seeds: topic.seed_tags.into_iter().collect(),
+            muted: topic.muted_tags.into_iter().collect(),
+            threshold: topic.threshold,
+            pinned: topic.pinned,
+            centroid: vec,
+            centroid_model: model,
+            centroid_dim: dim,
+        });
+    }
+    Ok(defs)
+}
+
+/// Vector usable for this topic: only when the model and dimension match the
+/// topic's cached centroid — never mix engines.
+fn usable_vec<'a>(
+    def: &TopicDef,
+    article_vec: Option<&'a [f32]>,
+    article_model: Option<&str>,
+    article_dim: Option<i64>,
+) -> Option<&'a [f32]> {
+    match (def.centroid_model.as_deref(), def.centroid_dim, article_model, article_dim) {
+        (Some(tm), Some(td), Some(am), Some(ad)) if tm == am && td == ad => article_vec,
+        _ => None,
+    }
+}
+
+fn article_row(conn: &Connection, article_id: i64) -> AppResult<Option<(String, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT article_kind, title FROM articles WHERE id = ?1",
+            params![article_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?)
+}
+
+fn article_tags(conn: &Connection, article_id: i64) -> AppResult<HashSet<String>> {
+    Ok(db::article_ai_tags(conn, article_id)?
+        .into_iter()
+        .map(|(norm, _)| norm)
+        .collect())
+}
+
+/// Per-article vector lookup for one topic's model, cached across the call.
+struct ArticleVectors<'a> {
+    conn: &'a Connection,
+    cache: HashMap<i64, Option<(String, i64, Vec<f32>)>>,
+}
+
+impl<'a> ArticleVectors<'a> {
+    fn new(conn: &'a Connection) -> Self {
+        Self {
+            conn,
+            cache: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, article_id: i64, model: Option<&str>) -> Option<(&[f32], String, i64)> {
+        let model = model?;
+        let entry = self.cache.entry(article_id).or_insert_with(|| {
+            db::article_embedding_for_model(self.conn, article_id, model)
+                .ok()
+                .flatten()
+                .and_then(|(dim, blob)| {
+                    embeddings::decode_f32_le(&blob).map(|v| (model.to_string(), dim as i64, v))
+                })
+        });
+        entry
+            .as_ref()
+            .map(|(m, dim, v)| (v.as_slice(), m.clone(), *dim))
+    }
+}
+
+/// Re-score one article against every topic and update the cache. Returns the
+/// number of topics the article now belongs to.
+pub fn match_single_article_all_topics(conn: &Connection, article_id: i64) -> AppResult<usize> {
+    let Some((kind, title)) = article_row(conn, article_id)? else {
+        return Ok(0);
+    };
+    if kind != "standard" {
+        return Ok(0);
+    }
+    let tags = article_tags(conn, article_id)?;
+    match_with_tags(conn, article_id, &title, &tags)
+}
+
+fn match_with_tags(
+    conn: &Connection,
+    article_id: i64,
+    title: &str,
+    tags: &HashSet<String>,
+) -> AppResult<usize> {
+    let defs = load_defs(conn)?;
+    let mut vectors = ArticleVectors::new(conn);
+    let mut hits = 0usize;
+    for def in &defs {
+        let (vec, model, dim) = match vectors.get(article_id, def.centroid_model.as_deref()) {
+            Some((v, m, d)) => (Some(v), Some(m), Some(d)),
+            None => (None, None, None),
+        };
+        let usable = usable_vec(def, vec, model.as_deref(), dim);
+        let scored = score_article_for_topic(
+            tags,
+            &title.to_lowercase(),
+            usable,
+            &def.seeds,
+            &def.muted,
+            def.centroid.as_deref(),
+            def.threshold,
+        );
+        match scored {
+            Some((score, source, tag)) => {
+                db::upsert_topic_match(conn, def.id, article_id, score, source, tag.as_deref())?;
+                hits += 1;
+            }
+            None => db::delete_topic_match(conn, def.id, article_id)?,
+        }
+    }
+    Ok(hits)
+}
+
+/// The `+1.0` triage bonus for an article, judged against the tags the caller
+/// is about to write (so a new seed tag counts immediately).
+pub fn pinned_topic_bonus_for_tags(
+    conn: &Connection,
+    article_id: i64,
+    tags: &HashSet<String>,
+) -> f64 {
+    let Some((kind, title)) = article_row(conn, article_id).ok().flatten() else {
+        return 0.0;
+    };
+    if kind != "standard" {
+        return 0.0;
+    }
+    let Ok(defs) = load_defs(conn) else {
+        return 0.0;
+    };
+    let mut vectors = ArticleVectors::new(conn);
+    for def in defs.iter().filter(|d| d.pinned) {
+        let (vec, model, dim) = match vectors.get(article_id, def.centroid_model.as_deref()) {
+            Some((v, m, d)) => (Some(v), Some(m), Some(d)),
+            None => (None, None, None),
+        };
+        let usable = usable_vec(def, vec, model.as_deref(), dim);
+        if score_article_for_topic(
+            tags,
+            &title.to_lowercase(),
+            usable,
+            &def.seeds,
+            &def.muted,
+            def.centroid.as_deref(),
+            def.threshold,
+        )
+        .is_some()
+        {
+            return 1.0;
+        }
+    }
+    0.0
+}
+
+/// Zero-write preview of a topic definition: how many recent articles it would
+/// match, split by channel, plus three sample titles.
+pub fn preview_matches(
+    conn: &Connection,
+    input: &NormalizedTopic,
+    centroid: Option<(&[f32], &str, i64)>,
+) -> AppResult<TopicPreviewResult> {
+    let seeds: HashSet<String> = input.seed_tags.iter().cloned().collect();
+    let muted: HashSet<String> = input.muted_tags.iter().cloned().collect();
+    let candidates = db::topic_candidate_articles(conn, PREVIEW_WINDOW_DAYS)?;
+    let ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
+    let tag_map = db::article_tag_map(conn, &ids)?;
+    let stored = match centroid {
+        Some((_, model, _)) => db::load_all_embeddings_for_model(conn, model)?
+            .into_iter()
+            .collect::<HashMap<i64, Vec<f32>>>(),
+        None => HashMap::new(),
+    };
+    let topic_vec = centroid.map(|(v, _, _)| v);
+    let topic_dim = centroid.map(|(_, _, d)| d);
+    let empty = HashSet::new();
+    let mut result = TopicPreviewResult {
+        total_matches: 0,
+        tag_matches: 0,
+        vector_only_matches: 0,
+        has_vector_engine: centroid.is_some(),
+        sample_titles: Vec::new(),
+    };
+    // Keep the strongest few samples even though the candidate scan is not
+    // pre-sorted.
+    let mut samples: Vec<(f64, i64, String, String)> = Vec::new();
+    for (article_id, title) in &candidates {
+        let tags = tag_map.get(article_id).unwrap_or(&empty);
+        let article_vec = stored.get(article_id).map(|v| v.as_slice());
+        let usable = match (topic_dim, article_vec) {
+            (Some(d), Some(v)) if d as usize == v.len() => Some(v),
+            _ => None,
+        };
+        if let Some((score, source, _)) = score_article_for_topic(
+            tags,
+            &title.to_lowercase(),
+            usable,
+            &seeds,
+            &muted,
+            topic_vec,
+            input.threshold,
+        ) {
+            result.total_matches += 1;
+            if source == "vector" {
+                result.vector_only_matches += 1;
+            } else {
+                result.tag_matches += 1;
+            }
+            let feed_title: String = conn
+                .query_row(
+                    "SELECT f.title FROM articles a JOIN feeds f ON f.id = a.feed_id
+                     WHERE a.id = ?1",
+                    params![article_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            samples.push((score, *article_id, title.clone(), feed_title));
+        }
+    }
+    samples.sort_by(|a, b| b.0.total_cmp(&a.0));
+    result.sample_titles = samples
+        .into_iter()
+        .take(3)
+        .map(|(_, id, title, feed)| (id, title, feed))
+        .collect();
+    Ok(result)
+}
+
+/// Rebuild one topic's match cache over the recent window.
+pub fn rematch_topic(conn: &Connection, topic_id: i64, window_days: i64) -> AppResult<usize> {
+    let Some(topic) = db::get_topic(conn, topic_id)? else {
+        return Err(AppError::code("topicNotFound"));
+    };
+    let def = {
+        let centroid = db::topic_centroid(conn, topic_id)?;
+        let (model, dim) = centroid
+            .as_ref()
+            .map(|(_, m, d)| (m.clone(), *d))
+            .unwrap_or((None, None));
+        let vec = centroid
+            .as_ref()
+            .and_then(|(b, _, _)| embeddings::decode_f32_le(b))
+            .filter(|v| dim.map(|d| d as usize == v.len()).unwrap_or(true));
+        TopicDef {
+            id: topic.id,
+            seeds: topic.seed_tags.into_iter().collect(),
+            muted: topic.muted_tags.into_iter().collect(),
+            threshold: topic.threshold,
+            pinned: topic.pinned,
+            centroid: vec,
+            centroid_model: model,
+            centroid_dim: dim,
+        }
+    };
+    let candidates = db::topic_candidate_articles(conn, window_days)?;
+    let ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
+    let tag_map = db::article_tag_map(conn, &ids)?;
+    // Load this model's vectors once, then score in memory.
+    let stored = match def.centroid_model.as_deref() {
+        Some(model) => db::load_all_embeddings_for_model(conn, model)?
+            .into_iter()
+            .collect::<HashMap<i64, Vec<f32>>>(),
+        None => HashMap::new(),
+    };
+    let mut rows: Vec<(i64, f64, &'static str, Option<String>)> = Vec::new();
+    for (article_id, title) in candidates {
+        let empty = HashSet::new();
+        let tags = tag_map.get(&article_id).unwrap_or(&empty);
+        let article_vec = stored.get(&article_id).map(|v| v.as_slice());
+        let usable = if def.centroid_dim.map(|d| d as usize == article_vec.map(|v| v.len()).unwrap_or(0)).unwrap_or(false) {
+            article_vec
+        } else {
+            None
+        };
+        if let Some((score, source, tag)) = score_article_for_topic(
+            tags,
+            &title.to_lowercase(),
+            usable,
+            &def.seeds,
+            &def.muted,
+            def.centroid.as_deref(),
+            def.threshold,
+        ) {
+            rows.push((article_id, score, source, tag));
+        }
+    }
+    let count = rows.len();
+    db::replace_topic_matches(conn, topic_id, &rows)?;
+    Ok(count)
+}
+
+/// Rematch every topic. Returns the total number of matches written.
+pub fn rematch_all(conn: &Connection) -> AppResult<usize> {
+    let mut total = 0;
+    for topic in db::list_topics(conn)? {
+        total += rematch_topic(conn, topic.id, REMATCH_WINDOW_DAYS)?;
+    }
+    Ok(total)
+}
+
+/// Top-15 tag health report.
+pub fn compute_health(
+    conn: &Connection,
+    topic_id: i64,
+    window_days: i64,
+    has_vector_engine: bool,
+) -> AppResult<TopicHealthReport> {
+    let Some(topic) = db::get_topic(conn, topic_id)? else {
+        return Err(AppError::code("topicNotFound"));
+    };
+    let window = window_days.clamp(1, 3650);
+    let (total_matches, tag_matches, vector_only_matches, rows) =
+        db::topic_health_rows(conn, topic_id, window, 15)?;
+    let seeds: HashSet<&str> = topic.seed_tags.iter().map(|s| s.as_str()).collect();
+    let top_tags = rows
+        .into_iter()
+        .map(|(tag_norm, tag_display, hit_count, vector_only_count, avg_score)| {
+            let role = if seeds.contains(tag_norm.as_str()) {
+                "seed"
+            } else {
+                let vector_ratio = if hit_count > 0 {
+                    vector_only_count as f64 / hit_count as f64
+                } else {
+                    0.0
+                };
+                if vector_ratio >= 0.80 && avg_score < topic.threshold + 0.06 {
+                    "suspect_noise"
+                } else {
+                    "organic"
+                }
+            };
+            TopicHealthTag {
+                tag_norm,
+                tag_display,
+                hit_count,
+                vector_only_count,
+                avg_score,
+                role: role.to_string(),
+            }
+        })
+        .collect();
+    Ok(TopicHealthReport {
+        topic_id,
+        total_matches,
+        tag_matches,
+        vector_only_matches,
+        milestone_count: topic.milestone_count,
+        has_vector_engine,
+        top_tags,
+        muted_tags: topic.muted_tags,
+    })
+}
+
+/// Apply one tag rule from the health dialog, then rematch the topic.
+pub fn toggle_tag_rule(
+    conn: &Connection,
+    topic_id: i64,
+    tag: &str,
+    action: &str,
+) -> AppResult<()> {
+    let Some(topic) = db::get_topic(conn, topic_id)? else {
+        return Err(AppError::code("topicNotFound"));
+    };
+    let Some((norm, _)) = triage::normalize_tag(tag) else {
+        return Err(AppError::code("emptyTag"));
+    };
+    let mut seeds = topic.seed_tags.clone();
+    let mut muted = topic.muted_tags.clone();
+    let remove = |list: &mut Vec<String>, value: &str| list.retain(|t| t != value);
+    let add = |list: &mut Vec<String>, value: &str| {
+        if !list.iter().any(|t| t == value) {
+            list.push(value.to_string());
+        }
+    };
+    match action {
+        "promote_seed" => {
+            add(&mut seeds, &norm);
+            remove(&mut muted, &norm);
+        }
+        "remove_seed" => remove(&mut seeds, &norm),
+        "mute" => {
+            remove(&mut seeds, &norm);
+            add(&mut muted, &norm);
+        }
+        "unmute" => remove(&mut muted, &norm),
+        _ => return Err(AppError::other(format!("unknown tag action: {action}"))),
+    }
+    let input = TopicInput {
+        name: topic.name,
+        description: topic.description,
+        color: topic.color,
+        seed_tags: seeds,
+        muted_tags: muted,
+        threshold: topic.threshold,
+        pinned: topic.pinned,
+    };
+    let normalized = normalize_input(&input)?;
+    let write = db::TopicWrite {
+        name: &normalized.name,
+        description: &normalized.description,
+        color: &normalized.color,
+        seed_tags: &normalized.seed_tags,
+        muted_tags: &normalized.muted_tags,
+        threshold: normalized.threshold,
+        pinned: normalized.pinned,
+    };
+    db::update_topic(conn, topic_id, &write)?;
+    rematch_topic(conn, topic_id, REMATCH_WINDOW_DAYS)?;
+    Ok(())
+}
+
+/// Group a topic's recent matches by day, descending, attaching milestones.
+pub fn timeline(conn: &Connection, topic_id: i64, days: i64) -> AppResult<Vec<TopicTimelineDay>> {
+    let days = days.clamp(1, 3650);
+    let milestones: HashMap<i64, TopicMilestone> = db::topic_milestones(conn, topic_id)?
+        .into_iter()
+        .map(|m| (m.article_id, m))
+        .collect();
+    let mut out: Vec<TopicTimelineDay> = Vec::new();
+    for (article, score, source, tag, day) in db::topic_timeline_rows(conn, topic_id, days)? {
+        let milestone = milestones.get(&article.id).cloned();
+        let item = TopicTimelineItem {
+            article,
+            match_score: score,
+            match_source: source,
+            matched_tag: tag,
+            milestone,
+        };
+        match out.last_mut() {
+            Some(bucket) if bucket.date == day => bucket.items.push(item),
+            _ => out.push(TopicTimelineDay {
+                date: day,
+                items: vec![item],
+            }),
+        }
+    }
+    Ok(out)
+}
+
+/// Build the structured "summarize the last 14 days" prompt handed to the AI
+/// assistant. Deterministic and LLM-free — the chat model only runs when the
+/// user presses send.
+pub fn build_timeline_summary_prompt(
+    conn: &Connection,
+    topic_id: i64,
+    days: i64,
+) -> AppResult<String> {
+    let Some(topic) = db::get_topic(conn, topic_id)? else {
+        return Err(AppError::code("topicNotFound"));
+    };
+    let days = days.clamp(1, 3650);
+    let lang = db::get_setting(conn, "lang")?.unwrap_or_else(|| "en".into());
+    let rows = db::topic_summary_rows(conn, topic_id, days, 18)?;
+
+    let milestones = db::topic_milestones(conn, topic_id)?;
+    let mut milestone_lines = String::new();
+    for m in milestones.iter().take(12) {
+        let title: String = conn
+            .query_row(
+                "SELECT title FROM articles WHERE id = ?1",
+                params![m.article_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|_| m.article_id.to_string());
+        let note = if m.note.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", m.note)
+        };
+        milestone_lines.push_str(&format!(
+            "- [{}](papr://article/{}){} ({})\n",
+            title, m.article_id, note, m.pinned_at
+        ));
+    }
+    if milestone_lines.is_empty() {
+        milestone_lines.push_str("- (none pinned)\n");
+    }
+
+    let mut article_lines = String::new();
+    for (id, title, day, snippet, score) in &rows {
+        article_lines.push_str(&format!(
+            "- [{}](papr://article/{}) ({day}, score {:.2}): {}\n",
+            title, id, score, snippet
+        ));
+    }
+    if article_lines.is_empty() {
+        article_lines.push_str("- (no matched articles in this window)\n");
+    }
+
+    let (intro, sections) = match lang.as_str() {
+        "zh" => (
+            "你是我长期关注的「{name}」主题研究助手。下面是我近 {days} 天的阅读材料与关键线索，请做一次双周复盘。".to_string(),
+            "请严格输出三段：\n1. 这段时间的演进脉络（按时间顺序，指出转折与加速点）；\n2. 核心共识与主要分歧（区分证据强度）；\n3. 下一阶段值得追踪的信号（3–5 条，可执行）。\n每条结论都必须带引用，格式为 [标题](papr://article/<id>)，不要编造未出现在材料里的链接。".to_string(),
+        ),
+        "ja" => (
+            "あなたは私が継続的に追っている「{name}」というテーマのリサーチ補助です。以下は直近 {days} 日間の読書メモと重要な手がかりです。隔週の振り返りを作成してください。".to_string(),
+            "必ず3つのセクションで出力してください：\n1. この期間の進展の流れ（時系列で転換点と加速点を示す）\n2. 中核となる合意と主な対立点（根拠の強さを区別する）\n3. 次の段階で追跡すべきシグナル（実行可能な3〜5項目）\nすべての結論には [タイトル](papr://article/<id>) 形式の引用を付けてください。資料にないリンクを捏造しないでください。".to_string(),
+        ),
+        _ => (
+            "You are my research assistant for the topic \"{name}\", which I have been tracking. Below are my reading materials and pinned clues from the last {days} days; write a two-week review.".to_string(),
+            "Return exactly three sections:\n1. How the topic evolved over this period (chronological, naming turning points and accelerations);\n2. Core consensus and main disagreements (distinguish evidence strength);\n3. Signals worth tracking next (3–5 actionable items).\nCite every conclusion as [Title](papr://article/<id>) and never invent links absent from the material.".to_string(),
+        ),
+    };
+
+    let intro = intro
+        .replace("{name}", &topic.name)
+        .replace("{days}", &days.to_string());
+
+    Ok(format!(
+        "{intro}\n\n## Pinned milestones\n{milestone_lines}\n## Matched articles\n{article_lines}\n## Instructions\n{sections}\n",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn() -> Connection {
+        db::test_conn()
+    }
+
+    fn seed_article(conn: &Connection, id_hint: &str, title: &str, days_ago: i64) -> i64 {
+        conn.execute(
+            "INSERT INTO feeds(feed_url,title,source_type) VALUES(?1,'Feed','rss')",
+            params![format!("https://example.com/{id_hint}")],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO articles(feed_id,guid,title,body_text,published_at,article_kind)
+             VALUES(?1,?2,?3,'body text',
+                    strftime('%Y-%m-%dT%H:%M:%SZ','now','-' || ?4 || ' days'),'standard')",
+            params![feed_id, id_hint, title, days_ago],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn set_tags(conn: &Connection, id: i64, tags: &[&str]) {
+        for tag in tags {
+            conn.execute(
+                "INSERT OR REPLACE INTO article_ai_tags(article_id,tag_norm,tag_display)
+                 VALUES(?1,?2,?2)",
+                params![id, tag],
+            )
+            .unwrap();
+        }
+    }
+
+    fn new_topic(conn: &Connection, seeds: &[&str], threshold: f64) -> i64 {
+        let input = TopicInput {
+            name: "AI Agents".into(),
+            description: "agentic systems".into(),
+            color: "clay".into(),
+            seed_tags: seeds.iter().map(|s| s.to_string()).collect(),
+            muted_tags: vec![],
+            threshold,
+            pinned: true,
+        };
+        let n = normalize_input(&input).unwrap();
+        db::create_topic(
+            conn,
+            &db::TopicWrite {
+                name: &n.name,
+                description: &n.description,
+                color: &n.color,
+                seed_tags: &n.seed_tags,
+                muted_tags: &n.muted_tags,
+                threshold: n.threshold,
+                pinned: n.pinned,
+            },
+        )
+        .unwrap()
+    }
+
+    fn set_vec(conn: &Connection, id: i64, model: &str, vec: &[f32]) {
+        // `upsert_article_embedding` is content-hash guarded, so the synthetic
+        // test row is written directly.
+        conn.execute(
+            "INSERT OR REPLACE INTO article_embeddings(article_id,model_id,dim,content_hash,vector)
+             VALUES(?1,?2,?3,'h',?4)",
+            params![id, model, vec.len() as i64, embeddings::encode_f32_le(vec)],
+        )
+        .unwrap();
+    }
+
+    fn approx(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-6, "{a} != {b}");
+    }
+
+    #[test]
+    fn muted_tag_overrides_high_vector_similarity() {
+        let mut tags = HashSet::new();
+        tags.insert("spam".to_string());
+        let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
+        let muted: HashSet<String> = ["spam"].iter().map(|s| s.to_string()).collect();
+        let topic_vec = [1.0f32, 0.0, 0.0];
+        let article_vec = [0.95f32, 0.0, 0.0];
+        assert!(score_article_for_topic(
+            &tags, "spam post", Some(&article_vec), &seeds, &muted, Some(&topic_vec), 0.60
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn cross_language_vector_recall_without_tag_overlap() {
+        let tags = HashSet::new();
+        let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
+        let muted = HashSet::new();
+        let topic_vec = [1.0f32, 0.0];
+        let article_vec = [0.74f32, (1.0f64 - 0.74f64.powi(2)).sqrt() as f32];
+        let (score, source, tag) = score_article_for_topic(
+            &tags, "标题不同", Some(&article_vec), &seeds, &muted, Some(&topic_vec), 0.60,
+        )
+        .expect("vector recall");
+        approx(score, 0.74);
+        assert_eq!(source, "vector");
+        assert!(tag.is_none());
+    }
+
+    #[test]
+    fn both_match_boosts_and_clamps() {
+        let mut tags = HashSet::new();
+        tags.insert("ai".to_string());
+        let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
+        let muted = HashSet::new();
+        let topic_vec = [1.0f32, 0.0];
+        let article_vec = [1.0f32, 0.0];
+        let (score, source, tag) = score_article_for_topic(
+            &tags, "ai", Some(&article_vec), &seeds, &muted, Some(&topic_vec), 0.60,
+        )
+        .unwrap();
+        approx(score, 1.0);
+        assert_eq!(source, "both");
+        assert_eq!(tag.as_deref(), Some("ai"));
+    }
+
+    #[test]
+    fn literal_fallback_without_embeddings() {
+        let tags = HashSet::new();
+        let seeds: HashSet<String> = ["rust"].iter().map(|s| s.to_string()).collect();
+        let muted = HashSet::new();
+        let (score, source, _) = score_article_for_topic(
+            &tags, "why rust is great", None, &seeds, &muted, None, 0.60,
+        )
+        .unwrap();
+        approx(score, LITERAL_SCORE);
+        assert_eq!(source, "tag");
+    }
+
+    #[test]
+    fn health_identifies_top_tags_and_mute_removes_matches() {
+        let conn = conn();
+        let a1 = seed_article(&conn, "a1", "AI agents", 2);
+        let a2 = seed_article(&conn, "a2", "More agents", 1);
+        set_tags(&conn, a1, &["ai", "noise"]);
+        set_tags(&conn, a2, &["ai", "noise"]);
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap();
+        let report = compute_health(&conn, topic, HEALTH_WINDOW_DAYS, false).unwrap();
+        assert_eq!(report.total_matches, 2);
+        assert_eq!(report.top_tags[0].tag_norm, "ai");
+        assert_eq!(report.top_tags[0].role, "seed");
+        toggle_tag_rule(&conn, topic, "noise", "mute").unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM topic_articles WHERE topic_id=?1",
+                params![topic],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "muting a tag removes the matching articles");
+    }
+
+    #[test]
+    fn timeline_groups_by_day_and_attaches_milestones() {
+        let conn = conn();
+        let a1 = seed_article(&conn, "t1", "AI one", 1);
+        let a2 = seed_article(&conn, "t2", "AI two", 1);
+        set_tags(&conn, a1, &["ai"]);
+        set_tags(&conn, a2, &["ai"]);
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap();
+        db::upsert_topic_milestone(&conn, topic, a1, "first").unwrap();
+        let days = timeline(&conn, topic, 3650).unwrap();
+        let day = days.first().expect("day");
+        assert_eq!(day.items.len(), 2);
+        assert!(day.items.iter().any(|i| i.milestone.is_some()));
+        // A one-day window still includes the pinned milestone.
+        db::upsert_topic_milestone(&conn, topic, a1, "updated").unwrap();
+        let days = timeline(&conn, topic, 3650).unwrap();
+        let item = days[0]
+            .items
+            .iter()
+            .find(|i| i.article.id == a1)
+            .unwrap();
+        assert_eq!(item.milestone.as_ref().unwrap().note, "updated");
+    }
+
+    #[test]
+    fn delete_cascades_without_touching_articles() {
+        let conn = conn();
+        let a = seed_article(&conn, "d1", "AI", 1);
+        set_tags(&conn, a, &["ai"]);
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap();
+        db::upsert_topic_milestone(&conn, topic, a, "").unwrap();
+        db::delete_topic(&conn, topic).unwrap();
+        let matches: i64 = conn
+            .query_row("SELECT COUNT(*) FROM topic_articles", [], |r| r.get(0))
+            .unwrap();
+        let milestones: i64 = conn
+            .query_row("SELECT COUNT(*) FROM topic_milestones", [], |r| r.get(0))
+            .unwrap();
+        let articles: i64 = conn
+            .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((matches, milestones, articles), (0, 0, 1));
+    }
+
+    #[test]
+    fn triage_bonus_only_for_pinned_topics() {
+        let conn = conn();
+        let a = seed_article(&conn, "b1", "AI", 1);
+        set_tags(&conn, a, &["ai"]);
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap();
+        let tags: HashSet<String> = ["ai".to_string()].into_iter().collect();
+        approx(pinned_topic_bonus_for_tags(&conn, a, &tags), 1.0);
+        conn.execute("UPDATE topics SET pinned=0 WHERE id=?1", params![topic])
+            .unwrap();
+        approx(pinned_topic_bonus_for_tags(&conn, a, &tags), 0.0);
+    }
+
+    #[test]
+    fn set_vec_helper_compiles() {
+        let conn = conn();
+        let a = seed_article(&conn, "v1", "AI", 1);
+        set_vec(&conn, a, "m", &[1.0, 0.0]);
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM article_embeddings WHERE article_id=?1",
+                params![a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+}

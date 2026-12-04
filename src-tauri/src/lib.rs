@@ -6,7 +6,7 @@
 // `papr-core` (shared with the agent CLI). Re-export them under their original
 // crate paths so the rest of the app keeps referring to `crate::db`,
 // `crate::ingestion`, etc. unchanged.
-pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, models, opml, sanitize, search, sync, triage};
+pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, models, opml, sanitize, search, sync, topics, triage};
 
 mod backing;
 mod commands;
@@ -378,6 +378,20 @@ pub fn run() {
             commands::refresh_tray,
             commands::set_native_backing,
             commands::take_pending_deep_link,
+            commands::list_topics,
+            commands::create_topic,
+            commands::update_topic,
+            commands::delete_topic,
+            commands::reorder_topics,
+            commands::topic_rematch_all,
+            commands::topic_preview_matches,
+            commands::topic_get_health,
+            commands::topic_toggle_tag_rule,
+            commands::topic_list_timeline,
+            commands::topic_list_for_article,
+            commands::topic_pin_milestone,
+            commands::topic_unpin_milestone,
+            commands::topic_build_timeline_prompt,
             commands::list_tags,
             commands::create_tag,
             commands::rename_tag,

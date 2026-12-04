@@ -777,6 +777,7 @@ fn build_article_query(kind: Option<&str>, value: Option<i64>) -> ArticleQuery {
         "feed" => ArticleQuery::Feed(value.unwrap_or(0)),
         "folder" => ArticleQuery::Folder(value.unwrap_or(0)),
         "tag" => ArticleQuery::Tag(value.unwrap_or(0)),
+        "topic" => ArticleQuery::Topic(value.unwrap_or(0)),
         "aiDedup" => ArticleQuery::AiDedup,
         _ => ArticleQuery::Unread,
     }
@@ -834,6 +835,7 @@ fn dedup_scope_kind(query: &ArticleQuery) -> (&'static str, Option<i64>) {
         ArticleQuery::Feed(id) => ("feed", Some(*id)),
         ArticleQuery::Folder(id) => ("folder", Some(*id)),
         ArticleQuery::Tag(id) => ("tag", Some(*id)),
+        ArticleQuery::Topic(id) => ("topic", Some(*id)),
         ArticleQuery::Starred => ("starred", None),
         ArticleQuery::ReadLater => ("readLater", None),
         ArticleQuery::AiDedup => ("aiDedup", None),

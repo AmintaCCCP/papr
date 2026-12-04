@@ -22,6 +22,7 @@ use crate::sanitize;
 use crate::scheduler;
 use crate::state::AppState;
 use crate::translate;
+use papr_core::topics;
 use papr_core::triage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -3357,6 +3358,10 @@ pub enum AiContextRef {
         query: ArticleQuery,
         label: String,
     },
+    Topic {
+        topic_id: i64,
+        name: String,
+    },
     Briefing {
         briefing_id: i64,
         title: String,
@@ -3709,6 +3714,19 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
             }
             AiContextRef::View { query, label } => {
                 out.push_str(&format!("\n### Current Timeline View: \"{}\"\n", label));
+                if let ArticleQuery::Topic(id) = query {
+                    // The topic's match cache is the timeline — list its top
+                    // recent matches rather than the whole library.
+                    if let Ok(rows) = db::topic_summary_rows(conn, *id, 14, 10) {
+                        for (aid, title, day, snippet, _) in rows {
+                            out.push_str(&format!(
+                                "- [id={}] ({}) {}: {}\n",
+                                aid, day, title, truncate(&snippet, 120)
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 if matches!(query, ArticleQuery::AiDedup) {
                     // AI-merged digests live in hidden virtual feeds, so the
                     // recent-articles tool (which lists real feeds) would miss
@@ -3735,9 +3753,9 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     ArticleQuery::Unread => (None, None, None, true, false, false),
                     ArticleQuery::Starred => (None, None, None, false, true, false),
                     ArticleQuery::ReadLater => (None, None, None, false, false, true),
-                    ArticleQuery::All | ArticleQuery::AiDedup => {
-                        (None, None, None, false, false, false)
-                    }
+                    ArticleQuery::All
+                    | ArticleQuery::AiDedup
+                    | ArticleQuery::Topic(_) => (None, None, None, false, false, false),
                 };
                 if let Ok(hits) = db::tool_list_recent_articles(
                     conn, fid, foid, tid, unread, starred, read_later, None, 10,
@@ -3749,6 +3767,20 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                             h.feed_title,
                             h.title,
                             truncate(&h.snippet, 120)
+                        ));
+                    }
+                }
+            }
+            AiContextRef::Topic { topic_id, name } => {
+                out.push_str(&format!("\n### Attached Topic Swimlane: \"{}\" (topic_id={})\n", name, topic_id));
+                if let Ok(rows) = db::topic_summary_rows(conn, *topic_id, 14, 10) {
+                    for (aid, title, day, snippet, _) in rows {
+                        out.push_str(&format!(
+                            "- [id={}] ({}) {}: {}\n",
+                            aid,
+                            day,
+                            title,
+                            truncate(&snippet, 120)
                         ));
                     }
                 }
@@ -4515,9 +4547,10 @@ pub async fn ai_dedup_articles(
             ArticleQuery::Folder(id) => ("folder", Some(*id)),
             ArticleQuery::Tag(id) => ("tag", Some(*id)),
             // Refused above; unreachable.
-            ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup => {
-                ("starred", None)
-            }
+            ArticleQuery::Starred
+            | ArticleQuery::ReadLater
+            | ArticleQuery::AiDedup
+            | ArticleQuery::Topic(_) => ("starred", None),
         };
         {
             let conn = state.db.lock().await;
@@ -5403,6 +5436,272 @@ pub async fn refresh_tray(app: AppHandle) -> AppResult<()> {
 #[tauri::command]
 pub async fn take_pending_deep_link(state: State<'_, AppState>) -> AppResult<Option<String>> {
     Ok(state.take_pending_deep_link())
+}
+
+// ─────────────────────────── topic swimlanes (PR-04) ───────────────────────────
+
+fn emit_topics_changed(app: &AppHandle) {
+    let _ = app.emit("topics-updated", ());
+    let _ = app.emit("triage-updated", "manual");
+}
+
+/// Embed the topic definition into its centroid vector. Runs outside any DB
+/// lock (inference can be slow); `None` when the engine is off or fails.
+async fn compute_centroid_for(
+    state: &AppState,
+    topic: &topics::NormalizedTopic,
+) -> Option<(Vec<u8>, String, i64)> {
+    let settings = {
+        let conn = state.read().await;
+        EmbeddingSettings::from_conn(&conn)
+    };
+    if settings.engine == "disabled" {
+        return None;
+    }
+    topics::compute_centroid(
+        &state.embeddings,
+        &settings,
+        &topic.name,
+        &topic.description,
+        &topic.seed_tags,
+    )
+    .await
+}
+
+fn topic_write<'a>(topic: &'a topics::NormalizedTopic) -> db::TopicWrite<'a> {
+    db::TopicWrite {
+        name: &topic.name,
+        description: &topic.description,
+        color: &topic.color,
+        seed_tags: &topic.seed_tags,
+        muted_tags: &topic.muted_tags,
+        threshold: topic.threshold,
+        pinned: topic.pinned,
+    }
+}
+
+#[tauri::command]
+pub async fn list_topics(state: State<'_, AppState>) -> AppResult<Vec<Topic>> {
+    let conn = state.read().await;
+    db::list_topics(&conn)
+}
+
+#[tauri::command]
+pub async fn create_topic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: TopicInput,
+) -> AppResult<Topic> {
+    let normalized = topics::normalize_input(&input)?;
+    let centroid = compute_centroid_for(state.inner(), &normalized).await;
+    let topic = {
+        let conn = state.db.lock().await;
+        let id = db::create_topic(&conn, &topic_write(&normalized))?;
+        if let Some((blob, model, dim)) = centroid.as_ref() {
+            db::set_topic_centroid(&conn, id, Some(blob), Some(model), Some(*dim))?;
+        }
+        topics::rematch_topic(&conn, id, topics::REMATCH_WINDOW_DAYS)?;
+        triage::recompute_unread_triage_scores(&conn)?;
+        db::get_topic(&conn, id)?.ok_or_else(|| AppError::code("topicNotFound"))?
+    };
+    emit_topics_changed(&app);
+    Ok(topic)
+}
+
+#[tauri::command]
+pub async fn update_topic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+    input: TopicInput,
+) -> AppResult<Topic> {
+    let normalized = topics::normalize_input(&input)?;
+    let centroid = compute_centroid_for(state.inner(), &normalized).await;
+    let topic = {
+        let conn = state.db.lock().await;
+        db::update_topic(&conn, id, &topic_write(&normalized))?;
+        // A ready engine refreshes the centroid; a disabled engine clears it so
+        // a stale vector from another model is never scored. An enabled engine
+        // that failed transiently keeps the previous centroid.
+        if let Some((blob, model, dim)) = centroid.as_ref() {
+            db::set_topic_centroid(&conn, id, Some(blob), Some(model), Some(*dim))?;
+        } else {
+            let settings = EmbeddingSettings::from_conn(&conn);
+            if settings.engine == "disabled" {
+                db::set_topic_centroid(&conn, id, None, None, None)?;
+            }
+        }
+        topics::rematch_topic(&conn, id, topics::REMATCH_WINDOW_DAYS)?;
+        triage::recompute_unread_triage_scores(&conn)?;
+        db::get_topic(&conn, id)?.ok_or_else(|| AppError::code("topicNotFound"))?
+    };
+    emit_topics_changed(&app);
+    Ok(topic)
+}
+
+#[tauri::command]
+pub async fn delete_topic(app: AppHandle, state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    {
+        let conn = state.db.lock().await;
+        db::delete_topic(&conn, id)?;
+        triage::recompute_unread_triage_scores(&conn)?;
+    }
+    emit_topics_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn reorder_topics(state: State<'_, AppState>, ids: Vec<i64>) -> AppResult<()> {
+    let conn = state.db.lock().await;
+    db::reorder_topics(&conn, &ids)
+}
+
+#[tauri::command]
+pub async fn topic_rematch_all(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
+    let count = {
+        let conn = state.db.lock().await;
+        let count = topics::rematch_all(&conn)?;
+        triage::recompute_unread_triage_scores(&conn)?;
+        count
+    };
+    emit_topics_changed(&app);
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn topic_preview_matches(
+    state: State<'_, AppState>,
+    input: TopicInput,
+) -> AppResult<TopicPreviewResult> {
+    let normalized = topics::normalize_input(&input)?;
+    let centroid = compute_centroid_for(state.inner(), &normalized).await;
+    let centroid = centroid.and_then(|(blob, model, dim)| {
+        crate::embeddings::decode_f32_le(&blob).map(|vec| (vec, model, dim))
+    });
+    let conn = state.read().await;
+    topics::preview_matches(
+        &conn,
+        &normalized,
+        centroid
+            .as_ref()
+            .map(|(vec, model, dim)| (vec.as_slice(), model.as_str(), *dim)),
+    )
+}
+
+#[tauri::command]
+pub async fn topic_get_health(
+    state: State<'_, AppState>,
+    topic_id: i64,
+    window_days: Option<i64>,
+) -> AppResult<TopicHealthReport> {
+    let conn = state.read().await;
+    let has_engine = EmbeddingSettings::from_conn(&conn).engine != "disabled";
+    topics::compute_health(
+        &conn,
+        topic_id,
+        window_days.unwrap_or(topics::HEALTH_WINDOW_DAYS),
+        has_engine,
+    )
+}
+
+#[tauri::command]
+pub async fn topic_toggle_tag_rule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    topic_id: i64,
+    tag: String,
+    action: String,
+) -> AppResult<TopicHealthReport> {
+    let topic = {
+        let conn = state.db.lock().await;
+        topics::toggle_tag_rule(&conn, topic_id, &tag, &action)?;
+        db::get_topic(&conn, topic_id)?.ok_or_else(|| AppError::code("topicNotFound"))?
+    };
+    // Seed edits change the centroid text, too: recompute it outside the lock
+    // and rematch once more so vector recall follows the new definition.
+    let normalized = topics::NormalizedTopic {
+        name: topic.name.clone(),
+        description: topic.description.clone(),
+        color: topic.color.clone(),
+        seed_tags: topic.seed_tags.clone(),
+        muted_tags: topic.muted_tags.clone(),
+        threshold: topic.threshold,
+        pinned: topic.pinned,
+    };
+    if let Some((blob, model, dim)) = compute_centroid_for(state.inner(), &normalized).await {
+        let conn = state.db.lock().await;
+        db::set_topic_centroid(&conn, topic_id, Some(&blob), Some(&model), Some(dim))?;
+        topics::rematch_topic(&conn, topic_id, topics::REMATCH_WINDOW_DAYS)?;
+        triage::recompute_unread_triage_scores(&conn)?;
+    }
+    let report = {
+        let conn = state.read().await;
+        let has_engine = EmbeddingSettings::from_conn(&conn).engine != "disabled";
+        topics::compute_health(&conn, topic_id, topics::HEALTH_WINDOW_DAYS, has_engine)?
+    };
+    emit_topics_changed(&app);
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn topic_list_timeline(
+    state: State<'_, AppState>,
+    topic_id: i64,
+    days: i64,
+) -> AppResult<Vec<TopicTimelineDay>> {
+    let conn = state.read().await;
+    topics::timeline(&conn, topic_id, days)
+}
+
+#[tauri::command]
+pub async fn topic_list_for_article(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<Vec<TopicMatch>> {
+    let conn = state.read().await;
+    db::topics_for_article(&conn, article_id)
+}
+
+#[tauri::command]
+pub async fn topic_pin_milestone(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    topic_id: i64,
+    article_id: i64,
+    note: String,
+) -> AppResult<TopicMilestone> {
+    let note: String = note.trim().chars().take(100).collect();
+    let milestone = {
+        let conn = state.db.lock().await;
+        db::upsert_topic_milestone(&conn, topic_id, article_id, &note)?
+    };
+    let _ = app.emit("topics-updated", ());
+    Ok(milestone)
+}
+
+#[tauri::command]
+pub async fn topic_unpin_milestone(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    topic_id: i64,
+    article_id: i64,
+) -> AppResult<()> {
+    {
+        let conn = state.db.lock().await;
+        db::delete_topic_milestone(&conn, topic_id, article_id)?;
+    }
+    let _ = app.emit("topics-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn topic_build_timeline_prompt(
+    state: State<'_, AppState>,
+    topic_id: i64,
+    days: i64,
+) -> AppResult<String> {
+    let conn = state.read().await;
+    topics::build_timeline_summary_prompt(&conn, topic_id, days)
 }
 
 // ─────────────────────────── tags ───────────────────────────

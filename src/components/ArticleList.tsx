@@ -22,7 +22,10 @@ import { isMac, modCombo } from "../lib/platform";
 import { reportError, toast, useToasts } from "../toast";
 import { clampToViewport } from "../lib/viewport";
 import { isComposingKey } from "../lib/ime";
-import type { ArticleSummary, Feed, TriageFilter } from "../types";
+import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
+import TopicTimelineView from "./TopicTimelineView";
+import TopicEditorDialog from "./TopicEditorDialog";
+import TopicHealthDialog from "./TopicHealthDialog";
 import Icon from "./Icon";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import TriageBadge from "./TriageBadge";
@@ -57,6 +60,27 @@ export default function ArticleList({ onToast }: Props) {
   const showCardThumbs = useUi((s) => s.prefs.showCardThumbs);
   const triageFilter = useUi((s) => s.triageFilter);
   const setTriageFilter = useUi((s) => s.setTriageFilter);
+  const topicViewMode = useUi((s) => s.topicViewMode);
+  const setTopicViewMode = useUi((s) => s.setTopicViewMode);
+  const topicsQuery = useQuery({ queryKey: ["topics"], queryFn: api.listTopics });
+  const [topicHealthId, setTopicHealthId] = useState<number | null>(null);
+  const [topicEditId, setTopicEditId] = useState<number | null>(null);
+  const [topicDays, setTopicDays] = useState<14 | 30>(14);
+  const topicId = query.kind === "topic" ? query.value : null;
+  const currentTopic: Topic | undefined =
+    topicId != null ? topicsQuery.data?.find((tp) => tp.id === topicId) : undefined;
+  const timelineMode = topicId != null && topicViewMode === "timeline";
+
+  // A topic edit / rematch changes this list's membership; refetch the rows
+  // and the article chips without disturbing unrelated caches.
+  useEffect(() => {
+    const refresh = () => {
+      void qc.invalidateQueries({ queryKey: ["articles"] });
+      void qc.invalidateQueries({ queryKey: ["article-topics"] });
+    };
+    window.addEventListener("topics-updated", refresh);
+    return () => window.removeEventListener("topics-updated", refresh);
+  }, [qc]);
   const selectedId = useUi((s) => s.selectedArticleId);
   const openArticle = useUi((s) => s.openArticle);
   // A non-empty citation back stack means the reader is parked on an article
@@ -299,6 +323,18 @@ export default function ArticleList({ onToast }: Props) {
         setTriageFilter(map[e.code]);
         return;
       }
+      if (
+        !e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        e.code === "KeyT" &&
+        query.kind === "topic"
+      ) {
+        e.preventDefault();
+        setTopicViewMode(topicViewMode === "list" ? "timeline" : "list");
+        return;
+      }
       if (!e.altKey && !e.metaKey && !e.ctrlKey && e.shiftKey && e.code === "KeyR") {
         if (items.find((a) => a.id === selectedId)?.triage?.status !== "low") return;
         e.preventDefault();
@@ -318,7 +354,18 @@ export default function ArticleList({ onToast }: Props) {
       window.removeEventListener("papr:triage-rescue", rescueSelectedLow);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, selectedId, triageProtected, setTriageFilter, qc, t, triageRun.running]);
+  }, [
+    items,
+    selectedId,
+    triageProtected,
+    setTriageFilter,
+    qc,
+    t,
+    triageRun.running,
+    query,
+    topicViewMode,
+    setTopicViewMode,
+  ]);
 
   // The palette can toggle the drawer from any view. When the drawer is not
   // rendered at all (protected view or a triage pill), TriageDrawer has no
@@ -830,7 +877,8 @@ export default function ArticleList({ onToast }: Props) {
           <span className="list-title-text">
             {query.kind === "feed" ||
             query.kind === "folder" ||
-            query.kind === "tag"
+            query.kind === "tag" ||
+            query.kind === "topic"
               ? queryLabel
               : t(`smart.${query.kind}`)}
           </span>
@@ -868,6 +916,50 @@ export default function ArticleList({ onToast }: Props) {
                 {t("articleList.translateAutoShort")}
               </button>
             </span>
+            {topicId != null && (
+              <span className="topic-list-actions">
+                <span
+                  className="topic-view-toggle"
+                  role="group"
+                  aria-label={t("topics.viewList")}
+                >
+                  <button
+                    type="button"
+                    className={`triage-pill ${topicViewMode === "list" ? "on" : ""}`}
+                    aria-pressed={topicViewMode === "list"}
+                    onClick={() => setTopicViewMode("list")}
+                  >
+                    {t("topics.viewList")}
+                  </button>
+                  <button
+                    type="button"
+                    className={`triage-pill ${topicViewMode === "timeline" ? "on" : ""}`}
+                    aria-pressed={topicViewMode === "timeline"}
+                    onClick={() => setTopicViewMode("timeline")}
+                  >
+                    {t("topics.viewTimeline")}
+                  </button>
+                </span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={t("topics.healthBtn")}
+                  aria-label={t("topics.healthBtn")}
+                  onClick={() => setTopicHealthId(topicId)}
+                >
+                  🩺
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={t("topics.editBtn")}
+                  aria-label={t("topics.editBtn")}
+                  onClick={() => setTopicEditId(topicId)}
+                >
+                  ⚙
+                </button>
+              </span>
+            )}
             {canDedup && (
               <button
                 className={`list-dedup-btn ${dedupRunning ? "running" : ""}`}
@@ -876,7 +968,10 @@ export default function ArticleList({ onToast }: Props) {
                 title={t("dedup.buttonTooltip")}
                 onClick={() => {
                   const scopeTitle =
-                    query.kind === "feed" || query.kind === "folder" || query.kind === "tag"
+                    query.kind === "feed" ||
+                    query.kind === "folder" ||
+                    query.kind === "tag" ||
+                    query.kind === "topic"
                       ? queryLabel
                       : t(`smart.${query.kind}`);
                   void dedupStart(query, scopeTitle, () => {
@@ -1116,7 +1211,20 @@ export default function ArticleList({ onToast }: Props) {
         )}
       </div>
 
-      <div className="list-scroll" ref={scrollRef}>
+      {timelineMode && topicId != null && (
+        <TopicTimelineView
+          topicId={topicId}
+          topicName={currentTopic?.name ?? queryLabel}
+          days={topicDays}
+          onDaysChange={setTopicDays}
+          onOpenArticle={(id) => openArticle(id)}
+        />
+      )}
+      <div
+        className="list-scroll"
+        ref={scrollRef}
+        style={timelineMode ? { display: "none" } : undefined}
+      >
         {browse.isLoading && (
           <div>
             {Array.from({ length: 7 }).map((_, i) => (
@@ -1153,14 +1261,29 @@ export default function ArticleList({ onToast }: Props) {
               <Icon name="check" size={22} />
             </div>
             <div>
-              {!triageProtected && triageFilter === "low"
-                ? t("triage.emptyLow")
-                : !triageProtected && triageFilter === "pick"
-                  ? t("triage.emptyPick")
-                  : !triageProtected && triageFilter === "untriaged"
-                    ? t("triage.emptyUntriaged")
-                    : t("articleList.emptyState")}
+              {topicId != null
+                ? t("topics.emptyArticles")
+                : !triageProtected && triageFilter === "low"
+                  ? t("triage.emptyLow")
+                  : !triageProtected && triageFilter === "pick"
+                    ? t("triage.emptyPick")
+                    : !triageProtected && triageFilter === "untriaged"
+                      ? t("triage.emptyUntriaged")
+                      : t("articleList.emptyState")}
             </div>
+            {topicId != null && (
+              <div className="topic-empty-actions">
+                <button
+                  type="button"
+                  onClick={() => setTopicHealthId(topicId)}
+                >
+                  🩺 {t("topics.emptyTryHealth")}
+                </button>
+                <button type="button" onClick={() => startTriage()}>
+                  ⚡ {t("topics.emptyRunTriage")}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1343,6 +1466,25 @@ export default function ArticleList({ onToast }: Props) {
         />
       )}
 
+      {topicHealthId != null && (
+        <TopicHealthDialog
+          topicId={topicHealthId}
+          topicName={
+            topicsQuery.data?.find((tp) => tp.id === topicHealthId)?.name ?? queryLabel
+          }
+          onClose={() => setTopicHealthId(null)}
+        />
+      )}
+      {topicEditId != null && (
+        <TopicEditorDialog
+          topic={topicsQuery.data?.find((tp) => tp.id === topicEditId) ?? null}
+          onSaved={() => {
+            void qc.invalidateQueries({ queryKey: ["topics"] });
+            void qc.invalidateQueries({ queryKey: ["articles"] });
+          }}
+          onClose={() => setTopicEditId(null)}
+        />
+      )}
     </div>
   );
 }
