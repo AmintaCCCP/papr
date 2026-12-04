@@ -748,14 +748,15 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
     let (unread, starred, later, _ai_dedup) = db::smart_counts(&conn).map_err(db_err)?;
     let feeds = db::list_feeds(&conn).map_err(db_err)?;
 
-    // Most recent unread first; fall back to recent reads when the inbox is clear.
-    let recent =
+    // Most recent unread first. Low-score rows are folded into the review
+    // drawer, so an empty list does not mean the inbox is clear.
+    let visible_unread =
         db::list_articles_with_triage(&conn, &ArticleQuery::All, true, None, false, 10, 0, TriageFilter::All).map_err(db_err)?;
-    let inbox_clear = recent.is_empty();
+    let inbox_clear = unread == 0;
     let recent = if inbox_clear {
         db::list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
     } else {
-        recent
+        visible_unread
     };
 
     let mut d = Doc::new();
@@ -777,6 +778,13 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
     // agent how to see the rest instead of leaving the count ambiguous.
     if !inbox_clear && unread > recent.len() as i64 {
         help.push(format!("Run `papr list` to see all {unread} unread"));
+    }
+    if !inbox_clear && recent.is_empty() {
+        help.push(
+            "All unread articles are in the low-score review drawer; \
+             run `papr list --triage low` to review them"
+                .into(),
+        );
     }
     help.extend([
         "Run `papr read <id>` to read an article's full text".into(),
@@ -860,19 +868,42 @@ fn cmd_list(path: &Path, args: ListArgs) -> Result<String, AxiError> {
         "low" => TriageFilter::Low,
         _ => TriageFilter::All,
     };
-    let rows = db::list_articles_with_triage(
-        &conn,
-        &query,
-        unread_only,
-        None,
-        false,
-        limit,
-        offset,
-        triage_filter,
-    )
-    .map_err(db_err)?;
-    let total = db::count_articles_with_triage(&conn, &query, unread_only, triage_filter)
+    let has_triage = table_exists(&conn, "article_triage");
+    if !has_triage && triage_filter != TriageFilter::All {
+        // A pre-triage (v28) database has no article_triage table. Keep plain
+        // `papr list` working, but say why a slice cannot be served rather
+        // than surfacing a raw "no such table" error.
+        return Err(AxiError::runtime_help(
+            "this database has not been migrated for AI triage (no article_triage table)",
+            vec![
+                "Launch the Papr desktop app once to run migrations, then retry".into(),
+                "Or drop `--triage` / use `--triage all` to list without a slice".into(),
+            ],
+        ));
+    }
+    let (rows, total) = if has_triage {
+        let rows = db::list_articles_with_triage(
+            &conn,
+            &query,
+            unread_only,
+            None,
+            false,
+            limit,
+            offset,
+            triage_filter,
+        )
         .map_err(db_err)?;
+        let total = db::count_articles_with_triage(&conn, &query, unread_only, triage_filter)
+            .map_err(db_err)?;
+        (rows, total)
+    } else {
+        // Pre-triage schema: list without the triage join, using the plain
+        // unfiltered count (there is no low drawer to fold).
+        let rows = db::list_articles(&conn, &query, unread_only, None, false, limit, offset)
+            .map_err(db_err)?;
+        let total = count_articles(&conn, &query, unread_only).map_err(db_err)?;
+        (rows, total)
+    };
 
     let shown = rows.len();
     let mut d = Doc::new();
@@ -924,7 +955,9 @@ fn cmd_read(path: &Path, args: ReadArgs) -> Result<String, AxiError> {
         } else {
             ArticleQuery::Tag(args.tag.unwrap())
         };
-        db::list_articles_with_triage(
+        // Use the non-folding entry: `--feed`/`--limit` must return the truly
+        // latest articles, even when their triage status is `low`.
+        db::list_articles(
             &conn,
             &query,
             args.unread,
@@ -932,7 +965,6 @@ fn cmd_read(path: &Path, args: ReadArgs) -> Result<String, AxiError> {
             false,
             clamp_limit(args.limit),
             0,
-            TriageFilter::All,
         )
         .map_err(db_err)?
         .into_iter()
@@ -2285,7 +2317,9 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             let conn = open_rw(path)?;
             let (high_th, _) = triage::triage_thresholds(&conn);
             let tags = db::rescue_article_triage(&conn, id, high_th).map_err(db_err)?;
-            triage::recompute_unread_triage_scores(&conn).map_err(db_err)?;
+            if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
+                eprintln!("warning: triage recompute after rescue failed: {e}");
+            }
             let mut d = Doc::new();
             d.set("rescued", id);
             d.set("tags", serde_json::Value::Array(tags.into_iter().map(Value::String).collect()));
@@ -2294,14 +2328,27 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
         TriageCmd::Run { limit, retry_failed } => {
             let conn = open_rw(path)?;
             let cfg = triage_ai_config(&conn)?;
-            let budget_limit = db::setting_parsed::<f64>(&conn, "ai_budget_monthly_usd", 0.0);
-            let used = db::current_month_cloud_usd(&conn).unwrap_or(0.0);
-            if !cfg.is_local() && budget_limit > 0.0 && used >= budget_limit {
-                return Err(AxiError::usage(
-                    "monthly AI budget reached; raise it in settings or use a local model",
-                    vec!["Run `papr settings set ai_budget_monthly_usd <usd>`".into()],
-                ));
-            }
+            // A failed ledger read must abort the budget decision, never count
+            // as zero spend (which would let a capped run overspend freely).
+            let check_budget = |conn: &Connection| -> Result<(), AxiError> {
+                if cfg.is_local() {
+                    return Ok(());
+                }
+                let budget_limit =
+                    db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
+                if budget_limit <= 0.0 {
+                    return Ok(());
+                }
+                let used = db::current_month_cloud_usd(conn).map_err(db_err)?;
+                if used >= budget_limit {
+                    return Err(AxiError::usage(
+                        "monthly AI budget reached; raise it in settings or use a local model",
+                        vec!["Run `papr settings set ai_budget_monthly_usd <usd>`".into()],
+                    ));
+                }
+                Ok(())
+            };
+            check_budget(&conn)?;
             let limit = limit.clamp(1, triage::MAX_TRIAGE_LIMIT);
             let items = db::pending_triage_articles(
                 &conn,
@@ -2314,7 +2361,6 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             if items.is_empty() {
                 return ok_line("no pending articles to triage".into());
             }
-            let (high_th, low_th) = triage::triage_thresholds(&conn);
             let client = http_client()?;
             let model = cfg.model().to_string();
             let mut done = 0usize;
@@ -2322,6 +2368,9 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             let mut low = 0usize;
             let mut failed = 0usize;
             for batch in items.chunks(triage::TRIAGE_BATCH_SIZE) {
+                // Re-check before every batch: earlier batches in this run may
+                // have spent enough to cross the monthly cap.
+                check_budget(&conn)?;
                 let (system, user) = triage::build_triage_messages(batch);
                 let started = std::time::Instant::now();
                 let (text, usage) = ai::complete_chat_usage(
@@ -2359,6 +2408,9 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                 let expected: std::collections::HashSet<i64> =
                     batch.iter().map(|a| a.id).collect();
                 let parsed = triage::parse_triage_llm_json(&text, &expected);
+                // Read thresholds at commit time: the user may have changed
+                // them while this batch was in flight.
+                let (high_th, low_th) = triage::triage_thresholds(&conn);
                 let stats = triage::apply_triage_results(
                     &conn, batch, &parsed, &model, high_th, low_th,
                 )
