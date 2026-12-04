@@ -2356,6 +2356,50 @@ pub fn list_articles_with_triage(
     )
 }
 
+/// The triage WHERE predicate for a filter pill. `None` when there is no
+/// triage filter or the view is saved/merged (those ignore the pill entirely).
+/// `TriageFilter::All` folds `low` rows into the visible review drawer rather
+/// than listing them inline, which is why the count must mirror it exactly.
+fn triage_condition(
+    query: &ArticleQuery,
+    triage_filter: Option<TriageFilter>,
+) -> Option<&'static str> {
+    if matches!(
+        query,
+        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
+    ) {
+        return None;
+    }
+    match triage_filter? {
+        TriageFilter::All => Some("(t.status IS NULL OR t.status != 'low')"),
+        TriageFilter::Pick => Some("t.status IN ('high', 'rescued')"),
+        TriageFilter::Untriaged => Some("(t.status IS NULL OR t.status = 'failed')"),
+        TriageFilter::Low => Some("t.status = 'low'"),
+    }
+}
+
+/// Count the rows [`list_articles_with_triage`] would page through for the same
+/// scope. Mirrors its triage predicate so a slice's total is not the whole view.
+pub fn count_articles_with_triage(
+    conn: &Connection,
+    query: &ArticleQuery,
+    unread_only: bool,
+    triage_filter: TriageFilter,
+) -> AppResult<i64> {
+    let (mut where_clauses, binds) = article_filter(query, unread_only);
+    if let Some(cond) = triage_condition(query, Some(triage_filter)) {
+        where_clauses.push(cond.into());
+    }
+    let sql = format!(
+        "SELECT COUNT(*) FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE {}",
+        where_clauses.join(" AND ")
+    );
+    Ok(conn.query_row(&sql, params_from_iter(binds.iter()), |r| r.get(0))?)
+}
+
 fn list_articles_impl(
     conn: &Connection,
     query: &ArticleQuery,
@@ -2372,26 +2416,8 @@ fn list_articles_impl(
     // explicitly kept these articles, so hiding them would defeat the point.
     // A leftover pill filter must not hide them either, so every filter is
     // ignored for these views.
-    let protected_view = matches!(
-        query,
-        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
-    );
-    if !protected_view {
-        match triage_filter {
-            None | Some(TriageFilter::All) => {
-                // `All` folds low rows into the bottom review drawer.
-                if triage_filter.is_some() {
-                    where_clauses.push("(t.status IS NULL OR t.status != 'low')".into());
-                }
-            }
-            Some(TriageFilter::Pick) => {
-                where_clauses.push("t.status IN ('high', 'rescued')".into())
-            }
-            Some(TriageFilter::Untriaged) => {
-                where_clauses.push("(t.status IS NULL OR t.status = 'failed')".into())
-            }
-            Some(TriageFilter::Low) => where_clauses.push("t.status = 'low'".into()),
-        }
+    if let Some(cond) = triage_condition(query, triage_filter) {
+        where_clauses.push(cond.into());
     }
 
     let searching = search.map(|s| !s.trim().is_empty()).unwrap_or(false);

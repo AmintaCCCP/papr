@@ -871,7 +871,8 @@ fn cmd_list(path: &Path, args: ListArgs) -> Result<String, AxiError> {
         triage_filter,
     )
     .map_err(db_err)?;
-    let total = count_articles(&conn, &query, unread_only).map_err(db_err)?;
+    let total = db::count_articles_with_triage(&conn, &query, unread_only, triage_filter)
+        .map_err(db_err)?;
 
     let shown = rows.len();
     let mut d = Doc::new();
@@ -2788,6 +2789,9 @@ fn replay_filters(args: &ListArgs) -> String {
     }
     if args.all {
         parts.push("--all".into());
+    }
+    if args.triage != "all" {
+        parts.push(format!("--triage {}", args.triage));
     }
     parts.join(" ")
 }
