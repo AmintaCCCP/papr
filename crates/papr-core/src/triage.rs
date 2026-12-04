@@ -332,14 +332,10 @@ pub fn apply_triage_results(
     let signals = db::interest_signal_map(conn)?;
     let mut stats = TriageBatchStats::default();
     for article in expected {
-        let Some(item) = parsed.get(&article.id) else {
-            db::mark_article_triage_failed(conn, article.id, "triageParseFailed")?;
-            stats.failed += 1;
-            continue;
-        };
         // The article may have been deleted (or its rowid reused) while the
-        // model request was in flight. Only write when the row is still the
-        // same article the prompt was built from.
+        // model request was in flight. Check this before any write, including
+        // the `failed` marker: a dangling FK insert would abort the batch, and
+        // a reused rowid would label the new article failed.
         let still_same: Option<i64> = conn
             .query_row(
                 "SELECT title = ?2 FROM articles WHERE id = ?1",
@@ -351,6 +347,11 @@ pub fn apply_triage_results(
             stats.failed += 1;
             continue;
         }
+        let Some(item) = parsed.get(&article.id) else {
+            db::mark_article_triage_failed(conn, article.id, "triageParseFailed")?;
+            stats.failed += 1;
+            continue;
+        };
         // The input row carries no feed id, so resolve it from the article.
         let feed_bonus = db::feed_star_bonus_for_article(conn, article.id).unwrap_or(0.0);
         let (interest_delta, final_score) =
@@ -554,6 +555,25 @@ mod tests {
         let (high, low) = triage_thresholds(&conn);
         assert_eq!(high, DEFAULT_HIGH_THRESHOLD);
         assert!(low <= high - 1.0);
+    }
+
+    #[test]
+    fn triage_recompute_and_threshold_save_share_one_outer_transaction() {
+        let conn = test_conn();
+        // The settings command writes the threshold and recomputes in the same
+        // tx. The recompute's SAVEPOINT must not try a nested BEGIN.
+        let tx = conn.unchecked_transaction().unwrap();
+        db::set_setting(&tx, "triage_high_threshold", "8.0").unwrap();
+        recompute_unread_triage_scores(&tx).unwrap();
+        tx.commit().unwrap();
+        let (high, _) = triage_thresholds(&conn);
+        assert_eq!(high, 8.0);
+        assert_eq!(
+            db::get_setting(&conn, "triage_high_threshold")
+                .unwrap()
+                .as_deref(),
+            Some("8.0")
+        );
     }
 
     #[test]

@@ -2254,25 +2254,8 @@ pub fn article_index(
     let (mut where_clauses, mut binds) = article_filter(query, unread_only);
     // Must mirror `list_articles_impl` exactly, or paging lands on a different
     // row than the visible window (e.g. folded `low` rows inflate the index).
-    let protected_view = matches!(
-        query,
-        ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup
-    );
-    if !protected_view {
-        match triage_filter {
-            Some(TriageFilter::Pick) => {
-                where_clauses.push("t.status IN ('high', 'rescued')".into())
-            }
-            Some(TriageFilter::Untriaged) => {
-                where_clauses.push("(t.status IS NULL OR t.status = 'failed')".into())
-            }
-            Some(TriageFilter::Low) => where_clauses.push("t.status = 'low'".into()),
-            Some(TriageFilter::All) | None => {
-                if triage_filter.is_some() {
-                    where_clauses.push("(t.status IS NULL OR t.status != 'low')".into());
-                }
-            }
-        }
+    if let Some(cond) = triage_condition(query, triage_filter) {
+        where_clauses.push(cond.into());
     }
     let sql = format!(
         "SELECT pos FROM (
@@ -6120,24 +6103,36 @@ pub fn triaged_unread_rows(
     Ok(out)
 }
 
-/// Apply a whole recompute in one transaction, so a partially-written profile
-/// can never leave the list half-reclassified. Rows are
+/// Apply a whole recompute atomically. Rows are
 /// `(article_id, interest_delta, final_score, status)`.
+///
+/// Uses a SAVEPOINT rather than `BEGIN`, so it composes inside a caller's
+/// transaction (the settings command writes the threshold and recomputes in one
+/// tx); a plain `unchecked_transaction()` there would fail with a nested BEGIN.
 pub fn update_triage_scores_batch(
     conn: &Connection,
     rows: &[(i64, f64, f64, String)],
 ) -> AppResult<usize> {
-    let tx = conn.unchecked_transaction()?;
-    for (article_id, interest_delta, final_score, status) in rows {
-        tx.execute(
-            "UPDATE article_triage
-             SET interest_delta = ?2, final_score = ?3, status = ?4,
-                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-             WHERE article_id = ?1",
-            params![article_id, interest_delta, final_score, status],
-        )?;
+    conn.execute_batch("SAVEPOINT triage_rescore")?;
+    let result = (|| -> AppResult<()> {
+        for (article_id, interest_delta, final_score, status) in rows {
+            conn.execute(
+                "UPDATE article_triage
+                 SET interest_delta = ?2, final_score = ?3, status = ?4,
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                 WHERE article_id = ?1",
+                params![article_id, interest_delta, final_score, status],
+            )?;
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => conn.execute_batch("RELEASE triage_rescore")?,
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO triage_rescore; RELEASE triage_rescore");
+            return Err(e);
+        }
     }
-    tx.commit()?;
     Ok(rows.len())
 }
 
