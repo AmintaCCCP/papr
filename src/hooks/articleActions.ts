@@ -60,6 +60,9 @@ export function useArticleActions(onError?: (msg: string) => void) {
     qc.invalidateQueries({ queryKey: ["articles"], refetchType: "none" });
     qc.invalidateQueries({ queryKey: ["search"], refetchType: "none" });
     qc.invalidateQueries({ queryKey: ["cp-search"], refetchType: "none" });
+    // Topic lanes carry their own unread counts; a single read changes them
+    // too, and the backend sends no topic event for a plain mark-read.
+    qc.invalidateQueries({ queryKey: ["topics"] });
   };
 
   // The query keys an article-state change can affect. A bare
@@ -72,6 +75,7 @@ export function useArticleActions(onError?: (msg: string) => void) {
       ["feeds"],
       ["folders"],
       ["tags"],
+      ["topics"],
       ["articles"],
       ["article"],
       ["search"],

@@ -5,6 +5,7 @@ import { useUi } from "../store";
 import { reportError } from "../toast";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { TAG_PALETTE } from "../lib/tagColors";
 import type { Topic, TopicColor, TopicInput, TopicPreviewResult } from "../types";
@@ -67,6 +68,18 @@ export default function TopicEditorDialog({
     if (!topic) inputRef.current?.focus();
   }, [topic]);
 
+  // Escape closes the dialog wherever focus sits inside it; an IME candidate
+  // cancel (isComposingKey) must not.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
+
   const input = useMemo<TopicInput>(
     () => ({
       name,
@@ -86,6 +99,9 @@ export default function TopicEditorDialog({
     const trimmed = name.trim();
     if (!trimmed) {
       setPreview(null);
+      // The debounced request (if any) is cancelled below; nothing else will
+      // clear the flag, and the spinner would run forever on an empty name.
+      setPreviewLoading(false);
       return;
     }
     let cancelled = false;

@@ -70,6 +70,8 @@ export default function ArticleList({ onToast }: Props) {
   const currentTopic: Topic | undefined =
     topicId != null ? topicsQuery.data?.find((tp) => tp.id === topicId) : undefined;
   const timelineMode = topicId != null && topicViewMode === "timeline";
+  const editTopic =
+    topicEditId != null ? topicsQuery.data?.find((tp) => tp.id === topicEditId) : undefined;
 
   // A topic edit / rematch changes this list's membership; refetch the rows
   // and the article chips without disturbing unrelated caches.
@@ -954,6 +956,7 @@ export default function ArticleList({ onToast }: Props) {
                   className="icon-btn"
                   title={t("topics.editBtn")}
                   aria-label={t("topics.editBtn")}
+                  disabled={!currentTopic}
                   onClick={() => setTopicEditId(topicId)}
                 >
                   ⚙
@@ -990,22 +993,28 @@ export default function ArticleList({ onToast }: Props) {
           </span>
         </h1>
         <div className="list-meta">
-          <button
-            className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
-            onClick={toggleSort}
-            title={t("articleList.sort")}
-          >
-            <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
-            {sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")}
-          </button>
-          <button
-            className={`list-meta-btn ${unreadOnly ? "on" : ""}`}
-            onClick={toggleUnreadOnly}
-            title={t("articleList.hideRead")}
-          >
-            <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
-            {unreadOnly ? t("articleList.unreadOnly") : t("smart.all")}
-          </button>
+          {/* The timeline has its own day-window query and ignores the browse
+              filters, so offering sort/unread there would silently not apply. */}
+          {!timelineMode && (
+            <>
+              <button
+                className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
+                onClick={toggleSort}
+                title={t("articleList.sort")}
+              >
+                <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
+                {sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")}
+              </button>
+              <button
+                className={`list-meta-btn ${unreadOnly ? "on" : ""}`}
+                onClick={toggleUnreadOnly}
+                title={t("articleList.hideRead")}
+              >
+                <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
+                {unreadOnly ? t("articleList.unreadOnly") : t("smart.all")}
+              </button>
+            </>
+          )}
           <div style={{ flex: 1 }} />
           {!triageProtected && (
             <button
@@ -1029,7 +1038,7 @@ export default function ArticleList({ onToast }: Props) {
           </button>
         </div>
 
-        {!triageProtected && (
+        {!triageProtected && !timelineMode && (
           <div className="triage-filter-bar" role="group" aria-label={t("triage.runBtn")}>
             {(
               [
@@ -1213,6 +1222,7 @@ export default function ArticleList({ onToast }: Props) {
 
       {timelineMode && topicId != null && (
         <TopicTimelineView
+          key={topicId}
           topicId={topicId}
           topicName={currentTopic?.name ?? queryLabel}
           days={topicDays}
@@ -1475,12 +1485,15 @@ export default function ArticleList({ onToast }: Props) {
           onClose={() => setTopicHealthId(null)}
         />
       )}
-      {topicEditId != null && (
+      {/* Mount only once the target topic has loaded: mounting with `null` would
+          turn "edit" into "create" and never re-initialise the blank fields. */}
+      {editTopic && (
         <TopicEditorDialog
-          topic={topicsQuery.data?.find((tp) => tp.id === topicEditId) ?? null}
+          topic={editTopic}
           onSaved={() => {
             void qc.invalidateQueries({ queryKey: ["topics"] });
             void qc.invalidateQueries({ queryKey: ["articles"] });
+            void qc.invalidateQueries({ queryKey: ["topic-timeline", editTopic.id] });
           }}
           onClose={() => setTopicEditId(null)}
         />

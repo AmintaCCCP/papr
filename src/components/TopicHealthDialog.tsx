@@ -6,7 +6,8 @@ import { reportError } from "../toast";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useUi } from "../store";
-import type { Topic, TopicHealthReport } from "../types";
+import { isComposingKey } from "../lib/ime";
+import type { TopicHealthReport } from "../types";
 
 interface Props {
   topicId: number;
@@ -42,10 +43,32 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
     queryFn: () => api.topicGetHealth(topicId, 30),
   });
 
-  const threshold = thresholdDraft ?? null;
+  // The health report doesn't carry the topic's own definition; subscribe to
+  // the (shared, cached) topic list so the slider follows the saved threshold
+  // and never commits a default before the row has loaded.
+  const topicsQuery = useQuery({ queryKey: ["topics"], queryFn: api.listTopics });
+  const topic = topicsQuery.data?.find((x) => x.id === topicId);
+  const savedThreshold = topic?.threshold ?? null;
 
-  const refreshAll = () => {
-    void qc.invalidateQueries({ queryKey: ["topics"] });
+  const threshold = thresholdDraft ?? savedThreshold;
+  // A tag rule changing seed/muted tags must land (and the topic row refresh)
+  // before a threshold write reuses those lists.
+  const thresholdReady = savedThreshold != null && busyTag == null;
+
+  // Escape closes the dialog wherever focus sits inside it; an IME candidate
+  // cancel (isComposingKey) must not.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
+
+  const refreshAll = async () => {
+    await qc.invalidateQueries({ queryKey: ["topics"] });
     void qc.invalidateQueries({ queryKey: ["articles"] });
     void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
     void qc.invalidateQueries({ queryKey: ["triage-counts"] });
@@ -64,7 +87,9 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
             ? t("topics.promotedToast", { tag })
             : null,
       );
-      refreshAll();
+      // Await the refetch: `busyTag` stays set until the topic row reflects the
+      // new seed/muted lists, so a slider release cannot write stale ones.
+      await refreshAll();
     } catch (e) {
       reportError(e);
     } finally {
@@ -73,23 +98,19 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
   };
 
   const commitThreshold = async (value: number) => {
+    if (busyTag || !topic) return;
     setThresholdDraft(value);
     try {
-      // Reuse the topic row's own definition; the health report doesn't carry
-      // it, so read the cached topic list (always fresh in the sidebar).
-      const topics = qc.getQueryData<Topic[]>(["topics"]);
-      const found = topics?.find((x) => x.id === topicId);
-      if (!found) return;
       await api.updateTopic(topicId, {
-        name: found.name,
-        description: found.description,
-        color: found.color,
-        seedTags: found.seedTags,
-        mutedTags: found.mutedTags,
+        name: topic.name,
+        description: topic.description,
+        color: topic.color,
+        seedTags: topic.seedTags,
+        mutedTags: topic.mutedTags,
         threshold: value,
-        pinned: found.pinned,
+        pinned: topic.pinned,
       });
-      refreshAll();
+      void refreshAll();
       void qc.invalidateQueries({ queryKey: ["topic-health", topicId] });
     } catch (e) {
       reportError(e);
@@ -226,7 +247,8 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
                   min={0.45}
                   max={0.8}
                   step={0.02}
-                  value={threshold ?? foundThreshold(thresholdDraft)}
+                  value={threshold ?? 0.6}
+                  disabled={!thresholdReady}
                   onChange={(e) => setThresholdDraft(Number(e.target.value))}
                   onMouseUp={(e) => commitThreshold(Number((e.target as HTMLInputElement).value))}
                   onKeyUp={(e) => commitThreshold(Number((e.target as HTMLInputElement).value))}
@@ -266,10 +288,4 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
       </div>
     </div>
   );
-}
-
-/** The slider starts at the topic's current threshold; the health report does
- *  not carry it, so fall back to the balanced default until the user drags. */
-function foundThreshold(draft: number | null): number {
-  return draft ?? 0.6;
 }

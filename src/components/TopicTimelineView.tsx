@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
@@ -31,6 +31,9 @@ export default function TopicTimelineView({
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
   const [pinningArticleId, setPinningArticleId] = useState<number | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
+  // Which article the open editor belongs to. A save that completes after the
+  // editor moved on must not clear the other article's draft.
+  const editSessionRef = useRef<number | null>(null);
   const [hintDismissed, setHintDismissed] = useState(
     () => localStorage.getItem(HINT_KEY) === "1",
   );
@@ -51,15 +54,22 @@ export default function TopicTimelineView({
   );
 
   const startPin = (item: TopicTimelineItem) => {
+    editSessionRef.current = item.article.id;
     setPinningArticleId(item.article.id);
     setNoteDraft(item.milestone?.note ?? "");
   };
 
   const savePin = async (item: TopicTimelineItem) => {
+    const target = item.article.id;
     try {
-      await api.topicPinMilestone(topicId, item.article.id, noteDraft.trim());
-      setPinningArticleId(null);
-      setNoteDraft("");
+      await api.topicPinMilestone(topicId, target, noteDraft.trim());
+      // Only the editor that started this save may be cleared; if the user
+      // switched to another article while the request ran, its draft stays.
+      if (editSessionRef.current === target) {
+        editSessionRef.current = null;
+        setPinningArticleId(null);
+        setNoteDraft("");
+      }
       void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
       void qc.invalidateQueries({ queryKey: ["topics"] });
     } catch (e) {
@@ -140,7 +150,20 @@ export default function TopicTimelineView({
       )}
 
       {timeline.isLoading && <div className="topic-preview-muted">{t("common.loading")}</div>}
-      {!timeline.isLoading && total === 0 && (
+      {!timeline.isLoading && timeline.isError && (
+        <div className="empty-state topic-timeline-empty">
+          <p>{t("articleList.loadError")}</p>
+          <button
+            type="button"
+            className="empty-retry"
+            onClick={() => void timeline.refetch()}
+            disabled={timeline.isFetching}
+          >
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
+      {!timeline.isLoading && !timeline.isError && total === 0 && (
         <div className="empty-state topic-timeline-empty">
           <p>{t("topics.emptyArticles")}</p>
         </div>

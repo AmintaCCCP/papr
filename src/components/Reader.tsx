@@ -314,14 +314,19 @@ export default function Reader({ onToast }: Props) {
 
   const pinTopicMilestone = (topicId: number) => {
     if (id == null) return;
+    // The save runs against this article; its callback must not clear a draft
+    // the user has since opened for another one.
+    const savedFor = id;
     const note = topicNote.trim();
     void api
-      .topicPinMilestone(topicId, id, note)
+      .topicPinMilestone(topicId, savedFor, note)
       .then(() => {
         onToast(t("topics.milestoneSaved"));
-        setTopicPinId(null);
-        setTopicNote("");
-        void qc.invalidateQueries({ queryKey: ["article-topics", id] });
+        if (idRef.current === savedFor) {
+          setTopicPinId(null);
+          setTopicNote("");
+        }
+        void qc.invalidateQueries({ queryKey: ["article-topics", savedFor] });
         void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
         void qc.invalidateQueries({ queryKey: ["topics"] });
       })
@@ -348,6 +353,9 @@ export default function Reader({ onToast }: Props) {
   });
   const [topicPinId, setTopicPinId] = useState<number | null>(null);
   const [topicNote, setTopicNote] = useState("");
+  // Latest article id for async callbacks that must not act on a stale one.
+  const idRef = useRef(id);
+  idRef.current = id;
 
   // `M` pins the open article as a milestone. In a topic view the current
   // topic wins; otherwise the first matched topic is used.
@@ -495,6 +503,10 @@ export default function Reader({ onToast }: Props) {
     // can follow the new article via auto-context.
     setAiOpen(false);
     autoSummarizedRef.current = null;
+    // The milestone editor is per-article too: a draft typed for the previous
+    // article must not survive the switch and be pinned to this one.
+    setTopicPinId(null);
+    setTopicNote("");
     // The open-mode marker resets with the view it books: the reset above
     // already put the reader back on the default body, so the next open of
     // the *same* article must re-apply its open mode (a mid-read feeds
@@ -1422,6 +1434,9 @@ export default function Reader({ onToast }: Props) {
       if (top) {
         window.dispatchEvent(
           new CustomEvent("papr:create-topic-from-tag", {
+            // Cancelable so Sidebar's handler can claim the event and App's
+            // plain-tag fallback (which bails on defaultPrevented) stays off.
+            cancelable: true,
             detail: { tag: top, articleId: a.id },
           }),
         );

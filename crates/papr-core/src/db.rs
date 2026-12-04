@@ -2108,6 +2108,22 @@ pub fn upsert_article(
         insert_article_row(&tx, feed_id, &rewritten, effects.read, effects.starred)?
     };
     tx.commit()?;
+    if inserted {
+        // Zero-LLM topic attribution at ingest: a new article has no AI tags
+        // yet, so only the seeded-title fallback can place it in a swimlane.
+        // Best effort — a matching failure must never lose the article we
+        // just committed.
+        if let Ok(Some(article_id)) = conn
+            .query_row(
+                "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                params![feed_id, a.guid],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+        {
+            let _ = crate::topics::match_single_article_all_topics(conn, article_id);
+        }
+    }
     Ok(inserted)
 }
 
@@ -2709,17 +2725,28 @@ pub fn upsert_article_embedding(
         // A new vector may cross a topic's semantic threshold. Best-effort:
         // the vector is already stored and a later rematch will catch up.
         let _ = crate::topics::match_single_article_all_topics(conn, article_id);
+        // Membership of a *pinned* topic contributes the +1.0 triage bonus, so
+        // a vector that flips it must rescore that one article.
+        let _ = crate::triage::recompute_article_triage_score(conn, article_id);
     }
     Ok(n)
 }
 
 /// All stored vectors for one model, decoded and ready for cosine scoring.
+/// Only vectors that still describe the article's current content are
+/// returned: a stale row (body changed after indexing) must not score.
 pub fn load_all_embeddings_for_model(
     conn: &Connection,
     model_id: &str,
 ) -> AppResult<Vec<(i64, Vec<f32>)>> {
     let mut stmt = conn.prepare(
-        "SELECT article_id, vector FROM article_embeddings WHERE model_id = ?1",
+        "SELECT e.article_id, e.vector
+         FROM article_embeddings e
+         JOIN articles a ON a.id = e.article_id
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN articles_fts fts ON fts.rowid = a.id
+         WHERE e.model_id = ?1
+           AND e.content_hash = papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text))",
     )?;
     let rows = stmt.query_map(params![model_id], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -4473,6 +4500,9 @@ pub fn cleanup_old_articles(conn: &Connection, days: i64) -> AppResult<usize> {
     // cascade-deletes with the article (`ON DELETE CASCADE`), so purging a
     // highlighted-but-read article would silently destroy that hand-made
     // annotation layer (feature F7). Exempt any article with highlights.
+    // A user-pinned topic milestone is the same kind of hand-made annotation:
+    // age-based retention must not delete its parent article (an explicit
+    // delete still cascades the milestone away).
     //
     // Also exempt any original cited by a still-live AI-merged digest the user
     // has not read yet (or starred / saved for later): purging it would break
@@ -4484,6 +4514,7 @@ pub fn cleanup_old_articles(conn: &Connection, days: i64) -> AppResult<usize> {
     // DELETE so the two select exactly the same rows.
     const PURGE_WHERE: &str = "is_starred = 0 AND read_later = 0 AND is_read = 1
            AND NOT EXISTS (SELECT 1 FROM highlights WHERE article_id = articles.id)
+           AND NOT EXISTS (SELECT 1 FROM topic_milestones WHERE article_id = articles.id)
            AND NOT EXISTS (
                SELECT 1 FROM dedup_merge_sources ms
                JOIN dedup_merges dm ON dm.id = ms.merge_id
@@ -6115,7 +6146,21 @@ pub fn pending_triage_articles(
     include_failed: bool,
     limit: i64,
 ) -> AppResult<Vec<TriageArticleInput>> {
-    let (mut clauses, binds) = article_filter(query, unread_only);
+    // A topic *is* its match rows, so filtering candidates to them means a
+    // brand-new (or emptied) topic has nothing to triage and can never get its
+    // first match. Widen only the triage candidate scope to untriaged articles
+    // (honouring the unread filter); `article_filter` keeps the list query's
+    // topic restriction untouched.
+    let (mut clauses, binds) = match query {
+        ArticleQuery::Topic(_) => {
+            let mut clauses = vec!["1=1".to_string()];
+            if unread_only {
+                clauses.push("a.is_read = 0".into());
+            }
+            (clauses, Vec::<Value>::new())
+        }
+        _ => article_filter(query, unread_only),
+    };
     let status_clause = if include_failed {
         "(t.status IS NULL OR t.status = 'failed')"
     } else {
@@ -6174,6 +6219,37 @@ pub fn triaged_unread_rows(
         out.push((id, base, article_ai_tags(conn, id)?, rescued, feed_id));
     }
     Ok(out)
+}
+
+/// The [`triaged_unread_rows`] shape for one article, or `None` when it has no
+/// unread triage row.
+pub fn triaged_unread_row(
+    conn: &Connection,
+    article_id: i64,
+) -> AppResult<Option<(i64, f64, Vec<(String, String)>, bool, i64)>> {
+    let row = conn
+        .query_row(
+            "SELECT t.article_id, COALESCE(t.base_score, 0.0), t.user_rescued, a.feed_id
+             FROM article_triage t
+             JOIN articles a ON a.id = t.article_id
+             WHERE t.article_id = ?1 AND a.is_read = 0 AND t.status != 'failed'",
+            params![article_id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, i64>(2)? != 0,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(match row {
+        Some((id, base, rescued, feed_id)) => {
+            Some((id, base, article_ai_tags(conn, id)?, rescued, feed_id))
+        }
+        None => None,
+    })
 }
 
 /// Apply a whole recompute atomically. Rows are
@@ -6506,7 +6582,8 @@ pub fn article_tag_map(
     Ok(out)
 }
 
-/// The stored vector for one article under one model id.
+/// The stored vector for one article under one model id, only when it still
+/// matches the article's current content hash.
 pub fn article_embedding_for_model(
     conn: &Connection,
     article_id: i64,
@@ -6514,8 +6591,13 @@ pub fn article_embedding_for_model(
 ) -> AppResult<Option<(usize, Vec<u8>)>> {
     Ok(conn
         .query_row(
-            "SELECT dim, vector FROM article_embeddings
-             WHERE article_id = ?1 AND model_id = ?2",
+            "SELECT e.dim, e.vector
+             FROM article_embeddings e
+             JOIN articles a ON a.id = e.article_id
+             JOIN feeds f ON f.id = a.feed_id
+             LEFT JOIN articles_fts fts ON fts.rowid = a.id
+             WHERE e.article_id = ?1 AND e.model_id = ?2
+               AND e.content_hash = papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text))",
             params![article_id, model_id],
             |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, Vec<u8>>(1)?)),
         )
@@ -6530,34 +6612,45 @@ pub fn topic_health_rows(
     window_days: i64,
     limit: i64,
 ) -> AppResult<(i64, i64, i64, Vec<(String, String, i64, i64, f64)>)> {
-    let (total, tag_matches, vector_only): (i64, i64, i64) = conn.query_row(
+    // One fixed lower bound and one read snapshot for both queries: otherwise
+    // a background match landing in between could report `total = 0` next to
+    // a tag hit, and the two time floors would differ by up to a second.
+    let cutoff: String = conn.query_row(
+        "SELECT datetime('now', '-' || ?1 || ' days')",
+        params![window_days],
+        |r| r.get(0),
+    )?;
+    let tx = conn.unchecked_transaction()?;
+    let (total, tag_matches, vector_only): (i64, i64, i64) = tx.query_row(
         "SELECT COUNT(*),
                 COALESCE(SUM(CASE WHEN ta.match_source IN ('tag','both') THEN 1 ELSE 0 END), 0),
                 COALESCE(SUM(CASE WHEN ta.match_source = 'vector' THEN 1 ELSE 0 END), 0)
          FROM topic_articles ta JOIN articles a ON a.id = ta.article_id
          WHERE ta.topic_id = ?1
-           AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', '-' || ?2 || ' days')",
-        params![topic_id, window_days],
+           AND datetime(COALESCE(a.published_at, a.fetched_at)) >= ?2",
+        params![topic_id, cutoff],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let mut stmt = conn.prepare(
-        "SELECT t.tag_norm, MAX(t.tag_display), COUNT(*) AS hits,
-                SUM(CASE WHEN ta.match_source = 'vector' THEN 1 ELSE 0 END) AS vec,
-                AVG(ta.match_score)
-         FROM topic_articles ta
-         JOIN articles a ON a.id = ta.article_id
-         JOIN article_ai_tags t ON t.article_id = ta.article_id
-         WHERE ta.topic_id = ?1
-           AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', '-' || ?2 || ' days')
-         GROUP BY t.tag_norm
-         ORDER BY hits DESC, AVG(ta.match_score) DESC
-         LIMIT ?3",
-    )?;
-    let tags = stmt
-        .query_map(params![topic_id, window_days, limit], |r| {
+    let tags = {
+        let mut stmt = tx.prepare(
+            "SELECT t.tag_norm, MAX(t.tag_display), COUNT(*) AS hits,
+                    SUM(CASE WHEN ta.match_source = 'vector' THEN 1 ELSE 0 END) AS vec,
+                    AVG(ta.match_score)
+             FROM topic_articles ta
+             JOIN articles a ON a.id = ta.article_id
+             JOIN article_ai_tags t ON t.article_id = ta.article_id
+             WHERE ta.topic_id = ?1
+               AND datetime(COALESCE(a.published_at, a.fetched_at)) >= ?2
+             GROUP BY t.tag_norm
+             ORDER BY hits DESC, AVG(ta.match_score) DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![topic_id, cutoff, limit], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    tx.commit()?;
     Ok((total, tag_matches, vector_only, tags))
 }
 
@@ -6633,15 +6726,18 @@ pub fn topic_timeline_rows(
                  WHERE dm.merged_article_id = a.id),
                 t.status, t.base_score, t.interest_delta, t.final_score,
                 t.ai_tags_json, t.reason, t.user_rescued,
-                ta.match_score, ta.match_source, ta.matched_tag,
+                COALESCE(ta.match_score, 0.0), COALESCE(ta.match_source, 'milestone'),
+                ta.matched_tag,
                 COALESCE(substr(COALESCE(a.published_at, a.fetched_at), 1, 10), '')
-         FROM topic_articles ta
-         JOIN articles a ON a.id = ta.article_id
+         FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id
-         WHERE ta.topic_id = ?1
-           AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', '-' || ?2 || ' days')
-         ORDER BY COALESCE(a.published_at, a.fetched_at) DESC, a.id DESC",
+         LEFT JOIN topic_articles ta ON ta.topic_id = ?1 AND ta.article_id = a.id
+         LEFT JOIN topic_milestones m ON m.topic_id = ?1 AND m.article_id = a.id
+         WHERE m.id IS NOT NULL
+            OR (ta.article_id IS NOT NULL
+                AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', '-' || ?2 || ' days'))
+         ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC",
     )?;
     let rows = stmt
         .query_map(params![topic_id, days], |r| {
@@ -6712,7 +6808,7 @@ pub fn topic_summary_rows(
          FROM topic_articles ta JOIN articles a ON a.id = ta.article_id
          WHERE ta.topic_id = ?1
            AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', '-' || ?2 || ' days')
-         ORDER BY ta.match_score DESC, COALESCE(a.published_at, a.fetched_at) DESC
+         ORDER BY ta.match_score DESC, datetime(COALESCE(a.published_at, a.fetched_at)) DESC
          LIMIT ?3",
     )?;
     let rows = stmt
@@ -11561,5 +11657,155 @@ mod tests {
             exact_title_article_ids(&conn, "  café  ").unwrap(),
             std::collections::HashSet::from([id])
         );
+    }
+
+    #[test]
+    fn cleanup_old_articles_keeps_a_pinned_milestone_parent() {
+        let (conn, pinned_id) = test_db();
+        conn.execute(
+            "UPDATE articles SET is_read = 1, published_at = datetime('now','-400 days') WHERE id = ?1",
+            params![pinned_id],
+        )
+        .unwrap();
+        let no_tags: Vec<String> = Vec::new();
+        let topic_id = create_topic(
+            &conn,
+            &TopicWrite {
+                name: "Keep me",
+                description: "",
+                color: "clay",
+                seed_tags: &no_tags,
+                muted_tags: &no_tags,
+                threshold: 0.6,
+                pinned: true,
+            },
+        )
+        .unwrap();
+        upsert_topic_milestone(&conn, topic_id, pinned_id, "keep").unwrap();
+
+        // A plain read+old article is still purged; the pinned one survives.
+        let feed_id: i64 = conn
+            .query_row("SELECT id FROM feeds", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO articles(feed_id,guid,title,body_text,is_read,published_at)
+             VALUES(?1,'plain','Plain','body',1,datetime('now','-400 days'))",
+            params![feed_id],
+        )
+        .unwrap();
+        assert_eq!(cleanup_old_articles(&conn, 30).unwrap(), 1);
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM articles WHERE id = ?1",
+                params![pinned_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1, "a user-pinned milestone must survive retention");
+    }
+
+    #[test]
+    fn topic_scoped_triage_candidates_include_untriaged_articles() {
+        let (conn, article_id) = test_db();
+        let no_tags: Vec<String> = Vec::new();
+        let topic_id = create_topic(
+            &conn,
+            &TopicWrite {
+                name: "Empty lane",
+                description: "",
+                color: "clay",
+                seed_tags: &no_tags,
+                muted_tags: &no_tags,
+                threshold: 0.6,
+                pinned: true,
+            },
+        )
+        .unwrap();
+        // The topic has no match rows yet — the triage run must still see the
+        // untriaged article, or it could never produce a first match.
+        let rows =
+            pending_triage_articles(&conn, &ArticleQuery::Topic(topic_id), false, false, 10)
+                .unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![article_id]);
+    }
+
+    #[test]
+    fn ingest_places_an_untriaged_article_in_a_title_matched_topic() {
+        let (conn, _) = test_db();
+        let seed: Vec<String> = vec!["article".into()];
+        let no_tags: Vec<String> = Vec::new();
+        let topic_id = create_topic(
+            &conn,
+            &TopicWrite {
+                name: "Articles",
+                description: "",
+                color: "clay",
+                seed_tags: &seed,
+                muted_tags: &no_tags,
+                threshold: 0.6,
+                pinned: true,
+            },
+        )
+        .unwrap();
+        let feed_id: i64 = conn
+            .query_row("SELECT id FROM feeds", [], |r| r.get(0))
+            .unwrap();
+        let a = NewArticle {
+            guid: "g2".into(),
+            url: Some("https://example.com/a2".into()),
+            title: "Another article about agents".into(),
+            author: None,
+            summary: None,
+            content_html: Some("<p>body</p>".into()),
+            body_text: "body".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &a, false, &[]).unwrap());
+        let id: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'g2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM topic_articles WHERE topic_id = ?1 AND article_id = ?2",
+                params![topic_id, id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn embedding_lookup_requires_the_current_content_hash() {
+        let (conn, id) = test_db();
+        conn.execute(
+            "INSERT INTO article_embeddings(article_id,model_id,dim,content_hash,vector)
+             VALUES(?1,'m',1,'stale',X'00000000')",
+            params![id],
+        )
+        .unwrap();
+        // The stored vector belongs to an older body: it must not be scored.
+        assert!(article_embedding_for_model(&conn, id, "m").unwrap().is_none());
+        let (title, feed_title, body): (String, String, String) = conn
+            .query_row(
+                "SELECT a.title, f.title, COALESCE(fts.body, a.body_text, '')
+                 FROM articles a
+                 JOIN feeds f ON f.id = a.feed_id
+                 LEFT JOIN articles_fts fts ON fts.rowid = a.id
+                 WHERE a.id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let hash = crate::embeddings::content_hash_for_embedding(&title, &feed_title, &body);
+        conn.execute(
+            "UPDATE article_embeddings SET content_hash = ?2 WHERE article_id = ?1",
+            params![id, hash],
+        )
+        .unwrap();
+        assert!(article_embedding_for_model(&conn, id, "m").unwrap().is_some());
     }
 }

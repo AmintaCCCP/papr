@@ -69,7 +69,7 @@ papr list --triage low      # review-only slice: all | pick | untriaged | low (n
 ## Topics (syntopica swimlanes)
 
 ```sh
-papr topics                                    # list topics with match counts
+papr topics list                               # list topics with match counts
 papr topics create --name "<name>" --tags "ai,mcp"   # tag matching only; the app adds vectors
 papr topics health <topic_id> [--days 30]      # top tags, noise suspects, match breakdown
 papr topics timeline <topic_id> [--days 14]    # matched articles grouped by day + milestones

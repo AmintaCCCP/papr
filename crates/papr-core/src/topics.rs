@@ -147,6 +147,9 @@ pub struct RecomputedCentroid {
     pub blob: Vec<u8>,
     pub model: String,
     pub dim: i64,
+    /// The definition text this centroid was embedded from. Re-checked at
+    /// write time so a concurrent edit is never overwritten by a stale one.
+    pub embed_text: String,
 }
 
 /// Whether a topic's cached centroid cannot be used with `current_model`.
@@ -186,7 +189,25 @@ pub fn centroid_usable(
     topic_id: i64,
     current_model: &str,
 ) -> AppResult<bool> {
+    // A turned-off engine has no usable vector at all — `centroid_is_stale`
+    // deliberately reports "not stale" for it (there is no model to drift
+    // from), which must not be read as "usable".
+    if current_model.is_empty() || current_model == "disabled" {
+        return Ok(false);
+    }
     Ok(!centroid_is_stale(conn, topic_id, current_model)?)
+}
+
+/// The embedding model whose vectors may be scored right now, or `None` when
+/// the engine is off. Every matching entry point gates vector recall on this so
+/// a centroid cached for another (or a disabled) model can never contribute.
+pub fn active_embedding_model(conn: &Connection) -> Option<String> {
+    let settings = EmbeddingSettings::from_conn(conn);
+    if settings.engine == "disabled" {
+        None
+    } else {
+        Some(settings.model_id())
+    }
 }
 
 /// Topics whose centroid must be recomputed before their next match pass.
@@ -204,24 +225,40 @@ pub fn stale_centroid_topics(
 }
 
 /// Persist recomputed centroids and rematch each topic immediately, so vector
-/// recall recovers in the same call. Returns the number of matches rebuilt.
+/// recall recovers in the same call. Returns `(centroids applied, matches
+/// rebuilt)`; a topic edited or deleted while inference ran is skipped.
 pub fn apply_recomputed_centroids(
     conn: &Connection,
     items: &[RecomputedCentroid],
     window_days: i64,
-) -> AppResult<usize> {
+) -> AppResult<(usize, usize)> {
+    let mut applied = 0usize;
     let mut total = 0usize;
     for item in items {
+        // Inference ran outside the lock, so the topic may have been edited or
+        // deleted meanwhile. Only write a centroid that still describes the
+        // saved definition, and make the write + its rematch atomic: a failed
+        // rematch must not leave a centroid the drift check would trust.
+        let Some(topic) = db::get_topic(conn, item.topic_id)? else {
+            continue;
+        };
+        if build_topic_embed_text(&topic.name, &topic.description, &topic.seed_tags) != item.embed_text
+        {
+            continue;
+        }
+        let tx = conn.unchecked_transaction()?;
         db::set_topic_centroid(
-            conn,
+            &tx,
             item.topic_id,
             Some(&item.blob),
             Some(&item.model),
             Some(item.dim),
         )?;
-        total += rematch_topic(conn, item.topic_id, window_days)?;
+        total += rematch_topic(&tx, item.topic_id, window_days)?;
+        tx.commit()?;
+        applied += 1;
     }
-    Ok(total)
+    Ok((applied, total))
 }
 
 /// The hybrid score for one article against one topic.
@@ -329,6 +366,7 @@ struct TopicDef {
 }
 
 fn load_defs(conn: &Connection) -> AppResult<Vec<TopicDef>> {
+    let active = active_embedding_model(conn);
     let mut defs = Vec::new();
     for topic in db::list_topics(conn)? {
         let centroid = db::topic_centroid(conn, topic.id)?;
@@ -336,10 +374,18 @@ fn load_defs(conn: &Connection) -> AppResult<Vec<TopicDef>> {
             Some((blob, model, dim)) => (Some(blob), model, dim),
             None => (None, None, None),
         };
-        let vec = blob
-            .as_ref()
-            .and_then(|b| embeddings::decode_f32_le(b))
-            .filter(|v| dim.map(|d| d as usize == v.len()).unwrap_or(true));
+        // Only a centroid embedded by the engine that is active *now* may be
+        // scored; a cached vector from a disabled or replaced model would
+        // otherwise keep injecting vector hits after the switch.
+        let scoreable = model.is_some() && model.as_deref() == active.as_deref();
+        let vec = if scoreable {
+            blob.as_ref()
+                .and_then(|b| embeddings::decode_f32_le(b))
+                .filter(|v| dim.map(|d| d as usize == v.len()).unwrap_or(true))
+        } else {
+            None
+        };
+        let (model, dim) = if scoreable { (model, dim) } else { (None, None) };
         defs.push(TopicDef {
             id: topic.id,
             seeds: topic.seed_tags.into_iter().collect(),
@@ -385,10 +431,13 @@ fn article_tags(conn: &Connection, article_id: i64) -> AppResult<HashSet<String>
         .collect())
 }
 
-/// Per-article vector lookup for one topic's model, cached across the call.
+/// Per-article vector lookup cached across the call. Keyed by article *and*
+/// model: two topics may legitimately carry centroids from different models
+/// (a partial refresh), and reusing one model's lookup for the other would
+/// silently skip available vectors.
 struct ArticleVectors<'a> {
     conn: &'a Connection,
-    cache: HashMap<i64, Option<(String, i64, Vec<f32>)>>,
+    cache: HashMap<(i64, String), Option<(i64, Vec<f32>)>>,
 }
 
 impl<'a> ArticleVectors<'a> {
@@ -401,17 +450,19 @@ impl<'a> ArticleVectors<'a> {
 
     fn get(&mut self, article_id: i64, model: Option<&str>) -> Option<(&[f32], String, i64)> {
         let model = model?;
-        let entry = self.cache.entry(article_id).or_insert_with(|| {
-            db::article_embedding_for_model(self.conn, article_id, model)
-                .ok()
-                .flatten()
-                .and_then(|(dim, blob)| {
-                    embeddings::decode_f32_le(&blob).map(|v| (model.to_string(), dim as i64, v))
-                })
-        });
-        entry
-            .as_ref()
-            .map(|(m, dim, v)| (v.as_slice(), m.clone(), *dim))
+        let model_owned = model.to_string();
+        let entry = self
+            .cache
+            .entry((article_id, model_owned.clone()))
+            .or_insert_with(|| {
+                db::article_embedding_for_model(self.conn, article_id, model)
+                    .ok()
+                    .flatten()
+                    .and_then(|(dim, blob)| {
+                        embeddings::decode_f32_le(&blob).map(|v| (dim as i64, v))
+                    })
+            });
+        entry.as_ref().map(|(dim, v)| (v.as_slice(), model_owned, *dim))
     }
 }
 
@@ -422,6 +473,21 @@ pub fn match_single_article_all_topics(conn: &Connection, article_id: i64) -> Ap
         return Ok(0);
     };
     if kind != "standard" {
+        return Ok(0);
+    }
+    // Same age window as `rematch_topic`, which replaces the topic's whole
+    // cache: an incremental hit outside it would silently vanish on the next
+    // full rematch, so it must not be written (and an existing row is dropped).
+    let in_window: bool = conn.query_row(
+        "SELECT datetime(COALESCE(published_at, fetched_at)) >= datetime('now', ?1)
+         FROM articles WHERE id = ?2",
+        params![format!("-{REMATCH_WINDOW_DAYS} days"), article_id],
+        |r| r.get(0),
+    )?;
+    if !in_window {
+        for topic in db::list_topics(conn)? {
+            db::delete_topic_match(conn, topic.id, article_id)?;
+        }
         return Ok(0);
     }
     let tags = article_tags(conn, article_id)?;
@@ -532,8 +598,8 @@ pub fn preview_matches(
         sample_titles: Vec::new(),
     };
     // Keep the strongest few samples even though the candidate scan is not
-    // pre-sorted.
-    let mut samples: Vec<(f64, i64, String, String)> = Vec::new();
+    // pre-sorted. Source titles are only needed for the survivors.
+    let mut samples: Vec<(f64, i64, String)> = Vec::new();
     for (article_id, title) in &candidates {
         let tags = tag_map.get(article_id).unwrap_or(&empty);
         let article_vec = stored.get(article_id).map(|v| v.as_slice());
@@ -556,22 +622,24 @@ pub fn preview_matches(
             } else {
                 result.tag_matches += 1;
             }
-            let feed_title: String = conn
-                .query_row(
-                    "SELECT f.title FROM articles a JOIN feeds f ON f.id = a.feed_id
-                     WHERE a.id = ?1",
-                    params![article_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or_default();
-            samples.push((score, *article_id, title.clone(), feed_title));
+            samples.push((score, *article_id, title.clone()));
         }
     }
     samples.sort_by(|a, b| b.0.total_cmp(&a.0));
     result.sample_titles = samples
         .into_iter()
         .take(3)
-        .map(|(_, id, title, feed)| (id, title, feed))
+        .map(|(_, id, title)| {
+            let feed: String = conn
+                .query_row(
+                    "SELECT f.title FROM articles a JOIN feeds f ON f.id = a.feed_id
+                     WHERE a.id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            (id, title, feed)
+        })
         .collect();
     Ok(result)
 }
@@ -581,16 +649,24 @@ pub fn rematch_topic(conn: &Connection, topic_id: i64, window_days: i64) -> AppR
     let Some(topic) = db::get_topic(conn, topic_id)? else {
         return Err(AppError::code("topicNotFound"));
     };
+    let active = active_embedding_model(conn);
     let def = {
         let centroid = db::topic_centroid(conn, topic_id)?;
-        let (model, dim) = centroid
+        let (blob, model, dim) = centroid
             .as_ref()
-            .map(|(_, m, d)| (m.clone(), *d))
-            .unwrap_or((None, None));
-        let vec = centroid
-            .as_ref()
-            .and_then(|(b, _, _)| embeddings::decode_f32_le(b))
-            .filter(|v| dim.map(|d| d as usize == v.len()).unwrap_or(true));
+            .map(|(b, m, d)| (Some(b), m.clone(), *d))
+            .unwrap_or((None, None, None));
+        // Same gate as `load_defs`: never score vectors from a model that is
+        // not the active one (disabled engine or a switch mid-refresh).
+        let scoreable = model.is_some() && model.as_deref() == active.as_deref();
+        let vec = if scoreable {
+            blob
+                .and_then(|b| embeddings::decode_f32_le(b))
+                .filter(|v| dim.map(|d| d as usize == v.len()).unwrap_or(true))
+        } else {
+            None
+        };
+        let (model, dim) = if scoreable { (model, dim) } else { (None, None) };
         TopicDef {
             id: topic.id,
             seeds: topic.seed_tags.into_iter().collect(),
@@ -799,7 +875,7 @@ pub fn build_timeline_summary_prompt(
         return Err(AppError::code("topicNotFound"));
     };
     let days = days.clamp(1, 3650);
-    let lang = db::get_setting(conn, "lang")?.unwrap_or_else(|| "en".into());
+    let lang = db::get_setting(conn, "language")?.unwrap_or_else(|| "en".into());
     let rows = db::topic_summary_rows(conn, topic_id, days, 18)?;
 
     let milestones = db::topic_milestones(conn, topic_id)?;
@@ -925,11 +1001,30 @@ mod tests {
 
     fn set_vec(conn: &Connection, id: i64, model: &str, vec: &[f32]) {
         // `upsert_article_embedding` is content-hash guarded, so the synthetic
-        // test row is written directly.
+        // test row is written directly — with the *real* hash, because the
+        // topic matchers only score vectors that still match the content.
+        let (title, feed_title, body): (String, String, String) = conn
+            .query_row(
+                "SELECT a.title, f.title, COALESCE(fts.body, a.body_text, '')
+                 FROM articles a
+                 JOIN feeds f ON f.id = a.feed_id
+                 LEFT JOIN articles_fts fts ON fts.rowid = a.id
+                 WHERE a.id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        let hash = embeddings::content_hash_for_embedding(&title, &feed_title, &body);
         conn.execute(
             "INSERT OR REPLACE INTO article_embeddings(article_id,model_id,dim,content_hash,vector)
-             VALUES(?1,?2,?3,'h',?4)",
-            params![id, model, vec.len() as i64, embeddings::encode_f32_le(vec)],
+             VALUES(?1,?2,?3,?4,?5)",
+            params![
+                id,
+                model,
+                vec.len() as i64,
+                hash,
+                embeddings::encode_f32_le(vec)
+            ],
         )
         .unwrap();
     }
@@ -1110,6 +1205,10 @@ mod tests {
     #[test]
     fn recomputed_centroid_restores_vector_recall_and_rematches() {
         let conn = conn();
+        // Vector recall only runs for the *active* engine's model, so give the
+        // test a real active engine and use its model id.
+        db::set_setting(&conn, crate::embeddings::SETTING_ENGINE, "builtin").unwrap();
+        let active = EmbeddingSettings::from_conn(&conn).model_id();
         let article = seed_article(&conn, "drift", "Totally different headline", 1);
         set_tags(&conn, article, &["unrelated"]);
         let topic = new_topic(&conn, &["ai"], 0.60);
@@ -1119,11 +1218,11 @@ mod tests {
             &conn,
             topic,
             Some(&embeddings::encode_f32_le(&[0.0, 1.0])),
-            Some("old-model"),
+            Some("builtin:old"),
             Some(2),
         )
         .unwrap();
-        set_vec(&conn, article, "new-model", &[1.0, 0.0]);
+        set_vec(&conn, article, &active, &[1.0, 0.0]);
         rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap();
         let before: i64 = conn
             .query_row(
@@ -1138,16 +1237,22 @@ mod tests {
         let items = [RecomputedCentroid {
             topic_id: topic,
             blob: embeddings::encode_f32_le(&[1.0, 0.0]),
-            model: "new-model".into(),
+            model: active.clone(),
             dim: 2,
+            embed_text: build_topic_embed_text(
+                "AI Agents",
+                "agentic systems",
+                &["ai".to_string()],
+            ),
         }];
-        let rebuilt = apply_recomputed_centroids(&conn, &items, REMATCH_WINDOW_DAYS).unwrap();
-        assert_eq!(rebuilt, 1);
+        let (applied, rebuilt) =
+            apply_recomputed_centroids(&conn, &items, REMATCH_WINDOW_DAYS).unwrap();
+        assert_eq!((applied, rebuilt), (1, 1));
 
         let stored = db::topic_centroid(&conn, topic).unwrap().unwrap();
-        assert_eq!(stored.1.as_deref(), Some("new-model"));
+        assert_eq!(stored.1.as_deref(), Some(active.as_str()));
         assert_eq!(stored.2, Some(2));
-        assert!(!centroid_is_stale(&conn, topic, "new-model").unwrap());
+        assert!(!centroid_is_stale(&conn, topic, &active).unwrap());
 
         let (source, score): (String, f64) = conn
             .query_row(
@@ -1174,5 +1279,102 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn centroid_usable_is_false_without_an_engine() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        db::set_topic_centroid(
+            &conn,
+            topic,
+            Some(&embeddings::encode_f32_le(&[1.0, 0.0])),
+            Some("builtin:model"),
+            Some(2),
+        )
+        .unwrap();
+        // No engine (or an empty id) can never vector-recall, even though the
+        // cached centroid itself is not "stale" (nothing to drift from).
+        assert!(!centroid_usable(&conn, topic, "disabled").unwrap());
+        assert!(!centroid_usable(&conn, topic, "").unwrap());
+        assert!(centroid_usable(&conn, topic, "builtin:model").unwrap());
+    }
+
+    #[test]
+    fn disabled_engine_never_scores_cached_vectors() {
+        let conn = conn();
+        db::set_setting(&conn, crate::embeddings::SETTING_ENGINE, "disabled").unwrap();
+        let article = seed_article(&conn, "off", "Totally different headline", 1);
+        set_tags(&conn, article, &["unrelated"]);
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        db::set_topic_centroid(
+            &conn,
+            topic,
+            Some(&embeddings::encode_f32_le(&[1.0, 0.0])),
+            Some("builtin:model"),
+            Some(2),
+        )
+        .unwrap();
+        set_vec(&conn, article, "builtin:model", &[1.0, 0.0]);
+        // Identical vectors, but the engine is off: tag/title only.
+        assert_eq!(rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap(), 0);
+    }
+
+    #[test]
+    fn apply_recomputed_centroid_skips_changed_definition() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        let items = [RecomputedCentroid {
+            topic_id: topic,
+            blob: embeddings::encode_f32_le(&[1.0, 0.0]),
+            model: "builtin:model".into(),
+            dim: 2,
+            embed_text: "an older definition".into(),
+        }];
+        // The saved name/description/seeds no longer produce this text, so the
+        // stale computation must be dropped, not written.
+        assert_eq!(
+            apply_recomputed_centroids(&conn, &items, REMATCH_WINDOW_DAYS).unwrap(),
+            (0, 0)
+        );
+        assert!(db::topic_centroid(&conn, topic).unwrap().is_none());
+    }
+
+    #[test]
+    fn single_article_matching_uses_the_rematch_window() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        let fresh = seed_article(&conn, "fresh", "AI news", 1);
+        let old = seed_article(&conn, "old", "AI history", REMATCH_WINDOW_DAYS + 10);
+        set_tags(&conn, fresh, &["ai"]);
+        set_tags(&conn, old, &["ai"]);
+        assert_eq!(match_single_article_all_topics(&conn, fresh).unwrap(), 1);
+        // Outside the rematch window: no membership, because a full rematch
+        // would drop it again.
+        assert_eq!(match_single_article_all_topics(&conn, old).unwrap(), 0);
+        let hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM topic_articles WHERE topic_id = ?1",
+                params![topic],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn timeline_keeps_pinned_milestone_that_no_longer_matches() {
+        let conn = conn();
+        // Outside the 14-day window and matching no seed: only the pin keeps it.
+        let article = seed_article(&conn, "pin", "An older post", 200);
+        set_tags(&conn, article, &["unrelated"]);
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        db::upsert_topic_milestone(&conn, topic, article, "kept").unwrap();
+
+        let days = timeline(&conn, topic, 14).unwrap();
+        let items: Vec<&TopicTimelineItem> = days.iter().flat_map(|d| d.items.iter()).collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].article.id, article);
+        assert!(items[0].milestone.is_some());
     }
 }

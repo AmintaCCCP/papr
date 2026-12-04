@@ -2003,8 +2003,12 @@ pub async fn set_setting(
             // The saved config may now name a different embedding model.
             // Recompute drifted topic centroids with it and rematch in this
             // call, so vector recall does not silently disappear until the
-            // user edits each topic.
-            refresh_stale_topic_centroids(state.inner()).await?;
+            // user edits each topic. The setting is already committed, so a
+            // refresh failure is logged (and retried by the scheduler / next
+            // edit) instead of failing the save or skipping the notification.
+            if let Err(e) = refresh_stale_topic_centroids(state.inner()).await {
+                log::warn!("topic centroid refresh after embedding setting change failed: {e}");
+            }
             emit_topics_changed(&app);
         }
     }
@@ -2214,6 +2218,17 @@ pub async fn embedding_download_model(
             {
                 let status = state.embeddings.status(&settings, indexed, total);
                 let _ = app.emit("embedding:index-progress", status);
+            }
+            drop(conn);
+            // Startup healing can only run once, and it fails (leaving the
+            // centroids stale) while the built-in model is still missing. A
+            // successful download is the moment to retry it.
+            if result.is_ok() {
+                match refresh_stale_topic_centroids(state.inner()).await {
+                    Ok((applied, _)) if applied > 0 => emit_topics_changed(&app),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("topic centroid refresh after model download failed: {e}"),
+                }
             }
         }
     });
@@ -4565,11 +4580,11 @@ pub async fn ai_dedup_articles(
             ArticleQuery::Feed(id) => ("feed", Some(*id)),
             ArticleQuery::Folder(id) => ("folder", Some(*id)),
             ArticleQuery::Tag(id) => ("tag", Some(*id)),
+            ArticleQuery::Topic(id) => ("topic", Some(*id)),
             // Refused above; unreachable.
-            ArticleQuery::Starred
-            | ArticleQuery::ReadLater
-            | ArticleQuery::AiDedup
-            | ArticleQuery::Topic(_) => ("starred", None),
+            ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup => {
+                ("starred", None)
+            }
         };
         {
             let conn = state.db.lock().await;
@@ -5471,19 +5486,47 @@ pub(crate) fn emit_topics_changed(app: &AppHandle) {
 /// the final persist + rematch takes the write lock. A topic whose embedding
 /// still cannot be produced (engine ready but model missing) is logged and
 /// left stale so a later pass can retry it — never silently dropped.
-pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult<usize> {
+///
+/// Returns `(centroids applied, matches rebuilt)`.
+pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult<(usize, usize)> {
     let (settings, stale) = {
         let conn = state.read().await;
         let settings = EmbeddingSettings::from_conn(&conn);
         if settings.engine == "disabled" {
-            return Ok(0);
+            drop(conn);
+            // Vector recall is off for good: drop the cached centroids so no
+            // later rematch can resurrect vector-only members, then rebuild
+            // every topic from tags/titles only. Skip the whole pass when no
+            // centroid survives (a previous run already cleaned up).
+            let conn = state.db.lock().await;
+            let topics = db::list_topics(&conn)?;
+            let with_centroid: Vec<i64> = topics
+                .iter()
+                .filter_map(|topic| {
+                    db::topic_centroid(&conn, topic.id)
+                        .ok()
+                        .flatten()
+                        .map(|_| topic.id)
+                })
+                .collect();
+            if with_centroid.is_empty() {
+                return Ok((0, 0));
+            }
+            let tx = conn.unchecked_transaction()?;
+            for id in &with_centroid {
+                db::set_topic_centroid(&tx, *id, None, None, None)?;
+            }
+            let rebuilt = topics::rematch_all(&tx)?;
+            triage::recompute_unread_triage_scores(&tx)?;
+            tx.commit()?;
+            return Ok((with_centroid.len(), rebuilt));
         }
         let model = settings.model_id();
         let stale = topics::stale_centroid_topics(&conn, &model)?;
         (settings, stale)
     };
     if stale.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let mut items = Vec::with_capacity(stale.len());
     for topic in &stale {
@@ -5501,6 +5544,11 @@ pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult
                 blob,
                 model,
                 dim,
+                embed_text: topics::build_topic_embed_text(
+                    &topic.name,
+                    &topic.description,
+                    &topic.seed_tags,
+                ),
             }),
             None => log::warn!(
                 "topic {} centroid not refreshed: embedding engine unavailable for {}",
@@ -5510,18 +5558,25 @@ pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult
         }
     }
     if items.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let conn = state.db.lock().await;
-    let rebuilt = topics::apply_recomputed_centroids(&conn, &items, topics::REMATCH_WINDOW_DAYS)?;
+    // The user may have switched engines while inference ran; a result for a
+    // model that is no longer live must not overwrite the newer centroid.
+    let current = EmbeddingSettings::from_conn(&conn);
+    let current_model = (current.engine != "disabled").then(|| current.model_id());
+    items.retain(|item| current_model.as_deref() == Some(item.model.as_str()));
+    if items.is_empty() {
+        return Ok((0, 0));
+    }
+    let (applied, rebuilt) =
+        topics::apply_recomputed_centroids(&conn, &items, topics::REMATCH_WINDOW_DAYS)?;
     triage::recompute_unread_triage_scores(&conn)?;
     log::info!(
-        "recomputed {} topic centroid(s) for {} after model drift; {} matches rebuilt",
-        items.len(),
-        settings.model_id(),
-        rebuilt
+        "recomputed {applied} topic centroid(s) for {} after model drift; {rebuilt} matches rebuilt",
+        current_model.as_deref().unwrap_or(""),
     );
-    Ok(rebuilt)
+    Ok((applied, rebuilt))
 }
 
 /// Embed the topic definition into its centroid vector. Runs outside any DB
@@ -5575,13 +5630,19 @@ pub async fn create_topic(
     let centroid = compute_centroid_for(state.inner(), &normalized).await;
     let topic = {
         let conn = state.db.lock().await;
-        let id = db::create_topic(&conn, &topic_write(&normalized))?;
+        // One transaction: a failure in the rematch or the triage rescore must
+        // roll the topic back too, or the command reports an error for a topic
+        // that already exists (a retry would create a duplicate).
+        let tx = conn.unchecked_transaction()?;
+        let id = db::create_topic(&tx, &topic_write(&normalized))?;
         if let Some((blob, model, dim)) = centroid.as_ref() {
-            db::set_topic_centroid(&conn, id, Some(blob), Some(model), Some(*dim))?;
+            db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
         }
-        topics::rematch_topic(&conn, id, topics::REMATCH_WINDOW_DAYS)?;
-        triage::recompute_unread_triage_scores(&conn)?;
-        db::get_topic(&conn, id)?.ok_or_else(|| AppError::code("topicNotFound"))?
+        topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS)?;
+        triage::recompute_unread_triage_scores(&tx)?;
+        let topic = db::get_topic(&tx, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
+        tx.commit()?;
+        topic
     };
     emit_topics_changed(&app);
     Ok(topic)
@@ -5598,21 +5659,38 @@ pub async fn update_topic(
     let centroid = compute_centroid_for(state.inner(), &normalized).await;
     let topic = {
         let conn = state.db.lock().await;
-        db::update_topic(&conn, id, &topic_write(&normalized))?;
+        let before =
+            db::get_topic(&conn, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
+        let old_text = topics::build_topic_embed_text(
+            &before.name,
+            &before.description,
+            &before.seed_tags,
+        );
+        let new_text = topics::build_topic_embed_text(
+            &normalized.name,
+            &normalized.description,
+            &normalized.seed_tags,
+        );
+        let tx = conn.unchecked_transaction()?;
+        db::update_topic(&tx, id, &topic_write(&normalized))?;
         // A ready engine refreshes the centroid; a disabled engine clears it so
         // a stale vector from another model is never scored. An enabled engine
-        // that failed transiently keeps the previous centroid.
+        // that failed transiently keeps the previous centroid — but only while
+        // it still describes the same text; a changed name/description/seeds
+        // make it meaningless, so it is dropped for a later refresh to rebuild.
         if let Some((blob, model, dim)) = centroid.as_ref() {
-            db::set_topic_centroid(&conn, id, Some(blob), Some(model), Some(*dim))?;
+            db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
         } else {
-            let settings = EmbeddingSettings::from_conn(&conn);
-            if settings.engine == "disabled" {
-                db::set_topic_centroid(&conn, id, None, None, None)?;
+            let settings = EmbeddingSettings::from_conn(&tx);
+            if settings.engine == "disabled" || old_text != new_text {
+                db::set_topic_centroid(&tx, id, None, None, None)?;
             }
         }
-        topics::rematch_topic(&conn, id, topics::REMATCH_WINDOW_DAYS)?;
-        triage::recompute_unread_triage_scores(&conn)?;
-        db::get_topic(&conn, id)?.ok_or_else(|| AppError::code("topicNotFound"))?
+        topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS)?;
+        triage::recompute_unread_triage_scores(&tx)?;
+        let topic = db::get_topic(&tx, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
+        tx.commit()?;
+        topic
     };
     emit_topics_changed(&app);
     Ok(topic)
@@ -5622,8 +5700,10 @@ pub async fn update_topic(
 pub async fn delete_topic(app: AppHandle, state: State<'_, AppState>, id: i64) -> AppResult<()> {
     {
         let conn = state.db.lock().await;
-        db::delete_topic(&conn, id)?;
-        triage::recompute_unread_triage_scores(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        db::delete_topic(&tx, id)?;
+        triage::recompute_unread_triage_scores(&tx)?;
+        tx.commit()?;
     }
     emit_topics_changed(&app);
     Ok(())
@@ -5699,10 +5779,19 @@ pub async fn topic_toggle_tag_rule(
     tag: String,
     action: String,
 ) -> AppResult<TopicHealthReport> {
-    let topic = {
+    let (topic, old_text) = {
         let conn = state.db.lock().await;
+        let before = db::get_topic(&conn, topic_id)?
+            .ok_or_else(|| AppError::code("topicNotFound"))?;
+        let old_text = topics::build_topic_embed_text(
+            &before.name,
+            &before.description,
+            &before.seed_tags,
+        );
         topics::toggle_tag_rule(&conn, topic_id, &tag, &action)?;
-        db::get_topic(&conn, topic_id)?.ok_or_else(|| AppError::code("topicNotFound"))?
+        let after = db::get_topic(&conn, topic_id)?
+            .ok_or_else(|| AppError::code("topicNotFound"))?;
+        (after, old_text)
     };
     // Seed edits change the centroid text, too: recompute it outside the lock
     // and rematch once more so vector recall follows the new definition.
@@ -5715,16 +5804,41 @@ pub async fn topic_toggle_tag_rule(
         threshold: topic.threshold,
         pinned: topic.pinned,
     };
-    if let Some((blob, model, dim)) = compute_centroid_for(state.inner(), &normalized).await {
+    let new_text = topics::build_topic_embed_text(
+        &normalized.name,
+        &normalized.description,
+        &normalized.seed_tags,
+    );
+    let computed = compute_centroid_for(state.inner(), &normalized).await;
+    if let Some((blob, model, dim)) = computed {
         let conn = state.db.lock().await;
-        db::set_topic_centroid(&conn, topic_id, Some(&blob), Some(&model), Some(dim))?;
-        topics::rematch_topic(&conn, topic_id, topics::REMATCH_WINDOW_DAYS)?;
-        triage::recompute_unread_triage_scores(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        db::set_topic_centroid(&tx, topic_id, Some(&blob), Some(&model), Some(dim))?;
+        topics::rematch_topic(&tx, topic_id, topics::REMATCH_WINDOW_DAYS)?;
+        triage::recompute_unread_triage_scores(&tx)?;
+        tx.commit()?;
+    } else {
+        let conn = state.db.lock().await;
+        let tx = conn.unchecked_transaction()?;
+        // Seed edits feed the centroid text: without a fresh vector the old one
+        // no longer describes the topic. A mute-only change keeps it.
+        let settings = EmbeddingSettings::from_conn(&tx);
+        if settings.engine == "disabled" || old_text != new_text {
+            db::set_topic_centroid(&tx, topic_id, None, None, None)?;
+        }
+        topics::rematch_topic(&tx, topic_id, topics::REMATCH_WINDOW_DAYS)?;
+        // Tag rules themselves change pinned membership even when no centroid
+        // could be recomputed, so the triage bonus must be rebuilt regardless.
+        triage::recompute_unread_triage_scores(&tx)?;
+        tx.commit()?;
     }
     let report = {
         let conn = state.read().await;
-        let has_engine = EmbeddingSettings::from_conn(&conn).engine != "disabled";
-        topics::compute_health(&conn, topic_id, topics::HEALTH_WINDOW_DAYS, has_engine)?
+        let settings = EmbeddingSettings::from_conn(&conn);
+        // Same definition as `topic_get_health`: vector recall only counts when
+        // this topic's centroid matches the live model (and the engine is on).
+        let has_vectors = topics::centroid_usable(&conn, topic_id, &settings.model_id())?;
+        topics::compute_health(&conn, topic_id, topics::HEALTH_WINDOW_DAYS, has_vectors)?
     };
     emit_topics_changed(&app);
     Ok(report)

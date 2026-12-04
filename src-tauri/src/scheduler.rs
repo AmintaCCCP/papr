@@ -244,8 +244,13 @@ pub fn spawn_embedding_indexer(app: AppHandle) {
             tokio::time::sleep(Duration::from_secs(15)).await;
             let state = refresh_app.state::<AppState>();
             match crate::commands::refresh_stale_topic_centroids(state.inner()).await {
-                Ok(n) if n > 0 => {
-                    log::info!("startup topic centroid refresh rebuilt {n} matches");
+                // Emit whenever centroids were replaced, even if the rematch
+                // found zero matches: the membership may have shrunk, and the
+                // UI would otherwise keep stale lane counts.
+                Ok((applied, rebuilt)) if applied > 0 || rebuilt > 0 => {
+                    log::info!(
+                        "startup topic centroid refresh: {applied} centroid(s), {rebuilt} matches"
+                    );
                     crate::commands::emit_topics_changed(&refresh_app);
                 }
                 Ok(_) => {}

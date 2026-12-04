@@ -175,6 +175,10 @@ export default function TriageDrawer({
               run: () => {
                 window.dispatchEvent(
                   new CustomEvent("papr:create-topic-from-tag", {
+                    // Sidebar claims this event with preventDefault(); without
+                    // `cancelable` that call is a no-op and App's tag fallback
+                    // would also fire.
+                    cancelable: true,
                     detail: { tag: top, articleId: article.id },
                   }),
                 );

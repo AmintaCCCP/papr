@@ -46,13 +46,14 @@ pub struct TriageBatchStats {
 /// from `Rust`. Returns `(normalized_lowercase, display)`; `None` when empty.
 pub fn normalize_tag(raw: &str) -> Option<(String, String)> {
     let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
-    let cleaned: String = stripped
-        .trim()
-        .trim_start_matches('#')
-        .trim()
-        .chars()
-        .take(24)
-        .collect();
+    // Strip every leading `#`/whitespace pair, not just the first: `# #rust`
+    // must normalize to `rust`, and re-normalizing an already-normalized key
+    // must be a no-op (`#rust` -> `rust` -> `rust`).
+    let mut rest = stripped.trim();
+    while let Some(next) = rest.strip_prefix('#') {
+        rest = next.trim_start();
+    }
+    let cleaned: String = rest.chars().take(24).collect();
     if cleaned.is_empty() {
         return None;
     }
@@ -410,9 +411,30 @@ pub fn apply_triage_results(
 /// rows keep their status *and* their high-threshold floor, so a later profile
 /// edit cannot drop a rescued article's badge back below the threshold.
 pub fn recompute_unread_triage_scores(conn: &rusqlite::Connection) -> AppResult<usize> {
+    let rows = db::triaged_unread_rows(conn)?;
+    rescore_rows(conn, rows)
+}
+
+/// Recompute a single article's personal component. Used where a change can
+/// flip its pinned-topic membership (a new embedding vector) far more often
+/// than a full-library rescore would be affordable. No-op without an unread
+/// triage row.
+pub fn recompute_article_triage_score(
+    conn: &rusqlite::Connection,
+    article_id: i64,
+) -> AppResult<usize> {
+    match db::triaged_unread_row(conn, article_id)? {
+        Some(row) => rescore_rows(conn, vec![row]),
+        None => Ok(0),
+    }
+}
+
+fn rescore_rows(
+    conn: &rusqlite::Connection,
+    rows: Vec<(i64, f64, Vec<(String, String)>, bool, i64)>,
+) -> AppResult<usize> {
     let (high_th, low_th) = triage_thresholds(conn);
     let signals = db::interest_signal_map(conn)?;
-    let rows = db::triaged_unread_rows(conn)?;
     // One set load instead of one query per article.
     let pinned_topic_articles = db::pinned_topic_article_ids(conn)?;
     let mut feed_bonus: HashMap<i64, f64> = HashMap::new();
@@ -702,6 +724,21 @@ mod tests {
         assert_eq!(sanitize_reason("line1\nline2\tcontrol").contains('\n'), false);
         let long = "中".repeat(40);
         assert_eq!(sanitize_reason(&long).chars().count(), 25);
+    }
+
+    #[test]
+    fn normalize_tag_is_idempotent() {
+        // Strips every leading `#`/space pair, so a second pass changes nothing.
+        assert_eq!(
+            normalize_tag("# #rust"),
+            Some(("rust".to_string(), "rust".to_string()))
+        );
+        assert_eq!(
+            normalize_tag("# rust"),
+            Some(("rust".to_string(), "rust".to_string()))
+        );
+        let once = normalize_tag("# #rust").unwrap().0;
+        assert_eq!(normalize_tag(&once).unwrap().0, once);
     }
 
     #[test]
