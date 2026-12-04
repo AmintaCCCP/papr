@@ -262,7 +262,7 @@ describe("ArticleList (upward pagination scroll compensation)", () => {
     // them (see SCORED above for why 61 and 65 must be among them).
     useUi.setState({
       importanceOrder: {
-        key: currentListKey({ kind: "all" }, false, false),
+        key: currentListKey({ kind: "all" }, false, false, "all"),
         ids: SCORED,
       },
     });

@@ -5,7 +5,7 @@
 // In-Scope 3). There is intentionally no extra confirm dialog.
 
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { isComposingKey } from "../lib/ime";
@@ -32,6 +32,13 @@ export default function TriageDrawer({
   const [expanded, setExpanded] = useState(false);
   // The drawer pages rather than silently truncating at 100 rows.
   const [limit, setLimit] = useState(100);
+  // One in-flight dismiss at a time: a second undo toast would replace the
+  // first while its committed timeout still fires.
+  const [dismissing, setDismissing] = useState(false);
+  // Guard double-click rescue: a ref catches same-tick repeats, state disables
+  // the row button until the request settles.
+  const rescuingRef = useRef<Set<number>>(new Set());
+  const [rescuingIds, setRescuingIds] = useState<Set<number>>(new Set());
   const listKey = ["triage-low", query, unreadOnly, limit];
 
   const lowQuery = useQuery({
@@ -44,8 +51,19 @@ export default function TriageDrawer({
 
   // `Alt+D` and the command palette both toggle the drawer.
   useEffect(() => {
-    if (lowCount <= 0) return;
-    const toggle = () => setExpanded((v) => !v);
+    const toggle = () => {
+      // Registered even with an empty queue so the command palette's toggle is
+      // not a silent no-op; say why there is nothing to open.
+      if (lowCount <= 0) {
+        useToasts.getState().push({
+          text: t("triage.drawerEmpty"),
+          tone: "default",
+          duration: 4000,
+        });
+        return;
+      }
+      setExpanded((v) => !v);
+    };
     const onKey = (e: KeyboardEvent) => {
       if (isComposingKey(e)) return;
       if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.code !== "KeyD") return;
@@ -66,7 +84,7 @@ export default function TriageDrawer({
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("papr:triage-toggle-drawer", toggle);
     };
-  }, [lowCount]);
+  }, [lowCount, t]);
 
   if (lowCount <= 0) return null;
 
@@ -112,11 +130,13 @@ export default function TriageDrawer({
   // now; the undo snapshot must be fixed at click time. The backend caps one
   // dismiss at 500 rows, so the toast reports the ids actually captured.
   const dismiss = async () => {
-    if (expanded) {
-      runDismiss(rows.map((r) => r.id));
-      return;
-    }
+    if (dismissing) return;
+    setDismissing(true);
     try {
+      if (expanded) {
+        runDismiss(rows.map((r) => r.id));
+        return;
+      }
       const list = await api.triageListLowReview(
         query,
         unreadOnly,
@@ -129,10 +149,15 @@ export default function TriageDrawer({
         tone: "error",
         duration: 7000,
       });
+    } finally {
+      setDismissing(false);
     }
   };
 
   const rescue = async (article: ArticleSummary) => {
+    if (rescuingRef.current.has(article.id)) return;
+    rescuingRef.current.add(article.id);
+    setRescuingIds(new Set(rescuingRef.current));
     try {
       const tags = await api.triageRescueArticle(article.id);
       void qc.invalidateQueries({ queryKey: ["triage-low", query, unreadOnly] });
@@ -163,6 +188,9 @@ export default function TriageDrawer({
         tone: "error",
         duration: 7000,
       });
+    } finally {
+      rescuingRef.current.delete(article.id);
+      setRescuingIds(new Set(rescuingRef.current));
     }
   };
 
@@ -184,7 +212,7 @@ export default function TriageDrawer({
             type="button"
             className="triage-dismiss-btn"
             onClick={() => void dismiss()}
-            disabled={expanded ? rows.length === 0 : lowCount === 0}
+            disabled={dismissing || (expanded ? rows.length === 0 : lowCount === 0)}
           >
             {t("triage.drawerDismissAll", { count: expanded ? rows.length : lowCount })}
           </button>
@@ -240,12 +268,13 @@ export default function TriageDrawer({
                 type="button"
                 className="triage-rescue-btn"
                 onClick={() => void rescue(a)}
+                disabled={rescuingIds.has(a.id)}
               >
                 {t("triage.rescueShort")}
               </button>
             </div>
           ))}
-          {rows.length >= limit && rows.length < lowCount && (
+          {rows.length >= limit && rows.length < lowCount && limit < 500 && (
             <button
               type="button"
               className="triage-drawer-more"

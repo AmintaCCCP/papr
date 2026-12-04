@@ -1212,6 +1212,8 @@
     "profileEmpty": "興味シグナルはまだありません。",
     "removeSignal": "シグナルを削除",
     "emptyLow": "レビューする低関連記事はありません。",
+    "runUnavailable": "このビューでは AI トリアージを実行できません。タイムラインに切り替えてください。",
+    "selectLowFirst": "救済する低関連記事を選択してください。",
     "emptyPick": "高シグナルの記事はまだありません。",
     "emptyUntriaged": "すべての記事がトリアージ済みです。",
     "noAiConfigured": "AI が未設定です。クラウドキーかローカル Ollama モデルを設定してから実行してください。",

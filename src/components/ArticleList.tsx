@@ -210,10 +210,18 @@ export default function ArticleList({ onToast }: Props) {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen("triage-updated", () => {
+    void listen<string>("triage-updated", (e) => {
+      // Counts and the drawer queue are safe to refresh immediately. The main
+      // list is not: a silent post-refresh triage run can fold rows away under
+      // a user who is mid-read, so queue it behind `pendingListRefresh` (the
+      // same protection App.tsx uses for feeds-updated).
       void qc.invalidateQueries({ queryKey: ["triage-counts"] });
-      void qc.invalidateQueries({ queryKey: ["articles"] });
       void qc.invalidateQueries({ queryKey: ["triage-low"] });
+      if (e.payload === "background") {
+        useUi.getState().markListRefreshPending();
+      } else {
+        void qc.invalidateQueries({ queryKey: ["articles"] });
+      }
     }).then((fn) => {
       // The component may unmount before `listen` resolves; in that case
       // unregister immediately instead of leaking the listener.
@@ -253,7 +261,11 @@ export default function ArticleList({ onToast }: Props) {
   useEffect(() => {
     const rescueSelectedLow = () => {
       const art = items.find((a) => a.id === selectedId);
-      if (art?.triage?.status !== "low") return;
+      if (art?.triage?.status !== "low") {
+        // Command palette and Shift+R share this handler; never fail silently.
+        toast.show(t("triage.selectLowFirst"));
+        return;
+      }
       void api
         .triageRescueArticle(art.id)
         .then(() => {
@@ -295,6 +307,7 @@ export default function ArticleList({ onToast }: Props) {
     };
     const onRun = () => {
       if (!triageProtected) startTriage();
+      else toast.show(t("triage.runUnavailable"));
     };
     window.addEventListener("keydown", onKey);
     window.addEventListener("papr:triage-run", onRun);
@@ -507,7 +520,7 @@ export default function ArticleList({ onToast }: Props) {
   // virtual list down to it (see the locate effect below); if it's filtered out
   // (null), drop the unread filter so it rejoins the list and locate again.
   const revealedForRef = useRef<number | null>(null);
-  const lookupRef = useRef<number | null>(null);
+  const lookupRef = useRef<string | null>(null);
   const [locate, setLocate] = useState<{ id: number; rank: number } | null>(null);
   useEffect(() => {
     if (readerBackStackLen > 0) return;
@@ -525,12 +538,15 @@ export default function ArticleList({ onToast }: Props) {
     // get marked read on open, and then the page query filters it right back
     // out), so switch to "all" first, then page to it. Only reached for an
     // article below the loaded window — a recent one is already in view.
-    if (lookupRef.current === selectedId) return;
+    // Bind the lookup cache to the full list context, not just the article id:
+    // switching `all` → `low` must retry a lookup that previously returned null.
+    const lookupKey = `${selectedId}|${JSON.stringify(query)}|${unreadOnly}|${sortOldest}|${triageFilter}`;
+    if (lookupRef.current === lookupKey) return;
     if (unreadOnly) {
       toggleUnreadOnly();
       return;
     }
-    lookupRef.current = selectedId;
+    lookupRef.current = lookupKey;
     const target = selectedId;
     api
       .articleIndex(query, false, sortOldest, target, triageFilter)
@@ -540,7 +556,7 @@ export default function ArticleList({ onToast }: Props) {
       })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, items, readerBackStackLen]);
+  }, [selectedId, items, readerBackStackLen, query, unreadOnly, sortOldest, triageFilter]);
 
   // Drive the located article into view. If it's outside the loaded window,
   // jump the paging anchor to its page so the list reloads *only* there (rather

@@ -15,7 +15,7 @@ export function currentListKey(
   query: ArticleQuery,
   unreadOnly: boolean,
   sortOldest: boolean,
-  triageFilter: TriageFilter = "all",
+  triageFilter: TriageFilter,
 ): string {
   return `${JSON.stringify(query)}|${unreadOnly}|${sortOldest}|${triageFilter}`;
 }

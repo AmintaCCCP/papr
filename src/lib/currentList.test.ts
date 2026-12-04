@@ -162,13 +162,16 @@ describe("currentListKey (list-context signature)", () => {
   const feed: ArticleQuery = { kind: "feed", value: 5 };
 
   it("is stable for identical arguments", () => {
-    expect(currentListKey(feed, true, false)).toBe(currentListKey(feed, true, false));
+    expect(currentListKey(feed, true, false, "all")).toBe(
+      currentListKey(feed, true, false, "all"),
+    );
   });
 
   it("distinguishes query, unread filter and sort order", () => {
-    const base = currentListKey(feed, true, false);
-    expect(currentListKey({ kind: "feed", value: 6 }, true, false)).not.toBe(base);
-    expect(currentListKey(feed, false, false)).not.toBe(base);
-    expect(currentListKey(feed, true, true)).not.toBe(base);
+    const base = currentListKey(feed, true, false, "all");
+    expect(currentListKey({ kind: "feed", value: 6 }, true, false, "all")).not.toBe(base);
+    expect(currentListKey(feed, false, false, "all")).not.toBe(base);
+    expect(currentListKey(feed, true, true, "all")).not.toBe(base);
+    expect(currentListKey(feed, true, false, "pick")).not.toBe(base);
   });
 });
