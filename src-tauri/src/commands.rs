@@ -1967,12 +1967,17 @@ pub async fn set_setting(
     value: String,
 ) -> AppResult<()> {
     let conn = state.db.lock().await;
-    db::set_setting(&conn, &key, &value)?;
-    // Reclassifying by threshold is a pure re-score: no model call, and the
-    // list/counts must refresh so the new pills take effect immediately.
     if key == "triage_high_threshold" || key == "triage_low_threshold" {
-        triage::recompute_unread_triage_scores(&conn)?;
+        // Write and re-score in one transaction: if the recompute fails, the
+        // setting must roll back too, or later batches would read a new
+        // threshold that the existing rows never saw.
+        let tx = conn.unchecked_transaction()?;
+        db::set_setting(&tx, &key, &value)?;
+        triage::recompute_unread_triage_scores(&tx)?;
+        tx.commit()?;
         let _ = app.emit("triage-updated", ());
+    } else {
+        db::set_setting(&conn, &key, &value)?;
     }
     Ok(())
 }
@@ -5950,18 +5955,9 @@ pub(crate) async fn run_triage_batch_inner(
                             remaining: total - done,
                         },
                     );
-                    triage_emit(
-                        &on_event,
-                        TriageProgressEvent::Done {
-                            run_id: run_id.clone(),
-                            done,
-                            high,
-                            low,
-                            failed,
-                            cancelled: false,
-                        },
-                    );
-                    return Ok(());
+                    // Fall through to the shared tail: it emits Done and the
+                    // `triage-updated` refresh for the batches already applied.
+                    break;
                 }
                 Err(e) => return Err(e),
             }
@@ -6123,9 +6119,11 @@ pub async fn triage_rescue_article(
         let conn = state.db.lock().await;
         let (high_th, _) = triage::triage_thresholds(&conn);
         let tags = db::rescue_article_triage(&conn, article_id, high_th)?;
-        // The rescue bumps this article's tags, so other unread articles that
-        // share them may now deserve a higher score. Zero LLM calls.
-        triage::recompute_unread_triage_scores(&conn)?;
+        // The rescue itself is committed; a re-score failure must not make the
+        // command look as though the rescue failed.
+        if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
+            log::warn!("triage recompute after rescue failed: {e}");
+        }
         tags
     };
     let _ = app.emit("feeds-updated", 0);
