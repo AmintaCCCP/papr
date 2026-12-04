@@ -239,11 +239,7 @@ pub fn apply_recomputed_centroids(
         // deleted meanwhile. Only write a centroid that still describes the
         // saved definition, and make the write + its rematch atomic: a failed
         // rematch must not leave a centroid the drift check would trust.
-        let Some(topic) = db::get_topic(conn, item.topic_id)? else {
-            continue;
-        };
-        if build_topic_embed_text(&topic.name, &topic.description, &topic.seed_tags) != item.embed_text
-        {
+        if !centroid_write_is_current(conn, item.topic_id, &item.embed_text, &item.model)? {
             continue;
         }
         let tx = conn.unchecked_transaction()?;
@@ -259,6 +255,53 @@ pub fn apply_recomputed_centroids(
         applied += 1;
     }
     Ok((applied, total))
+}
+
+/// Whether a centroid computed outside the lock may still be written. Inference
+/// is slow, so re-read the definition and the live model at write time: the
+/// same guard serves the background refresh and the tag-rule toggle, so a stale
+/// result can never overwrite a newer definition's centroid.
+pub fn centroid_write_is_current(
+    conn: &Connection,
+    topic_id: i64,
+    embed_text: &str,
+    model: &str,
+) -> AppResult<bool> {
+    let Some(topic) = db::get_topic(conn, topic_id)? else {
+        return Ok(false);
+    };
+    Ok(build_topic_embed_text(&topic.name, &topic.description, &topic.seed_tags) == embed_text
+        && active_embedding_model(conn).as_deref() == Some(model))
+}
+
+/// Topics whose centroid could not be recomputed (model not downloaded, engine
+/// unavailable) must still drop the old model's vector and rebuild their
+/// matches from tags/titles only. Otherwise stale memberships — and the `+1.0`
+/// triage bonus they feed — survive the model switch.
+pub fn drop_unusable_centroids_and_rematch(
+    conn: &Connection,
+    topic_ids: &[i64],
+    current_model: Option<&str>,
+) -> AppResult<(usize, usize)> {
+    let mut cleared = 0usize;
+    let mut rebuilt = 0usize;
+    for &id in topic_ids {
+        // Re-checked under the write lock: a concurrent refresh may have saved a
+        // usable centroid for the live model while we were giving up.
+        let usable = match current_model {
+            Some(model) => !centroid_is_stale(conn, id, model)?,
+            None => false,
+        };
+        if usable {
+            continue;
+        }
+        let tx = conn.unchecked_transaction()?;
+        db::set_topic_centroid(&tx, id, None, None, None)?;
+        rebuilt += rematch_topic(&tx, id, REMATCH_WINDOW_DAYS)?;
+        tx.commit()?;
+        cleared += 1;
+    }
+    Ok((cleared, rebuilt))
 }
 
 /// The hybrid score for one article against one topic.
@@ -414,6 +457,18 @@ fn usable_vec<'a>(
     }
 }
 
+/// The one age gate both the incremental matcher and the triage `+1.0` bonus
+/// share. An article outside `window_days` must never gain (or keep) a topic
+/// membership: the next full rematch would drop it again, flipping the score.
+fn article_in_window(conn: &Connection, article_id: i64, window_days: i64) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT datetime(COALESCE(published_at, fetched_at)) >= datetime('now', ?1)
+         FROM articles WHERE id = ?2",
+        params![format!("-{window_days} days"), article_id],
+        |r| r.get(0),
+    )?)
+}
+
 fn article_row(conn: &Connection, article_id: i64) -> AppResult<Option<(String, String)>> {
     Ok(conn
         .query_row(
@@ -478,12 +533,7 @@ pub fn match_single_article_all_topics(conn: &Connection, article_id: i64) -> Ap
     // Same age window as `rematch_topic`, which replaces the topic's whole
     // cache: an incremental hit outside it would silently vanish on the next
     // full rematch, so it must not be written (and an existing row is dropped).
-    let in_window: bool = conn.query_row(
-        "SELECT datetime(COALESCE(published_at, fetched_at)) >= datetime('now', ?1)
-         FROM articles WHERE id = ?2",
-        params![format!("-{REMATCH_WINDOW_DAYS} days"), article_id],
-        |r| r.get(0),
-    )?;
+    let in_window = article_in_window(conn, article_id, REMATCH_WINDOW_DAYS)?;
     if !in_window {
         for topic in db::list_topics(conn)? {
             db::delete_topic_match(conn, topic.id, article_id)?;
@@ -540,6 +590,11 @@ pub fn pinned_topic_bonus_for_tags(
         return 0.0;
     };
     if kind != "standard" {
+        return 0.0;
+    }
+    // Same age window as the matcher: bonuses outside it would appear now and
+    // vanish on the next recompute (which reads the persisted memberships).
+    if !article_in_window(conn, article_id, REMATCH_WINDOW_DAYS).unwrap_or(false) {
         return 0.0;
     }
     let Ok(defs) = load_defs(conn) else {
@@ -1175,6 +1230,112 @@ mod tests {
         conn.execute("UPDATE topics SET pinned=0 WHERE id=?1", params![topic])
             .unwrap();
         approx(pinned_topic_bonus_for_tags(&conn, a, &tags), 0.0);
+    }
+
+    #[test]
+    fn triage_topic_bonus_honours_the_rematch_window() {
+        let conn = conn();
+        let fresh = seed_article(&conn, "fresh-bonus", "AI news", 1);
+        let old = seed_article(&conn, "old-bonus", "AI history", REMATCH_WINDOW_DAYS + 10);
+        set_tags(&conn, fresh, &["ai"]);
+        set_tags(&conn, old, &["ai"]);
+        new_topic(&conn, &["ai"], 0.60);
+        let tags: HashSet<String> = ["ai".to_string()].into_iter().collect();
+        approx(pinned_topic_bonus_for_tags(&conn, fresh, &tags), 1.0);
+        // Outside the rematch window the matcher writes no membership, so the
+        // initial score must not invent one: the later recompute (which reads
+        // persisted memberships) would clobber it and flip the status.
+        approx(pinned_topic_bonus_for_tags(&conn, old, &tags), 0.0);
+        assert_eq!(match_single_article_all_topics(&conn, old).unwrap(), 0);
+        approx(pinned_topic_bonus_for_tags(&conn, old, &tags), 0.0);
+    }
+
+    fn set_embedding_engine(conn: &Connection, engine: &str, ollama_model: &str) {
+        db::set_setting(conn, crate::embeddings::SETTING_ENGINE, engine).unwrap();
+        db::set_setting(conn, crate::embeddings::SETTING_OLLAMA_MODEL, ollama_model).unwrap();
+        db::set_setting(
+            conn,
+            crate::embeddings::SETTING_OLLAMA_URL,
+            "http://localhost:11434",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unavailable_model_drops_old_centroid_and_rematches_from_tags() {
+        let conn = conn();
+        let tagged = seed_article(&conn, "tagged", "AI roundup", 1);
+        set_tags(&conn, tagged, &["ai"]);
+        let vector_only = seed_article(&conn, "vector-only", "完全不同标题", 1);
+        set_tags(&conn, vector_only, &["unrelated"]);
+        let topic = new_topic(&conn, &["ai"], 0.60);
+
+        // Old engine: one tag match, plus one vector-only match.
+        set_embedding_engine(&conn, "ollama", "old-model");
+        let old_model = EmbeddingSettings::from_conn(&conn).model_id();
+        db::set_topic_centroid(
+            &conn,
+            topic,
+            Some(&embeddings::encode_f32_le(&[1.0, 0.0])),
+            Some(&old_model),
+            Some(2),
+        )
+        .unwrap();
+        set_vec(&conn, tagged, &old_model, &[1.0, 0.0]);
+        set_vec(&conn, vector_only, &old_model, &[1.0, 0.0]);
+        assert_eq!(rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap(), 2);
+
+        // The new model cannot embed here, so the refresh gives up before
+        // writing a vector. The old model's centroid must still be retired and
+        // the matches rebuilt from tags/titles only.
+        set_embedding_engine(&conn, "ollama", "new-model");
+        let new_model = EmbeddingSettings::from_conn(&conn).model_id();
+        assert_ne!(old_model, new_model);
+        assert_eq!(
+            drop_unusable_centroids_and_rematch(&conn, &[topic], Some(&new_model)).unwrap(),
+            (1, 1)
+        );
+        assert!(db::topic_centroid(&conn, topic).unwrap().is_none());
+        let mut stmt = conn
+            .prepare("SELECT article_id FROM topic_articles WHERE topic_id = ?1 ORDER BY article_id")
+            .unwrap();
+        let hits: Vec<i64> = stmt
+            .query_map(params![topic], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(hits, vec![tagged]);
+    }
+
+    #[test]
+    fn centroid_write_guard_rejects_a_result_for_an_older_definition() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        set_embedding_engine(&conn, "ollama", "live-model");
+        let live_model = EmbeddingSettings::from_conn(&conn).model_id();
+        let topics_own = db::get_topic(&conn, topic).unwrap().unwrap();
+        let asked_text = build_topic_embed_text(
+            &topics_own.name,
+            &topics_own.description,
+            &topics_own.seed_tags,
+        );
+        assert!(centroid_write_is_current(&conn, topic, &asked_text, &live_model).unwrap());
+
+        // A concurrent `update_topic` replaced the definition while inference
+        // ran: our vector describes the old text and must be discarded.
+        conn.execute("UPDATE topics SET name='AI Infra' WHERE id=?1", params![topic])
+            .unwrap();
+        assert!(!centroid_write_is_current(&conn, topic, &asked_text, &live_model).unwrap());
+        let current_text = db::get_topic(&conn, topic)
+            .unwrap()
+            .map(|t| build_topic_embed_text(&t.name, &t.description, &t.seed_tags))
+            .unwrap();
+        // A vector from a model that is no longer live is discarded too.
+        assert!(
+            !centroid_write_is_current(&conn, topic, &current_text, "ollama:other@http://x")
+                .unwrap()
+        );
+        assert!(centroid_write_is_current(&conn, topic, &current_text, &live_model).unwrap());
     }
 
     #[test]

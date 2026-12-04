@@ -5529,6 +5529,7 @@ pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult
         return Ok((0, 0));
     }
     let mut items = Vec::with_capacity(stale.len());
+    let mut unusable: Vec<i64> = Vec::new();
     for topic in &stale {
         match topics::compute_centroid(
             &state.embeddings,
@@ -5550,14 +5551,17 @@ pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult
                     &topic.seed_tags,
                 ),
             }),
-            None => log::warn!(
-                "topic {} centroid not refreshed: embedding engine unavailable for {}",
-                topic.id,
-                settings.model_id()
-            ),
+            None => {
+                log::warn!(
+                    "topic {} centroid not refreshed: embedding engine unavailable for {}",
+                    topic.id,
+                    settings.model_id()
+                );
+                unusable.push(topic.id);
+            }
         }
     }
-    if items.is_empty() {
+    if items.is_empty() && unusable.is_empty() {
         return Ok((0, 0));
     }
     let conn = state.db.lock().await;
@@ -5566,11 +5570,15 @@ pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult
     let current = EmbeddingSettings::from_conn(&conn);
     let current_model = (current.engine != "disabled").then(|| current.model_id());
     items.retain(|item| current_model.as_deref() == Some(item.model.as_str()));
-    if items.is_empty() {
-        return Ok((0, 0));
-    }
-    let (applied, rebuilt) =
+    let (mut applied, mut rebuilt) =
         topics::apply_recomputed_centroids(&conn, &items, topics::REMATCH_WINDOW_DAYS)?;
+    // A model that is not downloaded (or an engine that cannot embed) still has
+    // to retire the previous model's centroid and rebuild tag/title matches, so
+    // stale memberships do not keep their triage bonus after the switch.
+    let (cleared, rematched) =
+        topics::drop_unusable_centroids_and_rematch(&conn, &unusable, current_model.as_deref())?;
+    applied += cleared;
+    rebuilt += rematched;
     triage::recompute_unread_triage_scores(&conn)?;
     log::info!(
         "recomputed {applied} topic centroid(s) for {} after model drift; {rebuilt} matches rebuilt",
@@ -5810,25 +5818,42 @@ pub async fn topic_toggle_tag_rule(
         &normalized.seed_tags,
     );
     let computed = compute_centroid_for(state.inner(), &normalized).await;
-    if let Some((blob, model, dim)) = computed {
+    {
         let conn = state.db.lock().await;
+        // Inference ran outside the lock: `update_topic` may have saved a newer
+        // definition and centroid meanwhile. Same guard as the background
+        // refresh — an old vector is dropped instead of overwriting the newer.
+        let accepted = match &computed {
+            Some((_, model, _)) => {
+                topics::centroid_write_is_current(&conn, topic_id, &new_text, model)?
+            }
+            None => false,
+        };
+        if computed.is_some() && !accepted {
+            log::info!(
+                "discarding topic {topic_id} centroid: definition or embedding model changed during inference"
+            );
+        }
         let tx = conn.unchecked_transaction()?;
-        db::set_topic_centroid(&tx, topic_id, Some(&blob), Some(&model), Some(dim))?;
-        topics::rematch_topic(&tx, topic_id, topics::REMATCH_WINDOW_DAYS)?;
-        triage::recompute_unread_triage_scores(&tx)?;
-        tx.commit()?;
-    } else {
-        let conn = state.db.lock().await;
-        let tx = conn.unchecked_transaction()?;
-        // Seed edits feed the centroid text: without a fresh vector the old one
-        // no longer describes the topic. A mute-only change keeps it.
-        let settings = EmbeddingSettings::from_conn(&tx);
-        if settings.engine == "disabled" || old_text != new_text {
-            db::set_topic_centroid(&tx, topic_id, None, None, None)?;
+        if let (true, Some((blob, model, dim))) = (accepted, &computed) {
+            db::set_topic_centroid(&tx, topic_id, Some(blob), Some(model), Some(*dim))?;
+        }
+        if !accepted {
+            // Seed edits feed the centroid text: without a fresh vector the old
+            // one no longer describes the live definition. A mute-only change
+            // keeps it, and so does a definition saved concurrently (its
+            // centroid is newer).
+            let current_text = db::get_topic(&tx, topic_id)?
+                .map(|t| topics::build_topic_embed_text(&t.name, &t.description, &t.seed_tags))
+                .unwrap_or_default();
+            let settings = EmbeddingSettings::from_conn(&tx);
+            if current_text == new_text && (settings.engine == "disabled" || old_text != new_text) {
+                db::set_topic_centroid(&tx, topic_id, None, None, None)?;
+            }
         }
         topics::rematch_topic(&tx, topic_id, topics::REMATCH_WINDOW_DAYS)?;
-        // Tag rules themselves change pinned membership even when no centroid
-        // could be recomputed, so the triage bonus must be rebuilt regardless.
+        // Tag rules change pinned membership even when no centroid could be
+        // recomputed, so the triage bonus is rebuilt in every path.
         triage::recompute_unread_triage_scores(&tx)?;
         tx.commit()?;
     }
