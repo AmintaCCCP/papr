@@ -320,7 +320,8 @@ pub fn apply_triage_results(
 
 /// Recompute every unread triaged article's personal component with zero LLM
 /// calls. Used after a rescue, a threshold change or a profile edit. Rescued
-/// rows keep their status.
+/// rows keep their status *and* their high-threshold floor, so a later profile
+/// edit cannot drop a rescued article's badge back below the threshold.
 pub fn recompute_unread_triage_scores(conn: &rusqlite::Connection) -> AppResult<usize> {
     let (high_th, low_th) = triage_thresholds(conn);
     let signals = db::interest_signal_map(conn)?;
@@ -334,6 +335,13 @@ pub fn recompute_unread_triage_scores(conn: &rusqlite::Connection) -> AppResult<
         let tags_display: Vec<String> = tags.into_iter().map(|(_, d)| d).collect();
         let (interest_delta, final_score) =
             compute_final_score(base_score, &tags_display, &signals, bonus, 0.0);
+        // A rescue lifted this row to the high threshold; recomputing must not
+        // undo that floor just because the learned weight is small.
+        let final_score = if rescued {
+            final_score.max(high_th)
+        } else {
+            final_score
+        };
         let status = resolve_triage_status(final_score, rescued, high_th, low_th);
         updates.push((article_id, interest_delta, final_score, status.to_string()));
     }
@@ -475,6 +483,13 @@ mod tests {
         assert!(weight >= 1.8, "weight was {weight}");
 
         recompute_unread_triage_scores(&conn).unwrap();
+        let rescued_meta = triage_meta(&conn, low);
+        assert_eq!(rescued_meta.status, "rescued");
+        assert!(
+            rescued_meta.final_score.unwrap() >= DEFAULT_HIGH_THRESHOLD,
+            "rescued score fell below the floor: {:?}",
+            rescued_meta.final_score
+        );
         assert_eq!(triage_meta(&conn, other).status, "high");
         assert!(triage_meta(&conn, other).final_score.unwrap() >= DEFAULT_HIGH_THRESHOLD);
     }
