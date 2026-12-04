@@ -5570,16 +5570,23 @@ pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult
     let current = EmbeddingSettings::from_conn(&conn);
     let current_model = (current.engine != "disabled").then(|| current.model_id());
     items.retain(|item| current_model.as_deref() == Some(item.model.as_str()));
+    // One transaction for centroids, matches and scores: a failure halfway
+    // through must not leave a centroid the drift check trusts next to stale
+    // matches and an unrevised score. Inference already finished above, so
+    // nothing here waits on the engine.
+    let tx = conn.unchecked_transaction()?;
     let (mut applied, mut rebuilt) =
-        topics::apply_recomputed_centroids(&conn, &items, topics::REMATCH_WINDOW_DAYS)?;
+        topics::apply_recomputed_centroids(&tx, &items, topics::REMATCH_WINDOW_DAYS)?;
     // A model that is not downloaded (or an engine that cannot embed) still has
     // to retire the previous model's centroid and rebuild tag/title matches, so
     // stale memberships do not keep their triage bonus after the switch.
     let (cleared, rematched) =
-        topics::drop_unusable_centroids_and_rematch(&conn, &unusable, current_model.as_deref())?;
+        topics::drop_unusable_centroids_and_rematch(&tx, &unusable, current_model.as_deref())?;
     applied += cleared;
     rebuilt += rematched;
-    triage::recompute_unread_triage_scores(&conn)?;
+    triage::recompute_unread_triage_scores(&tx)?;
+    tx.commit()?;
+    drop(conn);
     log::info!(
         "recomputed {applied} topic centroid(s) for {} after model drift; {rebuilt} matches rebuilt",
         current_model.as_deref().unwrap_or(""),
@@ -5643,8 +5650,17 @@ pub async fn create_topic(
         // that already exists (a retry would create a duplicate).
         let tx = conn.unchecked_transaction()?;
         let id = db::create_topic(&tx, &topic_write(&normalized))?;
+        // Inference ran before the lock: only a vector for the engine that is
+        // live now may be stored. A switch mid-flight leaves the topic with no
+        // centroid, which the drift refresh rebuilds for the new model.
+        let live_model = {
+            let settings = EmbeddingSettings::from_conn(&tx);
+            (settings.engine != "disabled").then(|| settings.model_id())
+        };
         if let Some((blob, model, dim)) = centroid.as_ref() {
-            db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
+            if live_model.as_deref() == Some(model.as_str()) {
+                db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
+            }
         }
         topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS)?;
         triage::recompute_unread_triage_scores(&tx)?;
@@ -5686,13 +5702,20 @@ pub async fn update_topic(
         // that failed transiently keeps the previous centroid — but only while
         // it still describes the same text; a changed name/description/seeds
         // make it meaningless, so it is dropped for a later refresh to rebuild.
-        if let Some((blob, model, dim)) = centroid.as_ref() {
+        //
+        // Inference ran before the lock: if the engine switched mid-flight the
+        // vector belongs to a model that is no longer live, so discard it rather
+        // than overwriting a centroid the new engine already has.
+        let settings = EmbeddingSettings::from_conn(&tx);
+        let live_model = (settings.engine != "disabled").then(|| settings.model_id());
+        let accepted = match centroid.as_ref() {
+            Some((_, model, _)) => live_model.as_deref() == Some(model.as_str()),
+            None => false,
+        };
+        if let (true, Some((blob, model, dim))) = (accepted, centroid.as_ref()) {
             db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
-        } else {
-            let settings = EmbeddingSettings::from_conn(&tx);
-            if settings.engine == "disabled" || old_text != new_text {
-                db::set_topic_centroid(&tx, id, None, None, None)?;
-            }
+        } else if settings.engine == "disabled" || old_text != new_text {
+            db::set_topic_centroid(&tx, id, None, None, None)?;
         }
         topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS)?;
         triage::recompute_unread_triage_scores(&tx)?;
@@ -5749,6 +5772,12 @@ pub async fn topic_preview_matches(
         crate::embeddings::decode_f32_le(&blob).map(|vec| (vec, model, dim))
     });
     let conn = state.read().await;
+    // Inference ran before the read lock: if the engine switched meanwhile the
+    // vector belongs to the old model, and previewing with it would mix models
+    // (the saving path never would). Drop it and preview tag/title only.
+    let active = topics::active_embedding_model(&conn);
+    let centroid =
+        centroid.filter(|(_, model, _)| active.as_deref() == Some(model.as_str()));
     topics::preview_matches(
         &conn,
         &normalized,
@@ -5787,45 +5816,39 @@ pub async fn topic_toggle_tag_rule(
     tag: String,
     action: String,
 ) -> AppResult<TopicHealthReport> {
-    let (topic, old_text) = {
+    // Read the base definition and the centroid it currently carries. Nothing
+    // is written yet: a failed later step must not leave a committed tag rule
+    // with stale matches and scores behind.
+    let (before, before_centroid) = {
         let conn = state.db.lock().await;
         let before = db::get_topic(&conn, topic_id)?
             .ok_or_else(|| AppError::code("topicNotFound"))?;
-        let old_text = topics::build_topic_embed_text(
-            &before.name,
-            &before.description,
-            &before.seed_tags,
-        );
-        topics::toggle_tag_rule(&conn, topic_id, &tag, &action)?;
-        let after = db::get_topic(&conn, topic_id)?
-            .ok_or_else(|| AppError::code("topicNotFound"))?;
-        (after, old_text)
+        (before, db::topic_centroid(&conn, topic_id)?)
     };
-    // Seed edits change the centroid text, too: recompute it outside the lock
-    // and rematch once more so vector recall follows the new definition.
-    let normalized = topics::NormalizedTopic {
-        name: topic.name.clone(),
-        description: topic.description.clone(),
-        color: topic.color.clone(),
-        seed_tags: topic.seed_tags.clone(),
-        muted_tags: topic.muted_tags.clone(),
-        threshold: topic.threshold,
-        pinned: topic.pinned,
-    };
-    let new_text = topics::build_topic_embed_text(
-        &normalized.name,
-        &normalized.description,
-        &normalized.seed_tags,
-    );
-    let computed = compute_centroid_for(state.inner(), &normalized).await;
+    let old_text =
+        topics::build_topic_embed_text(&before.name, &before.description, &before.seed_tags);
+    let planned = topics::planned_tag_rule(&before, &tag, &action)?;
+    // Seed edits change the centroid text, too: inference runs outside the lock.
+    let new_text =
+        topics::build_topic_embed_text(&planned.name, &planned.description, &planned.seed_tags);
+    let computed = compute_centroid_for(state.inner(), &planned).await;
     {
         let conn = state.db.lock().await;
-        // Inference ran outside the lock: `update_topic` may have saved a newer
-        // definition and centroid meanwhile. Same guard as the background
-        // refresh — an old vector is dropped instead of overwriting the newer.
+        // Inference ran outside the lock: re-read the definition and apply the
+        // rule to *that* row, so a concurrent non-embedding edit is not
+        // reverted. The lists are identical when nothing changed meanwhile.
+        let current = db::get_topic(&conn, topic_id)?
+            .ok_or_else(|| AppError::code("topicNotFound"))?;
+        let live = topics::planned_tag_rule(&current, &tag, &action)?;
+        let live_text =
+            topics::build_topic_embed_text(&live.name, &live.description, &live.seed_tags);
+        let settings = EmbeddingSettings::from_conn(&conn);
+        let live_model = (settings.engine != "disabled").then(|| settings.model_id());
+        // Only a vector for the live model and the definition being saved now
+        // may be written.
         let accepted = match &computed {
             Some((_, model, _)) => {
-                topics::centroid_write_is_current(&conn, topic_id, &new_text, model)?
+                live_model.as_deref() == Some(model.as_str()) && live_text == new_text
             }
             None => false,
         };
@@ -5834,20 +5857,20 @@ pub async fn topic_toggle_tag_rule(
                 "discarding topic {topic_id} centroid: definition or embedding model changed during inference"
             );
         }
+        // One transaction: rule, centroid, final matches and triage scores
+        // commit together, and nothing is observable until it does.
         let tx = conn.unchecked_transaction()?;
+        topics::write_tag_rule(&tx, topic_id, &live)?;
         if let (true, Some((blob, model, dim))) = (accepted, &computed) {
             db::set_topic_centroid(&tx, topic_id, Some(blob), Some(model), Some(*dim))?;
-        }
-        if !accepted {
+        } else {
             // Seed edits feed the centroid text: without a fresh vector the old
             // one no longer describes the live definition. A mute-only change
-            // keeps it, and so does a definition saved concurrently (its
-            // centroid is newer).
-            let current_text = db::get_topic(&tx, topic_id)?
-                .map(|t| topics::build_topic_embed_text(&t.name, &t.description, &t.seed_tags))
-                .unwrap_or_default();
-            let settings = EmbeddingSettings::from_conn(&tx);
-            if current_text == new_text && (settings.engine == "disabled" || old_text != new_text) {
+            // keeps it. Only the centroid this call started from may be
+            // cleared — a concurrent refresh may already have saved one for the
+            // live model, and that one must survive.
+            let replaced = db::topic_centroid(&tx, topic_id)? != before_centroid;
+            if !replaced && (settings.engine == "disabled" || old_text != new_text) {
                 db::set_topic_centroid(&tx, topic_id, None, None, None)?;
             }
         }

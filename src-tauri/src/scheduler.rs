@@ -276,6 +276,34 @@ pub fn spawn_embedding_indexer(app: AppHandle) {
                     break;
                 }
             }
+            // Vector recall must recover on its own once the engine is usable
+            // again (a finished download, a reachable server): topics whose
+            // centroid was retired while it was unavailable get one rebuilt
+            // and rematched here. The startup pass already rebuilt their
+            // tag/title matches, so only retry while the engine is healthy —
+            // retrying an unusable engine every tick would just log failures.
+            let ready = {
+                let conn = state.read().await;
+                let settings = EmbeddingSettings::from_conn(&conn);
+                if settings.engine == "disabled" {
+                    false
+                } else {
+                    let status = state.embeddings.status(&settings, 0, 0);
+                    status.model_ready && status.last_error.is_none()
+                }
+            };
+            if ready {
+                match crate::commands::refresh_stale_topic_centroids(state.inner()).await {
+                    Ok((applied, rebuilt)) if applied > 0 || rebuilt > 0 => {
+                        log::info!(
+                            "topic centroid refresh after engine recovery: {applied} centroid(s), {rebuilt} matches"
+                        );
+                        crate::commands::emit_topics_changed(&app);
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("topic centroid refresh failed: {e}"),
+                }
+            }
         }
     });
 }
