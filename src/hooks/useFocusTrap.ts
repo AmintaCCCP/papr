@@ -34,16 +34,21 @@ export function useFocusTrap(
   enabled = true,
 ) {
   const restoreRef = useRef<HTMLElement | null>(null);
+  // Captured during render, i.e. before React's commit applies a descendant's
+  // `autoFocus`. Reading it in the effect below would save the dialog's own
+  // field instead of the trigger: on close that field is already detached, so
+  // focus would go nowhere.
+  if (enabled && restoreRef.current === null) {
+    restoreRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
   useEffect(() => {
     if (!enabled) return;
     const el = ref.current;
     if (!el) return;
-    // Remember who opened this surface, and — unless something inside already
-    // took focus (a dialog's own autofocused field) — move focus in. Without
-    // this, a dialog opened from a context menu leaves focus on the (now
-    // obscured) trigger and tabs nowhere.
-    restoreRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // Move focus in unless something inside already took it (a dialog's own
+    // autofocused field). Without this, a dialog opened from a context menu
+    // leaves focus on the (now obscured) trigger and tabs nowhere.
     if (!el.contains(document.activeElement)) {
       const first = Array.from(el.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
         isVisible,

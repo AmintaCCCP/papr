@@ -1646,9 +1646,13 @@ pub fn refresh_parser_article_with_status(
     // text it used to carry (the vector index lazily re-embeds, but tag /
     // literal matches read the new text immediately). Re-run the incremental
     // matcher after the commit so the lane membership follows the article —
-    // best effort, exactly like ingest: a matcher failure must not turn a
-    // committed refresh into an error.
+    // then rescore from the *final* membership: dropping a pinned-topic match
+    // here must also drop the +1.0 triage bonus it was contributing.
+    // Best effort, exactly like ingest: a matcher failure must not turn a
+    // committed refresh into an error, and a failed rescore leaves the old
+    // score to the next unread recompute.
     let _ = crate::topics::match_single_article_all_topics(conn, id);
+    let _ = crate::triage::recompute_article_triage_score(conn, id);
     Ok(ParserRefreshOutcome::Updated)
 }
 
@@ -2714,25 +2718,32 @@ pub fn upsert_article_embedding(
     content_hash: &str,
     vector_blob: &[u8],
 ) -> AppResult<usize> {
-    let n = conn.execute(
-        "INSERT OR REPLACE INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
-         SELECT a.id, ?2, ?3, ?4, ?5
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         LEFT JOIN articles_fts fts ON fts.rowid = a.id
-         WHERE a.id = ?1
-           AND papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text)) = ?4",
-        params![article_id, model_id, dim as i64, content_hash, vector_blob],
-    )?;
-    if n > 0 {
-        // A new vector may cross a topic's semantic threshold. Best-effort:
-        // the vector is already stored and a later rematch will catch up.
-        let _ = crate::topics::match_single_article_all_topics(conn, article_id);
-        // Membership of a *pinned* topic contributes the +1.0 triage bonus, so
-        // a vector that flips it must rescore that one article.
-        let _ = crate::triage::recompute_article_triage_score(conn, article_id);
-    }
-    Ok(n)
+    // The vector, the membership it flips and the triage score derived from
+    // that membership commit together. Committing the vector first would leave
+    // a stale score behind on a later failure: the article then no longer
+    // looks pending (its hash matches) and nothing would ever retry the
+    // rescore. Rolling the vector back instead keeps it pending, so a later
+    // batch retries the whole step.
+    savepoint(conn, "embedding_and_score", || {
+        let n = conn.execute(
+            "INSERT OR REPLACE INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
+             SELECT a.id, ?2, ?3, ?4, ?5
+             FROM articles a
+             JOIN feeds f ON f.id = a.feed_id
+             LEFT JOIN articles_fts fts ON fts.rowid = a.id
+             WHERE a.id = ?1
+               AND papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text)) = ?4",
+            params![article_id, model_id, dim as i64, content_hash, vector_blob],
+        )?;
+        if n > 0 {
+            // A new vector may cross a topic's semantic threshold.
+            crate::topics::match_single_article_all_topics(conn, article_id)?;
+            // Membership of a *pinned* topic contributes the +1.0 triage
+            // bonus, so a vector that flips it must rescore that one article.
+            crate::triage::recompute_article_triage_score(conn, article_id)?;
+        }
+        Ok(n)
+    })
 }
 
 /// All stored vectors for one model, decoded and ready for cosine scoring.
@@ -4043,8 +4054,24 @@ pub fn apply_rule_to_existing(
             )?;
             let changed: i64 =
                 tx.query_row("SELECT COUNT(*) FROM rule_changed", [], |r| r.get(0))?;
+            // The rewritten text is the evidence topic matching was built on:
+            // a row that entered a lane by its old title must leave it. Collect
+            // the ids while the temp table lives; the matcher runs after the
+            // commit (it opens its own savepoint, and a matcher failure must
+            // not roll back the rewrite).
+            let rewritten: Vec<i64> = {
+                let mut stmt = tx.prepare("SELECT id FROM rule_changed")?;
+                let ids = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                ids
+            };
             tx.execute_batch("DROP TABLE rule_changed; DROP TABLE rule_hits;")?;
             tx.commit()?;
+            for id in rewritten {
+                let _ = crate::topics::match_single_article_all_topics(conn, id);
+                let _ = crate::triage::recompute_article_triage_score(conn, id);
+            }
             Ok(changed as usize)
         }
         _ => Ok(0),
@@ -6253,7 +6280,7 @@ pub fn pending_triage_articles(
     // first match. Widen only the triage candidate scope to untriaged articles
     // (honouring the unread filter); `article_filter` keeps the list query's
     // topic restriction untouched.
-    let (mut clauses, binds) = match query {
+    let (mut clauses, mut binds) = match query {
         ArticleQuery::Topic(_) => {
             // Scoped like the matcher itself (`topics::article_in_window` and
             // its standard-kind rule): the matcher would never place an
@@ -6279,13 +6306,34 @@ pub fn pending_triage_articles(
         "t.status IS NULL"
     };
     clauses.push(status_clause.into());
+    // A topic run's model budget goes to articles that already match the topic
+    // first: otherwise a batch of newer unrelated articles can fill `limit` and
+    // push the topic's own older matches to a later run. Members order first,
+    // newest first within each group; the scope is unchanged, so a topic with
+    // no matches yet still gets candidates and can earn its first match.
+    let (join, order) = match query {
+        ArticleQuery::Topic(topic_id) => {
+            binds.insert(0, Value::Integer(*topic_id));
+            (
+                "LEFT JOIN topic_articles ta ON ta.topic_id = ?1 AND ta.article_id = a.id",
+                "CASE WHEN ta.article_id IS NOT NULL THEN 0 ELSE 1 END, \
+                 datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC"
+                    .to_string(),
+            )
+        }
+        _ => (
+            "",
+            "datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC".to_string(),
+        ),
+    };
     let sql = format!(
         "SELECT a.id, f.title, a.title, substr(a.body_text, 1, 240)
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id
+         {join}
          WHERE {}
-         ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC
+         ORDER BY {order}
          LIMIT ?{}",
         clauses.join(" AND "),
         binds.len() + 1
@@ -7082,7 +7130,14 @@ pub fn topic_timeline_rows(
                 t.ai_tags_json, t.reason, t.user_rescued,
                 COALESCE(ta.match_score, 0.0), COALESCE(ta.match_source, 'milestone'),
                 ta.matched_tag,
-                COALESCE(substr(COALESCE(a.published_at, a.fetched_at), 1, 10), '')
+                -- Same bucket rule as `list_topic_overviews`: a future-dated
+                -- article buckets into today instead of a day of its own. A
+                -- milestone stays reachable outside the window through the
+                -- separate WHERE term, so clamping the day never hides one.
+                CASE WHEN substr(COALESCE(a.published_at, a.fetched_at), 1, 10) > date('now')
+                     THEN date('now')
+                     ELSE COALESCE(substr(COALESCE(a.published_at, a.fetched_at), 1, 10), '')
+                END
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id
@@ -7127,7 +7182,7 @@ pub fn topic_timeline_rows(
 
 /// A citation is a Markdown link whose whole target is the article:
 /// `[Title](papr://article/<id>)`.
-const CITATION_PREFIX: &str = "](papr://article/";
+const CITATION_PREFIX: &str = "papr://article/";
 /// `(id, created_at)` pairs per statement in [`briefed_article_ids`]: two
 /// binds each, well under SQLite's parameter cap.
 const CITATION_PAIR_CHUNK: usize = 400;
@@ -7141,9 +7196,11 @@ const CITATION_PAIR_CHUNK: usize = 400;
 ///
 /// Two guards keep the result honest:
 ///
-/// * Only the target of a Markdown link counts. The URL in plain prose, or a
-///   link with anything after the id (`…/12/extra`, `…/12x`), is not a
-///   citation.
+/// * Only the target of a Markdown link counts, and the whole target must be
+///   the article. The URL in plain prose, a literal inside a code span
+///   (`` `[A](papr://article/12)` `` is text, not a link), or a link with
+///   anything after the id (`…/12/extra`, `…/12x`) is not a citation. Parsing
+///   with Markdown rather than substring search is what tells those apart.
 /// * A citation only applies to an article that already existed when the
 ///   briefing was written. Article row ids are not `AUTOINCREMENT` and are
 ///   reused after a delete, so a citation of a deleted article must not mark
@@ -7159,13 +7216,20 @@ pub fn briefed_article_ids(conn: &Connection) -> AppResult<HashSet<i64>> {
         while let Some(row) = rows.next()? {
             let content: String = row.get(0)?;
             let created_at: String = row.get(1)?;
-            let mut rest = content.as_str();
-            while let Some(pos) = rest.find(CITATION_PREFIX) {
-                let tail = &rest[pos + CITATION_PREFIX.len()..];
-                let target = tail.split_once(')').map_or("", |(t, _)| t);
-                rest = tail;
-                if let Ok(id) = target.parse::<i64>() {
-                    cited.push((id, created_at.clone()));
+            for ev in pulldown_cmark::Parser::new(&content) {
+                let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
+                    dest_url, ..
+                }) = ev
+                else {
+                    continue;
+                };
+                let Some(target) = dest_url.strip_prefix(CITATION_PREFIX) else {
+                    continue;
+                };
+                if !target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(id) = target.parse::<i64>() {
+                        cited.push((id, created_at.clone()));
+                    }
                 }
             }
         }

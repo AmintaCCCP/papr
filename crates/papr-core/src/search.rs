@@ -502,6 +502,12 @@ pub fn related_articles(
     target_id: i64,
     limit: usize,
 ) -> AppResult<Vec<RelatedArticle>> {
+    // One read snapshot for the target vector, the candidate vectors, the
+    // current hashes and the result summaries. In WAL a reader's lock does not
+    // stop a writer from committing, so separate reads can validate a new
+    // vector row while still ranking similarities computed from the old one.
+    let tx = conn.unchecked_transaction()?;
+    let conn = &tx;
     let target: Option<(Vec<u8>, String)> = conn
         .query_row(
             "SELECT vector, content_hash FROM article_embeddings

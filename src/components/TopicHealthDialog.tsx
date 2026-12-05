@@ -282,10 +282,10 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
                 <span>{t("topics.sensitivityLabel")}</span>
                 <input
                   type="range"
-                  min={0.45}
-                  max={0.8}
+                  min={0.84}
+                  max={0.9}
                   step={0.02}
-                  value={threshold ?? 0.6}
+                  value={threshold ?? 0.86}
                   disabled={!thresholdReady}
                   onChange={(e) => setThresholdDraft(Number(e.target.value))}
                   onMouseUp={(e) => commitThreshold(Number((e.target as HTMLInputElement).value))}

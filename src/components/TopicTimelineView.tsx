@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useUi } from "../store";
 import { reportError } from "../toast";
+import { useRevealSelected } from "../hooks/useRevealSelected";
 import Icon from "./Icon";
 import type { TopicTimelineItem } from "../types";
 
@@ -141,11 +142,14 @@ export default function TopicTimelineView({
   const qc = useQueryClient();
   const setAiPendingPrompt = useUi((s) => s.setAiPendingPrompt);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
+  const setTopicDetailItems = useUi((s) => s.setTopicDetailItems);
   const [pinningArticleId, setPinningArticleId] = useState<number | null>(null);
   const [noteDraft, setNoteDraft] = useState("");
   // Which open of the editor a save belongs to. An article id reused by a
   // reopened editor would let an old save clear the new session's draft.
   const editSessionRef = useRef(0);
+  // Bumped on every keystroke: a save only clears the draft it still matches.
+  const draftVersionRef = useRef(0);
   const [hintDismissed, setHintDismissed] = useState(
     () => localStorage.getItem(HINT_KEY) === "1",
   );
@@ -254,6 +258,7 @@ export default function TopicTimelineView({
 
   const startPin = useCallback((item: TopicTimelineItem) => {
     editSessionRef.current += 1;
+    draftVersionRef.current += 1;
     setPinningArticleId(item.article.id);
     setNoteDraft(item.milestone?.note ?? "");
   }, []);
@@ -265,15 +270,22 @@ export default function TopicTimelineView({
     setPinningArticleId(null);
   }, []);
 
+  const onNoteChange = useCallback((value: string) => {
+    draftVersionRef.current += 1;
+    setNoteDraft(value);
+  }, []);
+
   const savePin = useCallback(
     async (item: TopicTimelineItem) => {
       const target = item.article.id;
       const session = editSessionRef.current;
+      const version = draftVersionRef.current;
       try {
         await api.topicPinMilestone(topicId, target, draftRef.current.trim());
-        // Only the editor session that started this save may be cleared; if the
-        // user reopened the editor while the request ran, its draft stays.
-        if (editSessionRef.current === session) {
+        // Only the editor session that started this save may be cleared, and
+        // only while its draft still holds the saved text; a keystroke typed
+        // while the request ran stays.
+        if (editSessionRef.current === session && draftVersionRef.current === version) {
           editSessionRef.current = 0;
           setPinningArticleId(null);
           setNoteDraft("");
@@ -345,6 +357,31 @@ export default function TopicTimelineView({
   useEffect(() => {
     scrollRef.current?.scrollTo?.({ top: 0 });
   }, [topicId, days, focusDate]);
+
+  const selectedIndex = useMemo(
+    () => rows.findIndex((r) => r.kind === "item" && r.item.article.id === selectedArticleId),
+    [rows, selectedArticleId],
+  );
+  useRevealSelected(
+    scrollRef,
+    selectedArticleId,
+    selectedIndex,
+    virt.getTotalSize(),
+    virt.scrollToIndex,
+  );
+
+  // The visible articles in display order, published so J/K walks the timeline
+  // instead of the hidden generic list (currentList.ts falls back to it when
+  // this is null). Cleared on unmount like TopicDetailList does.
+  useEffect(() => {
+    setTopicDetailItems(
+      rows.flatMap((r) => (r.kind === "item" ? [r.item.article] : [])),
+    );
+  }, [rows, setTopicDetailItems]);
+  useEffect(
+    () => () => setTopicDetailItems(null),
+    [setTopicDetailItems],
+  );
 
   // The window is empty until the scroll container has been measured (the
   // first frame, and any environment without layout such as jsdom). Render a
@@ -496,7 +533,7 @@ export default function TopicTimelineView({
                       onUnpin={unpin}
                       onSavePin={savePin}
                       onCancelPin={cancelPin}
-                      onNoteChange={setNoteDraft}
+                      onNoteChange={onNoteChange}
                       onFocusArticle={onFocusArticle}
                       onBlurOpen={onBlurOpen}
                     />

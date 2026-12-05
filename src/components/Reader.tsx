@@ -318,12 +318,19 @@ export default function Reader({ onToast }: Props) {
     // must not clear a draft the user has since opened for another one.
     const savedFor = id;
     const session = pinSessionRef.current;
+    // The draft can keep changing while the save is in flight (same article,
+    // same session) — only clear it when it still holds the saved text.
+    const version = noteVersionRef.current;
     const note = topicNote.trim();
     void api
       .topicPinMilestone(topicId, savedFor, note)
       .then(() => {
         onToast(t("topics.milestoneSaved"));
-        if (idRef.current === savedFor && pinSessionRef.current === session) {
+        if (
+          idRef.current === savedFor &&
+          pinSessionRef.current === session &&
+          noteVersionRef.current === version
+        ) {
           setTopicPinId(null);
           setTopicNote("");
         }
@@ -362,8 +369,12 @@ export default function Reader({ onToast }: Props) {
   // is not enough: reopening the editor (even for the same article) starts a
   // new session whose draft an older save must not clear.
   const pinSessionRef = useRef(0);
+  // Bumped on every edit of the draft, so a save response knows whether the
+  // text it saved is still the text on screen.
+  const noteVersionRef = useRef(0);
   const openPinEditor = (topicId: number) => {
     pinSessionRef.current += 1;
+    noteVersionRef.current += 1;
     setTopicPinId(topicId);
     setTopicNote("");
   };
@@ -1221,6 +1232,10 @@ export default function Reader({ onToast }: Props) {
   // make sense with an explicit list context, which every query kind here is
   // (all / unread / starred / readLater / feed / folder / tag).
   const listKey = currentListKey(query, unreadOnly, sortOldest, triageFilter);
+  // The topic sub-views own their own query and sort, and neither re-reads
+  // importanceOrder — offering the action there would spend a model call and
+  // then leave the order unchanged, so the entry is hidden.
+  const importanceSupported = query.kind !== "topic";
   const importanceActive =
     importanceOrder != null &&
     importanceOrder.key === listKey &&
@@ -1238,7 +1253,7 @@ export default function Reader({ onToast }: Props) {
   // and J/K navigation both follow). Clicking the same entry again restores
   // the default order. Scores are session-only; nothing is persisted.
   const toggleImportanceSort = async () => {
-    if (importanceSorting) return;
+    if (importanceSorting || !importanceSupported) return;
     if (importanceActive) {
       setImportanceOrder(null);
       return;
@@ -1342,25 +1357,29 @@ export default function Reader({ onToast }: Props) {
               <Icon name="sparkle" size={14} />
               <span>{t("reader.emptySummarizeTimeline")}</span>
             </button>
-            <button
-              type="button"
-              className={`empty-action${importanceActive ? " on" : ""}`}
-              onClick={() => void toggleImportanceSort()}
-              disabled={importanceSorting}
-            >
-              <Icon
-                name={importanceSorting ? "refresh" : importanceActive ? "check-all" : "sort"}
-                size={14}
-                className={importanceSorting ? "spinning" : undefined}
-              />
-              <span>
-                {importanceSorting
-                  ? t("common.loading")
-                  : importanceActive
-                    ? t("reader.emptyRestoreOrder")
-                    : t("reader.emptySortByImportance")}
-              </span>
-            </button>
+            {importanceSupported && (
+              <button
+                type="button"
+                className={`empty-action${importanceActive ? " on" : ""}`}
+                onClick={() => void toggleImportanceSort()}
+                disabled={importanceSorting}
+              >
+                <Icon
+                  name={
+                    importanceSorting ? "refresh" : importanceActive ? "check-all" : "sort"
+                  }
+                  size={14}
+                  className={importanceSorting ? "spinning" : undefined}
+                />
+                <span>
+                  {importanceSorting
+                    ? t("common.loading")
+                    : importanceActive
+                      ? t("reader.emptyRestoreOrder")
+                      : t("reader.emptySortByImportance")}
+                </span>
+              </button>
+            )}
           </div>
           <div style={{ fontSize: 11.5, color: "var(--muted-2)" }}>
             {t("reader.emptyHintPrefix")} <kbd style={kbd}>J</kbd> /{" "}
@@ -1810,7 +1829,10 @@ export default function Reader({ onToast }: Props) {
                 value={topicNote}
                 maxLength={100}
                 placeholder={t("topics.milestoneNotePlaceholder")}
-                onChange={(e) => setTopicNote(e.target.value)}
+                onChange={(e) => {
+                  noteVersionRef.current += 1;
+                  setTopicNote(e.target.value);
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                     e.preventDefault();

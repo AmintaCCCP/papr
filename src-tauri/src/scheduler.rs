@@ -243,6 +243,21 @@ pub fn spawn_embedding_indexer(app: AppHandle) {
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_secs(15)).await;
             let state = refresh_app.state::<AppState>();
+            // A paused indexer means "no embedding work", and this call can
+            // load a model and embed queries when a centroid is missing or
+            // stale. The inference-free cleanup for a disabled engine still
+            // runs: nothing else would retire its stale centroids.
+            let (disabled, paused) = {
+                let conn = state.read().await;
+                let settings = EmbeddingSettings::from_conn(&conn);
+                (
+                    settings.engine == "disabled",
+                    state.embeddings.is_paused(),
+                )
+            };
+            if paused && !disabled {
+                return;
+            }
             match crate::commands::refresh_stale_topic_centroids(state.inner()).await {
                 // Emit whenever centroids were replaced, even if the rematch
                 // found zero matches: the membership may have shrunk, and the

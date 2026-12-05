@@ -772,7 +772,6 @@ button { font-family: inherit; }
 .list-meta {
   display: flex;
   gap: 4px;
-  margin-top: 10px;
   align-items: center;
   /* The topic toolbar packs four extra controls in here; without wrapping they
      ran past the pane edge and were clipped instead of moving to a second row. */
@@ -4294,9 +4293,12 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .hl-export-menu .ctx-item:disabled,
 .send-to-menu .ctx-item:disabled { opacity: 0.5; cursor: default; }
 
-/* ── AI Dedup: list header button & narrow-pane truncation ── */
-.list-title {
+/* ── List header: title row, then one toolbar row ── */
+.list-head-row {
+  display: flex;
   align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
 .list-title-text {
   min-width: 0;
@@ -4304,41 +4306,21 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.list-title-meta {
-  flex-shrink: 0;
+.list-head-actions {
+  flex: none;
   margin-left: auto;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
-}
-.list-dedup-btn {
-  display: inline-flex;
-  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 4px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--hair);
-  background: var(--panel);
-  color: var(--ink-2);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
-.list-dedup-btn:hover:not(:disabled) {
-  background: var(--hover);
-  color: var(--ink);
-  border-color: var(--hair-strong);
-}
-.list-dedup-btn.running {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  border-color: var(--accent);
-}
-.list-dedup-btn:disabled {
-  cursor: default;
-  opacity: 0.85;
+.list-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 8px;
 }
 
 /* ── AI Dedup: inline status strip below list-meta ── */
@@ -4887,7 +4869,6 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .triage-filter-bar {
   display: flex;
   gap: 6px;
-  padding: 6px 14px 8px;
   flex-wrap: wrap;
 }
 
@@ -5197,7 +5178,6 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-left: 6px;
 }
 .topic-view-toggle {
   display: inline-flex;
@@ -5358,36 +5338,30 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 12px;
   flex-shrink: 0;
 }
-.topic-overview-cols,
-.topic-overview-row {
+/* Cards, not a column table: the board is one column of the tri-pane shell,
+   so every metric lives inside its card and wraps instead of being cut off. */
+.topic-cards {
   display: grid;
-  grid-template-columns: 30px minmax(180px, 1fr) 152px 64px 104px auto;
-  gap: 16px;
-  align-items: center;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 12px;
+  padding: 14px 0 0;
 }
-.topic-overview-cols {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  padding: 12px 0 8px;
+.topic-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--hair);
+  border-radius: 9px;
   background: var(--paper);
-  border-bottom: 1px solid var(--hair);
-  color: var(--muted-2);
-  font-size: 10.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
 }
-.topic-overview-row { padding: 10px 0; border-bottom: 1px solid var(--hair); }
-.topic-overview-row:hover { background: var(--hover); }
-.topic-overview-index {
-  color: var(--muted-2);
-  font-variant-numeric: tabular-nums;
-  font-size: 12px;
-}
-.topic-overview-main { min-width: 0; }
-.topic-overview-name { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.topic-overview-name-text {
+.topic-card:hover { background: var(--hover); }
+.topic-card-head { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.topic-card-name {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
   font-size: 14.5px;
   font-weight: 600;
   color: var(--ink);
@@ -5395,15 +5369,36 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.topic-overview-desc {
-  margin: 2px 0 0;
+.topic-card-head .icon-btn { flex: none; }
+.topic-card-desc {
+  margin: 0;
   font-size: 12.5px;
   color: var(--muted);
+  /* Two lines, then ellipsis: a long description must not push the metrics down
+     and must not be cut mid-line by a fixed row height. */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
   overflow: hidden;
-  text-overflow: ellipsis;
+}
+.topic-card-stats { font-size: 11px; color: var(--muted-2); }
+.topic-card-data {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  padding-top: 2px;
+}
+.topic-card-heat,
+.topic-card-metric { display: flex; flex-direction: column; gap: 3px; }
+.topic-card-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted-2);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
   white-space: nowrap;
 }
-.topic-overview-stats { margin-top: 3px; font-size: 11px; color: var(--muted-2); }
 .topic-overview-attention {
   font-size: 18px;
   font-weight: 650;
@@ -5416,11 +5411,13 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .topic-overview-delta .is-new { color: var(--accent-ink); }
 .topic-overview-delta .is-flat { color: var(--muted); }
 .topic-overview-delta-detail { font-size: 10.5px; color: var(--muted-2); white-space: nowrap; }
-.topic-overview-actions {
+.topic-card-actions {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
   gap: 6px;
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
 }
 .topic-overview-skeleton { padding-top: 12px; }
 

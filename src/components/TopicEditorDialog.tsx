@@ -40,10 +40,13 @@ const MAX_SEED_TAGS = 20;
  *  stay on screen while the next query lands. */
 const TAG_SEARCH_DEBOUNCE_MS = 180;
 
+/** Keep in step with `topics::{MIN,MAX,DEFAULT}_THRESHOLD`: the backend
+ *  clamps every write into this band, so a preset below the floor would save
+ *  as 0.84 and stop matching the button that produced it. */
 const SENSITIVITY: { key: "loose" | "balanced" | "strict"; value: number }[] = [
-  { key: "loose", value: 0.52 },
-  { key: "balanced", value: 0.6 },
-  { key: "strict", value: 0.68 },
+  { key: "loose", value: 0.84 },
+  { key: "balanced", value: 0.86 },
+  { key: "strict", value: 0.88 },
 ];
 
 export default function TopicEditorDialog({
@@ -84,12 +87,22 @@ export default function TopicEditorDialog({
   // library's casing instead of the normalized key.
   const [tagDisplay, setTagDisplay] = useState<Record<string, string>>({});
   const [description, setDescription] = useState(topic?.description ?? "");
-  const [threshold, setThreshold] = useState(topic?.threshold ?? 0.6);
+  const [threshold, setThreshold] = useState(topic?.threshold ?? 0.86);
   const [pinned, setPinned] = useState(topic?.pinned ?? true);
   const [preview, setPreview] = useState<TopicPreviewResult | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // A save can outlive this instance: the user closes the editor and opens a
+  // new one while it is in flight. The old answer may still refresh the cache,
+  // but must not close the editor that replaced this instance.
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Let the reader tear down its native original-page webview while we are up
   // (issue #54).
@@ -229,23 +242,42 @@ export default function TopicEditorDialog({
   }, [tagQuery, seedTags, suggestRetry]);
 
   useEffect(() => setActiveTagIndex(0), [tagQuery]);
+  // Keyboard navigation moves the active option without moving focus (focus
+  // stays in the input). Keep the active row in the list's scroll viewport so
+  // the tag Enter would toggle is the one the user can see.
+  useEffect(() => {
+    const option = document.getElementById(
+      `topic-tag-option-${tagRows[activeTagIndex]?.tagNorm ?? ""}`,
+    );
+    // jsdom (tests) has no scrollIntoView; optional call keeps the effect a
+    // no-op there instead of throwing from a passive effect.
+    option?.scrollIntoView?.({ block: "nearest" });
+  }, [activeTagIndex, suggestionsFor]);
+
+  // Tag identity is case-insensitive everywhere (the library stores one norm
+  // per casing variant); only the display spelling varies.
+  const sameTag = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
   const addTag = (raw: string) => {
-    const tag = raw.trim().replace(/^#+/, "").trim();
-    if (!tag) return;
+    const display = raw.trim().replace(/^#+/, "").trim();
+    if (!display) return;
+    const norm = display.toLowerCase();
+    setTagDisplay((prev) => ({ ...prev, [norm]: display }));
     setSeedTags((prev) =>
-      prev.length >= MAX_SEED_TAGS || prev.some((x) => x.toLowerCase() === tag.toLowerCase())
+      prev.length >= MAX_SEED_TAGS || prev.some((x) => sameTag(x, norm))
         ? prev
-        : [...prev, tag],
+        : [...prev, norm],
     );
   };
 
   const removeTag = (norm: string) =>
-    setSeedTags((prev) => prev.filter((tag) => tag !== norm));
+    setSeedTags((prev) => prev.filter((tag) => !sameTag(tag, norm)));
 
   const toggleSeedTag = (norm: string) => {
     setSeedTags((prev) => {
-      if (prev.includes(norm)) return prev.filter((tag) => tag !== norm);
+      if (prev.some((tag) => sameTag(tag, norm))) {
+        return prev.filter((tag) => !sameTag(tag, norm));
+      }
       if (prev.length >= MAX_SEED_TAGS) return prev;
       return [...prev, norm];
     });
@@ -307,13 +339,17 @@ export default function TopicEditorDialog({
       const saved = topic
         ? await api.updateTopic(topic.id, input)
         : await api.createTopic(input);
+      // The cache refresh is wanted either way; closing is not, when this
+      // instance has been replaced by a newer editor.
       onSaved(saved);
-      onClose();
+      if (mountedRef.current) onClose();
     } catch (e) {
-      setError(String(e));
-      reportError(e);
+      if (mountedRef.current) {
+        setError(String(e));
+        reportError(e);
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) setSaving(false);
     }
   };
 

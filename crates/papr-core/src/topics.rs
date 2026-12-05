@@ -15,9 +15,20 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
 /// Threshold bounds the UI slider / presets may use.
-pub const MIN_THRESHOLD: f64 = 0.45;
-pub const MAX_THRESHOLD: f64 = 0.80;
-pub const DEFAULT_THRESHOLD: f64 = 0.60;
+///
+/// These are calibrated against the similarity distribution the bundled e5
+/// engine actually produces, not against round numbers: a topic centroid is a
+/// short query embedded against long passages, so *every* article scores high.
+/// Measured on a 13,695-article library with one real "AI Agent" centroid, the
+/// minimum cosine over the whole corpus was 0.725 and the median 0.846 — the
+/// old 0.45–0.80 band sat entirely at or below that floor, so the slider could
+/// not exclude anything (100% of the library matched at 0.45/0.60/0.70, still
+/// 92.5% at the old 0.80 ceiling). The band below reaches into the
+/// distribution: 0.84 keeps 58.7% of that library, 0.86 keeps 31.1%, 0.90
+/// keeps 0.1%.
+pub const MIN_THRESHOLD: f64 = 0.84;
+pub const MAX_THRESHOLD: f64 = 0.90;
+pub const DEFAULT_THRESHOLD: f64 = 0.86;
 /// How far back a rematch scans. Bounds the cost on a very large library.
 pub const REMATCH_WINDOW_DAYS: i64 = 90;
 /// Recent window used by the zero-write preview.
@@ -320,6 +331,42 @@ pub fn drop_unusable_centroids_and_rematch(
 /// `(match_score, match_source, matched_tag)` for one article/topic pair.
 pub type TopicScore = (f64, &'static str, Option<String>);
 
+/// True when `seed` occurs in `title_lower` as a standalone token.
+///
+/// A plain `contains` is why short latin seeds flood a lane: measured on a real
+/// 13,695-article library, `ai` matched 2,370 titles by substring but only
+/// 1,702 at a word boundary (13% of the drops were inside `openai`, arguably
+/// relevant, the rest `email`/`detail`/`tailor`); `pm` fell from 26 hits to 1,
+/// `ux` from 67 to 2, `app` from 639 to 147, `llm` from 100 to 41. CJK seeds
+/// keep substring semantics — CJK text has no inter-word spaces, so a
+/// boundary rule would reject every legitimate occurrence.
+fn title_has_seed(title_lower: &str, seed: &str) -> bool {
+    if seed.chars().count() < 2 {
+        return false;
+    }
+    let latin = seed.chars().all(|c| {
+        c.is_ascii() && (c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '.' | '#'))
+    });
+    if !latin {
+        return title_lower.contains(seed);
+    }
+    let bytes = title_lower.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = title_lower[offset..].find(seed) {
+        let start = offset + pos;
+        let end = start + seed.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        // `seed` is pure ASCII here and `start` came from `find`, so `start + 1`
+        // is still a char boundary.
+        offset = start + 1;
+    }
+    false
+}
+
 /// The hybrid score for one article against one topic.
 ///
 /// Returns a [`TopicScore`] or `None` when the article does not belong to the
@@ -357,9 +404,7 @@ pub fn score_article_for_topic(
         // least two characters.
         ordered_seeds
             .iter()
-            .find(|seed| {
-                seed.chars().count() >= 2 && article_title_lower.contains(seed.as_str())
-            })
+            .find(|seed| title_has_seed(article_title_lower, seed))
             .map(|s| (*s).clone())
     } else {
         None
@@ -1021,12 +1066,16 @@ pub fn list_articles(
     limit: usize,
     offset: usize,
 ) -> AppResult<TopicArticlePage> {
-    let Some(topic) = db::get_topic(conn, topic_id)? else {
+    // One read snapshot: a mark-read or tag change committed between the
+    // filter read and the summary read must not show an article that the
+    // filter selected on stale state with a summary that contradicts it.
+    let tx = conn.unchecked_transaction()?;
+    let Some(topic) = db::get_topic(&tx, topic_id)? else {
         return Err(AppError::code("topicNotFound"));
     };
     let seed: HashSet<String> = topic.seed_tags.into_iter().collect();
-    let briefed = db::briefed_article_ids(conn)?;
-    let matches = db::topic_match_rows(conn, topic_id)?;
+    let briefed = db::briefed_article_ids(&tx)?;
+    let matches = db::topic_match_rows(&tx, topic_id)?;
 
     let is_weak = |m: &db::TopicMatchRow| m.match_source == "vector" && m.match_score < WEAK_SCORE;
 
@@ -1098,7 +1147,7 @@ pub fn list_articles(
         .take(limit.clamp(1, 200))
         .collect();
     let ids: Vec<i64> = page.iter().map(|m| m.article_id).collect();
-    let by_id: HashMap<i64, ArticleSummary> = db::article_summaries_by_ids(conn, &ids)?
+    let by_id: HashMap<i64, ArticleSummary> = db::article_summaries_by_ids(&tx, &ids)?
         .into_iter()
         .map(|a| (a.id, a))
         .collect();
@@ -1108,7 +1157,7 @@ pub fn list_articles(
         let Some(article) = by_id.get(&m.article_id).cloned() else {
             continue;
         };
-        let mut evidence_tags: Vec<TopicEvidenceTag> = db::article_ai_tags(conn, m.article_id)?
+        let mut evidence_tags: Vec<TopicEvidenceTag> = db::article_ai_tags(&tx, m.article_id)?
             .into_iter()
             .map(|(tag_norm, tag_display)| TopicEvidenceTag {
                 is_seed: seed.contains(&tag_norm),
@@ -1521,14 +1570,118 @@ mod tests {
         let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
         let muted = HashSet::new();
         let topic_vec = [1.0f32, 0.0];
-        let article_vec = [0.74f32, (1.0f64 - 0.74f64.powi(2)).sqrt() as f32];
+        let cosine = 0.88f64;
+        let article_vec = [cosine as f32, (1.0f64 - cosine.powi(2)).sqrt() as f32];
         let (score, source, tag) = score_article_for_topic(
-            &tags, "标题不同", Some(&article_vec), &seeds, &muted, Some(&topic_vec), 0.60,
+            &tags,
+            "标题不同",
+            Some(&article_vec),
+            &seeds,
+            &muted,
+            Some(&topic_vec),
+            DEFAULT_THRESHOLD,
         )
         .expect("vector recall");
-        approx(score, 0.74);
+        approx(score, cosine);
         assert_eq!(source, "vector");
         assert!(tag.is_none());
+    }
+
+    #[test]
+    fn topic_vector_floor_rejects_the_corpus_baseline() {
+        let tags = HashSet::new();
+        let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
+        let muted = HashSet::new();
+        let topic_vec = [1.0f32, 0.0];
+        // The old 0.60 default let this through; measured on a real library the
+        // minimum cosine over the whole corpus is 0.725, so anything in the old
+        // band was a guaranteed false hit.
+        for cosine in [0.60f64, 0.725, 0.80] {
+            let article_vec = [cosine as f32, (1.0f64 - cosine.powi(2)).sqrt() as f32];
+            assert!(
+                score_article_for_topic(
+                    &tags,
+                    "unrelated",
+                    Some(&article_vec),
+                    &seeds,
+                    &muted,
+                    Some(&topic_vec),
+                    MIN_THRESHOLD,
+                )
+                .is_none(),
+                "cosine {cosine} must not match at the floor"
+            );
+        }
+    }
+
+    #[test]
+    fn topic_threshold_band_is_calibrated_above_the_corpus_floor() {
+        // A stored threshold from the old band (or the DB default) is clamped
+        // up to the new floor, so a topic saved before the recalibration stops
+        // matching everything on its next rematch.
+        let input = TopicInput {
+            name: "AI Agents".into(),
+            description: String::new(),
+            color: "clay".into(),
+            seed_tags: vec![],
+            muted_tags: vec![],
+            threshold: 0.60,
+            pinned: false,
+        };
+        approx(normalize_input(&input).unwrap().threshold, MIN_THRESHOLD);
+        // Ordering is checked against the normalized value at runtime so this
+        // still guards the band if the constants move; a bare `const > const`
+        // is folded away and asserted by clippy.
+        let clamped = normalize_input(&input).unwrap().threshold;
+        assert!(clamped <= DEFAULT_THRESHOLD);
+        let default_input = TopicInput { threshold: DEFAULT_THRESHOLD, ..input };
+        approx(
+            normalize_input(&default_input).unwrap().threshold,
+            DEFAULT_THRESHOLD,
+        );
+    }
+
+    #[test]
+    fn topic_literal_title_match_respects_word_boundaries() {
+        let tags = HashSet::new();
+        let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
+        let muted = HashSet::new();
+        // Callers pass the lowercase title (see `match_article`); the helper
+        // is a boundary test on that exact string.
+        let hit = |title: &str| {
+            let lower = title.to_lowercase();
+            score_article_for_topic(&tags, &lower, None, &seeds, &muted, None, DEFAULT_THRESHOLD)
+                .is_some()
+        };
+        assert!(hit("new ai agents are here"));
+        assert!(hit("AI 智能体"));
+        assert!(!hit("check your email"), "`ai` inside `email` is not a match");
+        assert!(!hit("openai ships a model"), "`ai` inside `openai` is not a match");
+        assert!(!hit("the detail page"));
+        // CJK seeds keep substring semantics: the text has no word spaces.
+        let cjk_seeds: HashSet<String> = ["模型".to_string()].into_iter().collect();
+        assert!(score_article_for_topic(
+            &tags,
+            "e5 模型发布",
+            None,
+            &cjk_seeds,
+            &muted,
+            None,
+            DEFAULT_THRESHOLD
+        )
+        .is_some());
+        // Multi-word seeds keep matching across punctuation.
+        let rust_seeds: HashSet<String> = ["node".to_string()].into_iter().collect();
+        assert!(score_article_for_topic(
+            &tags,
+            "node.js 20 released",
+            None,
+            &rust_seeds,
+            &muted,
+            None,
+            DEFAULT_THRESHOLD
+        )
+        .is_some());
     }
 
     #[test]
@@ -1652,9 +1805,23 @@ mod tests {
         set_tags(&conn, a, &["ai"]);
         let topic = new_topic(&conn, &["ai"], 0.60);
         rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap();
-        // Break only the rematch step: the rule must not stay saved without it.
-        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE topic_articles;")
+        let before: Vec<(i64, String)> = conn
+            .prepare("SELECT article_id, match_source FROM topic_articles WHERE topic_id = ?1")
+            .unwrap()
+            .query_map(params![topic], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
             .unwrap();
+        assert!(!before.is_empty());
+
+        // Break only the rematch's cache replacement: the table and its rows
+        // stay, so `get_topic` succeeds and the rule is written before the
+        // DELETE fails. Without the savepoint the rule would stay saved.
+        conn.execute_batch(
+            "CREATE TRIGGER abort_match_delete BEFORE DELETE ON topic_articles
+             BEGIN SELECT RAISE(ABORT, 'rematch failed'); END;",
+        )
+        .unwrap();
         assert!(toggle_tag_rule(&conn, topic, "noise", "mute").is_err());
         let muted: String = conn
             .query_row(
@@ -1664,6 +1831,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(muted, "[]");
+        let after: Vec<(i64, String)> = conn
+            .prepare("SELECT article_id, match_source FROM topic_articles WHERE topic_id = ?1")
+            .unwrap()
+            .query_map(params![topic], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(after, before);
     }
 
     #[test]

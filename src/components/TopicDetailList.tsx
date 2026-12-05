@@ -6,6 +6,7 @@ import * as api from "../api";
 import { relTime } from "../lib/feedMeta";
 import { resolveRowTranslation } from "../lib/rowTranslation";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
+import { useRevealSelected } from "../hooks/useRevealSelected";
 import { useUi } from "../store";
 import type {
   TopicArticleRow,
@@ -77,9 +78,12 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
   });
   const targetLang = translateSetting.data || i18n.language;
   const translateEngine = translateEngineSetting.data || "llm";
+  const translationSettingsReady =
+    translateSetting.isFetched && translateEngineSetting.isFetched;
   const listTranslateMode =
     listTranslateSetting.data === "auto" ? "auto" : "off";
   const translationJobs = useListTranslation((s) => s.jobs);
+  const enqueueListTranslation = useListTranslation((s) => s.enqueue);
 
   const page = useInfiniteQuery({
     queryKey: ["topic-articles", topicId, evidence, briefing, sortBy],
@@ -109,6 +113,24 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
     setTopicDetailItems(items.map((row) => row.article));
     return () => setTopicDetailItems(null);
   }, [items, setTopicDetailItems]);
+
+  // Auto mode translates just the opened row's preview. The parent list only
+  // enqueues for its own (hidden) query, and this list's sort can surface an
+  // article outside that window, so the opened row is submitted here too.
+  useEffect(() => {
+    if (listTranslateMode !== "auto" || !translationSettingsReady) return;
+    const opened = items.find((row) => row.article.id === selectedId)?.article;
+    if (opened?.articleKind === "ai_merged") return;
+    if (opened) enqueueListTranslation([opened], targetLang, translateEngine);
+  }, [
+    enqueueListTranslation,
+    items,
+    listTranslateMode,
+    selectedId,
+    targetLang,
+    translateEngine,
+    translationSettingsReady,
+  ]);
   const stats = page.data?.pages[0]?.stats;
 
   const virt = useVirtualizer({
@@ -129,6 +151,14 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
       void page.fetchNextPage();
     }
   }, [lastItem?.index, items.length, page.hasNextPage, page.isFetchingNextPage]);
+
+  useRevealSelected(
+    scrollRef,
+    selectedId,
+    items.findIndex((row) => row.article.id === selectedId),
+    virt.getTotalSize(),
+    virt.scrollToIndex,
+  );
 
   const pct =
     stats && stats.total > 0

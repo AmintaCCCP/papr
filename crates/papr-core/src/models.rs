@@ -929,7 +929,9 @@ fn default_topic_color() -> String {
     "clay".into()
 }
 fn default_topic_threshold() -> f64 {
-    0.60
+    // Keep in step with `topics::DEFAULT_THRESHOLD`; a payload that omits the
+    // field must land on the calibrated default, not the old 0.60 floor.
+    crate::topics::DEFAULT_THRESHOLD
 }
 fn default_topic_pinned() -> bool {
     true

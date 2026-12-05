@@ -596,7 +596,15 @@ export default function Sidebar({
   };
 
   const deleteTopicWithUndo = (topic: Topic) => {
-    const prev = qc.getQueryData<Topic[]>(["topics"]);
+    // Merge the deleted lane back into whatever the list holds *now*: another
+    // lane may have been renamed or dragged while the undo window ran, and
+    // restoring the pre-delete snapshot would overwrite that with stale rows.
+    const restore = () => {
+      qc.setQueryData<Topic[]>(["topics"], (list) => {
+        if (!list || list.some((x) => x.id === topic.id)) return list;
+        return [...list, topic].sort((a, b) => a.position - b.position);
+      });
+    };
     withUndo({
       text: t("topics.deletedToast", { name: topic.name }),
       apply: () => {
@@ -612,13 +620,11 @@ export default function Sidebar({
           .deleteTopic(topic.id)
           .then(refreshTopics)
           .catch((e) => {
-            if (prev) qc.setQueryData(["topics"], prev);
+            restore();
             reportError(e);
           });
       },
-      revert: () => {
-        if (prev) qc.setQueryData(["topics"], prev);
-      },
+      revert: restore,
     });
   };
 

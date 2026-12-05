@@ -32,6 +32,10 @@ export default function TopicOverviewView() {
   const [rematching, setRematching] = useState(false);
   const [tab, setTab] = useState<"grid" | "axis">("grid");
   const [menu, setMenu] = useState<{ x: number; y: number; topic: Topic } | null>(null);
+  // Lanes whose delete is still waiting out the undo window. The backend has
+  // not removed them yet, so any board refetch during the window would bring
+  // one back; the board hides these until undo or commit settles them.
+  const [pendingDelete, setPendingDelete] = useState<number[]>([]);
 
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
@@ -59,7 +63,10 @@ export default function TopicOverviewView() {
         threshold: topic.threshold,
         pinned: !topic.pinned,
       })
-      .then(refresh)
+      // Pinning changes both membership and unread triage scores; the desktop
+      // app hears that from a backend event, the web entry does not, so the
+      // article caches are invalidated here too.
+      .then(refreshMembership)
       .catch(reportError);
   };
 
@@ -82,6 +89,7 @@ export default function TopicOverviewView() {
 
   const remove = (topic: Topic) => {
     const removed = overviews.data?.find((x) => x.id === topic.id);
+    setPendingDelete((ids) => [...ids, topic.id]);
     withUndo({
       text: t("topics.deletedToast", { name: topic.name }),
       apply: () => {
@@ -92,13 +100,20 @@ export default function TopicOverviewView() {
       commit: () => {
         api
           .deleteTopic(topic.id)
-          .then(refresh)
+          .then(() => {
+            setPendingDelete((ids) => ids.filter((id) => id !== topic.id));
+            refresh();
+          })
           .catch((e) => {
+            setPendingDelete((ids) => ids.filter((id) => id !== topic.id));
             revertRemoved(removed);
             reportError(e);
           });
       },
-      revert: () => revertRemoved(removed),
+      revert: () => {
+        setPendingDelete((ids) => ids.filter((id) => id !== topic.id));
+        revertRemoved(removed);
+      },
     });
   };
 
@@ -120,7 +135,7 @@ export default function TopicOverviewView() {
     { label: t("topics.deleteTopic"), danger: true, onClick: () => remove(topic) },
   ];
 
-  const rows = overviews.data ?? [];
+  const rows = (overviews.data ?? []).filter((x) => !pendingDelete.includes(x.id));
 
   return (
     <div className="topic-overview">
@@ -214,76 +229,17 @@ export default function TopicOverviewView() {
         )}
 
         {rows.length > 0 && (
-          <>
-            <div className="topic-overview-cols" aria-hidden="true">
-              <span>#</span>
-              <span>{t("topics.sectionTitle")}</span>
-              <span>{t("topics.colHeat14d")}</span>
-              <span>{t("topics.colAttention")}</span>
-              <span>{t("topics.colDelta")}</span>
-              <span />
-            </div>
-            {rows.map((row, index) => (
-              <div className="topic-overview-row" key={row.id}>
-                <span className="topic-overview-index">
-                  {String(index + 1).padStart(2, "0")}
-                </span>
-
-                <div className="topic-overview-main">
-                  <div className="topic-overview-name">
-                    <span
-                      className="topic-dot"
-                      style={{ background: TAG_PALETTE[row.color] }}
-                    />
-                    <span className="topic-overview-name-text">{row.name}</span>
-                  </div>
-                  {row.description && <p className="topic-overview-desc">{row.description}</p>}
-                  <div className="topic-overview-stats">
-                    {t("topics.overviewStats", {
-                      total: row.articleCount,
-                      unread: row.unreadCount,
-                      milestones: row.milestoneCount,
-                    })}
-                  </div>
-                </div>
-
-                <TopicHeatStrip counts={row.dailyCounts14d} />
-
-                <span className="topic-overview-attention">
-                  {row.attentionScore.toFixed(1)}
-                </span>
-
-                <div className="topic-overview-delta">
-                  {row.deltaPct == null ? (
-                    <span className={row.recent3dCount > 0 ? "is-new" : "is-flat"}>
-                      {row.recent3dCount > 0 ? t("topics.deltaRecent") : "—"}
-                    </span>
-                  ) : (
-                    <span
-                      className={
-                        row.deltaPct > 0 ? "is-up" : row.deltaPct < 0 ? "is-down" : "is-flat"
-                      }
-                    >
-                      {row.deltaPct > 0 ? "+" : ""}
-                      {Math.round(row.deltaPct)}%
-                    </span>
-                  )}
-                  <span className="topic-overview-delta-detail">
-                    {t("topics.deltaDetail", {
-                      today: row.todayCount,
-                      recent: row.recent3dCount,
-                      prev: row.prev3dCount,
-                    })}
-                  </span>
-                </div>
-
-                <div className="topic-overview-actions">
-                  <button type="button" className="s-btn" onClick={() => enter(row)}>
-                    {t("topics.enterTopic")} <Icon name="open" size={12} />
-                  </button>
-                  <button type="button" className="s-btn" onClick={() => togglePinned(row)}>
-                    {row.pinned ? t("topics.unpinBriefing") : t("topics.pinBriefing")}
-                  </button>
+          <div className="topic-cards">
+            {rows.map((row) => (
+              <article className="topic-card" key={row.id}>
+                <header className="topic-card-head">
+                  <span
+                    className="topic-dot"
+                    style={{ background: TAG_PALETTE[row.color] }}
+                  />
+                  <h3 className="topic-card-name" title={row.name}>
+                    {row.name}
+                  </h3>
                   <button
                     type="button"
                     className="icon-btn"
@@ -296,10 +252,72 @@ export default function TopicOverviewView() {
                   >
                     <Icon name="more" size={14} />
                   </button>
+                </header>
+
+                {row.description && (
+                  <p className="topic-card-desc">{row.description}</p>
+                )}
+                <div className="topic-card-stats">
+                  {t("topics.overviewStats", {
+                    total: row.articleCount,
+                    unread: row.unreadCount,
+                    milestones: row.milestoneCount,
+                  })}
                 </div>
-              </div>
+
+                {/* Heat, attention and the 3-day trend share one wrapping row:
+                    the strip keeps its 14 cells and the numbers keep their
+                    labels, so a narrow card wraps instead of clipping. */}
+                <div className="topic-card-data">
+                  <div className="topic-card-heat">
+                    <TopicHeatStrip counts={row.dailyCounts14d} />
+                    <span className="topic-card-label">{t("topics.colHeat14d")}</span>
+                  </div>
+                  <div className="topic-card-metric">
+                    <span className="topic-overview-attention">
+                      {row.attentionScore.toFixed(1)}
+                    </span>
+                    <span className="topic-card-label">{t("topics.colAttention")}</span>
+                  </div>
+                  <div className="topic-card-metric">
+                    <div className="topic-overview-delta">
+                      {row.deltaPct == null ? (
+                        <span className={row.recent3dCount > 0 ? "is-new" : "is-flat"}>
+                          {row.recent3dCount > 0 ? t("topics.deltaRecent") : "—"}
+                        </span>
+                      ) : (
+                        <span
+                          className={
+                            row.deltaPct > 0 ? "is-up" : row.deltaPct < 0 ? "is-down" : "is-flat"
+                          }
+                        >
+                          {row.deltaPct > 0 ? "+" : ""}
+                          {Math.round(row.deltaPct)}%
+                        </span>
+                      )}
+                      <span className="topic-overview-delta-detail">
+                        {t("topics.deltaDetail", {
+                          today: row.todayCount,
+                          recent: row.recent3dCount,
+                          prev: row.prev3dCount,
+                        })}
+                      </span>
+                    </div>
+                    <span className="topic-card-label">{t("topics.colDelta")}</span>
+                  </div>
+                </div>
+
+                <footer className="topic-card-actions">
+                  <button type="button" className="s-btn" onClick={() => enter(row)}>
+                    {t("topics.enterTopic")} <Icon name="open" size={12} />
+                  </button>
+                  <button type="button" className="s-btn" onClick={() => togglePinned(row)}>
+                    {row.pinned ? t("topics.unpinBriefing") : t("topics.pinBriefing")}
+                  </button>
+                </footer>
+              </article>
             ))}
-          </>
+          </div>
         )}
       </div>
 
