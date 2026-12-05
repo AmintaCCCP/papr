@@ -425,7 +425,10 @@ export default function App() {
   }, [qc, t]);
 
   // The budget banner lives outside the settings dialog; it asks App to open
-  // the AI section rather than owning that state itself.
+  // the AI section rather than owning that state itself. A topic dialog asking
+  // for Settings is the same request — it closes itself in the same tick (it
+  // has its own Escape handler, and two stacked focus traps fight), so Settings
+  // must be opened by its host, never on top of a topic dialog.
   useEffect(() => {
     const onOpen = (e: Event) => {
       const section = (e as CustomEvent<string>).detail;
@@ -555,12 +558,17 @@ export default function App() {
       }
       if (mod && e.key === ",") {
         e.preventDefault();
+        // Only the real Settings toggles closed here; any other covering modal
+        // blocks the open instead. A topic dialog reuses the same shell classes
+        // and its backdrop is not distinguishable by class, so ask the store
+        // for its modal count rather than inspecting the DOM.
         const settingsOpen = !!document.querySelector(".settings-backdrop");
         if (
           !settingsOpen &&
-          document.querySelector(
-            ".cp-backdrop, .modal-backdrop, .tag-picker, .hl-popover",
-          )
+          (useUi.getState().topicModalCount > 0 ||
+            document.querySelector(
+              ".cp-backdrop, .modal-backdrop, .tag-picker, .hl-popover",
+            ))
         )
           return;
         setSettings((s) => ({ open: !s.open }));

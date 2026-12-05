@@ -282,21 +282,34 @@ pub fn spawn_embedding_indexer(app: AppHandle) {
             // and rematched here. The startup pass already rebuilt their
             // tag/title matches, so only retry while the engine is healthy —
             // retrying an unusable engine every tick would just log failures.
-            let ready = {
+            // A paused indexer means "no embedding work", so that includes
+            // rebuilding centroids.
+            //
+            // With embeddings turned off the same call is the inference-free
+            // cleanup (retire stale centroids, rematch from tags/titles). Its
+            // transaction can fail right after the setting is saved, and
+            // nothing else would ever retry it while the engine stays off, so
+            // it gets this tick too; it returns as soon as no centroid is left.
+            let (disabled, ready) = {
                 let conn = state.read().await;
                 let settings = EmbeddingSettings::from_conn(&conn);
                 if settings.engine == "disabled" {
-                    false
+                    (true, false)
                 } else {
                     let status = state.embeddings.status(&settings, 0, 0);
-                    status.model_ready && status.last_error.is_none()
+                    (
+                        false,
+                        status.model_ready
+                            && status.last_error.is_none()
+                            && !state.embeddings.is_paused(),
+                    )
                 }
             };
-            if ready {
+            if ready || disabled {
                 match crate::commands::refresh_stale_topic_centroids(state.inner()).await {
                     Ok((applied, rebuilt)) if applied > 0 || rebuilt > 0 => {
                         log::info!(
-                            "topic centroid refresh after engine recovery: {applied} centroid(s), {rebuilt} matches"
+                            "periodic topic centroid refresh: {applied} centroid(s), {rebuilt} matches"
                         );
                         crate::commands::emit_topics_changed(&app);
                     }

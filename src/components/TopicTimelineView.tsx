@@ -42,6 +42,10 @@ interface RowProps {
   onSavePin: (item: TopicTimelineItem) => void;
   onCancelPin: () => void;
   onNoteChange: (value: string) => void;
+  /** Focus bookkeeping: which row's open button holds focus, so the list can
+   *  put focus on a neighbour when this row is unmounted. */
+  onFocusArticle: (id: number | null) => void;
+  onBlurOpen: () => void;
 }
 
 const TimelineRow = memo(function TimelineRow({
@@ -55,6 +59,8 @@ const TimelineRow = memo(function TimelineRow({
   onSavePin,
   onCancelPin,
   onNoteChange,
+  onFocusArticle,
+  onBlurOpen,
 }: RowProps) {
   const { t } = useTranslation();
   const article = item.article;
@@ -70,6 +76,8 @@ const TimelineRow = memo(function TimelineRow({
         className="topic-timeline-row"
         title={article.title}
         onClick={() => onOpen(article.id)}
+        onFocus={() => onFocusArticle(article.id)}
+        onBlur={onBlurOpen}
       >
         <span className="topic-timeline-title">{article.title}</span>
         <span className="topic-timeline-meta">
@@ -199,6 +207,51 @@ export default function TopicTimelineView({
   const draftRef = useRef(noteDraft);
   draftRef.current = noteDraft;
 
+  const onFocusArticle = useCallback((id: number | null) => {
+    focusedArticleRef.current = id;
+  }, []);
+
+  // The row button loses focus on every unmount, including the virtualizer's
+  // own scroll-driven unmount. Forgetting it here would defeat the restore
+  // below, so only clear when focus moved to something still in the document.
+  const onBlurOpen = useCallback(() => {
+    const next = document.activeElement;
+    if (next && next !== document.body) focusedArticleRef.current = null;
+  }, []);
+
+  // Scrolling the focused row out of the window unmounts the focused button,
+  // and focus would silently fall to <body> — Tab then restarts from the top
+  // of the document. After each window change, if focus was lost, put it on the
+  // mounted row nearest the one it came from.
+  useEffect(() => {
+    const lost = focusedArticleRef.current;
+    if (lost == null) return;
+    const root = scrollRef.current;
+    if (!root) return;
+    if (root.contains(document.activeElement)) return;
+    // Focus left the list for a real target elsewhere (a dialog, the reader):
+    // only step in when it fell to nowhere.
+    const active = document.activeElement;
+    if (active && active !== document.body) return;
+    const lostIdx = rows.findIndex(
+      (r) => r.kind === "item" && r.item.article.id === lost,
+    );
+    if (lostIdx < 0) return;
+    let best: HTMLElement | null = null;
+    let bestDist = Infinity;
+    root.querySelectorAll<HTMLElement>(".topic-timeline-row").forEach((b) => {
+      const wrap = b.closest<HTMLElement>("[data-index]");
+      const idx = Number(wrap?.dataset.index ?? -1);
+      if (idx < 0) return;
+      const dist = Math.abs(idx - lostIdx);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = b;
+      }
+    });
+    (best as HTMLElement | null)?.focus?.({ preventScroll: true });
+  });
+
   const startPin = useCallback((item: TopicTimelineItem) => {
     editSessionRef.current += 1;
     setPinningArticleId(item.article.id);
@@ -273,6 +326,10 @@ export default function TopicTimelineView({
     setHintDismissed(true);
   };
 
+  // The row whose button currently holds focus, so unmounting it (scroll,
+  // focus mode) can hand focus to its nearest mounted neighbour instead of
+  // dropping it to <body>.
+  const focusedArticleRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const virt = useVirtualizer({
     count: rows.length,
@@ -440,6 +497,8 @@ export default function TopicTimelineView({
                       onSavePin={savePin}
                       onCancelPin={cancelPin}
                       onNoteChange={setNoteDraft}
+                      onFocusArticle={onFocusArticle}
+                      onBlurOpen={onBlurOpen}
                     />
                   )}
                 </div>

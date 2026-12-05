@@ -10,6 +10,10 @@ import type { TopicOverview } from "../types";
 interface Props {
   rows: TopicOverview[];
   onEnter: (topic: TopicOverview) => void;
+  /** The board fetch's own timestamp (ms). The counts are a `[today-13..today]`
+   *  UTC window computed when that query ran, so the axis must be anchored to
+   *  the same day — `Date.now()` would drift a column across UTC midnight. */
+  asOf?: number;
 }
 
 interface Selection {
@@ -21,18 +25,18 @@ interface Selection {
 /** P0-4 second tab: one cross-topic axis, 14 shared day columns per lane.
  *  Heat cells come from the board's dailyCounts14d (already fetched); a click
  *  opens that lane's day clues underneath and an article opens in the Reader. */
-export default function TopicAxisView({ rows, onEnter }: Props) {
+export default function TopicAxisView({ rows, onEnter, asOf }: Props) {
   const { t } = useTranslation();
   const openArticle = useUi((s) => s.openArticle);
   const [sel, setSel] = useState<Selection | null>(null);
 
   // Same UTC day ladder as the board's heat strip, so a cell means one date.
   const dates = useMemo(() => {
-    const now = Date.now();
+    const now = asOf ?? Date.now();
     return Array.from({ length: 14 }, (_, i) =>
       new Date(now - (13 - i) * 86_400_000).toISOString().slice(0, 10),
     );
-  }, []);
+  }, [asOf]);
 
   // Reuses the single-topic timeline cache key: pinning a milestone there
   // invalidates this panel too.

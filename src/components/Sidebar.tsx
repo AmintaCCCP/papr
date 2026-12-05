@@ -563,6 +563,11 @@ export default function Sidebar({
     const refresh = () => {
       void qc.invalidateQueries({ queryKey: ["topics"] });
       void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
+      // Topic edits re-run the matcher: membership and the derived timeline
+      // go stale with the lane list.
+      void qc.invalidateQueries({ queryKey: ["topic-articles"] });
+      void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
+      void qc.invalidateQueries({ queryKey: ["article-topics"] });
     };
     let disposed = false;
     const unlisteners: Array<() => void> = [];
@@ -582,6 +587,11 @@ export default function Sidebar({
   const refreshTopics = () => {
     void qc.invalidateQueries({ queryKey: ["topics"] });
     void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
+    // A mounted TopicDetailList owns its own query — a seed/tag/threshold edit
+    // changes its membership and stats, and only this key carries them.
+    void qc.invalidateQueries({ queryKey: ["topic-articles"] });
+    void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
+    void qc.invalidateQueries({ queryKey: ["article-topics"] });
     actions.refreshAfterBulk();
   };
 

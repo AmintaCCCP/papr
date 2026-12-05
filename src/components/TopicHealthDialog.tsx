@@ -73,6 +73,9 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
     await qc.invalidateQueries({ queryKey: ["topics"] });
     void qc.invalidateQueries({ queryKey: ["articles"] });
     void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
+    // The lane's own member list and stats — a tag rule changes membership.
+    void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
+    void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
     void qc.invalidateQueries({ queryKey: ["triage-counts"] });
   };
 
@@ -92,7 +95,9 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
             : null,
       );
       // Await the refetch: `busyTag` stays set until the topic row reflects the
-      // new seed/muted lists, so a slider release cannot write stale ones.
+      // new seed/muted lists, so a slider release cannot write stale ones. If
+      // the refetch fails, that state is lost — report it and let the tag
+      // buttons come back so the user can retry.
       await refreshAll();
     } catch (e) {
       reportError(e);
@@ -106,20 +111,27 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
     setSavingThreshold(true);
     setThresholdDraft(value);
     try {
+      // Re-read the definition right before writing: the threshold save sends
+      // the whole row, so it must not carry seed/muted lists older than the
+      // last tag rule that landed (the cached `topic` can lag a refetch).
+      const fresh = (await api.listTopics()).find((x) => x.id === topicId);
+      if (!fresh) return;
       await api.updateTopic(topicId, {
-        name: topic.name,
-        description: topic.description,
-        color: topic.color,
-        seedTags: topic.seedTags,
-        mutedTags: topic.mutedTags,
+        name: fresh.name,
+        description: fresh.description,
+        color: fresh.color,
+        seedTags: fresh.seedTags,
+        mutedTags: fresh.mutedTags,
         threshold: value,
-        pinned: topic.pinned,
+        pinned: fresh.pinned,
       });
       // Await the refetch: the flag stays set until the topic row reflects the
       // saved threshold, so a tag action cannot race a stale list meanwhile.
       await refreshAll();
       void qc.invalidateQueries({ queryKey: ["topic-health", topicId] });
     } catch (e) {
+      // The draft would otherwise keep showing a value that was never saved.
+      setThresholdDraft(null);
       reportError(e);
     } finally {
       setSavingThreshold(false);
@@ -152,7 +164,21 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
 
           {report.isLoading && <div className="topic-preview-muted">{t("common.loading")}</div>}
 
-          {data && (
+          {!report.isLoading && report.isError && (
+            <div className="empty-state topic-health-empty">
+              <p>{t("articleList.loadError")}</p>
+              <button
+                type="button"
+                className="empty-retry"
+                onClick={() => void report.refetch()}
+                disabled={report.isFetching}
+              >
+                {t("common.retry")}
+              </button>
+            </div>
+          )}
+
+          {data && !report.isError && (
             <>
               <div className="topic-health-stats">
                 <div>
@@ -270,11 +296,14 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
                   <button
                     type="button"
                     className="link-btn"
-                    onClick={() =>
+                    onClick={() => {
+                      // Settings may only open once this dialog has closed: two
+                      // stacked focus traps and Escape listeners fight.
+                      onClose();
                       window.dispatchEvent(
                         new CustomEvent("papr:open-settings", { detail: "search" }),
-                      )
-                    }
+                      );
+                    }}
                   >
                     {t("topics.enableVectorCta")}
                   </button>

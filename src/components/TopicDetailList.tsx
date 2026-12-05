@@ -1,9 +1,11 @@
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { relTime } from "../lib/feedMeta";
+import { resolveRowTranslation } from "../lib/rowTranslation";
+import { listTranslationKey, useListTranslation } from "../listTranslation";
 import { useUi } from "../store";
 import type {
   TopicArticleRow,
@@ -17,6 +19,8 @@ const PAGE = 60;
 
 interface Props {
   topicId: number;
+  onOpenHealth?: () => void;
+  onRunTriage?: () => void;
 }
 
 function Seg<T extends string>({
@@ -49,14 +53,33 @@ function Seg<T extends string>({
 /** The topic detail list: §9.3 stats bar, two orthogonal filter groups, and a
  *  virtualized evidence list. Uses its own paged query so the filters and the
  *  briefing status come from the backend's real derivation. */
-export default function TopicDetailList({ topicId }: Props) {
-  const { t } = useTranslation();
+export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: Props) {
+  const { t, i18n } = useTranslation();
   const selectedId = useUi((s) => s.selectedArticleId);
   const openArticle = useUi((s) => s.openArticle);
+  const setTopicDetailItems = useUi((s) => s.setTopicDetailItems);
   const [evidence, setEvidence] = useState<TopicEvidenceFilter>("all");
   const [briefing, setBriefing] = useState<TopicBriefingFilter>("all");
   const [sortBy, setSortBy] = useState<TopicArticleSort>("score");
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  const listTranslateSetting = useQuery({
+    queryKey: ["setting", "list_translate_mode"],
+    queryFn: () => api.getSetting("list_translate_mode"),
+  });
+  const translateSetting = useQuery({
+    queryKey: ["setting", "translate_target_lang"],
+    queryFn: () => api.getSetting("translate_target_lang"),
+  });
+  const translateEngineSetting = useQuery({
+    queryKey: ["setting", "translate_engine"],
+    queryFn: () => api.getSetting("translate_engine"),
+  });
+  const targetLang = translateSetting.data || i18n.language;
+  const translateEngine = translateEngineSetting.data || "llm";
+  const listTranslateMode =
+    listTranslateSetting.data === "auto" ? "auto" : "off";
+  const translationJobs = useListTranslation((s) => s.jobs);
 
   const page = useInfiniteQuery({
     queryKey: ["topic-articles", topicId, evidence, briefing, sortBy],
@@ -78,6 +101,14 @@ export default function TopicDetailList({ topicId }: Props) {
   });
 
   const items: TopicArticleRow[] = page.data?.pages.flatMap((p) => p.items) ?? [];
+
+  // Mirror the displayed rows into the store so J/K and the reader's
+  // importance scorer walk this list — the hidden generic list behind it has a
+  // different query, sort and filters.
+  useEffect(() => {
+    setTopicDetailItems(items.map((row) => row.article));
+    return () => setTopicDetailItems(null);
+  }, [items, setTopicDetailItems]);
   const stats = page.data?.pages[0]?.stats;
 
   const virt = useVirtualizer({
@@ -125,6 +156,12 @@ export default function TopicDetailList({ topicId }: Props) {
           <span>{t("topics.statNotInBriefing", { count: stats.notInBriefing })}</span>
           <span>·</span>
           <span>{t("topics.statWeak", { count: stats.weak })}</span>
+          {page.data?.pages[0] && page.data.pages[0].totalFiltered !== stats.total && (
+            <>
+              <span>·</span>
+              <span>{t("topics.statFiltered", { count: page.data.pages[0].totalFiltered })}</span>
+            </>
+          )}
         </div>
       )}
       <div className="topic-filter-bar">
@@ -194,6 +231,28 @@ export default function TopicDetailList({ topicId }: Props) {
               <Icon name="list" size={22} />
             </div>
             <div>{t("topics.detailEmpty")}</div>
+            {stats && stats.total === 0 && (
+              <>
+                <p className="empty-hint">{t("topics.detailEmptyHint")}</p>
+                {/* Both next steps live outside this list (the slider is in the
+                    health dialog, the triage run belongs to ArticleList's
+                    query), so they arrive as callbacks rather than a re-query. */}
+                <div className="topic-empty-actions">
+                  {onOpenHealth && (
+                    <button type="button" className="empty-retry" onClick={onOpenHealth}>
+                      <Icon name="flask" size={12} />
+                      {t("topics.detailEmptyCta")}
+                    </button>
+                  )}
+                  {onRunTriage && (
+                    <button type="button" className="empty-retry" onClick={onRunTriage}>
+                      <Icon name="sparkle" size={12} />
+                      {t("triage.runBtn")}
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         )}
 
@@ -203,6 +262,12 @@ export default function TopicDetailList({ topicId }: Props) {
               const row = items[vi.index];
               const a = row.article;
               const ev = row.evidenceTags;
+              const rt = resolveRowTranslation(
+                a,
+                translationJobs[listTranslationKey(a.id, targetLang, translateEngine)],
+                listTranslateMode,
+                t("error.unknown"),
+              );
               return (
                 <div
                   key={vi.key}
@@ -216,12 +281,14 @@ export default function TopicDetailList({ topicId }: Props) {
                     transform: `translateY(${vi.start}px)`,
                   }}
                 >
-                  <div
+                  {/* A real button: Tab reaches each row and Enter/Space opens
+                      it. `role="option"` alone gives neither. */}
+                  <button
+                    type="button"
                     className={`art ${selectedId === a.id ? "active" : ""} ${
                       a.isRead ? "read" : ""
                     }`}
-                    role="option"
-                    aria-selected={selectedId === a.id}
+                    aria-pressed={selectedId === a.id}
                     onClick={() => openArticle(a.id)}
                   >
                     <div className="art-head">
@@ -231,7 +298,9 @@ export default function TopicDetailList({ topicId }: Props) {
                       <span className="art-time">{relTime(a.publishedAt)}</span>
                     </div>
                     <div className="art-title-row">
-                      <h3 className="art-title">{a.title}</h3>
+                      <h3 className="art-title" title={rt.hasTranslation ? a.title : undefined}>
+                        {rt.title}
+                      </h3>
                     </div>
                     <div className="topic-evidence-row">
                       {ev.slice(0, 3).map((tag) => (
@@ -268,7 +337,7 @@ export default function TopicDetailList({ topicId }: Props) {
                           : t("topics.badgeNotInBriefing")}
                       </span>
                     </div>
-                  </div>
+                  </button>
                 </div>
               );
             })}

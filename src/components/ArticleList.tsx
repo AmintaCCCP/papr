@@ -87,6 +87,9 @@ export default function ArticleList({ onToast }: Props) {
     void listen("topics-updated", () => {
       void qc.invalidateQueries({ queryKey: ["articles"] });
       void qc.invalidateQueries({ queryKey: ["article-topics"] });
+      void qc.invalidateQueries({ queryKey: ["topic-articles"] });
+      void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
+      void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
     }).then((fn) => {
       if (disposed) fn();
       else unlisten = fn;
@@ -207,6 +210,9 @@ export default function ArticleList({ onToast }: Props) {
           setTriageRun((s) => ({ ...s, done: e.data.done, total: e.data.total }));
           void qc.invalidateQueries({ queryKey: ["triage-counts"] });
           void qc.invalidateQueries({ queryKey: ["articles"] });
+          // A triage run re-tags articles, so a lane's members and stats move.
+          void qc.invalidateQueries({ queryKey: ["topic-articles"] });
+          void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
         } else if (e.type === "budgetPaused") {
           setTriageNotice("budget");
         } else if (e.type === "done") {
@@ -214,6 +220,9 @@ export default function ArticleList({ onToast }: Props) {
           void qc.invalidateQueries({ queryKey: ["triage-counts"] });
           void qc.invalidateQueries({ queryKey: ["articles"] });
           void qc.invalidateQueries({ queryKey: ["triage-low"] });
+          void qc.invalidateQueries({ queryKey: ["topic-articles"] });
+          void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
+          void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
           if (e.data.cancelled) {
             onToast(t("triage.cancelledToast"));
           } else if (e.data.done === 0) {
@@ -598,6 +607,12 @@ export default function ArticleList({ onToast }: Props) {
     if (readerBackStackLen > 0) return;
     if (selectedId == null) return;
     if (revealedForRef.current === selectedId) return;
+    // In a topic sub-view the generic list is hidden (its rows and filters
+    // belong to TopicDetailList / the timeline), so locating against its cache
+    // would scroll invisible rows and could drop the unread filter on the list
+    // behind. Neither view needs the generic locate: their own rows are keyed
+    // by the same selection.
+    if (topicId != null) return;
     const i = items.findIndex((a) => a.id === selectedId);
     if (i >= 0) {
       revealedForRef.current = selectedId;
@@ -628,7 +643,7 @@ export default function ArticleList({ onToast }: Props) {
       })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, items, readerBackStackLen, query, unreadOnly, sortOldest, triageFilter]);
+  }, [selectedId, items, readerBackStackLen, query, unreadOnly, sortOldest, triageFilter, topicId]);
 
   // Drive the located article into view. If it's outside the loaded window,
   // jump the paging anchor to its page so the list reloads *only* there (rather
@@ -1009,11 +1024,13 @@ export default function ArticleList({ onToast }: Props) {
             )}
           </span>
         </h1>
-        {!topicDetailMode && (
+        {!timelineMode && (
         <div className="list-meta">
           {/* The timeline has its own day-window query and ignores the browse
-              filters, so offering sort/unread there would silently not apply. */}
-          {!timelineMode && (
+              filters, so offering sort/unread there would silently not apply.
+              In the topic detail list those controls belong to TopicDetailList
+              itself — but triage and mark-all still act on the lane. */}
+          {!topicDetailMode && (
             <>
               <button
                 className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
@@ -1057,6 +1074,10 @@ export default function ArticleList({ onToast }: Props) {
         </div>
         )}
 
+        {/* The pills filter the generic browse/topic query; TopicDetailList has
+            its own evidence and briefing filters and ignores this one, so in
+            detail mode they would look active while changing nothing on screen.
+            The run-triage button above still acts on the lane. */}
         {!triageProtected && !timelineMode && !topicDetailMode && (
           <div className="triage-filter-bar" role="group" aria-label={t("triage.runBtn")}>
             {(
@@ -1250,11 +1271,17 @@ export default function ArticleList({ onToast }: Props) {
           selectedArticleId={selectedId}
         />
       )}
-      {topicDetailMode && topicId != null && <TopicDetailList topicId={topicId} />}
+      {topicDetailMode && topicId != null && (
+        <TopicDetailList
+          topicId={topicId}
+          onOpenHealth={() => setTopicHealthId(topicId)}
+          onRunTriage={() => startTriage()}
+        />
+      )}
+      {!timelineMode && !topicDetailMode && (
       <div
         className="list-scroll"
         ref={scrollRef}
-        style={timelineMode || topicDetailMode ? { display: "none" } : undefined}
       >
         {browse.isLoading && (
           <div>
@@ -1467,10 +1494,11 @@ export default function ArticleList({ onToast }: Props) {
         )}
         <div style={{ height: 60 }} />
       </div>
+      )}
 
       {/* The drawer is a second full list; in timeline mode there is nothing
           for it to page through, and keeping it mounted only burns layout. */}
-      {!triageProtected && triageFilter === "all" && !timelineMode && !topicDetailMode && (
+      {!triageProtected && triageFilter === "all" && !timelineMode && (
         <TriageDrawer
           query={query}
           unreadOnly={unreadOnly}

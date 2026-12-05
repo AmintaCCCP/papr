@@ -60,7 +60,17 @@ pub fn normalize_tag(raw: &str) -> Option<(String, String)> {
     if cleaned.is_empty() {
         return None;
     }
-    Some((cleaned.to_lowercase(), cleaned))
+    // The key is lowercased *before* its own cap: one char can lowercase to
+    // two (`İ` -> `i` + combining dot), so a key capped only as display text
+    // could run past 24 chars and re-normalize to a different key.
+    let key: String = cleaned
+        .to_lowercase()
+        .chars()
+        .take(24)
+        .collect::<String>()
+        .trim_end()
+        .to_string();
+    Some((key, cleaned))
 }
 
 /// True when the text contains any CJK ideograph (used to pick the reason cap).
@@ -438,7 +448,7 @@ pub fn recompute_article_triage_score(
 /// same qualification: a pinned-topic membership inside the matcher's window.
 fn rescore_rows(
     conn: &rusqlite::Connection,
-    rows: Vec<(i64, f64, Vec<(String, String)>, bool, i64)>,
+    rows: Vec<db::TriagedUnreadRow>,
     bulk: bool,
 ) -> AppResult<usize> {
     let (high_th, low_th) = triage_thresholds(conn);
@@ -771,6 +781,17 @@ mod tests {
     }
 
     #[test]
+    fn normalize_tag_stays_idempotent_when_lowercasing_grows_the_key() {
+        // 23 chars + `İ`, whose lowercase is two chars: capped after
+        // lowercasing, the key must still re-normalize to itself.
+        let raw = format!("{}İ", "a".repeat(23));
+        let (key, display) = normalize_tag(&raw).unwrap();
+        assert_eq!(display.chars().count(), 24);
+        assert!(key.chars().count() <= 24);
+        assert_eq!(normalize_tag(&key).unwrap().0, key);
+    }
+
+    #[test]
     fn normalize_tag_has_no_trailing_space_after_truncation() {
         // 23 a's + space + b: the 24-char cap leaves the space, which would
         // make this key differ from a later re-normalization that trims it.
@@ -861,6 +882,65 @@ mod tests {
         )
         .unwrap();
         assert!(folded.is_empty());
+    }
+
+    #[test]
+    fn triage_topic_bonus_and_membership_commit_together() {
+        let conn = test_conn();
+        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
+            .unwrap();
+        let id = add_article(&conn, feed, "t-topic", "Some title");
+        let no_tags: Vec<String> = Vec::new();
+        let topic = db::create_topic(
+            &conn,
+            &db::TopicWrite {
+                name: "AI",
+                description: "",
+                color: "clay",
+                seed_tags: &["ai".to_string()],
+                muted_tags: &no_tags,
+                threshold: 0.6,
+                pinned: true,
+            },
+        )
+        .unwrap();
+        let memberships = |conn: &rusqlite::Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM topic_articles WHERE topic_id = ?1 AND article_id = ?2",
+                rusqlite::params![topic, id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let apply = |conn: &rusqlite::Connection| {
+            let mut map = HashMap::new();
+            map.insert(id, parsed(6.5, "ai"));
+            apply_triage_results(
+                conn,
+                &[input(id, "Some title")],
+                &map,
+                "m",
+                DEFAULT_HIGH_THRESHOLD,
+                DEFAULT_LOW_THRESHOLD,
+            )
+        };
+
+        let stats = apply(&conn).unwrap();
+        assert_eq!(stats.done, 1);
+        assert_eq!(memberships(&conn), 1, "the bonus needs a membership");
+        // 6.5 base + 1.0 pinned-topic bonus, no signals, no starred feed.
+        assert_eq!(triage_meta(&conn, id).final_score, Some(7.5));
+
+        // Matcher broken (topic tables gone): the result must fail as a whole
+        // instead of committing another +1.0 with nothing behind it.
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE topic_milestones; DROP TABLE topic_articles; DROP TABLE topics;",
+        )
+        .unwrap();
+        let before = triage_meta(&conn, id).final_score;
+        assert!(apply(&conn).is_err());
+        assert_eq!(triage_meta(&conn, id).final_score, before);
     }
 
     #[test]

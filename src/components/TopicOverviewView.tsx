@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useUi } from "../store";
+import { useArticleActions } from "../hooks/articleActions";
 import { reportError, withUndo } from "../toast";
 import { TAG_PALETTE } from "../lib/tagColors";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
@@ -19,6 +20,7 @@ import type { Topic, TopicOverview } from "../types";
 export default function TopicOverviewView() {
   const { t } = useTranslation();
   const qc = useQueryClient();
+  const actions = useArticleActions();
   const select = useUi((s) => s.select);
   const overviews = useQuery({
     queryKey: ["topic-overviews"],
@@ -34,6 +36,14 @@ export default function TopicOverviewView() {
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
     void qc.invalidateQueries({ queryKey: ["topics"] });
+  };
+
+  // Any board action that changes membership re-runs the matcher, so the lane
+  // lists, the timeline and the article lists go stale too — the shared bulk
+  // path covers exactly those.
+  const refreshMembership = () => {
+    actions.refreshAfterBulk();
+    refresh();
   };
 
   const enter = (topic: Topic) => select({ kind: "topic", value: topic.id }, topic.name);
@@ -58,10 +68,7 @@ export default function TopicOverviewView() {
     setRematching(true);
     api
       .topicRematchAll()
-      .then(() => {
-        refresh();
-        void qc.invalidateQueries({ queryKey: ["articles"] });
-      })
+      .then(refreshMembership)
       .catch(reportError)
       .finally(() => setRematching(false));
   };
@@ -69,12 +76,12 @@ export default function TopicOverviewView() {
   const markAllRead = (topic: Topic) => {
     api
       .markAllRead({ kind: "topic", value: topic.id })
-      .then(refresh)
+      .then(refreshMembership)
       .catch(reportError);
   };
 
   const remove = (topic: Topic) => {
-    const prev = qc.getQueryData<TopicOverview[]>(["topic-overviews"]);
+    const removed = overviews.data?.find((x) => x.id === topic.id);
     withUndo({
       text: t("topics.deletedToast", { name: topic.name }),
       apply: () => {
@@ -87,13 +94,22 @@ export default function TopicOverviewView() {
           .deleteTopic(topic.id)
           .then(refresh)
           .catch((e) => {
-            if (prev) qc.setQueryData(["topic-overviews"], prev);
+            revertRemoved(removed);
             reportError(e);
           });
       },
-      revert: () => {
-        if (prev) qc.setQueryData(["topic-overviews"], prev);
-      },
+      revert: () => revertRemoved(removed),
+    });
+  };
+
+  // Undo/rollback restores *only* the removed lane, merged back into whatever
+  // the board holds now — another lane pinned or re-edited during the wait must
+  // keep its fresher values.
+  const revertRemoved = (removed: TopicOverview | undefined) => {
+    if (!removed) return;
+    qc.setQueryData<TopicOverview[]>(["topic-overviews"], (list) => {
+      if (!list || list.some((x) => x.id === removed.id)) return list;
+      return [...list, removed].sort((a, b) => a.position - b.position);
     });
   };
 
@@ -143,6 +159,23 @@ export default function TopicOverviewView() {
         </div>
       </div>
 
+      {/* A failed background refetch keeps the last rows (React Query v5), so
+          the error must not live inside the container that is hidden when the
+          board has rows — or the user sees stale data with no way to retry. */}
+      {!overviews.isLoading && overviews.isError && tab === "axis" && (
+        <div className="topic-overview-error" role="alert">
+          <span>{t("articleList.loadError")}</span>
+          <button
+            type="button"
+            className="empty-retry"
+            onClick={() => void overviews.refetch()}
+            disabled={overviews.isFetching}
+          >
+            {t("common.retry")}
+          </button>
+        </div>
+      )}
+
       {/* Loading / error / empty states live in the board's scroll area, so
           only a populated board is hidden behind the axis tab. */}
       <div className="topic-overview-scroll" hidden={tab === "axis" && rows.length > 0}>
@@ -157,7 +190,7 @@ export default function TopicOverviewView() {
           </div>
         )}
 
-        {!overviews.isLoading && overviews.isError && (
+        {!overviews.isLoading && overviews.isError && tab !== "axis" && (
           <div className="empty-state">
             <p>{t("articleList.loadError")}</p>
             <button
@@ -271,7 +304,7 @@ export default function TopicOverviewView() {
       </div>
 
       {tab === "axis" && rows.length > 0 && (
-        <TopicAxisView rows={rows} onEnter={enter} />
+        <TopicAxisView rows={rows} onEnter={enter} asOf={overviews.dataUpdatedAt || undefined} />
       )}
 
       {menu && (

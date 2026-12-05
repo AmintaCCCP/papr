@@ -5,7 +5,7 @@
 import { create } from "zustand";
 import i18n from "./i18n";
 import * as api from "./api";
-import type { AiBriefing, AiContextRef, ArticleQuery, BudgetStatus, SearchMode, TriageFilter } from "./types";
+import type { AiBriefing, AiContextRef, ArticleQuery, ArticleSummary, BudgetStatus, SearchMode, TriageFilter } from "./types";
 
 /** Appearance is two independent axes: a colour `Palette` (the family — warm
  *  Paper, cool Frost, high-contrast) and a light/dark `Mode`. Their product is
@@ -253,6 +253,12 @@ interface UiState {
   /** Topic middle pane mode: the regular virtual list or the day-grouped
    *  timeline. Persisted so switching topics keeps the chosen mode. */
   topicViewMode: "list" | "timeline";
+  /** The topic detail list's displayed rows, in display order (current filter
+   *  set, paged window). Mirrors what `TopicDetailList` renders so J/K and the
+   *  reader's importance scorer walk the list the user actually sees — the
+   *  generic `articles` cache there belongs to a hidden, unfiltered list.
+   *  `null` outside topic detail mode. */
+  topicDetailItems: ArticleSummary[] | null;
   /** Number of topic dialogs (editor / health) currently mounted. The reader
    *  treats a non-zero count like `modalOpen` so the native original-page
    *  webview cannot occlude them (issue #54). A counter, not a boolean: two
@@ -352,6 +358,7 @@ interface UiState {
   setReaderView: (v: "reader" | "web") => void;
   setModalOpen: (v: boolean) => void;
   setTopicViewMode: (v: "list" | "timeline") => void;
+  setTopicDetailItems: (items: ArticleSummary[] | null) => void;
   pushTopicModal: () => void;
   popTopicModal: () => void;
   setMenuOpen: (v: boolean) => void;
@@ -507,6 +514,7 @@ export const useUi = create<UiState>((set, get) => ({
   importanceOrder: null,
   readerView: "reader",
   topicViewMode: localStorage.getItem("topicViewMode") === "timeline" ? "timeline" : "list",
+  topicDetailItems: null,
   topicModalCount: 0,
   modalOpen: false,
   menuOpen: false,
@@ -726,6 +734,7 @@ export const useUi = create<UiState>((set, get) => ({
     localStorage.setItem("topicViewMode", topicViewMode);
     set({ topicViewMode });
   },
+  setTopicDetailItems: (topicDetailItems) => set({ topicDetailItems }),
   pushTopicModal: () => set((s) => ({ topicModalCount: s.topicModalCount + 1 })),
   popTopicModal: () =>
     set((s) => ({ topicModalCount: Math.max(0, s.topicModalCount - 1) })),

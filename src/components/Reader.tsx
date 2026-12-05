@@ -385,6 +385,10 @@ export default function Reader({ onToast }: Props) {
       ) {
         return;
       }
+      // A topic editor / health dialog owns the keyboard while it is up: its
+      // M would otherwise mount this bar's autofocus input behind the dialog
+      // and pull focus out of it.
+      if (useUi.getState().topicModalCount > 0) return;
       const topics = articleTopics.data;
       if (!topics || topics.length === 0) return;
       e.preventDefault();

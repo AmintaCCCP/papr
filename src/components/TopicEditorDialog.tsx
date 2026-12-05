@@ -93,9 +93,12 @@ export default function TopicEditorDialog({
     return () => popTopicModal();
   }, [pushTopicModal, popTopicModal]);
 
+  // Focus the name field on open, for a new lane and for an edit alike — the
+  // focus trap's own "focus the first control" would otherwise land on the
+  // header close button.
   useEffect(() => {
-    if (!topic) inputRef.current?.focus();
-  }, [topic]);
+    inputRef.current?.focus();
+  }, []);
 
   // Escape closes the dialog wherever focus sits inside it; an IME candidate
   // cancel (isComposingKey) must not.
@@ -275,6 +278,8 @@ export default function TopicEditorDialog({
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (!listCurrent) {
+        // The visible rows are ranked for an older query; Enter must not pick
+        // one of them. Add the text actually typed instead.
         if (trimmedSearch) addCustomTag();
       } else if (activeTag) {
         toggleSeedTag(activeTag.tagNorm);
@@ -444,7 +449,11 @@ export default function TopicEditorDialog({
                           row === activeTag ? "is-active" : ""
                         }`}
                         onClick={() => {
-                          if (!disabled) toggleSeedTag(row.tagNorm);
+                          // The rows belong to the settled query: while a newer
+                          // search is still running, a click (or Enter, via the
+                          // keyboard handler's own guard) must not pick a tag
+                          // the user is no longer looking for.
+                          if (!disabled && listCurrent) toggleSeedTag(row.tagNorm);
                         }}
                       >
                         <span>#{row.tagDisplay}</span>
@@ -557,11 +566,14 @@ export default function TopicEditorDialog({
                   <button
                     type="button"
                     className="link-btn"
-                    onClick={() =>
+                    onClick={() => {
+                      // Close this dialog, then let its host open Settings: the
+                      // two must never hold a focus trap at once.
+                      onClose();
                       window.dispatchEvent(
                         new CustomEvent("papr:open-settings", { detail: "search" }),
-                      )
-                    }
+                      );
+                    }}
                   >
                     {t("topics.enableVectorCta")}
                   </button>

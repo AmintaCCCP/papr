@@ -41,6 +41,23 @@ export function useArticleActions(onError?: (msg: string) => void) {
     qc.setQueryData(["article", id], (old: any) =>
       old ? { ...old, ...p } : old,
     );
+    // The topic detail list's own rows (and its whole-topic stats, which only
+    // a refetch recounts). Without this an article opened from a lane keeps
+    // its unread dot after the reader marks it read.
+    qc.setQueriesData({ queryKey: ["topic-articles"] }, (old: any) => {
+      if (!old?.pages) return old;
+      return {
+        ...old,
+        pages: old.pages.map((page: any) => ({
+          ...page,
+          items: page.items.map((row: any) =>
+            row.article?.id === id
+              ? { ...row, article: { ...row.article, ...p } }
+              : row,
+          ),
+        })),
+      };
+    });
   };
 
   const refreshLists = () => {
@@ -66,6 +83,8 @@ export function useArticleActions(onError?: (msg: string) => void) {
     // what it shows.
     qc.invalidateQueries({ queryKey: ["topics"] });
     qc.invalidateQueries({ queryKey: ["topic-timeline"] });
+    // The lane detail list's rows and stats are read state too.
+    qc.invalidateQueries({ queryKey: ["topic-articles"], refetchType: "none" });
   };
 
   // The query keys an article-state change can affect. A bare
@@ -83,6 +102,9 @@ export function useArticleActions(onError?: (msg: string) => void) {
       // mark-read moves articles between its days), and the backend emits no
       // topic event for plain reads.
       ["topic-timeline"],
+      // The lane detail list and the board's unread counts.
+      ["topic-articles"],
+      ["topic-overviews"],
       ["articles"],
       ["article"],
       ["search"],

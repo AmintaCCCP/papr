@@ -1,7 +1,7 @@
 // Contain keyboard focus within a modal dialog while it is open, so Tab can't
 // walk into the (visually obscured) background behind it.
 
-import { useEffect, type RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), ' +
@@ -33,10 +33,23 @@ export function useFocusTrap(
   ref: RefObject<HTMLElement | null>,
   enabled = true,
 ) {
+  const restoreRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
     if (!enabled) return;
     const el = ref.current;
     if (!el) return;
+    // Remember who opened this surface, and — unless something inside already
+    // took focus (a dialog's own autofocused field) — move focus in. Without
+    // this, a dialog opened from a context menu leaves focus on the (now
+    // obscured) trigger and tabs nowhere.
+    restoreRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!el.contains(document.activeElement)) {
+      const first = Array.from(el.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+        isVisible,
+      )[0];
+      (first ?? el).focus({ preventScroll: true });
+    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Tab") return;
       // Only visible elements can take focus — a hidden match (the dialog's
@@ -56,6 +69,12 @@ export function useFocusTrap(
       }
     };
     el.addEventListener("keydown", onKey);
-    return () => el.removeEventListener("keydown", onKey);
+    return () => {
+      el.removeEventListener("keydown", onKey);
+      // Return focus to the trigger, if it is still in the document.
+      const prev = restoreRef.current;
+      restoreRef.current = null;
+      if (prev?.isConnected) prev.focus({ preventScroll: true });
+    };
   }, [ref, enabled]);
 }

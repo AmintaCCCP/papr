@@ -1138,18 +1138,19 @@ async fn cmd_search(
     };
     let vector_ranks = match query_vec {
         Some(query_vec) => {
-            let all_vecs =
-                db::load_all_embeddings_for_model(&tx, &settings.model_id()).map_err(db_err)?;
             let min_similarity = if mode == SearchMode::Semantic {
                 search::SEMANTIC_VECTOR_MIN_SIMILARITY
             } else {
                 search::HYBRID_VECTOR_MIN_SIMILARITY
             };
-            if all_vecs.is_empty() {
-                Vec::new()
-            } else {
-                search::vector_ranks_for_query(&query_vec, &all_vecs, limit * 2, min_similarity)
-            }
+            search::vector_ranks_from_index(
+                &tx,
+                &settings.model_id(),
+                &query_vec,
+                limit * 2,
+                min_similarity,
+            )
+            .map_err(db_err)?
         }
         None => Vec::new(),
     };
@@ -1488,8 +1489,12 @@ fn cmd_topics(path: &Path, cmd: TopicsCmd) -> Result<String, AxiError> {
                 pinned: true,
             };
             let normalized = topics::normalize_input(&input).map_err(db_err)?;
+            // One transaction for the insert, the rematch and the re-score: a
+            // failure in a later step rolls the topic back too, so a retry
+            // cannot leave a half-built or duplicated topic.
+            let tx = conn.unchecked_transaction().map_err(papr_core::error::AppError::Db).map_err(db_err)?;
             let id = db::create_topic(
-                &conn,
+                &tx,
                 &db::TopicWrite {
                     name: &normalized.name,
                     description: &normalized.description,
@@ -1502,15 +1507,16 @@ fn cmd_topics(path: &Path, cmd: TopicsCmd) -> Result<String, AxiError> {
             )
             .map_err(db_err)?;
             let matched =
-                topics::rematch_topic(&conn, id, topics::REMATCH_WINDOW_DAYS).map_err(db_err)?;
-            triage::recompute_unread_triage_scores(&conn).map_err(db_err)?;
+                topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS).map_err(db_err)?;
+            triage::recompute_unread_triage_scores(&tx).map_err(db_err)?;
+            tx.commit().map_err(papr_core::error::AppError::Db).map_err(db_err)?;
             let mut d = Doc::new();
             d.set("created", json!({ "id": id, "name": normalized.name, "matches": matched }));
             Ok(d.into_toon())
         }
         TopicsCmd::Health { topic_id, days } => {
             let conn = open_ro(path)?;
-            let report = topics::compute_health(&conn, topic_id, days, false).map_err(db_err)?;
+            let report = topics::compute_health(&conn, topic_id, days).map_err(db_err)?;
             let mut d = Doc::new();
             d.set(
                 "topic",

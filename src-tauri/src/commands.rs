@@ -308,21 +308,28 @@ async fn add_x_feed(
     }
     let dedup = db::setting_flag(&tx, "dedup_enabled", false);
     let rules = db::active_rules(&tx).unwrap_or_default();
+    let mut landed = Vec::new();
     for tweet in &page.tweets {
         let article = parsers::x::tweet_to_article(tweet);
         let Some(effects) = db::article_precheck(&tx, feed_id, &article, dedup, &rules)? else {
             continue;
         };
-        if effects.rewrites.is_empty() {
-            db::insert_article_row(&tx, feed_id, &article, effects.read, effects.starred)?;
+        let new_id = if effects.rewrites.is_empty() {
+            db::insert_article_row(&tx, feed_id, &article, effects.read, effects.starred)?
         } else {
             let mut rewritten = article.clone();
             db::apply_rewrites(&mut rewritten, &effects.rewrites);
-            db::insert_article_row(&tx, feed_id, &rewritten, effects.read, effects.starred)?;
-        }
+            db::insert_article_row(&tx, feed_id, &rewritten, effects.read, effects.starred)?
+        };
+        landed.extend(new_id);
     }
     parser_state.save(&tx);
     tx.commit()?;
+    // Zero-LLM topic attribution for the rows that just landed, as ingest
+    // does. Best effort: a matching failure must never fail the import.
+    for article_id in &landed {
+        let _ = topics::match_single_article_all_topics(&conn, *article_id);
+    }
     // Count actual unread rows rather than tallying insertions — a filter
     // rule may pre-mark fetched tweets read, and the returned `unread_count`
     // must agree with the sidebar's `list_feeds` count (same reasoning as
@@ -1280,6 +1287,7 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
         db::edit_feed_url(&tx, id, &feed_url, source_type, &title)?;
         let dedup = db::setting_flag(&tx, "dedup_enabled", false);
         let rules = db::active_rules(&tx).unwrap_or_default();
+        let mut landed = Vec::new();
         for article in &parsed.articles {
             if let Some(effects) = db::article_precheck(&tx, id, article, dedup, &rules)? {
                 // Rewrites land on a clone; the borrow checker is happier with
@@ -1292,7 +1300,13 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
                     db::apply_rewrites(&mut rewritten, &effects.rewrites);
                     &rewritten
                 };
-                db::insert_article_row(&tx, id, stored, effects.read, effects.starred)?;
+                landed.extend(db::insert_article_row(
+                    &tx,
+                    id,
+                    stored,
+                    effects.read,
+                    effects.starred,
+                )?);
             }
         }
         // The document was fetched here, so record it — otherwise the feed
@@ -1319,6 +1333,11 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
             favicon.as_deref(),
         )?;
         tx.commit()?;
+        // Zero-LLM topic attribution for the rows that just landed, as ingest
+        // does. Best effort: a matching failure must never fail the import.
+        for article_id in &landed {
+            let _ = topics::match_single_article_all_topics(&conn, *article_id);
+        }
     }
 
     let conn = state.read().await;
@@ -2145,14 +2164,13 @@ pub async fn search_articles_hybrid(
         search::HYBRID_VECTOR_MIN_SIMILARITY
     };
     let vector_ranks = match query_vec {
-        Some(query_vec) => {
-            let all_vecs = db::load_all_embeddings_for_model(&tx, &settings.model_id())?;
-            if all_vecs.is_empty() {
-                Vec::new()
-            } else {
-                search::vector_ranks_for_query(&query_vec, &all_vecs, limit * 2, min_similarity)
-            }
-        }
+        Some(query_vec) => search::vector_ranks_from_index(
+            &tx,
+            &settings.model_id(),
+            &query_vec,
+            limit * 2,
+            min_similarity,
+        )?,
         None => Vec::new(),
     };
     let exact = if want_lexical {
@@ -5758,12 +5776,30 @@ pub async fn reorder_topics(state: State<'_, AppState>, ids: Vec<i64>) -> AppRes
 pub async fn topic_rematch_all(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
     // A model switch invalidates every cached centroid; heal that first so the
     // rematch below runs with vectors from the current engine.
-    refresh_stale_topic_centroids(state.inner()).await?;
-    let count = {
+    // Committed on its own, before the rematch below: it stays saved even if
+    // that rematch fails, so its change must still be announced.
+    let (refreshed, _) = refresh_stale_topic_centroids(state.inner()).await?;
+    let outcome = {
         let conn = state.db.lock().await;
-        let count = topics::rematch_all(&conn)?;
-        triage::recompute_unread_triage_scores(&conn)?;
-        count
+        // One transaction: a topic failing half-way must not leave the others
+        // rebuilt and the triage scores stale while the command reports an
+        // error and the "topics changed" event is never emitted.
+        (|| -> AppResult<usize> {
+            let tx = conn.unchecked_transaction()?;
+            let count = topics::rematch_all(&tx)?;
+            triage::recompute_unread_triage_scores(&tx)?;
+            tx.commit()?;
+            Ok(count)
+        })()
+    };
+    let count = match outcome {
+        Ok(count) => count,
+        Err(e) => {
+            if refreshed > 0 {
+                emit_topics_changed(&app);
+            }
+            return Err(e);
+        }
     };
     emit_topics_changed(&app);
     Ok(count)
@@ -5820,17 +5856,10 @@ pub async fn topic_get_health(
     window_days: Option<i64>,
 ) -> AppResult<TopicHealthReport> {
     let conn = state.read().await;
-    let settings = EmbeddingSettings::from_conn(&conn);
-    // Report vector availability per topic, not just "an engine is on": a cached
-    // centroid from another model means vector recall is dead until it is
-    // recomputed, so `has_vector_engine` must reflect that.
-    let has_vectors = settings.engine != "disabled"
-        && topics::centroid_usable(&conn, topic_id, &settings.model_id())?;
     topics::compute_health(
         &conn,
         topic_id,
         window_days.unwrap_or(topics::HEALTH_WINDOW_DAYS),
-        has_vectors,
     )
 }
 
@@ -5906,16 +5935,13 @@ pub async fn topic_toggle_tag_rule(
         triage::recompute_unread_triage_scores(&tx)?;
         tx.commit()?;
     }
-    let report = {
-        let conn = state.read().await;
-        let settings = EmbeddingSettings::from_conn(&conn);
-        // Same definition as `topic_get_health`: vector recall only counts when
-        // this topic's centroid matches the live model (and the engine is on).
-        let has_vectors = topics::centroid_usable(&conn, topic_id, &settings.model_id())?;
-        topics::compute_health(&conn, topic_id, topics::HEALTH_WINDOW_DAYS, has_vectors)?
-    };
+    // Emitted before the health read: the rule is saved whatever happens next.
     emit_topics_changed(&app);
-    Ok(report)
+    let conn = state.read().await;
+    let report =
+        topics::compute_health(&conn, topic_id, topics::HEALTH_WINDOW_DAYS);
+    // Distinct from a rule failure: by now the rule is saved and announced.
+    report.map_err(|e| AppError::other(format!("tag rule saved, but its health report failed: {e}")))
 }
 
 #[tauri::command]

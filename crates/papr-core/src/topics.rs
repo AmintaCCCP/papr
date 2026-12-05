@@ -317,10 +317,13 @@ pub fn drop_unusable_centroids_and_rematch(
     Ok((cleared, rebuilt))
 }
 
+/// `(match_score, match_source, matched_tag)` for one article/topic pair.
+pub type TopicScore = (f64, &'static str, Option<String>);
+
 /// The hybrid score for one article against one topic.
 ///
-/// Returns `(match_score, match_source, matched_tag)` or `None` when the
-/// article does not belong to the topic.
+/// Returns a [`TopicScore`] or `None` when the article does not belong to the
+/// topic.
 pub fn score_article_for_topic(
     article_tags: &HashSet<String>,
     article_title_lower: &str,
@@ -329,7 +332,7 @@ pub fn score_article_for_topic(
     topic_muted: &HashSet<String>,
     topic_vec: Option<&[f32]>,
     threshold: f64,
-) -> Option<(f64, &'static str, Option<String>)> {
+) -> Option<TopicScore> {
     // 1. Hard mute wins even over a 0.95 vector similarity.
     if article_tags.iter().any(|t| topic_muted.contains(t)) {
         return None;
@@ -503,9 +506,11 @@ fn article_tags(conn: &Connection, article_id: i64) -> AppResult<HashSet<String>
 /// model: two topics may legitimately carry centroids from different models
 /// (a partial refresh), and reusing one model's lookup for the other would
 /// silently skip available vectors.
+type VectorCache = HashMap<(i64, String), Option<(i64, Vec<f32>)>>;
+
 struct ArticleVectors<'a> {
     conn: &'a Connection,
-    cache: HashMap<(i64, String), Option<(i64, Vec<f32>)>>,
+    cache: VectorCache,
 }
 
 impl<'a> ArticleVectors<'a> {
@@ -516,21 +521,31 @@ impl<'a> ArticleVectors<'a> {
         }
     }
 
-    fn get(&mut self, article_id: i64, model: Option<&str>) -> Option<(&[f32], String, i64)> {
-        let model = model?;
-        let model_owned = model.to_string();
-        let entry = self
+    /// `Ok(None)` means the article has no vector for this model; a database
+    /// failure is returned, not folded into "no vector", because that would
+    /// silently demote the article from every vector-matched topic.
+    fn get(
+        &mut self,
+        article_id: i64,
+        model: Option<&str>,
+    ) -> AppResult<Option<(&[f32], String, i64)>> {
+        let Some(model) = model else {
+            return Ok(None);
+        };
+        let key = (article_id, model.to_string());
+        if !self.cache.contains_key(&key) {
+            let value = db::article_embedding_for_model(self.conn, article_id, model)?
+                .and_then(|(dim, blob)| {
+                    embeddings::decode_f32_le(&blob).map(|v| (dim as i64, v))
+                });
+            self.cache.insert(key.clone(), value);
+        }
+        let model_owned = key.1.clone();
+        Ok(self
             .cache
-            .entry((article_id, model_owned.clone()))
-            .or_insert_with(|| {
-                db::article_embedding_for_model(self.conn, article_id, model)
-                    .ok()
-                    .flatten()
-                    .and_then(|(dim, blob)| {
-                        embeddings::decode_f32_le(&blob).map(|v| (dim as i64, v))
-                    })
-            });
-        entry.as_ref().map(|(dim, v)| (v.as_slice(), model_owned, *dim))
+            .get(&key)
+            .and_then(|entry| entry.as_ref())
+            .map(|(dim, v)| (v.as_slice(), model_owned, *dim)))
     }
 }
 
@@ -565,31 +580,51 @@ fn match_with_tags(
 ) -> AppResult<usize> {
     let defs = load_defs(conn)?;
     let mut vectors = ArticleVectors::new(conn);
-    let mut hits = 0usize;
+    let title_lower = title.to_lowercase();
+    // Score every topic before writing any of them: a lookup error half-way
+    // must leave the article's existing memberships untouched instead of
+    // demoting it from the topics that were already rewritten.
+    let mut decisions: Vec<(i64, Option<TopicScore>)> = Vec::with_capacity(defs.len());
     for def in &defs {
-        let (vec, model, dim) = match vectors.get(article_id, def.centroid_model.as_deref()) {
+        let stored = vectors.get(article_id, def.centroid_model.as_deref())?;
+        let (vec, model, dim) = match stored {
             Some((v, m, d)) => (Some(v), Some(m), Some(d)),
             None => (None, None, None),
         };
         let usable = usable_vec(def, vec, model.as_deref(), dim);
-        let scored = score_article_for_topic(
-            tags,
-            &title.to_lowercase(),
-            usable,
-            &def.seeds,
-            &def.muted,
-            def.centroid.as_deref(),
-            def.threshold,
-        );
-        match scored {
-            Some((score, source, tag)) => {
-                db::upsert_topic_match(conn, def.id, article_id, score, source, tag.as_deref())?;
-                hits += 1;
-            }
-            None => db::delete_topic_match(conn, def.id, article_id)?,
-        }
+        decisions.push((
+            def.id,
+            score_article_for_topic(
+                tags,
+                &title_lower,
+                usable,
+                &def.seeds,
+                &def.muted,
+                def.centroid.as_deref(),
+                def.threshold,
+            ),
+        ));
     }
-    Ok(hits)
+    db::savepoint(conn, "match_with_tags", || {
+        let mut hits = 0usize;
+        for (topic_id, scored) in &decisions {
+            match scored {
+                Some((score, source, tag)) => {
+                    db::upsert_topic_match(
+                        conn,
+                        *topic_id,
+                        article_id,
+                        *score,
+                        source,
+                        tag.as_deref(),
+                    )?;
+                    hits += 1;
+                }
+                None => db::delete_topic_match(conn, *topic_id, article_id)?,
+            }
+        }
+        Ok(hits)
+    })
 }
 
 /// The `+1.0` triage bonus for an article, judged against the tags the caller
@@ -615,9 +650,11 @@ pub fn pinned_topic_bonus_for_tags(
     };
     let mut vectors = ArticleVectors::new(conn);
     for def in defs.iter().filter(|d| d.pinned) {
+        // Best effort: the bonus is a heuristic, so a failed vector read just
+        // means no bonus here; the caller's own write path reports errors.
         let (vec, model, dim) = match vectors.get(article_id, def.centroid_model.as_deref()) {
-            Some((v, m, d)) => (Some(v), Some(m), Some(d)),
-            None => (None, None, None),
+            Ok(Some((v, m, d))) => (Some(v), Some(m), Some(d)),
+            _ => (None, None, None),
         };
         let usable = usable_vec(def, vec, model.as_deref(), dim);
         if score_article_for_topic(
@@ -799,13 +836,17 @@ pub fn compute_health(
     conn: &Connection,
     topic_id: i64,
     window_days: i64,
-    has_vector_engine: bool,
 ) -> AppResult<TopicHealthReport> {
     // One read snapshot for the definition, its milestone count (read by
     // `get_topic`) and the match statistics: a seed edit landing between two
     // reads could otherwise classify a tag as "seed" after its matches were
     // already rebuilt without it.
     let tx = conn.unchecked_transaction()?;
+    // Vector availability comes from the same snapshot, and is per topic: a
+    // cached centroid from another model means vector recall is dead until it
+    // is recomputed, so an engine being "on" is not enough.
+    let model = EmbeddingSettings::from_conn(&tx).model_id();
+    let has_vector_engine = centroid_usable(&tx, topic_id, &model)?;
     let Some(topic) = db::get_topic(&tx, topic_id)? else {
         return Err(AppError::code("topicNotFound"));
     };
@@ -920,24 +961,31 @@ pub fn toggle_tag_rule(
     tag: &str,
     action: &str,
 ) -> AppResult<()> {
-    let Some(topic) = db::get_topic(conn, topic_id)? else {
-        return Err(AppError::code("topicNotFound"));
-    };
-    let planned = planned_tag_rule(&topic, tag, action)?;
-    write_tag_rule(conn, topic_id, &planned)?;
-    rematch_topic(conn, topic_id, REMATCH_WINDOW_DAYS)?;
-    Ok(())
+    // The rule and the rebuilt matches move together: a rematch failing after
+    // the rule is saved would leave the just-muted articles in the lane.
+    db::savepoint(conn, "toggle_tag_rule", || {
+        let Some(topic) = db::get_topic(conn, topic_id)? else {
+            return Err(AppError::code("topicNotFound"));
+        };
+        let planned = planned_tag_rule(&topic, tag, action)?;
+        write_tag_rule(conn, topic_id, &planned)?;
+        rematch_topic(conn, topic_id, REMATCH_WINDOW_DAYS)?;
+        Ok(())
+    })
 }
 
 /// Group a topic's recent matches by day, descending, attaching milestones.
 pub fn timeline(conn: &Connection, topic_id: i64, days: i64) -> AppResult<Vec<TopicTimelineDay>> {
     let days = days.clamp(1, 3650);
-    let milestones: HashMap<i64, TopicMilestone> = db::topic_milestones(conn, topic_id)?
+    // One read snapshot: a pin committed between the two reads must show up
+    // together with its entry, never as one without the other.
+    let tx = conn.unchecked_transaction()?;
+    let milestones: HashMap<i64, TopicMilestone> = db::topic_milestones(&tx, topic_id)?
         .into_iter()
         .map(|m| (m.article_id, m))
         .collect();
     let mut out: Vec<TopicTimelineDay> = Vec::new();
-    for (article, score, source, tag, day) in db::topic_timeline_rows(conn, topic_id, days)? {
+    for (article, score, source, tag, day) in db::topic_timeline_rows(&tx, topic_id, days)? {
         let milestone = milestones.get(&article.id).cloned();
         let item = TopicTimelineItem {
             article,
@@ -1103,9 +1151,12 @@ pub fn build_timeline_summary_prompt(
     let lang = db::get_setting(conn, "language")?.unwrap_or_else(|| "en".into());
     let rows = db::topic_summary_rows(conn, topic_id, days, 18)?;
 
-    let milestones = db::topic_milestones(conn, topic_id)?;
+    // Only pins whose article is inside the window, by the same date test as
+    // the article rows: a year-old pin is history, not progress in the period
+    // under review, and must not steer the summary.
+    let milestones = db::topic_milestones_in_window(conn, topic_id, days, 12)?;
     let mut milestone_lines = String::new();
-    for m in milestones.iter().take(12) {
+    for m in &milestones {
         let title: String = conn
             .query_row(
                 "SELECT title FROM articles WHERE id = ?1",
@@ -1189,6 +1240,35 @@ mod tests {
     }
 
     #[test]
+    fn topic_detail_newest_sort_compares_dates_not_raw_text() {
+        let conn = conn();
+        let topic = new_topic(&conn, &["ai"], 0.6);
+        // The older article carries a feed date in `T…Z` form, the newer one
+        // only the `YYYY-MM-DD HH:MM:SS` fetch stamp: as raw text the older
+        // one would sort first.
+        let older = seed_article(&conn, "s-older", "AI older", 1);
+        let newer = seed_article(&conn, "s-newer", "AI newer", 1);
+        conn.execute(
+            "UPDATE articles SET published_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour')
+             WHERE id = ?1",
+            params![older],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE articles SET published_at = NULL,
+                    fetched_at = datetime('now')
+             WHERE id = ?1",
+            params![newer],
+        )
+        .unwrap();
+        match_article(&conn, topic, older, 0.9, "tag");
+        match_article(&conn, topic, newer, 0.9, "tag");
+        let page = list_articles(&conn, topic, "all", "all", "newest", 50, 0).unwrap();
+        let ids: Vec<i64> = page.items.iter().map(|r| r.article.id).collect();
+        assert_eq!(ids, vec![newer, older]);
+    }
+
+    #[test]
     fn topic_briefing_status_reflects_saved_briefings_without_fake_hits() {
         let conn = conn();
         let topic = new_topic(&conn, &["ai"], 0.6);
@@ -1236,6 +1316,57 @@ mod tests {
             list_articles(&conn, topic, "all", "not_in_briefing", "score", 50, 0).unwrap();
         assert_eq!(not_in_briefing.total_filtered, 1);
         assert_eq!(not_in_briefing.items[0].article.id, a2);
+
+        // Only a Markdown link whose whole target is the id is a citation.
+        db::save_ai_briefing(
+            &conn,
+            "Prose",
+            "all",
+            1,
+            1,
+            &format!(
+                "See papr://article/{a2} and [x](papr://article/{a2}/extra) or [y](papr://article/{a2}x)"
+            ),
+        )
+        .unwrap();
+        let page = list_articles(&conn, topic, "all", "all", "score", 50, 0).unwrap();
+        let briefed = |id: i64| {
+            page.items
+                .iter()
+                .find(|r| r.article.id == id)
+                .unwrap()
+                .in_briefing
+        };
+        assert!(!briefed(a2));
+
+        // A citation of a deleted article must not follow its row id into the
+        // article that takes the id over later.
+        let reused = a2 + 500;
+        conn.execute(
+            "INSERT INTO ai_briefings(title, content, created_at)
+             VALUES ('Old', ?1, datetime('now', '-1 day'))",
+            params![format!("[A](papr://article/{reused})")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles(id, feed_id, guid, title, body_text, published_at)
+             SELECT ?1, feed_id, 'reused', 'Reused id', 'body text',
+                    strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+               FROM articles WHERE id = ?2",
+            params![reused, a1],
+        )
+        .unwrap();
+        set_tags(&conn, reused, &["ai"]);
+        match_article(&conn, topic, reused, 0.9, "tag");
+        let page = list_articles(&conn, topic, "all", "all", "score", 50, 0).unwrap();
+        let briefed = |id: i64| {
+            page.items
+                .iter()
+                .find(|r| r.article.id == id)
+                .unwrap()
+                .in_briefing
+        };
+        assert!(!briefed(reused));
     }
 
     #[test]
@@ -1439,7 +1570,7 @@ mod tests {
         set_tags(&conn, a2, &["ai", "noise"]);
         let topic = new_topic(&conn, &["ai"], 0.60);
         rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap();
-        let report = compute_health(&conn, topic, HEALTH_WINDOW_DAYS, false).unwrap();
+        let report = compute_health(&conn, topic, HEALTH_WINDOW_DAYS).unwrap();
         assert_eq!(report.total_matches, 2);
         assert_eq!(report.top_tags[0].tag_norm, "ai");
         assert_eq!(report.top_tags[0].role, "seed");
@@ -1512,6 +1643,42 @@ mod tests {
         conn.execute("UPDATE topics SET pinned=0 WHERE id=?1", params![topic])
             .unwrap();
         approx(pinned_topic_bonus_for_tags(&conn, a, &tags), 0.0);
+    }
+
+    #[test]
+    fn tag_rule_and_its_rematch_roll_back_together() {
+        let conn = conn();
+        let a = seed_article(&conn, "r1", "AI", 1);
+        set_tags(&conn, a, &["ai"]);
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap();
+        // Break only the rematch step: the rule must not stay saved without it.
+        conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE topic_articles;")
+            .unwrap();
+        assert!(toggle_tag_rule(&conn, topic, "noise", "mute").is_err());
+        let muted: String = conn
+            .query_row(
+                "SELECT muted_tags_json FROM topics WHERE id = ?1",
+                params![topic],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(muted, "[]");
+    }
+
+    #[test]
+    fn summary_prompt_only_lists_milestones_inside_the_window() {
+        let conn = conn();
+        let recent = seed_article(&conn, "m-recent", "AI recent", 1);
+        let old = seed_article(&conn, "m-old", "AI ancient", 400);
+        set_tags(&conn, recent, &["ai"]);
+        set_tags(&conn, old, &["ai"]);
+        let topic = new_topic(&conn, &["ai"], 0.60);
+        db::upsert_topic_milestone(&conn, topic, recent, "fresh").unwrap();
+        db::upsert_topic_milestone(&conn, topic, old, "ancient").unwrap();
+        let prompt = build_timeline_summary_prompt(&conn, topic, 14).unwrap();
+        assert!(prompt.contains("fresh"));
+        assert!(!prompt.contains("ancient"), "an old pin is not recent progress");
     }
 
     #[test]
