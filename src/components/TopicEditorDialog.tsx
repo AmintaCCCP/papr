@@ -71,6 +71,11 @@ export default function TopicEditorDialog({
   // Settled search text: what the visible suggestion list was ranked for.
   const [tagQuery, setTagQuery] = useState("");
   const [suggestions, setSuggestions] = useState<TagSuggestion[] | null>(null);
+  // The query the settled `suggestions` were ranked for. The first answer to a
+  // new query arrives asynchronously, so between the debounce firing and that
+  // response landing the rows on screen still belong to the previous query —
+  // Enter must not pick one of them.
+  const [suggestionsFor, setSuggestionsFor] = useState("");
   const [suggestLoading, setSuggestLoading] = useState(false);
   const [suggestError, setSuggestError] = useState(false);
   const [suggestRetry, setSuggestRetry] = useState(0);
@@ -208,6 +213,7 @@ export default function TopicEditorDialog({
       .then((rows) => {
         if (seq !== suggestSeq.current) return;
         setSuggestions(rows);
+        setSuggestionsFor(tagQuery);
         setTagDisplay((prev) => {
           const next = { ...prev };
           for (const row of rows) next[row.tagNorm] = row.tagDisplay;
@@ -252,10 +258,10 @@ export default function TopicEditorDialog({
   };
 
   const trimmedSearch = tagSearch.trim();
-  // The visible list belongs to the settled query; while a newer one is in
-  // flight, keep showing the old rows and do not claim "no match" for text
-  // that has not been searched yet.
-  const listCurrent = trimmedSearch === tagQuery;
+  // The visible list belongs to the query actually rendered, i.e. the one whose
+  // answer has landed. While a newer query is in flight, keep showing the old
+  // rows but do not let Enter pick them and do not claim "no match".
+  const listCurrent = trimmedSearch === tagQuery && tagQuery === suggestionsFor;
   const tagRows = suggestions ?? [];
   const activeTag =
     tagRows.length > 0 ? tagRows[Math.min(activeTagIndex, tagRows.length - 1)] : null;
