@@ -115,7 +115,10 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
       // the whole row, so it must not carry seed/muted lists older than the
       // last tag rule that landed (the cached `topic` can lag a refetch).
       const fresh = (await api.listTopics()).find((x) => x.id === topicId);
-      if (!fresh) return;
+      if (!fresh) {
+        setThresholdDraft(null);
+        return;
+      }
       await api.updateTopic(topicId, {
         name: fresh.name,
         description: fresh.description,

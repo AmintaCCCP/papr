@@ -559,10 +559,13 @@ export default function App() {
       if (mod && e.key === ",") {
         e.preventDefault();
         // Only the real Settings toggles closed here; any other covering modal
-        // blocks the open instead. A topic dialog reuses the same shell classes
-        // and its backdrop is not distinguishable by class, so ask the store
-        // for its modal count rather than inspecting the DOM.
-        const settingsOpen = !!document.querySelector(".settings-backdrop");
+        // blocks the open instead. The topic editor reuses `.settings-backdrop`
+        // and `.settings-window`, so tell them apart by its `topic-dialog` class
+        // — otherwise ⌘, would see the editor as Settings and open the real one
+        // on top of it.
+        const settingsOpen = !!document.querySelector(
+          ".settings-backdrop .settings-window:not(.topic-dialog)",
+        );
         if (
           !settingsOpen &&
           (useUi.getState().topicModalCount > 0 ||
