@@ -5,6 +5,7 @@ import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scrollCompensation } from "../lib/currentList";
 import { useViewportAnchor, type ViewportAnchor } from "./useViewportAnchor";
+import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
 
 // scrollCompensation pulls the store chain (currentList → store → i18n), and
 // i18n reads localStorage at import time, which this jsdom build does not
@@ -103,7 +104,12 @@ function scrollTo(el: HTMLDivElement, scrollTop: number) {
   });
 }
 
-afterEach(() => cleanup());
+afterEach(async () => {
+  cleanup();
+  // The harness scrolls a real virtualizer; drain its pending scroll-idle
+  // timer before the file can end on one (see ../test/virtualizerTeardown).
+  await flushVirtualizerTimers();
+});
 
 describe("useViewportAnchor (in-flight previous-page anchor tracking)", () => {
   it("recaptures on scroll while the fetch is in flight, so the compensation follows the row the user landed on", () => {

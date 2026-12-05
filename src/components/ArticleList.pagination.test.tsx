@@ -10,6 +10,7 @@ import {
   scrollCompensation,
 } from "../lib/currentList";
 import type { ArticleSummary } from "../types";
+import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
 
 // scrollCompensation (via currentList → store) and the store itself read
 // localStorage at import time, which this jsdom build does not ship — shim it
@@ -182,7 +183,7 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
+afterEach(async () => {
   if (realOffsetHeight) {
     Object.defineProperty(
       window.HTMLElement.prototype,
@@ -191,6 +192,9 @@ afterEach(() => {
     );
   }
   cleanup();
+  // These tests scroll the real virtualizer; drain its pending scroll-idle
+  // timer before the file can end on one (see ../test/virtualizerTeardown).
+  await flushVirtualizerTimers();
 });
 
 // Mount, let the anchored page render, and wait for the upward paging trigger
