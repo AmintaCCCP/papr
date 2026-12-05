@@ -82,9 +82,6 @@ export function useArticleActions(onError?: (msg: string) => void) {
     // 14-day timeline is topic-derived as well, and a manual read can flip
     // what it shows.
     qc.invalidateQueries({ queryKey: ["topics"] });
-    // The overview board shows per-lane unread counts, which a plain read
-    // changes just as much as the lane chips do.
-    qc.invalidateQueries({ queryKey: ["topic-overviews"] });
     qc.invalidateQueries({ queryKey: ["topic-timeline"] });
     // The lane detail list's rows and stats are read state too.
     qc.invalidateQueries({ queryKey: ["topic-articles"], refetchType: "none" });
@@ -105,9 +102,8 @@ export function useArticleActions(onError?: (msg: string) => void) {
       // mark-read moves articles between its days), and the backend emits no
       // topic event for plain reads.
       ["topic-timeline"],
-      // The lane detail list and the board's unread counts.
+      // The lane detail list and its unread counts.
       ["topic-articles"],
-      ["topic-overviews"],
       ["articles"],
       ["article"],
       ["search"],

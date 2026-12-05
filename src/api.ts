@@ -50,7 +50,6 @@ import type {
   TagSuggestion,
   TriageProgressEvent,
   Topic,
-  TopicOverview,
   TopicHealthReport,
   TopicInput,
   TopicMatch,
@@ -825,8 +824,6 @@ export const webServerStop = () =>
 
 // ── topics (PR-04) ──
 export const listTopics = () => invoke<Topic[]>("list_topics");
-export const listTopicOverviews = () =>
-  invoke<TopicOverview[]>("list_topic_overviews");
 export const createTopic = (input: TopicInput) =>
   invoke<Topic>("create_topic", { input });
 export const updateTopic = (id: number, input: TopicInput) =>

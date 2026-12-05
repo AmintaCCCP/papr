@@ -76,7 +76,6 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
     void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
     // The lane's own member list and stats — a tag rule changes membership.
     void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
-    void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
     void qc.invalidateQueries({ queryKey: ["triage-counts"] });
   };
 
@@ -213,6 +212,9 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
                         <span className="topic-health-tag-name">#{tag.tagDisplay}</span>
                         <span className="topic-health-tag-count">{tag.hitCount}</span>
                       </div>
+                      {isSeed && tag.broad && !isMuted && (
+                        <p className="topic-health-tag-hint">{t("topics.broadSeedHint")}</p>
+                      )}
                       <div className="topic-health-bar">
                         <span
                           className={`topic-health-bar-fill ${tag.role}`}

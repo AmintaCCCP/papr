@@ -92,6 +92,36 @@ fn broad_seeds(
         .collect()
 }
 
+/// A seed appearing in this share of the window's *headlines* is a category
+/// word, whatever the tag table says: the tag table is sparse (a real library
+/// had `apple` on 2 of 51 tagged articles), so tag DF alone misses exactly the
+/// seeds that wreck recall by pulling in a whole brand's ecosystem news.
+const BROAD_TITLE_DF: f64 = 0.012;
+/// Below this many headline hits a ratio is noise.
+const BROAD_TITLE_MIN_COUNT: usize = 20;
+
+/// Seeds too common in the window's titles to define a vector centre.
+fn broad_title_seeds(
+    candidates: &[(i64, String, Option<String>)],
+    seeds: &HashSet<String>,
+) -> HashSet<String> {
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+    let titles: Vec<String> = candidates
+        .iter()
+        .map(|(_, title, _)| title.to_lowercase())
+        .collect();
+    seeds
+        .iter()
+        .filter(|seed| {
+            let n = titles.iter().filter(|t| title_has_seed(t, seed)).count();
+            n >= BROAD_TITLE_MIN_COUNT && (n as f64) / (titles.len() as f64) >= BROAD_TITLE_DF
+        })
+        .cloned()
+        .collect()
+}
+
 /// Lowercased content tokens of a topic name.
 ///
 /// A title only admits an article when it names the *topic*, not one generic
@@ -203,35 +233,32 @@ fn build_topic_model(
         .iter()
         .filter(|(_, title, author)| vector_eligible(title, author.as_deref()))
         .collect();
-    // Seed articles: a multi-word topic must be named in full; a one-word
-    // topic matches its seed tokens.
-    let names_topic = |title: &str| -> bool {
-        let lower = title.to_lowercase();
-        if name_terms.len() >= 2 {
-            name_terms.iter().all(|t| title_has_seed(&lower, t))
-        } else {
-            seeds.iter().any(|s| !broad.contains(s) && title_has_seed(&lower, s))
-        }
+    // `broad` already carries both the tag-DF and title-DF exclusions, so a
+    // category word (`apple`, `ios`, `ai`) never defines a vector centre: its
+    // titles are the whole ecosystem, not the topic.
+    // Seed articles: every specific seed tag contributes its own titles, and a
+    // multi-word topic also contributes the articles that name it in full. The
+    // union is the point — a topic like "AI 编程工具" spans several tool
+    // clusters, and one centroid over the few full-name matches would sit
+    // between the clusters and admit nothing.
+    let specific_seed_in = |lower: &str| {
+        seeds
+            .iter()
+            .any(|s| !broad.contains(s) && title_has_seed(lower, s))
+    };
+    let named_in_full = |lower: &str| {
+        name_terms.len() >= 2 && name_terms.iter().all(|t| title_has_seed(lower, t))
     };
     let mut seed_ids: Vec<i64> = eligible
         .iter()
-        .filter(|(_, title, _)| names_topic(title))
+        .filter(|(_, title, _)| {
+            let lower = title.to_lowercase();
+            specific_seed_in(&lower) || named_in_full(&lower)
+        })
         .map(|(id, _, _)| *id)
         .collect();
-    if seed_ids.len() < MIN_MODEL_SEEDS {
-        // Nothing in the window names the topic; fall back to the specific seed
-        // tags' titles before giving up on the vector channel.
-        seed_ids = eligible
-            .iter()
-            .filter(|(_, title, _)| {
-                let lower = title.to_lowercase();
-                seeds
-                    .iter()
-                    .any(|s| !broad.contains(s) && title_has_seed(&lower, s))
-            })
-            .map(|(id, _, _)| *id)
-            .collect();
-    }
+    seed_ids.sort_unstable();
+    seed_ids.dedup();
     let mut seed_vecs: Vec<Vec<f32>> = if seed_ids.len() >= MIN_MODEL_SEEDS {
         db::load_embeddings_for_articles(conn, model_id, &seed_ids)
             .ok()?
@@ -703,8 +730,12 @@ pub fn score_article_for_topic(
     let tag_hit = specific_matches > 0 || name_hit;
     // A vector hit arrives already cleared against the topic's own z cut, so
     // it stands on its own: that is the lane that rescues a paraphrase or a
-    // cross-language story the words would miss.
-    let vector_hit = vector_similarity.is_some();
+    // cross-language story the words would miss. The exception is a topic whose
+    // every seed is broad (`apple`, `ios`, `ai`): there is no lexical anchor to
+    // tell the topic from its whole ecosystem, and embeddings cannot either, so
+    // such a topic admits only what names it or carries a specific tag.
+    let broad_only = !topic_seeds.is_empty() && topic_seeds.iter().all(|s| topic_broad.contains(s));
+    let vector_hit = vector_similarity.is_some() && !broad_only;
     if !tag_hit && !vector_hit {
         return None;
     }
@@ -1026,9 +1057,10 @@ pub fn preview_matches(
     let seeds: HashSet<String> = input.seed_tags.iter().cloned().collect();
     let muted: HashSet<String> = input.muted_tags.iter().cloned().collect();
     let (tag_counts, tagged_articles) = db::tag_document_frequencies(conn)?;
-    let broad = broad_seeds(&tag_counts, tagged_articles, &seeds);
+    let mut broad = broad_seeds(&tag_counts, tagged_articles, &seeds);
     let name_terms = topic_name_terms(&input.name);
     let candidates = db::topic_candidate_rows(conn, PREVIEW_WINDOW_DAYS)?;
+    broad.extend(broad_title_seeds(&candidates, &seeds));
     let ids: Vec<i64> = candidates.iter().map(|(id, _, _)| *id).collect();
     let tag_map = db::article_tag_map(conn, &ids)?;
     let topic_vec = centroid.map(|(v, _, _)| v);
@@ -1115,7 +1147,7 @@ pub fn rematch_topic(conn: &Connection, topic_id: i64, window_days: i64) -> AppR
     };
     let active = active_embedding_model(conn);
     let (tag_counts, tagged_articles) = db::tag_document_frequencies(conn)?;
-    let def = {
+    let mut def = {
         let centroid = db::topic_centroid(conn, topic_id)?;
         let (blob, model, dim) = centroid
             .as_ref()
@@ -1150,6 +1182,9 @@ pub fn rematch_topic(conn: &Connection, topic_id: i64, window_days: i64) -> AppR
         }
     };
     let candidates = db::topic_candidate_rows(conn, window_days)?;
+    // Same title-DF exclusion the model applies, so the gate and the model
+    // agree on which seeds are too broad to carry a topic.
+    def.broad.extend(broad_title_seeds(&candidates, &def.seeds));
     let ids: Vec<i64> = candidates.iter().map(|(id, _, _)| *id).collect();
     let tag_map = db::article_tag_map(conn, &ids)?;
     // Load this model's vectors for the window candidates only, then score in
@@ -1234,7 +1269,14 @@ pub fn compute_health(
     let window = window_days.clamp(1, 3650);
     let (total_matches, tag_matches, vector_only_matches, rows) =
         db::topic_health_rows(&tx, topic_id, window, 15)?;
-    let seeds: HashSet<&str> = topic.seed_tags.iter().map(|s| s.as_str()).collect();
+    let seed_set: HashSet<String> = topic.seed_tags.iter().cloned().collect();
+    let seeds: HashSet<&str> = seed_set.iter().map(|s| s.as_str()).collect();
+    // A seed can be too common in the window's headlines without ever being
+    // common in the sparse tag table; the dialog must warn about both.
+    let candidates = db::topic_candidate_rows(&tx, window)?;
+    let mut broad_seed_sets = broad_title_seeds(&candidates, &seed_set);
+    let (tag_counts, tagged_articles) = db::tag_document_frequencies(&tx)?;
+    broad_seed_sets.extend(broad_seeds(&tag_counts, tagged_articles, &seed_set));
     let top_tags = rows
         .into_iter()
         .map(|(tag_norm, tag_display, hit_count, vector_only_count, avg_score)| {
@@ -1253,6 +1295,7 @@ pub fn compute_health(
                 }
             };
             TopicHealthTag {
+                broad: broad_seed_sets.contains(&tag_norm),
                 tag_norm,
                 tag_display,
                 hit_count,
@@ -2101,7 +2144,9 @@ mod tests {
             "the broad `ai` tag must not admit an unrelated article"
         );
 
-        // A broad tag still counts as corroboration for a vector hit.
+        // A broad tag still counts as corroboration for a vector hit once the
+        // topic has at least one specific seed to anchor it.
+        let seeds: HashSet<String> = ["apple", "ai"].iter().map(|s| s.to_string()).collect();
         let cosine = 0.88f64;
         let (score, source, tag) = score_article_for_topic(
             &tags,
@@ -2116,6 +2161,41 @@ mod tests {
         approx(score, cosine + BOTH_BOOST);
         assert_eq!(source, "both");
         assert_eq!(tag.as_deref(), Some("ai"));
+
+        // When *every* seed is broad there is no lexical anchor left, so the
+        // vector may not admit on its own: such a topic admits only what names
+        // it. This is what stops `apple`/`ios` from pulling in the whole
+        // ecosystem.
+        let broad_only: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
+        assert!(
+            score_article_for_topic(
+                &tags,
+                "a story about the weather",
+                Some(cosine),
+                &broad_only,
+                &muted,
+                &broad_only,
+                &name_terms,
+            )
+            .is_none(),
+            "a broad-only topic must not admit on a vector hit alone"
+        );
+    }
+
+    /// A seed frequent in the window's headlines is broad even when the sparse
+    /// tag table never saw it (measured: `apple` on 2 of 51 tagged rows, but 410
+    /// of 13,538 headlines).
+    #[test]
+    fn title_document_frequency_flags_brand_seeds_as_broad() {
+        let mut candidates: Vec<(i64, String, Option<String>)> = Vec::new();
+        for i in 0..400 {
+            let title = if i < 30 { format!("Apple news {i}") } else { format!("story {i}") };
+            candidates.push((i as i64, title, None));
+        }
+        let seeds: HashSet<String> = ["apple", "rust"].iter().map(|s| s.to_string()).collect();
+        let broad = broad_title_seeds(&candidates, &seeds);
+        assert!(broad.contains("apple"));
+        assert!(!broad.contains("rust"));
     }
 
     /// A title admits an article only when it names the topic: a single seed

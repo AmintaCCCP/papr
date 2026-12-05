@@ -995,6 +995,8 @@ pub struct TopicHealthTag {
     pub avg_score: f64,
     /// "seed" | "organic" | "suspect_noise"
     pub role: String,
+    /// Too common in the window's titles/tags to be a reliable seed alone.
+    pub broad: bool,
 }
 
 /// Top-15 tag health report for the "topic health check" dialog.

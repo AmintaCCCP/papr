@@ -208,7 +208,9 @@ export default function TriageDrawer({
           aria-expanded={expanded}
         >
           <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
-          {t("triage.drawerTitle", { count: lowCount })}
+          <span className="triage-drawer-title">
+            {t("triage.drawerTitle", { count: lowCount })}
+          </span>
           <span className="triage-drawer-subtitle">{t("triage.drawerSubtitle")}</span>
         </button>
         <span className="triage-drawer-actions">

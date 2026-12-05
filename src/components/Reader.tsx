@@ -337,7 +337,6 @@ export default function Reader({ onToast }: Props) {
         void qc.invalidateQueries({ queryKey: ["article-topics", savedFor] });
         void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
         void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
-        void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
         void qc.invalidateQueries({ queryKey: ["topics"] });
       })
       .catch(reportError);
@@ -352,7 +351,6 @@ export default function Reader({ onToast }: Props) {
         void qc.invalidateQueries({ queryKey: ["article-topics", id] });
         void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
         void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
-        void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
         void qc.invalidateQueries({ queryKey: ["topics"] });
       })
       .catch(reportError);

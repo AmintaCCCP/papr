@@ -89,7 +89,6 @@ export default function ArticleList({ onToast }: Props) {
       void qc.invalidateQueries({ queryKey: ["article-topics"] });
       void qc.invalidateQueries({ queryKey: ["topic-articles"] });
       void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
-      void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
     }).then((fn) => {
       if (disposed) fn();
       else unlisten = fn;
@@ -222,7 +221,6 @@ export default function ArticleList({ onToast }: Props) {
           void qc.invalidateQueries({ queryKey: ["triage-low"] });
           void qc.invalidateQueries({ queryKey: ["topic-articles"] });
           void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
-          void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
           if (e.data.cancelled) {
             onToast(t("triage.cancelledToast"));
           } else if (e.data.done === 0) {
@@ -1558,7 +1556,6 @@ export default function ArticleList({ onToast }: Props) {
             void qc.invalidateQueries({ queryKey: ["articles"] });
             void qc.invalidateQueries({ queryKey: ["topic-timeline", editTopic.id] });
             void qc.invalidateQueries({ queryKey: ["topic-articles", editTopic.id] });
-            void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
           }}
           onClose={() => setTopicEditId(null)}
         />

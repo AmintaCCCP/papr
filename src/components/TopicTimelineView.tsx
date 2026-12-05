@@ -293,7 +293,6 @@ export default function TopicTimelineView({
         }
         void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
         void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
-        void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
         void qc.invalidateQueries({ queryKey: ["topics"] });
       } catch (e) {
         reportError(e);
@@ -308,7 +307,6 @@ export default function TopicTimelineView({
         await api.topicUnpinMilestone(topicId, item.article.id);
         void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
         void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
-        void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
         void qc.invalidateQueries({ queryKey: ["topics"] });
       } catch (e) {
         reportError(e);

@@ -54,6 +54,7 @@ const report = (over: Partial<TopicHealthReport> = {}): TopicHealthReport => ({
       vectorOnlyCount: 1,
       avgScore: 0.82,
       role: "seed",
+      broad: false,
     },
     {
       tagNorm: "noise",
@@ -62,6 +63,7 @@ const report = (over: Partial<TopicHealthReport> = {}): TopicHealthReport => ({
       vectorOnlyCount: 4,
       avgScore: 0.61,
       role: "suspect_noise",
+      broad: false,
     },
   ],
   mutedTags: [],
@@ -83,6 +85,28 @@ describe("TopicHealthDialog", () => {
     h.toggle.mockReset();
   });
   afterEach(cleanup);
+
+  it("warns when a seed tag is too broad to carry the topic", async () => {
+    h.health.mockResolvedValue(
+      report({
+        topTags: [
+          {
+            tagNorm: "apple",
+            tagDisplay: "apple",
+            hitCount: 410,
+            vectorOnlyCount: 2,
+            avgScore: 0.9,
+            role: "seed",
+            broad: true,
+          },
+        ],
+      }),
+    );
+
+    const { findByText } = renderDialog();
+    await findByText(/#apple/);
+    expect(await findByText(/Too broad/)).toBeTruthy();
+  });
 
   it("renders top tags and mutes a noise tag with a live count update", async () => {
     h.health.mockResolvedValue(report());
@@ -109,6 +133,7 @@ describe("TopicHealthDialog", () => {
             vectorOnlyCount: 0,
             avgScore: 0.7,
             role: "organic",
+            broad: false,
           },
         ],
         mutedTags: ["spam"],
