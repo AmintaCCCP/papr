@@ -10,6 +10,7 @@ import {
 import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import * as api from "../api";
+import { isComposingKey } from "../lib/ime";
 import { LANGUAGES } from "../i18n";
 import { useUi } from "../store";
 import { usePlayer } from "../player";
@@ -311,6 +312,105 @@ export default function Reader({ onToast }: Props) {
   });
   const a: ArticleDetail | undefined = article.data;
 
+  const pinTopicMilestone = (topicId: number) => {
+    if (id == null) return;
+    // The save runs against this article and this editor session; its callback
+    // must not clear a draft the user has since opened for another one.
+    const savedFor = id;
+    const session = pinSessionRef.current;
+    // The draft can keep changing while the save is in flight (same article,
+    // same session) — only clear it when it still holds the saved text.
+    const version = noteVersionRef.current;
+    const note = topicNote.trim();
+    void api
+      .topicPinMilestone(topicId, savedFor, note)
+      .then(() => {
+        onToast(t("topics.milestoneSaved"));
+        if (
+          idRef.current === savedFor &&
+          pinSessionRef.current === session &&
+          noteVersionRef.current === version
+        ) {
+          setTopicPinId(null);
+          setTopicNote("");
+        }
+        void qc.invalidateQueries({ queryKey: ["article-topics", savedFor] });
+        void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topics"] });
+      })
+      .catch(reportError);
+  };
+
+  const unpinTopicMilestone = (topicId: number) => {
+    if (id == null) return;
+    void api
+      .topicUnpinMilestone(topicId, id)
+      .then(() => {
+        onToast(t("topics.milestoneRemoved"));
+        void qc.invalidateQueries({ queryKey: ["article-topics", id] });
+        void qc.invalidateQueries({ queryKey: ["topic-timeline", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topic-articles", topicId] });
+        void qc.invalidateQueries({ queryKey: ["topics"] });
+      })
+      .catch(reportError);
+  };
+
+  const articleTopics = useQuery({
+    queryKey: ["article-topics", id],
+    queryFn: () => api.topicListForArticle(id as number),
+    enabled: id != null,
+  });
+  const [topicPinId, setTopicPinId] = useState<number | null>(null);
+  const [topicNote, setTopicNote] = useState("");
+  // Which open of the milestone editor a save belongs to. The article id alone
+  // is not enough: reopening the editor (even for the same article) starts a
+  // new session whose draft an older save must not clear.
+  const pinSessionRef = useRef(0);
+  // Bumped on every edit of the draft, so a save response knows whether the
+  // text it saved is still the text on screen.
+  const noteVersionRef = useRef(0);
+  const openPinEditor = (topicId: number) => {
+    pinSessionRef.current += 1;
+    noteVersionRef.current += 1;
+    setTopicPinId(topicId);
+    setTopicNote("");
+  };
+  // Latest article id for async callbacks that must not act on a stale one.
+  const idRef = useRef(id);
+  idRef.current = id;
+
+  // `M` pins the open article as a milestone. In a topic view the current
+  // topic wins; otherwise the first matched topic is used.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isComposingKey(e)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.key.toLowerCase() !== "m") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) {
+        return;
+      }
+      // A topic editor / health dialog owns the keyboard while it is up: its
+      // M would otherwise mount this bar's autofocus input behind the dialog
+      // and pull focus out of it.
+      if (useUi.getState().topicModalCount > 0) return;
+      const topics = articleTopics.data;
+      if (!topics || topics.length === 0) return;
+      e.preventDefault();
+      const preferred =
+        query.kind === "topic"
+          ? topics.find((tp) => tp.topicId === query.value)
+          : undefined;
+      openPinEditor((preferred ?? topics[0]).topicId);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [articleTopics.data, query]);
+
   // Enabled integrations — the toolbar renders one button each. The raw
   // settings blob is shared with the settings dialog's query key, so an edit
   // there updates these buttons without an extra fetch.
@@ -429,6 +529,10 @@ export default function Reader({ onToast }: Props) {
     // can follow the new article via auto-context.
     setAiOpen(false);
     autoSummarizedRef.current = null;
+    // The milestone editor is per-article too: a draft typed for the previous
+    // article must not survive the switch and be pinned to this one.
+    setTopicPinId(null);
+    setTopicNote("");
     // The open-mode marker resets with the view it books: the reset above
     // already put the reader back on the default body, so the next open of
     // the *same* article must re-apply its open mode (a mid-read feeds
@@ -1126,6 +1230,10 @@ export default function Reader({ onToast }: Props) {
   // make sense with an explicit list context, which every query kind here is
   // (all / unread / starred / readLater / feed / folder / tag).
   const listKey = currentListKey(query, unreadOnly, sortOldest, triageFilter);
+  // The topic sub-views own their own query and sort, and neither re-reads
+  // importanceOrder — offering the action there would spend a model call and
+  // then leave the order unchanged, so the entry is hidden.
+  const importanceSupported = query.kind !== "topic";
   const importanceActive =
     importanceOrder != null &&
     importanceOrder.key === listKey &&
@@ -1143,7 +1251,7 @@ export default function Reader({ onToast }: Props) {
   // and J/K navigation both follow). Clicking the same entry again restores
   // the default order. Scores are session-only; nothing is persisted.
   const toggleImportanceSort = async () => {
-    if (importanceSorting) return;
+    if (importanceSorting || !importanceSupported) return;
     if (importanceActive) {
       setImportanceOrder(null);
       return;
@@ -1247,25 +1355,29 @@ export default function Reader({ onToast }: Props) {
               <Icon name="sparkle" size={14} />
               <span>{t("reader.emptySummarizeTimeline")}</span>
             </button>
-            <button
-              type="button"
-              className={`empty-action${importanceActive ? " on" : ""}`}
-              onClick={() => void toggleImportanceSort()}
-              disabled={importanceSorting}
-            >
-              <Icon
-                name={importanceSorting ? "refresh" : importanceActive ? "check-all" : "sort"}
-                size={14}
-                className={importanceSorting ? "spinning" : undefined}
-              />
-              <span>
-                {importanceSorting
-                  ? t("common.loading")
-                  : importanceActive
-                    ? t("reader.emptyRestoreOrder")
-                    : t("reader.emptySortByImportance")}
-              </span>
-            </button>
+            {importanceSupported && (
+              <button
+                type="button"
+                className={`empty-action${importanceActive ? " on" : ""}`}
+                onClick={() => void toggleImportanceSort()}
+                disabled={importanceSorting}
+              >
+                <Icon
+                  name={
+                    importanceSorting ? "refresh" : importanceActive ? "check-all" : "sort"
+                  }
+                  size={14}
+                  className={importanceSorting ? "spinning" : undefined}
+                />
+                <span>
+                  {importanceSorting
+                    ? t("common.loading")
+                    : importanceActive
+                      ? t("reader.emptyRestoreOrder")
+                      : t("reader.emptySortByImportance")}
+                </span>
+              </button>
+            )}
           </div>
           <div style={{ fontSize: 11.5, color: "var(--muted-2)" }}>
             {t("reader.emptyHintPrefix")} <kbd style={kbd}>J</kbd> /{" "}
@@ -1356,6 +1468,9 @@ export default function Reader({ onToast }: Props) {
       if (top) {
         window.dispatchEvent(
           new CustomEvent("papr:create-topic-from-tag", {
+            // Cancelable so Sidebar's handler can claim the event and App's
+            // plain-tag fallback (which bails on defaultPrevented) stays off.
+            cancelable: true,
             detail: { tag: top, articleId: a.id },
           }),
         );
@@ -1670,6 +1785,71 @@ export default function Reader({ onToast }: Props) {
           )}
 
           <TriageBadge triage={a.triage} variant="reader" onRescue={rescueFromTriage} />
+
+          {articleTopics.data && articleTopics.data.length > 0 && (
+            <div className="article-topics">
+              {articleTopics.data.map((tp) => (
+                <span key={tp.topicId} className="article-topic-chip-wrap">
+                  <button
+                    type="button"
+                    className="article-topic-chip"
+                    style={{ "--tag-c": tagColor(tp.color) } as React.CSSProperties}
+                    onClick={() =>
+                      useUi.getState().select({ kind: "topic", value: tp.topicId }, tp.topicName)
+                    }
+                  >
+                    <span className="tag-dot" />
+                    {tp.topicName}
+                  </button>
+                  <button
+                    type="button"
+                    className="article-topic-pin"
+                    title={t("topics.pinMilestone")}
+                    aria-label={t("topics.pinMilestone")}
+                    onClick={() => openPinEditor(tp.topicId)}
+                  >
+                    📌
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
+
+          {topicPinId != null && (
+            <div className="topic-pin-bar" role="group" aria-label={t("topics.pinMilestone")}>
+              <span>
+                {t("topics.pinMilestone")} ·{" "}
+                {articleTopics.data?.find((tp) => tp.topicId === topicPinId)?.topicName}
+              </span>
+              <input
+                autoFocus
+                value={topicNote}
+                maxLength={100}
+                placeholder={t("topics.milestoneNotePlaceholder")}
+                onChange={(e) => {
+                  noteVersionRef.current += 1;
+                  setTopicNote(e.target.value);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    pinTopicMilestone(topicPinId);
+                  }
+                  if (e.key === "Escape" && !e.nativeEvent.isComposing) setTopicPinId(null);
+                }}
+              />
+              <button type="button" onClick={() => pinTopicMilestone(topicPinId)}>
+                {t("common.save")}
+              </button>
+              <button
+                type="button"
+                onClick={() => unpinTopicMilestone(topicPinId)}
+              >
+                {t("topics.unpinMilestone")}
+              </button>
+            </div>
+          )}
 
           {a.tags.length > 0 && (
             <div className="article-tags">

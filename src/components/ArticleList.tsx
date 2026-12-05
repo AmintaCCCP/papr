@@ -22,7 +22,11 @@ import { isMac, modCombo } from "../lib/platform";
 import { reportError, toast, useToasts } from "../toast";
 import { clampToViewport } from "../lib/viewport";
 import { isComposingKey } from "../lib/ime";
-import type { ArticleSummary, Feed, TriageFilter } from "../types";
+import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
+import TopicTimelineView from "./TopicTimelineView";
+import TopicDetailList from "./TopicDetailList";
+import TopicEditorDialog from "./TopicEditorDialog";
+import TopicHealthDialog from "./TopicHealthDialog";
 import Icon from "./Icon";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import TriageBadge from "./TriageBadge";
@@ -57,6 +61,43 @@ export default function ArticleList({ onToast }: Props) {
   const showCardThumbs = useUi((s) => s.prefs.showCardThumbs);
   const triageFilter = useUi((s) => s.triageFilter);
   const setTriageFilter = useUi((s) => s.setTriageFilter);
+  const topicViewMode = useUi((s) => s.topicViewMode);
+  const setTopicViewMode = useUi((s) => s.setTopicViewMode);
+  const topicsQuery = useQuery({ queryKey: ["topics"], queryFn: api.listTopics });
+  const [topicHealthId, setTopicHealthId] = useState<number | null>(null);
+  const [topicEditId, setTopicEditId] = useState<number | null>(null);
+  const [topicDays, setTopicDays] = useState<14 | 30>(14);
+  const topicId = query.kind === "topic" ? query.value : null;
+  const currentTopic: Topic | undefined =
+    topicId != null ? topicsQuery.data?.find((tp) => tp.id === topicId) : undefined;
+  const timelineMode = topicId != null && topicViewMode === "timeline";
+  // The topic detail list owns its own query, stats and filters, so the
+  // generic browse list and its sort/unread/triage controls step aside.
+  const topicDetailMode = topicId != null && !timelineMode;
+  const editTopic =
+    topicEditId != null ? topicsQuery.data?.find((tp) => tp.id === topicEditId) : undefined;
+
+  // A topic edit / rematch changes this list's membership; refetch the rows
+  // and the article chips without disturbing unrelated caches. The backend
+  // emits this through Tauri's event bus, so a DOM window listener never fires.
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen("topics-updated", () => {
+      void qc.invalidateQueries({ queryKey: ["articles"] });
+      void qc.invalidateQueries({ queryKey: ["article-topics"] });
+      void qc.invalidateQueries({ queryKey: ["topic-articles"] });
+      void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [qc]);
   const selectedId = useUi((s) => s.selectedArticleId);
   const openArticle = useUi((s) => s.openArticle);
   // A non-empty citation back stack means the reader is parked on an article
@@ -168,6 +209,9 @@ export default function ArticleList({ onToast }: Props) {
           setTriageRun((s) => ({ ...s, done: e.data.done, total: e.data.total }));
           void qc.invalidateQueries({ queryKey: ["triage-counts"] });
           void qc.invalidateQueries({ queryKey: ["articles"] });
+          // A triage run re-tags articles, so a lane's members and stats move.
+          void qc.invalidateQueries({ queryKey: ["topic-articles"] });
+          void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
         } else if (e.type === "budgetPaused") {
           setTriageNotice("budget");
         } else if (e.type === "done") {
@@ -175,6 +219,8 @@ export default function ArticleList({ onToast }: Props) {
           void qc.invalidateQueries({ queryKey: ["triage-counts"] });
           void qc.invalidateQueries({ queryKey: ["articles"] });
           void qc.invalidateQueries({ queryKey: ["triage-low"] });
+          void qc.invalidateQueries({ queryKey: ["topic-articles"] });
+          void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
           if (e.data.cancelled) {
             onToast(t("triage.cancelledToast"));
           } else if (e.data.done === 0) {
@@ -299,6 +345,21 @@ export default function ArticleList({ onToast }: Props) {
         setTriageFilter(map[e.code]);
         return;
       }
+      if (
+        !e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.shiftKey &&
+        e.code === "KeyT" &&
+        query.kind === "topic" &&
+        // A topic modal is a surface of its own: a T meant for it (or a stray
+        // one on its buttons) must not flip the view behind it.
+        useUi.getState().topicModalCount === 0
+      ) {
+        e.preventDefault();
+        setTopicViewMode(topicViewMode === "list" ? "timeline" : "list");
+        return;
+      }
       if (!e.altKey && !e.metaKey && !e.ctrlKey && e.shiftKey && e.code === "KeyR") {
         if (items.find((a) => a.id === selectedId)?.triage?.status !== "low") return;
         e.preventDefault();
@@ -318,7 +379,18 @@ export default function ArticleList({ onToast }: Props) {
       window.removeEventListener("papr:triage-rescue", rescueSelectedLow);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [items, selectedId, triageProtected, setTriageFilter, qc, t, triageRun.running]);
+  }, [
+    items,
+    selectedId,
+    triageProtected,
+    setTriageFilter,
+    qc,
+    t,
+    triageRun.running,
+    query,
+    topicViewMode,
+    setTopicViewMode,
+  ]);
 
   // The palette can toggle the drawer from any view. When the drawer is not
   // rendered at all (protected view or a triage pill), TriageDrawer has no
@@ -536,6 +608,12 @@ export default function ArticleList({ onToast }: Props) {
     if (readerBackStackLen > 0) return;
     if (selectedId == null) return;
     if (revealedForRef.current === selectedId) return;
+    // In a topic sub-view the generic list is hidden (its rows and filters
+    // belong to TopicDetailList / the timeline), so locating against its cache
+    // would scroll invisible rows and could drop the unread filter on the list
+    // behind. Neither view needs the generic locate: their own rows are keyed
+    // by the same selection.
+    if (topicId != null) return;
     const i = items.findIndex((a) => a.id === selectedId);
     if (i >= 0) {
       revealedForRef.current = selectedId;
@@ -566,7 +644,7 @@ export default function ArticleList({ onToast }: Props) {
       })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, items, readerBackStackLen, query, unreadOnly, sortOldest, triageFilter]);
+  }, [selectedId, items, readerBackStackLen, query, unreadOnly, sortOldest, triageFilter, topicId]);
 
   // Drive the located article into view. If it's outside the loaded window,
   // jump the paging anchor to its page so the list reloads *only* there (rather
@@ -825,58 +903,197 @@ export default function ArticleList({ onToast }: Props) {
   return (
     <div className="list" role="region" aria-labelledby="article-list-title">
       <div className="list-header" {...(isMac && { "data-tauri-drag-region": true })}>
-        <h1 className="list-title" id="article-list-title">
-          {/* Smart views re-translate live; feed/folder/tag keep their own title. */}
-          <span className="list-title-text">
-            {query.kind === "feed" ||
-            query.kind === "folder" ||
-            query.kind === "tag"
-              ? queryLabel
-              : t(`smart.${query.kind}`)}
-          </span>
-          <span className="list-title-meta">
+        {/* Row 1: what the list is, how many, and the one-off actions. Title and
+            count never compete with filters for horizontal room. */}
+        <div className="list-head-row">
+          <h1 className="list-title" id="article-list-title">
+            {/* Smart views re-translate live; feed/folder/tag keep their own title. */}
+            <span className="list-title-text">
+              {query.kind === "feed" ||
+              query.kind === "folder" ||
+              query.kind === "tag" ||
+              query.kind === "topic"
+                ? queryLabel
+                : t(`smart.${query.kind}`)}
+            </span>
             <span className="count">
-              {browse.isLoading ? t("common.loading") : showCount}
+              {topicDetailMode
+                ? null
+                : browse.isLoading
+                  ? t("common.loading")
+                  : showCount}
             </span>
-            <span
-              className="list-translate-toggle"
-              role="group"
-              aria-label={t("articleList.translateMode")}
+          </h1>
+          <div className="list-head-actions">
+            {!timelineMode && (
+              <>
+                {/* Sort and the unread toggle are icon-only and live on row one:
+                    their labels pushed row two past the narrow list pane. The
+                    arrow shows the direction; each title spells it out. */}
+                {!topicDetailMode && (
+                  <>
+                    <button
+                      className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
+                      onClick={toggleSort}
+                      title={`${t("articleList.sort")} · ${
+                        sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")
+                      }`}
+                      aria-label={t("articleList.sort")}
+                    >
+                      <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
+                    </button>
+                    <button
+                      className={`list-meta-btn ${unreadOnly ? "on" : ""}`}
+                      onClick={toggleUnreadOnly}
+                      title={`${t("articleList.hideRead")} · ${
+                        unreadOnly ? t("articleList.unreadOnly") : t("smart.all")
+                      }`}
+                      aria-label={t("articleList.hideRead")}
+                    >
+                      <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
+                    </button>
+                  </>
+                )}
+                {!triageProtected && (
+                  <button
+                    className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
+                    onClick={() => startTriage()}
+                    title={
+                      triageRun.running
+                        ? t("triage.running", { done: triageRun.done, total: triageRun.total })
+                        : t("triage.runBtn")
+                    }
+                    aria-label={t("triage.runBtn")}
+                  >
+                    <Icon name="sparkle" size={12} />
+                  </button>
+                )}
+                <button
+                  className="list-meta-btn"
+                  onClick={markAll}
+                  title={`${t("articleList.markAllRead")} · ${t("articleList.markRead")}`}
+                  aria-label={t("articleList.markAllRead")}
+                >
+                  <Icon name="check-all" size={12} />
+                </button>
+              </>
+            )}
+            {topicId != null && (
+              <span className="topic-list-actions">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={t("topics.healthBtn")}
+                  aria-label={t("topics.healthBtn")}
+                  onClick={() => setTopicHealthId(topicId)}
+                >
+                  <Icon name="flask" size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title={t("topics.editBtn")}
+                  aria-label={t("topics.editBtn")}
+                  disabled={!currentTopic}
+                  onClick={() => setTopicEditId(topicId)}
+                >
+                  <Icon name="settings" size={14} />
+                </button>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* Row 2: the filters and view switches. Everything left here must fit
+            the narrowest pane on one line — sort and the unread toggle moved up
+            to row one for exactly that. */}
+        <div className="list-toolbar">
+          {topicId != null && (
+            <div className="s-seg" role="group" aria-label={t("topics.viewList")}>
+              <button
+                type="button"
+                className={topicViewMode === "list" ? "on" : ""}
+                aria-pressed={topicViewMode === "list"}
+                onClick={() => setTopicViewMode("list")}
+              >
+                {t("topics.viewList")}
+              </button>
+              <button
+                type="button"
+                className={topicViewMode === "timeline" ? "on" : ""}
+                aria-pressed={topicViewMode === "timeline"}
+                onClick={() => setTopicViewMode("timeline")}
+              >
+                {t("topics.viewTimeline")}
+              </button>
+            </div>
+          )}
+          {/* Filter the generic browse/topic query. One compact select instead of
+              four pills: at a narrow pane the pills alone were wider than the
+              list. TopicDetailList has its own evidence/briefing filters and
+              ignores this one, so in detail mode it would look active while
+              changing nothing on screen. Rendered only once a triage run has
+              produced something to filter, so a fresh library has no placeholder. */}
+          {!triageProtected && !timelineMode && !topicDetailMode && triageCounts.data &&
+            (triageCounts.data.pick > 0 ||
+              triageCounts.data.lowReview > 0 ||
+              triageFilter !== "all") && (
+              <select
+                className="s-select triage-filter-select"
+                aria-label={t("triage.runBtn")}
+                value={triageFilter}
+                onChange={(e) => setTriageFilter(e.target.value as TriageFilter)}
+              >
+                {(
+                  [
+                    ["all", t("triage.filterAll"), triageCounts.data.allVisible],
+                    ["pick", t("triage.filterPick"), triageCounts.data.pick],
+                    ["untriaged", t("triage.filterUntriaged"), triageCounts.data.untriaged],
+                    ["low", t("triage.filterLow"), triageCounts.data.lowReview],
+                  ] as [TriageFilter, string, number][]
+                ).map(([key, label, count]) => (
+                  <option key={key} value={key}>
+                    {key === "pick" ? "✦ " : ""}
+                    {label} {count}
+                  </option>
+                ))}
+              </select>
+            )}
+          {/* One control for the reading mode: original text, auto-translate, and
+              the on-demand AI dedup run, so three separate pills become one row. */}
+          <div className="s-seg" role="group" aria-label={t("articleList.translateMode")}>
+            <button
+              className={listTranslateMode === "off" ? "on" : ""}
+              type="button"
+              title={t("articleList.translateOff")}
+              aria-pressed={listTranslateMode === "off"}
+              onClick={() => setListTranslateMode("off")}
             >
-              <button
-                className={`list-translate-btn ${
-                  listTranslateMode === "off" ? "on" : ""
-                }`}
-                type="button"
-                title={t("articleList.translateOff")}
-                aria-pressed={listTranslateMode === "off"}
-                onClick={() => setListTranslateMode("off")}
-              >
-                <Icon name="text" size={11} />
-                {t("articleList.translateOffShort")}
-              </button>
-              <button
-                className={`list-translate-btn ${
-                  listTranslateMode === "auto" ? "on" : ""
-                }`}
-                type="button"
-                title={t("articleList.translateAuto")}
-                aria-pressed={listTranslateMode === "auto"}
-                onClick={() => setListTranslateMode("auto")}
-              >
-                <Icon name="sparkle" size={11} />
-                {t("articleList.translateAutoShort")}
-              </button>
-            </span>
+              <Icon name="text" size={11} />
+              {t("articleList.translateOffShort")}
+            </button>
+            <button
+              className={listTranslateMode === "auto" ? "on" : ""}
+              type="button"
+              title={t("articleList.translateAuto")}
+              aria-pressed={listTranslateMode === "auto"}
+              onClick={() => setListTranslateMode("auto")}
+            >
+              <Icon name="sparkle" size={11} />
+              {t("articleList.translateAutoShort")}
+            </button>
             {canDedup && (
               <button
-                className={`list-dedup-btn ${dedupRunning ? "running" : ""}`}
+                className={dedupRunning ? "on" : ""}
                 type="button"
                 disabled={dedupRunning}
                 title={t("dedup.buttonTooltip")}
                 onClick={() => {
                   const scopeTitle =
-                    query.kind === "feed" || query.kind === "folder" || query.kind === "tag"
+                    query.kind === "feed" ||
+                    query.kind === "folder" ||
+                    query.kind === "tag" ||
+                    query.kind === "topic"
                       ? queryLabel
                       : t(`smart.${query.kind}`);
                   void dedupStart(query, scopeTitle, () => {
@@ -892,71 +1109,8 @@ export default function ArticleList({ onToast }: Props) {
                 {dedupRunning ? t("dedup.runningShort") : t("dedup.buttonShort")}
               </button>
             )}
-          </span>
-        </h1>
-        <div className="list-meta">
-          <button
-            className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
-            onClick={toggleSort}
-            title={t("articleList.sort")}
-          >
-            <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
-            {sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")}
-          </button>
-          <button
-            className={`list-meta-btn ${unreadOnly ? "on" : ""}`}
-            onClick={toggleUnreadOnly}
-            title={t("articleList.hideRead")}
-          >
-            <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
-            {unreadOnly ? t("articleList.unreadOnly") : t("smart.all")}
-          </button>
-          <div style={{ flex: 1 }} />
-          {!triageProtected && (
-            <button
-              className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
-              onClick={() => startTriage()}
-              title={t("triage.runBtn")}
-            >
-              <Icon name="sparkle" size={12} />
-              {triageRun.running
-                ? t("triage.running", { done: triageRun.done, total: triageRun.total })
-                : t("triage.runBtn")}
-            </button>
-          )}
-          <button
-            className="list-meta-btn"
-            onClick={markAll}
-            title={t("articleList.markAllRead")}
-          >
-            <Icon name="check-all" size={12} />
-            {t("articleList.markRead")}
-          </button>
-        </div>
-
-        {!triageProtected && (
-          <div className="triage-filter-bar" role="group" aria-label={t("triage.runBtn")}>
-            {(
-              [
-                ["all", t("triage.filterAll"), triageCounts.data?.allVisible ?? 0],
-                ["pick", t("triage.filterPick"), triageCounts.data?.pick ?? 0],
-                ["untriaged", t("triage.filterUntriaged"), triageCounts.data?.untriaged ?? 0],
-                ["low", t("triage.filterLow"), triageCounts.data?.lowReview ?? 0],
-              ] as [TriageFilter, string, number][]
-            ).map(([key, label, count]) => (
-              <button
-                key={key}
-                type="button"
-                className={`triage-pill ${triageFilter === key ? "on" : ""}`}
-                aria-pressed={triageFilter === key}
-                onClick={() => setTriageFilter(key)}
-              >
-                {key === "pick" ? "✦ " : ""}
-                {label} {count}
-              </button>
-            ))}
           </div>
-        )}
+        </div>
 
         {triageRun.running && (
           <div className="triage-progress-bar" role="status">
@@ -1116,7 +1270,29 @@ export default function ArticleList({ onToast }: Props) {
         )}
       </div>
 
-      <div className="list-scroll" ref={scrollRef}>
+      {timelineMode && topicId != null && (
+        <TopicTimelineView
+          key={topicId}
+          topicId={topicId}
+          topicName={currentTopic?.name ?? queryLabel}
+          days={topicDays}
+          onDaysChange={setTopicDays}
+          onOpenArticle={(id) => openArticle(id)}
+          selectedArticleId={selectedId}
+        />
+      )}
+      {topicDetailMode && topicId != null && (
+        <TopicDetailList
+          topicId={topicId}
+          onOpenHealth={() => setTopicHealthId(topicId)}
+          onRunTriage={() => startTriage()}
+        />
+      )}
+      {!timelineMode && !topicDetailMode && (
+      <div
+        className="list-scroll"
+        ref={scrollRef}
+      >
         {browse.isLoading && (
           <div>
             {Array.from({ length: 7 }).map((_, i) => (
@@ -1153,14 +1329,29 @@ export default function ArticleList({ onToast }: Props) {
               <Icon name="check" size={22} />
             </div>
             <div>
-              {!triageProtected && triageFilter === "low"
-                ? t("triage.emptyLow")
-                : !triageProtected && triageFilter === "pick"
-                  ? t("triage.emptyPick")
-                  : !triageProtected && triageFilter === "untriaged"
-                    ? t("triage.emptyUntriaged")
-                    : t("articleList.emptyState")}
+              {topicId != null
+                ? t("topics.emptyArticles")
+                : !triageProtected && triageFilter === "low"
+                  ? t("triage.emptyLow")
+                  : !triageProtected && triageFilter === "pick"
+                    ? t("triage.emptyPick")
+                    : !triageProtected && triageFilter === "untriaged"
+                      ? t("triage.emptyUntriaged")
+                      : t("articleList.emptyState")}
             </div>
+            {topicId != null && (
+              <div className="topic-empty-actions">
+                <button
+                  type="button"
+                  onClick={() => setTopicHealthId(topicId)}
+                >
+                  🩺 {t("topics.emptyTryHealth")}
+                </button>
+                <button type="button" onClick={() => startTriage()}>
+                  ⚡ {t("topics.emptyRunTriage")}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -1313,8 +1504,11 @@ export default function ArticleList({ onToast }: Props) {
         )}
         <div style={{ height: 60 }} />
       </div>
+      )}
 
-      {!triageProtected && triageFilter === "all" && (
+      {/* The drawer is a second full list; in timeline mode there is nothing
+          for it to page through, and keeping it mounted only burns layout. */}
+      {!triageProtected && triageFilter === "all" && !timelineMode && (
         <TriageDrawer
           query={query}
           unreadOnly={unreadOnly}
@@ -1343,6 +1537,29 @@ export default function ArticleList({ onToast }: Props) {
         />
       )}
 
+      {topicHealthId != null && (
+        <TopicHealthDialog
+          topicId={topicHealthId}
+          topicName={
+            topicsQuery.data?.find((tp) => tp.id === topicHealthId)?.name ?? queryLabel
+          }
+          onClose={() => setTopicHealthId(null)}
+        />
+      )}
+      {/* Mount only once the target topic has loaded: mounting with `null` would
+          turn "edit" into "create" and never re-initialise the blank fields. */}
+      {editTopic && (
+        <TopicEditorDialog
+          topic={editTopic}
+          onSaved={() => {
+            void qc.invalidateQueries({ queryKey: ["topics"] });
+            void qc.invalidateQueries({ queryKey: ["articles"] });
+            void qc.invalidateQueries({ queryKey: ["topic-timeline", editTopic.id] });
+            void qc.invalidateQueries({ queryKey: ["topic-articles", editTopic.id] });
+          }}
+          onClose={() => setTopicEditId(null)}
+        />
+      )}
     </div>
   );
 }

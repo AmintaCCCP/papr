@@ -62,6 +62,8 @@ function contextLabel(ctx: AiContextRef, t: (k: string) => string): string {
       return `#${ctx.name}`;
     case "view":
       return ctx.label || t("smart.all");
+    case "topic":
+      return ctx.name;
     case "briefing":
       return ctx.title;
   }
@@ -742,7 +744,7 @@ export default function AIChatPanel({
                   ? "text"
                   : ctx.kind === "folder"
                     ? "folder"
-                    : ctx.kind === "tag"
+                    : ctx.kind === "tag" || ctx.kind === "topic"
                       ? "tag"
                       : ctx.kind === "briefing"
                         ? "sparkle"

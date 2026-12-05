@@ -41,6 +41,23 @@ export function useArticleActions(onError?: (msg: string) => void) {
     qc.setQueryData(["article", id], (old: any) =>
       old ? { ...old, ...p } : old,
     );
+    // The topic detail list's own rows (and its whole-topic stats, which only
+    // a refetch recounts). Without this an article opened from a lane keeps
+    // its unread dot after the reader marks it read.
+    qc.setQueriesData({ queryKey: ["topic-articles"] }, (old: any) => {
+      if (!old?.pages) return old;
+      return {
+        ...old,
+        pages: old.pages.map((page: any) => ({
+          ...page,
+          items: page.items.map((row: any) =>
+            row.article?.id === id
+              ? { ...row, article: { ...row.article, ...p } }
+              : row,
+          ),
+        })),
+      };
+    });
   };
 
   const refreshLists = () => {
@@ -60,6 +77,14 @@ export function useArticleActions(onError?: (msg: string) => void) {
     qc.invalidateQueries({ queryKey: ["articles"], refetchType: "none" });
     qc.invalidateQueries({ queryKey: ["search"], refetchType: "none" });
     qc.invalidateQueries({ queryKey: ["cp-search"], refetchType: "none" });
+    // Topic lanes carry their own unread counts; a single read changes them
+    // too, and the backend sends no topic event for a plain mark-read. The
+    // 14-day timeline is topic-derived as well, and a manual read can flip
+    // what it shows.
+    qc.invalidateQueries({ queryKey: ["topics"] });
+    qc.invalidateQueries({ queryKey: ["topic-timeline"] });
+    // The lane detail list's rows and stats are read state too.
+    qc.invalidateQueries({ queryKey: ["topic-articles"], refetchType: "none" });
   };
 
   // The query keys an article-state change can affect. A bare
@@ -72,6 +97,13 @@ export function useArticleActions(onError?: (msg: string) => void) {
       ["feeds"],
       ["folders"],
       ["tags"],
+      ["topics"],
+      // The 14-day topic timeline is derived from read state too (a bulk
+      // mark-read moves articles between its days), and the backend emits no
+      // topic event for plain reads.
+      ["topic-timeline"],
+      // The lane detail list and its unread counts.
+      ["topic-articles"],
       ["articles"],
       ["article"],
       ["search"],

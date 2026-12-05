@@ -130,11 +130,27 @@ export default function App() {
   // DOM, so it would occlude a dialog opened over the reader (issue #54). The
   // reader watches this flag and tears the view down while a modal is up.
   const setModalOpen = useUi((s) => s.setModalOpen);
+  const topicModalCount = useUi((s) => s.topicModalCount);
   useEffect(() => {
     setModalOpen(
-      cpOpen || settings.open || addFeed || explore || newFolder || !!editFeed,
+      cpOpen ||
+        settings.open ||
+        addFeed ||
+        explore ||
+        newFolder ||
+        !!editFeed ||
+        topicModalCount > 0,
     );
-  }, [cpOpen, settings.open, addFeed, explore, newFolder, editFeed, setModalOpen]);
+  }, [
+    cpOpen,
+    settings.open,
+    addFeed,
+    explore,
+    newFolder,
+    editFeed,
+    topicModalCount,
+    setModalOpen,
+  ]);
 
   // ── apply appearance to the document root ──
   useEffect(() => {
@@ -407,7 +423,10 @@ export default function App() {
   }, [qc, t]);
 
   // The budget banner lives outside the settings dialog; it asks App to open
-  // the AI section rather than owning that state itself.
+  // the AI section rather than owning that state itself. A topic dialog asking
+  // for Settings is the same request — it closes itself in the same tick (it
+  // has its own Escape handler, and two stacked focus traps fight), so Settings
+  // must be opened by its host, never on top of a topic dialog.
   useEffect(() => {
     const onOpen = (e: Event) => {
       const section = (e as CustomEvent<string>).detail;
@@ -438,8 +457,9 @@ export default function App() {
     // replaced it, close the briefing and deliver the command on the next
     // tick, once ArticleList has mounted — otherwise it silently does nothing.
     const dispatchToList = (name: string) => {
-      if (useUi.getState().briefingOpen) {
-        useUi.getState().setBriefingOpen(false);
+      const st = useUi.getState();
+      if (st.briefingOpen) {
+        st.setBriefingOpen(false);
         window.setTimeout(() => window.dispatchEvent(new Event(name)), 0);
       } else {
         window.dispatchEvent(new Event(name));
@@ -535,12 +555,20 @@ export default function App() {
       }
       if (mod && e.key === ",") {
         e.preventDefault();
-        const settingsOpen = !!document.querySelector(".settings-backdrop");
+        // Only the real Settings toggles closed here; any other covering modal
+        // blocks the open instead. The topic editor reuses `.settings-backdrop`
+        // and `.settings-window`, so tell them apart by its `topic-dialog` class
+        // — otherwise ⌘, would see the editor as Settings and open the real one
+        // on top of it.
+        const settingsOpen = !!document.querySelector(
+          ".settings-backdrop .settings-window:not(.topic-dialog)",
+        );
         if (
           !settingsOpen &&
-          document.querySelector(
-            ".cp-backdrop, .modal-backdrop, .tag-picker, .hl-popover",
-          )
+          (useUi.getState().topicModalCount > 0 ||
+            document.querySelector(
+              ".cp-backdrop, .modal-backdrop, .tag-picker, .hl-popover",
+            ))
         )
           return;
         setSettings((s) => ({ open: !s.open }));

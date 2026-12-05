@@ -224,6 +224,32 @@ fn porter_query(input: &str) -> String {
     }
 }
 
+/// Score every cached vector against `query_vec` and sort by similarity.
+/// Dimension-mismatched rows are skipped, not scored as zero — switching
+/// engines must never pollute the ranking with incompatible vectors.
+fn scored_candidates(
+    query_vec: &[f32],
+    all_vecs: &[(i64, Vec<f32>)],
+    min_similarity: f32,
+) -> Vec<(i64, f32)> {
+    let mut scored: Vec<(i64, f32)> = all_vecs
+        .iter()
+        .filter(|(_, vec)| vec.len() == query_vec.len())
+        .map(|(id, vec)| (*id, dot_product(query_vec, vec)))
+        .filter(|(_, similarity)| *similarity >= min_similarity)
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored
+}
+
+fn to_ranks(scored: Vec<(i64, f32)>) -> Vec<(i64, usize, f32)> {
+    scored
+        .into_iter()
+        .enumerate()
+        .map(|(index, (id, similarity))| (id, index + 1, similarity))
+        .collect()
+}
+
 /// Rank the cached vectors against a query vector. Dimension-mismatched rows
 /// are skipped, not scored as zero — switching engines must never pollute the
 /// ranking with incompatible vectors.
@@ -233,19 +259,71 @@ pub fn vector_ranks_for_query(
     limit: usize,
     min_similarity: f32,
 ) -> Vec<(i64, usize, f32)> {
-    let mut scored: Vec<(i64, f32)> = all_vecs
-        .iter()
-        .filter(|(_, vec)| vec.len() == query_vec.len())
-        .map(|(id, vec)| (*id, dot_product(query_vec, vec)))
-        .filter(|(_, similarity)| *similarity >= min_similarity)
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut scored = scored_candidates(query_vec, all_vecs, min_similarity);
     scored.truncate(limit);
-    scored
-        .into_iter()
-        .enumerate()
-        .map(|(index, (id, similarity))| (id, index + 1, similarity))
-        .collect()
+    to_ranks(scored)
+}
+
+/// [`vector_ranks_for_query`] over the whole index for `model_id`, trusting
+/// only rows that still describe their article. Ranking the index is one dot
+/// product per row, while checking a row hashes its article, so candidates are
+/// checked in rank order and only as far as the result reaches: the first
+/// `limit` current candidates win, exactly as if every row had been filtered
+/// before ranking.
+pub fn vector_ranks_from_index(
+    conn: &Connection,
+    model_id: &str,
+    query_vec: &[f32],
+    limit: usize,
+    min_similarity: f32,
+) -> AppResult<Vec<(i64, usize, f32)>> {
+    let all_vecs = db::load_all_embeddings_for_model(conn, model_id)?;
+    let scored = scored_candidates(query_vec, &all_vecs, min_similarity);
+    let ids: Vec<i64> = scored.iter().map(|(id, _)| *id).collect();
+    let mut current = CurrentVectors::new(conn, model_id);
+    let mut kept = Vec::new();
+    for (index, (id, similarity)) in scored.into_iter().enumerate() {
+        if kept.len() == limit {
+            break;
+        }
+        if current.is_current(&ids, index, limit.max(1))? {
+            kept.push((id, similarity));
+        }
+    }
+    Ok(to_ranks(kept))
+}
+
+/// Tells which rows of a rank-ordered candidate list still hold a vector for
+/// their article's current content. A stale row must not score, but the check
+/// hashes an article, so it runs one chunk at a time and only as far as the
+/// caller walks.
+struct CurrentVectors<'a> {
+    conn: &'a Connection,
+    model_id: String,
+    current: HashSet<i64>,
+    checked_through: usize,
+}
+
+impl<'a> CurrentVectors<'a> {
+    fn new(conn: &'a Connection, model_id: &str) -> Self {
+        Self {
+            conn,
+            model_id: model_id.to_string(),
+            current: HashSet::new(),
+            checked_through: 0,
+        }
+    }
+
+    /// Whether `ids[index]` is current. The `chunk` candidates from `index`
+    /// on are looked up together the first time the walk reaches them.
+    fn is_current(&mut self, ids: &[i64], index: usize, chunk: usize) -> AppResult<bool> {
+        if index >= self.checked_through {
+            let end = (index + chunk).min(ids.len());
+            self.current = db::fresh_embedding_ids(self.conn, &self.model_id, &ids[index..end])?;
+            self.checked_through = end;
+        }
+        Ok(self.current.contains(&ids[index]))
+    }
 }
 
 /// Fuse the two ranked lists. Returns `(id, match_source, similarity_pct, score)`
@@ -342,9 +420,11 @@ pub fn build_hits(
 }
 
 /// Score cached vectors against one target article's vector, filtering self,
-/// dedup siblings, weak matches and same-feed flooding.
+/// dedup siblings, weak matches, stale rows and same-feed flooding. Stale
+/// rows are checked in rank order, only as far as the result reaches.
 pub fn find_related_from_cache(
     conn: &Connection,
+    model_id: &str,
     target_id: i64,
     target_vec: &[f32],
     all_vecs: &[(i64, Vec<f32>)],
@@ -359,6 +439,8 @@ pub fn find_related_from_cache(
         .filter(|(_, similarity)| *similarity >= RELATED_MIN_SIMILARITY)
         .collect();
     candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
+    let mut current = CurrentVectors::new(conn, model_id);
 
     let mut per_feed: HashMap<i64, usize> = HashMap::new();
     let mut out = Vec::new();
@@ -367,7 +449,7 @@ pub fn find_related_from_cache(
          FROM articles a JOIN feeds f ON f.id = a.feed_id
          WHERE a.id = ?1",
     )?;
-    for (id, similarity) in candidates {
+    for (index, (id, similarity)) in candidates.into_iter().enumerate() {
         if out.len() >= limit {
             break;
         }
@@ -388,6 +470,11 @@ pub fn find_related_from_cache(
         };
         let seen = per_feed.entry(feed_id).or_insert(0);
         if *seen >= RELATED_MAX_PER_FEED {
+            continue;
+        }
+        // Hashing is the expensive check, so it runs last: only a row that is
+        // about to be returned is checked, never the rows a feed cap skips.
+        if !current.is_current(&ids, index, limit.max(1))? {
             continue;
         }
         *seen += 1;
@@ -415,6 +502,12 @@ pub fn related_articles(
     target_id: i64,
     limit: usize,
 ) -> AppResult<Vec<RelatedArticle>> {
+    // One read snapshot for the target vector, the candidate vectors, the
+    // current hashes and the result summaries. In WAL a reader's lock does not
+    // stop a writer from committing, so separate reads can validate a new
+    // vector row while still ranking similarities computed from the old one.
+    let tx = conn.unchecked_transaction()?;
+    let conn = &tx;
     let target: Option<(Vec<u8>, String)> = conn
         .query_row(
             "SELECT vector, content_hash FROM article_embeddings
@@ -447,7 +540,7 @@ pub fn related_articles(
         return Ok(Vec::new());
     };
     let all_vecs = db::load_all_embeddings_for_model(conn, model_id)?;
-    find_related_from_cache(conn, target_id, &target_vec, &all_vecs, limit)
+    find_related_from_cache(conn, model_id, target_id, &target_vec, &all_vecs, limit)
 }
 
 /// Convenience for callers that hold an embedder: the model id the vectors
@@ -707,5 +800,42 @@ mod tests {
         // its neighbours must not be shown.
         db::set_extracted_html(&conn, target, "<p>a rewritten body</p>", None).unwrap();
         assert!(related_articles(&conn, model, target, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_candidates_are_skipped_in_rank_order() {
+        let tmp = TempDb::new("stale-candidates");
+        let conn = tmp.open();
+        let feed = seed(&conn, "a");
+        let model = "test-model";
+        // In falling similarity to the query [1, 0]: stale, near, far.
+        let stale = add_article(&conn, feed, "stale", "stale body");
+        let near = add_article(&conn, feed, "near", "near body");
+        let far = add_article(&conn, feed, "far", "far body");
+        seed_vector(&conn, stale, model, &[1.0, 0.0]);
+        seed_vector(&conn, near, model, &[0.9, 0.435889]);
+        seed_vector(&conn, far, model, &[0.8, 0.6]);
+        let ranks = |limit| {
+            vector_ranks_from_index(&conn, model, &[1.0f32, 0.0], limit, HYBRID_VECTOR_MIN_SIMILARITY)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _, _)| id)
+                .collect::<Vec<_>>()
+        };
+        let related = |target| {
+            related_articles(&conn, model, target, 5)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ranks(2), vec![stale, near]);
+        assert_eq!(related(near), vec![far, stale]);
+
+        // The top hit's article changed after indexing. It must not score, and
+        // the next current row takes its place instead of a short result.
+        db::set_extracted_html(&conn, stale, "<p>a rewritten body</p>", None).unwrap();
+        assert_eq!(ranks(2), vec![near, far]);
+        assert_eq!(related(near), vec![far]);
     }
 }

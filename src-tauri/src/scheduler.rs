@@ -236,6 +236,43 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
 /// Spawn the low-priority incremental vector indexer. Wakes on a fixed tick or
 /// immediately after a rebuild / pause toggle.
 pub fn spawn_embedding_indexer(app: AppHandle) {
+    // Heal topic centroids cached for a previous embedding model on startup.
+    // Own task: loading a new model can be slow, and indexing must not wait.
+    {
+        let refresh_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            let state = refresh_app.state::<AppState>();
+            // A paused indexer means "no embedding work", and this call can
+            // load a model and embed queries when a centroid is missing or
+            // stale. The inference-free cleanup for a disabled engine still
+            // runs: nothing else would retire its stale centroids.
+            let (disabled, paused) = {
+                let conn = state.read().await;
+                let settings = EmbeddingSettings::from_conn(&conn);
+                (
+                    settings.engine == "disabled",
+                    state.embeddings.is_paused(),
+                )
+            };
+            if paused && !disabled {
+                return;
+            }
+            match crate::commands::refresh_stale_topic_centroids(state.inner()).await {
+                // Emit whenever centroids were replaced, even if the rematch
+                // found zero matches: the membership may have shrunk, and the
+                // UI would otherwise keep stale lane counts.
+                Ok((applied, rebuilt)) if applied > 0 || rebuilt > 0 => {
+                    log::info!(
+                        "startup topic centroid refresh: {applied} centroid(s), {rebuilt} matches"
+                    );
+                    crate::commands::emit_topics_changed(&refresh_app);
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("startup topic centroid refresh failed: {e}"),
+            }
+        });
+    }
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(12)).await;
         loop {
@@ -252,6 +289,47 @@ pub fn spawn_embedding_indexer(app: AppHandle) {
                 }
                 if run_embedding_batch(&app).await == 0 {
                     break;
+                }
+            }
+            // Vector recall must recover on its own once the engine is usable
+            // again (a finished download, a reachable server): topics whose
+            // centroid was retired while it was unavailable get one rebuilt
+            // and rematched here. The startup pass already rebuilt their
+            // tag/title matches, so only retry while the engine is healthy —
+            // retrying an unusable engine every tick would just log failures.
+            // A paused indexer means "no embedding work", so that includes
+            // rebuilding centroids.
+            //
+            // With embeddings turned off the same call is the inference-free
+            // cleanup (retire stale centroids, rematch from tags/titles). Its
+            // transaction can fail right after the setting is saved, and
+            // nothing else would ever retry it while the engine stays off, so
+            // it gets this tick too; it returns as soon as no centroid is left.
+            let (disabled, ready) = {
+                let conn = state.read().await;
+                let settings = EmbeddingSettings::from_conn(&conn);
+                if settings.engine == "disabled" {
+                    (true, false)
+                } else {
+                    let status = state.embeddings.status(&settings, 0, 0);
+                    (
+                        false,
+                        status.model_ready
+                            && status.last_error.is_none()
+                            && !state.embeddings.is_paused(),
+                    )
+                }
+            };
+            if ready || disabled {
+                match crate::commands::refresh_stale_topic_centroids(state.inner()).await {
+                    Ok((applied, rebuilt)) if applied > 0 || rebuilt > 0 => {
+                        log::info!(
+                            "periodic topic centroid refresh: {applied} centroid(s), {rebuilt} matches"
+                        );
+                        crate::commands::emit_topics_changed(&app);
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("topic centroid refresh failed: {e}"),
                 }
             }
         }

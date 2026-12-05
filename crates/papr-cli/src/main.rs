@@ -18,6 +18,7 @@ use papr_core::ingestion::{fetch, parse, refresh};
 use papr_core::models::{ArticleQuery, RuleCondition, RuleRewrite, TriageFilter};
 use papr_core::search::{self, SearchMode};
 use papr_core::sync;
+use papr_core::topics;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -125,6 +126,11 @@ enum Cmd {
     },
     /// List tags with their article counts.
     Tags,
+    /// Topic swimlanes: list | create | health | timeline | pin.
+    Topics {
+        #[command(subcommand)]
+        cmd: TopicsCmd,
+    },
     /// AI triage: status | run | rescue (anti-FOMO, never auto-marks read).
     Triage {
         #[command(subcommand)]
@@ -522,6 +528,43 @@ enum AdminCmd {
 }
 
 #[derive(Subcommand)]
+enum TopicsCmd {
+    /// List topic swimlanes with their match counts.
+    List,
+    /// Create a topic (tag matching only; the desktop app adds vectors).
+    Create {
+        #[arg(long)]
+        name: String,
+        /// Comma-separated seed tags.
+        #[arg(long)]
+        tags: String,
+        #[arg(long)]
+        desc: Option<String>,
+        #[arg(long, default_value_t = 0.60)]
+        threshold: f64,
+    },
+    /// Show the top contributing tags and match distribution.
+    Health {
+        topic_id: i64,
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+    },
+    /// Show matched articles grouped by day.
+    Timeline {
+        topic_id: i64,
+        #[arg(long, default_value_t = 14)]
+        days: i64,
+    },
+    /// Pin an article as a milestone.
+    Pin {
+        topic_id: i64,
+        article_id: i64,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum TriageCmd {
     /// Show triage counts and the strongest interest signals.
     Status,
@@ -552,6 +595,9 @@ struct ListArgs {
     /// Only articles carrying this tag id.
     #[arg(long, value_name = "ID")]
     tag: Option<i64>,
+    /// Only articles matched by this topic swimlane id.
+    #[arg(long, value_name = "ID")]
+    topic: Option<i64>,
     /// Only starred articles.
     #[arg(long)]
     starred: bool,
@@ -625,6 +671,7 @@ async fn run(cli: Cli) -> Result<String, AxiError> {
         Some(Cmd::Index { cmd }) => cmd_index(&path, cmd).await,
         Some(Cmd::Mark { state, ids }) => cmd_mark(&path, &state, &ids),
         Some(Cmd::Tags) => cmd_tags(&path),
+        Some(Cmd::Topics { cmd }) => cmd_topics(&path, cmd),
         Some(Cmd::Triage { cmd }) => cmd_triage(&path, cmd).await,
         Some(Cmd::Subscribe { url, folder }) => cmd_subscribe(&path, &url, folder).await,
         Some(Cmd::Refresh { feed, folder }) => cmd_refresh(&path, feed, folder).await,
@@ -861,6 +908,7 @@ fn cmd_list(path: &Path, args: ListArgs) -> Result<String, AxiError> {
         ("--feed", args.feed.is_some()),
         ("--folder", args.folder.is_some()),
         ("--tag", args.tag.is_some()),
+        ("--topic", args.topic.is_some()),
         ("--starred", args.starred),
         ("--later", args.later),
     ])?;
@@ -1090,18 +1138,19 @@ async fn cmd_search(
     };
     let vector_ranks = match query_vec {
         Some(query_vec) => {
-            let all_vecs =
-                db::load_all_embeddings_for_model(&tx, &settings.model_id()).map_err(db_err)?;
             let min_similarity = if mode == SearchMode::Semantic {
                 search::SEMANTIC_VECTOR_MIN_SIMILARITY
             } else {
                 search::HYBRID_VECTOR_MIN_SIMILARITY
             };
-            if all_vecs.is_empty() {
-                Vec::new()
-            } else {
-                search::vector_ranks_for_query(&query_vec, &all_vecs, limit * 2, min_similarity)
-            }
+            search::vector_ranks_from_index(
+                &tx,
+                &settings.model_id(),
+                &query_vec,
+                limit * 2,
+                min_similarity,
+            )
+            .map_err(db_err)?
         }
         None => Vec::new(),
     };
@@ -1389,6 +1438,156 @@ fn cmd_mark(path: &Path, state: &str, ids: &[i64]) -> Result<String, AxiError> {
         rows.push(json!({ "id": id, "result": outcome }));
     }
     Ok(Doc::new().set("marked", Value::Array(rows)).into_toon())
+}
+
+fn cmd_topics(path: &Path, cmd: TopicsCmd) -> Result<String, AxiError> {
+    match cmd {
+        TopicsCmd::List => {
+            let conn = open_ro(path)?;
+            let list = db::list_topics(&conn).map_err(db_err)?;
+            let mut d = Doc::new();
+            let rows: Vec<Value> = list
+                .iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id,
+                        "name": t.name,
+                        "articles": t.article_count,
+                        "unread": t.unread_count,
+                        "milestones": t.milestone_count,
+                        "seeds": t.seed_tags,
+                    })
+                })
+                .collect();
+            d.set("topics", Value::Array(rows));
+            if !list.is_empty() {
+                d.help(vec![
+                    "Run `papr list --topic <id>` to list a topic's articles".into(),
+                    "Run `papr topics health <id>` to inspect its contributing tags".into(),
+                ]);
+            }
+            Ok(d.into_toon())
+        }
+        TopicsCmd::Create {
+            name,
+            tags,
+            desc,
+            threshold,
+        } => {
+            let conn = open_rw(path)?;
+            let input = papr_core::models::TopicInput {
+                name,
+                description: desc.unwrap_or_default(),
+                color: "clay".into(),
+                seed_tags: tags
+                    .split(',')
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .collect(),
+                muted_tags: Vec::new(),
+                threshold,
+                pinned: true,
+            };
+            let normalized = topics::normalize_input(&input).map_err(db_err)?;
+            // One transaction for the insert, the rematch and the re-score: a
+            // failure in a later step rolls the topic back too, so a retry
+            // cannot leave a half-built or duplicated topic.
+            let tx = conn.unchecked_transaction().map_err(papr_core::error::AppError::Db).map_err(db_err)?;
+            let id = db::create_topic(
+                &tx,
+                &db::TopicWrite {
+                    name: &normalized.name,
+                    description: &normalized.description,
+                    color: &normalized.color,
+                    seed_tags: &normalized.seed_tags,
+                    muted_tags: &normalized.muted_tags,
+                    threshold: normalized.threshold,
+                    pinned: normalized.pinned,
+                },
+            )
+            .map_err(db_err)?;
+            let matched =
+                topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS).map_err(db_err)?;
+            triage::recompute_unread_triage_scores(&tx).map_err(db_err)?;
+            tx.commit().map_err(papr_core::error::AppError::Db).map_err(db_err)?;
+            let mut d = Doc::new();
+            d.set("created", json!({ "id": id, "name": normalized.name, "matches": matched }));
+            Ok(d.into_toon())
+        }
+        TopicsCmd::Health { topic_id, days } => {
+            let conn = open_ro(path)?;
+            let report = topics::compute_health(&conn, topic_id, days).map_err(db_err)?;
+            let mut d = Doc::new();
+            d.set(
+                "topic",
+                json!({
+                    "id": report.topic_id,
+                    "matches": report.total_matches,
+                    "tagMatches": report.tag_matches,
+                    "vectorOnlyMatches": report.vector_only_matches,
+                    "milestones": report.milestone_count,
+                }),
+            );
+            let rows: Vec<Value> = report
+                .top_tags
+                .iter()
+                .map(|t| {
+                    json!({
+                        "tag": t.tag_norm,
+                        "hits": t.hit_count,
+                        "vectorOnly": t.vector_only_count,
+                        "avgScore": (t.avg_score * 100.0).round() / 100.0,
+                        "role": t.role,
+                    })
+                })
+                .collect();
+            d.set("topTags", Value::Array(rows));
+            Ok(d.into_toon())
+        }
+        TopicsCmd::Timeline { topic_id, days } => {
+            let conn = open_ro(path)?;
+            let timeline = topics::timeline(&conn, topic_id, days).map_err(db_err)?;
+            let mut d = Doc::new();
+            let rows: Vec<Value> = timeline
+                .iter()
+                .map(|day| {
+                    let items: Vec<Value> = day
+                        .items
+                        .iter()
+                        .map(|i| {
+                            json!({
+                                "id": i.article.id,
+                                "title": i.article.title,
+                                "score": (i.match_score * 100.0).round() / 100.0,
+                                "source": i.match_source,
+                                "milestone": i.milestone.as_ref().map(|m| m.note.clone()),
+                            })
+                        })
+                        .collect();
+                    json!({ "date": day.date, "articles": items })
+                })
+                .collect();
+            d.set("days", Value::Array(rows));
+            Ok(d.into_toon())
+        }
+        TopicsCmd::Pin {
+            topic_id,
+            article_id,
+            note,
+        } => {
+            let conn = open_rw(path)?;
+            let note = note.unwrap_or_default();
+            let note: String = note.trim().chars().take(100).collect();
+            let m = db::upsert_topic_milestone(&conn, topic_id, article_id, &note)
+                .map_err(db_err)?;
+            let mut d = Doc::new();
+            d.set(
+                "pinned",
+                json!({ "topicId": m.topic_id, "articleId": m.article_id, "note": m.note }),
+            );
+            Ok(d.into_toon())
+        }
+    }
 }
 
 fn cmd_tags(path: &Path) -> Result<String, AxiError> {
@@ -2751,6 +2950,8 @@ fn resolve_query(args: &ListArgs) -> (ArticleQuery, bool) {
         ArticleQuery::Folder(f)
     } else if let Some(t) = args.tag {
         ArticleQuery::Tag(t)
+    } else if let Some(t) = args.topic {
+        ArticleQuery::Topic(t)
     } else if args.starred {
         ArticleQuery::Starred
     } else if args.later {
@@ -2771,6 +2972,7 @@ fn scope_label(query: &ArticleQuery, unread_only: bool) -> String {
         ArticleQuery::Feed(_) => "in feed",
         ArticleQuery::Folder(_) => "in folder",
         ArticleQuery::Tag(_) => "tagged",
+        ArticleQuery::Topic(_) => "in topic",
         _ => "articles",
     };
     if unread_only {
@@ -2819,6 +3021,13 @@ fn count_articles(
             ),
             Some(*id),
         ),
+        ArticleQuery::Topic(id) => (
+            format!(
+                "SELECT count(*) FROM articles WHERE id IN \
+                 (SELECT article_id FROM topic_articles WHERE topic_id = ?1){unread}"
+            ),
+            Some(*id),
+        ),
         ArticleQuery::AiDedup => (
             format!("SELECT count(*) FROM articles WHERE article_kind = 'ai_merged'{unread}"),
             None,
@@ -2842,6 +3051,9 @@ fn replay_filters(args: &ListArgs) -> String {
     }
     if let Some(t) = args.tag {
         parts.push(format!("--tag {t}"));
+    }
+    if let Some(t) = args.topic {
+        parts.push(format!("--topic {t}"));
     }
     if args.starred {
         parts.push("--starred".into());

@@ -1,17 +1,20 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { listen } from "@tauri-apps/api/event";
 import * as api from "../api";
 import { useUi } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
 import { withUndo, reportError } from "../toast";
 import { isMac, modCombo } from "../lib/platform";
 import { tagColor, TAG_PALETTE } from "../lib/tagColors";
-import type { ArticleQuery, Feed, Folder, Tag } from "../types";
+import type { ArticleQuery, Feed, Folder, Tag, Topic } from "../types";
 import Icon, { type IconName } from "./Icon";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import FeedAvatar from "./FeedAvatar";
 import PromptDialog from "./PromptDialog";
+import TopicEditorDialog from "./TopicEditorDialog";
+import TopicHealthDialog from "./TopicHealthDialog";
 
 interface Props {
   onAddFeed: () => void;
@@ -44,7 +47,8 @@ const onActivate = (fn: () => void) => (e: React.KeyboardEvent) => {
 type Menu =
   | { x: number; y: number; kind: "feed"; feed: Feed }
   | { x: number; y: number; kind: "folder"; folder: Folder }
-  | { x: number; y: number; kind: "tag"; tag: Tag };
+  | { x: number; y: number; kind: "tag"; tag: Tag }
+  | { x: number; y: number; kind: "topic"; topic: Topic };
 
 type Prompt = {
   title: string;
@@ -123,6 +127,13 @@ export default function Sidebar({
   const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
   const counts = useQuery({ queryKey: ["counts"], queryFn: api.smartCounts });
   const tags = useQuery({ queryKey: ["tags"], queryFn: api.listTags });
+  const topicsQuery = useQuery({ queryKey: ["topics"], queryFn: api.listTopics });
+  const [topicEditor, setTopicEditor] = useState<{
+    topic?: Topic | null;
+    seedTag?: string;
+  } | null>(null);
+  const [topicHealth, setTopicHealth] = useState<Topic | null>(null);
+  const [topicDragId, setTopicDragId] = useState<number | null>(null);
 
   const [collapsed, setCollapsed] = useState<Record<number, boolean>>(() => {
     try {
@@ -521,6 +532,177 @@ export default function Sidebar({
     persistTagOrder(next);
   };
 
+  // PR-03's rescue toast CTA asks for a topic. Claim the event first (App's
+  // plain-tag fallback bails on `defaultPrevented`) and open the editor
+  // pre-seeded with the rescued tag.
+  useEffect(() => {
+    const onTopicFromTag = (e: Event) => {
+      e.preventDefault();
+      const detail = (e as CustomEvent<{ tag?: string; name?: string }>).detail;
+      const seedTag = detail?.tag?.trim();
+      setTopicEditor({ seedTag: seedTag || undefined });
+    };
+    window.addEventListener("papr:create-topic-from-tag", onTopicFromTag);
+    return () => window.removeEventListener("papr:create-topic-from-tag", onTopicFromTag);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    // These come from the Rust scheduler / commands over Tauri's event bus; a
+    // DOM window listener would never receive them.
+    const refresh = () => {
+      void qc.invalidateQueries({ queryKey: ["topics"] });
+      // Topic edits re-run the matcher: membership and the derived timeline
+      // go stale with the lane list.
+      void qc.invalidateQueries({ queryKey: ["topic-articles"] });
+      void qc.invalidateQueries({ queryKey: ["article-topics"] });
+    };
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const subs = ["topics-updated", "feeds-updated", "triage-updated"].map((name) =>
+      listen(name, refresh).then((fn) => {
+        if (disposed) fn();
+        else unlisteners.push(fn);
+      }),
+    );
+    void Promise.all(subs);
+    return () => {
+      disposed = true;
+      for (const fn of unlisteners) fn();
+    };
+  }, [qc]);
+
+  const refreshTopics = () => {
+    void qc.invalidateQueries({ queryKey: ["topics"] });
+    // A mounted TopicDetailList owns its own query — a seed/tag/threshold edit
+    // changes its membership and stats, and only this key carries them.
+    void qc.invalidateQueries({ queryKey: ["topic-articles"] });
+    void qc.invalidateQueries({ queryKey: ["article-topics"] });
+    actions.refreshAfterBulk();
+  };
+
+  const deleteTopicWithUndo = (topic: Topic) => {
+    // Merge the deleted lane back into whatever the list holds *now*: another
+    // lane may have been renamed or dragged while the undo window ran, and
+    // restoring the pre-delete snapshot would overwrite that with stale rows.
+    const restore = () => {
+      qc.setQueryData<Topic[]>(["topics"], (list) => {
+        if (!list || list.some((x) => x.id === topic.id)) return list;
+        return [...list, topic].sort((a, b) => a.position - b.position);
+      });
+    };
+    withUndo({
+      text: t("topics.deletedToast", { name: topic.name }),
+      apply: () => {
+        qc.setQueryData<Topic[]>(["topics"], (list) =>
+          list ? list.filter((x) => x.id !== topic.id) : list,
+        );
+        if (query.kind === "topic" && query.value === topic.id) {
+          select({ kind: "all" }, t("smart.all"));
+        }
+      },
+      commit: () => {
+        api
+          .deleteTopic(topic.id)
+          .then(refreshTopics)
+          .catch((e) => {
+            restore();
+            reportError(e);
+          });
+      },
+      revert: restore,
+    });
+  };
+
+  const toggleTopicPinned = (topic: Topic) => {
+    api
+      .updateTopic(topic.id, {
+        name: topic.name,
+        description: topic.description,
+        color: topic.color,
+        seedTags: topic.seedTags,
+        mutedTags: topic.mutedTags,
+        threshold: topic.threshold,
+        pinned: !topic.pinned,
+      })
+      .then(refreshTopics)
+      .catch((e) => reportError(e));
+  };
+
+  const reorderTopics = (sourceId: number, targetId: number) => {
+    const list = topicsQuery.data ?? [];
+    const from = list.findIndex((x) => x.id === sourceId);
+    const to = list.findIndex((x) => x.id === targetId);
+    if (from < 0 || to < 0 || from === to) return;
+    const next = [...list];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    qc.setQueryData(["topics"], next);
+    api.reorderTopics(next.map((x) => x.id)).catch((e) => {
+      qc.setQueryData(["topics"], list);
+      reportError(e);
+    });
+  };
+
+  const topicMenu = (topic: Topic): MenuEntry[] => [
+    { label: t("topics.healthBtn"), onClick: () => setTopicHealth(topic) },
+    { label: t("topics.editBtn"), onClick: () => setTopicEditor({ topic }) },
+    {
+      label: topic.pinned ? t("topics.unpinBriefing") : t("topics.pinBriefing"),
+      onClick: () => toggleTopicPinned(topic),
+    },
+    {
+      label: t("topics.markAllRead"),
+      onClick: () =>
+        guard(
+          api.markAllRead({ kind: "topic", value: topic.id }),
+          t("sidebar.toastMarkedAllRead"),
+        ),
+    },
+    {
+      label: t("topics.deleteTopic"),
+      danger: true,
+      onClick: () => deleteTopicWithUndo(topic),
+    },
+  ];
+
+  const topicRow = (topic: Topic) => (
+    <div
+      key={topic.id}
+      className={`sb-item topic-row ${
+        isActive({ kind: "topic", value: topic.id }) ? "active" : ""
+      } ${topicDragId === topic.id ? "dragging" : ""}`}
+      role="button"
+      tabIndex={0}
+      aria-current={isActive({ kind: "topic", value: topic.id }) || undefined}
+      draggable
+      onDragStart={() => setTopicDragId(topic.id)}
+      onDragEnd={() => setTopicDragId(null)}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={() => {
+        if (topicDragId != null) reorderTopics(topicDragId, topic.id);
+        setTopicDragId(null);
+      }}
+      onClick={() => select({ kind: "topic", value: topic.id }, topic.name)}
+      onKeyDown={onActivate(() => select({ kind: "topic", value: topic.id }, topic.name))}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setMenu({ x: e.clientX, y: e.clientY, kind: "topic", topic });
+      }}
+      title={topic.name}
+    >
+      <span
+        className="topic-dot"
+        style={{ background: tagColor(topic.color) }}
+        aria-hidden
+      />
+      <span className="sb-label">{topic.name}</span>
+      {showCounts && topic.unreadCount > 0 && (
+        <span className="sb-count">{topic.unreadCount}</span>
+      )}
+    </div>
+  );
+
   // ── feed row ──
   const feedRow = (f: Feed) => (
     <div
@@ -632,6 +814,31 @@ export default function Sidebar({
           active={aiChatOpen}
           onClick={() => setAiChatOpen(!aiChatOpen)}
         />
+
+        <div className="sb-section-title">
+          <span>{t("topics.sectionTitle")}</span>
+          <span className="sb-section-actions">
+            <button
+              onClick={() => setTopicEditor({})}
+              title={t("topics.createNew")}
+              aria-label={t("topics.createNew")}
+            >
+              <Icon name="tag" size={12} />
+            </button>
+          </span>
+        </div>
+        {topicsQuery.data && topicsQuery.data.length > 0 ? (
+          topicsQuery.data.map(topicRow)
+        ) : (
+          <button
+            type="button"
+            className="sb-topic-empty"
+            title={t("topics.emptyCollectHint")}
+            onClick={() => setTopicEditor({})}
+          >
+            + {t("topics.emptyHint")}
+          </button>
+        )}
 
         <div className="sb-section-title">
           <span>{t("sidebar.feeds")}</span>
@@ -914,9 +1121,26 @@ export default function Sidebar({
               ? feedMenu(menu.feed)
               : menu.kind === "folder"
                 ? folderMenu(menu.folder)
-                : tagMenu(menu.tag)
+                : menu.kind === "topic"
+                  ? topicMenu(menu.topic)
+                  : tagMenu(menu.tag)
           }
           onClose={() => setMenu(null)}
+        />
+      )}
+      {topicEditor && (
+        <TopicEditorDialog
+          topic={topicEditor.topic ?? null}
+          initialSeedTag={topicEditor.seedTag}
+          onSaved={() => refreshTopics()}
+          onClose={() => setTopicEditor(null)}
+        />
+      )}
+      {topicHealth && (
+        <TopicHealthDialog
+          topicId={topicHealth.id}
+          topicName={topicHealth.name}
+          onClose={() => setTopicHealth(null)}
         />
       )}
       {prompt && (

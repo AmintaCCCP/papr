@@ -22,6 +22,7 @@ use crate::sanitize;
 use crate::scheduler;
 use crate::state::AppState;
 use crate::translate;
+use papr_core::topics;
 use papr_core::triage;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -307,21 +308,28 @@ async fn add_x_feed(
     }
     let dedup = db::setting_flag(&tx, "dedup_enabled", false);
     let rules = db::active_rules(&tx).unwrap_or_default();
+    let mut landed = Vec::new();
     for tweet in &page.tweets {
         let article = parsers::x::tweet_to_article(tweet);
         let Some(effects) = db::article_precheck(&tx, feed_id, &article, dedup, &rules)? else {
             continue;
         };
-        if effects.rewrites.is_empty() {
-            db::insert_article_row(&tx, feed_id, &article, effects.read, effects.starred)?;
+        let new_id = if effects.rewrites.is_empty() {
+            db::insert_article_row(&tx, feed_id, &article, effects.read, effects.starred)?
         } else {
             let mut rewritten = article.clone();
             db::apply_rewrites(&mut rewritten, &effects.rewrites);
-            db::insert_article_row(&tx, feed_id, &rewritten, effects.read, effects.starred)?;
-        }
+            db::insert_article_row(&tx, feed_id, &rewritten, effects.read, effects.starred)?
+        };
+        landed.extend(new_id);
     }
     parser_state.save(&tx);
     tx.commit()?;
+    // Zero-LLM topic attribution for the rows that just landed, as ingest
+    // does. Best effort: a matching failure must never fail the import.
+    for article_id in &landed {
+        let _ = topics::match_single_article_all_topics(&conn, *article_id);
+    }
     // Count actual unread rows rather than tallying insertions — a filter
     // rule may pre-mark fetched tweets read, and the returned `unread_count`
     // must agree with the sidebar's `list_feeds` count (same reasoning as
@@ -1279,6 +1287,7 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
         db::edit_feed_url(&tx, id, &feed_url, source_type, &title)?;
         let dedup = db::setting_flag(&tx, "dedup_enabled", false);
         let rules = db::active_rules(&tx).unwrap_or_default();
+        let mut landed = Vec::new();
         for article in &parsed.articles {
             if let Some(effects) = db::article_precheck(&tx, id, article, dedup, &rules)? {
                 // Rewrites land on a clone; the borrow checker is happier with
@@ -1291,7 +1300,13 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
                     db::apply_rewrites(&mut rewritten, &effects.rewrites);
                     &rewritten
                 };
-                db::insert_article_row(&tx, id, stored, effects.read, effects.starred)?;
+                landed.extend(db::insert_article_row(
+                    &tx,
+                    id,
+                    stored,
+                    effects.read,
+                    effects.starred,
+                )?);
             }
         }
         // The document was fetched here, so record it — otherwise the feed
@@ -1318,6 +1333,11 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
             favicon.as_deref(),
         )?;
         tx.commit()?;
+        // Zero-LLM topic attribution for the rows that just landed, as ingest
+        // does. Best effort: a matching failure must never fail the import.
+        for article_id in &landed {
+            let _ = topics::match_single_article_all_topics(&conn, *article_id);
+        }
     }
 
     let conn = state.read().await;
@@ -1975,18 +1995,41 @@ pub async fn set_setting(
     key: String,
     value: String,
 ) -> AppResult<()> {
-    let conn = state.db.lock().await;
+    let embedding_changed = matches!(
+        key.as_str(),
+        crate::embeddings::SETTING_ENGINE
+            | crate::embeddings::SETTING_OLLAMA_MODEL
+            | crate::embeddings::SETTING_OLLAMA_URL
+            | crate::embeddings::SETTING_SCOPE_DAYS
+    );
     if key == "triage_high_threshold" || key == "triage_low_threshold" {
         // Write and re-score in one transaction: if the recompute fails, the
         // setting must roll back too, or later batches would read a new
         // threshold that the existing rows never saw.
+        let conn = state.db.lock().await;
         let tx = conn.unchecked_transaction()?;
         db::set_setting(&tx, &key, &value)?;
         triage::recompute_unread_triage_scores(&tx)?;
         tx.commit()?;
+        drop(conn);
         let _ = app.emit("triage-updated", ());
     } else {
-        db::set_setting(&conn, &key, &value)?;
+        {
+            let conn = state.db.lock().await;
+            db::set_setting(&conn, &key, &value)?;
+        }
+        if embedding_changed {
+            // The saved config may now name a different embedding model.
+            // Recompute drifted topic centroids with it and rematch in this
+            // call, so vector recall does not silently disappear until the
+            // user edits each topic. The setting is already committed, so a
+            // refresh failure is logged (and retried by the scheduler / next
+            // edit) instead of failing the save or skipping the notification.
+            if let Err(e) = refresh_stale_topic_centroids(state.inner()).await {
+                log::warn!("topic centroid refresh after embedding setting change failed: {e}");
+            }
+            emit_topics_changed(&app);
+        }
     }
     Ok(())
 }
@@ -2121,14 +2164,13 @@ pub async fn search_articles_hybrid(
         search::HYBRID_VECTOR_MIN_SIMILARITY
     };
     let vector_ranks = match query_vec {
-        Some(query_vec) => {
-            let all_vecs = db::load_all_embeddings_for_model(&tx, &settings.model_id())?;
-            if all_vecs.is_empty() {
-                Vec::new()
-            } else {
-                search::vector_ranks_for_query(&query_vec, &all_vecs, limit * 2, min_similarity)
-            }
-        }
+        Some(query_vec) => search::vector_ranks_from_index(
+            &tx,
+            &settings.model_id(),
+            &query_vec,
+            limit * 2,
+            min_similarity,
+        )?,
         None => Vec::new(),
     };
     let exact = if want_lexical {
@@ -2194,6 +2236,17 @@ pub async fn embedding_download_model(
             {
                 let status = state.embeddings.status(&settings, indexed, total);
                 let _ = app.emit("embedding:index-progress", status);
+            }
+            drop(conn);
+            // Startup healing can only run once, and it fails (leaving the
+            // centroids stale) while the built-in model is still missing. A
+            // successful download is the moment to retry it.
+            if result.is_ok() {
+                match refresh_stale_topic_centroids(state.inner()).await {
+                    Ok((applied, _)) if applied > 0 => emit_topics_changed(&app),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("topic centroid refresh after model download failed: {e}"),
+                }
             }
         }
     });
@@ -3357,6 +3410,10 @@ pub enum AiContextRef {
         query: ArticleQuery,
         label: String,
     },
+    Topic {
+        topic_id: i64,
+        name: String,
+    },
     Briefing {
         briefing_id: i64,
         title: String,
@@ -3709,6 +3766,19 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
             }
             AiContextRef::View { query, label } => {
                 out.push_str(&format!("\n### Current Timeline View: \"{}\"\n", label));
+                if let ArticleQuery::Topic(id) = query {
+                    // The topic's match cache is the timeline — list its top
+                    // recent matches rather than the whole library.
+                    if let Ok(rows) = db::topic_summary_rows(conn, *id, 14, 10) {
+                        for (aid, title, day, snippet, _) in rows {
+                            out.push_str(&format!(
+                                "- [id={}] ({}) {}: {}\n",
+                                aid, day, title, truncate(&snippet, 120)
+                            ));
+                        }
+                    }
+                    continue;
+                }
                 if matches!(query, ArticleQuery::AiDedup) {
                     // AI-merged digests live in hidden virtual feeds, so the
                     // recent-articles tool (which lists real feeds) would miss
@@ -3735,9 +3805,9 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     ArticleQuery::Unread => (None, None, None, true, false, false),
                     ArticleQuery::Starred => (None, None, None, false, true, false),
                     ArticleQuery::ReadLater => (None, None, None, false, false, true),
-                    ArticleQuery::All | ArticleQuery::AiDedup => {
-                        (None, None, None, false, false, false)
-                    }
+                    ArticleQuery::All
+                    | ArticleQuery::AiDedup
+                    | ArticleQuery::Topic(_) => (None, None, None, false, false, false),
                 };
                 if let Ok(hits) = db::tool_list_recent_articles(
                     conn, fid, foid, tid, unread, starred, read_later, None, 10,
@@ -3749,6 +3819,20 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                             h.feed_title,
                             h.title,
                             truncate(&h.snippet, 120)
+                        ));
+                    }
+                }
+            }
+            AiContextRef::Topic { topic_id, name } => {
+                out.push_str(&format!("\n### Attached Topic Swimlane: \"{}\" (topic_id={})\n", name, topic_id));
+                if let Ok(rows) = db::topic_summary_rows(conn, *topic_id, 14, 10) {
+                    for (aid, title, day, snippet, _) in rows {
+                        out.push_str(&format!(
+                            "- [id={}] ({}) {}: {}\n",
+                            aid,
+                            day,
+                            title,
+                            truncate(&snippet, 120)
                         ));
                     }
                 }
@@ -4514,6 +4598,7 @@ pub async fn ai_dedup_articles(
             ArticleQuery::Feed(id) => ("feed", Some(*id)),
             ArticleQuery::Folder(id) => ("folder", Some(*id)),
             ArticleQuery::Tag(id) => ("tag", Some(*id)),
+            ArticleQuery::Topic(id) => ("topic", Some(*id)),
             // Refused above; unreachable.
             ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup => {
                 ("starred", None)
@@ -5403,6 +5488,543 @@ pub async fn refresh_tray(app: AppHandle) -> AppResult<()> {
 #[tauri::command]
 pub async fn take_pending_deep_link(state: State<'_, AppState>) -> AppResult<Option<String>> {
     Ok(state.take_pending_deep_link())
+}
+
+// ─────────────────────────── topic swimlanes (PR-04) ───────────────────────────
+
+pub(crate) fn emit_topics_changed(app: &AppHandle) {
+    let _ = app.emit("topics-updated", ());
+    let _ = app.emit("triage-updated", "manual");
+}
+
+/// Recompute every topic centroid whose cached model/dim no longer matches the
+/// current embedding settings, then rematch those topics immediately.
+///
+/// The embedding calls run outside the DB lock (inference can be slow); only
+/// the final persist + rematch takes the write lock. A topic whose embedding
+/// still cannot be produced (engine ready but model missing) is logged and
+/// left stale so a later pass can retry it — never silently dropped.
+///
+/// Returns `(centroids applied, matches rebuilt)`.
+pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult<(usize, usize)> {
+    let (settings, stale) = {
+        let conn = state.read().await;
+        let settings = EmbeddingSettings::from_conn(&conn);
+        if settings.engine == "disabled" {
+            drop(conn);
+            // Vector recall is off for good: drop the cached centroids so no
+            // later rematch can resurrect vector-only members, then rebuild
+            // every topic from tags/titles only. Skip the whole pass when no
+            // centroid survives (a previous run already cleaned up).
+            let conn = state.db.lock().await;
+            let topics = db::list_topics(&conn)?;
+            let with_centroid: Vec<i64> = topics
+                .iter()
+                .filter_map(|topic| {
+                    db::topic_centroid(&conn, topic.id)
+                        .ok()
+                        .flatten()
+                        .map(|_| topic.id)
+                })
+                .collect();
+            if with_centroid.is_empty() {
+                return Ok((0, 0));
+            }
+            let tx = conn.unchecked_transaction()?;
+            for id in &with_centroid {
+                db::set_topic_centroid(&tx, *id, None, None, None)?;
+            }
+            let rebuilt = topics::rematch_all(&tx)?;
+            triage::recompute_unread_triage_scores(&tx)?;
+            tx.commit()?;
+            return Ok((with_centroid.len(), rebuilt));
+        }
+        let model = settings.model_id();
+        let stale = topics::stale_centroid_topics(&conn, &model)?;
+        (settings, stale)
+    };
+    if stale.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut items = Vec::with_capacity(stale.len());
+    let mut unusable: Vec<i64> = Vec::new();
+    for topic in &stale {
+        match topics::compute_centroid(
+            &state.embeddings,
+            &settings,
+            &topic.name,
+            &topic.description,
+            &topic.seed_tags,
+        )
+        .await
+        {
+            Some((blob, model, dim)) => items.push(topics::RecomputedCentroid {
+                topic_id: topic.id,
+                blob,
+                model,
+                dim,
+                embed_text: topics::build_topic_embed_text(
+                    &topic.name,
+                    &topic.description,
+                    &topic.seed_tags,
+                ),
+            }),
+            None => {
+                log::warn!(
+                    "topic {} centroid not refreshed: embedding engine unavailable for {}",
+                    topic.id,
+                    settings.model_id()
+                );
+                unusable.push(topic.id);
+            }
+        }
+    }
+    if items.is_empty() && unusable.is_empty() {
+        return Ok((0, 0));
+    }
+    let conn = state.db.lock().await;
+    // The user may have switched engines while inference ran; a result for a
+    // model that is no longer live must not overwrite the newer centroid.
+    let current = EmbeddingSettings::from_conn(&conn);
+    let current_model = (current.engine != "disabled").then(|| current.model_id());
+    items.retain(|item| current_model.as_deref() == Some(item.model.as_str()));
+    // One transaction for centroids, matches and scores: a failure halfway
+    // through must not leave a centroid the drift check trusts next to stale
+    // matches and an unrevised score. Inference already finished above, so
+    // nothing here waits on the engine.
+    let tx = conn.unchecked_transaction()?;
+    let (mut applied, mut rebuilt) =
+        topics::apply_recomputed_centroids(&tx, &items, topics::REMATCH_WINDOW_DAYS)?;
+    // A model that is not downloaded (or an engine that cannot embed) still has
+    // to retire the previous model's centroid and rebuild tag/title matches, so
+    // stale memberships do not keep their triage bonus after the switch.
+    let (cleared, rematched) =
+        topics::drop_unusable_centroids_and_rematch(&tx, &unusable, current_model.as_deref())?;
+    applied += cleared;
+    rebuilt += rematched;
+    triage::recompute_unread_triage_scores(&tx)?;
+    tx.commit()?;
+    drop(conn);
+    log::info!(
+        "recomputed {applied} topic centroid(s) for {} after model drift; {rebuilt} matches rebuilt",
+        current_model.as_deref().unwrap_or(""),
+    );
+    Ok((applied, rebuilt))
+}
+
+/// Embed the topic definition into its centroid vector. Runs outside any DB
+/// lock (inference can be slow); `None` when the engine is off or fails.
+async fn compute_centroid_for(
+    state: &AppState,
+    topic: &topics::NormalizedTopic,
+) -> Option<(Vec<u8>, String, i64)> {
+    let settings = {
+        let conn = state.read().await;
+        EmbeddingSettings::from_conn(&conn)
+    };
+    if settings.engine == "disabled" {
+        return None;
+    }
+    topics::compute_centroid(
+        &state.embeddings,
+        &settings,
+        &topic.name,
+        &topic.description,
+        &topic.seed_tags,
+    )
+    .await
+}
+
+fn topic_write<'a>(topic: &'a topics::NormalizedTopic) -> db::TopicWrite<'a> {
+    db::TopicWrite {
+        name: &topic.name,
+        description: &topic.description,
+        color: &topic.color,
+        seed_tags: &topic.seed_tags,
+        muted_tags: &topic.muted_tags,
+        threshold: topic.threshold,
+        pinned: topic.pinned,
+    }
+}
+
+#[tauri::command]
+pub async fn list_topics(state: State<'_, AppState>) -> AppResult<Vec<Topic>> {
+    let conn = state.read().await;
+    db::list_topics(&conn)
+}
+
+#[tauri::command]
+pub async fn list_topic_overviews(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<TopicOverview>> {
+    let conn = state.read().await;
+    db::list_topic_overviews(&conn)
+}
+
+#[tauri::command]
+pub async fn create_topic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: TopicInput,
+) -> AppResult<Topic> {
+    let normalized = topics::normalize_input(&input)?;
+    let centroid = compute_centroid_for(state.inner(), &normalized).await;
+    let topic = {
+        let conn = state.db.lock().await;
+        // One transaction: a failure in the rematch or the triage rescore must
+        // roll the topic back too, or the command reports an error for a topic
+        // that already exists (a retry would create a duplicate).
+        let tx = conn.unchecked_transaction()?;
+        let id = db::create_topic(&tx, &topic_write(&normalized))?;
+        // Inference ran before the lock: only a vector for the engine that is
+        // live now may be stored. A switch mid-flight leaves the topic with no
+        // centroid, which the drift refresh rebuilds for the new model.
+        let live_model = {
+            let settings = EmbeddingSettings::from_conn(&tx);
+            (settings.engine != "disabled").then(|| settings.model_id())
+        };
+        if let Some((blob, model, dim)) = centroid.as_ref() {
+            if live_model.as_deref() == Some(model.as_str()) {
+                db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
+            }
+        }
+        topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS)?;
+        triage::recompute_unread_triage_scores(&tx)?;
+        let topic = db::get_topic(&tx, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
+        tx.commit()?;
+        topic
+    };
+    emit_topics_changed(&app);
+    Ok(topic)
+}
+
+#[tauri::command]
+pub async fn update_topic(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+    input: TopicInput,
+) -> AppResult<Topic> {
+    let normalized = topics::normalize_input(&input)?;
+    let centroid = compute_centroid_for(state.inner(), &normalized).await;
+    let topic = {
+        let conn = state.db.lock().await;
+        let before =
+            db::get_topic(&conn, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
+        let old_text = topics::build_topic_embed_text(
+            &before.name,
+            &before.description,
+            &before.seed_tags,
+        );
+        let new_text = topics::build_topic_embed_text(
+            &normalized.name,
+            &normalized.description,
+            &normalized.seed_tags,
+        );
+        let tx = conn.unchecked_transaction()?;
+        db::update_topic(&tx, id, &topic_write(&normalized))?;
+        // A ready engine refreshes the centroid; a disabled engine clears it so
+        // a stale vector from another model is never scored. An enabled engine
+        // that failed transiently keeps the previous centroid — but only while
+        // it still describes the same text; a changed name/description/seeds
+        // make it meaningless, so it is dropped for a later refresh to rebuild.
+        //
+        // Inference ran before the lock: if the engine switched mid-flight the
+        // vector belongs to a model that is no longer live, so discard it rather
+        // than overwriting a centroid the new engine already has.
+        let settings = EmbeddingSettings::from_conn(&tx);
+        let live_model = (settings.engine != "disabled").then(|| settings.model_id());
+        let accepted = match centroid.as_ref() {
+            Some((_, model, _)) => live_model.as_deref() == Some(model.as_str()),
+            None => false,
+        };
+        if let (true, Some((blob, model, dim))) = (accepted, centroid.as_ref()) {
+            db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
+        } else if settings.engine == "disabled" || old_text != new_text {
+            db::set_topic_centroid(&tx, id, None, None, None)?;
+        }
+        topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS)?;
+        triage::recompute_unread_triage_scores(&tx)?;
+        let topic = db::get_topic(&tx, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
+        tx.commit()?;
+        topic
+    };
+    emit_topics_changed(&app);
+    Ok(topic)
+}
+
+#[tauri::command]
+pub async fn delete_topic(app: AppHandle, state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    {
+        let conn = state.db.lock().await;
+        let tx = conn.unchecked_transaction()?;
+        db::delete_topic(&tx, id)?;
+        triage::recompute_unread_triage_scores(&tx)?;
+        tx.commit()?;
+    }
+    emit_topics_changed(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn reorder_topics(state: State<'_, AppState>, ids: Vec<i64>) -> AppResult<()> {
+    let conn = state.db.lock().await;
+    db::reorder_topics(&conn, &ids)
+}
+
+#[tauri::command]
+pub async fn topic_rematch_all(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
+    // A model switch invalidates every cached centroid; heal that first so the
+    // rematch below runs with vectors from the current engine.
+    // Committed on its own, before the rematch below: it stays saved even if
+    // that rematch fails, so its change must still be announced.
+    let (refreshed, _) = refresh_stale_topic_centroids(state.inner()).await?;
+    let outcome = {
+        let conn = state.db.lock().await;
+        // One transaction: a topic failing half-way must not leave the others
+        // rebuilt and the triage scores stale while the command reports an
+        // error and the "topics changed" event is never emitted.
+        (|| -> AppResult<usize> {
+            let tx = conn.unchecked_transaction()?;
+            let count = topics::rematch_all(&tx)?;
+            triage::recompute_unread_triage_scores(&tx)?;
+            tx.commit()?;
+            Ok(count)
+        })()
+    };
+    let count = match outcome {
+        Ok(count) => count,
+        Err(e) => {
+            if refreshed > 0 {
+                emit_topics_changed(&app);
+            }
+            return Err(e);
+        }
+    };
+    emit_topics_changed(&app);
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn topic_preview_matches(
+    state: State<'_, AppState>,
+    input: TopicInput,
+) -> AppResult<TopicPreviewResult> {
+    let normalized = topics::normalize_input(&input)?;
+    let centroid = compute_centroid_for(state.inner(), &normalized).await;
+    let centroid = centroid.and_then(|(blob, model, dim)| {
+        crate::embeddings::decode_f32_le(&blob).map(|vec| (vec, model, dim))
+    });
+    let conn = state.read().await;
+    // Inference ran before the read lock: if the engine switched meanwhile the
+    // vector belongs to the old model, and previewing with it would mix models
+    // (the saving path never would). Drop it and preview tag/title only.
+    let active = topics::active_embedding_model(&conn);
+    let centroid =
+        centroid.filter(|(_, model, _)| active.as_deref() == Some(model.as_str()));
+    topics::preview_matches(
+        &conn,
+        &normalized,
+        centroid
+            .as_ref()
+            .map(|(vec, model, dim)| (vec.as_slice(), model.as_str(), *dim)),
+    )
+}
+
+#[tauri::command]
+pub async fn topic_suggest_tags(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    selected_tags: Option<Vec<String>>,
+    limit: Option<usize>,
+) -> AppResult<Vec<TagSuggestion>> {
+    // The editor sends norms, but re-normalize so the co-occurrence join can
+    // never miss on case or a stray `#`.
+    let selected = selected_tags
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|raw| triage::normalize_tag(raw).map(|(norm, _)| norm))
+        .collect::<Vec<_>>();
+    let conn = state.read().await;
+    db::suggest_tags(&conn, query.as_deref(), &selected, limit.unwrap_or(40))
+}
+
+#[tauri::command]
+pub async fn topic_get_health(
+    state: State<'_, AppState>,
+    topic_id: i64,
+    window_days: Option<i64>,
+) -> AppResult<TopicHealthReport> {
+    let conn = state.read().await;
+    topics::compute_health(
+        &conn,
+        topic_id,
+        window_days.unwrap_or(topics::HEALTH_WINDOW_DAYS),
+    )
+}
+
+#[tauri::command]
+pub async fn topic_toggle_tag_rule(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    topic_id: i64,
+    tag: String,
+    action: String,
+) -> AppResult<TopicHealthReport> {
+    // Read the base definition and the centroid it currently carries. Nothing
+    // is written yet: a failed later step must not leave a committed tag rule
+    // with stale matches and scores behind.
+    let (before, before_centroid) = {
+        let conn = state.db.lock().await;
+        let before = db::get_topic(&conn, topic_id)?
+            .ok_or_else(|| AppError::code("topicNotFound"))?;
+        (before, db::topic_centroid(&conn, topic_id)?)
+    };
+    let old_text =
+        topics::build_topic_embed_text(&before.name, &before.description, &before.seed_tags);
+    let planned = topics::planned_tag_rule(&before, &tag, &action)?;
+    // Seed edits change the centroid text, too: inference runs outside the lock.
+    let new_text =
+        topics::build_topic_embed_text(&planned.name, &planned.description, &planned.seed_tags);
+    let computed = compute_centroid_for(state.inner(), &planned).await;
+    {
+        let conn = state.db.lock().await;
+        // Inference ran outside the lock: re-read the definition and apply the
+        // rule to *that* row, so a concurrent non-embedding edit is not
+        // reverted. The lists are identical when nothing changed meanwhile.
+        let current = db::get_topic(&conn, topic_id)?
+            .ok_or_else(|| AppError::code("topicNotFound"))?;
+        let live = topics::planned_tag_rule(&current, &tag, &action)?;
+        let live_text =
+            topics::build_topic_embed_text(&live.name, &live.description, &live.seed_tags);
+        let settings = EmbeddingSettings::from_conn(&conn);
+        let live_model = (settings.engine != "disabled").then(|| settings.model_id());
+        // Only a vector for the live model and the definition being saved now
+        // may be written.
+        let accepted = match &computed {
+            Some((_, model, _)) => {
+                live_model.as_deref() == Some(model.as_str()) && live_text == new_text
+            }
+            None => false,
+        };
+        if computed.is_some() && !accepted {
+            log::info!(
+                "discarding topic {topic_id} centroid: definition or embedding model changed during inference"
+            );
+        }
+        // One transaction: rule, centroid, final matches and triage scores
+        // commit together, and nothing is observable until it does.
+        let tx = conn.unchecked_transaction()?;
+        topics::write_tag_rule(&tx, topic_id, &live)?;
+        if let (true, Some((blob, model, dim))) = (accepted, &computed) {
+            db::set_topic_centroid(&tx, topic_id, Some(blob), Some(model), Some(*dim))?;
+        } else {
+            // Seed edits feed the centroid text: without a fresh vector the old
+            // one no longer describes the live definition. A mute-only change
+            // keeps it. Only the centroid this call started from may be
+            // cleared — a concurrent refresh may already have saved one for the
+            // live model, and that one must survive.
+            let replaced = db::topic_centroid(&tx, topic_id)? != before_centroid;
+            if !replaced && (settings.engine == "disabled" || old_text != new_text) {
+                db::set_topic_centroid(&tx, topic_id, None, None, None)?;
+            }
+        }
+        topics::rematch_topic(&tx, topic_id, topics::REMATCH_WINDOW_DAYS)?;
+        // Tag rules change pinned membership even when no centroid could be
+        // recomputed, so the triage bonus is rebuilt in every path.
+        triage::recompute_unread_triage_scores(&tx)?;
+        tx.commit()?;
+    }
+    // Emitted before the health read: the rule is saved whatever happens next.
+    emit_topics_changed(&app);
+    let conn = state.read().await;
+    let report =
+        topics::compute_health(&conn, topic_id, topics::HEALTH_WINDOW_DAYS);
+    // Distinct from a rule failure: by now the rule is saved and announced.
+    report.map_err(|e| AppError::other(format!("tag rule saved, but its health report failed: {e}")))
+}
+
+#[tauri::command]
+pub async fn topic_list_timeline(
+    state: State<'_, AppState>,
+    topic_id: i64,
+    days: i64,
+) -> AppResult<Vec<TopicTimelineDay>> {
+    let conn = state.read().await;
+    topics::timeline(&conn, topic_id, days)
+}
+
+#[tauri::command]
+pub async fn topic_list_articles(
+    state: State<'_, AppState>,
+    topic_id: i64,
+    evidence_filter: Option<String>,
+    briefing_filter: Option<String>,
+    sort_by: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> AppResult<TopicArticlePage> {
+    let conn = state.read().await;
+    topics::list_articles(
+        &conn,
+        topic_id,
+        evidence_filter.as_deref().unwrap_or("all"),
+        briefing_filter.as_deref().unwrap_or("all"),
+        sort_by.as_deref().unwrap_or("score"),
+        limit.unwrap_or(60),
+        offset.unwrap_or(0),
+    )
+}
+
+#[tauri::command]
+pub async fn topic_list_for_article(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<Vec<TopicMatch>> {
+    let conn = state.read().await;
+    db::topics_for_article(&conn, article_id)
+}
+
+#[tauri::command]
+pub async fn topic_pin_milestone(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    topic_id: i64,
+    article_id: i64,
+    note: String,
+) -> AppResult<TopicMilestone> {
+    let note: String = note.trim().chars().take(100).collect();
+    let milestone = {
+        let conn = state.db.lock().await;
+        db::upsert_topic_milestone(&conn, topic_id, article_id, &note)?
+    };
+    let _ = app.emit("topics-updated", ());
+    Ok(milestone)
+}
+
+#[tauri::command]
+pub async fn topic_unpin_milestone(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    topic_id: i64,
+    article_id: i64,
+) -> AppResult<()> {
+    {
+        let conn = state.db.lock().await;
+        db::delete_topic_milestone(&conn, topic_id, article_id)?;
+    }
+    let _ = app.emit("topics-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn topic_build_timeline_prompt(
+    state: State<'_, AppState>,
+    topic_id: i64,
+    days: i64,
+) -> AppResult<String> {
+    let conn = state.read().await;
+    topics::build_timeline_summary_prompt(&conn, topic_id, days)
 }
 
 // ─────────────────────────── tags ───────────────────────────

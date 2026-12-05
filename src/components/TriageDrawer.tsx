@@ -175,6 +175,10 @@ export default function TriageDrawer({
               run: () => {
                 window.dispatchEvent(
                   new CustomEvent("papr:create-topic-from-tag", {
+                    // Sidebar claims this event with preventDefault(); without
+                    // `cancelable` that call is a no-op and App's tag fallback
+                    // would also fire.
+                    cancelable: true,
                     detail: { tag: top, articleId: article.id },
                   }),
                 );
@@ -204,7 +208,9 @@ export default function TriageDrawer({
           aria-expanded={expanded}
         >
           <span aria-hidden="true">{expanded ? "▾" : "▸"}</span>
-          {t("triage.drawerTitle", { count: lowCount })}
+          <span className="triage-drawer-title">
+            {t("triage.drawerTitle", { count: lowCount })}
+          </span>
           <span className="triage-drawer-subtitle">{t("triage.drawerSubtitle")}</span>
         </button>
         <span className="triage-drawer-actions">

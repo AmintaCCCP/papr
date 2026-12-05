@@ -112,7 +112,12 @@ export function scrollCompensation(
  *  actually intersect what the user sees, never a fixed first page the
  *  paging anchor has moved away from. */
 export function loadedListRows(qc: QueryClient): ArticleSummary[] {
-  const { query, unreadOnly, sortOldest, listAnchor, triageFilter } = useUi.getState();
+  const { query, unreadOnly, sortOldest, listAnchor, triageFilter, topicDetailItems } =
+    useUi.getState();
+  // In topic detail mode TopicDetailList owns the visible rows (its own query,
+  // filters and sort); the generic list behind it is display:none. Score what
+  // the user can see, not the hidden cache slice.
+  if (query.kind === "topic" && topicDetailItems) return topicDetailItems;
   const inf = qc.getQueryData([
     "articles",
     query,
@@ -125,8 +130,14 @@ export function loadedListRows(qc: QueryClient): ArticleSummary[] {
 }
 
 export function readCurrentItems(qc: QueryClient): ArticleSummary[] {
-  const { query, unreadOnly, sortOldest, importanceOrder, triageFilter } =
+  const { query, unreadOnly, sortOldest, importanceOrder, triageFilter, topicDetailItems } =
     useUi.getState();
+  // The topic detail list owns its own query and sort, so the hidden generic
+  // list's cache is not what the user sees; TopicDetailList mirrors its rows
+  // here instead (see store.topicDetailItems). Returned before the importance
+  // reorder on purpose: that reorder is applied to the generic list's render,
+  // which is display:none here, so walking it would leave J/K off-screen.
+  if (query.kind === "topic" && topicDetailItems) return topicDetailItems;
   const items = loadedListRows(qc);
   // J/K must follow what the user sees: when the importance ordering is
   // active for this list, navigation walks the reordered window too.

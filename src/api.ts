@@ -47,7 +47,19 @@ import type {
   TriageCounts,
   TriageFilter,
   InterestSignal,
+  TagSuggestion,
   TriageProgressEvent,
+  Topic,
+  TopicHealthReport,
+  TopicInput,
+  TopicMatch,
+  TopicMilestone,
+  TopicPreviewResult,
+  TopicTimelineDay,
+  TopicArticlePage,
+  TopicArticleSort,
+  TopicBriefingFilter,
+  TopicEvidenceFilter,
 } from "./types";
 
 // ── folders ──
@@ -809,3 +821,57 @@ export const webServerStart = (port?: number) =>
   invoke<WebServerStatus>("web_server_start", { port: port ?? null });
 export const webServerStop = () =>
   invoke<WebServerStatus>("web_server_stop");
+
+// ── topics (PR-04) ──
+export const listTopics = () => invoke<Topic[]>("list_topics");
+export const createTopic = (input: TopicInput) =>
+  invoke<Topic>("create_topic", { input });
+export const updateTopic = (id: number, input: TopicInput) =>
+  invoke<Topic>("update_topic", { id, input });
+export const deleteTopic = (id: number) => invoke<void>("delete_topic", { id });
+export const reorderTopics = (ids: number[]) =>
+  invoke<void>("reorder_topics", { ids });
+export const topicRematchAll = () => invoke<number>("topic_rematch_all");
+export const topicPreviewMatches = (input: TopicInput) =>
+  invoke<TopicPreviewResult>("topic_preview_matches", { input });
+export const topicSuggestTags = (
+  query: string | undefined,
+  selectedTags: string[],
+  limit = 40,
+) => invoke<TagSuggestion[]>("topic_suggest_tags", { query, selectedTags, limit });
+export const topicGetHealth = (topicId: number, windowDays = 30) =>
+  invoke<TopicHealthReport>("topic_get_health", { topicId, windowDays });
+export const topicToggleTagRule = (
+  topicId: number,
+  tag: string,
+  action: "promote_seed" | "remove_seed" | "mute" | "unmute",
+) => invoke<TopicHealthReport>("topic_toggle_tag_rule", { topicId, tag, action });
+export const topicListTimeline = (topicId: number, days: number) =>
+  invoke<TopicTimelineDay[]>("topic_list_timeline", { topicId, days });
+export const topicListArticles = (
+  topicId: number,
+  evidenceFilter: TopicEvidenceFilter,
+  briefingFilter: TopicBriefingFilter,
+  sortBy: TopicArticleSort,
+  limit = 60,
+  offset = 0,
+) =>
+  invoke<TopicArticlePage>("topic_list_articles", {
+    topicId,
+    evidenceFilter,
+    briefingFilter,
+    sortBy,
+    limit,
+    offset,
+  });
+export const topicListForArticle = (articleId: number) =>
+  invoke<TopicMatch[]>("topic_list_for_article", { articleId });
+export const topicPinMilestone = (
+  topicId: number,
+  articleId: number,
+  note: string,
+) => invoke<TopicMilestone>("topic_pin_milestone", { topicId, articleId, note });
+export const topicUnpinMilestone = (topicId: number, articleId: number) =>
+  invoke<void>("topic_unpin_milestone", { topicId, articleId });
+export const topicBuildTimelinePrompt = (topicId: number, days: number) =>
+  invoke<string>("topic_build_timeline_prompt", { topicId, days });

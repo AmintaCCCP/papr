@@ -722,11 +722,20 @@ button { font-family: inherit; }
   align-items: baseline;
   gap: 10px;
   white-space: nowrap;
+  /* Let a long feed/topic name ellipsise instead of pushing the actions out
+     of the pane (truncation is handled by .list-title-text). */
+  min-width: 0;
+  /* The topic view adds a segmented List/Timeline control plus two icon
+     buttons here; without wrapping they ran past the pane and were clipped. */
+  flex-wrap: wrap;
+  row-gap: 6px;
 }
 .list-title-meta {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  max-width: 100%;
 }
 .list-title .count {
   font-size: 12px;
@@ -735,45 +744,23 @@ button { font-family: inherit; }
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.list-translate-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 999px;
-  border: 1px solid var(--hair);
-  background: color-mix(in srgb, var(--bg-elev) 88%, transparent);
-}
-.list-translate-btn {
-  background: transparent;
-  border: 0;
-  color: var(--muted);
-  font-size: 10.5px;
-  font-weight: 600;
-  cursor: pointer;
-  padding: 3px 7px;
-  border-radius: 999px;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  transition: background .12s, color .12s;
-}
-.list-translate-btn:hover { color: var(--ink-2); background: var(--hover); }
-.list-translate-btn.on {
-  color: var(--ink);
-  background: var(--hover);
-}
 .list-meta {
   display: flex;
   gap: 4px;
-  margin-top: 10px;
   align-items: center;
+  /* The topic toolbar packs four extra controls in here; without wrapping they
+     ran past the pane edge and were clipped instead of moving to a second row. */
+  flex-wrap: wrap;
+  row-gap: 4px;
 }
 .list-meta-btn {
   background: none;
   border: 0;
   color: var(--muted);
   font-size: 11.5px;
+  /* Pinned so the header keeps two rows whatever the locale's CJK font
+     metrics do to the default line box. */
+  line-height: 16px;
   cursor: pointer;
   padding: 4px 8px;
   border-radius: 5px;
@@ -798,6 +785,18 @@ button { font-family: inherit; }
   transition: background .12s;
 }
 .art:hover { background: var(--hover); }
+/* Topic detail rows are native buttons (keyboard-reachable); strip the UA chrome
+   so they read exactly like the generic list's rows. */
+button.art {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .art.active { background: var(--accent-soft); }
 .art.read .art-title { color: var(--muted); font-weight: 500; }
 .art.read .art-feed { opacity: 0.7; }
@@ -2810,6 +2809,23 @@ button { font-family: inherit; }
 }
 .s-btn.primary.danger:hover { background: var(--danger-solid); filter: brightness(0.94); }
 
+/* Bare icon button — the shell dialogs and list toolbars use it without a
+   scoped parent rule, so it needs a base size instead of falling back to the
+   browser's default button chrome. */
+.icon-btn {
+  width: 26px; height: 26px;
+  background: none; border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
+  transition: background .12s, color .12s;
+}
+.icon-btn:hover { background: var(--hover); color: var(--ink-2); }
+.icon-btn:disabled { opacity: 0.4; cursor: default; }
+
 /* Feed list (in subscriptions section) */
 .s-feed-row {
   display: flex;
@@ -3159,6 +3175,20 @@ button { font-family: inherit; }
 }
 .modal-actions {
   display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px;
+}
+
+/* Title row + scroll region + footer. The topic dialogs used these class
+   names without any rule behind them, so the close button wrapped under the
+   heading and the body had no scroll boundary. */
+.modal-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; margin-bottom: 12px;
+}
+.modal-head h2 { margin: 0; }
+.modal-body { min-height: 0; }
+.modal-foot {
+  display: flex; align-items: center; justify-content: flex-end;
+  gap: 8px; margin-top: 16px;
 }
 
 /* Source-type tabs in the Add-feed dialog (feature F5). A quiet segmented
@@ -4241,9 +4271,12 @@ button { font-family: inherit; }
 .hl-export-menu .ctx-item:disabled,
 .send-to-menu .ctx-item:disabled { opacity: 0.5; cursor: default; }
 
-/* ── AI Dedup: list header button & narrow-pane truncation ── */
-.list-title {
+/* ── List header: title row, then one toolbar row ── */
+.list-head-row {
+  display: flex;
   align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
 .list-title-text {
   min-width: 0;
@@ -4251,42 +4284,31 @@ button { font-family: inherit; }
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.list-title-meta {
-  flex-shrink: 0;
+.list-head-actions {
+  flex: none;
   margin-left: auto;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
-}
-.list-dedup-btn {
-  display: inline-flex;
-  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 4px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--hair);
-  background: var(--panel);
-  color: var(--ink-2);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
-.list-dedup-btn:hover:not(:disabled) {
-  background: var(--hover);
-  color: var(--ink);
-  border-color: var(--hair-strong);
+.list-toolbar {
+  display: flex;
+  align-items: center;
+  /* The header is a two-row contract: title on row one, every control on row
+     two. Wrapping here is what used to push the triage pills onto a third and
+     fourth line in All Articles / Unread. */
+  flex-wrap: nowrap;
+  gap: 4px 6px;
+  margin-top: 7px;
+  min-width: 0;
 }
-.list-dedup-btn.running {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-  border-color: var(--accent);
-}
-.list-dedup-btn:disabled {
-  cursor: default;
-  opacity: 0.85;
-}
+/* Controls keep their intrinsic width: flex-shrinking a segmented control
+   wraps its labels onto a second line, which silently doubles the header
+   height (and did so in Japanese). */
+.list-toolbar > * { flex: none; }
+.list-toolbar .s-seg button { line-height: 16px; padding: 4px 7px; font-size: 11.5px; white-space: nowrap; }
 
 /* ── AI Dedup: inline status strip below list-meta ── */
 .list-dedup-bar {
@@ -4831,31 +4853,15 @@ button { font-family: inherit; }
    drawer, the reader rescue banner and the settings profile chips. Every
    colour comes from the theme variables so all six palettes adapt. */
 
-.triage-filter-bar {
-  display: flex;
-  gap: 6px;
-  padding: 6px 14px 8px;
-  flex-wrap: wrap;
-}
-
-.triage-pill {
+.triage-filter-select {
+  flex: none;
   height: 24px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--hair);
-  background: transparent;
-  color: var(--muted);
-  font: 500 11px var(--mono);
-  cursor: pointer;
-  white-space: nowrap;
+  padding: 0 18px 0 8px;
+  font-size: 11px;
+  background-position: calc(100% - 11px) 50%, calc(100% - 7px) 50%;
+  background-size: 3.5px 3.5px;
 }
-.triage-pill:hover:not(:disabled) { background: var(--selected); }
-.triage-pill.on {
-  background: var(--accent-soft);
-  border-color: var(--accent-soft);
-  color: var(--accent-ink);
-}
-.triage-pill:disabled { opacity: 0.45; cursor: default; }
+.triage-filter-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 .triage-progress-bar {
   display: flex;
@@ -4945,9 +4951,10 @@ button { font-family: inherit; }
 }
 .triage-drawer-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 4px 10px;
   padding: 7px 12px;
   min-height: 34px;
 }
@@ -4955,6 +4962,8 @@ button { font-family: inherit; }
   display: flex;
   align-items: baseline;
   gap: 7px;
+  min-width: 0;
+  flex: 1 1 240px;
   border: 0;
   background: transparent;
   color: var(--ink);
@@ -4962,8 +4971,27 @@ button { font-family: inherit; }
   cursor: pointer;
   text-align: left;
 }
-.triage-drawer-subtitle { color: var(--muted); font-weight: 400; font-size: 10.5px; }
-.triage-drawer-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.triage-drawer-title {
+  flex: 0 0 auto;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Basis 0 so the explanatory subtitle yields all its width to the title when
+   the pane is narrow, instead of forcing the header past the list edge. */
+.triage-drawer-subtitle {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 10.5px;
+}
+.triage-drawer-actions { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; }
 .triage-dismiss-btn,
 .triage-drawer-collapse {
   border: 1px solid var(--hair);
@@ -5110,3 +5138,789 @@ button { font-family: inherit; }
 }
 .triage-signal-add { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .triage-signal-add .s-text-input { max-width: 180px; }
+
+/* ─────────────────────────── topic swimlanes (PR-04) ─────────────────────────── */
+.topic-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  margin-left: 2px;
+  margin-right: 2px;
+}
+.sb-topic-empty {
+  width: calc(100% - 16px);
+  margin: 2px 8px 6px;
+  padding: 7px 9px;
+  border: 1px dashed var(--hair-strong);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.sb-topic-empty:hover {
+  color: var(--ink);
+  border-color: var(--accent);
+}
+.topic-row.dragging {
+  opacity: 0.5;
+}
+
+.topic-list-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.topic-list-actions .icon-btn {
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 5px;
+}
+
+/* editor — same shell as the Settings dialog: .settings-window / -header /
+   -close / -scroll, .integ-field + .s-text-input for the fields, .s-btn for
+   the actions. Nothing here re-implements a modal. */
+.topic-dialog {
+  /* Settings is a two-pane grid; this is the content pane on its own. Column
+     flex instead of the grid so the window keeps its max-height: a grid's
+     implicit row is content-sized, so a tall body grew the window past the
+     backdrop and pushed the footer buttons off-screen. As a flex column,
+     .settings-scroll takes the leftover height and scrolls inside it. */
+  display: flex;
+  flex-direction: column;
+  /* Same column width as the Settings content pane, so fields, header and
+     scroll padding line up between the two dialogs. */
+  width: 700px;
+  height: auto;
+  max-height: 88vh;
+}
+.topic-dialog .settings-content { flex: 1 1 auto; min-height: 0; }
+.topic-dialog .settings-header h2 { padding-right: 56px; }
+
+/* health — same shell as the editor above. Wider floor than the editor: the
+   tag rows carry a name and a count, and 640px is the narrowest that keeps
+   the count readable without a horizontal squeeze. */
+.topic-health-window {
+  display: flex;
+  flex-direction: column;
+  width: 720px;
+  min-width: min(640px, 92vw);
+  max-width: min(720px, 92vw);
+  height: auto;
+  max-height: 88vh;
+}
+.topic-health-window .settings-content { flex: 1 1 auto; min-height: 0; }
+.topic-health-window .settings-header h2 { padding-right: 56px; }
+.topic-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.topic-dialog-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.topic-dialog-tags .tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  font-family: inherit;
+}
+.topic-dialog-tags .tag button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0;
+  opacity: 0.6;
+}
+.topic-dialog-tags .tag button:hover { opacity: 1; }
+/* Tag picker: chips above, search + ranked candidates below. The list keeps a
+   fixed height so choosing a tag never resizes the dialog. */
+.topic-tag-picker { display: flex; flex-direction: column; gap: 6px; }
+.topic-tag-search { position: relative; }
+.topic-tag-search .s-text-input { width: 100%; box-sizing: border-box; padding-right: 28px; }
+.topic-tag-search .icon-btn {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+}
+.topic-tag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  height: 148px;
+  overflow-y: auto;
+  /* The count/date column must never sit under the thumb. */
+  scrollbar-gutter: stable;
+  padding: 4px;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.topic-tag-list .sk-line { margin: 4px 6px; }
+.topic-tag-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.topic-tag-option:hover,
+.topic-tag-option.is-active { background: var(--hover); }
+.topic-tag-option.is-selected { background: var(--accent-soft); color: var(--accent-ink); }
+.topic-tag-option[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+.topic-tag-option[aria-disabled="true"]:hover { background: transparent; }
+.topic-tag-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topic-tag-meta {
+  flex: none;
+  color: var(--muted-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.topic-tag-option.is-selected .topic-tag-meta { color: inherit; opacity: 0.75; }
+.topic-tag-empty {
+  margin: 0;
+  padding: 8px 6px;
+  color: var(--muted-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.topic-tag-custom {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-ink);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.topic-tag-custom:disabled { opacity: 0.45; cursor: default; }
+
+/* Library topic board (P0-2): one row per lane, full-width pane. */
+/* P0-4: 14-cell focus strip above the single-topic timeline.
+   Heat rides on a bottom bar (its own channel); only the one selected day
+   carries the accent wash, so a busy week no longer looks fully selected. */
+.topic-daystrip {
+  display: grid;
+  grid-template-columns: repeat(14, 1fr);
+  gap: 2px;
+  margin: 0 14px 10px;
+  flex-shrink: 0;
+}
+.topic-daystrip-cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 4px 0 7px;
+  border: 1px solid var(--hair);
+  border-radius: 4px;
+  background: var(--hover);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 9px;
+  line-height: 1.15;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.topic-daystrip-cell:hover { border-color: var(--hair-strong); color: var(--ink-2); }
+.topic-daystrip-cell::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  bottom: 2px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--accent);
+  opacity: 0;
+}
+.topic-daystrip-cell.l1::after { opacity: 0.3; }
+.topic-daystrip-cell.l2::after { opacity: 0.6; }
+.topic-daystrip-cell.l3::after { opacity: 1; }
+/* One marker only: the accent border. Text and fill stay neutral so a selected
+   day never stacks three signals. */
+.topic-daystrip-cell.on {
+  border-color: var(--accent);
+}
+/* Today, when it is not the selected day, gets a neutral border — the accent
+   stays a single-selection signal. */
+.topic-daystrip-cell.is-today:not(.on) { border-color: var(--hair-strong); }
+.topic-daystrip-date { white-space: nowrap; }
+/* An empty day keeps a legible "0" and recedes by weight, not by contrast. */
+.topic-daystrip-count { font-weight: 600; color: var(--ink); }
+.topic-daystrip-cell.is-empty .topic-daystrip-count { color: var(--ink-2); font-weight: 400; }
+.topic-daystrip-milestone {
+  position: absolute;
+  top: 2px;
+  right: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* ===== Topic detail list (§9.3) ===== */
+.topic-detail { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.topic-detail-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px var(--list-px) 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.topic-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px var(--list-px) 10px;
+  border-bottom: 1px solid var(--hair);
+}
+.topic-filter-bar .s-seg button { padding: 4px 8px; font-size: 11.5px; }
+.topic-sort-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 4px 2px;
+}
+.topic-sort-toggle:hover { color: var(--ink-2); }
+.topic-evidence-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 7px;
+}
+.topic-evidence-row .tag {
+  cursor: default;
+  background: var(--panel);
+  border: 1px solid var(--hair-strong);
+  color: var(--ink-2);
+}
+.topic-evidence-row .tag.seed {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-ink);
+}
+.topic-evidence-more { font-size: 11px; color: var(--muted-2); }
+.topic-strongest {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.topic-strongest.is-tag { color: var(--success); }
+.topic-strongest.is-vector { color: var(--accent-ink); }
+.topic-strongest.is-weak,
+.topic-strongest.is-milestone { color: var(--muted); }
+.topic-briefing-badge {
+  font-size: 10.5px;
+  color: var(--muted-2);
+  white-space: nowrap;
+}
+.topic-briefing-badge.in { color: var(--success); }
+/* .s-seg is intrinsic-width in Settings (it sits in a row control); as a
+   column child here it would stretch to the full field width. */
+.topic-dialog .s-seg { align-self: flex-start; }
+.topic-dialog-textarea {
+  width: 100%;
+  min-height: 88px;
+  resize: vertical;
+  font-family: inherit;
+  line-height: 1.5;
+  padding: 8px 10px;
+}
+.topic-dialog-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--ink);
+  cursor: pointer;
+}
+.topic-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 28px 18px;
+  border-top: 1px solid var(--hair);
+  flex-shrink: 0;
+}
+/* Fixed slot: contents change, height does not, so typing cannot resize the
+   dialog. */
+.topic-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  height: 108px;
+  overflow: hidden;
+  padding: 12px 14px;
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 12px;
+}
+.topic-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+}
+.topic-preview-status {
+  color: var(--muted-2);
+  font-size: 11px;
+}
+.topic-preview ul {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--muted);
+}
+.topic-preview-muted {
+  color: var(--muted-2, var(--muted));
+  font-size: 11.5px;
+}
+.topic-preview-feed {
+  color: var(--muted);
+}
+.topic-health-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  /* Reserve the scrollbar lane so the count column never sits under the
+     thumb; `.settings-scroll` owns the scrolling. */
+  scrollbar-gutter: stable;
+}
+.topic-error {
+  color: var(--warn);
+  font-size: 11.5px;
+}
+.link-btn {
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  padding: 0;
+  font: inherit;
+  text-decoration: underline;
+}
+
+/* health */
+.topic-health-subtitle {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.topic-health-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 22px;
+}
+.topic-health-stats > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.topic-health-stats span { overflow-wrap: anywhere; }
+.topic-health-stats strong {
+  font-size: 20px;
+}
+.topic-health-stats span {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.topic-health-tags {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.topic-health-tag {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 7px;
+}
+.topic-health-tag.role-suspect_noise {
+  border-color: var(--warn);
+  background: color-mix(in oklch, var(--warn) 6%, transparent);
+}
+.topic-health-tag-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+.topic-health-tag-name {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topic-health-tag-count {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.topic-health-tag-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--warn);
+}
+.topic-health-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.topic-health-bar-fill {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+.topic-health-bar-fill.suspect_noise {
+  background: var(--warn);
+}
+.topic-health-bar-fill.organic {
+  background: var(--muted-2, var(--muted));
+}
+.topic-health-tag-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.topic-health-role {
+  color: var(--muted);
+  font-size: 11.5px;
+  margin-right: auto;
+}
+.topic-health-tag-actions button {
+  border: 1px solid var(--hair-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 11.5px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.topic-health-tag-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.topic-muted-section {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.topic-muted-chip {
+  border: 1px solid var(--hair-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  padding: 2px 8px;
+  cursor: pointer;
+}
+.topic-feedback {
+  font-size: 11.5px;
+  color: var(--accent);
+}
+
+/* timeline */
+/* Fixed toolbar on top, one scrolling window below it — the window is what
+   the virtualizer measures, so it must be the only scroll container. */
+.topic-timeline {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+}
+.topic-timeline-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 18px 40px;
+  contain: layout paint;
+}
+.topic-timeline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin: 14px 18px 10px;
+  flex-shrink: 0;
+}
+.topic-timeline-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  margin: 0 18px 10px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+.topic-timeline-hint button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+/* Rows are list lines, not cards: no per-row border/spacing beyond one hair
+   rule, so 60+ entries read as an index instead of 60 boxes. */
+.topic-timeline-date {
+  margin: 0;
+  padding: 14px 2px 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+  border-bottom: 1px solid var(--hair-strong);
+}
+.topic-timeline-item {
+  position: relative;
+  border-bottom: 1px solid var(--hair);
+}
+/* Milestone card: accent edge + a tint lighter than the `.active` fill, so a
+   milestone that is open in the reader still reads as the selected row. */
+.topic-timeline-item.is-milestone {
+  border-left: 3px solid var(--accent);
+  background: color-mix(in oklch, var(--accent-soft) 55%, transparent);
+}
+.topic-timeline-item.active {
+  background: var(--accent-soft);
+}
+/* The whole row is the hit target, so the empty gutter to the right of a
+   short title is clickable too. */
+.topic-timeline-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 2px 10px;
+  width: 100%;
+  padding: 8px 34px 8px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background .12s;
+}
+.topic-timeline-row:hover {
+  background: var(--hover);
+}
+.topic-timeline-row:active {
+  background: var(--selected);
+}
+.topic-timeline-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.topic-timeline-item.active .topic-timeline-row:hover {
+  background: var(--accent-soft);
+}
+.topic-timeline-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--ink);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.topic-timeline-item.is-read .topic-timeline-title {
+  color: var(--muted);
+}
+.topic-timeline-meta {
+  /* Wrap to its own line rather than being cut: a lane is only 388px wide and
+     the longest source label ("100% · #embeddings") does not fit beside a
+     long title. `nowrap` keeps a label on one line; the row's `flex-wrap`
+     moves it below the title instead of clipping it at the pane edge. */
+  flex: 0 0 auto;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+  padding-top: 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.topic-match-source.source-vector {
+  color: var(--accent);
+}
+.topic-milestone-note {
+  margin: 0;
+  padding: 0 8px 7px;
+  font-size: 13px;
+  color: var(--muted);
+}
+/* Revealed on hover/focus only, absolutely positioned so it never adds a row. */
+.topic-pin-btn {
+  position: absolute;
+  top: 6px;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--hair-strong);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .12s, color .12s, border-color .12s;
+}
+.topic-pin-btn:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.topic-timeline-item:hover .topic-pin-btn,
+.topic-timeline-item:focus-within .topic-pin-btn,
+.topic-pin-btn.is-pinned {
+  opacity: 1;
+}
+.topic-pin-btn.is-pinned {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.topic-milestone-editor {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 8px;
+}
+.topic-milestone-editor input {
+  flex: 1;
+  padding: 5px 8px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--ink);
+  font: inherit;
+}
+.topic-empty-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* reader chips */
+.article-topics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.article-topic-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.article-topic-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--tag-c) 12%, transparent);
+  color: var(--ink);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.article-topic-chip .tag-dot {
+  background: var(--tag-c);
+}
+.article-topic-pin {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font-size: 11px;
+  opacity: 0.6;
+  padding: 0 2px;
+}
+.article-topic-pin:hover {
+  opacity: 1;
+}
+.topic-pin-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 7px;
+  background: var(--panel);
+  font-size: 11.5px;
+}
+.topic-pin-bar input {
+  flex: 1;
+  padding: 5px 8px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--ink);
+  font: inherit;
+}

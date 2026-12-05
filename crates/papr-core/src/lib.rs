@@ -23,4 +23,5 @@ pub mod opml;
 pub mod sanitize;
 pub mod search;
 pub mod sync;
+pub mod topics;
 pub mod triage;

@@ -426,6 +426,8 @@ pub enum ArticleQuery {
     Feed(i64),
     Folder(i64),
     Tag(i64),
+    /// One topic swimlane's matched articles (materialized in `topic_articles`).
+    Topic(i64),
     /// Every AI-merged digest, wherever it lives (the sidebar's "AI Dedup"
     /// view). Read/unread state comes from the rows themselves, so the list's
     /// unread filter and the read dots work unchanged.
@@ -878,4 +880,238 @@ pub struct TriageArticleInput {
     pub feed_title: String,
     pub title: String,
     pub snippet: String,
+}
+
+// ────────────────────── topic swimlanes (PR-04) ──────────────────────
+
+/// One progressive topic swimlane. `seed_tags` / `muted_tags` are normalized
+/// lowercase strings (`triage::normalize_tag`) so they compare equal to
+/// `article_ai_tags.tag_norm`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Topic {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub color: String,
+    pub seed_tags: Vec<String>,
+    pub muted_tags: Vec<String>,
+    pub threshold: f64,
+    pub pinned: bool,
+    pub position: i64,
+    pub article_count: i64,
+    pub unread_count: i64,
+    pub milestone_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Create / update payload for a topic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_topic_color")]
+    pub color: String,
+    #[serde(default)]
+    pub seed_tags: Vec<String>,
+    #[serde(default)]
+    pub muted_tags: Vec<String>,
+    #[serde(default = "default_topic_threshold")]
+    pub threshold: f64,
+    #[serde(default = "default_topic_pinned")]
+    pub pinned: bool,
+}
+
+fn default_topic_color() -> String {
+    "clay".into()
+}
+fn default_topic_threshold() -> f64 {
+    // Keep in step with `topics::DEFAULT_THRESHOLD`; a payload that omits the
+    // field must land on the calibrated default, not the old 0.60 floor.
+    crate::topics::DEFAULT_THRESHOLD
+}
+fn default_topic_pinned() -> bool {
+    true
+}
+
+/// One existing AI tag offered when picking a lane's seed tags, aggregated from
+/// `article_ai_tags`. `co_occurring_count` is the number of articles that carry
+/// this tag together with at least one already-picked tag.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagSuggestion {
+    pub tag_norm: String,
+    pub tag_display: String,
+    pub article_count: i64,
+    /// Most recent article carrying the tag, `YYYY-MM-DDTHH:MM:SSZ` (UTC).
+    pub last_used_at: String,
+    pub co_occurring_count: i64,
+}
+
+/// One lane row in the library's topic overview: the base `Topic` plus real
+/// 14-day aggregates. Nothing is invented — a lane with no matches reports
+/// zeroes, and no briefing state is implied.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicOverview {
+    #[serde(flatten)]
+    pub topic: Topic,
+    /// 14 entries, `[today-13 .. today]` ascending (UTC day buckets).
+    pub daily_counts_14d: Vec<i64>,
+    pub today_count: i64,
+    pub recent_3d_count: i64,
+    pub prev_3d_count: i64,
+    /// `(recent - prev) / prev * 100`, one decimal; `None` when the previous
+    /// three days were empty (the UI shows "new" rather than a bogus +∞).
+    pub delta_pct: Option<f64>,
+    pub attention_score: f64,
+    /// Top 3 tag displays among the lane's matches in the same 14 days.
+    pub top_tags: Vec<String>,
+    pub milestones_14d: Vec<TopicOverviewMilestone>,
+}
+
+/// A user-pinned milestone that falls inside the overview's 14-day window.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicOverviewMilestone {
+    pub article_id: i64,
+    pub title: String,
+    /// `YYYY-MM-DD` of the article — the day cell the dot sits on.
+    pub date: String,
+    pub note: String,
+}
+
+/// One tag's contribution to a topic's recent matches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicHealthTag {
+    pub tag_norm: String,
+    pub tag_display: String,
+    pub hit_count: i64,
+    pub vector_only_count: i64,
+    pub avg_score: f64,
+    /// "seed" | "organic" | "suspect_noise"
+    pub role: String,
+    /// Too common in the window's titles/tags to be a reliable seed alone.
+    pub broad: bool,
+}
+
+/// Top-15 tag health report for the "topic health check" dialog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicHealthReport {
+    pub topic_id: i64,
+    pub total_matches: i64,
+    pub tag_matches: i64,
+    pub vector_only_matches: i64,
+    pub milestone_count: i64,
+    pub has_vector_engine: bool,
+    pub top_tags: Vec<TopicHealthTag>,
+    pub muted_tags: Vec<String>,
+}
+
+/// A user-pinned timeline milestone. Never auto-inserted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicMilestone {
+    pub id: i64,
+    pub topic_id: i64,
+    pub article_id: i64,
+    pub note: String,
+    pub pinned_at: String,
+}
+
+/// One matched article in a topic timeline, with its match explanation and any
+/// pinned milestone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicTimelineItem {
+    pub article: ArticleSummary,
+    pub match_score: f64,
+    pub match_source: String,
+    pub matched_tag: Option<String>,
+    pub milestone: Option<TopicMilestone>,
+}
+
+/// A day bucket in a topic timeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicTimelineDay {
+    pub date: String,
+    pub items: Vec<TopicTimelineItem>,
+}
+
+/// One AI tag on a matched article, flagged when it is a seed tag of the lane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicEvidenceTag {
+    pub tag_norm: String,
+    pub tag_display: String,
+    pub is_seed: bool,
+}
+
+/// One row of the topic detail list: the article plus why it matched and
+/// whether a recent AI briefing already cited it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicArticleRow {
+    pub article: ArticleSummary,
+    pub match_score: f64,
+    pub match_source: String,
+    pub matched_tag: Option<String>,
+    /// Seed tags first, then the article's other AI tags.
+    pub evidence_tags: Vec<TopicEvidenceTag>,
+    pub is_milestone: bool,
+    pub in_briefing: bool,
+}
+
+/// Topic-wide composition shown in the detail header. Counted over every
+/// match, independent of the active filters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicDetailStats {
+    pub total: i64,
+    pub tag_matched: i64,
+    pub vector_only: i64,
+    pub weak: i64,
+    pub unread: i64,
+    pub milestones: i64,
+    pub in_briefing: i64,
+    pub not_in_briefing: i64,
+}
+
+/// One page of the topic detail list plus the unfiltered stats.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicArticlePage {
+    pub items: Vec<TopicArticleRow>,
+    pub stats: TopicDetailStats,
+    /// Rows matching the active filters, before paging.
+    pub total_filtered: i64,
+}
+
+/// Zero-write preview of how many recent articles a topic definition would
+/// match. `sample_titles` is `(article_id, title, feed_title)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicPreviewResult {
+    pub total_matches: usize,
+    pub tag_matches: usize,
+    pub vector_only_matches: usize,
+    pub has_vector_engine: bool,
+    pub sample_titles: Vec<(i64, String, String)>,
+}
+
+/// A topic an article belongs to, as shown as a chip in the reader.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicMatch {
+    pub topic_id: i64,
+    pub topic_name: String,
+    pub color: String,
+    pub match_score: f64,
+    pub match_source: String,
 }
