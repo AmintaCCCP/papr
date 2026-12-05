@@ -13,6 +13,8 @@ use crate::models::*;
 use crate::triage;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 /// Threshold bounds the UI slider / presets may use.
 ///
@@ -39,6 +41,268 @@ const TAG_SCORE_TWO: f64 = 1.00;
 const LITERAL_SCORE: f64 = 0.72;
 /// Both channels agreeing get a small, capped boost.
 const BOTH_BOOST: f64 = 0.12;
+
+/// A seed tag on at least this share of the tagged library is a library-wide
+/// label (`ai`, `news`), not evidence for any one topic: 1668 of the 2131
+/// articles in a real "Apple Intelligence" topic entered on the word `ai`
+/// alone, none of them about Apple Intelligence. Such a seed may still
+/// corroborate a vector hit, never admit an article by itself.
+const BROAD_TAG_DF: f64 = 0.10;
+/// Below this many carrying articles a ratio is noise, so a tag that shows up
+/// on two of three tagged articles is not called broad.
+const BROAD_TAG_MIN_COUNT: i64 = 5;
+
+/// The vector channel is scored *relative to the topic's own window*, never by
+/// an absolute cosine: e5 embeddings pack the whole library into a narrow cone
+/// (measured: mean 0.841, sd 0.031 between two random articles), so 0.86 let
+/// 70–91% of a real library into every topic. Admission is instead "this
+/// article is Z standard deviations above the topic's own similarity band".
+/// The sensitivity slider keeps its meaning by moving Z:
+const Z_CUT_LOOSE: f64 = 1.5; // threshold 0.84
+const Z_CUT_STRICT: f64 = 3.0; // threshold 0.90
+/// A topic's centre is the articles that *name* it (title evidence), so fewer
+/// than this many leaves the average too noisy to rank against.
+const MIN_MODEL_SEEDS: usize = 3;
+/// Window rows sampled to estimate the topic's similarity band.
+const MODEL_SAMPLE: usize = 2000;
+/// Titles this short (and titles equal to the author) are channel names or
+/// empty CDATA, not headlines: 1,229 such rows measured on a real library, and
+/// they sit near the corpus mean, so they pollute every vector score.
+const MIN_VECTOR_TITLE_CHARS: usize = 9;
+/// How long a built model is reused before the window is re-sampled.
+const MODEL_TTL: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// Seeds whose library-wide document frequency makes them too common to admit
+/// an article on their own.
+fn broad_seeds(
+    counts: &HashMap<String, i64>,
+    tagged_articles: i64,
+    seeds: &HashSet<String>,
+) -> HashSet<String> {
+    if tagged_articles <= 0 {
+        return HashSet::new();
+    }
+    seeds
+        .iter()
+        .filter(|seed| {
+            let n = counts.get(*seed).copied().unwrap_or(0);
+            n >= BROAD_TAG_MIN_COUNT && (n as f64) / (tagged_articles as f64) >= BROAD_TAG_DF
+        })
+        .cloned()
+        .collect()
+}
+
+/// Lowercased content tokens of a topic name.
+///
+/// A title only admits an article when it names the *topic*, not one generic
+/// word of it: requiring every token is what keeps `Apple TV` or `Surge iOS`
+/// out of "Apple Intelligence" while letting `Apple Intelligence completes…`
+/// in. CJK names stay one token (no inter-word spaces) and match by substring.
+fn topic_name_terms(name: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut current = String::new();
+    for ch in name.to_lowercase().chars() {
+        if ch.is_alphanumeric() || matches!(ch, '+' | '#' | '.') {
+            current.push(ch);
+        } else if !current.is_empty() {
+            terms.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        terms.push(current);
+    }
+    terms.retain(|term| term.chars().count() >= 2 || !term.is_ascii());
+    terms
+}
+
+/// True for rows worth scoring by vector: a real headline, not a channel name
+/// or an empty CDATA shell.
+fn vector_eligible(title: &str, author: Option<&str>) -> bool {
+    let title = title.trim();
+    title.chars().count() >= MIN_VECTOR_TITLE_CHARS && Some(title) != author.map(str::trim)
+}
+
+/// How many standard deviations above the topic's own band a window article
+/// must sit to join by vector. Mapped from the stored sensitivity so the
+/// slider keeps working: 0.84 → 1.5, 0.86 → 2.0, 0.90 → 3.0.
+fn vector_z_cut(threshold: f64) -> f64 {
+    let t = if threshold.is_finite() {
+        threshold.clamp(MIN_THRESHOLD, MAX_THRESHOLD)
+    } else {
+        DEFAULT_THRESHOLD
+    };
+    Z_CUT_LOOSE + (t - MIN_THRESHOLD) / (MAX_THRESHOLD - MIN_THRESHOLD) * (Z_CUT_STRICT - Z_CUT_LOOSE)
+}
+
+/// A topic's vector centre and the similarity band it is ranked against.
+///
+/// The centre is the set of *seed articles* — articles whose title names the
+/// topic — not the mean of all of them. A single mean vector is what made a
+/// 197-seed topic match nothing (its mean collapses onto the corpus mean), so
+/// an article scores as the best similarity to any one seed.
+struct TopicModel {
+    seeds: Vec<Vec<f32>>,
+    mean: f64,
+    std: f64,
+}
+
+impl TopicModel {
+    fn similarity(&self, v: &[f32]) -> Option<f64> {
+        self.seeds
+            .iter()
+            .filter(|s| s.len() == v.len())
+            .map(|s| f64::from(embeddings::dot_product(s, v)))
+            .fold(None, |best: Option<f64>, s| Some(best.map_or(s, |b| b.max(s))))
+    }
+
+    /// The similarity when it clears `z_cut`, else `None`.
+    fn admits(&self, v: &[f32], z_cut: f64) -> Option<f64> {
+        let sim = self.similarity(v)?;
+        (self.std > 0.0 && (sim - self.mean) / self.std >= z_cut).then_some(sim)
+    }
+}
+
+/// Models are rebuilt at most every [`MODEL_TTL`] (and again when the topic
+/// definition changes): the window scan is a few thousand vectors, far too
+/// much to repeat for every ingested article.
+type ModelKey = (i64, String, String);
+type CachedModel = (Instant, Arc<TopicModel>);
+static MODEL_CACHE: LazyLock<Mutex<HashMap<ModelKey, CachedModel>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn model_version(name: &str, seeds: &HashSet<String>, muted: &HashSet<String>, threshold: f64) -> String {
+    let mut sorted: Vec<&String> = seeds.iter().collect();
+    sorted.sort();
+    let mut muted_sorted: Vec<&String> = muted.iter().collect();
+    muted_sorted.sort();
+    format!("{name}|{sorted:?}|{muted_sorted:?}|{threshold}")
+}
+
+fn unit(mut v: Vec<f32>) -> Vec<f32> {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in &mut v {
+            *x /= norm;
+        }
+    }
+    v
+}
+
+/// Build one topic's model from the window rows. `fallback` is the stored
+/// query-text centroid, used as the single seed when the titles name nothing.
+fn build_topic_model(
+    conn: &Connection,
+    model_id: &str,
+    name_terms: &[String],
+    seeds: &HashSet<String>,
+    broad: &HashSet<String>,
+    fallback: Option<&[f32]>,
+    candidates: &[(i64, String, Option<String>)],
+) -> Option<TopicModel> {
+    let eligible: Vec<&(i64, String, Option<String>)> = candidates
+        .iter()
+        .filter(|(_, title, author)| vector_eligible(title, author.as_deref()))
+        .collect();
+    // Seed articles: a multi-word topic must be named in full; a one-word
+    // topic matches its seed tokens.
+    let names_topic = |title: &str| -> bool {
+        let lower = title.to_lowercase();
+        if name_terms.len() >= 2 {
+            name_terms.iter().all(|t| title_has_seed(&lower, t))
+        } else {
+            seeds.iter().any(|s| !broad.contains(s) && title_has_seed(&lower, s))
+        }
+    };
+    let mut seed_ids: Vec<i64> = eligible
+        .iter()
+        .filter(|(_, title, _)| names_topic(title))
+        .map(|(id, _, _)| *id)
+        .collect();
+    if seed_ids.len() < MIN_MODEL_SEEDS {
+        // Nothing in the window names the topic; fall back to the specific seed
+        // tags' titles before giving up on the vector channel.
+        seed_ids = eligible
+            .iter()
+            .filter(|(_, title, _)| {
+                let lower = title.to_lowercase();
+                seeds
+                    .iter()
+                    .any(|s| !broad.contains(s) && title_has_seed(&lower, s))
+            })
+            .map(|(id, _, _)| *id)
+            .collect();
+    }
+    let mut seed_vecs: Vec<Vec<f32>> = if seed_ids.len() >= MIN_MODEL_SEEDS {
+        db::load_embeddings_for_articles(conn, model_id, &seed_ids)
+            .ok()?
+            .into_iter()
+            .map(|(_, v)| unit(v))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if seed_vecs.is_empty() {
+        seed_vecs = fallback.map(|v| vec![unit(v.to_vec())]).unwrap_or_default();
+    }
+    if seed_vecs.is_empty() {
+        return None;
+    }
+    // Similarity band over a deterministic sample of the window (the row set
+    // is ordered by id, so a stride is a stable spread across the window).
+    let stride = (eligible.len() / MODEL_SAMPLE).max(1);
+    let sample_ids: Vec<i64> = eligible
+        .iter()
+        .step_by(stride)
+        .take(MODEL_SAMPLE)
+        .map(|(id, _, _)| *id)
+        .collect();
+    let sample = db::load_embeddings_for_articles(conn, model_id, &sample_ids).ok()?;
+    if sample.len() < 50 {
+        return None;
+    }
+    let model = TopicModel {
+        seeds: seed_vecs,
+        mean: 0.0,
+        std: 0.0,
+    };
+    let sims: Vec<f64> = sample
+        .iter()
+        .map(|(_, v)| model.similarity(v))
+        .collect::<Option<Vec<f64>>>()?;
+    let n = sims.len() as f64;
+    let mean = sims.iter().sum::<f64>() / n;
+    let var = sims.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / n;
+    Some(TopicModel {
+        seeds: model.seeds,
+        mean,
+        std: var.sqrt(),
+    })
+}
+
+fn cached_model(
+    conn: &Connection,
+    key: &ModelKey,
+    build: impl FnOnce(&[(i64, String, Option<String>)]) -> Option<TopicModel>,
+) -> Option<Arc<TopicModel>> {
+    {
+        let cache = MODEL_CACHE.lock().ok()?;
+        if let Some((at, model)) = cache.get(key) {
+            if at.elapsed() < MODEL_TTL {
+                return Some(model.clone());
+            }
+        }
+    }
+    let candidates = db::topic_candidate_rows(conn, REMATCH_WINDOW_DAYS).ok()?;
+    let model = Arc::new(build(&candidates)?);
+    let mut cache = MODEL_CACHE.lock().ok()?;
+    // Keep the cache from growing without bound as topics are edited/deleted.
+    if cache.len() > 64 {
+        let now = Instant::now();
+        cache.retain(|_, (at, _)| now.duration_since(*at) < MODEL_TTL);
+    }
+    cache.insert(key.clone(), (Instant::now(), model.clone()));
+    Some(model)
+}
 /// Recent window the health check aggregates over by default.
 pub const HEALTH_WINDOW_DAYS: i64 = 30;
 
@@ -371,84 +635,96 @@ fn title_has_seed(title_lower: &str, seed: &str) -> bool {
 ///
 /// Returns a [`TopicScore`] or `None` when the article does not belong to the
 /// topic.
+///
+/// An article belongs to a topic on one of three kinds of evidence: a
+/// *specific* seed tag, a title that names the topic (every content token of
+/// its name), or a vector similarity the caller already checked against the
+/// topic's relative cut. Broad seeds ([`broad_seeds`]) are corroboration only,
+/// and a title that carries just one seed word is not a title match.
 pub fn score_article_for_topic(
     article_tags: &HashSet<String>,
     article_title_lower: &str,
-    article_vec: Option<&[f32]>,
+    // Similarity already checked against the topic's relative cut: `Some` only
+    // when the article is far enough above the topic's own similarity band.
+    vector_similarity: Option<f64>,
     topic_seeds: &HashSet<String>,
     topic_muted: &HashSet<String>,
-    topic_vec: Option<&[f32]>,
-    threshold: f64,
+    topic_broad: &HashSet<String>,
+    topic_name_terms: &[String],
 ) -> Option<TopicScore> {
-    // 1. Hard mute wins even over a 0.95 vector similarity.
+    // 1. Hard mute wins even over a strong vector similarity.
     if article_tags.iter().any(|t| topic_muted.contains(t)) {
         return None;
     }
-    let threshold = if threshold.is_finite() {
-        threshold.clamp(MIN_THRESHOLD, MAX_THRESHOLD)
-    } else {
-        DEFAULT_THRESHOLD
-    };
 
     // Deterministic order so the reported `matched_tag` never flip-flops.
     let mut ordered_seeds: Vec<&String> = topic_seeds.iter().collect();
     ordered_seeds.sort();
 
-    let matched_seed = ordered_seeds
+    let matching_seeds: Vec<&String> = ordered_seeds
         .iter()
-        .find(|seed| article_tags.contains(**seed))
-        .map(|s| (*s).clone());
+        .copied()
+        .filter(|seed| article_tags.contains(*seed))
+        .collect();
+    let specific_matches = matching_seeds
+        .iter()
+        .filter(|seed| !topic_broad.contains(**seed))
+        .count();
+    // A broad seed alone says nothing; it only helps once a vector agrees.
+    let broad_tag_hit = matching_seeds.iter().any(|seed| topic_broad.contains(*seed));
 
-    let literal_seed = if article_tags.is_empty() {
-        // Not triaged yet: degrade to a literal title match on seeds of at
-        // least two characters.
+    let tag_score = match specific_matches {
+        0 => 0.0,
+        1 => TAG_SCORE_ONE,
+        _ => TAG_SCORE_TWO,
+    };
+    // A one-word topic is named by its seeds (`Articles` ← `article`), so the
+    // old single-seed title match stays. A multi-word topic must be named in
+    // full: `apple` or `ios` alone is a fragment of "Apple Intelligence".
+    let name_hit = if topic_name_terms.len() <= 1 {
         ordered_seeds
             .iter()
-            .find(|seed| title_has_seed(article_title_lower, seed))
-            .map(|s| (*s).clone())
+            .any(|seed| title_has_seed(article_title_lower, seed))
+            || topic_name_terms
+                .iter()
+                .any(|term| title_has_seed(article_title_lower, term))
     } else {
-        None
-    };
-    let tag_score = if article_tags.is_empty() {
-        if literal_seed.is_some() {
-            LITERAL_SCORE
-        } else {
-            0.0
-        }
-    } else {
-        let matches = ordered_seeds
+        topic_name_terms
             .iter()
-            .filter(|seed| article_tags.contains(**seed))
-            .count();
-        match matches {
-            0 => 0.0,
-            1 => TAG_SCORE_ONE,
-            _ => TAG_SCORE_TWO,
-        }
+            .all(|term| title_has_seed(article_title_lower, term))
     };
+    // A specific seed anywhere in the title is the weakest lexical trace that
+    // still says "this article is about the topic".
+    let seed_in_title = ordered_seeds
+        .iter()
+        .any(|seed| !topic_broad.contains(*seed) && title_has_seed(article_title_lower, seed));
+    let evidence_score = tag_score.max(if name_hit { LITERAL_SCORE } else { 0.0 });
 
-    let vector_score = match (topic_vec, article_vec) {
-        (Some(a), Some(b)) if a.len() == b.len() => {
-            f64::from(embeddings::dot_product(a, b)).max(0.0)
-        }
-        _ => 0.0,
-    };
-
-    let tag_hit = tag_score >= LITERAL_SCORE;
-    let vector_hit = vector_score >= threshold;
+    let tag_hit = specific_matches > 0 || name_hit;
+    // A vector hit arrives already cleared against the topic's own z cut, so
+    // it stands on its own: that is the lane that rescues a paraphrase or a
+    // cross-language story the words would miss.
+    let vector_hit = vector_similarity.is_some();
     if !tag_hit && !vector_hit {
         return None;
     }
 
-    let base = tag_score.max(vector_score);
-    let boosted = if tag_hit && vector_hit {
+    let similarity = vector_similarity.unwrap_or(0.0);
+    let base = evidence_score.max(similarity);
+    let corroborated = tag_hit || broad_tag_hit || seed_in_title;
+    let boosted = if corroborated && vector_hit {
         base + BOTH_BOOST
     } else {
         base
     };
     let score = boosted.clamp(0.0, 1.0);
-    let matched = matched_seed.or(literal_seed);
-    let (source, matched_tag) = if tag_hit && vector_hit {
+    let matched = matching_seeds
+        .iter()
+        .find(|seed| !topic_broad.contains(**seed))
+        .map(|s| (*s).clone())
+        .or_else(|| matching_seeds.first().map(|s| (*s).clone()))
+        .or_else(|| topic_name_terms.first().cloned());
+    let (source, matched_tag) = if corroborated && vector_hit {
         ("both", matched)
     } else if tag_hit {
         ("tag", matched)
@@ -462,15 +738,20 @@ struct TopicDef {
     id: i64,
     seeds: HashSet<String>,
     muted: HashSet<String>,
-    threshold: f64,
+    broad: HashSet<String>,
+    name_terms: Vec<String>,
     pinned: bool,
+    /// Relative cut for this topic's sensitivity (see [`vector_z_cut`]).
+    z_cut: f64,
+    /// The stored query-text centroid, kept as the last-resort model seed.
     centroid: Option<Vec<f32>>,
     centroid_model: Option<String>,
-    centroid_dim: Option<i64>,
+    model: Option<Arc<TopicModel>>,
 }
 
 fn load_defs(conn: &Connection) -> AppResult<Vec<TopicDef>> {
     let active = active_embedding_model(conn);
+    let (tag_counts, tagged_articles) = db::tag_document_frequencies(conn)?;
     let mut defs = Vec::new();
     for topic in db::list_topics(conn)? {
         let centroid = db::topic_centroid(conn, topic.id)?;
@@ -489,33 +770,46 @@ fn load_defs(conn: &Connection) -> AppResult<Vec<TopicDef>> {
         } else {
             None
         };
-        let (model, dim) = if scoreable { (model, dim) } else { (None, None) };
+        let seeds: HashSet<String> = topic.seed_tags.into_iter().collect();
+        let muted: HashSet<String> = topic.muted_tags.into_iter().collect();
+        let broad = broad_seeds(&tag_counts, tagged_articles, &seeds);
+        let name_terms = topic_name_terms(&topic.name);
+        let (model_id, vector_model) = match active.as_deref() {
+            Some(model_id) => {
+                let key = (
+                    topic.id,
+                    model_id.to_string(),
+                    model_version(&topic.name, &seeds, &muted, topic.threshold),
+                );
+                let built = cached_model(conn, &key, |candidates| {
+                    build_topic_model(
+                        conn,
+                        model_id,
+                        &name_terms,
+                        &seeds,
+                        &broad,
+                        vec.as_deref(),
+                        candidates,
+                    )
+                });
+                (Some(model_id.to_string()), built)
+            }
+            None => (None, None),
+        };
         defs.push(TopicDef {
             id: topic.id,
-            seeds: topic.seed_tags.into_iter().collect(),
-            muted: topic.muted_tags.into_iter().collect(),
-            threshold: topic.threshold,
+            broad,
+            name_terms,
+            seeds,
+            muted,
             pinned: topic.pinned,
+            z_cut: vector_z_cut(topic.threshold),
             centroid: vec,
-            centroid_model: model,
-            centroid_dim: dim,
+            centroid_model: model_id,
+            model: vector_model,
         });
     }
     Ok(defs)
-}
-
-/// Vector usable for this topic: only when the model and dimension match the
-/// topic's cached centroid — never mix engines.
-fn usable_vec<'a>(
-    def: &TopicDef,
-    article_vec: Option<&'a [f32]>,
-    article_model: Option<&str>,
-    article_dim: Option<i64>,
-) -> Option<&'a [f32]> {
-    match (def.centroid_model.as_deref(), def.centroid_dim, article_model, article_dim) {
-        (Some(tm), Some(td), Some(am), Some(ad)) if tm == am && td == ad => article_vec,
-        _ => None,
-    }
 }
 
 /// The one age gate both the incremental matcher and the triage `+1.0` bonus
@@ -631,22 +925,22 @@ fn match_with_tags(
     // demoting it from the topics that were already rewritten.
     let mut decisions: Vec<(i64, Option<TopicScore>)> = Vec::with_capacity(defs.len());
     for def in &defs {
-        let stored = vectors.get(article_id, def.centroid_model.as_deref())?;
-        let (vec, model, dim) = match stored {
-            Some((v, m, d)) => (Some(v), Some(m), Some(d)),
-            None => (None, None, None),
+        let vector = match (&def.model, def.centroid_model.as_deref()) {
+            (Some(m), Some(model_id)) => vectors
+                .get(article_id, Some(model_id))?
+                .and_then(|(v, _, _)| m.admits(v, def.z_cut)),
+            _ => None,
         };
-        let usable = usable_vec(def, vec, model.as_deref(), dim);
         decisions.push((
             def.id,
             score_article_for_topic(
                 tags,
                 &title_lower,
-                usable,
+                vector,
                 &def.seeds,
                 &def.muted,
-                def.centroid.as_deref(),
-                def.threshold,
+                &def.broad,
+                &def.name_terms,
             ),
         ));
     }
@@ -697,19 +991,22 @@ pub fn pinned_topic_bonus_for_tags(
     for def in defs.iter().filter(|d| d.pinned) {
         // Best effort: the bonus is a heuristic, so a failed vector read just
         // means no bonus here; the caller's own write path reports errors.
-        let (vec, model, dim) = match vectors.get(article_id, def.centroid_model.as_deref()) {
-            Ok(Some((v, m, d))) => (Some(v), Some(m), Some(d)),
-            _ => (None, None, None),
+        let vector = match (&def.model, def.centroid_model.as_deref()) {
+            (Some(m), Some(model_id)) => vectors
+                .get(article_id, Some(model_id))
+                .ok()
+                .flatten()
+                .and_then(|(v, _, _)| m.admits(v, def.z_cut)),
+            _ => None,
         };
-        let usable = usable_vec(def, vec, model.as_deref(), dim);
         if score_article_for_topic(
             tags,
             &title.to_lowercase(),
-            usable,
+            vector,
             &def.seeds,
             &def.muted,
-            def.centroid.as_deref(),
-            def.threshold,
+            &def.broad,
+            &def.name_terms,
         )
         .is_some()
         {
@@ -728,17 +1025,32 @@ pub fn preview_matches(
 ) -> AppResult<TopicPreviewResult> {
     let seeds: HashSet<String> = input.seed_tags.iter().cloned().collect();
     let muted: HashSet<String> = input.muted_tags.iter().cloned().collect();
-    let candidates = db::topic_candidate_articles(conn, PREVIEW_WINDOW_DAYS)?;
-    let ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
+    let (tag_counts, tagged_articles) = db::tag_document_frequencies(conn)?;
+    let broad = broad_seeds(&tag_counts, tagged_articles, &seeds);
+    let name_terms = topic_name_terms(&input.name);
+    let candidates = db::topic_candidate_rows(conn, PREVIEW_WINDOW_DAYS)?;
+    let ids: Vec<i64> = candidates.iter().map(|(id, _, _)| *id).collect();
     let tag_map = db::article_tag_map(conn, &ids)?;
+    let topic_vec = centroid.map(|(v, _, _)| v);
+    // Same relative model the matcher will build, so the preview count is the
+    // number the user will actually get.
+    let model = centroid.and_then(|(_, model_id, _)| {
+        build_topic_model(
+            conn,
+            model_id,
+            &name_terms,
+            &seeds,
+            &broad,
+            topic_vec,
+            &candidates,
+        )
+    });
     let stored = match centroid {
-        Some((_, model, _)) => db::load_embeddings_for_articles(conn, model, &ids)?
+        Some((_, model_id, _)) => db::load_embeddings_for_articles(conn, model_id, &ids)?
             .into_iter()
             .collect::<HashMap<i64, Vec<f32>>>(),
         None => HashMap::new(),
     };
-    let topic_vec = centroid.map(|(v, _, _)| v);
-    let topic_dim = centroid.map(|(_, _, d)| d);
     let empty = HashSet::new();
     let mut result = TopicPreviewResult {
         total_matches: 0,
@@ -750,21 +1062,23 @@ pub fn preview_matches(
     // Keep the strongest few samples even though the candidate scan is not
     // pre-sorted. Source titles are only needed for the survivors.
     let mut samples: Vec<(f64, i64, String)> = Vec::new();
-    for (article_id, title) in &candidates {
+    let z_cut = vector_z_cut(input.threshold);
+    for (article_id, title, author) in &candidates {
         let tags = tag_map.get(article_id).unwrap_or(&empty);
-        let article_vec = stored.get(article_id).map(|v| v.as_slice());
-        let usable = match (topic_dim, article_vec) {
-            (Some(d), Some(v)) if d as usize == v.len() => Some(v),
+        let vector = match (&model, stored.get(article_id)) {
+            (Some(m), Some(v)) if vector_eligible(title, author.as_deref()) => {
+                m.admits(v, z_cut)
+            }
             _ => None,
         };
         if let Some((score, source, _)) = score_article_for_topic(
             tags,
             &title.to_lowercase(),
-            usable,
+            vector,
             &seeds,
             &muted,
-            topic_vec,
-            input.threshold,
+            &broad,
+            &name_terms,
         ) {
             result.total_matches += 1;
             if source == "vector" {
@@ -800,6 +1114,7 @@ pub fn rematch_topic(conn: &Connection, topic_id: i64, window_days: i64) -> AppR
         return Err(AppError::code("topicNotFound"));
     };
     let active = active_embedding_model(conn);
+    let (tag_counts, tagged_articles) = db::tag_document_frequencies(conn)?;
     let def = {
         let centroid = db::topic_centroid(conn, topic_id)?;
         let (blob, model, dim) = centroid
@@ -816,50 +1131,71 @@ pub fn rematch_topic(conn: &Connection, topic_id: i64, window_days: i64) -> AppR
         } else {
             None
         };
-        let (model, dim) = if scoreable { (model, dim) } else { (None, None) };
+        let model = if scoreable { model } else { None };
+        let seeds: HashSet<String> = topic.seed_tags.into_iter().collect();
+        let muted: HashSet<String> = topic.muted_tags.into_iter().collect();
+        let broad = broad_seeds(&tag_counts, tagged_articles, &seeds);
+        let name_terms = topic_name_terms(&topic.name);
         TopicDef {
             id: topic.id,
-            seeds: topic.seed_tags.into_iter().collect(),
-            muted: topic.muted_tags.into_iter().collect(),
-            threshold: topic.threshold,
+            broad,
+            name_terms,
+            seeds,
+            muted,
             pinned: topic.pinned,
+            z_cut: vector_z_cut(topic.threshold),
             centroid: vec,
             centroid_model: model,
-            centroid_dim: dim,
+            model: None,
         }
     };
-    let candidates = db::topic_candidate_articles(conn, window_days)?;
-    let ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
+    let candidates = db::topic_candidate_rows(conn, window_days)?;
+    let ids: Vec<i64> = candidates.iter().map(|(id, _, _)| *id).collect();
     let tag_map = db::article_tag_map(conn, &ids)?;
     // Load this model's vectors for the window candidates only, then score in
     // memory. Reading the whole model index would hash the body of every
     // article in the library for each topic rematch.
-    let stored = match def.centroid_model.as_deref() {
+    // The vector lane needs the active engine, not a stored centroid: a new
+    // topic has no centroid yet and must still be matchable by its title seeds.
+    // A stale centroid is never scored, and only a centroid embedded by the
+    // active model is allowed in as the fallback seed.
+    let stored = match active.as_deref() {
         Some(model) => db::load_embeddings_for_articles(conn, model, &ids)?
             .into_iter()
             .collect::<HashMap<i64, Vec<f32>>>(),
         None => HashMap::new(),
     };
+    let model = active.as_deref().and_then(|model_id| {
+        build_topic_model(
+            conn,
+            model_id,
+            &def.name_terms,
+            &def.seeds,
+            &def.broad,
+            def.centroid.as_deref(),
+            &candidates,
+        )
+    });
     let mut rows: Vec<(i64, f64, &'static str, Option<String>)> = Vec::new();
-    for (article_id, title) in candidates {
+    for (article_id, title, author) in &candidates {
         let empty = HashSet::new();
-        let tags = tag_map.get(&article_id).unwrap_or(&empty);
-        let article_vec = stored.get(&article_id).map(|v| v.as_slice());
-        let usable = if def.centroid_dim.map(|d| d as usize == article_vec.map(|v| v.len()).unwrap_or(0)).unwrap_or(false) {
-            article_vec
-        } else {
-            None
+        let tags = tag_map.get(article_id).unwrap_or(&empty);
+        let vector = match (&model, stored.get(article_id)) {
+            (Some(m), Some(v)) if vector_eligible(title, author.as_deref()) => {
+                m.admits(v, def.z_cut)
+            }
+            _ => None,
         };
         if let Some((score, source, tag)) = score_article_for_topic(
             tags,
             &title.to_lowercase(),
-            usable,
+            vector,
             &def.seeds,
             &def.muted,
-            def.centroid.as_deref(),
-            def.threshold,
+            &def.broad,
+            &def.name_terms,
         ) {
-            rows.push((article_id, score, source, tag));
+            rows.push((*article_id, score, source, tag));
         }
     }
     let count = rows.len();
@@ -1546,6 +1882,18 @@ mod tests {
         .unwrap();
     }
 
+    /// The topic model estimates its similarity band from the corpus (it needs
+    /// ≥50 vectors), so small fixtures must supply a background population.
+    /// These vectors sit far from `[1, 0]`, so none of them joins the topic.
+    fn seed_filler_vectors(conn: &Connection, model: &str, n: usize) {
+        for i in 0..n {
+            let id = seed_article(conn, &format!("filler-{i}"), &format!("filler story {i}"), 1);
+            set_tags(conn, id, &["filler"]);
+            let tilt = (i as f32) * 0.001 - 0.03;
+            set_vec(conn, id, model, &[tilt, 1.0]);
+        }
+    }
+
     fn approx(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-6, "{a} != {b}");
     }
@@ -1556,62 +1904,59 @@ mod tests {
         tags.insert("spam".to_string());
         let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
         let muted: HashSet<String> = ["spam"].iter().map(|s| s.to_string()).collect();
-        let topic_vec = [1.0f32, 0.0, 0.0];
-        let article_vec = [0.95f32, 0.0, 0.0];
         assert!(score_article_for_topic(
-            &tags, "spam post", Some(&article_vec), &seeds, &muted, Some(&topic_vec), 0.60
+            &tags,
+            "spam post",
+            Some(0.99),
+            &seeds,
+            &muted,
+            &HashSet::new(),
+            &["ai".to_string()],
         )
         .is_none());
     }
 
+    /// The vector lane admits on its own once the caller has cleared the topic's
+    /// relative cut — this is what rescues a cross-language or paraphrased
+    /// story whose title carries none of the seed words.
     #[test]
     fn topic_cross_language_vector_recall_without_tag_overlap() {
-        let tags = HashSet::new();
         let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
         let muted = HashSet::new();
-        let topic_vec = [1.0f32, 0.0];
-        let cosine = 0.88f64;
-        let article_vec = [cosine as f32, (1.0f64 - cosine.powi(2)).sqrt() as f32];
         let (score, source, tag) = score_article_for_topic(
-            &tags,
+            &HashSet::new(),
             "标题不同",
-            Some(&article_vec),
+            Some(0.88),
             &seeds,
             &muted,
-            Some(&topic_vec),
-            DEFAULT_THRESHOLD,
+            &HashSet::new(),
+            &["ai".to_string()],
         )
         .expect("vector recall");
-        approx(score, cosine);
+        approx(score, 0.88);
         assert_eq!(source, "vector");
         assert!(tag.is_none());
     }
 
+    /// Absolute cosines cannot separate topics: the whole library sits in one
+    /// cone (mean 0.8406, sd 0.0311), so 0.88 is ordinary. Admission is
+    /// relative to the topic's own band instead, with the stored threshold
+    /// mapping onto a z cut.
     #[test]
-    fn topic_vector_floor_rejects_the_corpus_baseline() {
-        let tags = HashSet::new();
-        let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
-        let muted = HashSet::new();
-        let topic_vec = [1.0f32, 0.0];
-        // The old 0.60 default let this through; measured on a real library the
-        // minimum cosine over the whole corpus is 0.725, so anything in the old
-        // band was a guaranteed false hit.
-        for cosine in [0.60f64, 0.725, 0.80] {
-            let article_vec = [cosine as f32, (1.0f64 - cosine.powi(2)).sqrt() as f32];
-            assert!(
-                score_article_for_topic(
-                    &tags,
-                    "unrelated",
-                    Some(&article_vec),
-                    &seeds,
-                    &muted,
-                    Some(&topic_vec),
-                    MIN_THRESHOLD,
-                )
-                .is_none(),
-                "cosine {cosine} must not match at the floor"
-            );
-        }
+    fn vector_admission_is_relative_to_the_topic_band() {
+        let model = TopicModel {
+            seeds: vec![vec![1.0, 0.0]],
+            mean: 0.84,
+            std: 0.03,
+        };
+        // 0.88 is +1.33σ — inside the band every generic story occupies.
+        assert!(model.admits(&[0.88, 0.475], 2.0).is_none());
+        // 0.94 is +3.33σ — outside everything but the topic's own stories.
+        let admitted = model.admits(&[0.94, 0.341], 2.0).expect("+3.3σ admits");
+        assert!(admitted > 0.93);
+        approx(vector_z_cut(DEFAULT_THRESHOLD), 2.0);
+        approx(vector_z_cut(MIN_THRESHOLD), Z_CUT_LOOSE);
+        approx(vector_z_cut(MAX_THRESHOLD), Z_CUT_STRICT);
     }
 
     #[test]
@@ -1650,8 +1995,16 @@ mod tests {
         // is a boundary test on that exact string.
         let hit = |title: &str| {
             let lower = title.to_lowercase();
-            score_article_for_topic(&tags, &lower, None, &seeds, &muted, None, DEFAULT_THRESHOLD)
-                .is_some()
+            score_article_for_topic(
+                &tags,
+                &lower,
+                None,
+                &seeds,
+                &muted,
+                &HashSet::new(),
+                &["ai".to_string()],
+            )
+            .is_some()
         };
         assert!(hit("new ai agents are here"));
         assert!(hit("AI 智能体"));
@@ -1666,8 +2019,8 @@ mod tests {
             None,
             &cjk_seeds,
             &muted,
-            None,
-            DEFAULT_THRESHOLD
+            &HashSet::new(),
+            &["模型".to_string()],
         )
         .is_some());
         // Multi-word seeds keep matching across punctuation.
@@ -1678,8 +2031,8 @@ mod tests {
             None,
             &rust_seeds,
             &muted,
-            None,
-            DEFAULT_THRESHOLD
+            &HashSet::new(),
+            &["node".to_string()],
         )
         .is_some());
     }
@@ -1690,10 +2043,14 @@ mod tests {
         tags.insert("ai".to_string());
         let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
         let muted = HashSet::new();
-        let topic_vec = [1.0f32, 0.0];
-        let article_vec = [1.0f32, 0.0];
         let (score, source, tag) = score_article_for_topic(
-            &tags, "ai", Some(&article_vec), &seeds, &muted, Some(&topic_vec), 0.60,
+            &tags,
+            "ai",
+            Some(0.93),
+            &seeds,
+            &muted,
+            &HashSet::new(),
+            &["ai".to_string()],
         )
         .unwrap();
         approx(score, 1.0);
@@ -1707,11 +2064,111 @@ mod tests {
         let seeds: HashSet<String> = ["rust"].iter().map(|s| s.to_string()).collect();
         let muted = HashSet::new();
         let (score, source, _) = score_article_for_topic(
-            &tags, "why rust is great", None, &seeds, &muted, None, 0.60,
+            &tags,
+            "why rust is great",
+            None,
+            &seeds,
+            &muted,
+            &HashSet::new(),
+            &["rust".to_string()],
         )
         .unwrap();
         approx(score, LITERAL_SCORE);
         assert_eq!(source, "tag");
+    }
+
+    /// A library-wide seed (`ai`, `news`) is not evidence on its own: it may
+    /// not pull an article into a topic, only corroborate a vector hit.
+    #[test]
+    fn broad_seed_cannot_admit_an_article_alone() {
+        let mut tags = HashSet::new();
+        tags.insert("ai".to_string());
+        let seeds: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
+        let broad: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
+        let muted = HashSet::new();
+        let name_terms = vec!["apple".to_string(), "intelligence".to_string()];
+        assert!(
+            score_article_for_topic(
+                &tags,
+                "a story about the weather",
+                None,
+                &seeds,
+                &muted,
+                &broad,
+                &name_terms,
+            )
+            .is_none(),
+            "the broad `ai` tag must not admit an unrelated article"
+        );
+
+        // A broad tag still counts as corroboration for a vector hit.
+        let cosine = 0.88f64;
+        let (score, source, tag) = score_article_for_topic(
+            &tags,
+            "a story about the weather",
+            Some(cosine),
+            &seeds,
+            &muted,
+            &broad,
+            &name_terms,
+        )
+        .expect("vector hit with tag corroboration");
+        approx(score, cosine + BOTH_BOOST);
+        assert_eq!(source, "both");
+        assert_eq!(tag.as_deref(), Some("ai"));
+    }
+
+    /// A title admits an article only when it names the topic: a single seed
+    /// word (`apple`, `ios`) is a fragment of "Apple Intelligence", not the
+    /// topic. Measured on a real library, 370 `apple` and 169 `ios` titles came
+    /// from this lane, none of them about Apple Intelligence.
+    #[test]
+    fn title_must_name_the_topic_not_a_single_seed() {
+        let tags = HashSet::new();
+        let seeds: HashSet<String> = ["ai", "apple", "ios"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let muted = HashSet::new();
+        let broad: HashSet<String> = ["ai"].iter().map(|s| s.to_string()).collect();
+        let name_terms = vec!["apple".to_string(), "intelligence".to_string()];
+        let hits = |title: &str| {
+            score_article_for_topic(
+                &tags,
+                &title.to_lowercase(),
+                None,
+                &seeds,
+                &muted,
+                &broad,
+                &name_terms,
+            )
+            .is_some()
+        };
+        assert!(hits("Apple Intelligence completes regulatory registration in China"));
+        assert!(!hits("Apple TV earns 15 Critics Choice Awards nominations"));
+        assert!(!hits("Surge iOS"), "a seed outside the name is not the topic");
+        assert!(!hits("Deals: Rare MacBook Neo discounts from $650"));
+
+        // A specific seed tag still admits on its own, as the review asked.
+        let mut tagged = HashSet::new();
+        tagged.insert("apple".to_string());
+        assert!(score_article_for_topic(
+            &tagged,
+            "some unrelated title",
+            None,
+            &seeds,
+            &muted,
+            &broad,
+            &name_terms,
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn topic_name_terms_splits_latin_and_keeps_cjk_whole() {
+        assert_eq!(topic_name_terms("Apple Intelligence"), ["apple", "intelligence"]);
+        assert_eq!(topic_name_terms("AI 智能体"), ["ai", "智能体"]);
+        assert_eq!(topic_name_terms("C++"), ["c++"]);
     }
 
     #[test]
@@ -1904,7 +2361,7 @@ mod tests {
         let article = db::NewArticle {
             guid: "sponsored".into(),
             url: None,
-            title: "Sponsored ai picks".into(),
+            title: "Sponsored AI Agents picks".into(),
             author: None,
             summary: None,
             content_html: None,
@@ -1950,7 +2407,7 @@ mod tests {
         let conn = conn();
         let tagged = seed_article(&conn, "tagged", "AI roundup", 1);
         set_tags(&conn, tagged, &["ai"]);
-        let vector_only = seed_article(&conn, "vector-only", "完全不同标题", 1);
+        let vector_only = seed_article(&conn, "vector-only", "完全不同标题的深度报道", 1);
         set_tags(&conn, vector_only, &["unrelated"]);
         let topic = new_topic(&conn, &["ai"], 0.60);
 
@@ -1967,6 +2424,7 @@ mod tests {
         .unwrap();
         set_vec(&conn, tagged, &old_model, &[1.0, 0.0]);
         set_vec(&conn, vector_only, &old_model, &[1.0, 0.0]);
+        seed_filler_vectors(&conn, &old_model, 60);
         assert_eq!(rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap(), 2);
 
         // The new model cannot embed here, so the refresh gives up before
@@ -2068,6 +2526,7 @@ mod tests {
         )
         .unwrap();
         set_vec(&conn, article, &active, &[1.0, 0.0]);
+        seed_filler_vectors(&conn, &active, 60);
         rematch_topic(&conn, topic, REMATCH_WINDOW_DAYS).unwrap();
         let before: i64 = conn
             .query_row(
@@ -2223,3 +2682,4 @@ mod tests {
         assert!(items[0].milestone.is_some());
     }
 }
+

@@ -15,7 +15,6 @@ import FeedAvatar from "./FeedAvatar";
 import PromptDialog from "./PromptDialog";
 import TopicEditorDialog from "./TopicEditorDialog";
 import TopicHealthDialog from "./TopicHealthDialog";
-import TopicHeatStrip from "./TopicHeatStrip";
 
 interface Props {
   onAddFeed: () => void;
@@ -118,8 +117,6 @@ export default function Sidebar({
   const select = useUi((s) => s.select);
   const briefingOpen = useUi((s) => s.briefingOpen);
   const setBriefingOpen = useUi((s) => s.setBriefingOpen);
-  const topicsOverviewOpen = useUi((s) => s.topicsOverviewOpen);
-  const setTopicsOverviewOpen = useUi((s) => s.setTopicsOverviewOpen);
   const aiChatOpen = useUi((s) => s.aiChatOpen);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
   const showCounts = useUi((s) => s.prefs.showSidebarCounts);
@@ -131,12 +128,6 @@ export default function Sidebar({
   const counts = useQuery({ queryKey: ["counts"], queryFn: api.smartCounts });
   const tags = useQuery({ queryKey: ["tags"], queryFn: api.listTags });
   const topicsQuery = useQuery({ queryKey: ["topics"], queryFn: api.listTopics });
-  // Shared with the topic board; only the 14-day counts are read here for the
-  // compact heat strip on each sidebar lane row.
-  const overviewsQuery = useQuery({
-    queryKey: ["topic-overviews"],
-    queryFn: api.listTopicOverviews,
-  });
   const [topicEditor, setTopicEditor] = useState<{
     topic?: Topic | null;
     seedTag?: string;
@@ -242,8 +233,7 @@ export default function Sidebar({
   const allFeeds = feeds.data ?? [];
   const allFolders = folders.data ?? [];
   const allTags = tags.data ?? [];
-  const isActive = (q: ArticleQuery) =>
-    !briefingOpen && !topicsOverviewOpen && sameQuery(q, query);
+  const isActive = (q: ArticleQuery) => !briefingOpen && sameQuery(q, query);
 
   // Keep the selected feed in view. Opening an article from search jumps the
   // selection to a feed that may be scrolled out of sight — or hidden inside a
@@ -562,11 +552,9 @@ export default function Sidebar({
     // DOM window listener would never receive them.
     const refresh = () => {
       void qc.invalidateQueries({ queryKey: ["topics"] });
-      void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
       // Topic edits re-run the matcher: membership and the derived timeline
       // go stale with the lane list.
       void qc.invalidateQueries({ queryKey: ["topic-articles"] });
-      void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
       void qc.invalidateQueries({ queryKey: ["article-topics"] });
     };
     let disposed = false;
@@ -586,11 +574,9 @@ export default function Sidebar({
 
   const refreshTopics = () => {
     void qc.invalidateQueries({ queryKey: ["topics"] });
-    void qc.invalidateQueries({ queryKey: ["topic-overviews"] });
     // A mounted TopicDetailList owns its own query — a seed/tag/threshold edit
     // changes its membership and stats, and only this key carries them.
     void qc.invalidateQueries({ queryKey: ["topic-articles"] });
-    void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
     void qc.invalidateQueries({ queryKey: ["article-topics"] });
     actions.refreshAfterBulk();
   };
@@ -711,10 +697,6 @@ export default function Sidebar({
         aria-hidden
       />
       <span className="sb-label">{topic.name}</span>
-      {(() => {
-        const counts = overviewsQuery.data?.find((o) => o.id === topic.id)?.dailyCounts14d;
-        return counts ? <TopicHeatStrip counts={counts} mini /> : null;
-      })()}
       {showCounts && topic.unreadCount > 0 && (
         <span className="sb-count">{topic.unreadCount}</span>
       )}
@@ -821,12 +803,6 @@ export default function Sidebar({
           onClick={() => select({ kind: "aiDedup" }, t("smart.aiDedup"))}
         />
         <SbItem
-          icon="grid"
-          label={t("topics.libraryNav")}
-          active={topicsOverviewOpen}
-          onClick={() => setTopicsOverviewOpen(true)}
-        />
-        <SbItem
           icon="sparkle"
           label={t("briefing.title")}
           active={briefingOpen}
@@ -857,6 +833,7 @@ export default function Sidebar({
           <button
             type="button"
             className="sb-topic-empty"
+            title={t("topics.emptyCollectHint")}
             onClick={() => setTopicEditor({})}
           >
             + {t("topics.emptyHint")}

@@ -929,25 +929,54 @@ export default function ArticleList({ onToast }: Props) {
           <div className="list-head-actions">
             {!timelineMode && (
               <>
+                {/* Sort and the unread toggle are icon-only and live on row one:
+                    their labels pushed row two past the narrow list pane. The
+                    arrow shows the direction; each title spells it out. */}
+                {!topicDetailMode && (
+                  <>
+                    <button
+                      className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
+                      onClick={toggleSort}
+                      title={`${t("articleList.sort")} · ${
+                        sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")
+                      }`}
+                      aria-label={t("articleList.sort")}
+                    >
+                      <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
+                    </button>
+                    <button
+                      className={`list-meta-btn ${unreadOnly ? "on" : ""}`}
+                      onClick={toggleUnreadOnly}
+                      title={`${t("articleList.hideRead")} · ${
+                        unreadOnly ? t("articleList.unreadOnly") : t("smart.all")
+                      }`}
+                      aria-label={t("articleList.hideRead")}
+                    >
+                      <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
+                    </button>
+                  </>
+                )}
                 {!triageProtected && (
                   <button
                     className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
                     onClick={() => startTriage()}
-                    title={t("triage.runBtn")}
+                    title={
+                      triageRun.running
+                        ? t("triage.running", { done: triageRun.done, total: triageRun.total })
+                        : t("triage.runBtn")
+                    }
+                    aria-label={t("triage.runBtn")}
                   >
                     <Icon name="sparkle" size={12} />
-                    {triageRun.running
-                      ? t("triage.running", { done: triageRun.done, total: triageRun.total })
-                      : t("triage.runBtn")}
                   </button>
                 )}
                 <button
                   className="list-meta-btn"
                   onClick={markAll}
-                  title={t("articleList.markAllRead")}
+                  title={`${t("articleList.markAllRead")} · ${t("articleList.markRead")}`}
+                  aria-label={t("articleList.markAllRead")}
                 >
                   <Icon name="check-all" size={12} />
-                  {t("articleList.markRead")}
                 </button>
               </>
             )}
@@ -977,39 +1006,15 @@ export default function ArticleList({ onToast }: Props) {
           </div>
         </div>
 
-        {/* Row 2: the filters and view switches, then one segmented control for
-            the reading mode and dedup. Wraps at narrow widths: the mode control
-            drops to the next line instead of pushing any control out of the pane. */}
+        {/* Row 2: the filters and view switches. Everything left here must fit
+            the narrowest pane on one line — sort and the unread toggle moved up
+            to row one for exactly that. */}
         <div className="list-toolbar">
-          {!timelineMode && !topicDetailMode && (
-            <>
-              <button
-                className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
-                onClick={toggleSort}
-                title={t("articleList.sort")}
-              >
-                <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
-                {sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")}
-              </button>
-              <button
-                className={`list-meta-btn ${unreadOnly ? "on" : ""}`}
-                onClick={toggleUnreadOnly}
-                title={t("articleList.hideRead")}
-              >
-                <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
-                {unreadOnly ? t("articleList.unreadOnly") : t("smart.all")}
-              </button>
-            </>
-          )}
           {topicId != null && (
-            <span
-              className="topic-view-toggle"
-              role="group"
-              aria-label={t("topics.viewList")}
-            >
+            <div className="s-seg" role="group" aria-label={t("topics.viewList")}>
               <button
                 type="button"
-                className={`triage-pill ${topicViewMode === "list" ? "on" : ""}`}
+                className={topicViewMode === "list" ? "on" : ""}
                 aria-pressed={topicViewMode === "list"}
                 onClick={() => setTopicViewMode("list")}
               >
@@ -1017,49 +1022,50 @@ export default function ArticleList({ onToast }: Props) {
               </button>
               <button
                 type="button"
-                className={`triage-pill ${topicViewMode === "timeline" ? "on" : ""}`}
+                className={topicViewMode === "timeline" ? "on" : ""}
                 aria-pressed={topicViewMode === "timeline"}
                 onClick={() => setTopicViewMode("timeline")}
               >
                 {t("topics.viewTimeline")}
               </button>
-            </span>
-          )}
-          {/* The pills filter the generic browse/topic query; TopicDetailList has
-              its own evidence and briefing filters and ignores this one, so in
-              detail mode they would look active while changing nothing on screen. */}
-          {!triageProtected && !timelineMode && !topicDetailMode && (
-            <div className="triage-filter-bar" role="group" aria-label={t("triage.runBtn")}>
-              {(
-                [
-                  ["all", t("triage.filterAll"), triageCounts.data?.allVisible ?? 0],
-                  ["pick", t("triage.filterPick"), triageCounts.data?.pick ?? 0],
-                  ["untriaged", t("triage.filterUntriaged"), triageCounts.data?.untriaged ?? 0],
-                  ["low", t("triage.filterLow"), triageCounts.data?.lowReview ?? 0],
-                ] as [TriageFilter, string, number][]
-              ).map(([key, label, count]) => (
-                <button
-                  key={key}
-                  type="button"
-                  className={`triage-pill ${triageFilter === key ? "on" : ""}`}
-                  aria-pressed={triageFilter === key}
-                  onClick={() => setTriageFilter(key)}
-                >
-                  {key === "pick" ? "✦ " : ""}
-                  {label} {count}
-                </button>
-              ))}
             </div>
           )}
+          {/* Filter the generic browse/topic query. One compact select instead of
+              four pills: at a narrow pane the pills alone were wider than the
+              list. TopicDetailList has its own evidence/briefing filters and
+              ignores this one, so in detail mode it would look active while
+              changing nothing on screen. Rendered only once a triage run has
+              produced something to filter, so a fresh library has no placeholder. */}
+          {!triageProtected && !timelineMode && !topicDetailMode && triageCounts.data &&
+            (triageCounts.data.pick > 0 ||
+              triageCounts.data.lowReview > 0 ||
+              triageFilter !== "all") && (
+              <select
+                className="s-select triage-filter-select"
+                aria-label={t("triage.runBtn")}
+                value={triageFilter}
+                onChange={(e) => setTriageFilter(e.target.value as TriageFilter)}
+              >
+                {(
+                  [
+                    ["all", t("triage.filterAll"), triageCounts.data.allVisible],
+                    ["pick", t("triage.filterPick"), triageCounts.data.pick],
+                    ["untriaged", t("triage.filterUntriaged"), triageCounts.data.untriaged],
+                    ["low", t("triage.filterLow"), triageCounts.data.lowReview],
+                  ] as [TriageFilter, string, number][]
+                ).map(([key, label, count]) => (
+                  <option key={key} value={key}>
+                    {key === "pick" ? "✦ " : ""}
+                    {label} {count}
+                  </option>
+                ))}
+              </select>
+            )}
           {/* One control for the reading mode: original text, auto-translate, and
               the on-demand AI dedup run, so three separate pills become one row. */}
-          <div
-            className="list-translate-toggle"
-            role="group"
-            aria-label={t("articleList.translateMode")}
-          >
+          <div className="s-seg" role="group" aria-label={t("articleList.translateMode")}>
             <button
-              className={`list-translate-btn ${listTranslateMode === "off" ? "on" : ""}`}
+              className={listTranslateMode === "off" ? "on" : ""}
               type="button"
               title={t("articleList.translateOff")}
               aria-pressed={listTranslateMode === "off"}
@@ -1069,7 +1075,7 @@ export default function ArticleList({ onToast }: Props) {
               {t("articleList.translateOffShort")}
             </button>
             <button
-              className={`list-translate-btn ${listTranslateMode === "auto" ? "on" : ""}`}
+              className={listTranslateMode === "auto" ? "on" : ""}
               type="button"
               title={t("articleList.translateAuto")}
               aria-pressed={listTranslateMode === "auto"}
@@ -1080,7 +1086,7 @@ export default function ArticleList({ onToast }: Props) {
             </button>
             {canDedup && (
               <button
-                className={`list-translate-btn ${dedupRunning ? "on" : ""}`}
+                className={dedupRunning ? "on" : ""}
                 type="button"
                 disabled={dedupRunning}
                 title={t("dedup.buttonTooltip")}

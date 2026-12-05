@@ -179,6 +179,7 @@ export default function TopicTimelineView({
     });
   }, [timeline.data]);
   const focusCount = strip.find((c) => c.date === focusDate)?.count ?? 0;
+  const todayDate = new Date().toISOString().slice(0, 10);
 
   const rows = useMemo<Row[]>(() => {
     const out: Row[] = [];
@@ -402,10 +403,10 @@ export default function TopicTimelineView({
   return (
     <div className="topic-timeline" role="region" aria-label={t("topics.viewTimeline")}>
       <div className="topic-timeline-bar">
-        <div className="topic-days-toggle" role="group">
+        <div className="s-seg" role="group" aria-label={t("topics.dayStripLabel")}>
           <button
             type="button"
-            className={`triage-pill ${days === 14 ? "on" : ""}`}
+            className={days === 14 ? "on" : ""}
             aria-pressed={days === 14}
             onClick={() => onDaysChange(14)}
           >
@@ -413,7 +414,7 @@ export default function TopicTimelineView({
           </button>
           <button
             type="button"
-            className={`triage-pill ${days === 30 ? "on" : ""}`}
+            className={days === 30 ? "on" : ""}
             aria-pressed={days === 30}
             onClick={() => onDaysChange(30)}
           >
@@ -437,13 +438,14 @@ export default function TopicTimelineView({
             // Fourteen `MM-DD` labels cannot fit a 388px column, so the month
             // is spelled out only on the first cell and when it changes.
             const newMonth = i === 0 || cell.date.slice(5, 7) !== strip[i - 1].date.slice(5, 7);
+            const isToday = cell.date === todayDate;
             return (
               <button
                 key={cell.date}
                 type="button"
                 className={`topic-daystrip-cell ${level === "" ? "is-empty" : level} ${
                   focusDate === cell.date ? "on" : ""
-                }`}
+                } ${isToday ? "is-today" : ""}`}
                 aria-pressed={focusDate === cell.date}
                 title={`${cell.date} · ${cell.count}`}
                 onClick={() => setFocusDate((d) => (d === cell.date ? null : cell.date))}

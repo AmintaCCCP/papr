@@ -7,6 +7,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useUi } from "../store";
 import { isComposingKey } from "../lib/ime";
+import Icon from "./Icon";
 import type { TopicHealthReport } from "../types";
 
 interface Props {
@@ -146,23 +147,31 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
   const pct = (n: number) => (total > 0 ? Math.round((n / total) * 100) : 0);
 
   return (
-    <div className="modal-backdrop" {...backdropProps}>
+    <div className="settings-backdrop" {...backdropProps}>
       <div
-        className="modal topic-health"
+        className="settings-window topic-health-window"
         role="dialog"
         aria-modal="true"
         aria-label={t("topics.healthTitle")}
         ref={dialogRef}
+        onClick={(e) => e.stopPropagation()}
       >
-        <div className="modal-head">
-          <h2>
-            {t("topics.healthTitle")} · {topicName}
-          </h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label={t("common.close")}>
-            ×
+        <div className="settings-content">
+          <div className="settings-header">
+            <h2>
+              {t("topics.healthTitle")} · {topicName}
+            </h2>
+          </div>
+          <button
+            type="button"
+            className="settings-close"
+            onClick={onClose}
+            aria-label={t("common.close")}
+            title={t("common.close")}
+          >
+            <Icon name="x" size={15} />
           </button>
-        </div>
-        <div className="modal-body topic-health-body">
+          <div className="settings-scroll topic-health-body">
           <p className="topic-health-subtitle">{t("topics.healthSubtitle")}</p>
 
           {report.isLoading && <div className="topic-preview-muted">{t("common.loading")}</div>}
@@ -321,10 +330,11 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
             </div>
           )}
         </div>
-        <div className="modal-foot">
-          <button type="button" className="s-btn" onClick={onClose}>
-            {t("common.close")}
-          </button>
+          <div className="topic-dialog-actions">
+            <button type="button" className="s-btn" onClick={onClose}>
+              {t("common.close")}
+            </button>
+          </div>
         </div>
       </div>
     </div>

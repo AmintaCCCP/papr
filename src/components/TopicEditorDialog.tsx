@@ -378,6 +378,8 @@ export default function TopicEditorDialog({
           </button>
 
           <div className="settings-scroll topic-dialog-body">
+            <p className="integ-hint">{t("topics.editorIntro")}</p>
+
             <label className="integ-field">
               <span>{t("topics.nameLabel")}</span>
               <input
@@ -389,6 +391,7 @@ export default function TopicEditorDialog({
                 {...NO_AUTOCORRECT}
               />
             </label>
+            <p className="integ-hint">{t("topics.nameHint")}</p>
 
             <div className="integ-field">
               <span>{t("topics.colorLabel")}</span>
@@ -405,10 +408,13 @@ export default function TopicEditorDialog({
                   />
                 ))}
               </div>
+              <p className="integ-hint">{t("topics.colorHint")}</p>
             </div>
 
             <div className="integ-field">
               <span>{t("topics.seedTagsLabel")}</span>
+              <p className="integ-hint">{t("topics.seedTagsHint")}</p>
+              <p className="integ-hint">{t("topics.muteHint")}</p>
               <div className="topic-dialog-tags">
                 {seedTags.map((tag) => (
                   <span key={tag} className="tag">
@@ -498,7 +504,7 @@ export default function TopicEditorDialog({
                           if (!disabled && listCurrent) toggleSeedTag(row.tagNorm);
                         }}
                       >
-                        <span>#{row.tagDisplay}</span>
+                        <span className="topic-tag-label">#{row.tagDisplay}</span>
                         <span className="topic-tag-meta">
                           {row.articleCount}
                           {t("topics.seedTagsCountUnit")}
@@ -546,6 +552,7 @@ export default function TopicEditorDialog({
                 {...NO_AUTOCORRECT}
               />
             </label>
+            <p className="integ-hint">{t("topics.descriptionHint")}</p>
 
             <div className="integ-field">
               <span>{t("topics.sensitivityLabel")}</span>
@@ -562,6 +569,7 @@ export default function TopicEditorDialog({
                   </button>
                 ))}
               </div>
+              <p className="integ-hint">{t("topics.sensitivityHint")}</p>
             </div>
 
             <label className="topic-dialog-check">
@@ -573,6 +581,7 @@ export default function TopicEditorDialog({
               />
               <span>{t("topics.pinnedToBriefing")}</span>
             </label>
+            <p className="integ-hint">{t("topics.pinnedHint")}</p>
 
             {/* Fixed-height slot: the previous result stays on screen while the
                 next one computes (stale-while-fetching), so the dialog neither

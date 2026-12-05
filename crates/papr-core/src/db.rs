@@ -6899,6 +6899,25 @@ pub fn topic_candidate_articles(conn: &Connection, window_days: i64) -> AppResul
     Ok(rows)
 }
 
+/// Candidate rows for topic scoring: id, title, author. Author is only read to
+/// drop the "title is just the channel name" rows that pollute vector matching.
+pub fn topic_candidate_rows(
+    conn: &Connection,
+    window_days: i64,
+) -> AppResult<Vec<(i64, String, Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.title, a.author FROM articles a
+         WHERE a.article_kind = 'standard'
+           AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', '-' || ?1 || ' days')",
+    )?;
+    let rows = stmt
+        .query_map(params![window_days], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// Tags for a set of articles, keyed by article id.
 pub fn article_tag_map(
     conn: &Connection,
@@ -6916,6 +6935,28 @@ pub fn article_tag_map(
         out.insert(*id, tags);
     }
     Ok(out)
+}
+
+/// How many articles carry each AI tag, plus how many articles carry any tag.
+///
+/// Topic matching uses this to separate a discriminating seed (`apple`) from a
+/// library-wide label (`ai`, `news`): a tag that most tagged articles carry
+/// says nothing about which topic an article belongs to, so it may only
+/// corroborate other evidence. Computed when matching so no migration is
+/// needed; the tag table is small enough for one grouped scan.
+pub fn tag_document_frequencies(conn: &Connection) -> AppResult<(HashMap<String, i64>, i64)> {
+    let mut stmt = conn.prepare(
+        "SELECT tag_norm, COUNT(*) FROM article_ai_tags GROUP BY tag_norm",
+    )?;
+    let counts = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+        .collect::<Result<HashMap<_, _>, _>>()?;
+    let total: i64 = conn.query_row(
+        "SELECT COUNT(DISTINCT article_id) FROM article_ai_tags",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok((counts, total))
 }
 
 /// Rank the AI tags already in the library for the lane editor. Tags that
@@ -8773,7 +8814,7 @@ mod tests {
         let mut article = NewArticle {
             guid: "t1".into(),
             url: None,
-            title: "Agents roundup".into(),
+            title: "AI Agents roundup".into(),
             author: None,
             summary: None,
             content_html: None,
