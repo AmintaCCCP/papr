@@ -8,7 +8,7 @@
 
 **A local-first RSS reader, built for reading in the AI era.**
 
-Upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) went dormant after v0.16.1; **this fork keeps actively building on the same baseline** — AI dedup & merge, non-destructive AI triage, topic swimlanes, hybrid semantic search, daily briefings, a global AI assistant, zero-key Ollama & budget guardrails, a rule engine, native social parsers, a local RSSHub engine, keyless translation, mobile PWA, and one-click export.
+Upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) went dormant after v0.16.1; **this fork keeps actively building on the same baseline** — AI dedup & merge, non-destructive AI triage, automatic topic categorization, hybrid semantic search, daily briefings, a global AI assistant, zero-key Ollama & budget guardrails, a rule engine, native social parsers, a local RSSHub engine, keyless translation, mobile PWA, and one-click export.
 
 <p>
   <img src="https://img.shields.io/badge/Data_Storage-100%25_Local-2ea44f?style=flat&logo=sqlite&logoColor=white" alt="100% Local Data" />
@@ -79,10 +79,10 @@ The core enhancements over upstream, following the storyline "subscribe → read
 - Never auto-delete or auto-mark read: low-score items collapse into a review drawer with one-click **Rescue** and batch mark-read (with 6-second undo).
 - Filter the list with `All | Pick | Untriaged | Low` pills, or drive triage from the CLI with `papr triage` and `papr list --triage`.
 
-### 🗂️ 5. Syntopica-Style Topic Swimlanes ([#38](https://github.com/AmintaCCCP/papr/pull/38))
+### 🗂️ 5. Topics — Automatic Topic Categorization ([#38](https://github.com/AmintaCCCP/papr/pull/38))
 
-- Group related reading into zero-LLM topic swimlanes using deterministic tag intersection, local vector cosine similarity, and title fallback matching.
-- Run **Topic Health Check** (Top 15 tags with one-click block/promote), explore a **14-day timeline view** with pinned milestones (`M` key) and synthesis prompts, and drag-reorder the sidebar **Topics** section (with 6-second undo).
+- Automatically collect matching articles into sidebar **Topics** with **zero LLM calls** using a local hybrid matcher: muted-tag exclusion, seed-tag intersection (broad tags with ≥10% library DF and ≥5 articles cannot admit alone), literal title fallback when untagged, and relative z-score local vector matching (Loose / Balanced / Strict sensitivity), with live 30-day match preview and pin-to-briefing boost.
+- Browse matched articles with evidence/briefing filters and match-reason badges, run **Topic Health Check** (30-day Top 15 contributing tags with broad-seed warnings and one-click mute or promote-to-seed), explore a **14/30-day timeline view** (`T` key) with pinned milestones (`M` key) and AI synthesis, and drag-reorder sidebar topics (with 6-second undo).
 - Inspect topics from the CLI via `papr topics` and `papr list --topic`.
 
 ### 🔍 6. Hybrid Semantic Search & CJK Trigram FTS5 ([#35](https://github.com/AmintaCCCP/papr/pull/35))
@@ -176,7 +176,7 @@ This fork fully inherits every upstream capability; the table below summarizes t
 | Inline AI summary / ask-the-article / digest | ✅ | ✅ plus a reworked summary card ([#3](https://github.com/AmintaCCCP/papr/pull/3)) |
 | AI dedup & merge (semantic, LLM) | ❌ (link-based dedup only) | ✅ [#30](https://github.com/AmintaCCCP/papr/pull/30), [#31](https://github.com/AmintaCCCP/papr/pull/31), [#32](https://github.com/AmintaCCCP/papr/pull/32) |
 | Non-destructive AI triage & interest profile | ❌ | ✅ [#36](https://github.com/AmintaCCCP/papr/pull/36) |
-| Syntopica-style topic swimlanes (zero-LLM, 14-day timeline) | ❌ | ✅ [#38](https://github.com/AmintaCCCP/papr/pull/38) |
+| Topics — automatic topic categorization (zero-LLM, 14/30-day timeline) | ❌ | ✅ [#38](https://github.com/AmintaCCCP/papr/pull/38) |
 | Hybrid semantic search (CJK trigram FTS5 + ONNX/Ollama RRF) | ❌ (basic FTS only) | ✅ [#35](https://github.com/AmintaCCCP/papr/pull/35) |
 | Zero-key Ollama, Fast/Strong routing & budget guardrails | ❌ | ✅ [#33](https://github.com/AmintaCCCP/papr/pull/33) |
 | AI Briefing page (time windows / scope / topics / history / follow-up) | ⚠️ partial (basic digest) | ✅ [#17](https://github.com/AmintaCCCP/papr/pull/17), [#3](https://github.com/AmintaCCCP/papr/pull/3) |
@@ -271,7 +271,7 @@ CLI builds are attached to this repository's **[Releases](https://github.com/Ami
 | Area | PRs |
 | --- | --- |
 | AI reading experience & dedup merge | [#3](https://github.com/AmintaCCCP/papr/pull/3), [#15](https://github.com/AmintaCCCP/papr/pull/15), [#30](https://github.com/AmintaCCCP/papr/pull/30), [#31](https://github.com/AmintaCCCP/papr/pull/31), [#32](https://github.com/AmintaCCCP/papr/pull/32) |
-| AI triage, topic swimlanes & hybrid search | [#35](https://github.com/AmintaCCCP/papr/pull/35), [#36](https://github.com/AmintaCCCP/papr/pull/36), [#38](https://github.com/AmintaCCCP/papr/pull/38) |
+| AI triage, Topics & hybrid search | [#35](https://github.com/AmintaCCCP/papr/pull/35), [#36](https://github.com/AmintaCCCP/papr/pull/36), [#38](https://github.com/AmintaCCCP/papr/pull/38) |
 | AI routing, Ollama & budget guardrails | [#33](https://github.com/AmintaCCCP/papr/pull/33) |
 | Global AI assistant & briefing | [#17](https://github.com/AmintaCCCP/papr/pull/17) |
 | Rule engine | [#12](https://github.com/AmintaCCCP/papr/pull/12), [#13](https://github.com/AmintaCCCP/papr/pull/13) |

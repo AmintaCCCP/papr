@@ -8,7 +8,7 @@
 
 **本地优先的 RSS 阅读器,为 AI 时代的阅读而生。**
 
-上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr) 在 v0.16.1 后停止更新;**本 fork 在同一基线上持续活跃增强**——AI 智能去重合并、渐进式主题泳道、无损 AI 分诊、混合语义搜索、每日简报、全局 AI 助手、免 Key Ollama 与预算护栏、规则引擎、社媒解析器、本地 RSSHub、免 Key 翻译、移动端 PWA、一键导出。
+上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr) 在 v0.16.1 后停止更新;**本 fork 在同一基线上持续活跃增强**——AI 智能去重合并、关注话题自动归类、无损 AI 分诊、混合语义搜索、每日简报、全局 AI 助手、免 Key Ollama 与预算护栏、规则引擎、社媒解析器、本地 RSSHub、免 Key 翻译、移动端 PWA、一键导出。
 
 <p>
   <img src="https://img.shields.io/badge/数据存储-100%25%20本地优先-success?style=flat&logo=database&logoColor=white" alt="100% 本地优先" />
@@ -49,12 +49,12 @@
 
 *顶部头图即为本功能的真实界面。*
 
-### 🗂️ 2. 渐进式主题泳道:Topic Swimlanes([#38](https://github.com/AmintaCCCP/papr/pull/38))
+### 🗂️ 2. 关注话题:自动按话题归类([#38](https://github.com/AmintaCCCP/papr/pull/38))
 
-- 零 LLM 的「标签交集 + 本地向量余弦 + 标题回退」三层匹配,将订阅文章自动归入持续追踪的主题泳道。
-- 话题体检:展示 Top 15 高频标签,支持一键屏蔽噪音标签或升格为独立主题。
-- 14 天脉络时间线:按时间线回顾主题演进,支持 `M` 键钉选里程碑文章并一键生成综合梳理 Prompt。
-- 侧边栏 Topics 分区支持拖拽排序与 6 秒撤销;CLI 同步提供 `papr topics` 与 `papr list --topic`。
+- 零 LLM 本地混合匹配(屏蔽标签排除 → 种子标签交集,宽泛词不可单独入池 → 无 AI 标签时标题字面回退 → 本地向量相对 Z 值三档截断),自动将命中文章归入对应话题,无需手动挑选;置顶话题在分诊与简报中享 `+1.0` 加权。
+- 话题体检:展示近 30 天 Top 15 贡献标签(种子 / 有机 / 疑似噪声)与宽泛种子提示,支持一键屏蔽噪音标签或升为种子并立即本地重算。
+- 14 / 30 天脉络时间线:按日分组回顾话题演进(`T` 键切换列表/时间线),支持 `M` 键钉选关键线索里程碑并一键「总结 14 天脉络」直通 AI 对话。
+- 侧边栏「关注话题」支持近 30 天实时命中预览、拖拽排序与 6 秒撤销;CLI 同步提供 `papr topics` 与 `papr list --topic`。
 
 ### 🎯 3. 无损 AI 信息分诊与兴趣画像([#36](https://github.com/AmintaCCCP/papr/pull/36))
 
@@ -177,7 +177,7 @@
 | 桌面阅读器、Smart Views、自动打标、全文提取、音频播放、同步、CLI、浏览器扩展 | ✅ | ✅ 完整继承 |
 | 内联 AI 摘要 / 问文章 / digest | ✅ | ✅ 并重构摘要卡片([#3](https://github.com/AmintaCCCP/papr/pull/3)) |
 | AI 去重合并(语义级,LLM + 专用视图) | ❌(仅按链接去重) | ✅ [#30](https://github.com/AmintaCCCP/papr/pull/30)、[#31](https://github.com/AmintaCCCP/papr/pull/31)、[#32](https://github.com/AmintaCCCP/papr/pull/32) |
-| 渐进式主题泳道(Topic Swimlanes / 14 天脉络 / 话题体检) | ❌ | ✅ [#38](https://github.com/AmintaCCCP/papr/pull/38) |
+| 关注话题(Topics 自动归类 / 14 天脉络 / 话题体检) | ❌ | ✅ [#38](https://github.com/AmintaCCCP/papr/pull/38) |
 | 无损 AI 信息分诊与兴趣画像 | ❌ | ✅ [#36](https://github.com/AmintaCCCP/papr/pull/36) |
 | 混合语义搜索(ONNX / Ollama 向量)与 CJK 全文检索 | ⚠️ 部分(仅基础 FTS) | ✅ [#35](https://github.com/AmintaCCCP/papr/pull/35) |
 | 免 Key Ollama、Fast/Strong 分级路由与月度预算护栏 | ❌ | ✅ [#33](https://github.com/AmintaCCCP/papr/pull/33) |
@@ -228,7 +228,7 @@ cargo test --workspace  # Rust 测试
 这是 Papr 最与众不同的地方:`papr` 是专为**自主 AI Agent** 设计的命令行伴侣。无需打开 GUI,Agent 即可通过 Shell 完成订阅工作流:
 
 - **阅读** — `feeds`、`list`(支持 `--topic` / `--triage`)、`read`、混合与全文检索 `search`
-- **整理** — `mark` 已读 / 星标 / 稍后读、`triage` 分诊、`topics` 泳道、`extract` 提取全文、`refresh` 刷新
+- **整理** — `mark` 已读 / 星标 / 稍后读、`triage` 分诊、`topics` 关注话题、`extract` 提取全文、`refresh` 刷新
 - **管理** — 订阅源、文件夹、标签、规则、高亮、OPML、`folo import`、`ai status` / `ai usage` 预算与路由
 - **同步** — FreshRSS / Miniflux
 
@@ -273,7 +273,7 @@ CLI 产物同样发布在本仓库 **[Releases](https://github.com/AmintaCCCP/pa
 | 类别 | PR |
 | --- | --- |
 | AI 阅读体验与去重合并 | [#3](https://github.com/AmintaCCCP/papr/pull/3)、[#15](https://github.com/AmintaCCCP/papr/pull/15)、[#30](https://github.com/AmintaCCCP/papr/pull/30)、[#31](https://github.com/AmintaCCCP/papr/pull/31)、[#32](https://github.com/AmintaCCCP/papr/pull/32) |
-| 主题泳道与无损 AI 分诊 | [#36](https://github.com/AmintaCCCP/papr/pull/36)、[#38](https://github.com/AmintaCCCP/papr/pull/38) |
+| 关注话题与无损 AI 分诊 | [#36](https://github.com/AmintaCCCP/papr/pull/36)、[#38](https://github.com/AmintaCCCP/papr/pull/38) |
 | 混合语义搜索与 CJK 检索 | [#35](https://github.com/AmintaCCCP/papr/pull/35) |
 | 免 Key Ollama、路由与月度预算 | [#33](https://github.com/AmintaCCCP/papr/pull/33) |
 | 全局 AI 助手与简报 | [#17](https://github.com/AmintaCCCP/papr/pull/17) |
