@@ -8,7 +8,7 @@
 
 **本地优先的 RSS 阅读器,为 AI 时代的阅读而生。**
 
-上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr) 在 v0.16.1 后停止更新;**本 fork 在同一基线上持续活跃增强**——AI 智能去重合并、每日简报、全局 AI 助手、规则引擎、社媒解析器、本地 RSSHub、免 Key 翻译、移动端 PWA、一键导出。
+上游 [l0ng-ai/papr](https://github.com/l0ng-ai/papr) 在 v0.16.1 后停止更新;**本 fork 在同一基线上持续活跃增强**——AI 智能去重合并、渐进式主题泳道、无损 AI 分诊、混合语义搜索、每日简报、全局 AI 助手、免 Key Ollama 与预算护栏、规则引擎、社媒解析器、本地 RSSHub、免 Key 翻译、移动端 PWA、一键导出。
 
 <p>
   <img src="https://img.shields.io/badge/数据存储-100%25%20本地优先-success?style=flat&logo=database&logoColor=white" alt="100% 本地优先" />
@@ -39,16 +39,30 @@
 
 按「订阅 → 阅读 → AI → 多端与导出」的主线,介绍本 fork 相对上游的核心增强(每项均附对应 PR 佐证):
 
-### 🧩 1. AI Dedup:相似文章智能去重合并([#30](https://github.com/AmintaCCCP/papr/pull/30))
+### 🧩 1. AI Dedup:相似文章智能去重合并([#30](https://github.com/AmintaCCCP/papr/pull/30)、[#31](https://github.com/AmintaCCCP/papr/pull/31)、[#32](https://github.com/AmintaCCCP/papr/pull/32))
 
 - 运行两阶段 LLM 管线(先聚类、后合并),把多篇相似的未读文章合并成一篇无损长文,信息一点不丢。
-- 合并完成后原文自动标记已读,未读列表立刻清爽;支持单篇或整批撤销合并。
-- 长文中的 `papr://` 引用可点击跳回原文,保留返回栈与滚动位置。
+- 合并完成后原文自动标记已读,未读列表立刻清爽;支持单篇或整批撤销合并,并可配置去重候选上限(`dedup_max_candidates`,10–1000)([#31](https://github.com/AmintaCCCP/papr/pull/31))。
+- 长文中的 `papr://` 引用可点击跳回原文,保留返回栈与滚动位置;去重完成条支持「上一篇 / 下一篇」快速切换([#32](https://github.com/AmintaCCCP/papr/pull/32))。
+- 侧边栏新增「AI 去重」(`ai_merged`)智能视图,四端统一禁用二次去重并限定该视图下 AI 助手上下文范围([#32](https://github.com/AmintaCCCP/papr/pull/32))。
 - 在上游按链接去重(Smart Dedup)之上,补齐「同一事件、不同来源」的语义级去重。
 
 *顶部头图即为本功能的真实界面。*
 
-### 📰 2. AI Briefing:每日简报([#17](https://github.com/AmintaCCCP/papr/pull/17)、[#3](https://github.com/AmintaCCCP/papr/pull/3))
+### 🗂️ 2. 渐进式主题泳道:Topic Swimlanes([#38](https://github.com/AmintaCCCP/papr/pull/38))
+
+- 零 LLM 的「标签交集 + 本地向量余弦 + 标题回退」三层匹配,将订阅文章自动归入持续追踪的主题泳道。
+- 话题体检:展示 Top 15 高频标签,支持一键屏蔽噪音标签或升格为独立主题。
+- 14 天脉络时间线:按时间线回顾主题演进,支持 `M` 键钉选里程碑文章并一键生成综合梳理 Prompt。
+- 侧边栏 Topics 分区支持拖拽排序与 6 秒撤销;CLI 同步提供 `papr topics` 与 `papr list --topic`。
+
+### 🎯 3. 无损 AI 信息分诊与兴趣画像([#36](https://github.com/AmintaCCCP/papr/pull/36))
+
+- 防 FOMO 无损分诊:LLM 输出 0–10 基础分、标签与简短理由,Rust 端结合你的阅读兴趣画像确定性地计算最终推荐分。
+- 低分文章自动折叠进「低相关待审」抽屉,绝不自动删除或标记已读;支持一键救回(Rescue)与批量标已读(含 6 秒撤销)。
+- 文章列表顶部新增 `All | Pick | Untriaged | Low` 过滤胶囊;CLI 支持 `papr triage` 与 `papr list --triage`。
+
+### 📰 4. AI Briefing:每日简报([#17](https://github.com/AmintaCCCP/papr/pull/17)、[#3](https://github.com/AmintaCCCP/papr/pull/3))
 
 - 按 **24 小时 / 3 天 / 7 天** 一键生成结构化简报,自动按专题分组,引用可点击直达原文。
 - 自由圈定范围:全局、按订阅源或整个文件夹;历史简报随时回看。
@@ -59,7 +73,7 @@
   <img src="assets/screenshot/aiBriefing.png" alt="AI Briefing 每日简报" width="840" />
 </p>
 
-### 🤖 3. AI Assistant:全局助手侧栏([#17](https://github.com/AmintaCCCP/papr/pull/17))
+### 🤖 5. AI Assistant:全局助手侧栏([#17](https://github.com/AmintaCCCP/papr/pull/17))
 
 - 常驻阅读器右侧的 AI 侧栏,不止聊当前文章——内置只读检索工具,可跨全库搜索订阅源、文件夹、标签、高亮与笔记。
 - `+ Context` 手动附加上下文:按订阅源 / 文件夹 / 标签精确圈定模型可见范围。
@@ -72,7 +86,19 @@
   </tr>
 </table>
 
-### ⚙️ 4. 规则引擎:When / Then 自动化([#12](https://github.com/AmintaCCCP/papr/pull/12)、[#13](https://github.com/AmintaCCCP/papr/pull/13))
+### 🔍 6. 混合语义搜索与 CJK 全文检索([#35](https://github.com/AmintaCCCP/papr/pull/35))
+
+- 新增 CJK trigram FTS5 全文检索,解决中日韩分词漏检问题。
+- 内置离线多语言 ONNX 向量模型(`multilingual-e5-small`,Intel macOS 与 Linux glibc 2.35 除外),并支持接入 Ollama 向量后端。
+- 关键词 + 向量混合 RRF 排序检索,配合后台增量索引器,并在阅读器内展示「相关文章」推荐条。
+
+### 🧠 7. 免 Key Ollama、分级路由与月度预算([#33](https://github.com/AmintaCCCP/papr/pull/33))
+
+- 原生支持本地免 Key Ollama(`/api/tags` 自动探测可用模型),零 API 费用即可使用全套 AI 能力。
+- 按任务类型配置 **Fast / Strong** 分级模型路由,兼顾响应速度与推理深度。
+- 月度预算护栏:支持软提醒与硬拦截(提供单次「Allow Once」放行),内置 Token 用量台账与 CSV 导出,CLI 提供 `papr ai status` / `papr ai usage`。
+
+### ⚙️ 8. 规则引擎:When / Then 自动化([#12](https://github.com/AmintaCCCP/papr/pull/12)、[#13](https://github.com/AmintaCCCP/papr/pull/13))
 
 - 用 AND / OR 条件组自由组合规则,覆盖标题、作者、正文、URL 或任意字段,支持完整正则表达式。
 - 文本改写:对命中文章的标题 / 摘要 / 正文执行精确替换,保存时可对历史文章回溯生效。
@@ -82,7 +108,7 @@
   <img src="assets/screenshot/rule.png" alt="When/Then 规则引擎与打开时动作" width="760" />
 </p>
 
-### 📡 5. 内置解析器与抓取加固([#5](https://github.com/AmintaCCCP/papr/pull/5)、[#10](https://github.com/AmintaCCCP/papr/pull/10)、[#14](https://github.com/AmintaCCCP/papr/pull/14)、[#15](https://github.com/AmintaCCCP/papr/pull/15)、[#9](https://github.com/AmintaCCCP/papr/pull/9)、[#16](https://github.com/AmintaCCCP/papr/pull/16))
+### 📡 9. 内置解析器与抓取加固([#5](https://github.com/AmintaCCCP/papr/pull/5)、[#10](https://github.com/AmintaCCCP/papr/pull/10)、[#14](https://github.com/AmintaCCCP/papr/pull/14)、[#15](https://github.com/AmintaCCCP/papr/pull/15)、[#9](https://github.com/AmintaCCCP/papr/pull/9)、[#16](https://github.com/AmintaCCCP/papr/pull/16))
 
 - 原生 X(Twitter)解析器:直连官方 GraphQL,推文卡片、视频、转推 / 引用、置顶一应俱全,并支持 X 长文(Article)全文抓取。
 - 原生小红书解析器:免 Cookie 即可匿名抓取主页笔记;可选登录 Cookie 解锁全文、图集与视频。
@@ -93,7 +119,7 @@
   <img src="assets/screenshot/scraper.png" alt="内置解析器与抓取加固" width="760" />
 </p>
 
-### 🌐 6. 本地 RSSHub 引擎与路由市场([#6](https://github.com/AmintaCCCP/papr/pull/6)、[#7](https://github.com/AmintaCCCP/papr/pull/7)、[#8](https://github.com/AmintaCCCP/papr/pull/8)、[#19](https://github.com/AmintaCCCP/papr/pull/19))
+### 🌐 10. 本地 RSSHub 引擎与路由市场([#6](https://github.com/AmintaCCCP/papr/pull/6)、[#7](https://github.com/AmintaCCCP/papr/pull/7)、[#8](https://github.com/AmintaCCCP/papr/pull/8)、[#19](https://github.com/AmintaCCCP/papr/pull/19))
 
 - 本地引擎改用 Bun + npm 实时安装 `rsshub@latest`,一键更新,摆脱公共实例限流与过期的预构建引擎。
 - **standard / browser** 双模式:browser 模式内置无头 Chromium,反爬路由无需本机安装 Chrome 即可运行。
@@ -104,7 +130,7 @@
   <img src="assets/screenshot/rsshub.png" alt="本地 RSSHub 引擎与路由市场" width="760" />
 </p>
 
-### 🌍 7. 免 Key 全文翻译([#4](https://github.com/AmintaCCCP/papr/pull/4)、[#2](https://github.com/AmintaCCCP/papr/pull/2)、[#9](https://github.com/AmintaCCCP/papr/pull/9))
+### 🌍 11. 免 Key 全文翻译([#4](https://github.com/AmintaCCCP/papr/pull/4)、[#2](https://github.com/AmintaCCCP/papr/pull/2)、[#9](https://github.com/AmintaCCCP/papr/pull/9))
 
 - Google 批量端点、Bing / Edge 免 Key 接口、DeepSeek 三条通道,无需申请任何 API Key。
 - 标题与正文均可翻译;支持按订阅源配置自动翻译,命中即译。
@@ -113,33 +139,34 @@
   <img src="assets/screenshot/translate.png" alt="免 Key 全文翻译" width="760" />
 </p>
 
-### 📱 8. 移动端 Web + PWA([#18](https://github.com/AmintaCCCP/papr/pull/18)、[#20](https://github.com/AmintaCCCP/papr/pull/20))
+### 📱 12. 移动端 Web + PWA([#18](https://github.com/AmintaCCCP/papr/pull/18)、[#20](https://github.com/AmintaCCCP/papr/pull/20)、[#31](https://github.com/AmintaCCCP/papr/pull/31))
 
-- 桌面端一键开启局域网 Web 服务,手机扫码 + Token 配对,直接读写桌面同一份本地数据库,无云端中转。
-- iPhone 添加到主屏幕(PWA)后自带底部工具栏:翻译、总结、收藏、复制链接、浏览器打开、导出集成。
+- 桌面端一键开启局域网 Web 服务,支持固定 Token 与链接配对,手机扫码后免重复配对,直接读写桌面同一份本地数据库,无云端中转。
+- iPhone 添加到主屏幕(PWA)后自带底部工具栏:翻译、总结、收藏、复制链接、浏览器打开、导出集成,并修复外链返回失效与底栏安全区留白。
+- 手机端支持直接启动或取消 AI 去重任务([#31](https://github.com/AmintaCCCP/papr/pull/31))。
 
 <p align="center">
   <img src="assets/screenshot/mobile.png" alt="移动端 Web 阅读器与 PWA" width="760" />
 </p>
 
-### 📤 9. 一键导出与集成([#1](https://github.com/AmintaCCCP/papr/pull/1))
+### 📤 13. 一键导出与集成([#1](https://github.com/AmintaCCCP/papr/pull/1)、[#31](https://github.com/AmintaCCCP/papr/pull/31))
 
-- 工具栏一键发送至 **Cubox、Readwise Reader、Instapaper、Outline、Readeck、Zotero、Obsidian** 七个目标。
+- 工具栏一键发送至 **Cubox、Readwise Reader、Instapaper、Outline、Readeck、Zotero、Obsidian** 七个目标,支持 24 个内置图标与自定义图片上传(≤150 KB)。
 - 自定义 Webhook 与 URL Scheme:完整 HTTP 方法、自定义请求头、8 个模板变量;可选「AI 总结作为描述」按需生成。
 
 <p align="center">
   <img src="assets/screenshot/integration.png" alt="一键导出与集成" width="760" />
 </p>
 
-### 📥 10. Folo 分享列表导入([#11](https://github.com/AmintaCCCP/papr/pull/11))
+### 📥 14. Folo 分享列表导入([#11](https://github.com/AmintaCCCP/papr/pull/11))
 
 - CLI 一条命令 `papr folo import <分享链接>`,预览后把 Folo 分享列表批量导入为文件夹。
 - 自动把 `rsshub://twitter/user/*` 路由重写为内置 X 解析器,导入即用。
 
-### ✨ 11. 体验与工程([#25](https://github.com/AmintaCCCP/papr/pull/25)、[#21](https://github.com/AmintaCCCP/papr/pull/21) 及依赖安全系列 #22–#24、#26–#29)
+### ✨ 15. 体验与工程([#25](https://github.com/AmintaCCCP/papr/pull/25)、[#21](https://github.com/AmintaCCCP/papr/pull/21)、[#37](https://github.com/AmintaCCCP/papr/pull/37)、[#39](https://github.com/AmintaCCCP/papr/pull/39) 及依赖安全系列 #22–#24、#26–#29、#34)
 
 - 五项 UX 打磨([#25](https://github.com/AmintaCCCP/papr/pull/25)):列表滚动位置驻留、AI 简报阅读排版、Folo 风格空态与快捷入口、手机端快速切换、自动更新源指向本仓库。
-- CI 提速与加固([#21](https://github.com/AmintaCCCP/papr/pull/21));依赖安全升级(#22–#24、#26–#29,含 rustls 0.23.46、ammonia 4.1.4 等)。
+- CI 提速与稳定性修复([#21](https://github.com/AmintaCCCP/papr/pull/21)、[#37](https://github.com/AmintaCCCP/papr/pull/37)、[#39](https://github.com/AmintaCCCP/papr/pull/39)):并行化 macOS 构建、失联 runner 自动重试、修复 Vitest 虚拟列表定时器竞态;依赖安全升级(#22–#24、#26–#29、#34,含 rustls 0.23.46、ammonia 4.1.4、cookie 0.18.3 等)。
 
 ## Fork vs 上游
 
@@ -149,15 +176,19 @@
 | --- | --- | --- |
 | 桌面阅读器、Smart Views、自动打标、全文提取、音频播放、同步、CLI、浏览器扩展 | ✅ | ✅ 完整继承 |
 | 内联 AI 摘要 / 问文章 / digest | ✅ | ✅ 并重构摘要卡片([#3](https://github.com/AmintaCCCP/papr/pull/3)) |
-| AI 去重合并(语义级,LLM) | ❌(仅按链接去重) | ✅ [#30](https://github.com/AmintaCCCP/papr/pull/30) |
+| AI 去重合并(语义级,LLM + 专用视图) | ❌(仅按链接去重) | ✅ [#30](https://github.com/AmintaCCCP/papr/pull/30)、[#31](https://github.com/AmintaCCCP/papr/pull/31)、[#32](https://github.com/AmintaCCCP/papr/pull/32) |
+| 渐进式主题泳道(Topic Swimlanes / 14 天脉络 / 话题体检) | ❌ | ✅ [#38](https://github.com/AmintaCCCP/papr/pull/38) |
+| 无损 AI 信息分诊与兴趣画像 | ❌ | ✅ [#36](https://github.com/AmintaCCCP/papr/pull/36) |
+| 混合语义搜索(ONNX / Ollama 向量)与 CJK 全文检索 | ⚠️ 部分(仅基础 FTS) | ✅ [#35](https://github.com/AmintaCCCP/papr/pull/35) |
+| 免 Key Ollama、Fast/Strong 分级路由与月度预算护栏 | ❌ | ✅ [#33](https://github.com/AmintaCCCP/papr/pull/33) |
 | AI 简报页(时段 / 范围 / 专题 / 历史 / 追问) | ⚠️ 部分(仅基础 digest) | ✅ [#17](https://github.com/AmintaCCCP/papr/pull/17)、[#3](https://github.com/AmintaCCCP/papr/pull/3) |
 | 全局 AI 助手侧栏(跨库只读检索) | ⚠️ 部分(仅当前文章问答) | ✅ [#17](https://github.com/AmintaCCCP/papr/pull/17) |
 | When / Then 规则引擎 + 打开时动作 | ❌ | ✅ [#12](https://github.com/AmintaCCCP/papr/pull/12)、[#13](https://github.com/AmintaCCCP/papr/pull/13) |
 | X / 小红书 / 快手内置解析器 | ❌ | ✅ [#5](https://github.com/AmintaCCCP/papr/pull/5)、[#10](https://github.com/AmintaCCCP/papr/pull/10)、[#14](https://github.com/AmintaCCCP/papr/pull/14)、[#15](https://github.com/AmintaCCCP/papr/pull/15) |
 | 本地 RSSHub 引擎 + 路由市场 | ❌ | ✅ [#6](https://github.com/AmintaCCCP/papr/pull/6)、[#7](https://github.com/AmintaCCCP/papr/pull/7)、[#8](https://github.com/AmintaCCCP/papr/pull/8)、[#19](https://github.com/AmintaCCCP/papr/pull/19) |
 | 免 Key 翻译 + per-feed 自动翻译 | ⚠️ 部分(有翻译,免 Key 通道不稳) | ✅ [#2](https://github.com/AmintaCCCP/papr/pull/2)、[#4](https://github.com/AmintaCCCP/papr/pull/4)、[#9](https://github.com/AmintaCCCP/papr/pull/9) |
-| LAN 移动端 Web + PWA | ❌ | ✅ [#18](https://github.com/AmintaCCCP/papr/pull/18)、[#20](https://github.com/AmintaCCCP/papr/pull/20) |
-| 导出集成(Cubox / Readwise / … / Webhook) | ❌ | ✅ [#1](https://github.com/AmintaCCCP/papr/pull/1) |
+| LAN 移动端 Web + PWA | ❌ | ✅ [#18](https://github.com/AmintaCCCP/papr/pull/18)、[#20](https://github.com/AmintaCCCP/papr/pull/20)、[#31](https://github.com/AmintaCCCP/papr/pull/31) |
+| 导出集成(Cubox / Readwise / … / Webhook / 自定义图标) | ❌ | ✅ [#1](https://github.com/AmintaCCCP/papr/pull/1)、[#31](https://github.com/AmintaCCCP/papr/pull/31) |
 | Folo 分享列表导入 | ❌ | ✅ [#11](https://github.com/AmintaCCCP/papr/pull/11) |
 
 ## 安装
@@ -196,9 +227,9 @@ cargo test --workspace  # Rust 测试
 
 这是 Papr 最与众不同的地方:`papr` 是专为**自主 AI Agent** 设计的命令行伴侣。无需打开 GUI,Agent 即可通过 Shell 完成订阅工作流:
 
-- **阅读** — `feeds`、`list`、`read`、全文检索 `search`
-- **整理** — `mark` 已读 / 星标 / 稍后读、`extract` 提取全文、`refresh` 刷新
-- **管理** — 订阅源、文件夹、标签、规则、高亮、OPML、`folo import`
+- **阅读** — `feeds`、`list`(支持 `--topic` / `--triage`)、`read`、混合与全文检索 `search`
+- **整理** — `mark` 已读 / 星标 / 稍后读、`triage` 分诊、`topics` 泳道、`extract` 提取全文、`refresh` 刷新
+- **管理** — 订阅源、文件夹、标签、规则、高亮、OPML、`folo import`、`ai status` / `ai usage` 预算与路由
 - **同步** — FreshRSS / Miniflux
 
 直接运行 `papr` 即可输出未读仪表盘以及*下一步建议命令*,Agent 零学习成本即可上手。输出采用 [TOON](https://toonformat.dev) 格式——比 JSON 节省约 40% Token,并附带明确计数与结构化退出码。
@@ -241,18 +272,21 @@ CLI 产物同样发布在本仓库 **[Releases](https://github.com/AmintaCCCP/pa
 
 | 类别 | PR |
 | --- | --- |
-| AI 阅读体验与去重合并 | [#3](https://github.com/AmintaCCCP/papr/pull/3)、[#15](https://github.com/AmintaCCCP/papr/pull/15)、[#30](https://github.com/AmintaCCCP/papr/pull/30) |
+| AI 阅读体验与去重合并 | [#3](https://github.com/AmintaCCCP/papr/pull/3)、[#15](https://github.com/AmintaCCCP/papr/pull/15)、[#30](https://github.com/AmintaCCCP/papr/pull/30)、[#31](https://github.com/AmintaCCCP/papr/pull/31)、[#32](https://github.com/AmintaCCCP/papr/pull/32) |
+| 主题泳道与无损 AI 分诊 | [#36](https://github.com/AmintaCCCP/papr/pull/36)、[#38](https://github.com/AmintaCCCP/papr/pull/38) |
+| 混合语义搜索与 CJK 检索 | [#35](https://github.com/AmintaCCCP/papr/pull/35) |
+| 免 Key Ollama、路由与月度预算 | [#33](https://github.com/AmintaCCCP/papr/pull/33) |
 | 全局 AI 助手与简报 | [#17](https://github.com/AmintaCCCP/papr/pull/17) |
 | 规则引擎 | [#12](https://github.com/AmintaCCCP/papr/pull/12)、[#13](https://github.com/AmintaCCCP/papr/pull/13) |
 | 内置解析器 | [#5](https://github.com/AmintaCCCP/papr/pull/5)、[#10](https://github.com/AmintaCCCP/papr/pull/10)、[#14](https://github.com/AmintaCCCP/papr/pull/14)、[#15](https://github.com/AmintaCCCP/papr/pull/15) |
 | 本地 RSSHub | [#6](https://github.com/AmintaCCCP/papr/pull/6)、[#7](https://github.com/AmintaCCCP/papr/pull/7)、[#8](https://github.com/AmintaCCCP/papr/pull/8)、[#19](https://github.com/AmintaCCCP/papr/pull/19) |
 | 抓取与订阅加固 | [#9](https://github.com/AmintaCCCP/papr/pull/9)、[#16](https://github.com/AmintaCCCP/papr/pull/16) |
 | 翻译 | [#2](https://github.com/AmintaCCCP/papr/pull/2)、[#4](https://github.com/AmintaCCCP/papr/pull/4)、[#9](https://github.com/AmintaCCCP/papr/pull/9) |
-| 移动端 | [#18](https://github.com/AmintaCCCP/papr/pull/18)、[#20](https://github.com/AmintaCCCP/papr/pull/20) |
-| 导出集成 | [#1](https://github.com/AmintaCCCP/papr/pull/1) |
+| 移动端 | [#18](https://github.com/AmintaCCCP/papr/pull/18)、[#20](https://github.com/AmintaCCCP/papr/pull/20)、[#31](https://github.com/AmintaCCCP/papr/pull/31) |
+| 导出集成 | [#1](https://github.com/AmintaCCCP/papr/pull/1)、[#31](https://github.com/AmintaCCCP/papr/pull/31) |
 | Folo 导入 | [#11](https://github.com/AmintaCCCP/papr/pull/11) |
 | 体验打磨 | [#25](https://github.com/AmintaCCCP/papr/pull/25) |
-| CI 与依赖安全 | [#21](https://github.com/AmintaCCCP/papr/pull/21)、#22–#24、#26–#29(rustls 0.23.46、ammonia 4.1.4 等) |
+| CI 与依赖安全 | [#21](https://github.com/AmintaCCCP/papr/pull/21)、[#37](https://github.com/AmintaCCCP/papr/pull/37)、[#39](https://github.com/AmintaCCCP/papr/pull/39)、#22–#24、#26–#29、#34(rustls 0.23.46、ammonia 4.1.4、cookie 0.18.3 等) |
 
 </details>
 
