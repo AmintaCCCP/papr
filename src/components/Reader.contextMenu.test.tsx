@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ContextMenu from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
-import { applyHighlights } from "../lib/highlightDom";
+import { applyHighlights, clearHighlights } from "../lib/highlightDom";
 import Reader, {
   rewriteTcoLinkText,
   urlsMatchIgnoringTrailingSlash,
@@ -558,5 +558,95 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     expect(marks2.map((m) => m.textContent).join("")).toBe(
       "and https://example.com/second for",
     );
+  });
+
+  it("prefers legacy exact/context match over weak rewritten fallback and still anchors post-rewrite highlights", () => {
+    const originalHtml =
+      '<p><a href="https://long-site.test/selected">https://t.co/abc</a></p><p>selected</p>';
+    const rewrittenHtml = rewriteTcoLinkText(originalHtml);
+
+    const legacyRoot = document.createElement("div");
+    legacyRoot.innerHTML = rewrittenHtml;
+    const legacyOrphans = applyHighlights(legacyRoot, [
+      {
+        id: 1,
+        articleId: 10,
+        quote: "selected",
+        prefix: "https://t.co/abc",
+        suffix: "",
+        textOffset: 16,
+        color: "amber",
+        note: "",
+        createdAt: "2026-12-10T00:00:00Z",
+      },
+    ]);
+    expect(legacyOrphans).toEqual([]);
+    const legacyMark = legacyRoot.querySelector('mark[data-hl="1"]');
+    expect(legacyMark?.textContent).toBe("selected");
+    expect(legacyMark?.closest("a")).toBeNull();
+    expect(legacyRoot.querySelector("a")?.textContent).toBe(
+      "https://long-site.test/selected",
+    );
+
+    const postRoot = document.createElement("div");
+    postRoot.innerHTML = rewrittenHtml;
+    const postOrphans = applyHighlights(postRoot, [
+      {
+        id: 2,
+        articleId: 10,
+        quote: "selected",
+        prefix: "https://long-site.test/",
+        suffix: "selected",
+        textOffset: 23,
+        color: "sage",
+        note: "",
+        createdAt: "2026-12-10T00:00:00Z",
+      },
+    ]);
+    expect(postOrphans).toEqual([]);
+    const postMark = postRoot.querySelector('mark[data-hl="2"]');
+    expect(postMark?.textContent).toBe("selected");
+    expect(postMark?.closest("a")).not.toBeNull();
+  });
+
+  it("preserves multiple non-overlapping partial legacy highlights inside a rewritten t.co link", () => {
+    const originalHtml =
+      '<p><a href="https://example.com/article">https://t.co/abc</a> tail</p>';
+    const root = document.createElement("div");
+    root.innerHTML = rewriteTcoLinkText(originalHtml);
+
+    const orphans = applyHighlights(root, [
+      {
+        id: 1,
+        articleId: 10,
+        quote: "t.co/",
+        prefix: "https://",
+        suffix: "abc tail",
+        textOffset: 8,
+        color: "amber",
+        note: "",
+        createdAt: "2026-12-10T00:00:00Z",
+      },
+      {
+        id: 2,
+        articleId: 10,
+        quote: "abc",
+        prefix: "https://t.co/",
+        suffix: " tail",
+        textOffset: 13,
+        color: "sage",
+        note: "",
+        createdAt: "2026-12-10T00:00:00Z",
+      },
+    ]);
+
+    expect(orphans).toEqual([]);
+    expect(root.querySelector('mark[data-hl="1"]')?.textContent).toBe("t.co/");
+    expect(root.querySelector('mark[data-hl="2"]')?.textContent).toBe("abc");
+
+    clearHighlights(root);
+    const anchor = root.querySelector("a");
+    expect(anchor?.textContent).toBe("https://example.com/article");
+    expect(anchor?.hasAttribute("data-expanded-text")).toBe(false);
   });
 });

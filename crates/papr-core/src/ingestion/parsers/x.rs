@@ -1808,7 +1808,16 @@ fn block_ranges(
 
 fn is_tco_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("https://t.co/") || lower.starts_with("http://t.co/")
+    let Some(path) = lower
+        .strip_prefix("https://t.co/")
+        .or_else(|| lower.strip_prefix("http://t.co/"))
+    else {
+        return false;
+    };
+    !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'?' | b'=' | b'&' | b'%' | b'.'))
 }
 
 /// The `data.expanded_url` (or `data.url`) of the LINK entity registered under `key`.
@@ -4302,5 +4311,30 @@ mod tests {
         assert!(!overlap_html.contains("t.co"));
         assert_eq!(overlap_html.matches("https://example.org").count(), 2); // href + text
         assert!(!overlap_html.contains("https://example.orgxyz"));
+
+        // A LINK range whose visible text combines a t.co URL with extra custom
+        // prose (e.g. "https://t.co/abc (备用入口)") must keep the custom label
+        // instead of overwriting the whole range with the expanded URL, while a
+        // bare t.co URL still expands.
+        let labeled = "https://t.co/abc (备用入口) and https://t.co/def";
+        let custom_len = "https://t.co/abc (备用入口)".encode_utf16().count();
+        let bare_off = "https://t.co/abc (备用入口) and ".encode_utf16().count();
+        let bare_len = "https://t.co/def".encode_utf16().count();
+        let labeled_state = json!({
+            "content_state": {"blocks": [
+                {"key": "c1", "type": "unstyled", "text": labeled,
+                 "entityRanges": [
+                     {"key": 0, "offset": 0, "length": custom_len},
+                     {"key": 1, "offset": bare_off, "length": bare_len}
+                 ],
+                 "inlineStyleRanges": []}
+            ], "entityMap": [
+                {"key": "0", "value": {"type": "LINK", "data": {"url": "https://example.com"}}},
+                {"key": "1", "value": {"type": "LINK", "data": {"url": "https://example.net"}}}
+            ], "media_entities": []}
+        });
+        let (labeled_html, _) = render_content_state(&labeled_state).unwrap();
+        assert!(labeled_html.contains(r#"<a href="https://example.com">https://t.co/abc (备用入口)</a>"#));
+        assert!(labeled_html.contains(r#"<a href="https://example.net">https://example.net</a>"#));
     }
 }

@@ -77,11 +77,22 @@ function contextScore(
   return commonSuffixLen(before, anchor.prefix) + commonPrefixLen(after, anchor.suffix);
 }
 
+/** A resolved character range `[start, end)` plus match quality metadata. */
+export interface ScoredAnchorRange extends AnchorRange {
+  exactOffset: boolean;
+  contextScore: number;
+  distance: number;
+}
+
 /**
- * Resolve a highlight to a character range within `text`, or `null` if its
- * quote is absent. Pure and DOM-free, so it is exhaustively unit-testable.
+ * Like `findAnchor`, but also returns match quality metadata so callers can
+ * compare candidate matches across different text views (e.g. rewritten vs.
+ * legacy `t.co` anchor text).
  */
-export function findAnchor(text: string, anchor: HighlightAnchor): AnchorRange | null {
+export function findAnchorScored(
+  text: string,
+  anchor: HighlightAnchor,
+): ScoredAnchorRange | null {
   const quote = anchor.quote;
   if (quote.length === 0) return null;
 
@@ -89,7 +100,13 @@ export function findAnchor(text: string, anchor: HighlightAnchor): AnchorRange |
   const off = anchor.textOffset;
   if (off >= 0 && off + quote.length <= text.length) {
     if (text.slice(off, off + quote.length) === quote) {
-      return { start: off, end: off + quote.length };
+      return {
+        start: off,
+        end: off + quote.length,
+        exactOffset: true,
+        contextScore: contextScore(text, off, quote.length, anchor),
+        distance: 0,
+      };
     }
   }
 
@@ -97,7 +114,13 @@ export function findAnchor(text: string, anchor: HighlightAnchor): AnchorRange |
   const hits = allOccurrences(text, quote);
   if (hits.length === 0) return null;
   if (hits.length === 1) {
-    return { start: hits[0], end: hits[0] + quote.length };
+    return {
+      start: hits[0],
+      end: hits[0] + quote.length,
+      exactOffset: false,
+      contextScore: contextScore(text, hits[0], quote.length, anchor),
+      distance: Math.abs(hits[0] - off),
+    };
   }
 
   let best = hits[0];
@@ -116,7 +139,22 @@ export function findAnchor(text: string, anchor: HighlightAnchor): AnchorRange |
   }
   // 3. Fallback is implicit: if no context matched, `best` is still a real
   //    occurrence (the first one, given the tie-breaking above).
-  return { start: best, end: best + quote.length };
+  return {
+    start: best,
+    end: best + quote.length,
+    exactOffset: false,
+    contextScore: bestScore,
+    distance: bestDistance,
+  };
+}
+
+/**
+ * Resolve a highlight to a character range within `text`, or `null` if its
+ * quote is absent. Pure and DOM-free, so it is exhaustively unit-testable.
+ */
+export function findAnchor(text: string, anchor: HighlightAnchor): AnchorRange | null {
+  const scored = findAnchorScored(text, anchor);
+  return scored ? { start: scored.start, end: scored.end } : null;
 }
 
 /**

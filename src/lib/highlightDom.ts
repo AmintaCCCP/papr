@@ -8,7 +8,11 @@
 // Kept apart from `anchor.ts` so the anchoring algorithm stays DOM-free and
 // node-testable; this module is exercised in the running webview.
 
-import { findAnchor, type HighlightAnchor } from "./anchor";
+import {
+  findAnchorScored,
+  type HighlightAnchor,
+  type ScoredAnchorRange,
+} from "./anchor";
 import { highlightBg } from "./highlightColors";
 import type { Highlight } from "../types";
 
@@ -99,17 +103,16 @@ interface LegacySegment {
   lEnd: number;
   rStart: number;
   rEnd: number;
-  rewritten: boolean;
+  anchorEl: HTMLElement | null;
 }
 
-/** Fallback anchor resolver for legacy highlights created before `t.co` anchor
- *  labels were rewritten in `Reader.tsx` (`data-orig-text`). Reconstructs the
- *  pre-rewrite plain text, locates the legacy anchor, and maps its bounds back
- *  onto the rendered DOM spans. */
-function findLegacyRewrittenRange(
-  spans: TextSpan[],
-  anchor: HighlightAnchor,
-): { start: number; end: number } | null {
+interface LegacyView {
+  legacyText: string;
+  segments: LegacySegment[];
+  hasRewritten: boolean;
+}
+
+function buildLegacyView(spans: TextSpan[]): LegacyView {
   const segments: LegacySegment[] = [];
   let legacyText = "";
   let hasRewritten = false;
@@ -118,7 +121,10 @@ function findLegacyRewrittenRange(
   while (i < spans.length) {
     const span = spans[i];
     const anchorEl = span.node.parentElement?.closest("a[data-orig-text]") as HTMLElement | null;
-    const origText = anchorEl?.getAttribute("data-orig-text");
+    const origText =
+      anchorEl && !anchorEl.hasAttribute("data-expanded-text")
+        ? anchorEl.getAttribute("data-orig-text")
+        : null;
     if (anchorEl && origText) {
       let j = i + 1;
       while (
@@ -134,7 +140,7 @@ function findLegacyRewrittenRange(
         hasRewritten = true;
         const lStart = legacyText.length;
         legacyText += origText;
-        segments.push({ lStart, lEnd: legacyText.length, rStart, rEnd, rewritten: true });
+        segments.push({ lStart, lEnd: legacyText.length, rStart, rEnd, anchorEl });
       }
       i = j;
       continue;
@@ -146,24 +152,28 @@ function findLegacyRewrittenRange(
       lEnd: legacyText.length,
       rStart: span.start,
       rEnd: span.start + span.node.data.length,
-      rewritten: false,
+      anchorEl: null,
     });
     i++;
   }
 
-  if (!hasRewritten) return null;
-  const legacyMatch = findAnchor(legacyText, anchor);
-  if (!legacyMatch) return null;
+  return { legacyText, segments, hasRewritten };
+}
 
+function mapLegacyMatchToRendered(
+  segments: LegacySegment[],
+  legacyTextLen: number,
+  legacyMatch: ScoredAnchorRange,
+): { start: number; end: number; scored: ScoredAnchorRange } | null {
   const mapOffset = (lPos: number, isEnd: boolean): number | null => {
     for (const seg of segments) {
       if (isEnd ? lPos > seg.lStart && lPos <= seg.lEnd : lPos >= seg.lStart && lPos < seg.lEnd) {
-        if (seg.rewritten) return isEnd ? seg.rEnd : seg.rStart;
+        if (seg.anchorEl) return isEnd ? seg.rEnd : seg.rStart;
         return seg.rStart + (lPos - seg.lStart);
       }
     }
     if (isEnd && lPos === 0 && segments.length > 0) return segments[0].rStart;
-    if (!isEnd && lPos === legacyText.length && segments.length > 0) {
+    if (!isEnd && lPos === legacyTextLen && segments.length > 0) {
       return segments[segments.length - 1].rEnd;
     }
     return null;
@@ -172,7 +182,40 @@ function findLegacyRewrittenRange(
   const start = mapOffset(legacyMatch.start, false);
   const end = mapOffset(legacyMatch.end, true);
   if (start == null || end == null || end <= start) return null;
-  return { start, end };
+  return { start, end, scored: legacyMatch };
+}
+
+function preferLegacy(
+  current: ScoredAnchorRange | null,
+  legacy: ScoredAnchorRange | null,
+): boolean {
+  if (!legacy) return false;
+  if (!current) return true;
+  if (legacy.contextScore !== current.contextScore) {
+    return legacy.contextScore > current.contextScore;
+  }
+  if (legacy.exactOffset !== current.exactOffset) {
+    return legacy.exactOffset;
+  }
+  if (legacy.distance !== current.distance) {
+    return legacy.distance < current.distance;
+  }
+  return false;
+}
+
+/** Fallback anchor resolver for legacy highlights created before `t.co` anchor
+ *  labels were rewritten in `Reader.tsx` (`data-orig-text`). Reconstructs the
+ *  pre-rewrite plain text, locates the legacy anchor, and maps its bounds back
+ *  onto the rendered DOM spans. */
+function findLegacyRewrittenRange(
+  spans: TextSpan[],
+  anchor: HighlightAnchor,
+): { start: number; end: number; scored: ScoredAnchorRange } | null {
+  const view = buildLegacyView(spans);
+  if (!view.hasRewritten) return null;
+  const legacyMatch = findAnchorScored(view.legacyText, anchor);
+  if (!legacyMatch) return null;
+  return mapLegacyMatchToRendered(view.segments, view.legacyText.length, legacyMatch);
 }
 
 /**
@@ -182,6 +225,47 @@ function findLegacyRewrittenRange(
  */
 export function applyHighlights(root: HTMLElement, highlights: Highlight[]): number[] {
   clearHighlights(root);
+
+  // If any legacy highlight falls strictly inside a rewritten `t.co` anchor
+  // (e.g. two separate sub-ranges within the same short URL), restore that
+  // specific anchor to its original `t.co` text so each sub-range can wrap
+  // accurately without claiming the entire rewritten link and orphaning peers.
+  if (highlights.length > 0 && root.querySelector("a[data-orig-text]")) {
+    const { spans, text } = collectTextSpans(root);
+    const view = buildLegacyView(spans);
+    if (view.hasRewritten) {
+      const anchorsToRevert = new Set<HTMLElement>();
+      for (const hl of highlights) {
+        const anchor: HighlightAnchor = {
+          quote: hl.quote,
+          prefix: hl.prefix,
+          suffix: hl.suffix,
+          textOffset: hl.textOffset,
+        };
+        const currentMatch = findAnchorScored(text, anchor);
+        const legacyMatch = findAnchorScored(view.legacyText, anchor);
+        if (!legacyMatch || !preferLegacy(currentMatch, legacyMatch)) continue;
+        for (const seg of view.segments) {
+          if (
+            seg.anchorEl &&
+            legacyMatch.start < seg.lEnd &&
+            legacyMatch.end > seg.lStart &&
+            (legacyMatch.start > seg.lStart || legacyMatch.end < seg.lEnd)
+          ) {
+            anchorsToRevert.add(seg.anchorEl);
+          }
+        }
+      }
+      for (const anchorEl of anchorsToRevert) {
+        const origText = anchorEl.getAttribute("data-orig-text");
+        if (origText !== null) {
+          anchorEl.setAttribute("data-expanded-text", anchorEl.textContent ?? "");
+          anchorEl.textContent = origText;
+        }
+      }
+    }
+  }
+
   const orphaned: number[] = [];
   // Each wrap mutates the DOM, so re-collect spans per highlight.
   for (const hl of highlights) {
@@ -192,7 +276,14 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
       suffix: hl.suffix,
       textOffset: hl.textOffset,
     };
-    const range = findAnchor(text, anchor) ?? findLegacyRewrittenRange(spans, anchor);
+    const currentMatch = findAnchorScored(text, anchor);
+    const legacyResult = findLegacyRewrittenRange(spans, anchor);
+    const range =
+      legacyResult && preferLegacy(currentMatch, legacyResult.scored)
+        ? { start: legacyResult.start, end: legacyResult.end }
+        : currentMatch
+          ? { start: currentMatch.start, end: currentMatch.end }
+          : null;
     if (!range) {
       orphaned.push(hl.id);
       continue;
@@ -210,6 +301,11 @@ export function clearHighlights(root: HTMLElement): void {
     while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
     parent.removeChild(mark);
     parent.normalize(); // re-merge the split text nodes
+  });
+  root.querySelectorAll("a[data-expanded-text]").forEach((el) => {
+    const expanded = el.getAttribute("data-expanded-text");
+    if (expanded !== null) el.textContent = expanded;
+    el.removeAttribute("data-expanded-text");
   });
 }
 

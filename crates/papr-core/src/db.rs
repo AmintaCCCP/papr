@@ -1567,7 +1567,13 @@ pub fn refresh_parser_article_with_status(
             "UPDATE articles SET title = ?2, translated_title = NULL WHERE id = ?1",
             params![id, a.title],
         )?;
-        sync_article_fts(&tx, id, &a.title, &body_text)?;
+        let fts_body = extracted_html
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+            .map(crate::sanitize::html_to_text)
+            .filter(|t| !t.trim().is_empty());
+        let effective_fts_body = fts_body.as_deref().unwrap_or(&body_text);
+        sync_article_fts(&tx, id, &a.title, effective_fts_body)?;
         tx.commit()?;
         let _ = crate::topics::match_single_article_all_topics(conn, id);
         let _ = crate::triage::recompute_article_triage_score(conn, id);
@@ -8576,6 +8582,77 @@ mod tests {
 
         // Repeating the same stub refresh is now a no-op.
         assert!(!refresh_parser_article(&conn, feed_id, &stub_with_new_title).unwrap());
+    }
+
+    #[test]
+    fn refresh_parser_article_downgrade_guard_preserves_extracted_html_fts_on_title_migration() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://x.com/jack",
+            None,
+            "Jack Dorsey",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let full = NewArticle {
+            guid: "904".into(),
+            url: Some("https://x.com/jack/status/904".into()),
+            title: "@jack".into(),
+            author: None,
+            summary: Some("正文".into()),
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-tweet-body"><a class="x-article-title" href="https://x.com/jack/status/904">标题</a><div class="x-article-body"><p>原始正文</p></div></div></div>"#.into(),
+            ),
+            body_text: "标题\n\n原始正文".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &full, false, &[]).unwrap());
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                params![feed_id, full.guid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        set_extracted_html(&conn, id, "<p>ExtractedOnlyKeyword42</p>", None).unwrap();
+
+        let stub_with_new_title = NewArticle {
+            title: "Jack Dorsey".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-tweet-body"><a class="x-article-title" href="https://x.com/jack/status/904">标题</a></div></div>"#.into(),
+            ),
+            body_text: "标题".into(),
+            summary: Some("标题".into()),
+            ..full.clone()
+        };
+        assert_eq!(
+            refresh_parser_article_with_status(&conn, feed_id, &stub_with_new_title).unwrap(),
+            ParserRefreshOutcome::Updated
+        );
+
+        let (title, extracted): (String, Option<String>) = conn
+            .query_row(
+                "SELECT title, extracted_html FROM articles WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Jack Dorsey");
+        assert_eq!(extracted.as_deref(), Some("<p>ExtractedOnlyKeyword42</p>"));
+
+        let keyword_hits = search_articles_for_rag(&conn, "ExtractedOnlyKeyword42", 10).unwrap();
+        assert_eq!(keyword_hits.len(), 1);
+        assert_eq!(keyword_hits[0].0, id);
+        assert_eq!(keyword_hits[0].1, "Jack Dorsey");
+
+        let title_hits = search_articles_for_rag(&conn, "Jack", 10).unwrap();
+        assert_eq!(title_hits.len(), 1);
+        assert_eq!(title_hits[0].0, id);
     }
 
     #[test]

@@ -41,7 +41,10 @@ html,
 body {
   margin: 0;
   padding: 0;
+  width: 100%;
   height: 100%;
+  height: 100dvh;
+  overflow: hidden;
   background: var(--bg);
   color: var(--text);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans", sans-serif;
@@ -53,18 +56,44 @@ body {
   display: none !important;
 }
 
-/* Pin the shell to the *visible* viewport. `100dvh` alone is taller than the
-   usable area in iOS standalone PWAs (the home-indicator strip is counted), so
-   the bottom bar landed above the screen edge with a blank strip below it.
-   `position: fixed; inset: 0` tracks the real viewport bottom, and every
-   safe-area inset is applied inside the bars rather than around the shell. */
+/* Pin the shell edge-to-edge across the viewport. On iOS with
+   `viewport-fit=cover` + `apple-mobile-web-app-status-bar-style=black-translucent`
+   in standalone PWA mode, WebKit sizes `100%` and `100dvh` to `screen.height - safe-area-top`,
+   which floats `.app-shell` and the reader bottom bar above the physical bottom edge.
+   Targeting standalone/fullscreen (both the CSS media query and `html.is-standalone`)
+   snaps the shell to `100vh`/`100lvh` so the bottom bar reaches the home indicator edge. */
 .app-shell {
   position: fixed;
   inset: 0;
   width: 100%;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
   background: var(--bg);
+}
+
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  html,
+  body,
+  .app-shell {
+    height: 100vh;
+    height: 100lvh;
+  }
+
+  .app-shell {
+    bottom: auto;
+  }
+}
+
+html.is-standalone,
+html.is-standalone body,
+html.is-standalone .app-shell {
+  height: 100vh;
+  height: 100lvh;
+}
+
+html.is-standalone .app-shell {
+  bottom: auto;
 }
 
 .view {
@@ -228,6 +257,7 @@ body {
 /* ── Article List ── */
 .article-list {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   padding: 8px calc(12px + var(--safe-right)) calc(20px + var(--safe-bottom)) calc(12px + var(--safe-left));
@@ -354,7 +384,7 @@ body {
 
 /* ── Drawer ── */
 .drawer-backdrop {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 20;
   background: rgba(0, 0, 0, 0.42);
@@ -362,7 +392,7 @@ body {
 }
 
 .drawer {
-  position: fixed;
+  position: absolute;
   top: 0;
   bottom: 0;
   left: 0;
@@ -539,6 +569,7 @@ body {
 
 .reader-scroll {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   /* The bottom bar is a flex sibling, so the scroll box already ends above
@@ -717,7 +748,7 @@ body {
   gap: 2px;
   /* safe-area inset lives *inside* the bar so its background reaches the
      screen edge while the buttons stay above the home indicator. */
-  padding: 6px calc(6px + var(--safe-right)) calc(8px + var(--safe-bottom)) calc(6px + var(--safe-left));
+  padding: 6px calc(6px + var(--safe-right)) max(8px, var(--safe-bottom)) calc(6px + var(--safe-left));
   background: var(--bg);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
@@ -761,14 +792,14 @@ body {
 
 /* ── Action Sheet (Integrations) ── */
 .sheet-backdrop {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 40;
   background: rgba(0, 0, 0, 0.45);
 }
 
 .action-sheet {
-  position: fixed;
+  position: absolute;
   left: 0;
   right: 0;
   bottom: 0;
@@ -840,7 +871,7 @@ body {
 
 /* ── Toast ── */
 .toast {
-  position: fixed;
+  position: absolute;
   left: 50%;
   bottom: calc(84px + var(--safe-bottom));
   transform: translateX(-50%);

@@ -1,6 +1,10 @@
 (function () {
   "use strict";
 
+  if (window.navigator.standalone === true) {
+    document.documentElement.classList.add("is-standalone");
+  }
+
   const I18N = {
     zh: {
       unread: "未读",
