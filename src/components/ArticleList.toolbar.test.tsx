@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ArticleList from "./ArticleList";
 import { useUi } from "../store";
 import i18n from "../i18n";
+import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
 
 vi.hoisted(() => {
   if (
@@ -63,8 +64,9 @@ beforeEach(async () => {
   });
 });
 
-afterEach(() => {
+afterEach(async () => {
   cleanup();
+  await flushVirtualizerTimers();
 });
 
 const renderToolbar = () => {
