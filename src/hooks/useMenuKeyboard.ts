@@ -56,7 +56,15 @@ export function useMenuKeyboard(
   }, [ref, ready, preserveSelection]);
 
   const handleKey = useCallback(
-    (e: { key: string; preventDefault: () => void }) => {
+    (e: {
+      key: string;
+      defaultPrevented?: boolean;
+      metaKey?: boolean;
+      ctrlKey?: boolean;
+      altKey?: boolean;
+      preventDefault: () => void;
+    }) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       const all = Array.from(
         ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
       );
@@ -100,17 +108,33 @@ export function useMenuKeyboard(
   // listen on window so Arrow/Home/End/Enter navigation still works.
   useEffect(() => {
     if (!ready) return;
+    const isEditableOutsideMenu = (node: EventTarget | null): boolean => {
+      const el = node instanceof HTMLElement ? node : null;
+      if (!el || ref.current?.contains(el)) return false;
+      return (
+        el.isContentEditable ||
+        ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)
+      );
+    };
     const onWindowKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (
+        isEditableOutsideMenu(e.target) ||
+        isEditableOutsideMenu(document.activeElement)
+      ) {
+        return;
+      }
       if (handledEvents.has(e)) return;
       handledEvents.add(e);
       handleKey(e);
     };
     window.addEventListener("keydown", onWindowKeyDown);
     return () => window.removeEventListener("keydown", onWindowKeyDown);
-  }, [ready, handleKey]);
+  }, [ready, handleKey, ref]);
 
   /** Arrow / Home / End / Enter navigation over the (enabled) menu items. */
   const onKeyDown = (e: KeyboardEvent) => {
+    if (e.defaultPrevented) return;
     if (e.nativeEvent) handledEvents.add(e.nativeEvent);
     handleKey(e);
   };

@@ -142,6 +142,8 @@ export default function ArticleList({ onToast }: Props) {
   } | null>(null);
   const [hover, setHover] = useState<Hover | null>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
+  const [savingTranslateMode, setSavingTranslateMode] = useState(false);
+  const savingTranslateModeRef = useRef(false);
 
   // Offset-anchored, *bidirectional* paging. `pageParam` is the row offset of a
   // page, so any page can be the starting one (`initialPageParam: listAnchor`).
@@ -877,12 +879,19 @@ export default function ArticleList({ onToast }: Props) {
   };
 
   const setListTranslateMode = (mode: "off" | "auto") => {
+    if (savingTranslateModeRef.current) return;
+    savingTranslateModeRef.current = true;
+    setSavingTranslateMode(true);
     api
       .setSetting("list_translate_mode", mode)
       .then(() => {
         qc.setQueryData(["setting", "list_translate_mode"], mode);
       })
-      .catch((e) => reportError(e));
+      .catch((e) => reportError(e))
+      .finally(() => {
+        savingTranslateModeRef.current = false;
+        setSavingTranslateMode(false);
+      });
   };
 
   // AI dedup is a read-and-merge over unread articles — it has nothing to do
@@ -1063,6 +1072,7 @@ export default function ArticleList({ onToast }: Props) {
             type="button"
             className={`list-toggle-btn${listTranslateMode === "auto" ? " on" : ""}`}
             aria-pressed={listTranslateMode === "auto"}
+            disabled={savingTranslateMode}
             title={t(
               listTranslateMode === "auto"
                 ? "articleList.translateToggleOn"

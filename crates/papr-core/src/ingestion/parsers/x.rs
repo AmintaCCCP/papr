@@ -1811,16 +1811,10 @@ fn is_tco_url(url: &str) -> bool {
     lower.starts_with("https://t.co/") || lower.starts_with("http://t.co/")
 }
 
-/// The `data.url` (or `data.expanded_url`) of the LINK entity registered under `key`.
+/// The `data.expanded_url` (or `data.url`) of the LINK entity registered under `key`.
 fn v_url(entity_map: &BTreeMap<usize, &serde_json::Value>, key: i64) -> Option<String> {
     let entry = entity_map.get(&(key.max(0) as usize))?;
-    entry
-        .pointer("/data/expanded_url")
-        .or_else(|| entry.pointer("/data/url"))
-        .and_then(|u| u.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    entry.get("data").and_then(resolved_entity_href)
 }
 
 /// Render one block's text with its entity + style ranges. `plain` produces
@@ -1910,40 +1904,50 @@ fn render_block_text(
                     }
                 }
             } else if !suppressed {
-                for (_, _, k) in &active {
-                    match k {
-                        BlockRange::Bold => out.push_str("<strong>"),
-                        BlockRange::Italic => out.push_str("<em>"),
-                        BlockRange::Link(url) => {
-                            out.push_str(&format!("<a href=\"{}\">", escape_html_text(url)))
+                // Check whether any active LINK range covers a full `t.co` URL
+                // that expands to a non-t.co destination; if so, emit the
+                // expanded URL once on the link's first segment and swallow
+                // any split continuation segments (e.g. overlapping Bold).
+                let link_expansion = active.iter().rev().find_map(|(s, e, k)| match k {
+                    BlockRange::Link(url) => {
+                        let full_slice = text[to_byte(*s)..to_byte(*e)].trim();
+                        if is_tco_url(full_slice) && !is_tco_url(url) {
+                            Some((*s, url.as_str()))
+                        } else {
+                            None
                         }
-                        BlockRange::Drop => {}
                     }
-                }
-                let display_text = active
-                    .iter()
-                    .rev()
-                    .find_map(|(_, _, k)| match k {
-                        BlockRange::Link(url)
-                            if is_tco_url(segment.trim()) && !is_tco_url(url) =>
-                        {
-                            Some(url.as_str())
+                    _ => None,
+                });
+                let swallow_continuation = matches!(link_expansion, Some((s, _)) if s < seg_start);
+                if !swallow_continuation {
+                    for (_, _, k) in &active {
+                        match k {
+                            BlockRange::Bold => out.push_str("<strong>"),
+                            BlockRange::Italic => out.push_str("<em>"),
+                            BlockRange::Link(url) => {
+                                out.push_str(&format!("<a href=\"{}\">", escape_html_text(url)))
+                            }
+                            BlockRange::Drop => {}
                         }
-                        _ => None,
-                    })
-                    .unwrap_or(segment);
-                let escaped = escape_html_text(display_text);
-                if is_code {
-                    out.push_str(&escaped);
-                } else {
-                    out.push_str(&escaped.replace("\r\n", "<br/>").replace('\n', "<br/>"));
-                }
-                for (_, _, k) in active.iter().rev() {
-                    match k {
-                        BlockRange::Bold => out.push_str("</strong>"),
-                        BlockRange::Italic => out.push_str("</em>"),
-                        BlockRange::Link(_) => out.push_str("</a>"),
-                        BlockRange::Drop => {}
+                    }
+                    let display_text = link_expansion
+                        .filter(|(s, _)| *s == seg_start)
+                        .map(|(_, url)| url)
+                        .unwrap_or(segment);
+                    let escaped = escape_html_text(display_text);
+                    if is_code {
+                        out.push_str(&escaped);
+                    } else {
+                        out.push_str(&escaped.replace("\r\n", "<br/>").replace('\n', "<br/>"));
+                    }
+                    for (_, _, k) in active.iter().rev() {
+                        match k {
+                            BlockRange::Bold => out.push_str("</strong>"),
+                            BlockRange::Italic => out.push_str("</em>"),
+                            BlockRange::Link(_) => out.push_str("</a>"),
+                            BlockRange::Drop => {}
+                        }
                     }
                 }
             }
@@ -4250,5 +4254,53 @@ mod tests {
         let body = r#"{"data":{"user":{"result":{"__typename":"User","rest_id":"42","core":{"name":"   "}}}}}"#;
         let profile = parse_user_by_screen_name(body).unwrap();
         assert_eq!(profile.display_name, "");
+    }
+
+    #[test]
+    fn draftjs_links_fallback_when_expanded_url_blank_and_expand_across_overlapping_styles() {
+        // Blank/null expanded_url must fall back to valid `url`.
+        let fallback_state = json!({
+            "content_state": {"blocks": [
+                {"key": "a", "type": "unstyled", "text": "one and two",
+                 "entityRanges": [
+                     {"key": 0, "offset": 0, "length": 3},
+                     {"key": 1, "offset": 8, "length": 3}
+                 ],
+                 "inlineStyleRanges": []}
+            ], "entityMap": [
+                {"key": "0", "value": {"type": "LINK", "data": {"expanded_url": "   ", "url": "https://example.com/one"}}},
+                {"key": "1", "value": {"type": "LINK", "data": {"expanded_url": null, "url": "https://example.com/two"}}}
+            ], "media_entities": []}
+        });
+        let (fallback_html, fallback_plain) = render_content_state(&fallback_state).unwrap();
+        assert!(fallback_html.contains(r#"<a href="https://example.com/one">one</a>"#));
+        assert!(fallback_html.contains(r#"<a href="https://example.com/two">two</a>"#));
+        assert!(fallback_plain.contains("https://example.com/one"));
+        assert!(fallback_plain.contains("https://example.com/two"));
+
+        // Overlapping Bold at the tail ([13, 16)) or head ([0, 5)) of a t.co LINK ([0, 16))
+        // must still expand to the destination URL once without trailing `abc` fragments.
+        let overlap_state = json!({
+            "content_state": {"blocks": [
+                {"key": "b1", "type": "unstyled", "text": "https://t.co/abc",
+                 "entityRanges": [{"key": 0, "offset": 0, "length": 16}],
+                 "inlineStyleRanges": [{"offset": 13, "length": 3, "style": "Bold"}]},
+                {"key": "b2", "type": "unstyled", "text": "https://t.co/xyz",
+                 "entityRanges": [{"key": 1, "offset": 0, "length": 16}],
+                 "inlineStyleRanges": [{"offset": 0, "length": 5, "style": "Bold"}]}
+            ], "entityMap": [
+                {"key": "0", "value": {"type": "LINK", "data": {"url": "https://example.com"}}},
+                {"key": "1", "value": {"type": "LINK", "data": {"url": "https://example.org"}}}
+            ], "media_entities": []}
+        });
+        let (overlap_html, _) = render_content_state(&overlap_state).unwrap();
+        assert_eq!(
+            overlap_html.matches(r#"<a href="https://example.com">https://example.com</a>"#).count(),
+            1
+        );
+        assert!(!overlap_html.contains("https://example.comabc"));
+        assert!(!overlap_html.contains("t.co"));
+        assert_eq!(overlap_html.matches("https://example.org").count(), 2); // href + text
+        assert!(!overlap_html.contains("https://example.orgxyz"));
     }
 }

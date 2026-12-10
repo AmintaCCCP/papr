@@ -94,6 +94,87 @@ function wrapRange(
   return marks;
 }
 
+interface LegacySegment {
+  lStart: number;
+  lEnd: number;
+  rStart: number;
+  rEnd: number;
+  rewritten: boolean;
+}
+
+/** Fallback anchor resolver for legacy highlights created before `t.co` anchor
+ *  labels were rewritten in `Reader.tsx` (`data-orig-text`). Reconstructs the
+ *  pre-rewrite plain text, locates the legacy anchor, and maps its bounds back
+ *  onto the rendered DOM spans. */
+function findLegacyRewrittenRange(
+  spans: TextSpan[],
+  anchor: HighlightAnchor,
+): { start: number; end: number } | null {
+  const segments: LegacySegment[] = [];
+  let legacyText = "";
+  let hasRewritten = false;
+
+  let i = 0;
+  while (i < spans.length) {
+    const span = spans[i];
+    const anchorEl = span.node.parentElement?.closest("a[data-orig-text]") as HTMLElement | null;
+    const origText = anchorEl?.getAttribute("data-orig-text");
+    if (anchorEl && origText) {
+      let j = i + 1;
+      while (
+        j < spans.length &&
+        spans[j].node.parentElement?.closest("a[data-orig-text]") === anchorEl
+      ) {
+        j++;
+      }
+      const rStart = span.start;
+      const last = spans[j - 1];
+      const rEnd = last.start + last.node.data.length;
+      if (rEnd > rStart) {
+        hasRewritten = true;
+        const lStart = legacyText.length;
+        legacyText += origText;
+        segments.push({ lStart, lEnd: legacyText.length, rStart, rEnd, rewritten: true });
+      }
+      i = j;
+      continue;
+    }
+    const lStart = legacyText.length;
+    legacyText += span.node.data;
+    segments.push({
+      lStart,
+      lEnd: legacyText.length,
+      rStart: span.start,
+      rEnd: span.start + span.node.data.length,
+      rewritten: false,
+    });
+    i++;
+  }
+
+  if (!hasRewritten) return null;
+  const legacyMatch = findAnchor(legacyText, anchor);
+  if (!legacyMatch) return null;
+
+  const mapOffset = (lPos: number, isEnd: boolean): number | null => {
+    for (const seg of segments) {
+      if (isEnd ? lPos > seg.lStart && lPos <= seg.lEnd : lPos >= seg.lStart && lPos < seg.lEnd) {
+        if (seg.rewritten) return isEnd ? seg.rEnd : seg.rStart;
+        return seg.rStart + (lPos - seg.lStart);
+      }
+    }
+    if (isEnd && lPos === 0 && segments.length > 0) return segments[0].rStart;
+    if (!isEnd && lPos === legacyText.length && segments.length > 0) {
+      return segments[segments.length - 1].rEnd;
+    }
+    return null;
+  };
+
+  const start = mapOffset(legacyMatch.start, false);
+  const end = mapOffset(legacyMatch.end, true);
+  if (start == null || end == null || end <= start) return null;
+  return { start, end };
+}
+
 /**
  * Re-apply every stored highlight to a freshly rendered article body. Existing
  * marks are stripped first so this is idempotent. Returns the highlight ids
@@ -111,7 +192,7 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
       suffix: hl.suffix,
       textOffset: hl.textOffset,
     };
-    const range = findAnchor(text, anchor);
+    const range = findAnchor(text, anchor) ?? findLegacyRewrittenRange(spans, anchor);
     if (!range) {
       orphaned.push(hl.id);
       continue;

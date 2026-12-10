@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ContextMenu from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
+import { applyHighlights } from "../lib/highlightDom";
 import Reader, {
   rewriteTcoLinkText,
   urlsMatchIgnoringTrailingSlash,
@@ -254,6 +255,44 @@ describe("ContextMenu selection preservation and keyboard navigation", () => {
     expect(onFirst).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("ignores defaultPrevented and editable-input key events while a background menu is mounted", () => {
+    mockSelection("keep me");
+    render(
+      <ContextMenu
+        x={10}
+        y={20}
+        onClose={vi.fn()}
+        preserveSelection
+        items={[
+          { label: "Item A", onClick: vi.fn() },
+          { label: "Item B", onClick: vi.fn() },
+        ]}
+      />,
+    );
+
+    const externalInput = document.createElement("input");
+    document.body.appendChild(externalInput);
+    externalInput.focus();
+
+    for (const key of ["ArrowDown", "Home", "End"]) {
+      const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      externalInput.dispatchEvent(ev);
+      expect(document.activeElement).toBe(externalInput);
+    }
+
+    externalInput.blur();
+    const prevented = new KeyboardEvent("keydown", {
+      key: "ArrowDown",
+      bubbles: true,
+      cancelable: true,
+    });
+    prevented.preventDefault();
+    window.dispatchEvent(prevented);
+    expect(document.activeElement).toBe(document.body);
+
+    externalInput.remove();
+  });
 });
 
 describe("HighlightLayer right-click guard", () => {
@@ -428,5 +467,46 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     const ref = Object.keys(en.reader).sort();
     expect(Object.keys(zh.reader).sort()).toEqual(ref);
     expect(Object.keys(ja.reader).sort()).toEqual(ref);
+  });
+
+  it("re-anchors legacy highlights containing t.co text after rewriteTcoLinkText", () => {
+    const originalHtml =
+      '<p>See <a href="https://example.com/deep">https://t.co/abc123</a> and <a href="https://example.com/second">https://t.co/xyz789</a> for details.</p>';
+    const rewrittenHtml = rewriteTcoLinkText(originalHtml);
+    const root = document.createElement("div");
+    root.innerHTML = rewrittenHtml;
+
+    const orphans = applyHighlights(root, [
+      {
+        id: 1,
+        articleId: 10,
+        quote: "https://t.co/abc123",
+        prefix: "See ",
+        suffix: " and https://t.co/xyz789",
+        textOffset: 4,
+        color: "amber",
+        note: "",
+        createdAt: "2026-12-10T00:00:00Z",
+      },
+      {
+        id: 2,
+        articleId: 10,
+        quote: "and https://t.co/xyz789 for",
+        prefix: " ",
+        suffix: " details.",
+        textOffset: 24,
+        color: "sage",
+        note: "",
+        createdAt: "2026-12-10T00:00:00Z",
+      },
+    ]);
+
+    expect(orphans).toEqual([]);
+    const marks1 = Array.from(root.querySelectorAll('mark[data-hl="1"]'));
+    expect(marks1.map((m) => m.textContent).join("")).toBe("https://example.com/deep");
+    const marks2 = Array.from(root.querySelectorAll('mark[data-hl="2"]'));
+    expect(marks2.map((m) => m.textContent).join("")).toBe(
+      "and https://example.com/second for",
+    );
   });
 });

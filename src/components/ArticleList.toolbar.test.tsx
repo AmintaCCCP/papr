@@ -120,4 +120,38 @@ describe("ArticleList toolbar controls", () => {
     });
     expect(container.querySelector(".list-action-btn")).toBeNull();
   });
+
+  it("ignores rapid double-clicks while saving and re-enables on error for retry", async () => {
+    let rejectFirst!: (err: Error) => void;
+    h.setSetting.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectFirst = reject;
+        }),
+    );
+
+    const { container } = renderToolbar();
+    const toggle = await waitFor(() =>
+      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    );
+
+    fireEvent.click(toggle);
+    expect(toggle.disabled).toBe(true);
+    fireEvent.click(toggle);
+    expect(h.setSetting).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      rejectFirst(new Error("save failed"));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledTimes(2);
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    });
+  });
 });

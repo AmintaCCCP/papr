@@ -1556,7 +1556,22 @@ pub fn refresh_parser_article_with_status(
             .as_deref()
             .is_some_and(|h| h.contains(r#"class="x-article-body""#))
     {
-        return Ok(ParserRefreshOutcome::Unchanged);
+        if stored_title == a.title {
+            return Ok(ParserRefreshOutcome::Unchanged);
+        }
+        // Preserve the stored enriched body while still migrating the article
+        // title (e.g. handle -> author display name) when the incoming card
+        // is a timeline stub skipped by the enrichment cache.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE articles SET title = ?2, translated_title = NULL WHERE id = ?1",
+            params![id, a.title],
+        )?;
+        sync_article_fts(&tx, id, &a.title, &body_text)?;
+        tx.commit()?;
+        let _ = crate::topics::match_single_article_all_topics(conn, id);
+        let _ = crate::triage::recompute_article_triage_score(conn, id);
+        return Ok(ParserRefreshOutcome::Updated);
     }
     let effective_body = if a.body_text.is_empty() {
         body_text.clone()
@@ -8490,6 +8505,77 @@ mod tests {
             )
             .unwrap();
         assert!(stored.contains("新正文"));
+    }
+
+    #[test]
+    fn refresh_parser_article_updates_title_when_x_article_body_is_preserved() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://x.com/jack",
+            None,
+            "jack",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let full = NewArticle {
+            guid: "903".into(),
+            url: Some("https://x.com/jack/status/903".into()),
+            title: "jack".into(),
+            author: None,
+            summary: Some("标题\n\n正文".into()),
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-tweet-body"><a class="x-article-title" href="https://x.com/jack/status/903">标题</a><div class="x-article-body"><p>正文</p></div></div></div>"#.into(),
+            ),
+            body_text: "标题\n\n正文".into(),
+            image_url: None,
+            published_at: Some("2026-09-13T07:20:00+00:00".into()),
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &full, false, &[]).unwrap());
+        conn.execute(
+            "UPDATE articles SET translated_title = 'jack译', translated_html = '<p>正文译</p>', ai_summary = '摘要' WHERE feed_id = ?1 AND guid = ?2",
+            params![feed_id, full.guid],
+        )
+        .unwrap();
+
+        let stub_with_new_title = NewArticle {
+            title: "Jack Dorsey".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-tweet-body"><a href="https://x.com/jack/status/903">标题</a></div></div>"#.into(),
+            ),
+            summary: Some("标题".into()),
+            body_text: "标题".into(),
+            ..full.clone()
+        };
+        assert!(refresh_parser_article(&conn, feed_id, &stub_with_new_title).unwrap());
+
+        let (title, content, body, trans_title, trans_html, ai_summary): (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT title, content_html, body_text, translated_title, translated_html, ai_summary
+                 FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                params![feed_id, full.guid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Jack Dorsey");
+        assert!(content.contains("x-article-body"));
+        assert_eq!(body, "标题\n\n正文");
+        assert_eq!(trans_title, None);
+        assert_eq!(trans_html.as_deref(), Some("<p>正文译</p>"));
+        assert_eq!(ai_summary.as_deref(), Some("摘要"));
+
+        // Repeating the same stub refresh is now a no-op.
+        assert!(!refresh_parser_article(&conn, feed_id, &stub_with_new_title).unwrap());
     }
 
     #[test]

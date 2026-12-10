@@ -104,6 +104,7 @@ export function rewriteTcoLinkText(html: string): string {
     if (host === "t.co" || host.endsWith(".t.co")) continue;
     const text = (anchor.textContent ?? "").trim();
     if (/^https?:\/\/t\.co\/\S+$/i.test(text)) {
+      anchor.setAttribute("data-orig-text", text);
       anchor.textContent = rawHref;
       changed = true;
     }
