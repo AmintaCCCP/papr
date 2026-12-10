@@ -291,14 +291,17 @@ async fn add_x_feed(
     // for; queryId / rest_id caches are pure accelerators but cost nothing to
     // keep honest here.
     let tx = conn.unchecked_transaction()?;
-    // 用户名 as both feed and article title, per the parser's contract. The
-    // avatar doubles as the favicon (a favicon request to x.com would need
-    // the same cookies anyway).
+    // 作者显示名（为空时回退到 handle）作为 feed 标题；avatar 作为 favicon
+    //（请求 x.com 同样需要登录 Cookie）。
+    let feed_title = match page.profile.display_name.trim() {
+        "" => handle.clone(),
+        name => name.to_string(),
+    };
     let feed_id = db::insert_feed(
         &tx,
         feed_url,
         Some(feed_url),
-        &handle,
+        &feed_title,
         page.profile.bio.as_deref(),
         SourceType::X,
         folder_id,
@@ -345,7 +348,7 @@ async fn add_x_feed(
         id: feed_id,
         feed_url: feed_url.to_string(),
         site_url: Some(feed_url.to_string()),
-        title: handle,
+        title: feed_title,
         description: page.profile.bio,
         favicon_url: page.profile.avatar,
         folder_id,
