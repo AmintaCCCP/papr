@@ -604,7 +604,12 @@ async fn poll_x_feeds(
                             // Re-render rows that already existed: without this a
                             // tweet stored before a renderer change or before its
                             // full article was fetched keeps the old markup.
-                            match db::refresh_parser_article_with_status(&conn, *feed_id, &article) {
+                            match db::refresh_parser_article_with_status(
+                                &conn,
+                                *feed_id,
+                                &article,
+                                rules,
+                            ) {
                                 Ok(
                                     db::ParserRefreshOutcome::Updated
                                     | db::ParserRefreshOutcome::Unchanged,
@@ -766,7 +771,8 @@ async fn poll_xiaohongshu_feeds(
             // the refreshed markup (and enclosures) into them.
             let conn = db.lock().await;
             for article in &retried {
-                let _ = db::refresh_parser_article(&conn, *feed_id, article);
+                let _ =
+                    db::refresh_parser_article_with_status(&conn, *feed_id, article, rules);
             }
         }
 
@@ -848,7 +854,8 @@ async fn poll_xiaohongshu_feeds(
                 total_new += inserted;
                 let conn = db.lock().await;
                 for article in &fresh {
-                    let _ = db::refresh_parser_article(&conn, *feed_id, article);
+                    let _ =
+                        db::refresh_parser_article_with_status(&conn, *feed_id, article, rules);
                 }
                 let _ = db::touch_feed(&conn, *feed_id);
             }
@@ -932,7 +939,8 @@ async fn poll_kuaishou_feeds(
                 total_new += inserted;
                 let conn = db.lock().await;
                 for article in &articles {
-                    let _ = db::refresh_parser_article(&conn, *feed_id, article);
+                    let _ =
+                        db::refresh_parser_article_with_status(&conn, *feed_id, article, rules);
                 }
                 let _ = db::touch_feed(&conn, *feed_id);
             }
@@ -1276,7 +1284,7 @@ mod tests {
             ..old
         };
         assert_eq!(
-            db::refresh_parser_article_with_status(&conn, feed_id, &updated).unwrap(),
+            db::refresh_parser_article_with_status(&conn, feed_id, &updated, &[]).unwrap(),
             db::ParserRefreshOutcome::Updated
         );
         let stored = db::get_article(&conn, 1).unwrap();

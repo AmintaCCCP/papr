@@ -62,12 +62,15 @@ pub async fn refresh_all(
         |event| {
             // Emit incremental sidebar updates as HTTP RSS feeds land so
             // unread counts refresh promptly instead of waiting for slower
-            // newsletter/parser/rsshub legs to finish.
+            // newsletter/parser/rsshub legs to finish. Three seconds is the
+            // floor: a faster tick made the webview invalidate its sidebar
+            // queries (and re-arm the list-refresh flag) over and over for
+            // the whole length of a slow refresh.
             if let RefreshProgress::FeedDone { new_articles, .. } = &event {
                 pending_new += *new_articles;
                 if pending_new > 0
                     && last_progress_emit
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                 {
                     let _ = app.emit("feeds-updated", pending_new);
                     pending_new = 0;

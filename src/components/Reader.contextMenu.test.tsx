@@ -95,7 +95,7 @@ vi.mock("../api", async (importOriginal) => {
     getRuleActions: vi.fn(async () => []),
     listTags: vi.fn(async () => []),
     listHighlights: vi.fn(async () => []),
-    listRelatedArticles: vi.fn(async () => []),
+    getRelatedArticles: vi.fn(async () => []),
   };
 });
 
@@ -297,6 +297,36 @@ describe("ContextMenu selection preservation and keyboard navigation", () => {
 
     externalInput.remove();
   });
+
+  it("lets only the topmost menu handle window keys when two are mounted", () => {
+    mockSelection("keep me");
+    render(
+      <ContextMenu
+        x={10}
+        y={20}
+        onClose={vi.fn()}
+        preserveSelection
+        items={[{ label: "Background item", onClick: vi.fn() }]}
+      />,
+    );
+    render(
+      <ContextMenu
+        x={30}
+        y={40}
+        onClose={vi.fn()}
+        preserveSelection
+        items={[{ label: "Foreground item", onClick: vi.fn() }]}
+      />,
+    );
+
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(
+      screen.getByRole("menuitem", { name: "Foreground item" }),
+    );
+    expect(document.activeElement).not.toBe(
+      screen.getByRole("menuitem", { name: "Background item" }),
+    );
+  });
 });
 
 describe("HighlightLayer right-click guard", () => {
@@ -352,7 +382,7 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     );
   }
 
-  it("prevents WebKit selection collapse on right-mousedown in .reader-scroll only when selection is non-collapsed", async () => {
+  it("snapshots the selection on right-mousedown without suppressing the contextmenu event", async () => {
     const { container } = renderReader();
     await waitFor(() => expect(screen.getByText("Context Menu Article")).toBeTruthy());
 
@@ -364,7 +394,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
       cancelable: true,
     });
     scroller.dispatchEvent(rightDownSelected);
-    expect(rightDownSelected.defaultPrevented).toBe(true);
+    // Default must stay un-prevented: in WKWebView preventDefault on
+    // mousedown swallows the contextmenu event that opens the menu.
+    expect(rightDownSelected.defaultPrevented).toBe(false);
 
     vi.restoreAllMocks();
     mockSelection(null);
@@ -384,7 +416,7 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     const scroller = container.querySelector(".reader-scroll")!;
     mockSelection("saved phrase");
 
-    // 1. Right-mousedown snapshots selection and prevents default.
+    // 1. Right-mousedown snapshots the selection.
     fireEvent.mouseDown(scroller, { button: 2 });
 
     // 2. Simulate WebKit clearing window.getSelection() before contextmenu fires.

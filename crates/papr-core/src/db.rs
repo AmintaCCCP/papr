@@ -1482,7 +1482,7 @@ pub enum ParserRefreshOutcome {
 
 pub fn refresh_parser_article(conn: &Connection, feed_id: i64, a: &NewArticle) -> AppResult<bool> {
     Ok(matches!(
-        refresh_parser_article_with_status(conn, feed_id, a)?,
+        refresh_parser_article_with_status(conn, feed_id, a, &[])?,
         ParserRefreshOutcome::Updated
     ))
 }
@@ -1491,7 +1491,22 @@ pub fn refresh_parser_article_with_status(
     conn: &Connection,
     feed_id: i64,
     a: &NewArticle,
+    rules: &[Rule],
 ) -> AppResult<ParserRefreshOutcome> {
+    // Re-apply the same literal rewrites the insert path applied. Without this
+    // a refresh that re-renders an existing tweet (e.g. a degraded timeline
+    // stub after a failed detail fetch) would write the raw title back and
+    // silently undo a `rewrite` rule.
+    let rewrites = matching_rewrites(feed_id, a, rules);
+    let rewritten;
+    let a: &NewArticle = if rewrites.is_empty() {
+        a
+    } else {
+        let mut copy = a.clone();
+        apply_rewrites(&mut copy, &rewrites);
+        rewritten = copy;
+        &rewritten
+    };
     /// The stored renderer-owned columns of one parser article row.
     type StoredRow = (
         i64,
@@ -2162,6 +2177,7 @@ pub fn upsert_article(
 /// sensitive on purpose: it matches SQLite's `REPLACE()` used by the
 /// existing-article backfill, so a rewrite means the same thing in both paths.
 pub fn apply_rewrites(a: &mut NewArticle, rewrites: &[RuleRewrite]) {
+
     for rw in rewrites {
         if rw.from.is_empty() {
             // Rejected at save time; a hand-edited empty `from` must not
@@ -2179,6 +2195,20 @@ pub fn apply_rewrites(a: &mut NewArticle, rewrites: &[RuleRewrite]) {
         a.content_html = a.content_html.take().map(|s| s.replace(&rw.from, &rw.to));
         a.body_text = a.body_text.replace(&rw.from, &rw.to);
     }
+}
+
+/// The literal replacements from every matching `rewrite` rule, without the
+/// insert-only `skip` / `read` / `star` effects. Refresh paths re-render rows
+/// that already landed, so they need the rewrites but must not re-evaluate
+/// whether the article should exist.
+pub fn matching_rewrites(feed_id: i64, a: &NewArticle, rules: &[Rule]) -> Vec<RuleRewrite> {
+    let mut rewrites = Vec::new();
+    for rule in rules {
+        if rule.action == "rewrite" && rule_matches(rule, feed_id, a) {
+            rewrites.extend(rule.rewrites.iter().cloned());
+        }
+    }
+    rewrites
 }
 
 /// The decision half of [`upsert_article`]: dedup, retention tombstones and
@@ -8585,6 +8615,67 @@ mod tests {
     }
 
     #[test]
+    fn refresh_parser_article_reapplies_rewrite_rules_to_a_degraded_title() {
+        // The article landed with a rewrite rule's title; a degraded refresh
+        // (timeline stub after a failed detail fetch) must not write the raw
+        // title back.
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://x.com/jack",
+            None,
+            "jack",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let rule = Rule {
+            id: 1,
+            name: "retitle".into(),
+            enabled: true,
+            feed_id: Some(feed_id),
+            conditions: one("title", "contains", "jack"),
+            action: "rewrite".into(),
+            rewrites: vec![RuleRewrite {
+                from: "jack".into(),
+                to: "Jack R.".into(),
+            }],
+            position: 0,
+        };
+        let full = NewArticle {
+            guid: "950".into(),
+            url: Some("https://x.com/jack/status/950".into()),
+            title: "jack".into(),
+            author: None,
+            summary: None,
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-article-body"><p>正文</p></div></div>"#.into(),
+            ),
+            body_text: "正文".into(),
+            image_url: None,
+            published_at: Some("2026-09-13T07:20:00+00:00".into()),
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &full, false, &[rule.clone()]).unwrap());
+        assert_eq!(get_article(&conn, 1).unwrap().title, "Jack R.");
+
+        let stub = NewArticle {
+            title: "jack".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><a href="https://x.com/jack/status/950">jack</a></div>"#.into(),
+            ),
+            ..full.clone()
+        };
+        refresh_parser_article_with_status(&conn, feed_id, &stub, &[rule]).unwrap();
+        assert_eq!(
+            get_article(&conn, 1).unwrap().title,
+            "Jack R.",
+            "the refresh must not revert the rewrite rule"
+        );
+    }
+
+    #[test]
     fn refresh_parser_article_downgrade_guard_preserves_extracted_html_fts_on_title_migration() {
         let conn = test_conn();
         let feed_id = insert_feed(
@@ -8631,7 +8722,7 @@ mod tests {
             ..full.clone()
         };
         assert_eq!(
-            refresh_parser_article_with_status(&conn, feed_id, &stub_with_new_title).unwrap(),
+            refresh_parser_article_with_status(&conn, feed_id, &stub_with_new_title, &[]).unwrap(),
             ParserRefreshOutcome::Updated
         );
 

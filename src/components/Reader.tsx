@@ -1806,15 +1806,14 @@ export default function Reader({ onToast }: Props) {
         ref={scrollRef}
         onScroll={onScroll}
         onMouseDown={(e) => {
-          // Prevent WebKit/WKWebView from collapsing an active text selection
-          // before `contextmenu` fires on right-click, and snapshot the range
-          // in case the native webview still clears it mid-event.
+          // Snapshot the range before WebKit/WKWebView can collapse it. Do not
+          // call preventDefault here: in the native webview that swallows the
+          // contextmenu event itself, so the menu would never open.
           if (e.button === 2) {
             const sel = window.getSelection();
             if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
               ctxSavedRangeRef.current = sel.getRangeAt(0).cloneRange();
               ctxSavedTextRef.current = sel.toString().trim();
-              e.preventDefault();
             } else {
               ctxSavedRangeRef.current = null;
               ctxSavedTextRef.current = "";
@@ -1823,7 +1822,7 @@ export default function Reader({ onToast }: Props) {
         }}
         onMouseUp={(e) => {
           if (e.button === 2 && ctxSavedRangeRef.current) {
-            e.preventDefault();
+            // Same reason as `onMouseDown`: keep the native contextmenu alive.
             const saved = ctxSavedRangeRef.current.cloneRange();
             if (ctxRafRef.current != null) {
               window.cancelAnimationFrame(ctxRafRef.current);

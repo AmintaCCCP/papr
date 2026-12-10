@@ -19,6 +19,12 @@ export interface UseMenuKeyboardOptions {
 // `window` fallback listener never processes the same keypress twice.
 const handledEvents = new WeakSet<Event>();
 
+// Only the most recently opened menu handles the window-level keys. Every
+// menu is mounted by its own trigger, so several can coexist (a reader
+// context menu while the send-to menu is still open); without this the
+// background menu would also move focus for the same keypress.
+let activeMenuToken: symbol | null = null;
+
 /**
  * @param ref   the menu container element.
  * @param ready when false the menu items have not rendered yet (e.g. an async
@@ -108,6 +114,8 @@ export function useMenuKeyboard(
   // listen on window so Arrow/Home/End/Enter navigation still works.
   useEffect(() => {
     if (!ready) return;
+    const token = Symbol("menu");
+    activeMenuToken = token;
     const isEditableOutsideMenu = (node: EventTarget | null): boolean => {
       const el = node instanceof HTMLElement ? node : null;
       if (!el || ref.current?.contains(el)) return false;
@@ -117,6 +125,7 @@ export function useMenuKeyboard(
       );
     };
     const onWindowKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (activeMenuToken !== token) return;
       if (e.defaultPrevented) return;
       if (
         isEditableOutsideMenu(e.target) ||
@@ -129,7 +138,10 @@ export function useMenuKeyboard(
       handleKey(e);
     };
     window.addEventListener("keydown", onWindowKeyDown);
-    return () => window.removeEventListener("keydown", onWindowKeyDown);
+    return () => {
+      if (activeMenuToken === token) activeMenuToken = null;
+      window.removeEventListener("keydown", onWindowKeyDown);
+    };
   }, [ready, handleKey, ref]);
 
   /** Arrow / Home / End / Enter navigation over the (enabled) menu items. */
