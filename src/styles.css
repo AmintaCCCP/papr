@@ -2565,6 +2565,15 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
    problem the active row solves). So selection gets a neutral lift instead and
    keeps the text its own ink colour. */
 [data-mode="dark"] ::selection { background: rgba(246, 240, 238, 0.16); color: var(--ink); }
+::highlight(papr-ctx-selection) { background-color: var(--accent-soft); color: var(--accent-ink); }
+[data-mode="dark"] ::highlight(papr-ctx-selection) { background-color: rgba(246, 240, 238, 0.20); color: var(--ink); }
+.article-body a[data-ctx-active="1"],
+.reader-content a[data-ctx-active="1"] {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-radius: 3px;
+  outline: 2px solid var(--accent-soft);
+}
 
 /* ====== Settings ====== */
 .settings-backdrop {
@@ -3628,17 +3637,35 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .rsshub-list {
   flex: 1; min-width: 0; overflow-y: auto; padding: 8px 10px 14px;
 }
+.rsshub-group-slot {
+  padding: 10px 0 4px;
+}
+.rsshub-group-slot.is-first {
+  padding-top: 2px;
+}
 .rsshub-group-header {
-  display: flex; align-items: baseline; gap: 8px;
-  padding: 12px 12px 4px;
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--hair);
   font-size: 11.5px; color: var(--muted);
 }
 .rsshub-group-name {
+  display: inline-flex; align-items: center; gap: 6px;
   font-size: 12px; font-weight: 650; color: var(--ink);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.rsshub-group-name::before {
+  content: "";
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
 .rsshub-group-domain {
-  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  font-family: var(--mono); font-size: 10.5px; color: var(--muted);
+  padding: 1px 6px; border-radius: 4px;
+  background: var(--hover);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .rsshub-group-count {
@@ -3649,20 +3676,23 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .rsshub-row {
   display: flex; align-items: center; justify-content: space-between;
   gap: 10px; width: 100%; text-align: left;
-  padding: 8px 12px; border: 0; background: transparent; cursor: pointer;
+  padding: 9px 12px 9px 16px; border: 0; background: transparent; cursor: pointer;
   border-radius: 9px; color: var(--ink); font-family: inherit;
 }
 .rsshub-row:hover { background: var(--hover); }
 .rsshub-row.active { background: var(--hover); }
 .rsshub-row.static { cursor: default; }
-.rsshub-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rsshub-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .rsshub-row-title {
-  font-size: 13px; font-weight: 550; color: var(--ink);
+  font-size: 13px; font-weight: 600; line-height: 1.3; color: var(--ink);
   display: inline-flex; align-items: center; gap: 6px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .rsshub-row-path {
-  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  display: inline-block; align-self: flex-start; max-width: 100%;
+  padding: 2px 7px; border-radius: 5px;
+  background: var(--panel-2); border: 1px solid var(--hair);
+  font-family: var(--mono); font-size: 11px; line-height: 1.35; color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .rsshub-row-meta {
@@ -4427,13 +4457,24 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .list-toolbar {
   display: flex;
   align-items: center;
-  /* The header is a two-row contract: title on row one, every control on row
-     two. Wrapping here is what used to push the triage pills onto a third and
-     fourth line in All Articles / Unread. */
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 6px;
-  margin-top: 7px;
+  margin-top: 8px;
   min-width: 0;
+}
+.list-toolbar-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.list-toolbar-actions .list-meta-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 6px;
 }
 /* Controls keep their intrinsic width: flex-shrinking a segmented control
    wraps its labels onto a second line, which silently doubles the header

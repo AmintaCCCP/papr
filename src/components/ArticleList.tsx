@@ -934,59 +934,6 @@ export default function ArticleList({ onToast }: Props) {
             </span>
           </h1>
           <div className="list-head-actions">
-            {!timelineMode && (
-              <>
-                {/* Sort and the unread toggle are icon-only and live on row one:
-                    their labels pushed row two past the narrow list pane. The
-                    arrow shows the direction; each title spells it out. */}
-                {!topicDetailMode && (
-                  <>
-                    <button
-                      className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
-                      onClick={toggleSort}
-                      title={`${t("articleList.sort")} · ${
-                        sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")
-                      }`}
-                      aria-label={t("articleList.sort")}
-                    >
-                      <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
-                    </button>
-                    <button
-                      className={`list-meta-btn ${unreadOnly ? "on" : ""}`}
-                      onClick={toggleUnreadOnly}
-                      title={`${t("articleList.hideRead")} · ${
-                        unreadOnly ? t("articleList.unreadOnly") : t("smart.all")
-                      }`}
-                      aria-label={t("articleList.hideRead")}
-                    >
-                      <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
-                    </button>
-                  </>
-                )}
-                {!triageProtected && (
-                  <button
-                    className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
-                    onClick={() => startTriage()}
-                    title={
-                      triageRun.running
-                        ? t("triage.running", { done: triageRun.done, total: triageRun.total })
-                        : t("triage.runBtn")
-                    }
-                    aria-label={t("triage.runBtn")}
-                  >
-                    <Icon name="sparkle" size={12} />
-                  </button>
-                )}
-                <button
-                  className="list-meta-btn"
-                  onClick={markAll}
-                  title={`${t("articleList.markAllRead")} · ${t("articleList.markRead")}`}
-                  aria-label={t("articleList.markAllRead")}
-                >
-                  <Icon name="check-all" size={12} />
-                </button>
-              </>
-            )}
             {topicId != null && (
               <span className="topic-list-actions">
                 <button
@@ -1013,9 +960,7 @@ export default function ArticleList({ onToast }: Props) {
           </div>
         </div>
 
-        {/* Row 2: the filters and view switches. Everything left here must fit
-            the narrowest pane on one line — sort and the unread toggle moved up
-            to row one for exactly that. */}
+        {/* Row 2: toolbar controls and action buttons aligned on one baseline. */}
         <div className="list-toolbar">
           {topicId != null && (
             <div className="s-seg" role="group" aria-label={t("topics.viewList")}>
@@ -1115,6 +1060,60 @@ export default function ArticleList({ onToast }: Props) {
                 {dedupRunning ? t("dedup.runningShort") : t("dedup.buttonShort")}
               </span>
             </button>
+          )}
+          {!timelineMode && (
+            <div className="list-toolbar-actions">
+              {!topicDetailMode && (
+                <>
+                  <button
+                    type="button"
+                    className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
+                    onClick={toggleSort}
+                    title={`${t("articleList.sort")} · ${
+                      sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")
+                    }`}
+                    aria-label={t("articleList.sort")}
+                  >
+                    <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`list-meta-btn ${unreadOnly ? "on" : ""}`}
+                    onClick={toggleUnreadOnly}
+                    title={`${t("articleList.hideRead")} · ${
+                      unreadOnly ? t("articleList.unreadOnly") : t("smart.all")
+                    }`}
+                    aria-label={t("articleList.hideRead")}
+                  >
+                    <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
+                  </button>
+                </>
+              )}
+              {!triageProtected && (
+                <button
+                  type="button"
+                  className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
+                  onClick={() => startTriage()}
+                  title={
+                    triageRun.running
+                      ? t("triage.running", { done: triageRun.done, total: triageRun.total })
+                      : t("triage.runBtn")
+                  }
+                  aria-label={t("triage.runBtn")}
+                >
+                  <Icon name="sparkle" size={12} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="list-meta-btn"
+                onClick={markAll}
+                title={`${t("articleList.markAllRead")} · ${t("articleList.markRead")}`}
+                aria-label={t("articleList.markAllRead")}
+              >
+                <Icon name="check-all" size={12} />
+              </button>
+            </div>
           )}
         </div>
 

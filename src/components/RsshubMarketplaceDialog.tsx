@@ -197,7 +197,7 @@ function MarketTab({
   const virt = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: (index) => (rows[index]?.kind === "group" ? 34 : 58),
+    estimateSize: (index) => (rows[index]?.kind === "group" ? 44 : 66),
     getItemKey: (index) => {
       const row = rows[index];
       if (!row) return index;
@@ -275,7 +275,7 @@ function MarketTab({
                       key={vi.key}
                       ref={virt.measureElement}
                       data-index={vi.index}
-                      className="rsshub-group-header"
+                      className={`rsshub-group-slot${vi.index === 0 ? " is-first" : ""}`}
                       style={{
                         position: "absolute",
                         top: 0,
@@ -284,18 +284,20 @@ function MarketTab({
                         transform: `translateY(${vi.start}px)`,
                       }}
                     >
-                      <span className="rsshub-group-name">{row.namespaceName}</span>
-                      {domain && (
-                        <span className="rsshub-group-domain">{domain}</span>
-                      )}
-                      <span className="rsshub-group-count">
-                        {t(
-                          row.count === 1
-                            ? "settings.rsshub.routeCountOne"
-                            : "settings.rsshub.routeCount",
-                          { count: row.count },
+                      <div className="rsshub-group-header">
+                        <span className="rsshub-group-name">{row.namespaceName}</span>
+                        {domain && (
+                          <span className="rsshub-group-domain">{domain}</span>
                         )}
-                      </span>
+                        <span className="rsshub-group-count">
+                          {t(
+                            row.count === 1
+                              ? "settings.rsshub.routeCountOne"
+                              : "settings.rsshub.routeCount",
+                            { count: row.count },
+                          )}
+                        </span>
+                      </div>
                     </div>
                   );
                 }

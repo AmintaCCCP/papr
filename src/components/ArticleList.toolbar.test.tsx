@@ -91,6 +91,12 @@ describe("ArticleList toolbar controls", () => {
     expect(dedupBtn).toBeTruthy();
     expect(toggle.closest(".s-seg")).toBeNull();
     expect(dedupBtn!.closest(".s-seg")).toBeNull();
+    const toolbar = container.querySelector(".list-toolbar");
+    const toolbarActions = toolbar?.querySelector(".list-toolbar-actions");
+    expect(toolbarActions).toBeTruthy();
+    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(4);
+    expect(toggle.closest(".list-toolbar")).toBe(toolbar);
+    expect(dedupBtn!.closest(".list-toolbar")).toBe(toolbar);
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     expect(toggle.getAttribute("title")).toBe(i18n.t("articleList.translateToggleOff"));
 

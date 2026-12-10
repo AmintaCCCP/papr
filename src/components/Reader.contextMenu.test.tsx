@@ -111,30 +111,34 @@ globalThis.ResizeObserver ??= class {
 } as unknown as typeof ResizeObserver;
 
 function mockSelection(text: string | null) {
+  const fakeRange = {
+    cloneRange: () => fakeRange,
+    getBoundingClientRect: () => ({
+      left: 10,
+      top: 10,
+      width: 50,
+      height: 16,
+      right: 60,
+      bottom: 26,
+      x: 10,
+      y: 10,
+      toJSON: () => ({}),
+    }),
+  } as unknown as Range;
   const sel = text
     ? ({
         isCollapsed: false,
         toString: () => text,
         rangeCount: 1,
-        getRangeAt: () => ({
-          getBoundingClientRect: () => ({
-            left: 10,
-            top: 10,
-            width: 50,
-            height: 16,
-            right: 60,
-            bottom: 26,
-            x: 10,
-            y: 10,
-            toJSON: () => ({}),
-          }),
-        }),
+        getRangeAt: () => fakeRange,
+        addRange: vi.fn(),
         removeAllRanges: vi.fn(),
       } as unknown as Selection)
     : ({
         isCollapsed: true,
         toString: () => "",
         rangeCount: 0,
+        addRange: vi.fn(),
         removeAllRanges: vi.fn(),
       } as unknown as Selection);
   return vi.spyOn(window, "getSelection").mockReturnValue(sel);
@@ -371,6 +375,52 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     });
     scroller.dispatchEvent(rightDownCollapsed);
     expect(rightDownCollapsed.defaultPrevented).toBe(false);
+  });
+
+  it("restores collapsed selection from mousedown snapshot on contextmenu and marks right-clicked links active", async () => {
+    const { container } = renderReader();
+    await waitFor(() => expect(screen.getByText("click target")).toBeTruthy());
+
+    const scroller = container.querySelector(".reader-scroll")!;
+    mockSelection("saved phrase");
+
+    // 1. Right-mousedown snapshots selection and prevents default.
+    fireEvent.mouseDown(scroller, { button: 2 });
+
+    // 2. Simulate WebKit clearing window.getSelection() before contextmenu fires.
+    vi.restoreAllMocks();
+    mockSelection(null);
+    const collapsedSel = window.getSelection()!;
+    const addRangeSpy = vi.spyOn(collapsedSel, "addRange");
+
+    fireEvent.contextMenu(scroller, { clientX: 30, clientY: 40 });
+    expect(addRangeSpy).toHaveBeenCalled();
+    expect(screen.getByRole("menuitem", { name: "Copy selected text" })).toBeTruthy();
+
+    // Dismiss menu after useDismiss attaches its listener on setTimeout(0).
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+    // 3. Right-click a link with no active selection: link gets data-ctx-active="1"
+    //    without adding a spurious "Copy selected text" item.
+    vi.restoreAllMocks();
+    mockSelection(null);
+    const link = screen.getByText("click target").closest("a")!;
+    fireEvent.contextMenu(link, { clientX: 50, clientY: 50 });
+
+    expect(link.getAttribute("data-ctx-active")).toBe("1");
+    expect(screen.queryByRole("menuitem", { name: "Copy selected text" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Copy link address" })).toBeTruthy();
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(link.getAttribute("data-ctx-active")).toBeNull();
   });
 
   it("shows distinct copy labels for selection, link, and article link across en and zh", async () => {

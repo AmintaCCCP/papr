@@ -336,6 +336,76 @@ export default function Reader({ onToast }: Props) {
   } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  // Preserves the active text selection (or right-clicked link visual state)
+  // across WKWebView's right-mousedown / contextmenu / right-mouseup cycle.
+  const ctxSavedRangeRef = useRef<Range | null>(null);
+  const ctxSavedTextRef = useRef("");
+  const ctxActiveLinkRef = useRef<HTMLAnchorElement | null>(null);
+  const ctxSyntheticLinkRef = useRef(false);
+  const ctxRafRef = useRef<number | null>(null);
+
+  const applyCtxVisualHighlight = useCallback((range: Range | null) => {
+    if (!range) return;
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range.cloneRange());
+      }
+    } catch {
+      // Ignore invalid/detached range errors in synthetic tests or stale DOM.
+    }
+    try {
+      const highlights = (
+        CSS as unknown as { highlights?: { set: (name: string, hl: unknown) => void } }
+      )?.highlights;
+      const HighlightCtor = (
+        globalThis as unknown as { Highlight?: new (...ranges: Range[]) => unknown }
+      ).Highlight;
+      if (highlights && HighlightCtor) {
+        highlights.set("papr-ctx-selection", new HighlightCtor(range.cloneRange()));
+      }
+    } catch {
+      // Ignore if CSS Custom Highlight API is unavailable.
+    }
+  }, []);
+
+  const clearCtxVisualHighlight = useCallback(() => {
+    if (ctxRafRef.current != null) {
+      window.cancelAnimationFrame(ctxRafRef.current);
+      ctxRafRef.current = null;
+    }
+    try {
+      const highlights = (
+        CSS as unknown as { highlights?: { delete: (name: string) => void } }
+      )?.highlights;
+      highlights?.delete("papr-ctx-selection");
+    } catch {
+      // Ignore if CSS Custom Highlight API is unavailable.
+    }
+    if (ctxActiveLinkRef.current) {
+      ctxActiveLinkRef.current.removeAttribute("data-ctx-active");
+      ctxActiveLinkRef.current = null;
+    }
+    if (ctxSyntheticLinkRef.current) {
+      ctxSyntheticLinkRef.current = false;
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {
+        // Ignore selection clear failures.
+      }
+    }
+    ctxSavedRangeRef.current = null;
+    ctxSavedTextRef.current = "";
+  }, []);
+
+  useEffect(() => {
+    if (!ctxMenu) {
+      clearCtxVisualHighlight();
+    }
+  }, [ctxMenu, clearCtxVisualHighlight]);
+
+  useEffect(() => () => clearCtxVisualHighlight(), [clearCtxVisualHighlight]);
   // Host element the native original-page child webview is positioned over.
   const pageHostRef = useRef<HTMLDivElement>(null);
   // Article id we already auto-marked read via scroll, so a flurry of scroll
@@ -1737,12 +1807,31 @@ export default function Reader({ onToast }: Props) {
         onScroll={onScroll}
         onMouseDown={(e) => {
           // Prevent WebKit/WKWebView from collapsing an active text selection
-          // before `contextmenu` fires on right-click.
+          // before `contextmenu` fires on right-click, and snapshot the range
+          // in case the native webview still clears it mid-event.
           if (e.button === 2) {
             const sel = window.getSelection();
-            if (sel && !sel.isCollapsed) {
+            if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+              ctxSavedRangeRef.current = sel.getRangeAt(0).cloneRange();
+              ctxSavedTextRef.current = sel.toString().trim();
               e.preventDefault();
+            } else {
+              ctxSavedRangeRef.current = null;
+              ctxSavedTextRef.current = "";
             }
+          }
+        }}
+        onMouseUp={(e) => {
+          if (e.button === 2 && ctxSavedRangeRef.current) {
+            e.preventDefault();
+            const saved = ctxSavedRangeRef.current.cloneRange();
+            if (ctxRafRef.current != null) {
+              window.cancelAnimationFrame(ctxRafRef.current);
+            }
+            ctxRafRef.current = window.requestAnimationFrame(() => {
+              ctxRafRef.current = null;
+              applyCtxVisualHighlight(saved);
+            });
           }
         }}
         onContextMenu={(e) => {
@@ -1771,9 +1860,53 @@ export default function Reader({ onToast }: Props) {
               }
             }
           }
+          if (ctxActiveLinkRef.current && ctxActiveLinkRef.current !== anchor) {
+            ctxActiveLinkRef.current.removeAttribute("data-ctx-active");
+            ctxActiveLinkRef.current = null;
+          }
           const sel = window.getSelection();
+          const liveRange =
+            sel && !sel.isCollapsed && sel.rangeCount > 0
+              ? sel.getRangeAt(0).cloneRange()
+              : null;
+          const activeRange = liveRange ?? ctxSavedRangeRef.current?.cloneRange() ?? null;
           const selection =
-            sel && !sel.isCollapsed ? sel.toString().trim() : "";
+            (sel && !sel.isCollapsed ? sel.toString().trim() : "") ||
+            (ctxSavedRangeRef.current ? ctxSavedTextRef.current : "");
+
+          if (activeRange) {
+            ctxSyntheticLinkRef.current = false;
+            ctxSavedRangeRef.current = activeRange.cloneRange();
+            ctxSavedTextRef.current = selection;
+            applyCtxVisualHighlight(activeRange);
+            if (ctxRafRef.current != null) {
+              window.cancelAnimationFrame(ctxRafRef.current);
+            }
+            ctxRafRef.current = window.requestAnimationFrame(() => {
+              ctxRafRef.current = null;
+              applyCtxVisualHighlight(activeRange);
+            });
+          } else if (anchor) {
+            anchor.setAttribute("data-ctx-active", "1");
+            ctxActiveLinkRef.current = anchor;
+            ctxSyntheticLinkRef.current = true;
+            try {
+              const linkRange = document.createRange();
+              linkRange.selectNodeContents(anchor);
+              ctxSavedRangeRef.current = linkRange.cloneRange();
+              applyCtxVisualHighlight(linkRange);
+              if (ctxRafRef.current != null) {
+                window.cancelAnimationFrame(ctxRafRef.current);
+              }
+              ctxRafRef.current = window.requestAnimationFrame(() => {
+                ctxRafRef.current = null;
+                applyCtxVisualHighlight(linkRange);
+              });
+            } catch {
+              // Ignore range errors on detached anchors.
+            }
+          }
+
           setCtxMenu({
             x: e.clientX,
             y: e.clientY,
