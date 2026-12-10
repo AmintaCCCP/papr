@@ -1059,57 +1059,53 @@ export default function ArticleList({ onToast }: Props) {
                 ))}
               </select>
             )}
-          {/* One control for the reading mode: original text, auto-translate, and
-              the on-demand AI dedup run, so three separate pills become one row. */}
-          <div className="s-seg" role="group" aria-label={t("articleList.translateMode")}>
-            <button
-              className={listTranslateMode === "off" ? "on" : ""}
-              type="button"
-              title={t("articleList.translateOff")}
-              aria-pressed={listTranslateMode === "off"}
-              onClick={() => setListTranslateMode("off")}
-            >
-              <Icon name="text" size={11} />
-              {t("articleList.translateOffShort")}
-            </button>
-            <button
-              className={listTranslateMode === "auto" ? "on" : ""}
-              type="button"
-              title={t("articleList.translateAuto")}
-              aria-pressed={listTranslateMode === "auto"}
-              onClick={() => setListTranslateMode("auto")}
-            >
-              <Icon name="sparkle" size={11} />
-              {t("articleList.translateAutoShort")}
-            </button>
-            {canDedup && (
-              <button
-                className={dedupRunning ? "on" : ""}
-                type="button"
-                disabled={dedupRunning}
-                title={t("dedup.buttonTooltip")}
-                onClick={() => {
-                  const scopeTitle =
-                    query.kind === "feed" ||
-                    query.kind === "folder" ||
-                    query.kind === "tag" ||
-                    query.kind === "topic"
-                      ? queryLabel
-                      : t(`smart.${query.kind}`);
-                  void dedupStart(query, scopeTitle, () => {
-                    actions.refreshAfterBulk();
-                  });
-                }}
-              >
-                <Icon
-                  name={dedupRunning ? "refresh" : "layers"}
-                  size={11}
-                  className={dedupRunning ? "spinning" : undefined}
-                />
-                {dedupRunning ? t("dedup.runningShort") : t("dedup.buttonShort")}
-              </button>
+          <button
+            type="button"
+            className={`list-toggle-btn${listTranslateMode === "auto" ? " on" : ""}`}
+            aria-pressed={listTranslateMode === "auto"}
+            title={t(
+              listTranslateMode === "auto"
+                ? "articleList.translateToggleOn"
+                : "articleList.translateToggleOff",
             )}
-          </div>
+            onClick={() =>
+              setListTranslateMode(listTranslateMode === "auto" ? "off" : "auto")
+            }
+          >
+            <span className="list-toggle-pill" aria-hidden="true">
+              <span className="list-toggle-thumb" />
+            </span>
+            <span>{t("articleList.translateAutoShort")}</span>
+          </button>
+          {canDedup && (
+            <button
+              type="button"
+              className={`list-action-btn${dedupRunning ? " is-running" : ""}`}
+              disabled={dedupRunning}
+              title={t("dedup.buttonTooltip")}
+              onClick={() => {
+                const scopeTitle =
+                  query.kind === "feed" ||
+                  query.kind === "folder" ||
+                  query.kind === "tag" ||
+                  query.kind === "topic"
+                    ? queryLabel
+                    : t(`smart.${query.kind}`);
+                void dedupStart(query, scopeTitle, () => {
+                  actions.refreshAfterBulk();
+                });
+              }}
+            >
+              <Icon
+                name={dedupRunning ? "refresh" : "layers"}
+                size={11}
+                className={dedupRunning ? "spinning" : undefined}
+              />
+              <span>
+                {dedupRunning ? t("dedup.runningShort") : t("dedup.buttonShort")}
+              </span>
+            </button>
+          )}
         </div>
 
         {triageRun.running && (

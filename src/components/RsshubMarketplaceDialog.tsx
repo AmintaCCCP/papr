@@ -14,10 +14,13 @@ import {
   concretePath,
   extractParams,
   filterHits,
+  formatNamespaceDomain,
+  groupHitsByNamespace,
   paramsFromExample,
   parseCatalog,
   parseEnvJson,
   requiredEnv,
+  resolveRouteSite,
   type RsshubHit,
 } from "../lib/rsshub";
 import type { RsshubRouteRow } from "../types";
@@ -57,6 +60,11 @@ export default function RsshubMarketplaceDialog({
   useFocusTrap(dialogRef);
 
   const [tab, setTab] = useState<"market" | "installed">("market");
+  const installed = useQuery({
+    queryKey: ["rsshub-routes"],
+    queryFn: api.rsshubRoutesInstalled,
+  });
+  const installedCount = installed.data?.length ?? 0;
 
   // Escape closes the dialog from anywhere inside it. `isComposingKey`
   // skips the Escape that only cancels an IME candidate window (CJK input
@@ -90,30 +98,33 @@ export default function RsshubMarketplaceDialog({
             <h2 id="rsshub-dialog-title">{t("settings.rsshub.marketTitle")}</h2>
             <p className="explore-sub">{t("settings.rsshub.marketSub")}</p>
           </div>
-          <div className="rsshub-tabs" role="tablist">
-            <button
-              role="tab"
-              aria-selected={tab === "market"}
-              className={`explore-chip${tab === "market" ? " active" : ""}`}
-              onClick={() => setTab("market")}
-            >
-              {t("settings.rsshub.tabMarket")}
-            </button>
-            <button
-              role="tab"
-              aria-selected={tab === "installed"}
-              className={`explore-chip${tab === "installed" ? " active" : ""}`}
-              onClick={() => setTab("installed")}
-            >
-              {t("settings.rsshub.tabInstalled")}
-            </button>
-          </div>
           <button
             className="explore-close"
             onClick={onClose}
             aria-label={t("common.close")}
           >
             <Icon name="x" size={16} />
+          </button>
+        </div>
+        <div className="rsshub-tabs" role="tablist">
+          <button
+            role="tab"
+            aria-selected={tab === "market"}
+            className={`explore-chip${tab === "market" ? " active" : ""}`}
+            onClick={() => setTab("market")}
+          >
+            {t("settings.rsshub.tabMarket")}
+          </button>
+          <button
+            role="tab"
+            aria-selected={tab === "installed"}
+            className={`explore-chip${tab === "installed" ? " active" : ""}`}
+            onClick={() => setTab("installed")}
+          >
+            {t("settings.rsshub.tabInstalled")}
+            {installedCount > 0 && (
+              <span className="rsshub-tab-count">{installedCount}</span>
+            )}
           </button>
         </div>
         {tab === "market" ? (
@@ -173,6 +184,7 @@ function MarketTab({
     () => filterHits(hits, { query: search, category, hideNsfw }),
     [hits, search, category, hideNsfw],
   );
+  const rows = useMemo(() => groupHitsByNamespace(filtered), [filtered]);
   const categories = useMemo(() => catalogCategories(catalog.data ?? { generatedAt: "", namespaces: {} }), [catalog.data]);
 
   const installedPaths = useMemo(
@@ -183,9 +195,18 @@ function MarketTab({
   // Virtualized route list — the catalog has thousands of routes.
   const scrollRef = useRef<HTMLDivElement>(null);
   const virt = useVirtualizer({
-    count: filtered.length,
+    count: rows.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => 64,
+    estimateSize: (index) => (rows[index]?.kind === "group" ? 34 : 58),
+    getItemKey: (index) => {
+      const row = rows[index];
+      if (!row) return index;
+      if (row.kind === "group") {
+        const next = rows[index + 1];
+        return `g:${row.namespace}:${next?.kind === "route" ? next.hit.routePath : index}`;
+      }
+      return `r:${row.hit.routePath}`;
+    },
     overscan: 10,
   });
 
@@ -232,12 +253,12 @@ function MarketTab({
           {catalog.isLoading && (
             <div className="discover-empty">{t("settings.rsshub.loading")}</div>
           )}
-          {catalog.isSuccess && filtered.length === 0 && (
+          {catalog.isSuccess && rows.length === 0 && (
             <div className="discover-empty">
               {t("settings.rsshub.noResults")}
             </div>
           )}
-          {catalog.isSuccess && filtered.length > 0 && (
+          {catalog.isSuccess && rows.length > 0 && (
             <div
               style={{
                 height: virt.getTotalSize(),
@@ -246,7 +267,39 @@ function MarketTab({
               }}
             >
               {virt.getVirtualItems().map((vi) => {
-                const hit = filtered[vi.index];
+                const row = rows[vi.index];
+                if (row.kind === "group") {
+                  const domain = formatNamespaceDomain(row.namespaceUrl);
+                  return (
+                    <div
+                      key={vi.key}
+                      ref={virt.measureElement}
+                      data-index={vi.index}
+                      className="rsshub-group-header"
+                      style={{
+                        position: "absolute",
+                        top: 0,
+                        left: 0,
+                        width: "100%",
+                        transform: `translateY(${vi.start}px)`,
+                      }}
+                    >
+                      <span className="rsshub-group-name">{row.namespaceName}</span>
+                      {domain && (
+                        <span className="rsshub-group-domain">{domain}</span>
+                      )}
+                      <span className="rsshub-group-count">
+                        {t(
+                          row.count === 1
+                            ? "settings.rsshub.routeCountOne"
+                            : "settings.rsshub.routeCount",
+                          { count: row.count },
+                        )}
+                      </span>
+                    </div>
+                  );
+                }
+                const { hit } = row;
                 const isInstalled = installedPaths.has(hit.routePath);
                 const active = selected?.routePath === hit.routePath;
                 return (
@@ -278,7 +331,7 @@ function MarketTab({
                       <span className="rsshub-row-path">{hit.routePath}</span>
                     </span>
                     <span className="rsshub-row-meta">
-                      <span className="rsshub-ns">{hit.namespace}</span>
+                      <span className="rsshub-ns">{hit.namespaceName}</span>
                       {requiredEnv(hit.route.features).length > 0 && (
                         <Icon
                           name="settings"
@@ -405,11 +458,18 @@ function RouteDetail({
     }
   };
 
+  const siteDomain = formatNamespaceDomain(hit.namespaceUrl);
+
   return (
     <aside className="rsshub-detail" aria-label={hit.route.name || hit.routePath}>
       <div className="rsshub-detail-head">
+        <div className="rsshub-detail-site">
+          <span className="rsshub-ns">{hit.namespaceName}</span>
+          {siteDomain && (
+            <span className="rsshub-detail-domain">{siteDomain}</span>
+          )}
+        </div>
         <h3>{hit.route.name || hit.routePath}</h3>
-        <span className="rsshub-ns">{hit.namespace}</span>
       </div>
       {hit.route.description && (
         <p className="rsshub-detail-desc">{hit.route.description}</p>
@@ -576,6 +636,12 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
     queryKey: ["rsshub-routes"],
     queryFn: api.rsshubRoutesInstalled,
   });
+  const catalog = useQuery({
+    queryKey: ["rsshub-catalog"],
+    queryFn: api.rsshubMarketplaceCatalog,
+    staleTime: Infinity,
+    select: parseCatalog,
+  });
   const [editing, setEditing] = useState<RsshubRouteRow | null>(null);
   const [removing, setRemoving] = useState<RsshubRouteRow | null>(null);
 
@@ -608,37 +674,48 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
             {t("settings.rsshub.noInstalled")}
           </div>
         )}
-        {rows.map((r) => (
-          <div key={r.routePath} className="rsshub-row static">
-            <span className="rsshub-row-main">
-              <span className="rsshub-row-title">{r.routePath}</span>
-              <span className="rsshub-row-path">
-                {t("settings.rsshub.installedAt", { date: r.installedAt.slice(0, 10) })}
+        {rows.map((r) => {
+          const site = resolveRouteSite(catalog.data, r.routePath);
+          const dateStr = t("settings.rsshub.installedAt", {
+            date: r.installedAt.slice(0, 10),
+          });
+          return (
+            <div key={r.routePath} className="rsshub-row static">
+              <span className="rsshub-row-main">
+                <span className="rsshub-row-title">
+                  {site.routeName || r.routePath}
+                </span>
+                <span className="rsshub-row-path">
+                  {site.routeName ? `${r.routePath} · ${dateStr}` : dateStr}
+                </span>
               </span>
-            </span>
-            <span className="rsshub-row-meta">
-              <button
-                className="icon-btn"
-                title={t("settings.rsshub.editEnv")}
-                onClick={() => setEditing(r)}
-              >
-                <Icon name="settings" size={13} />
-              </button>
-              <button
-                className="icon-btn"
-                title={t("settings.rsshub.uninstall")}
-                onClick={() => setRemoving(r)}
-              >
-                <Icon name="trash" size={13} />
-              </button>
-              <Toggle
-                checked={r.enabled}
-                onChange={() => toggle.mutate(r)}
-                aria-label={`${r.routePath} — ${t("settings.rsshub.enabled")}`}
-              />
-            </span>
-          </div>
-        ))}
+              <span className="rsshub-row-meta">
+                {site.namespaceName && (
+                  <span className="rsshub-ns">{site.namespaceName}</span>
+                )}
+                <button
+                  className="icon-btn"
+                  title={t("settings.rsshub.editEnv")}
+                  onClick={() => setEditing(r)}
+                >
+                  <Icon name="settings" size={13} />
+                </button>
+                <button
+                  className="icon-btn"
+                  title={t("settings.rsshub.uninstall")}
+                  onClick={() => setRemoving(r)}
+                >
+                  <Icon name="trash" size={13} />
+                </button>
+                <Toggle
+                  checked={r.enabled}
+                  onChange={() => toggle.mutate(r)}
+                  aria-label={`${r.routePath} — ${t("settings.rsshub.enabled")}`}
+                />
+              </span>
+            </div>
+          );
+        })}
       </div>
       {editing && (
         <EnvEditorModal

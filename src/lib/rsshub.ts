@@ -213,6 +213,102 @@ export function filterHits(hits: RsshubHit[], filter: CatalogFilter): RsshubHit[
   return out;
 }
 
+/** One row in the grouped, virtualized marketplace list: either a website
+ *  header or a route belonging to that website. */
+export type RsshubListRow =
+  | {
+      kind: "group";
+      namespace: string;
+      namespaceName: string;
+      namespaceUrl: string | null;
+      count: number;
+    }
+  | {
+      kind: "route";
+      hit: RsshubHit;
+    };
+
+/** Group contiguous same-namespace hits into alternating group-header and
+ *  route rows for the virtualized marketplace list, preserving hit order. */
+export function groupHitsByNamespace(hits: RsshubHit[]): RsshubListRow[] {
+  const rows: RsshubListRow[] = [];
+  let i = 0;
+  while (i < hits.length) {
+    const first = hits[i];
+    let j = i + 1;
+    while (j < hits.length && hits[j].namespace === first.namespace) {
+      j++;
+    }
+    rows.push({
+      kind: "group",
+      namespace: first.namespace,
+      namespaceName: first.namespaceName,
+      namespaceUrl: first.namespaceUrl,
+      count: j - i,
+    });
+    for (let k = i; k < j; k++) {
+      rows.push({ kind: "route", hit: hits[k] });
+    }
+    i = j;
+  }
+  return rows;
+}
+
+/** Extract a clean display domain from a namespace's `url` field (which may
+ *  be a bare host like `bilibili.com` or a full URL like `https://github.com`). */
+export function formatNamespaceDomain(
+  url: string | null | undefined,
+): string | null {
+  const trimmed = (url ?? "").trim();
+  if (!trimmed) return null;
+  const withoutScheme = trimmed.replace(/^[a-z]+:\/\//i, "");
+  const host = withoutScheme.split(/[/?#]/)[0]?.replace(/^www\./i, "");
+  return host || null;
+}
+
+export interface RsshubSiteInfo {
+  namespace: string;
+  namespaceName: string;
+  namespaceUrl: string | null;
+  routeName?: string;
+}
+
+/** Resolve site identity (and route name when present) for an installed
+ *  route path from the catalog, falling back to the path's leading
+ *  namespace segment when the catalog is unavailable or lacks the route. */
+export function resolveRouteSite(
+  catalog: RsshubCatalog | undefined,
+  routePath: string,
+): RsshubSiteInfo {
+  const seg = routePath.replace(/^\/+/, "").split("/")[0] || "";
+  if (catalog) {
+    const directNs = seg ? catalog.namespaces[seg] : undefined;
+    if (directNs) {
+      return {
+        namespace: seg,
+        namespaceName: directNs.name,
+        namespaceUrl: directNs.url ?? null,
+        routeName: directNs.routes[routePath]?.name || undefined,
+      };
+    }
+    for (const [ns, n] of Object.entries(catalog.namespaces)) {
+      if (n.routes[routePath]) {
+        return {
+          namespace: ns,
+          namespaceName: n.name,
+          namespaceUrl: n.url ?? null,
+          routeName: n.routes[routePath].name || undefined,
+        };
+      }
+    }
+  }
+  return {
+    namespace: seg,
+    namespaceName: seg,
+    namespaceUrl: null,
+  };
+}
+
 /** Distinct category tags with route counts, most-covered first — the
  *  category dropdown. */
 export function catalogCategories(
