@@ -808,12 +808,6 @@ export default function Sidebar({
           active={briefingOpen}
           onClick={() => setBriefingOpen(true)}
         />
-        <SbItem
-          icon="chat"
-          label={t("ai.title")}
-          active={aiChatOpen}
-          onClick={() => setAiChatOpen(!aiChatOpen)}
-        />
 
         <div className="sb-section-title">
           <span>{t("topics.sectionTitle")}</span>
@@ -1076,6 +1070,22 @@ export default function Sidebar({
         ))}
 
         <div style={{ height: 30 }} />
+      </div>
+
+      <div className="sb-ai-bar">
+        <button
+          type="button"
+          className={`sb-ai-toggle ${aiChatOpen ? "active" : ""}`}
+          aria-pressed={aiChatOpen}
+          onClick={() => setAiChatOpen(!aiChatOpen)}
+          title={`${t("ai.title")} (${modCombo("J")})`}
+        >
+          <span className="sb-ai-icon">
+            <Icon name="chat" size={14} />
+          </span>
+          <span className="sb-ai-label">{t("ai.title")}</span>
+          <kbd className="sb-ai-kbd">{modCombo("J")}</kbd>
+        </button>
       </div>
 
       <div className="sb-footer">

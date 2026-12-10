@@ -649,6 +649,87 @@ button { font-family: inherit; }
   display: block;
 }
 
+.sb-ai-bar {
+  padding: 8px 10px;
+  border-top: 1px solid var(--hair);
+  background: var(--panel);
+  flex-shrink: 0;
+}
+.sb-ai-toggle {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  min-width: 0;
+  transition: background .12s, border-color .12s, color .12s, box-shadow .12s;
+}
+.sb-ai-toggle:hover {
+  background: var(--hover);
+  border-color: var(--hair-strong);
+  color: var(--ink);
+}
+.sb-ai-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.sb-ai-toggle .sb-ai-icon {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.sb-ai-toggle .sb-ai-label {
+  flex: 1;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.sb-ai-toggle .sb-ai-kbd {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.3;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--hover);
+  border: 1px solid var(--hair);
+  color: var(--muted);
+}
+.sb-ai-toggle.active,
+.sb-ai-toggle[aria-pressed="true"],
+.sb-ai-toggle.active:hover,
+.sb-ai-toggle[aria-pressed="true"]:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.sb-ai-toggle.active .sb-ai-icon,
+.sb-ai-toggle[aria-pressed="true"] .sb-ai-icon {
+  color: var(--accent);
+}
+.sb-ai-toggle.active .sb-ai-kbd,
+.sb-ai-toggle[aria-pressed="true"] .sb-ai-kbd {
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--accent-ink);
+}
+
 .sb-footer {
   padding: 8px 12px;
   border-top: 1px solid var(--hair);

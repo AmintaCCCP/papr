@@ -285,21 +285,43 @@ export default function App() {
   // left the list that was being protected. User-initiated refreshes (⌘R,
   // mark-all-read) still refetch immediately — explicit intent.
   useEffect(() => {
-    const un1 = listen("feeds-updated", () => {
+    const invalidateSidebarCounts = () => {
       qc.invalidateQueries({ queryKey: ["feeds"] });
+      qc.invalidateQueries({ queryKey: ["folders"] });
       qc.invalidateQueries({ queryKey: ["counts"] });
-      useUi.getState().markListRefreshPending();
-    });
-    const un2 = listen("mobile-sync", () => {
-      qc.invalidateQueries({ queryKey: ["feeds"] });
-      qc.invalidateQueries({ queryKey: ["counts"] });
-      useUi.getState().markListRefreshPending();
-      qc.invalidateQueries({ queryKey: ["article"] });
-      qc.invalidateQueries({ queryKey: ["cp-search"] });
-    });
+      qc.invalidateQueries({ queryKey: ["tags"] });
+      qc.invalidateQueries({ queryKey: ["topics"] });
+    };
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const register = (p: Promise<() => void>) => {
+      void p
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisteners.push(fn);
+        })
+        .catch(() => {});
+    };
+
+    register(
+      listen("feeds-updated", () => {
+        if (disposed) return;
+        invalidateSidebarCounts();
+        useUi.getState().markListRefreshPending();
+      }),
+    );
+    register(
+      listen("mobile-sync", () => {
+        if (disposed) return;
+        invalidateSidebarCounts();
+        useUi.getState().markListRefreshPending();
+        qc.invalidateQueries({ queryKey: ["article"] });
+        qc.invalidateQueries({ queryKey: ["cp-search"] });
+      }),
+    );
     return () => {
-      un1.then((f) => f());
-      un2.then((f) => f());
+      disposed = true;
+      for (const fn of unlisteners) fn();
     };
   }, [qc]);
 

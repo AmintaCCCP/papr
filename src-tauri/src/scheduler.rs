@@ -52,12 +52,28 @@ pub async fn refresh_all(
     };
 
     let client = state.http();
+    let mut last_progress_emit: Option<std::time::Instant> = None;
+    let mut pending_new: usize = 0;
     let summary = refresh::refresh_core(
         &state.db,
         &client,
         Some(state.engine.as_ref()),
         scope,
         |event| {
+            // Emit incremental sidebar updates as HTTP RSS feeds land so
+            // unread counts refresh promptly instead of waiting for slower
+            // newsletter/parser/rsshub legs to finish.
+            if let RefreshProgress::FeedDone { new_articles, .. } = &event {
+                pending_new += *new_articles;
+                if pending_new > 0
+                    && last_progress_emit
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                {
+                    let _ = app.emit("feeds-updated", pending_new);
+                    pending_new = 0;
+                    last_progress_emit = Some(std::time::Instant::now());
+                }
+            }
             if let Some(p) = &progress {
                 let _ = p.send(event);
             }
