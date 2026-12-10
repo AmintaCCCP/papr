@@ -264,10 +264,11 @@
   "reader": {
     "fullTextExtracted": "Full text extracted",
     "linkCopied": "Link copied",
-    "ctxCopy": "Copy",
+    "ctxCopy": "Copy selected text",
     "ctxAskAi": "Ask AI",
     "ctxOpenLink": "Open link",
-    "ctxCopyLink": "Copy link",
+    "ctxCopyLink": "Copy link address",
+    "ctxCopyArticleLink": "Copy article link",
     "ctxSaveImage": "Save image",
     "ctxCopyImageAddress": "Copy image address",
     "textCopied": "Copied",

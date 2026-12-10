@@ -264,10 +264,11 @@
   "reader": {
     "fullTextExtracted": "已提取全文",
     "linkCopied": "链接已复制",
-    "ctxCopy": "复制",
+    "ctxCopy": "复制选中文字",
     "ctxAskAi": "问 AI",
     "ctxOpenLink": "打开链接",
-    "ctxCopyLink": "复制链接",
+    "ctxCopyLink": "复制链接地址",
+    "ctxCopyArticleLink": "复制文章链接",
     "ctxSaveImage": "保存图片",
     "ctxCopyImageAddress": "复制图片地址",
     "textCopied": "已复制",

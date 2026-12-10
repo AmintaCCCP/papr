@@ -7,7 +7,17 @@
 //   - returns an `onKeyDown` handler for Arrow / Home / End navigation
 //     (Enter / Space activation is left to the items' native <button>).
 
-import { useEffect, type KeyboardEvent, type RefObject } from "react";
+import { useCallback, useEffect, useRef, type KeyboardEvent, type RefObject } from "react";
+
+export interface UseMenuKeyboardOptions {
+  /** Keep any active DOM text selection intact by skipping auto-focus on mount
+   *  and focus restoration on unmount. */
+  preserveSelection?: boolean;
+}
+
+// Tracks native keyboard events already handled by React's `onKeyDown` so the
+// `window` fallback listener never processes the same keypress twice.
+const handledEvents = new WeakSet<Event>();
 
 /**
  * @param ref   the menu container element.
@@ -18,54 +28,91 @@ import { useEffect, type KeyboardEvent, type RefObject } from "react";
 export function useMenuKeyboard(
   ref: RefObject<HTMLElement | null>,
   ready: boolean = true,
+  options: UseMenuKeyboardOptions = {},
 ) {
-  // Restore focus to the trigger element when the menu unmounts.
+  const preserveSelection = options.preserveSelection ?? false;
+  const preserveRef = useRef(preserveSelection);
+  preserveRef.current = preserveSelection;
+
+  // Restore focus to the trigger element when the menu unmounts, unless we
+  // are preserving an active DOM text selection (refocusing can clear it).
   useEffect(() => {
+    if (preserveSelection) return;
     const trigger = document.activeElement as HTMLElement | null;
-    return () => trigger?.focus?.();
+    return () => {
+      if (!preserveRef.current) trigger?.focus?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Focus the first enabled menu item once the items are on screen.
   useEffect(() => {
-    if (!ready) return;
+    if (!ready || preserveSelection) return;
     const items = ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]');
     const first = Array.from(items ?? []).find(
       (el) => !(el as HTMLButtonElement).disabled,
     );
     (first ?? items?.[0])?.focus();
-  }, [ref, ready]);
+  }, [ref, ready, preserveSelection]);
+
+  const handleKey = useCallback(
+    (e: { key: string; preventDefault: () => void }) => {
+      const all = Array.from(
+        ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
+      );
+      const items = all.filter((el) => !(el as HTMLButtonElement).disabled);
+      if (items.length === 0) return;
+      const idx = items.indexOf(document.activeElement as HTMLElement);
+      const focusAt = (i: number) => {
+        e.preventDefault();
+        items[(i + items.length) % items.length]?.focus();
+      };
+      switch (e.key) {
+        case "ArrowDown": focusAt(idx + 1); break;
+        case "ArrowUp": focusAt(idx < 0 ? -1 : idx - 1); break;
+        case "Home": focusAt(0); break;
+        case "End": focusAt(items.length - 1); break;
+        case "Enter":
+        case " ": {
+          // The menu items are real <button>s, which already fire `click` on
+          // Enter/Space natively. Synthesising another `click()` here would
+          // run the action twice (e.g. exporting highlights to Notion twice).
+          // Only forward the key to a non-natively-activatable element inside
+          // this menu.
+          const el = document.activeElement as HTMLElement | null;
+          if (
+            el &&
+            ref.current?.contains(el) &&
+            el.tagName !== "BUTTON" &&
+            el.tagName !== "A"
+          ) {
+            e.preventDefault();
+            el.click();
+          }
+          break;
+        }
+      }
+    },
+    [ref],
+  );
+
+  // When focus is not moved into the menu on open (e.g. preserveSelection),
+  // listen on window so Arrow/Home/End/Enter navigation still works.
+  useEffect(() => {
+    if (!ready) return;
+    const onWindowKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (handledEvents.has(e)) return;
+      handledEvents.add(e);
+      handleKey(e);
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [ready, handleKey]);
 
   /** Arrow / Home / End / Enter navigation over the (enabled) menu items. */
   const onKeyDown = (e: KeyboardEvent) => {
-    const all = Array.from(
-      ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? [],
-    );
-    const items = all.filter((el) => !(el as HTMLButtonElement).disabled);
-    if (items.length === 0) return;
-    const idx = items.indexOf(document.activeElement as HTMLElement);
-    const focusAt = (i: number) => {
-      e.preventDefault();
-      items[(i + items.length) % items.length]?.focus();
-    };
-    switch (e.key) {
-      case "ArrowDown": focusAt(idx + 1); break;
-      case "ArrowUp": focusAt(idx < 0 ? -1 : idx - 1); break;
-      case "Home": focusAt(0); break;
-      case "End": focusAt(items.length - 1); break;
-      case "Enter":
-      case " ": {
-        // The menu items are real <button>s, which already fire `click` on
-        // Enter/Space natively. Synthesising another `click()` here would
-        // run the action twice (e.g. exporting highlights to Notion twice).
-        // Only forward the key to a non-natively-activatable element.
-        const el = document.activeElement as HTMLElement | null;
-        if (el && el.tagName !== "BUTTON" && el.tagName !== "A") {
-          e.preventDefault();
-          el.click();
-        }
-        break;
-      }
-    }
+    if (e.nativeEvent) handledEvents.add(e.nativeEvent);
+    handleKey(e);
   };
 
   return onKeyDown;

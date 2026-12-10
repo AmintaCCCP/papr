@@ -80,6 +80,51 @@ function bodyPlainText(html: string): string {
   return new DOMParser().parseFromString(html, "text/html").body.textContent ?? "";
 }
 
+/** Safeguard for already-stored X/Twitter posts: if an `<a href="https://...">`
+ *  has visible text that is still a `t.co` short URL while its `href` already
+ *  points to the expanded non-`t.co` `http(s)` destination, replace the visible
+ *  text with `href` so SQLite-cached tweets show the real URL immediately. */
+export function rewriteTcoLinkText(html: string): string {
+  if (!html || !/https?:\/\/t\.co\//i.test(html)) return html;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  let changed = false;
+  for (const anchor of doc.body.querySelectorAll("a[href]")) {
+    const rawHref = anchor.getAttribute("href")?.trim();
+    if (!rawHref) continue;
+    let parsedHref: URL;
+    try {
+      parsedHref = new URL(rawHref);
+    } catch {
+      continue;
+    }
+    if (parsedHref.protocol !== "http:" && parsedHref.protocol !== "https:") {
+      continue;
+    }
+    const host = parsedHref.hostname.toLowerCase();
+    if (host === "t.co" || host.endsWith(".t.co")) continue;
+    const text = (anchor.textContent ?? "").trim();
+    if (/^https?:\/\/t\.co\/\S+$/i.test(text)) {
+      anchor.textContent = rawHref;
+      changed = true;
+    }
+  }
+  return changed ? doc.body.innerHTML : html;
+}
+
+/** Compare two URLs / selected link strings ignoring surrounding whitespace
+ *  and trailing slashes so deduplication treats `https://x.com/` and
+ *  `https://x.com` as the same target. */
+export function urlsMatchIgnoringTrailingSlash(
+  a?: string | null,
+  b?: string | null,
+): boolean {
+  if (!a || !b) return false;
+  const norm = (s: string) => s.trim().replace(/\/+$/, "");
+  const na = norm(a);
+  const nb = norm(b);
+  return Boolean(na) && na === nb;
+}
+
 /** True when the body opens with its own visual media (image / video / iframe)
  *  before any real text. Such an article already leads with a strong visual, so
  *  prepending the list-thumbnail hero on top of it just shows a second, often
@@ -922,7 +967,9 @@ export default function Reader({ onToast }: Props) {
     ? translatedBody ||
       (translating ? `<p><em>${t("reader.translating")}</em></p>` : baseBody)
     : baseBody;
-  const displayBody = proxiedBody?.source === body ? proxiedBody.html : body;
+  const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
+  const displayBody =
+    proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
   // Whether the body already opens with its own image/video — if so, the hero
   // thumbnail is suppressed to avoid a redundant top image (issue #97).
   const leadsWithMedia = useMemo(() => bodyLeadsWithMedia(baseBody), [baseBody]);
@@ -933,11 +980,11 @@ export default function Reader({ onToast }: Props) {
   // builds. The fetched bytes are inlined as data: URLs (not blob:) so they
   // survive the webview dropping blob backing data while scrolling.
   useEffect(() => {
-    if (!body) {
+    if (!preparedBody) {
       setProxiedBody(null);
       return;
     }
-    const doc = new DOMParser().parseFromString(body, "text/html");
+    const doc = new DOMParser().parseFromString(preparedBody, "text/html");
     const imgs = Array.from(doc.body.querySelectorAll("img")).filter((img) => {
       const src = img.getAttribute("src") || "";
       return /^https?:\/\//.test(src) && needsImageProxy(src);
@@ -967,13 +1014,13 @@ export default function Reader({ onToast }: Props) {
         }
       }),
     ).then(() => {
-      if (alive) setProxiedBody({ source: body, html: doc.body.innerHTML });
+      if (alive) setProxiedBody({ source: preparedBody, html: doc.body.innerHTML });
     });
 
     return () => {
       alive = false;
     };
-  }, [body, a?.url]);
+  }, [preparedBody, a?.url]);
 
   // When a translation finishes, refetch the article so its persisted
   // `translatedHtml` lands in the cache — the toggle then keeps working after
@@ -1687,6 +1734,16 @@ export default function Reader({ onToast }: Props) {
         className="reader-scroll"
         ref={scrollRef}
         onScroll={onScroll}
+        onMouseDown={(e) => {
+          // Prevent WebKit/WKWebView from collapsing an active text selection
+          // before `contextmenu` fires on right-click.
+          if (e.button === 2) {
+            const sel = window.getSelection();
+            if (sel && !sel.isCollapsed) {
+              e.preventDefault();
+            }
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           // Capture what the click landed on so the menu can add image-, link-,
@@ -2088,100 +2145,125 @@ export default function Reader({ onToast }: Props) {
         />
       )}
 
-      {ctxMenu && (
-        <ContextMenu
-          x={ctxMenu.x}
-          y={ctxMenu.y}
-          items={[
-            ...(ctxMenu.selection
-              ? [
-                  {
-                    icon: "copy" as const,
-                    label: t("reader.ctxCopy"),
-                    onClick: () => copyText(ctxMenu.selection!, "reader.textCopied"),
-                  },
-                  {
-                    icon: "sparkle" as const,
-                    label: t("reader.ctxAskAi"),
-                    onClick: () =>
-                      useUi
-                        .getState()
-                        .askAiAboutSelection(a.id, a.title, ctxMenu.selection!),
-                  },
-                ]
-              : []),
-            ...(ctxMenu.linkUrl
-              ? [
-                  {
-                    icon: "open" as const,
-                    label: t("reader.ctxOpenLink"),
-                    onClick: () => {
-                      openUrl(ctxMenu.linkUrl!).catch(() => {});
+      {ctxMenu && (() => {
+        const selectionMatchesLink = Boolean(
+          ctxMenu.linkUrl &&
+            ctxMenu.selection &&
+            urlsMatchIgnoringTrailingSlash(ctxMenu.selection, ctxMenu.linkUrl),
+        );
+        const linkMatchesArticle = Boolean(
+          ctxMenu.linkUrl &&
+            a.url &&
+            urlsMatchIgnoringTrailingSlash(ctxMenu.linkUrl, a.url),
+        );
+        const showCopyArticleLink = Boolean(a.url && !linkMatchesArticle);
+        return (
+          <ContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            preserveSelection={Boolean(ctxMenu.selection) || undefined}
+            items={[
+              ...(ctxMenu.selection
+                ? [
+                    ...(!selectionMatchesLink
+                      ? [
+                          {
+                            icon: "copy" as const,
+                            label: t("reader.ctxCopy"),
+                            onClick: () =>
+                              copyText(ctxMenu.selection!, "reader.textCopied"),
+                          },
+                        ]
+                      : []),
+                    {
+                      icon: "sparkle" as const,
+                      label: t("reader.ctxAskAi"),
+                      onClick: () =>
+                        useUi
+                          .getState()
+                          .askAiAboutSelection(a.id, a.title, ctxMenu.selection!),
                     },
-                  },
-                  {
-                    icon: "copy" as const,
-                    label: t("reader.ctxCopyLink"),
-                    onClick: () => copyText(ctxMenu.linkUrl!, "reader.linkCopied"),
-                  },
-                ]
-              : []),
-            ...(ctxMenu.imageUrl
-              ? [
-                  {
-                    icon: "arrow-down" as const,
-                    label: t("reader.ctxSaveImage"),
-                    onClick: () => saveImage(ctxMenu.imageUrl!, ctxMenu.imageUrlReferer),
-                  },
-                  {
-                    icon: "copy" as const,
-                    label: t("reader.ctxCopyImageAddress"),
-                    onClick: () =>
-                      copyText(ctxMenu.imageUrl!, "reader.imageAddressCopied"),
-                  },
-                ]
-              : []),
-            ...(ctxMenu.selection || ctxMenu.linkUrl || ctxMenu.imageUrl
-              ? [{ separator: true as const }]
-              : []),
-            {
-              icon: aiOpen ? "sparkle-fill" : "sparkle",
-              label: t("reader.tbAiSummary"),
-              onClick: () => setAiOpen(!aiOpen),
-            },
-            {
-              icon: "chat",
-              label: t("reader.tbAiChat"),
-              onClick: () => setAiChatOpen(!aiChatOpen),
-            },
-            ...(canTranslate
-              ? [
-                  {
-                    icon: "globe",
-                    label: showTranslation
-                      ? t("reader.tbShowOriginal")
-                      : t("reader.tbTranslate"),
-                    onClick: () =>
-                      showTranslation
-                        ? setShowTranslation(false)
-                        : run(targetLang, engine),
-                  },
-                ]
-              : []),
-            { separator: true },
-            ...(a.url
-              ? [{ icon: "copy", label: t("reader.tbCopyLink"), onClick: copyLink }]
-              : []),
-            { separator: true },
-            {
-              icon: focusMode ? "eye-off" : "focus",
-              label: t("reader.tbFocusMode"),
-              onClick: () => setFocusMode(!focusMode),
-            },
-          ] as MenuEntry[]}
-          onClose={() => setCtxMenu(null)}
-        />
-      )}
+                  ]
+                : []),
+              ...(ctxMenu.linkUrl
+                ? [
+                    {
+                      icon: "open" as const,
+                      label: t("reader.ctxOpenLink"),
+                      onClick: () => {
+                        openUrl(ctxMenu.linkUrl!).catch(() => {});
+                      },
+                    },
+                    {
+                      icon: "copy" as const,
+                      label: t("reader.ctxCopyLink"),
+                      onClick: () => copyText(ctxMenu.linkUrl!, "reader.linkCopied"),
+                    },
+                  ]
+                : []),
+              ...(ctxMenu.imageUrl
+                ? [
+                    {
+                      icon: "arrow-down" as const,
+                      label: t("reader.ctxSaveImage"),
+                      onClick: () => saveImage(ctxMenu.imageUrl!, ctxMenu.imageUrlReferer),
+                    },
+                    {
+                      icon: "copy" as const,
+                      label: t("reader.ctxCopyImageAddress"),
+                      onClick: () =>
+                        copyText(ctxMenu.imageUrl!, "reader.imageAddressCopied"),
+                    },
+                  ]
+                : []),
+              ...(ctxMenu.selection || ctxMenu.linkUrl || ctxMenu.imageUrl
+                ? [{ separator: true as const }]
+                : []),
+              {
+                icon: aiOpen ? "sparkle-fill" : "sparkle",
+                label: t("reader.tbAiSummary"),
+                onClick: () => setAiOpen(!aiOpen),
+              },
+              {
+                icon: "chat",
+                label: t("reader.tbAiChat"),
+                onClick: () => setAiChatOpen(!aiChatOpen),
+              },
+              ...(canTranslate
+                ? [
+                    {
+                      icon: "globe",
+                      label: showTranslation
+                        ? t("reader.tbShowOriginal")
+                        : t("reader.tbTranslate"),
+                      onClick: () =>
+                        showTranslation
+                          ? setShowTranslation(false)
+                          : run(targetLang, engine),
+                    },
+                  ]
+                : []),
+              ...(showCopyArticleLink
+                ? [
+                    { separator: true as const },
+                    {
+                      icon: "copy" as const,
+                      label: t("reader.ctxCopyArticleLink"),
+                      onClick: copyLink,
+                    },
+                  ]
+                : []),
+              { separator: true },
+              {
+                icon: focusMode ? "eye-off" : "focus",
+                label: t("reader.tbFocusMode"),
+                onClick: () => setFocusMode(!focusMode),
+              },
+            ] as MenuEntry[]}
+            onClose={() => setCtxMenu(null)}
+          />
+        );
+      })()}
     </div>
   );
 }

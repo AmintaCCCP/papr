@@ -264,10 +264,11 @@
   "reader": {
     "fullTextExtracted": "全文を抽出しました",
     "linkCopied": "リンクをコピーしました",
-    "ctxCopy": "コピー",
+    "ctxCopy": "選択テキストをコピー",
     "ctxAskAi": "AIに質問",
     "ctxOpenLink": "リンクを開く",
-    "ctxCopyLink": "リンクをコピー",
+    "ctxCopyLink": "リンクのアドレスをコピー",
+    "ctxCopyArticleLink": "記事のリンクをコピー",
     "ctxSaveImage": "画像を保存",
     "ctxCopyImageAddress": "画像アドレスをコピー",
     "textCopied": "コピーしました",

@@ -126,7 +126,9 @@ export default function HighlightLayer({
   useEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
-    const onMouseUp = () => {
+    const onMouseUp = (e: MouseEvent) => {
+      // Right-click opens the context menu and must not disturb an active selection.
+      if (e.button === 2) return;
       // Defer so the browser has committed the selection.
       window.setTimeout(() => {
         const sel = selectionAnchor(el);

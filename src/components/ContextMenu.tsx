@@ -26,12 +26,25 @@ interface Props {
   y: number;
   items: MenuEntry[];
   onClose: () => void;
+  preserveSelection?: boolean;
+}
+
+function hasActiveSelection(): boolean {
+  const sel = window.getSelection();
+  return Boolean(sel && !sel.isCollapsed);
 }
 
 /** Floating context menu, clamped inside the viewport — design `.ctx-menu`. */
-export default function ContextMenu({ x, y, items, onClose }: Props) {
+export default function ContextMenu({
+  x,
+  y,
+  items,
+  onClose,
+  preserveSelection,
+}: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
+  const [keepSelection] = useState(() => preserveSelection ?? hasActiveSelection());
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -57,7 +70,7 @@ export default function ContextMenu({ x, y, items, onClose }: Props) {
 
   // Focus management on open/close plus Arrow/Home/End/Enter navigation,
   // shared with the other role="menu" popovers.
-  const onKeyDown = useMenuKeyboard(ref);
+  const onKeyDown = useMenuKeyboard(ref, true, { preserveSelection: keepSelection });
 
   return (
     <div
@@ -65,6 +78,7 @@ export default function ContextMenu({ x, y, items, onClose }: Props) {
       ref={ref}
       role="menu"
       style={{ left: pos.left, top: pos.top }}
+      onMouseDown={(e) => e.preventDefault()}
       onClick={(e) => e.stopPropagation()}
       onKeyDown={onKeyDown}
     >

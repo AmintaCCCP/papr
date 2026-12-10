@@ -1,0 +1,432 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import ContextMenu from "./ContextMenu";
+import HighlightLayer from "./HighlightLayer";
+import Reader, {
+  rewriteTcoLinkText,
+  urlsMatchIgnoringTrailingSlash,
+} from "./Reader";
+import { useUi } from "../store";
+import i18n from "../i18n";
+import en from "../locales/en.json";
+import ja from "../locales/ja.json";
+import zh from "../locales/zh.json";
+
+const h = vi.hoisted(() => {
+  if (
+    typeof globalThis.localStorage === "undefined" ||
+    typeof globalThis.localStorage?.getItem !== "function"
+  ) {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+        clear: () => store.clear(),
+      },
+    });
+  }
+
+  const baseArticle = {
+    id: 10,
+    feedId: 1,
+    feedTitle: "Example Feed",
+    sourceType: "rss" as const,
+    title: "Context Menu Article",
+    author: "Author",
+    url: "https://example.com/article/",
+    contentHtml:
+      '<p>Hello world <a href="https://other.example.com/target">click target</a> and <a href="https://example.com/article">self link</a> and <img src="https://example.com/pic.png" alt="pic" /></p>',
+    extractedHtml: null,
+    imageUrl: null,
+    publishedAt: null,
+    isRead: true,
+    isStarred: false,
+    readLater: false,
+    aiSummary: null,
+    translatedHtml: null,
+    translatedLang: null,
+    translatedTitle: null,
+    enclosures: [],
+    tags: [],
+    articleKind: "standard" as const,
+    mergedSources: [],
+  };
+
+  return {
+    article: { ...baseArticle },
+    baseArticle,
+  };
+});
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    getArticle: vi.fn(async () => h.article),
+    listFeeds: vi.fn(async () => [
+      {
+        id: 1,
+        feedUrl: "https://example.com/feed.xml",
+        siteUrl: "https://example.com",
+        title: "Example Feed",
+        description: null,
+        faviconUrl: null,
+        folderId: null,
+        sourceType: "rss" as const,
+        lastFetchedAt: null,
+        fetchError: null,
+        unreadCount: 0,
+        refreshIntervalMin: null,
+        autoTranslate: false,
+        openMode: "feed",
+      },
+    ]),
+    getSetting: vi.fn(async () => null),
+    getRuleActions: vi.fn(async () => []),
+    listTags: vi.fn(async () => []),
+    listHighlights: vi.fn(async () => []),
+    listRelatedArticles: vi.fn(async () => []),
+  };
+});
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => {}),
+}));
+
+Element.prototype.scrollIntoView ??= () => {};
+globalThis.ResizeObserver ??= class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+} as unknown as typeof ResizeObserver;
+
+function mockSelection(text: string | null) {
+  const sel = text
+    ? ({
+        isCollapsed: false,
+        toString: () => text,
+        rangeCount: 1,
+        getRangeAt: () => ({
+          getBoundingClientRect: () => ({
+            left: 10,
+            top: 10,
+            width: 50,
+            height: 16,
+            right: 60,
+            bottom: 26,
+            x: 10,
+            y: 10,
+            toJSON: () => ({}),
+          }),
+        }),
+        removeAllRanges: vi.fn(),
+      } as unknown as Selection)
+    : ({
+        isCollapsed: true,
+        toString: () => "",
+        rangeCount: 0,
+        removeAllRanges: vi.fn(),
+      } as unknown as Selection);
+  return vi.spyOn(window, "getSelection").mockReturnValue(sel);
+}
+
+describe("ContextMenu selection preservation and keyboard navigation", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("does not steal focus on mount or restore focus on unmount when selection is active", () => {
+    const trigger = document.createElement("button");
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const triggerFocusSpy = vi.spyOn(trigger, "focus");
+    mockSelection("selected text");
+
+    const onClose = vi.fn();
+    const onFirst = vi.fn();
+    const { unmount } = render(
+      <ContextMenu
+        x={10}
+        y={20}
+        onClose={onClose}
+        items={[
+          { label: "First item", onClick: onFirst },
+          { label: "Second item", onClick: vi.fn() },
+        ]}
+      />,
+    );
+
+    const first = screen.getByRole("menuitem", { name: "First item" });
+    expect(document.activeElement).toBe(trigger);
+    expect(document.activeElement).not.toBe(first);
+
+    // Clicking a menu item prevents default on mousedown so selection stays intact.
+    const menu = screen.getByRole("menu");
+    const mousedown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    menu.dispatchEvent(mousedown);
+    expect(mousedown.defaultPrevented).toBe(true);
+
+    unmount();
+    expect(triggerFocusSpy).not.toHaveBeenCalled();
+    trigger.remove();
+  });
+
+  it("focuses first item on mount and restores trigger focus on unmount when no selection exists", () => {
+    const trigger = document.createElement("button");
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const triggerFocusSpy = vi.spyOn(trigger, "focus");
+    mockSelection(null);
+
+    const { unmount } = render(
+      <ContextMenu
+        x={10}
+        y={20}
+        onClose={vi.fn()}
+        items={[{ label: "Only item", onClick: vi.fn() }]}
+      />,
+    );
+
+    const item = screen.getByRole("menuitem", { name: "Only item" });
+    expect(document.activeElement).toBe(item);
+
+    unmount();
+    expect(triggerFocusSpy).toHaveBeenCalledTimes(1);
+    trigger.remove();
+  });
+
+  it("supports Arrow/Home/End/Enter via window keydown without stealing focus on open", () => {
+    mockSelection("keep me");
+    const onFirst = vi.fn();
+    const onSecond = vi.fn();
+    const onClose = vi.fn();
+
+    render(
+      <ContextMenu
+        x={10}
+        y={20}
+        onClose={onClose}
+        preserveSelection
+        items={[
+          { label: "Item A", onClick: onFirst },
+          { label: "Item B", onClick: onSecond },
+        ]}
+      />,
+    );
+
+    const itemA = screen.getByRole("menuitem", { name: "Item A" });
+    const itemB = screen.getByRole("menuitem", { name: "Item B" });
+    expect(document.activeElement).toBe(document.body);
+
+    // Enter while nothing in the menu is focused must not trigger any item.
+    fireEvent.keyDown(window, { key: "Enter" });
+    expect(onFirst).not.toHaveBeenCalled();
+    expect(onSecond).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(itemA);
+
+    // Once focus is inside the menu, keyDown on the focused item moves once
+    // (must not double-fire via window listener).
+    fireEvent.keyDown(itemA, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(itemB);
+
+    fireEvent.keyDown(itemB, { key: "Home" });
+    expect(document.activeElement).toBe(itemA);
+
+    fireEvent.keyDown(itemA, { key: "End" });
+    expect(document.activeElement).toBe(itemB);
+
+    fireEvent.keyDown(itemB, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(itemA);
+
+    fireEvent.keyDown(itemA, { key: "Enter" });
+    expect(onFirst).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("HighlightLayer right-click guard", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("ignores right-click mouseup so active selection is not disturbed", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const bodyEl = document.createElement("div");
+    bodyEl.textContent = "Some selectable paragraph text";
+    document.body.appendChild(bodyEl);
+    const bodyRef = { current: bodyEl };
+    const selSpy = mockSelection("selectable");
+
+    render(
+      <QueryClientProvider client={qc}>
+        <HighlightLayer articleId={10} bodyRef={bodyRef} bodyVersion="v1" />
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      fireEvent.mouseUp(bodyEl, { button: 2 });
+      await new Promise((r) => setTimeout(r, 15));
+    });
+
+    // Toolbar should NOT appear on right-click mouseup and selection was not queried.
+    expect(screen.queryByRole("toolbar")).toBeNull();
+    expect(selSpy).not.toHaveBeenCalled();
+    bodyEl.remove();
+  });
+});
+
+describe("Reader context menu deduplication, labels, and t.co safeguard", () => {
+  beforeEach(async () => {
+    h.article = { ...h.baseArticle };
+    await i18n.changeLanguage("en");
+    useUi.setState({ selectedArticleId: 10, aiOpen: false, aiChatOpen: false });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  function renderReader() {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(
+      <QueryClientProvider client={qc}>
+        <Reader onToast={vi.fn()} />
+      </QueryClientProvider>,
+    );
+  }
+
+  it("prevents WebKit selection collapse on right-mousedown in .reader-scroll only when selection is non-collapsed", async () => {
+    const { container } = renderReader();
+    await waitFor(() => expect(screen.getByText("Context Menu Article")).toBeTruthy());
+
+    const scroller = container.querySelector(".reader-scroll")!;
+    mockSelection("selected text");
+    const rightDownSelected = new MouseEvent("mousedown", {
+      button: 2,
+      bubbles: true,
+      cancelable: true,
+    });
+    scroller.dispatchEvent(rightDownSelected);
+    expect(rightDownSelected.defaultPrevented).toBe(true);
+
+    vi.restoreAllMocks();
+    mockSelection(null);
+    const rightDownCollapsed = new MouseEvent("mousedown", {
+      button: 2,
+      bubbles: true,
+      cancelable: true,
+    });
+    scroller.dispatchEvent(rightDownCollapsed);
+    expect(rightDownCollapsed.defaultPrevented).toBe(false);
+  });
+
+  it("shows distinct copy labels for selection, link, and article link across en and zh", async () => {
+    const { container } = renderReader();
+    await waitFor(() => expect(screen.getByText("click target")).toBeTruthy());
+
+    mockSelection("some highlighted words");
+    const link = screen.getByText("click target");
+    fireEvent.contextMenu(link, { clientX: 50, clientY: 50 });
+
+    const menuItems = screen.getAllByRole("menuitem").map((el) => el.textContent);
+    expect(menuItems).toContain("Copy selected text");
+    expect(menuItems).toContain("Copy link address");
+    expect(menuItems).toContain("Copy article link");
+
+    // Verify zh labels are equally distinct.
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    const zhItems = screen.getAllByRole("menuitem").map((el) => el.textContent);
+    expect(zhItems).toContain("复制选中文字");
+    expect(zhItems).toContain("复制链接地址");
+    expect(zhItems).toContain("复制文章链接");
+
+    // Also verify image right-click label.
+    const img = container.querySelector("img")!;
+    fireEvent.contextMenu(img, { clientX: 60, clientY: 60 });
+    expect(
+      screen.getByRole("menuitem", { name: "复制图片地址" }),
+    ).toBeTruthy();
+  });
+
+  it("omits duplicate selected-text copy when selection matches linkUrl (ignoring trailing slash/whitespace)", async () => {
+    renderReader();
+    await waitFor(() => expect(screen.getByText("click target")).toBeTruthy());
+
+    mockSelection("  https://other.example.com/target/  ");
+    fireEvent.contextMenu(screen.getByText("click target"));
+
+    expect(screen.queryByRole("menuitem", { name: "Copy selected text" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Ask AI" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Copy link address" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Copy article link" })).toBeTruthy();
+  });
+
+  it("omits Copy article link when clicked link matches article url (ignoring trailing slash)", async () => {
+    renderReader();
+    await waitFor(() => expect(screen.getByText("self link")).toBeTruthy());
+
+    mockSelection(null);
+    fireEvent.contextMenu(screen.getByText("self link"));
+
+    expect(screen.getByRole("menuitem", { name: "Copy link address" })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: "Copy article link" })).toBeNull();
+  });
+
+  it("rewrites t.co visible link text to expanded href for already-stored tweets", async () => {
+    const raw =
+      '<p>Check <a href="https://example.com/deep/post?a=1&b=2">https://t.co/abc123</a> and <a href="http://example.org/x">http://t.co/xyz</a></p>';
+    const rewritten = rewriteTcoLinkText(raw);
+    expect(rewritten).toContain(">https://example.com/deep/post?a=1&amp;b=2</a>");
+    expect(rewritten).toContain(">http://example.org/x</a>");
+
+    // Leaves t.co hrefs and non-t.co link labels unchanged.
+    const untouched =
+      '<p><a href="https://t.co/stillshort">https://t.co/stillshort</a> <a href="https://example.com">Read article</a></p>';
+    expect(rewriteTcoLinkText(untouched)).toBe(untouched);
+
+    // Verify rendered Reader applies the safeguard immediately to stored X posts.
+    h.article = {
+      ...h.baseArticle,
+      sourceType: "x" as unknown as "rss",
+      contentHtml:
+        '<p>Tweet link: <a href="https://openai.com/research">https://t.co/deadbeef</a></p>',
+    };
+    renderReader();
+    await waitFor(() =>
+      expect(screen.getByText("https://openai.com/research")).toBeTruthy(),
+    );
+    expect(screen.queryByText("https://t.co/deadbeef")).toBeNull();
+  });
+
+  it("urlsMatchIgnoringTrailingSlash normalizes whitespace and trailing slashes", () => {
+    expect(
+      urlsMatchIgnoringTrailingSlash(" https://example.com/a/ ", "https://example.com/a"),
+    ).toBe(true);
+    expect(
+      urlsMatchIgnoringTrailingSlash("https://example.com/a", "https://example.com/b"),
+    ).toBe(false);
+    expect(urlsMatchIgnoringTrailingSlash("", "https://example.com")).toBe(false);
+  });
+
+  it("keeps reader locale keys identical across en, zh, and ja", () => {
+    const ref = Object.keys(en.reader).sort();
+    expect(Object.keys(zh.reader).sort()).toEqual(ref);
+    expect(Object.keys(ja.reader).sort()).toEqual(ref);
+  });
+});
