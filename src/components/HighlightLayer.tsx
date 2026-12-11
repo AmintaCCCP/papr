@@ -62,19 +62,27 @@ export default function HighlightLayer({
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [toolbar, setToolbar] = useState<ToolbarPos | null>(null);
   const pendingRef = useRef<PendingSelection | null>(null);
-  // The highlight whose edit popover is open, plus where to anchor it. Stores
-  // the id (not a snapshot) so the popover always reflects the live highlight
-  // — recolouring it re-renders the popover's active swatch immediately.
-  const [editing, setEditing] = useState<{ hlId: number; x: number; y: number } | null>(
-    null,
-  );
+  // The highlight whose edit popover is open (plus any same-range peers on a
+  // merged mark), and where to anchor it. Stores ids (not snapshots) so the
+  // popover always reflects live highlight data.
+  const [editing, setEditing] = useState<{
+    hlId: number;
+    groupIds: number[];
+    x: number;
+    y: number;
+  } | null>(null);
 
-  // The live highlight backing the open edit popover, looked up fresh from the
-  // current set — so a recolour (which reloads `highlights`) is reflected in
-  // the popover's active swatch. `null` once the highlight is deleted, which
+  // The live highlight(s) backing the open edit popover, looked up fresh from
+  // the current set — so a recolour (which reloads `highlights`) is reflected
+  // in the popover's active swatch. `null` once the group is deleted, which
   // also tears the popover down.
+  const editingGroup = editing
+    ? editing.groupIds
+        .map((id) => highlights.find((h) => h.id === id))
+        .filter((h): h is Highlight => Boolean(h))
+    : [];
   const editingHl = editing
-    ? (highlights.find((h) => h.id === editing.hlId) ?? null)
+    ? (editingGroup.find((h) => h.id === editing.hlId) ?? editingGroup[0] ?? null)
     : null;
 
   // Load the article's stored highlights.
@@ -127,8 +135,9 @@ export default function HighlightLayer({
     const el = bodyRef.current;
     if (!el) return;
     const onMouseUp = (e: MouseEvent) => {
-      // Right-click opens the context menu and must not disturb an active selection.
-      if (e.button === 2) return;
+      // Right-click (or macOS Ctrl+Click) opens the context menu and must not
+      // disturb an active selection.
+      if (e.button === 2 || (e.button === 0 && e.ctrlKey)) return;
       // Defer so the browser has committed the selection.
       window.setTimeout(() => {
         const sel = selectionAnchor(el);
@@ -158,10 +167,28 @@ export default function HighlightLayer({
       if (!mark) return;
       e.preventDefault();
       e.stopPropagation();
-      const id = Number((mark as HTMLElement).dataset.hl);
-      if (!highlights.some((h) => h.id === id)) return;
+      const elMark = mark as HTMLElement;
+      const rawIds = elMark.dataset.hlIds
+        ? elMark.dataset.hlIds.split(",").map(Number)
+        : [Number(elMark.dataset.hl)];
+      const groupIds: number[] = [];
+      for (const id of rawIds) {
+        if (
+          Number.isFinite(id) &&
+          !groupIds.includes(id) &&
+          highlights.some((h) => h.id === id)
+        ) {
+          groupIds.push(id);
+        }
+      }
+      if (groupIds.length === 0) return;
+      // When a merged mark carries a note badge from a non-primary member,
+      // open the first noted member by default while still exposing all peers.
+      const initialId =
+        groupIds.find((id) => highlights.find((h) => h.id === id)?.note.trim()) ??
+        groupIds[0];
       const r = mark.getBoundingClientRect();
-      setEditing({ hlId: id, x: r.left, y: r.bottom + 6 });
+      setEditing({ hlId: initialId, groupIds, x: r.left, y: r.bottom + 6 });
     };
     el.addEventListener("click", onClick, true);
     return () => el.removeEventListener("click", onClick, true);
@@ -231,8 +258,12 @@ export default function HighlightLayer({
         <HighlightPopover
           key={editingHl.id}
           hl={editingHl}
+          group={editingGroup}
           x={editing.x}
           y={editing.y}
+          onSelect={(id) =>
+            setEditing((prev) => (prev ? { ...prev, hlId: id } : null))
+          }
           onClose={() => setEditing(null)}
           onChanged={reload}
           onDelete={deleteHighlight}
@@ -315,15 +346,19 @@ function SelectionToolbar({
 /* ── existing-highlight edit popover ─────────────────────────── */
 function HighlightPopover({
   hl,
+  group,
   x,
   y,
+  onSelect,
   onClose,
   onChanged,
   onDelete,
 }: {
   hl: Highlight;
+  group: Highlight[];
   x: number;
   y: number;
+  onSelect: (id: number) => void;
   onClose: () => void;
   onChanged: () => void;
   onDelete: (hl: Highlight) => void;
@@ -371,7 +406,7 @@ function HighlightPopover({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const save = async () => {
+  const saveNoteOnly = async (): Promise<boolean> => {
     const current = noteRef.current;
     if (current !== hl.note) {
       try {
@@ -379,9 +414,21 @@ function HighlightPopover({
         onChanged();
       } catch (e) {
         reportError(e);
+        return false;
       }
     }
+    return true;
+  };
+
+  const save = async () => {
+    await saveNoteOnly();
     onClose();
+  };
+
+  const switchMember = async (id: number) => {
+    if (id === hl.id) return;
+    if (!(await saveNoteOnly())) return;
+    onSelect(id);
   };
 
   const recolor = async (color: string) => {
@@ -408,6 +455,42 @@ function HighlightPopover({
       aria-label={t("highlights.editTitle")}
       style={{ left: place.left, top: place.top }}
     >
+      {group.length > 1 && (
+        <div
+          className="hl-group-tabs"
+          role="tablist"
+          aria-label={t("highlights.editTitle")}
+        >
+          {group.map((item) => {
+            const swatch =
+              (HIGHLIGHT_COLORS.find((c) => c.key === item.color) ?? HIGHLIGHT_COLORS[0])
+                .swatch;
+            const hasNote = item.note.trim().length > 0;
+            const label =
+              item.quote.length > 18 ? `${item.quote.slice(0, 18)}…` : item.quote;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                role="tab"
+                aria-selected={item.id === hl.id}
+                data-has-note={hasNote ? "1" : undefined}
+                className={`hl-group-tab${item.id === hl.id ? " active" : ""}`}
+                title={item.quote}
+                onClick={() => void switchMember(item.id)}
+              >
+                <span
+                  className="hl-group-tab-dot"
+                  style={{ background: swatch }}
+                  aria-hidden="true"
+                />
+                <span className="hl-group-tab-label">{label}</span>
+                {hasNote && <span className="hl-group-tab-note" aria-hidden="true" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
       <blockquote className="hl-quote">{hl.quote}</blockquote>
       <div className="hl-swatch-row">
         {HIGHLIGHT_COLORS.map((c) => (

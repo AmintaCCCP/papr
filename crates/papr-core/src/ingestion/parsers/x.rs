@@ -4332,13 +4332,20 @@ mod tests {
                 {"key": "1", "value": {"type": "LINK", "data": {"url": "https://example.org"}}}
             ], "media_entities": []}
         });
-        let (overlap_html, _) = render_content_state(&overlap_state).unwrap();
+        let (overlap_html, overlap_plain) = render_content_state(&overlap_state).unwrap();
         assert_eq!(
-            overlap_html.matches(r#"<a href="https://example.com">https://example.com</a>"#).count(),
+            overlap_html
+                .matches(r#"<a href="https://example.com" data-orig-text="https://t.co/abc">https://example.com</a>"#)
+                .count(),
             1
         );
         assert!(!overlap_html.contains("https://example.comabc"));
-        assert!(!overlap_html.contains("t.co"));
+        assert!(overlap_html.contains(r#"<a href="https://example.org" data-orig-text="https://t.co/xyz">"#));
+        let visible_overlap = crate::sanitize::html_to_text(&overlap_html);
+        assert!(!visible_overlap.contains("t.co"));
+        assert!(!overlap_plain.contains("t.co"));
+        assert!(visible_overlap.contains("https://example.com"));
+        assert!(visible_overlap.contains("https://example.org"));
         assert_eq!(overlap_html.matches("https://example.org").count(), 2); // href + text
         assert!(!overlap_html.contains("https://example.orgxyz"));
 
@@ -4365,6 +4372,6 @@ mod tests {
         });
         let (labeled_html, _) = render_content_state(&labeled_state).unwrap();
         assert!(labeled_html.contains(r#"<a href="https://example.com">https://t.co/abc (备用入口)</a>"#));
-        assert!(labeled_html.contains(r#"<a href="https://example.net">https://example.net</a>"#));
+        assert!(labeled_html.contains(r#"<a href="https://example.net" data-orig-text="https://t.co/def">https://example.net</a>"#));
     }
 }

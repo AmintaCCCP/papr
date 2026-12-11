@@ -175,7 +175,9 @@
     "markAllRead": "全部标为已读 (⇧A)",
     "markRead": "标为已读",
     "emptyState": "这里没有文章了 — 享受一下空白",
-    "loadError": "文章加载失败"
+    "loadError": "文章加载失败",
+    "pendingRefreshBanner": "有新文章到达",
+    "pendingRefreshAction": "刷新列表"
   },
   "commandPalette": {
     "actionMarkAllRead": "将当前列表全部标为已读",

@@ -175,7 +175,9 @@
     "markAllRead": "すべて既読にする (⇧A)",
     "markRead": "既読にする",
     "emptyState": "記事はありません — ひと息どうぞ",
-    "loadError": "記事を読み込めませんでした"
+    "loadError": "記事を読み込めませんでした",
+    "pendingRefreshBanner": "新しい記事があります",
+    "pendingRefreshAction": "更新"
   },
   "commandPalette": {
     "actionMarkAllRead": "現在のリストをすべて既読にする",

@@ -111,6 +111,7 @@ globalThis.ResizeObserver ??= class {
 } as unknown as typeof ResizeObserver;
 
 function mockSelection(text: string | null) {
+  let currentText = text;
   const fakeRange = {
     cloneRange: () => fakeRange,
     getBoundingClientRect: () => ({
@@ -125,22 +126,20 @@ function mockSelection(text: string | null) {
       toJSON: () => ({}),
     }),
   } as unknown as Range;
-  const sel = text
-    ? ({
-        isCollapsed: false,
-        toString: () => text,
-        rangeCount: 1,
-        getRangeAt: () => fakeRange,
-        addRange: vi.fn(),
-        removeAllRanges: vi.fn(),
-      } as unknown as Selection)
-    : ({
-        isCollapsed: true,
-        toString: () => "",
-        rangeCount: 0,
-        addRange: vi.fn(),
-        removeAllRanges: vi.fn(),
-      } as unknown as Selection);
+  const sel = {
+    get isCollapsed() {
+      return !currentText;
+    },
+    toString: () => currentText ?? "",
+    get rangeCount() {
+      return currentText ? 1 : 0;
+    },
+    getRangeAt: () => fakeRange,
+    addRange: vi.fn(),
+    removeAllRanges: vi.fn(() => {
+      currentText = null;
+    }),
+  } as unknown as Selection;
   return vi.spyOn(window, "getSelection").mockReturnValue(sel);
 }
 
@@ -543,6 +542,90 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
       urlsMatchIgnoringTrailingSlash("https://example.com/a", "https://example.com/b"),
     ).toBe(false);
     expect(urlsMatchIgnoringTrailingSlash("", "https://example.com")).toBe(false);
+  });
+
+  it("restores pre-right-click multi-word selection if WebKit collapses/replaces it before contextmenu", async () => {
+    const { container } = renderReader();
+    await waitFor(() => expect(screen.getByText("click target")).toBeTruthy());
+
+    const scroller = container.querySelector(".reader-scroll")!;
+    mockSelection("saved multi word");
+    fireEvent.mouseDown(scroller, { button: 2 });
+
+    // Simulate WebKit replacing the user's multi-word selection with a single
+    // word under the cursor before contextmenu fires.
+    vi.restoreAllMocks();
+    mockSelection("word");
+    const replacedSel = window.getSelection()!;
+    const addRangeSpy = vi.spyOn(replacedSel, "addRange");
+
+    fireEvent.contextMenu(scroller, { clientX: 30, clientY: 40 });
+    expect(addRangeSpy).toHaveBeenCalled();
+    expect(screen.getByRole("menuitem", { name: "Copy selected text" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Ask AI" })).toBeTruthy();
+
+    // Simulate window mouseup landing on the newly mounted .ctx-menu (outside .reader-scroll)
+    // followed by WebKit collapsing the selection via selectionchange while the menu is open.
+    const menuEl = screen.getByRole("menu");
+    vi.restoreAllMocks();
+    mockSelection(null);
+    const collapsedSel = window.getSelection()!;
+    const restoreOnMouseUp = vi.spyOn(collapsedSel, "addRange");
+    fireEvent.mouseUp(menuEl, { button: 2 });
+    expect(restoreOnMouseUp).toHaveBeenCalled();
+
+    fireEvent(document, new Event("selectionchange"));
+    expect(restoreOnMouseUp.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("preserves selection on macOS Ctrl+Click and clears tracked selection on outside left-click", async () => {
+    const { container } = renderReader();
+    await waitFor(() => expect(screen.getByText("click target")).toBeTruthy());
+
+    const scroller = container.querySelector(".reader-scroll")!;
+    mockSelection("ctrl selected phrase");
+    fireEvent.mouseDown(scroller, { button: 0, ctrlKey: true });
+
+    vi.restoreAllMocks();
+    mockSelection(null);
+    fireEvent.contextMenu(scroller, { clientX: 25, clientY: 25 });
+    expect(screen.getByRole("menuitem", { name: "Copy selected text" })).toBeTruthy();
+
+    // Dismiss via left-click outside the menu: clears tracked selection so a
+    // subsequent right-click without selection does not resurrect the old quote.
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    fireEvent.mouseDown(document.body, { button: 0 });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+    fireEvent.mouseDown(scroller, { button: 2 });
+    fireEvent.contextMenu(scroller, { clientX: 25, clientY: 25 });
+    expect(screen.queryByRole("menuitem", { name: "Copy selected text" })).toBeNull();
+  });
+
+  it("does not promote synthetic link selection into user Copy selected text on a second right-click", async () => {
+    renderReader();
+    await waitFor(() => expect(screen.getByText("click target")).toBeTruthy());
+
+    // First right-click on a link creates synthetic link selection (no user selection).
+    mockSelection(null);
+    const link = screen.getByText("click target").closest("a")!;
+    fireEvent.mouseDown(link, { button: 2 });
+    fireEvent.contextMenu(link, { clientX: 50, clientY: 50 });
+    expect(screen.queryByRole("menuitem", { name: "Copy selected text" })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Copy link address" })).toBeTruthy();
+
+    // Suppose WebKit left the synthetic link range inside window.getSelection().
+    // Right-clicking another link without closing first must clear the synthetic
+    // selection rather than promoting it to "Copy selected text".
+    mockSelection("click target");
+    const selfLink = screen.getByText("self link").closest("a")!;
+    fireEvent.mouseDown(selfLink, { button: 2 });
+    fireEvent.contextMenu(selfLink, { clientX: 60, clientY: 60 });
+    expect(screen.queryByRole("menuitem", { name: "Copy selected text" })).toBeNull();
+    expect(selfLink.getAttribute("data-ctx-active")).toBe("1");
+    expect(link.getAttribute("data-ctx-active")).toBeNull();
   });
 
   it("keeps reader locale keys identical across en, zh, and ja", () => {

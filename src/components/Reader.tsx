@@ -318,6 +318,7 @@ export default function Reader({ onToast }: Props) {
     imageUrlReferer?: string;
     linkUrl?: string;
     selection?: string;
+    hasActiveRange?: boolean;
   } | null>(null);
   // Full-screen image viewer: the article's image srcs + the one to open on
   // (issue #87). Null when closed.
@@ -340,37 +341,65 @@ export default function Reader({ onToast }: Props) {
   // across WKWebView's right-mousedown / contextmenu / right-mouseup cycle.
   const ctxSavedRangeRef = useRef<Range | null>(null);
   const ctxSavedTextRef = useRef("");
+  const lastSelectionRangeRef = useRef<Range | null>(null);
+  const lastSelectionTextRef = useRef("");
+  const lastSelectionCollapsedAtRef = useRef<number>(0);
+  const rightClickActiveRef = useRef(false);
+  const restoringSelectionRef = useRef(false);
+  const ctxMenuRef = useRef(ctxMenu);
+  ctxMenuRef.current = ctxMenu;
   const ctxActiveLinkRef = useRef<HTMLAnchorElement | null>(null);
   const ctxSyntheticLinkRef = useRef(false);
   const ctxRafRef = useRef<number | null>(null);
 
-  const applyCtxVisualHighlight = useCallback((range: Range | null) => {
-    if (!range) return;
-    try {
-      const sel = window.getSelection();
-      if (sel) {
-        sel.removeAllRanges();
-        sel.addRange(range.cloneRange());
-      }
-    } catch {
-      // Ignore invalid/detached range errors in synthetic tests or stale DOM.
-    }
-    try {
-      const highlights = (
-        CSS as unknown as { highlights?: { set: (name: string, hl: unknown) => void } }
-      )?.highlights;
-      const HighlightCtor = (
-        globalThis as unknown as { Highlight?: new (...ranges: Range[]) => unknown }
-      ).Highlight;
-      if (highlights && HighlightCtor) {
-        highlights.set("papr-ctx-selection", new HighlightCtor(range.cloneRange()));
-      }
-    } catch {
-      // Ignore if CSS Custom Highlight API is unavailable.
-    }
+  const isRangeUsable = useCallback((r: Range | null): r is Range => {
+    if (!r) return false;
+    if (r.startContainer && !r.startContainer.isConnected) return false;
+    if (r.endContainer && !r.endContainer.isConnected) return false;
+    return true;
   }, []);
 
+  const rangeInsideScroller = useCallback((r: Range): boolean => {
+    return (
+      !r.commonAncestorContainer ||
+      Boolean(scrollRef.current?.contains(r.commonAncestorContainer))
+    );
+  }, []);
+
+  const applyCtxVisualHighlight = useCallback(
+    (range: Range | null) => {
+      if (!isRangeUsable(range)) return;
+      restoringSelectionRef.current = true;
+      try {
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range.cloneRange());
+        }
+      } catch {
+        // Ignore invalid/detached range errors in synthetic tests or stale DOM.
+      } finally {
+        restoringSelectionRef.current = false;
+      }
+      try {
+        const highlights = (
+          CSS as unknown as { highlights?: { set: (name: string, hl: unknown) => void } }
+        )?.highlights;
+        const HighlightCtor = (
+          globalThis as unknown as { Highlight?: new (...ranges: Range[]) => unknown }
+        ).Highlight;
+        if (highlights && HighlightCtor) {
+          highlights.set("papr-ctx-selection", new HighlightCtor(range.cloneRange()));
+        }
+      } catch {
+        // Ignore if CSS Custom Highlight API is unavailable.
+      }
+    },
+    [isRangeUsable],
+  );
+
   const clearCtxVisualHighlight = useCallback(() => {
+    rightClickActiveRef.current = false;
     if (ctxRafRef.current != null) {
       window.cancelAnimationFrame(ctxRafRef.current);
       ctxRafRef.current = null;
@@ -387,17 +416,100 @@ export default function Reader({ onToast }: Props) {
       ctxActiveLinkRef.current.removeAttribute("data-ctx-active");
       ctxActiveLinkRef.current = null;
     }
-    if (ctxSyntheticLinkRef.current) {
-      ctxSyntheticLinkRef.current = false;
+    const wasSynthetic = ctxSyntheticLinkRef.current;
+    ctxSyntheticLinkRef.current = false;
+    ctxSavedRangeRef.current = null;
+    ctxSavedTextRef.current = "";
+    if (wasSynthetic) {
+      restoringSelectionRef.current = true;
       try {
         window.getSelection()?.removeAllRanges();
       } catch {
         // Ignore selection clear failures.
+      } finally {
+        restoringSelectionRef.current = false;
       }
     }
-    ctxSavedRangeRef.current = null;
-    ctxSavedTextRef.current = "";
   }, []);
+
+  useEffect(() => {
+    lastSelectionRangeRef.current = null;
+    lastSelectionTextRef.current = "";
+    lastSelectionCollapsedAtRef.current = 0;
+    rightClickActiveRef.current = false;
+
+    const onSelectionChange = () => {
+      if (restoringSelectionRef.current) return;
+      const sel = window.getSelection();
+      if (
+        ctxMenuRef.current &&
+        !ctxSyntheticLinkRef.current &&
+        isRangeUsable(ctxSavedRangeRef.current)
+      ) {
+        const curText = sel && !sel.isCollapsed ? sel.toString().trim() : "";
+        if (!sel || sel.isCollapsed || (ctxSavedTextRef.current && curText !== ctxSavedTextRef.current)) {
+          applyCtxVisualHighlight(ctxSavedRangeRef.current);
+        }
+        return;
+      }
+      if (rightClickActiveRef.current) return;
+      if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0);
+        if (rangeInsideScroller(r)) {
+          lastSelectionRangeRef.current = r.cloneRange();
+          lastSelectionTextRef.current = sel.toString().trim();
+          lastSelectionCollapsedAtRef.current = 0;
+        }
+      } else if (lastSelectionCollapsedAtRef.current === 0) {
+        lastSelectionCollapsedAtRef.current = Date.now();
+      }
+    };
+
+    const onWindowMouseDown = (e: MouseEvent) => {
+      if (e.button === 0 && !e.ctrlKey) {
+        const target = e.target as Element | null;
+        if (target?.closest?.(".ctx-menu")) return;
+        lastSelectionRangeRef.current = null;
+        lastSelectionTextRef.current = "";
+        lastSelectionCollapsedAtRef.current = 0;
+        rightClickActiveRef.current = false;
+        if (ctxMenuRef.current) {
+          ctxSavedRangeRef.current = null;
+          ctxSavedTextRef.current = "";
+        }
+      }
+    };
+
+    const onWindowMouseUp = (e: MouseEvent) => {
+      if (e.button === 2 || rightClickActiveRef.current) {
+        rightClickActiveRef.current = false;
+        if (
+          ctxMenuRef.current &&
+          !ctxSyntheticLinkRef.current &&
+          isRangeUsable(ctxSavedRangeRef.current)
+        ) {
+          const saved = ctxSavedRangeRef.current.cloneRange();
+          applyCtxVisualHighlight(saved);
+          if (ctxRafRef.current != null) {
+            window.cancelAnimationFrame(ctxRafRef.current);
+          }
+          ctxRafRef.current = window.requestAnimationFrame(() => {
+            ctxRafRef.current = null;
+            applyCtxVisualHighlight(saved);
+          });
+        }
+      }
+    };
+
+    document.addEventListener("selectionchange", onSelectionChange);
+    window.addEventListener("mousedown", onWindowMouseDown, true);
+    window.addEventListener("mouseup", onWindowMouseUp, true);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      window.removeEventListener("mousedown", onWindowMouseDown, true);
+      window.removeEventListener("mouseup", onWindowMouseUp, true);
+    };
+  }, [id, applyCtxVisualHighlight, isRangeUsable, rangeInsideScroller]);
 
   useEffect(() => {
     if (!ctxMenu) {
@@ -1805,36 +1917,40 @@ export default function Reader({ onToast }: Props) {
         className="reader-scroll"
         ref={scrollRef}
         onScroll={onScroll}
-        onMouseDown={(e) => {
-          // Snapshot the range before WebKit/WKWebView can collapse it. Do not
-          // call preventDefault here: in the native webview that swallows the
-          // contextmenu event itself, so the menu would never open.
-          if (e.button === 2) {
+        onMouseDownCapture={(e) => {
+          // Snapshot the range before WebKit/WKWebView can collapse or replace it
+          // on right-click (or macOS Ctrl+Click). Do not call preventDefault here:
+          // in WKWebView that swallows the contextmenu event itself.
+          if (e.button === 2 || (e.button === 0 && e.ctrlKey)) {
+            if (ctxSyntheticLinkRef.current) {
+              clearCtxVisualHighlight();
+            }
+            rightClickActiveRef.current = true;
             const sel = window.getSelection();
-            if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
-              ctxSavedRangeRef.current = sel.getRangeAt(0).cloneRange();
-              ctxSavedTextRef.current = sel.toString().trim();
+            const liveRange =
+              sel && !sel.isCollapsed && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+            if (liveRange && rangeInsideScroller(liveRange)) {
+              ctxSavedRangeRef.current = liveRange.cloneRange();
+              ctxSavedTextRef.current = sel!.toString().trim();
+            } else if (
+              isRangeUsable(lastSelectionRangeRef.current) &&
+              lastSelectionTextRef.current &&
+              (lastSelectionCollapsedAtRef.current === 0 ||
+                Date.now() - lastSelectionCollapsedAtRef.current < 300)
+            ) {
+              ctxSavedRangeRef.current = lastSelectionRangeRef.current.cloneRange();
+              ctxSavedTextRef.current = lastSelectionTextRef.current;
             } else {
               ctxSavedRangeRef.current = null;
               ctxSavedTextRef.current = "";
             }
           }
         }}
-        onMouseUp={(e) => {
-          if (e.button === 2 && ctxSavedRangeRef.current) {
-            // Same reason as `onMouseDown`: keep the native contextmenu alive.
-            const saved = ctxSavedRangeRef.current.cloneRange();
-            if (ctxRafRef.current != null) {
-              window.cancelAnimationFrame(ctxRafRef.current);
-            }
-            ctxRafRef.current = window.requestAnimationFrame(() => {
-              ctxRafRef.current = null;
-              applyCtxVisualHighlight(saved);
-            });
-          }
-        }}
         onContextMenu={(e) => {
           e.preventDefault();
+          if (ctxSyntheticLinkRef.current) {
+            clearCtxVisualHighlight();
+          }
           // Capture what the click landed on so the menu can add image-, link-,
           // and selection-specific actions (the native menu is suppressed
           // app-wide; see main.tsx).
@@ -1868,10 +1984,18 @@ export default function Reader({ onToast }: Props) {
             sel && !sel.isCollapsed && sel.rangeCount > 0
               ? sel.getRangeAt(0).cloneRange()
               : null;
-          const activeRange = liveRange ?? ctxSavedRangeRef.current?.cloneRange() ?? null;
+          const savedRange = isRangeUsable(ctxSavedRangeRef.current)
+            ? ctxSavedRangeRef.current.cloneRange()
+            : null;
+          const activeRange =
+            rightClickActiveRef.current && savedRange
+              ? savedRange
+              : liveRange ?? savedRange;
           const selection =
-            (sel && !sel.isCollapsed ? sel.toString().trim() : "") ||
-            (ctxSavedRangeRef.current ? ctxSavedTextRef.current : "");
+            rightClickActiveRef.current && savedRange && ctxSavedTextRef.current
+              ? ctxSavedTextRef.current
+              : (sel && !sel.isCollapsed ? sel.toString().trim() : "") ||
+                (savedRange ? ctxSavedTextRef.current : "");
 
           if (activeRange) {
             ctxSyntheticLinkRef.current = false;
@@ -1917,6 +2041,7 @@ export default function Reader({ onToast }: Props) {
             imageUrlReferer: img?.getAttribute("data-source-url") || undefined,
             linkUrl,
             selection: selection || undefined,
+            hasActiveRange: Boolean(activeRange),
           });
         }}
       >
@@ -2294,7 +2419,9 @@ export default function Reader({ onToast }: Props) {
           <ContextMenu
             x={ctxMenu.x}
             y={ctxMenu.y}
-            preserveSelection={Boolean(ctxMenu.selection) || undefined}
+            preserveSelection={
+              ctxMenu.hasActiveRange || Boolean(ctxMenu.selection) || undefined
+            }
             items={[
               ...(ctxMenu.selection
                 ? [

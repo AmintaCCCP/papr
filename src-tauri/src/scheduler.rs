@@ -19,6 +19,74 @@ use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
 // `scheduler::RefreshScope` / `scheduler::NEWSLETTER_POLL_TIMEOUT_SECS`.
 pub use refresh::{RefreshScope, NEWSLETTER_POLL_TIMEOUT_SECS};
 
+const FEED_EMIT_FLOOR: Duration = Duration::from_secs(3);
+
+/// Coalesced sidebar updates: the first `FeedDone` in a window emits at
+/// once; later ones accumulate and a trailing task flushes them when the
+/// three-second floor elapses. Relying on the next `FeedDone` alone would
+/// drop the last feed's count until the end-of-refresh emit, because the
+/// newsletter/parser/RSSHub legs emit no `FeedDone`.
+#[derive(Default)]
+struct FeedEmitState {
+    pending_new: usize,
+    last_emit: Option<std::time::Instant>,
+    timer_armed: bool,
+    finished: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FeedEmitDecision {
+    None,
+    EmitNow(usize),
+    ArmTimer(Duration),
+}
+
+impl FeedEmitState {
+    fn on_feed_done(&mut self, new_articles: usize, now: std::time::Instant) -> FeedEmitDecision {
+        self.pending_new += new_articles;
+        if self.pending_new == 0 {
+            FeedEmitDecision::None
+        } else if !self.timer_armed
+            && self
+                .last_emit
+                .is_none_or(|t| now.saturating_duration_since(t) >= FEED_EMIT_FLOOR)
+        {
+            let count = self.pending_new;
+            self.pending_new = 0;
+            self.last_emit = Some(now);
+            FeedEmitDecision::EmitNow(count)
+        } else if !self.timer_armed {
+            let remaining = FEED_EMIT_FLOOR.saturating_sub(
+                self.last_emit
+                    .map(|t| now.saturating_duration_since(t))
+                    .unwrap_or_default(),
+            );
+            self.timer_armed = true;
+            FeedEmitDecision::ArmTimer(remaining)
+        } else {
+            // A trailing flush task is already scheduled; accumulate into
+            // `pending_new` so it emits once without racing the immediate path.
+            FeedEmitDecision::None
+        }
+    }
+
+    fn on_timer_fired(&mut self, now: std::time::Instant) -> Option<usize> {
+        self.timer_armed = false;
+        if self.finished || self.pending_new == 0 {
+            return None;
+        }
+        let count = self.pending_new;
+        self.pending_new = 0;
+        self.last_emit = Some(now);
+        Some(count)
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished = true;
+        self.pending_new = 0;
+    }
+}
+
 /// Refresh feeds selected by `scope`, streaming per-feed progress over
 /// `progress` when provided, then running the desktop-only tail: emit
 /// `feeds-updated`, notify, reconcile with FreshRSS, and refresh the tray.
@@ -52,18 +120,6 @@ pub async fn refresh_all(
     };
 
     let client = state.http();
-    // Coalesced sidebar updates: the first `FeedDone` in a window emits at
-    // once; later ones accumulate and a trailing task flushes them when the
-    // three-second floor elapses. Relying on the next `FeedDone` alone would
-    // drop the last feed's count until the end-of-refresh emit, because the
-    // newsletter/parser/RSSHub legs emit no `FeedDone`.
-    #[derive(Default)]
-    struct FeedEmitState {
-        pending_new: usize,
-        last_emit: Option<std::time::Instant>,
-        timer_armed: bool,
-        finished: bool,
-    }
     let emit_state = std::sync::Arc::new(std::sync::Mutex::new(FeedEmitState::default()));
     let summary = refresh::refresh_core(
         &state.db,
@@ -78,43 +134,33 @@ pub async fn refresh_all(
             // queries (and re-arm the list-refresh flag) over and over for
             // the whole length of a slow refresh.
             if let RefreshProgress::FeedDone { new_articles, .. } = &event {
-                let mut st = emit_state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                st.pending_new += *new_articles;
-                if st.pending_new == 0 {
-                    // Nothing new to announce.
-                } else if st
-                    .last_emit
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
-                {
-                    let count = st.pending_new;
-                    st.pending_new = 0;
-                    st.last_emit = Some(std::time::Instant::now());
-                    drop(st);
-                    let _ = app.emit("feeds-updated", count);
-                } else if !st.timer_armed {
-                    let remaining = Duration::from_secs(3)
-                        .saturating_sub(st.last_emit.map(|t| t.elapsed()).unwrap_or_default());
-                    st.timer_armed = true;
-                    drop(st);
-                    let app = app.clone();
-                    let emit_state = emit_state.clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(remaining).await;
-                        let mut st = emit_state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        st.timer_armed = false;
-                        if st.finished || st.pending_new == 0 {
-                            return;
-                        }
-                        let count = st.pending_new;
-                        st.pending_new = 0;
-                        st.last_emit = Some(std::time::Instant::now());
-                        drop(st);
+                let decision = {
+                    let mut st = emit_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st.on_feed_done(*new_articles, std::time::Instant::now())
+                };
+                match decision {
+                    FeedEmitDecision::None => {}
+                    FeedEmitDecision::EmitNow(count) => {
                         let _ = app.emit("feeds-updated", count);
-                    });
+                    }
+                    FeedEmitDecision::ArmTimer(remaining) => {
+                        let app = app.clone();
+                        let emit_state = emit_state.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(remaining).await;
+                            let count = {
+                                let mut st = emit_state
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                st.on_timer_fired(std::time::Instant::now())
+                            };
+                            if let Some(count) = count {
+                                let _ = app.emit("feeds-updated", count);
+                            }
+                        });
+                    }
                 }
             }
             if let Some(p) = &progress {
@@ -130,8 +176,7 @@ pub async fn refresh_all(
         let mut st = emit_state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        st.finished = true;
-        st.pending_new = 0;
+        st.mark_finished();
     }
 
     // Background scheduler with nothing due this cycle: bow out before the
@@ -403,4 +448,69 @@ pub fn spawn_embedding_indexer(app: AppHandle) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_feed_done_emits_immediately_and_next_arms_trailing_timer() {
+        let t0 = std::time::Instant::now();
+        let mut st = FeedEmitState::default();
+
+        assert_eq!(st.on_feed_done(0, t0), FeedEmitDecision::None);
+        assert_eq!(st.on_feed_done(2, t0), FeedEmitDecision::EmitNow(2));
+        assert_eq!(
+            st.on_feed_done(3, t0 + Duration::from_secs(1)),
+            FeedEmitDecision::ArmTimer(Duration::from_secs(2))
+        );
+        assert_eq!(
+            st.on_feed_done(1, t0 + Duration::from_secs(2)),
+            FeedEmitDecision::None
+        );
+        assert_eq!(st.on_timer_fired(t0 + Duration::from_secs(3)), Some(4));
+        // Subsequent window after timer fired can emit immediately again.
+        assert_eq!(
+            st.on_feed_done(5, t0 + Duration::from_secs(6)),
+            FeedEmitDecision::EmitNow(5)
+        );
+    }
+
+    #[test]
+    fn delayed_trailing_timer_blocks_immediate_emit_until_it_flushes() {
+        let t0 = std::time::Instant::now();
+        let mut st = FeedEmitState::default();
+
+        assert_eq!(st.on_feed_done(1, t0), FeedEmitDecision::EmitNow(1));
+        assert_eq!(
+            st.on_feed_done(2, t0 + Duration::from_secs(1)),
+            FeedEmitDecision::ArmTimer(Duration::from_secs(2))
+        );
+        // Even past the 3s mark, an already-armed trailing timer owns the
+        // pending batch so a delayed wake cannot double-emit 200ms later.
+        assert_eq!(
+            st.on_feed_done(3, t0 + Duration::from_millis(3100)),
+            FeedEmitDecision::None
+        );
+        assert_eq!(
+            st.on_feed_done(4, t0 + Duration::from_millis(3200)),
+            FeedEmitDecision::None
+        );
+        assert_eq!(st.on_timer_fired(t0 + Duration::from_millis(3300)), Some(9));
+    }
+
+    #[test]
+    fn finished_refresh_suppresses_armed_trailing_timer() {
+        let t0 = std::time::Instant::now();
+        let mut st = FeedEmitState::default();
+
+        assert_eq!(st.on_feed_done(1, t0), FeedEmitDecision::EmitNow(1));
+        assert_eq!(
+            st.on_feed_done(2, t0 + Duration::from_secs(1)),
+            FeedEmitDecision::ArmTimer(Duration::from_secs(2))
+        );
+        st.mark_finished();
+        assert_eq!(st.on_timer_fired(t0 + Duration::from_secs(3)), None);
+    }
 }

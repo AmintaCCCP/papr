@@ -26,7 +26,7 @@ vi.hoisted(() => {
 });
 
 const h = vi.hoisted(() => ({
-  getSetting: vi.fn(async () => null),
+  getSetting: vi.fn<(key: string) => Promise<string | null>>(async () => null),
   listFeeds: vi.fn(async () => []),
   listArticles: vi.fn(async () => []),
   articleIndex: vi.fn(async () => null),
@@ -162,5 +162,64 @@ describe("ArticleList toolbar controls", () => {
       expect(h.setSetting).toHaveBeenCalledTimes(2);
       expect(toggle.getAttribute("aria-pressed")).toBe("true");
     });
+  });
+
+  it("disables the translate toggle while list_translate_mode is still loading", async () => {
+    let resolveMode!: (val: string | null) => void;
+    h.getSetting.mockImplementation((key?: string) =>
+      key === "list_translate_mode"
+        ? new Promise<string | null>((resolve) => {
+            resolveMode = resolve;
+          })
+        : Promise.resolve(null),
+    );
+
+    const { container } = renderToolbar();
+    const toggle = await waitFor(() =>
+      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    );
+    expect(toggle.disabled).toBe(true);
+    fireEvent.click(toggle);
+    expect(h.setSetting).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMode("auto");
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(toggle.disabled).toBe(false);
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    });
+  });
+
+  it("allows saving Original directly when loading list_translate_mode fails", async () => {
+    h.getSetting.mockImplementation((key?: string) =>
+      key === "list_translate_mode"
+        ? Promise.reject(new Error("read failed"))
+        : Promise.resolve(null),
+    );
+
+    const { container, getByRole } = renderToolbar();
+    const group = await waitFor(() =>
+      getByRole("group", { name: i18n.t("articleList.translateMode") }),
+    );
+    expect(container.querySelector(".list-toggle-btn")).toBeNull();
+
+    const originalBtn = group.querySelectorAll("button")[0];
+    const autoBtn = group.querySelectorAll("button")[1];
+    expect(originalBtn.textContent).toBe(i18n.t("articleList.translateOffShort"));
+    expect(autoBtn.textContent).toBe(i18n.t("articleList.translateAutoShort"));
+
+    fireEvent.click(originalBtn);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith("list_translate_mode", "off");
+    });
+    expect(h.setSetting).toHaveBeenCalledTimes(1);
+
+    const toggle = await waitFor(() =>
+      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    );
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
   });
 });

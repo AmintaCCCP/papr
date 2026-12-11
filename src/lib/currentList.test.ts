@@ -32,6 +32,7 @@ import {
   countNewRows,
   currentListKey,
   dedupeById,
+  nextBrowseOffset,
   scrollCompensation,
 } from "./currentList";
 import type { ArticleQuery } from "../types";
@@ -173,5 +174,116 @@ describe("currentListKey (list-context signature)", () => {
     expect(currentListKey(feed, false, false, "all")).not.toBe(base);
     expect(currentListKey(feed, true, true, "all")).not.toBe(base);
     expect(currentListKey(feed, true, false, "pick")).not.toBe(base);
+  });
+});
+
+describe("nextBrowseOffset (live-filtered pagination)", () => {
+  const mk = (
+    id: number,
+    flags: Partial<Pick<ArticleSummary, "isRead" | "isStarred" | "readLater">> = {},
+  ): ArticleSummary => ({
+    id,
+    feedId: 1,
+    feedTitle: "Feed",
+    sourceType: "rss",
+    title: `Article ${id}`,
+    author: null,
+    snippet: null,
+    imageUrl: null,
+    url: null,
+    publishedAt: null,
+    isRead: false,
+    isStarred: false,
+    readLater: false,
+    articleKind: "standard",
+    mergedSourceCount: 0,
+    ...flags,
+  });
+
+  const makePage = (
+    start: number,
+    count: number,
+    flags?: Partial<Pick<ArticleSummary, "isRead" | "isStarred" | "readLater">>,
+  ) => Array.from({ length: count }, (_, i) => mk(start + i, flags));
+
+  it("stops when the last page is smaller than PAGE", () => {
+    const p0 = makePage(1, 31);
+    expect(
+      nextBrowseOffset(p0, [p0], 0, 0, 60, { kind: "folder", value: 1 }, true),
+    ).toBeUndefined();
+  });
+
+  it("anchors next offset to remaining live rows under unreadOnly / unread / starred / readLater", () => {
+    const p0AllRead = makePage(1, 60, { isRead: true });
+    expect(
+      nextBrowseOffset(
+        p0AllRead,
+        [p0AllRead],
+        0,
+        0,
+        60,
+        { kind: "folder", value: 1 },
+        true,
+      ),
+    ).toBe(0);
+
+    const p0Mixed = [
+      ...makePage(1, 25, { isRead: true }),
+      ...makePage(26, 35, { isRead: false }),
+    ];
+    expect(
+      nextBrowseOffset(p0Mixed, [p0Mixed], 0, 0, 60, { kind: "unread" }, false),
+    ).toBe(35);
+
+    const p0AllUnread = makePage(1, 60, { isRead: false });
+    expect(
+      nextBrowseOffset(
+        p0AllUnread,
+        [p0AllUnread],
+        0,
+        0,
+        60,
+        { kind: "folder", value: 1 },
+        true,
+      ),
+    ).toBe(60);
+
+    const p0Starred = [
+      ...makePage(1, 20, { isStarred: false }),
+      ...makePage(21, 40, { isStarred: true }),
+    ];
+    expect(
+      nextBrowseOffset(p0Starred, [p0Starred], 0, 0, 60, { kind: "starred" }, false),
+    ).toBe(40);
+
+    const p0ReadLater = [
+      ...makePage(1, 10, { readLater: false }),
+      ...makePage(11, 50, { readLater: true }),
+    ];
+    expect(
+      nextBrowseOffset(
+        p0ReadLater,
+        [p0ReadLater],
+        0,
+        0,
+        60,
+        { kind: "readLater" },
+        false,
+      ),
+    ).toBe(50);
+  });
+
+  it("advances past lastParam + PAGE when a pure-overlap page adds zero new ids", () => {
+    const p0 = makePage(1, 60);
+    expect(
+      nextBrowseOffset(p0, [p0, p0], 60, 0, 60, { kind: "folder", value: 1 }, true),
+    ).toBe(120);
+  });
+
+  it("uses fixed pageSize stride for views without live filtering", () => {
+    const p0 = makePage(1, 60, { isRead: true });
+    expect(
+      nextBrowseOffset(p0, [p0], 0, 0, 60, { kind: "folder", value: 1 }, false),
+    ).toBe(60);
   });
 });

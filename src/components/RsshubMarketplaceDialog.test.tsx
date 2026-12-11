@@ -195,12 +195,11 @@ describe("RsshubMarketplaceDialog", () => {
     fireEvent.click(installedTab);
 
     await waitFor(() => {
-      expect(container.querySelector(".rsshub-installed .rsshub-row")).toBeTruthy();
+      const row = container.querySelector(".rsshub-installed .rsshub-row");
+      expect(row).toBeTruthy();
+      expect(row!.querySelector(".rsshub-row-title")?.textContent).toBe("UP 主投稿");
+      expect(row!.querySelector(".rsshub-row-path")?.textContent).toContain("/bilibili/user/video/:id");
+      expect(row!.querySelector(".rsshub-ns")?.textContent).toBe("哔哩哔哩");
     });
-
-    const row = container.querySelector(".rsshub-installed .rsshub-row")!;
-    expect(row.querySelector(".rsshub-row-title")?.textContent).toBe("UP 主投稿");
-    expect(row.querySelector(".rsshub-row-path")?.textContent).toContain("/bilibili/user/video/:id");
-    expect(row.querySelector(".rsshub-ns")?.textContent).toBe("哔哩哔哩");
   });
 });

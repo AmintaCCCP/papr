@@ -117,10 +117,11 @@ const rowId = (container: HTMLElement, index: number) =>
 
 let resolvePrevPage: ((page: ArticleSummary[]) => void) | null = null;
 
-const renderList = () => {
-  const qc = new QueryClient({
+const renderList = (
+  qc = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-  });
+  }),
+) => {
   return render(
     <QueryClientProvider client={qc}>
       <ArticleList onToast={() => {}} />
@@ -324,5 +325,121 @@ describe("ArticleList (upward pagination scroll compensation)", () => {
     );
     expect(staleAdded).not.toBe(added);
     expect(viewportRow * ROW + staleAdded * ROW).not.toBe(expected);
+  });
+});
+
+describe("ArticleList (live-filtered unread pagination and pending refresh)", () => {
+  it("loads all remaining unread rows at the bottom even after earlier rows were marked read", async () => {
+    const folder = { kind: "folder" as const, value: 7 };
+    const total = 91; // 60 initial + 31 remaining unread
+    const allUnread = Array.from({ length: total }, (_, i) => makeArticle(i + 1));
+    const readIds = new Set<number>();
+
+    h.listArticles.mockImplementation(
+      (_q, unread, _s, _o, limit: number, offset: number) => {
+        const pool = unread ? allUnread.filter((a) => !readIds.has(a.id)) : allUnread;
+        return Promise.resolve(pool.slice(offset, offset + limit));
+      },
+    );
+
+    useUi.setState({
+      query: folder,
+      unreadOnly: true,
+      sortOldest: false,
+      listAnchor: 0,
+      selectedArticleId: null,
+      importanceOrder: null,
+      viewMode: "list",
+      density: "cozy",
+      pendingListRefresh: false,
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { container } = renderList(qc);
+    const el = container.querySelector(".list-scroll") as HTMLDivElement;
+
+    await waitFor(() => {
+      expect(h.listArticles).toHaveBeenCalledWith(
+        folder,
+        true,
+        null,
+        false,
+        PAGE,
+        0,
+        "all",
+      );
+      expect(rowId(container, 0)).toBe("option-article-1");
+    });
+
+    // Simulate reading all 60 cached rows while browsing this folder:
+    // backend now only has 31 unread rows (starting at SQL offset 0).
+    for (let id = 1; id <= PAGE; id++) readIds.add(id);
+    act(() => {
+      qc.setQueriesData({ queryKey: ["articles"] }, (old: any) => {
+        if (!old?.pages) return old;
+        return {
+          ...old,
+          pages: old.pages.map((page: ArticleSummary[]) =>
+            page.map((a) => ({ ...a, isRead: true })),
+          ),
+        };
+      });
+    });
+
+    // Scroll near the bottom of the 60 loaded rows; next offset must be 0,
+    // fetching the remaining 31 unread rows instead of skipping them at offset 60.
+    scrollEl(el, 55 * ROW);
+
+    await waitFor(() => {
+      expect(h.listArticles).toHaveBeenCalledTimes(2);
+      expect(h.listArticles.mock.calls[1][5]).toBe(0);
+    });
+
+    await waitFor(() => {
+      const listbox = container.querySelector('[role="listbox"]') as HTMLElement;
+      expect(listbox.style.height).toBe(`${total * ROW}px`);
+    });
+  });
+
+  it("shows an in-place refresh banner when pendingListRefresh arrives while parked and refetches on click", async () => {
+    const folder = { kind: "folder" as const, value: 8 };
+    h.listArticles.mockImplementation(() => Promise.resolve(pageFor(0).slice(0, 10)));
+    useUi.setState({
+      query: folder,
+      unreadOnly: true,
+      sortOldest: false,
+      listAnchor: 0,
+      selectedArticleId: null,
+      importanceOrder: null,
+      viewMode: "list",
+      density: "cozy",
+      pendingListRefresh: false,
+    });
+
+    const { container } = renderList();
+    await waitFor(() => {
+      expect(container.querySelector('[role="listbox"]')).toBeTruthy();
+    });
+
+    act(() => {
+      useUi.getState().markListRefreshPending();
+    });
+
+    const refreshBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(".list-refresh-bar-action");
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    const callsBefore = h.listArticles.mock.calls.length;
+
+    await act(async () => {
+      refreshBtn.click();
+    });
+
+    await waitFor(() => {
+      expect(useUi.getState().pendingListRefresh).toBe(false);
+      expect(container.querySelector(".list-refresh-bar")).toBeNull();
+      expect(h.listArticles.mock.calls.length).toBeGreaterThan(callsBefore);
+    });
   });
 });

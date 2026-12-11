@@ -15,6 +15,7 @@ import {
   countNewRows,
   currentListKey,
   dedupeById,
+  nextBrowseOffset,
   scrollCompensation,
 } from "../lib/currentList";
 import { relTime } from "../lib/feedMeta";
@@ -104,6 +105,7 @@ export default function ArticleList({ onToast }: Props) {
   // jumped to from inside a merged digest — the list must not touch its
   // filters or scroll (see the locate effect below).
   const readerBackStackLen = useUi((s) => s.readerBackStack.length);
+  const pendingListRefresh = useUi((s) => s.pendingListRefresh);
   const dedup = useDedupJob();
   const dedupRunning = dedup.phase === "scanning" || dedup.phase === "merging";
 
@@ -162,8 +164,16 @@ export default function ArticleList({ onToast }: Props) {
         pageParam as number,
         triageFilter,
       ),
-    getNextPageParam: (last, _all, lastParam) =>
-      last.length < PAGE ? undefined : (lastParam as number) + PAGE,
+    getNextPageParam: (last, allPages, lastParam, allPageParams) =>
+      nextBrowseOffset(
+        last,
+        allPages,
+        lastParam as number,
+        (allPageParams[0] as number | undefined) ?? listAnchor,
+        PAGE,
+        query,
+        unreadOnly,
+      ),
     getPreviousPageParam: (_first, _all, firstParam) =>
       (firstParam as number) > 0 ? Math.max(0, (firstParam as number) - PAGE) : undefined,
   });
@@ -419,22 +429,30 @@ export default function ArticleList({ onToast }: Props) {
     estimateSize: () => rowEstimate,
     overscan: 8,
   });
+  const vItems = virt.getVirtualItems();
+  const lastVirtualIndex = vItems.at(-1)?.index ?? -1;
 
   // Load the next page as the end approaches. Keyed on the last visible index
   // (a primitive) rather than `getVirtualItems()` — which returns a fresh
   // array every render and would re-run this effect unconditionally.
   useEffect(() => {
-    const last = virt.getVirtualItems().at(-1);
     if (
-      last &&
-      last.index >= items.length - 6 &&
+      lastVirtualIndex >= 0 &&
+      lastVirtualIndex >= items.length - 6 &&
       browse.hasNextPage &&
-      !browse.isFetchingNextPage
+      !browse.isFetchingNextPage &&
+      !browse.isFetchNextPageError
     ) {
       browse.fetchNextPage();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [virt.range?.endIndex, items.length, browse.hasNextPage, browse.isFetchingNextPage]);
+  }, [
+    lastVirtualIndex,
+    items.length,
+    browse.hasNextPage,
+    browse.isFetchingNextPage,
+    browse.isFetchNextPageError,
+  ]);
 
   // Load the previous (newer) page as the top approaches — only ever non-empty
   // when the list is anchored mid-feed (an article opened from search), so a
@@ -833,8 +851,6 @@ export default function ArticleList({ onToast }: Props) {
       : []),
   ];
 
-  const vItems = virt.getVirtualItems();
-
   // List translation only covers the article currently open in the reader.
   // Enqueuing every visible row on each scroll fired one request per row at the
   // translation engine — rate-limited engines such as Google answer 429 long
@@ -1013,28 +1029,52 @@ export default function ArticleList({ onToast }: Props) {
                 ))}
               </select>
             )}
-          <button
-            type="button"
-            className={`list-toggle-btn${listTranslateMode === "auto" ? " on" : ""}`}
-            aria-pressed={listTranslateMode === "auto"}
-            disabled={
-              savingTranslateMode ||
-              (!listTranslateModeSetting.isFetched && !listTranslateModeSetting.isError)
-            }
-            title={t(
-              listTranslateMode === "auto"
-                ? "articleList.translateToggleOn"
-                : "articleList.translateToggleOff",
-            )}
-            onClick={() =>
-              setListTranslateMode(listTranslateMode === "auto" ? "off" : "auto")
-            }
-          >
-            <span className="list-toggle-pill" aria-hidden="true">
-              <span className="list-toggle-thumb" />
-            </span>
-            <span>{t("articleList.translateAutoShort")}</span>
-          </button>
+          {listTranslateModeSetting.isError && listTranslateModeSetting.data === undefined ? (
+            <div
+              className="list-translate-error-actions"
+              role="group"
+              aria-label={t("articleList.translateMode")}
+            >
+              <button
+                type="button"
+                className="list-action-btn"
+                disabled={savingTranslateMode}
+                title={t("articleList.translateOff")}
+                onClick={() => setListTranslateMode("off")}
+              >
+                {t("articleList.translateOffShort")}
+              </button>
+              <button
+                type="button"
+                className="list-action-btn"
+                disabled={savingTranslateMode}
+                title={t("articleList.translateAuto")}
+                onClick={() => setListTranslateMode("auto")}
+              >
+                {t("articleList.translateAutoShort")}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className={`list-toggle-btn${listTranslateMode === "auto" ? " on" : ""}`}
+              aria-pressed={listTranslateMode === "auto"}
+              disabled={savingTranslateMode || !listTranslateModeSetting.isFetched}
+              title={t(
+                listTranslateMode === "auto"
+                  ? "articleList.translateToggleOn"
+                  : "articleList.translateToggleOff",
+              )}
+              onClick={() =>
+                setListTranslateMode(listTranslateMode === "auto" ? "off" : "auto")
+              }
+            >
+              <span className="list-toggle-pill" aria-hidden="true">
+                <span className="list-toggle-thumb" />
+              </span>
+              <span>{t("articleList.translateAutoShort")}</span>
+            </button>
+          )}
           {canDedup && (
             <button
               type="button"
@@ -1153,6 +1193,27 @@ export default function ArticleList({ onToast }: Props) {
               onClick={() => setTriageNotice(null)}
             >
               ×
+            </button>
+          </div>
+        )}
+
+        {pendingListRefresh && !timelineMode && !topicDetailMode && (
+          <div className="list-refresh-bar" role="status">
+            <span className="list-refresh-bar-text">
+              {t("articleList.pendingRefreshBanner")}
+            </span>
+            <button
+              type="button"
+              className="list-refresh-bar-action"
+              onClick={() => {
+                useUi.getState().consumePendingListRefresh();
+                if (listAnchor !== 0) useUi.getState().setListAnchor(0);
+                void qc.invalidateQueries({ queryKey: ["articles"] });
+                void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+                virt.scrollToOffset(0);
+              }}
+            >
+              {t("articleList.pendingRefreshAction")}
             </button>
           </div>
         )}
@@ -1508,6 +1569,19 @@ export default function ArticleList({ onToast }: Props) {
                 </div>
               );
             })}
+          </div>
+        )}
+        {browse.isFetchNextPageError && (
+          <div className="list-load-more-retry">
+            <button
+              type="button"
+              className="empty-retry"
+              onClick={() => browse.fetchNextPage()}
+              disabled={browse.isFetchingNextPage}
+            >
+              <Icon name="refresh" size={12} />
+              {t("common.retry")}
+            </button>
           </div>
         )}
         <div style={{ height: 60 }} />

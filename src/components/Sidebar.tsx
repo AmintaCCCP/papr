@@ -114,8 +114,21 @@ export default function Sidebar({
   const qc = useQueryClient();
   const actions = useArticleActions();
   const query = useUi((s) => s.query);
-  const select = useUi((s) => s.select);
+  const selectStore = useUi((s) => s.select);
   const briefingOpen = useUi((s) => s.briefingOpen);
+  const select = (nextQuery: ArticleQuery, label: string) => {
+    const sameView = !briefingOpen && sameQuery(nextQuery, query);
+    selectStore(nextQuery, label);
+    if (sameView) {
+      useUi.getState().consumePendingListRefresh();
+      void qc.invalidateQueries({ queryKey: ["articles"] });
+      void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+      if (nextQuery.kind === "topic") {
+        void qc.invalidateQueries({ queryKey: ["topic-articles", nextQuery.value] });
+        void qc.invalidateQueries({ queryKey: ["topic-timeline", nextQuery.value] });
+      }
+    }
+  };
   const setBriefingOpen = useUi((s) => s.setBriefingOpen);
   const aiChatOpen = useUi((s) => s.aiChatOpen);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);

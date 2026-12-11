@@ -317,13 +317,7 @@ async fn add_x_feed(
         let Some(effects) = db::article_precheck(&tx, feed_id, &article, dedup, &rules)? else {
             continue;
         };
-        let new_id = if effects.rewrites.is_empty() {
-            db::insert_article_row(&tx, feed_id, &article, effects.read, effects.starred)?
-        } else {
-            let mut rewritten = article.clone();
-            db::apply_rewrites(&mut rewritten, &effects.rewrites);
-            db::insert_article_row(&tx, feed_id, &rewritten, effects.read, effects.starred)?
-        };
+        let new_id = db::insert_article_with_effects(&tx, feed_id, &article, &effects)?;
         landed.extend(new_id);
     }
     parser_state.save(&tx);
@@ -1293,22 +1287,11 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
         let mut landed = Vec::new();
         for article in &parsed.articles {
             if let Some(effects) = db::article_precheck(&tx, id, article, dedup, &rules)? {
-                // Rewrites land on a clone; the borrow checker is happier with
-                // an owned option than with a conditional temporary.
-                let mut rewritten;
-                let stored: &db::NewArticle = if effects.rewrites.is_empty() {
-                    article
-                } else {
-                    rewritten = article.clone();
-                    db::apply_rewrites(&mut rewritten, &effects.rewrites);
-                    &rewritten
-                };
-                landed.extend(db::insert_article_row(
+                landed.extend(db::insert_article_with_effects(
                     &tx,
                     id,
-                    stored,
-                    effects.read,
-                    effects.starred,
+                    article,
+                    &effects,
                 )?);
             }
         }

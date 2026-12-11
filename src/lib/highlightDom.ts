@@ -208,6 +208,19 @@ function preferLegacy(
   return false;
 }
 
+function resolveHighlightRange(
+  spans: TextSpan[],
+  text: string,
+  anchor: HighlightAnchor,
+): { start: number; end: number } | null {
+  const currentMatch = findAnchorScored(text, anchor);
+  const legacyResult = findLegacyRewrittenRange(spans, anchor);
+  if (legacyResult && preferLegacy(currentMatch, legacyResult.scored)) {
+    return { start: legacyResult.start, end: legacyResult.end };
+  }
+  return currentMatch ? { start: currentMatch.start, end: currentMatch.end } : null;
+}
+
 /** Fallback anchor resolver for legacy highlights created before `t.co` anchor
  *  labels were rewritten in `Reader.tsx` (`data-orig-text`). Reconstructs the
  *  pre-rewrite plain text, locates the legacy anchor, and maps its bounds back
@@ -306,15 +319,9 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
   // leave the later one with no unmarked text and silently orphan it, so group
   // them and wrap each group once with every id recorded on the mark.
   const rangeKeys = new Map<number, string | null>();
+  const { spans: initialSpans, text: initialText } = collectTextSpans(root);
   for (const hl of highlights) {
-    const { spans, text } = collectTextSpans(root);
-    const anchor = anchorOf(hl);
-    const currentMatch = findAnchorScored(text, anchor);
-    const legacyResult = findLegacyRewrittenRange(spans, anchor);
-    const range =
-      legacyResult && preferLegacy(currentMatch, legacyResult.scored)
-        ? legacyResult
-        : currentMatch;
+    const range = resolveHighlightRange(initialSpans, initialText, anchorOf(hl));
     initialLen.set(hl.id, range ? range.end - range.start : Number.POSITIVE_INFINITY);
     rangeKeys.set(hl.id, range ? `${range.start}:${range.end}` : null);
   }
@@ -339,26 +346,51 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
     return Math.min(...gx.map((h) => h.textOffset)) - Math.min(...gy.map((h) => h.textOffset));
   });
 
+  const wrapResolvedGroup = (group: Highlight[]): void => {
+    const { spans, text } = collectTextSpans(root);
+    const resolvedByRange = new Map<
+      string,
+      { start: number; end: number; members: Highlight[] }
+    >();
+    // Re-resolve every member rather than dropping the whole group when
+    // `group[0]` fails (e.g. a sibling mark claimed part of an expanded URL
+    // while a legacy `t.co` member in the same group still re-anchors).
+    for (const hl of group) {
+      const range = resolveHighlightRange(spans, text, anchorOf(hl));
+      if (!range) {
+        orphaned.push(hl.id);
+        continue;
+      }
+      const rKey = `${range.start}:${range.end}`;
+      const bucket = resolvedByRange.get(rKey);
+      if (bucket) bucket.members.push(hl);
+      else resolvedByRange.set(rKey, { start: range.start, end: range.end, members: [hl] });
+    }
+    if (resolvedByRange.size === 0) return;
+    if (resolvedByRange.size === 1) {
+      const [only] = resolvedByRange.values();
+      wrapRange(spans, only.start, only.end, only.members);
+      return;
+    }
+    const orderedBuckets = [...resolvedByRange.values()].sort((a, b) => {
+      const da = a.end - a.start;
+      const db = b.end - b.start;
+      if (da !== db) return da - db;
+      return (
+        Math.min(...a.members.map((h) => h.textOffset)) -
+        Math.min(...b.members.map((h) => h.textOffset))
+      );
+    });
+    for (const bucket of orderedBuckets) {
+      // Recurse per bucket so each wrap always uses freshly collected spans.
+      wrapResolvedGroup(bucket.members);
+    }
+  };
+
   const orphaned: number[] = unresolved.map((hl) => hl.id);
   // Each wrap mutates the DOM, so re-collect spans per group.
   for (const key of orderedKeys) {
-    const group = groups.get(key)!;
-    const rep = group[0];
-    const { spans, text } = collectTextSpans(root);
-    const anchor = anchorOf(rep);
-    const currentMatch = findAnchorScored(text, anchor);
-    const legacyResult = findLegacyRewrittenRange(spans, anchor);
-    const range =
-      legacyResult && preferLegacy(currentMatch, legacyResult.scored)
-        ? { start: legacyResult.start, end: legacyResult.end }
-        : currentMatch
-          ? { start: currentMatch.start, end: currentMatch.end }
-          : null;
-    if (!range) {
-      orphaned.push(...group.map((hl) => hl.id));
-      continue;
-    }
-    wrapRange(spans, range.start, range.end, group);
+    wrapResolvedGroup(groups.get(key)!);
   }
   return orphaned;
 }

@@ -175,7 +175,9 @@
     "markAllRead": "Mark all as read (⇧A)",
     "markRead": "Mark as read",
     "emptyState": "No articles here — enjoy the calm",
-    "loadError": "Couldn't load articles"
+    "loadError": "Couldn't load articles",
+    "pendingRefreshBanner": "New articles available",
+    "pendingRefreshAction": "Refresh"
   },
   "commandPalette": {
     "actionMarkAllRead": "Mark all in current list as read",
