@@ -588,6 +588,10 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 ON topic_milestones(article_id);
             "#,
         ),
+        // v31: preserve pre-rewrite plain body text when a `rewrite` rule mutates
+        // `body_text`, so parser downgrade refreshes re-evaluate content-based rules
+        // against the original source text instead of the already-rewritten body.
+        M::up("ALTER TABLE articles ADD COLUMN raw_body_text TEXT;"),
     ])
 });
 
@@ -1482,7 +1486,7 @@ pub enum ParserRefreshOutcome {
 
 pub fn refresh_parser_article(conn: &Connection, feed_id: i64, a: &NewArticle) -> AppResult<bool> {
     Ok(matches!(
-        refresh_parser_article_with_status(conn, feed_id, a)?,
+        refresh_parser_article_with_status(conn, feed_id, a, &[])?,
         ParserRefreshOutcome::Updated
     ))
 }
@@ -1491,7 +1495,26 @@ pub fn refresh_parser_article_with_status(
     conn: &Connection,
     feed_id: i64,
     a: &NewArticle,
+    rules: &[Rule],
 ) -> AppResult<ParserRefreshOutcome> {
+    // Re-apply the same literal rewrites the insert path applied. Without this
+    // a refresh that re-renders an existing tweet (e.g. a degraded timeline
+    // stub after a failed detail fetch) would write the raw title back and
+    // silently undo a `rewrite` rule. Keep the un-rewritten input: the
+    // downgrade guard below must match rules against the original title, not
+    // against a title this function already rewrote, or a non-idempotent rule
+    // (`Jack` -> `Jack Dorsey`) would run twice.
+    let incoming = a;
+    let rewrites = matching_rewrites(feed_id, a, rules);
+    let rewritten;
+    let a: &NewArticle = if rewrites.is_empty() {
+        a
+    } else {
+        let mut copy = a.clone();
+        apply_rewrites(&mut copy, &rewrites);
+        rewritten = copy;
+        &rewritten
+    };
     /// The stored renderer-owned columns of one parser article row.
     type StoredRow = (
         i64,
@@ -1501,10 +1524,11 @@ pub fn refresh_parser_article_with_status(
         Option<String>,
         String,
         Option<String>,
+        Option<String>,
     );
     let existing: Option<StoredRow> = conn
         .query_row(
-            "SELECT id, content_html, extracted_html, body_text, url, title, summary
+            "SELECT id, content_html, extracted_html, body_text, url, title, summary, raw_body_text
              FROM articles WHERE feed_id = ?1 AND guid = ?2",
             params![feed_id, a.guid],
             |r| {
@@ -1516,6 +1540,7 @@ pub fn refresh_parser_article_with_status(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             },
         )
@@ -1528,6 +1553,7 @@ pub fn refresh_parser_article_with_status(
         stored_url,
         stored_title,
         stored_summary,
+        stored_raw_body_text,
     )) = existing
     else {
         return Ok(ParserRefreshOutcome::NotFound);
@@ -1556,12 +1582,72 @@ pub fn refresh_parser_article_with_status(
             .as_deref()
             .is_some_and(|h| h.contains(r#"class="x-article-body""#))
     {
-        return Ok(ParserRefreshOutcome::Unchanged);
+        // The incoming card is a timeline stub whose body is only the article
+        // title, so `matching_rewrites` above (evaluated against it) can miss
+        // `content contains …` rules that matched the full article. Re-evaluate
+        // against the stored full body before choosing the title; otherwise a
+        // refresh would write the raw handle title back over a rewritten one.
+        let stored_body = extracted_html
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+            .map(crate::sanitize::html_to_text)
+            .filter(|t| !t.trim().is_empty());
+        // The title stays the incoming one so title-based conditions see the
+        // raw handle/display name they were written against; the body fields
+        // come from the stored row (preferring pre-rewrite `raw_body_text`
+        // when a `rewrite` rule altered `body_text`) so full-text conditions
+        // still match.
+        let mut stored_source = incoming.clone();
+        stored_source.summary = stored_summary.clone();
+        stored_source.content_html = content_html.clone();
+        stored_source.body_text = stored_raw_body_text
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| (!body_text.is_empty()).then(|| body_text.clone()))
+            .or_else(|| stored_body.clone())
+            .unwrap_or_default();
+        let stored_rewrites = matching_rewrites(feed_id, &stored_source, rules);
+        // With no rule matching the stored article, the incoming display name
+        // is the desired title (the handle -> display-name migration).
+        // Otherwise the rewrite result wins: it reproduces an already-rewritten
+        // stored title, and rewrites a stored raw title that now needs it.
+        let target_title = if stored_rewrites.is_empty() {
+            a.title.clone()
+        } else {
+            let mut rewritten_stored = stored_source;
+            apply_rewrites(&mut rewritten_stored, &stored_rewrites);
+            rewritten_stored.title
+        };
+        if stored_title == target_title {
+            return Ok(ParserRefreshOutcome::Unchanged);
+        }
+        // Preserve the stored enriched body while still migrating the article
+        // title (e.g. handle -> author display name) when the incoming card
+        // is a timeline stub skipped by the enrichment cache.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE articles SET title = ?2, translated_title = NULL WHERE id = ?1",
+            params![id, target_title],
+        )?;
+        let effective_fts_body = stored_body.as_deref().unwrap_or(&body_text);
+        sync_article_fts(&tx, id, &target_title, effective_fts_body)?;
+        tx.commit()?;
+        let _ = crate::topics::match_single_article_all_topics(conn, id);
+        let _ = crate::triage::recompute_article_triage_score(conn, id);
+        return Ok(ParserRefreshOutcome::Updated);
     }
     let effective_body = if a.body_text.is_empty() {
         body_text.clone()
     } else {
         a.body_text.clone()
+    };
+    let effective_raw_body: Option<String> = if incoming.body_text.is_empty() {
+        stored_raw_body_text.clone()
+    } else if a.body_text != incoming.body_text {
+        Some(incoming.body_text.clone())
+    } else {
+        None
     };
     let rendered_differs = content_html.as_deref() != a.content_html.as_deref()
         || body_text != effective_body
@@ -1576,7 +1662,8 @@ pub fn refresh_parser_article_with_status(
     // backfill must land even when the body is byte-identical (an anonymous
     // card row whose detail upgrade re-renders to the same markup).
     let url_backfill = a.url.is_some() && stored_url.as_deref() != a.url.as_deref();
-    if !rendered_differs && !stale_extraction && !url_backfill {
+    let raw_body_backfill = stored_raw_body_text != effective_raw_body;
+    if !rendered_differs && !stale_extraction && !url_backfill && !raw_body_backfill {
         return Ok(ParserRefreshOutcome::Unchanged);
     }
     // When the body itself changed — including when clearing `extracted_html`
@@ -1611,7 +1698,8 @@ pub fn refresh_parser_article_with_status(
                 translated_html = CASE WHEN ?9 THEN NULL ELSE translated_html END,
                 translated_lang = CASE WHEN ?9 THEN NULL ELSE translated_lang END,
                 translated_title = CASE WHEN ?10 THEN NULL ELSE translated_title END,
-                ai_summary = CASE WHEN ?9 THEN NULL ELSE ai_summary END
+                ai_summary = CASE WHEN ?9 THEN NULL ELSE ai_summary END,
+                raw_body_text = ?11
           WHERE id = ?1",
         params![
             id,
@@ -1623,7 +1711,8 @@ pub fn refresh_parser_article_with_status(
             a.published_at,
             a.url,
             body_changed,
-            title_changed
+            title_changed,
+            effective_raw_body
         ],
     )?;
     // Enclosures must follow the markup: the xiaohongshu pending-retry path
@@ -2114,13 +2203,7 @@ pub fn upsert_article(
     // together — a partial insert leaves an unsearchable or enclosure-less
     // article. Wrap them in a transaction so a mid-loop failure rolls back.
     let tx = conn.unchecked_transaction()?;
-    let new_id = if effects.rewrites.is_empty() {
-        insert_article_row(&tx, feed_id, a, effects.read, effects.starred)?
-    } else {
-        let mut rewritten = a.clone();
-        apply_rewrites(&mut rewritten, &effects.rewrites);
-        insert_article_row(&tx, feed_id, &rewritten, effects.read, effects.starred)?
-    };
+    let new_id = insert_article_with_effects(&tx, feed_id, a, &effects)?;
     tx.commit()?;
     if let Some(article_id) = new_id {
         // Zero-LLM topic attribution at ingest: a new article has no AI tags
@@ -2141,6 +2224,7 @@ pub fn upsert_article(
 /// sensitive on purpose: it matches SQLite's `REPLACE()` used by the
 /// existing-article backfill, so a rewrite means the same thing in both paths.
 pub fn apply_rewrites(a: &mut NewArticle, rewrites: &[RuleRewrite]) {
+
     for rw in rewrites {
         if rw.from.is_empty() {
             // Rejected at save time; a hand-edited empty `from` must not
@@ -2158,6 +2242,20 @@ pub fn apply_rewrites(a: &mut NewArticle, rewrites: &[RuleRewrite]) {
         a.content_html = a.content_html.take().map(|s| s.replace(&rw.from, &rw.to));
         a.body_text = a.body_text.replace(&rw.from, &rw.to);
     }
+}
+
+/// The literal replacements from every matching `rewrite` rule, without the
+/// insert-only `skip` / `read` / `star` effects. Refresh paths re-render rows
+/// that already landed, so they need the rewrites but must not re-evaluate
+/// whether the article should exist.
+pub fn matching_rewrites(feed_id: i64, a: &NewArticle, rules: &[Rule]) -> Vec<RuleRewrite> {
+    let mut rewrites = Vec::new();
+    for rule in rules {
+        if rule.action == "rewrite" && rule_matches(rule, feed_id, a) {
+            rewrites.extend(rule.rewrites.iter().cloned());
+        }
+    }
+    rewrites
 }
 
 /// The decision half of [`upsert_article`]: dedup, retention tombstones and
@@ -2232,11 +2330,54 @@ pub fn insert_article_row(
     start_read: bool,
     start_starred: bool,
 ) -> AppResult<Option<i64>> {
+    insert_article_row_with_raw_body(tx, feed_id, a, None, start_read, start_starred)
+}
+
+/// Apply [`RuleEffects`] (rewrites + initial read/starred flags) and insert the
+/// article row inside an existing transaction, preserving `raw_body_text`
+/// whenever rewrites mutate `body_text`.
+pub fn insert_article_with_effects(
+    tx: &Connection,
+    feed_id: i64,
+    a: &NewArticle,
+    effects: &RuleEffects,
+) -> AppResult<Option<i64>> {
+    if effects.rewrites.is_empty() {
+        return insert_article_row_with_raw_body(
+            tx,
+            feed_id,
+            a,
+            None,
+            effects.read,
+            effects.starred,
+        );
+    }
+    let mut rewritten = a.clone();
+    apply_rewrites(&mut rewritten, &effects.rewrites);
+    let raw_body = (rewritten.body_text != a.body_text).then_some(a.body_text.as_str());
+    insert_article_row_with_raw_body(
+        tx,
+        feed_id,
+        &rewritten,
+        raw_body,
+        effects.read,
+        effects.starred,
+    )
+}
+
+fn insert_article_row_with_raw_body(
+    tx: &Connection,
+    feed_id: i64,
+    a: &NewArticle,
+    raw_body_text: Option<&str>,
+    start_read: bool,
+    start_starred: bool,
+) -> AppResult<Option<i64>> {
     let n = tx.execute(
         "INSERT INTO articles
             (feed_id, guid, url, title, author, summary, content_html, body_text,
-             image_url, published_at, is_read, is_starred)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             image_url, published_at, is_read, is_starred, raw_body_text)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
          ON CONFLICT(feed_id, guid) DO NOTHING",
         params![
             feed_id,
@@ -2250,7 +2391,8 @@ pub fn insert_article_row(
             a.image_url,
             a.published_at,
             start_read,
-            start_starred
+            start_starred,
+            raw_body_text
         ],
     )?;
     if n == 0 {
@@ -3973,6 +4115,17 @@ pub fn apply_rule_to_existing(
                          JOIN articles a ON a.id = h.id
                          WHERE {needle_hit}"
                     ),
+                    params![rw.from],
+                )?;
+                // Snapshot the pre-rewrite `body_text` once before mutating it so
+                // future parser downgrade refreshes still evaluate content-based
+                // rules against the un-rewritten source text.
+                tx.execute(
+                    "UPDATE articles
+                        SET raw_body_text = body_text
+                      WHERE id IN (SELECT id FROM rule_hits)
+                        AND raw_body_text IS NULL
+                        AND INSTR(body_text, ?1) > 0",
                     params![rw.from],
                 )?;
                 // Literal replacement on the same four text fields
@@ -7471,9 +7624,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v30 (PR-04 topics); v29's own tables are
+        // `to_latest` now includes v31 (`raw_body_text`); v29's own tables are
         // asserted below.
-        assert_eq!(version, 30);
+        assert_eq!(version, 31);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -7503,7 +7656,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 30);
+        assert_eq!(version, 31);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -7582,6 +7735,22 @@ mod tests {
             .unwrap();
         assert_eq!((matches, milestones), (0, 0));
         assert_eq!((read, starred), (0, 1));
+    }
+
+    #[test]
+    fn migration_v31_applies_cleanly_from_v30() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 30).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 31);
+        let has_col: bool = conn
+            .prepare("SELECT raw_body_text FROM articles LIMIT 0")
+            .is_ok();
+        assert!(has_col, "v31 adds raw_body_text column to articles");
     }
 
     /// Insert one article and its AI tags; returns the article id.
@@ -7859,7 +8028,7 @@ mod tests {
 
     #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] {
+        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -7870,7 +8039,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(30)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(31)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -7882,27 +8051,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 31 {
+            if version == 32 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 31).unwrap();
+                conn.pragma_update(None, "user_version", 32).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 31 {
+            if version == 32 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    31
+                    32
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    30
+                    31
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -8490,6 +8659,441 @@ mod tests {
             )
             .unwrap();
         assert!(stored.contains("新正文"));
+    }
+
+    #[test]
+    fn refresh_parser_article_updates_title_when_x_article_body_is_preserved() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://x.com/jack",
+            None,
+            "jack",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let full = NewArticle {
+            guid: "903".into(),
+            url: Some("https://x.com/jack/status/903".into()),
+            title: "jack".into(),
+            author: None,
+            summary: Some("标题\n\n正文".into()),
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-tweet-body"><a class="x-article-title" href="https://x.com/jack/status/903">标题</a><div class="x-article-body"><p>正文</p></div></div></div>"#.into(),
+            ),
+            body_text: "标题\n\n正文".into(),
+            image_url: None,
+            published_at: Some("2026-09-13T07:20:00+00:00".into()),
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &full, false, &[]).unwrap());
+        conn.execute(
+            "UPDATE articles SET translated_title = 'jack译', translated_html = '<p>正文译</p>', ai_summary = '摘要' WHERE feed_id = ?1 AND guid = ?2",
+            params![feed_id, full.guid],
+        )
+        .unwrap();
+
+        let stub_with_new_title = NewArticle {
+            title: "Jack Dorsey".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-tweet-body"><a href="https://x.com/jack/status/903">标题</a></div></div>"#.into(),
+            ),
+            summary: Some("标题".into()),
+            body_text: "标题".into(),
+            ..full.clone()
+        };
+        assert!(refresh_parser_article(&conn, feed_id, &stub_with_new_title).unwrap());
+
+        let (title, content, body, trans_title, trans_html, ai_summary): (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT title, content_html, body_text, translated_title, translated_html, ai_summary
+                 FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                params![feed_id, full.guid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Jack Dorsey");
+        assert!(content.contains("x-article-body"));
+        assert_eq!(body, "标题\n\n正文");
+        assert_eq!(trans_title, None);
+        assert_eq!(trans_html.as_deref(), Some("<p>正文译</p>"));
+        assert_eq!(ai_summary.as_deref(), Some("摘要"));
+
+        // Repeating the same stub refresh is now a no-op.
+        assert!(!refresh_parser_article(&conn, feed_id, &stub_with_new_title).unwrap());
+    }
+
+    #[test]
+    fn refresh_parser_article_reapplies_rewrite_rules_to_a_degraded_title() {
+        // The article landed with a rewrite rule's title; a degraded refresh
+        // (timeline stub after a failed detail fetch) must not write the raw
+        // title back.
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://x.com/jack",
+            None,
+            "jack",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let rule = Rule {
+            id: 1,
+            name: "retitle".into(),
+            enabled: true,
+            feed_id: Some(feed_id),
+            conditions: one("title", "contains", "jack"),
+            action: "rewrite".into(),
+            rewrites: vec![RuleRewrite {
+                from: "jack".into(),
+                to: "Jack R.".into(),
+            }],
+            position: 0,
+        };
+        let full = NewArticle {
+            guid: "950".into(),
+            url: Some("https://x.com/jack/status/950".into()),
+            title: "jack".into(),
+            author: None,
+            summary: None,
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-article-body"><p>正文</p></div></div>"#.into(),
+            ),
+            body_text: "正文".into(),
+            image_url: None,
+            published_at: Some("2026-09-13T07:20:00+00:00".into()),
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &full, false, &[rule.clone()]).unwrap());
+        assert_eq!(get_article(&conn, 1).unwrap().title, "Jack R.");
+
+        let stub = NewArticle {
+            title: "jack".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><a href="https://x.com/jack/status/950">jack</a></div>"#.into(),
+            ),
+            ..full.clone()
+        };
+        refresh_parser_article_with_status(&conn, feed_id, &stub, &[rule]).unwrap();
+        assert_eq!(
+            get_article(&conn, 1).unwrap().title,
+            "Jack R.",
+            "the refresh must not revert the rewrite rule"
+        );
+    }
+
+    #[test]
+    fn refresh_parser_article_preserves_self_destructive_content_rule_on_downgrade() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://x.com/jack",
+            None,
+            "jack",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let rule = Rule {
+            id: 1,
+            name: "redact-and-retitle".into(),
+            enabled: true,
+            feed_id: Some(feed_id),
+            conditions: one("content", "contains", "[REDACTED]"),
+            action: "rewrite".into(),
+            rewrites: vec![
+                RuleRewrite {
+                    from: "[REDACTED]".into(),
+                    to: "redacted".into(),
+                },
+                RuleRewrite {
+                    from: "jack".into(),
+                    to: "Jack R.".into(),
+                },
+            ],
+            position: 0,
+        };
+        let full = NewArticle {
+            guid: "951".into(),
+            url: Some("https://x.com/jack/status/951".into()),
+            title: "jack".into(),
+            author: None,
+            summary: None,
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-article-body"><p>[REDACTED]正文</p></div></div>"#.into(),
+            ),
+            body_text: "[REDACTED]正文".into(),
+            image_url: None,
+            published_at: Some("2026-09-13T07:20:00+00:00".into()),
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &full, false, &[rule.clone()]).unwrap());
+        let stored = get_article(&conn, 1).unwrap();
+        assert_eq!(stored.title, "Jack R.");
+        let stored_body_text: String = conn
+            .query_row("SELECT body_text FROM articles WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored_body_text, "redacted正文");
+
+        let stub = NewArticle {
+            title: "jack".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><a href="https://x.com/jack/status/951">jack</a></div>"#.into(),
+            ),
+            body_text: "jack".into(),
+            ..full.clone()
+        };
+        let outcome = refresh_parser_article_with_status(&conn, feed_id, &stub, &[rule]).unwrap();
+        assert_eq!(outcome, ParserRefreshOutcome::Unchanged);
+        assert_eq!(get_article(&conn, 1).unwrap().title, "Jack R.");
+    }
+
+    #[test]
+    fn refresh_parser_article_downgrade_migrates_display_name_with_and_without_self_destructive_rule() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://x.com/jack",
+            None,
+            "Jack Dorsey",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let rule = Rule {
+            id: 1,
+            name: "redact-and-shorten".into(),
+            enabled: true,
+            feed_id: Some(feed_id),
+            conditions: one("content", "contains", "[REDACTED]"),
+            action: "rewrite".into(),
+            rewrites: vec![
+                RuleRewrite {
+                    from: "[REDACTED]".into(),
+                    to: "redacted".into(),
+                },
+                RuleRewrite {
+                    from: "Jack".into(),
+                    to: "J.".into(),
+                },
+            ],
+            position: 0,
+        };
+        let full_with_rule = NewArticle {
+            guid: "952".into(),
+            url: Some("https://x.com/jack/status/952".into()),
+            title: "Jack".into(),
+            author: None,
+            summary: None,
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-article-body"><p>[REDACTED]正文</p></div></div>"#.into(),
+            ),
+            body_text: "[REDACTED]正文".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &full_with_rule, false, &[rule.clone()]).unwrap());
+        assert_eq!(get_article(&conn, 1).unwrap().title, "J.");
+
+        // A stub whose incoming title migrated from "Jack" to "Jack Dorsey"
+        // re-applies the rule against stored raw_body_text -> "J. Dorsey".
+        let stub_migrated = NewArticle {
+            title: "Jack Dorsey".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><a href="https://x.com/jack/status/952">Jack Dorsey</a></div>"#.into(),
+            ),
+            body_text: "Jack Dorsey".into(),
+            ..full_with_rule.clone()
+        };
+        assert_eq!(
+            refresh_parser_article_with_status(&conn, feed_id, &stub_migrated, &[rule.clone()])
+                .unwrap(),
+            ParserRefreshOutcome::Updated
+        );
+        assert_eq!(get_article(&conn, 1).unwrap().title, "J. Dorsey");
+
+        // An article without matching rules still migrates its handle title.
+        let full_no_rule = NewArticle {
+            guid: "953".into(),
+            url: Some("https://x.com/jack/status/953".into()),
+            title: "@jack".into(),
+            author: None,
+            summary: None,
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-article-body"><p>普通正文</p></div></div>"#.into(),
+            ),
+            body_text: "普通正文".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &full_no_rule, false, &[rule.clone()]).unwrap());
+        let stub_no_rule = NewArticle {
+            title: "Jack Dorsey".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><a href="https://x.com/jack/status/953">Jack Dorsey</a></div>"#.into(),
+            ),
+            body_text: "Jack Dorsey".into(),
+            ..full_no_rule
+        };
+        assert_eq!(
+            refresh_parser_article_with_status(&conn, feed_id, &stub_no_rule, &[rule]).unwrap(),
+            ParserRefreshOutcome::Updated
+        );
+        assert_eq!(get_article(&conn, 2).unwrap().title, "Jack Dorsey");
+    }
+
+    #[test]
+    fn apply_rule_to_existing_preserves_raw_body_text_for_downgrade_refresh() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://x.com/jack",
+            None,
+            "jack",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let full = NewArticle {
+            guid: "954".into(),
+            url: Some("https://x.com/jack/status/954".into()),
+            title: "jack".into(),
+            author: None,
+            summary: None,
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-article-body"><p>[REDACTED]正文</p></div></div>"#.into(),
+            ),
+            body_text: "[REDACTED]正文".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &full, false, &[]).unwrap());
+        let conditions = one("content", "contains", "[REDACTED]");
+        let rewrites = vec![
+            RuleRewrite {
+                from: "[REDACTED]".into(),
+                to: "redacted".into(),
+            },
+            RuleRewrite {
+                from: "jack".into(),
+                to: "Jack R.".into(),
+            },
+        ];
+        let changed = apply_rule_to_existing(&conn, Some(feed_id), &conditions, "rewrite", &rewrites).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(get_article(&conn, 1).unwrap().title, "Jack R.");
+
+        let rule = Rule {
+            id: 1,
+            name: "redact-and-retitle".into(),
+            enabled: true,
+            feed_id: Some(feed_id),
+            conditions,
+            action: "rewrite".into(),
+            rewrites,
+            position: 0,
+        };
+        let stub = NewArticle {
+            title: "jack".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><a href="https://x.com/jack/status/954">jack</a></div>"#.into(),
+            ),
+            body_text: "jack".into(),
+            ..full
+        };
+        assert_eq!(
+            refresh_parser_article_with_status(&conn, feed_id, &stub, &[rule]).unwrap(),
+            ParserRefreshOutcome::Unchanged
+        );
+        assert_eq!(get_article(&conn, 1).unwrap().title, "Jack R.");
+    }
+
+    #[test]
+    fn refresh_parser_article_downgrade_guard_preserves_extracted_html_fts_on_title_migration() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://x.com/jack",
+            None,
+            "Jack Dorsey",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let full = NewArticle {
+            guid: "904".into(),
+            url: Some("https://x.com/jack/status/904".into()),
+            title: "@jack".into(),
+            author: None,
+            summary: Some("正文".into()),
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-tweet-body"><a class="x-article-title" href="https://x.com/jack/status/904">标题</a><div class="x-article-body"><p>原始正文</p></div></div></div>"#.into(),
+            ),
+            body_text: "标题\n\n原始正文".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &full, false, &[]).unwrap());
+        let id: i64 = conn
+            .query_row(
+                "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                params![feed_id, full.guid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        set_extracted_html(&conn, id, "<p>ExtractedOnlyKeyword42</p>", None).unwrap();
+
+        let stub_with_new_title = NewArticle {
+            title: "Jack Dorsey".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-tweet-body"><a class="x-article-title" href="https://x.com/jack/status/904">标题</a></div></div>"#.into(),
+            ),
+            body_text: "标题".into(),
+            summary: Some("标题".into()),
+            ..full.clone()
+        };
+        assert_eq!(
+            refresh_parser_article_with_status(&conn, feed_id, &stub_with_new_title, &[]).unwrap(),
+            ParserRefreshOutcome::Updated
+        );
+
+        let (title, extracted): (String, Option<String>) = conn
+            .query_row(
+                "SELECT title, extracted_html FROM articles WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Jack Dorsey");
+        assert_eq!(extracted.as_deref(), Some("<p>ExtractedOnlyKeyword42</p>"));
+
+        let keyword_hits = search_articles_for_rag(&conn, "ExtractedOnlyKeyword42", 10).unwrap();
+        assert_eq!(keyword_hits.len(), 1);
+        assert_eq!(keyword_hits[0].0, id);
+        assert_eq!(keyword_hits[0].1, "Jack Dorsey");
+
+        let title_hits = search_articles_for_rag(&conn, "Jack", 10).unwrap();
+        assert_eq!(title_hits.len(), 1);
+        assert_eq!(title_hits[0].0, id);
     }
 
     #[test]

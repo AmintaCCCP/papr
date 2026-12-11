@@ -649,6 +649,87 @@ button { font-family: inherit; }
   display: block;
 }
 
+.sb-ai-bar {
+  padding: 8px 10px;
+  border-top: 1px solid var(--hair);
+  background: var(--panel);
+  flex-shrink: 0;
+}
+.sb-ai-toggle {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  min-width: 0;
+  transition: background .12s, border-color .12s, color .12s, box-shadow .12s;
+}
+.sb-ai-toggle:hover {
+  background: var(--hover);
+  border-color: var(--hair-strong);
+  color: var(--ink);
+}
+.sb-ai-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.sb-ai-toggle .sb-ai-icon {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.sb-ai-toggle .sb-ai-label {
+  flex: 1;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.sb-ai-toggle .sb-ai-kbd {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.3;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--hover);
+  border: 1px solid var(--hair);
+  color: var(--muted);
+}
+.sb-ai-toggle.active,
+.sb-ai-toggle[aria-pressed="true"],
+.sb-ai-toggle.active:hover,
+.sb-ai-toggle[aria-pressed="true"]:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.sb-ai-toggle.active .sb-ai-icon,
+.sb-ai-toggle[aria-pressed="true"] .sb-ai-icon {
+  color: var(--accent);
+}
+.sb-ai-toggle.active .sb-ai-kbd,
+.sb-ai-toggle[aria-pressed="true"] .sb-ai-kbd {
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--accent-ink);
+}
+
 .sb-footer {
   padding: 8px 12px;
   border-top: 1px solid var(--hair);
@@ -929,6 +1010,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .tb-btn:disabled:hover { background: none; color: var(--muted); }
 
 .reader-scroll {
+  position: relative;
   flex: 1;
   overflow-y: auto;
 }
@@ -2484,6 +2566,30 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
    problem the active row solves). So selection gets a neutral lift instead and
    keeps the text its own ink colour. */
 [data-mode="dark"] ::selection { background: rgba(246, 240, 238, 0.16); color: var(--ink); }
+::highlight(papr-ctx-selection) { background-color: var(--accent-soft); color: var(--accent-ink); }
+:root[data-mode="dark"]::highlight(papr-ctx-selection),
+[data-mode="dark"] ::highlight(papr-ctx-selection) { background-color: rgba(246, 240, 238, 0.20); color: var(--ink); }
+.ctx-sel-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+.ctx-sel-rect {
+  position: absolute;
+  background: color-mix(in oklch, var(--accent) 22%, transparent);
+  border-radius: 2px;
+}
+[data-mode="dark"] .ctx-sel-rect {
+  background: rgba(246, 240, 238, 0.18);
+}
+.article-body a[data-ctx-active="1"],
+.reader-content a[data-ctx-active="1"] {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-radius: 3px;
+  outline: 2px solid var(--accent-soft);
+}
 
 /* ====== Settings ====== */
 .settings-backdrop {
@@ -3498,7 +3604,35 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .explore-footer .s-select { width: 240px; }
 
 /* ====== RSSHub route marketplace (RsshubMarketplaceDialog) ====== */
-.rsshub-tabs { display: flex; gap: 6px; align-self: center; }
+.rsshub-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 24px 12px;
+}
+.rsshub-tabs .explore-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.rsshub-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--hover);
+  color: var(--muted);
+}
+.explore-chip.active .rsshub-tab-count {
+  background: rgba(255, 255, 255, 0.22);
+  color: #fff;
+}
 .rsshub-filters {
   display: flex;
   align-items: center;
@@ -3515,26 +3649,66 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   flex: 1; min-height: 0; display: flex; gap: 0;
   border-top: 1px solid var(--hair);
 }
+.explore-toolbar + .rsshub-body { border-top: 0; }
 .rsshub-list {
   flex: 1; min-width: 0; overflow-y: auto; padding: 8px 10px 14px;
+}
+.rsshub-group-slot {
+  padding: 10px 0 4px;
+}
+.rsshub-group-slot.is-first {
+  padding-top: 2px;
+}
+.rsshub-group-header {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--hair);
+  font-size: 11.5px; color: var(--muted);
+}
+.rsshub-group-name {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: 12px; font-weight: 650; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rsshub-group-name::before {
+  content: "";
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.rsshub-group-domain {
+  font-family: var(--mono); font-size: 10.5px; color: var(--muted);
+  padding: 1px 6px; border-radius: 4px;
+  background: var(--hover);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rsshub-group-count {
+  margin-left: auto; flex-shrink: 0;
+  font-size: 10.5px; color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 .rsshub-row {
   display: flex; align-items: center; justify-content: space-between;
   gap: 10px; width: 100%; text-align: left;
-  padding: 9px 12px; border: 0; background: transparent; cursor: pointer;
+  padding: 9px 12px 9px 16px; border: 0; background: transparent; cursor: pointer;
   border-radius: 9px; color: var(--ink); font-family: inherit;
 }
 .rsshub-row:hover { background: var(--hover); }
 .rsshub-row.active { background: var(--hover); }
 .rsshub-row.static { cursor: default; }
-.rsshub-row-main { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rsshub-row-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .rsshub-row-title {
-  font-size: 13px; font-weight: 550; color: var(--ink);
+  font-size: 13px; font-weight: 600; line-height: 1.3; color: var(--ink);
   display: inline-flex; align-items: center; gap: 6px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .rsshub-row-path {
-  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  display: inline-block; align-self: flex-start; max-width: 100%;
+  padding: 2px 7px; border-radius: 5px;
+  background: var(--panel-2); border: 1px solid var(--hair);
+  font-family: var(--mono); font-size: 11px; line-height: 1.35; color: var(--muted);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .rsshub-row-meta {
@@ -3543,7 +3717,8 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .rsshub-ns {
   font-size: 10.5px; font-weight: 600; letter-spacing: 0.02em;
-  padding: 2px 7px; border-radius: 999px;
+  padding: 2px 7px; border-radius: 999px; max-width: 140px;
+  overflow: hidden; text-overflow: ellipsis;
   background: var(--hover); color: var(--muted); white-space: nowrap;
 }
 .rsshub-unsupported {
@@ -3554,7 +3729,9 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   width: 340px; flex-shrink: 0; overflow-y: auto;
   border-left: 1px solid var(--hair); padding: 14px 18px 18px;
 }
-.rsshub-detail-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.rsshub-detail-head { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+.rsshub-detail-site { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rsshub-detail-domain { font-family: var(--mono); font-size: 11px; color: var(--muted); }
 .rsshub-detail-head h3 {
   margin: 0; font-size: 14.5px; font-weight: 600; letter-spacing: -0.01em;
   color: var(--ink);
@@ -4204,6 +4381,52 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   padding: 12px;
   animation: cp-pop 0.12s ease;
 }
+.hl-group-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+.hl-group-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+.hl-group-tab:hover { background: var(--hover); }
+.hl-group-tab.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.hl-group-tab-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: none;
+}
+.hl-group-tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.hl-group-tab-note {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex: none;
+}
 .hl-quote {
   margin: 0 0 10px;
   padding: 8px 11px;
@@ -4296,22 +4519,117 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .list-toolbar {
   display: flex;
   align-items: center;
-  /* The header is a two-row contract: title on row one, every control on row
-     two. Wrapping here is what used to push the triage pills onto a third and
-     fourth line in All Articles / Unread. */
-  flex-wrap: nowrap;
-  gap: 4px 6px;
-  margin-top: 7px;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
   min-width: 0;
+}
+.list-toolbar-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.list-toolbar-actions .list-meta-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 6px;
 }
 /* Controls keep their intrinsic width: flex-shrinking a segmented control
    wraps its labels onto a second line, which silently doubles the header
    height (and did so in Japanese). */
 .list-toolbar > * { flex: none; }
-.list-toolbar .s-seg button { line-height: 16px; padding: 4px 7px; font-size: 11.5px; white-space: nowrap; }
+.list-toolbar .s-seg button { line-height: 16px; padding: 2px 6px; font-size: 11px; white-space: nowrap; }
+.list-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px 0 5px;
+  border-radius: 6px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.list-toggle-btn:hover:not(:disabled) { background: var(--hover); color: var(--ink-2); }
+.list-toggle-btn:disabled { opacity: 0.7; cursor: default; }
+.list-toggle-btn.on {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.list-toggle-pill {
+  position: relative;
+  width: 18px;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--hair-strong);
+  transition: background .14s;
+  flex-shrink: 0;
+}
+.list-toggle-btn.on .list-toggle-pill { background: var(--accent); }
+.list-toggle-thumb {
+  position: absolute;
+  top: 1.5px;
+  left: 1.5px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--panel-2);
+  box-shadow: 0 1px 1px oklch(0.15 0.03 50 / 0.25);
+  transition: transform .14s;
+}
+.list-toggle-btn.on .list-toggle-thumb { transform: translateX(8px); }
+.list-translate-error-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.list-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.list-action-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.list-action-btn:disabled { opacity: 0.7; cursor: default; }
+.list-action-btn.is-running {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.list-toggle-btn:focus-visible,
+.list-action-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-/* ── AI Dedup: inline status strip below list-meta ── */
-.list-dedup-bar {
+/* ── AI Dedup / Pending Refresh: inline status strips below list-meta ── */
+.list-dedup-bar,
+.list-refresh-bar {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -4324,14 +4642,16 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 12px;
   line-height: 1.35;
 }
-.list-dedup-bar-text {
+.list-dedup-bar-text,
+.list-refresh-bar-text {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.list-dedup-bar-action {
+.list-dedup-bar-action,
+.list-refresh-bar-action {
   flex-shrink: 0;
   padding: 2px 7px;
   border-radius: 4px;
@@ -4341,9 +4661,15 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 11px;
   cursor: pointer;
 }
-.list-dedup-bar-action:hover {
+.list-dedup-bar-action:hover,
+.list-refresh-bar-action:hover {
   border-color: var(--accent);
   color: var(--accent-ink);
+}
+.list-load-more-retry {
+  display: flex;
+  justify-content: center;
+  padding: 12px 0 4px;
 }
 
 /* ── AI Dedup: list badge & reader merged banner ── */

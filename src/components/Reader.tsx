@@ -80,6 +80,52 @@ function bodyPlainText(html: string): string {
   return new DOMParser().parseFromString(html, "text/html").body.textContent ?? "";
 }
 
+/** Safeguard for already-stored X/Twitter posts: if an `<a href="https://...">`
+ *  has visible text that is still a `t.co` short URL while its `href` already
+ *  points to the expanded non-`t.co` `http(s)` destination, replace the visible
+ *  text with `href` so SQLite-cached tweets show the real URL immediately. */
+export function rewriteTcoLinkText(html: string): string {
+  if (!html || !/https?:\/\/t\.co\//i.test(html)) return html;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  let changed = false;
+  for (const anchor of doc.body.querySelectorAll("a[href]")) {
+    const rawHref = anchor.getAttribute("href")?.trim();
+    if (!rawHref) continue;
+    let parsedHref: URL;
+    try {
+      parsedHref = new URL(rawHref);
+    } catch {
+      continue;
+    }
+    if (parsedHref.protocol !== "http:" && parsedHref.protocol !== "https:") {
+      continue;
+    }
+    const host = parsedHref.hostname.toLowerCase();
+    if (host === "t.co" || host.endsWith(".t.co")) continue;
+    const text = (anchor.textContent ?? "").trim();
+    if (/^https?:\/\/t\.co\/\S+$/i.test(text)) {
+      anchor.setAttribute("data-orig-text", text);
+      anchor.textContent = rawHref;
+      changed = true;
+    }
+  }
+  return changed ? doc.body.innerHTML : html;
+}
+
+/** Compare two URLs / selected link strings ignoring surrounding whitespace
+ *  and trailing slashes so deduplication treats `https://x.com/` and
+ *  `https://x.com` as the same target. */
+export function urlsMatchIgnoringTrailingSlash(
+  a?: string | null,
+  b?: string | null,
+): boolean {
+  if (!a || !b) return false;
+  const norm = (s: string) => s.trim().replace(/\/+$/, "");
+  const na = norm(a);
+  const nb = norm(b);
+  return Boolean(na) && na === nb;
+}
+
 /** True when the body opens with its own visual media (image / video / iframe)
  *  before any real text. Such an article already leads with a strong visual, so
  *  prepending the list-thumbnail hero on top of it just shows a second, often
@@ -272,6 +318,8 @@ export default function Reader({ onToast }: Props) {
     imageUrlReferer?: string;
     linkUrl?: string;
     selection?: string;
+    hasActiveRange?: boolean;
+    selectionRects?: { left: number; top: number; width: number; height: number }[];
   } | null>(null);
   // Full-screen image viewer: the article's image srcs + the one to open on
   // (issue #87). Null when closed.
@@ -290,6 +338,211 @@ export default function Reader({ onToast }: Props) {
   } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  // Preserves the active text selection (or right-clicked link visual state)
+  // across WKWebView's right-mousedown / contextmenu / right-mouseup cycle.
+  const ctxSavedRangeRef = useRef<Range | null>(null);
+  const ctxSavedTextRef = useRef("");
+  const lastSelectionRangeRef = useRef<Range | null>(null);
+  const lastSelectionTextRef = useRef("");
+  const lastSelectionCollapsedAtRef = useRef<number>(0);
+  const rightClickActiveRef = useRef(false);
+  const restoringSelectionRef = useRef(false);
+  const ctxMenuRef = useRef(ctxMenu);
+  ctxMenuRef.current = ctxMenu;
+  const ctxActiveLinkRef = useRef<HTMLAnchorElement | null>(null);
+  const ctxSyntheticLinkRef = useRef(false);
+  const ctxRafRef = useRef<number | null>(null);
+
+  const isRangeUsable = useCallback((r: Range | null): r is Range => {
+    if (!r) return false;
+    if (r.startContainer && !r.startContainer.isConnected) return false;
+    if (r.endContainer && !r.endContainer.isConnected) return false;
+    return true;
+  }, []);
+
+  const rangeInsideScroller = useCallback((r: Range): boolean => {
+    return (
+      !r.commonAncestorContainer ||
+      Boolean(scrollRef.current?.contains(r.commonAncestorContainer))
+    );
+  }, []);
+
+  const measureSelectionRects = useCallback(
+    (range: Range | null): { left: number; top: number; width: number; height: number }[] => {
+      const scroller = scrollRef.current;
+      if (!range || !scroller || typeof range.getClientRects !== "function") return [];
+      const scrollerRect = scroller.getBoundingClientRect();
+      const seen = new Set<string>();
+      const rects: { left: number; top: number; width: number; height: number }[] = [];
+      for (const r of Array.from(range.getClientRects())) {
+        if (r.width <= 0 || r.height <= 0) continue;
+        const left = r.left - scrollerRect.left + scroller.scrollLeft;
+        const top = r.top - scrollerRect.top + scroller.scrollTop;
+        const key = `${Math.round(left)}:${Math.round(top)}:${Math.round(r.width)}:${Math.round(r.height)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rects.push({ left, top, width: r.width, height: r.height });
+      }
+      return rects;
+    },
+    [],
+  );
+
+  const applyCtxVisualHighlight = useCallback(
+    (range: Range | null, useCssHighlight: boolean = true) => {
+      if (!isRangeUsable(range)) return;
+      restoringSelectionRef.current = true;
+      try {
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range.cloneRange());
+        }
+      } catch {
+        // Ignore invalid/detached range errors in synthetic tests or stale DOM.
+      } finally {
+        restoringSelectionRef.current = false;
+      }
+      if (!useCssHighlight) return;
+      try {
+        const highlights = (
+          CSS as unknown as { highlights?: { set: (name: string, hl: unknown) => void } }
+        )?.highlights;
+        const HighlightCtor = (
+          globalThis as unknown as { Highlight?: new (...ranges: Range[]) => unknown }
+        ).Highlight;
+        if (highlights && HighlightCtor) {
+          highlights.set("papr-ctx-selection", new HighlightCtor(range.cloneRange()));
+        }
+      } catch {
+        // Ignore if CSS Custom Highlight API is unavailable.
+      }
+    },
+    [isRangeUsable],
+  );
+
+  const clearCtxVisualHighlight = useCallback(() => {
+    rightClickActiveRef.current = false;
+    if (ctxRafRef.current != null) {
+      window.cancelAnimationFrame(ctxRafRef.current);
+      ctxRafRef.current = null;
+    }
+    try {
+      const highlights = (
+        CSS as unknown as { highlights?: { delete: (name: string) => void } }
+      )?.highlights;
+      highlights?.delete("papr-ctx-selection");
+    } catch {
+      // Ignore if CSS Custom Highlight API is unavailable.
+    }
+    if (ctxActiveLinkRef.current) {
+      ctxActiveLinkRef.current.removeAttribute("data-ctx-active");
+      ctxActiveLinkRef.current = null;
+    }
+    const wasSynthetic = ctxSyntheticLinkRef.current;
+    ctxSyntheticLinkRef.current = false;
+    ctxSavedRangeRef.current = null;
+    ctxSavedTextRef.current = "";
+    if (wasSynthetic) {
+      restoringSelectionRef.current = true;
+      try {
+        window.getSelection()?.removeAllRanges();
+      } catch {
+        // Ignore selection clear failures.
+      } finally {
+        restoringSelectionRef.current = false;
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    lastSelectionRangeRef.current = null;
+    lastSelectionTextRef.current = "";
+    lastSelectionCollapsedAtRef.current = 0;
+    rightClickActiveRef.current = false;
+
+    const onSelectionChange = () => {
+      if (restoringSelectionRef.current) return;
+      const sel = window.getSelection();
+      if (
+        ctxMenuRef.current &&
+        !ctxSyntheticLinkRef.current &&
+        isRangeUsable(ctxSavedRangeRef.current)
+      ) {
+        const curText = sel && !sel.isCollapsed ? sel.toString().trim() : "";
+        if (!sel || sel.isCollapsed || (ctxSavedTextRef.current && curText !== ctxSavedTextRef.current)) {
+          const useCssHighlight = !(ctxMenuRef.current.selectionRects?.length);
+          applyCtxVisualHighlight(ctxSavedRangeRef.current, useCssHighlight);
+        }
+        return;
+      }
+      if (rightClickActiveRef.current) return;
+      if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+        const r = sel.getRangeAt(0);
+        if (rangeInsideScroller(r)) {
+          lastSelectionRangeRef.current = r.cloneRange();
+          lastSelectionTextRef.current = sel.toString().trim();
+          lastSelectionCollapsedAtRef.current = 0;
+        }
+      } else if (lastSelectionCollapsedAtRef.current === 0) {
+        lastSelectionCollapsedAtRef.current = Date.now();
+      }
+    };
+
+    const onWindowMouseDown = (e: MouseEvent) => {
+      if (e.button === 0 && !e.ctrlKey) {
+        const target = e.target as Element | null;
+        if (target?.closest?.(".ctx-menu")) return;
+        lastSelectionRangeRef.current = null;
+        lastSelectionTextRef.current = "";
+        lastSelectionCollapsedAtRef.current = 0;
+        rightClickActiveRef.current = false;
+        if (ctxMenuRef.current) {
+          ctxSavedRangeRef.current = null;
+          ctxSavedTextRef.current = "";
+        }
+      }
+    };
+
+    const onWindowMouseUp = (e: MouseEvent) => {
+      if (e.button === 2 || rightClickActiveRef.current) {
+        rightClickActiveRef.current = false;
+        if (
+          ctxMenuRef.current &&
+          !ctxSyntheticLinkRef.current &&
+          isRangeUsable(ctxSavedRangeRef.current)
+        ) {
+          const saved = ctxSavedRangeRef.current.cloneRange();
+          const useCssHighlight = !(ctxMenuRef.current.selectionRects?.length);
+          applyCtxVisualHighlight(saved, useCssHighlight);
+          if (ctxRafRef.current != null) {
+            window.cancelAnimationFrame(ctxRafRef.current);
+          }
+          ctxRafRef.current = window.requestAnimationFrame(() => {
+            ctxRafRef.current = null;
+            applyCtxVisualHighlight(saved, useCssHighlight);
+          });
+        }
+      }
+    };
+
+    document.addEventListener("selectionchange", onSelectionChange);
+    window.addEventListener("mousedown", onWindowMouseDown, true);
+    window.addEventListener("mouseup", onWindowMouseUp, true);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      window.removeEventListener("mousedown", onWindowMouseDown, true);
+      window.removeEventListener("mouseup", onWindowMouseUp, true);
+    };
+  }, [id, applyCtxVisualHighlight, isRangeUsable, rangeInsideScroller]);
+
+  useEffect(() => {
+    if (!ctxMenu) {
+      clearCtxVisualHighlight();
+    }
+  }, [ctxMenu, clearCtxVisualHighlight]);
+
+  useEffect(() => () => clearCtxVisualHighlight(), [clearCtxVisualHighlight]);
   // Host element the native original-page child webview is positioned over.
   const pageHostRef = useRef<HTMLDivElement>(null);
   // Article id we already auto-marked read via scroll, so a flurry of scroll
@@ -922,7 +1175,9 @@ export default function Reader({ onToast }: Props) {
     ? translatedBody ||
       (translating ? `<p><em>${t("reader.translating")}</em></p>` : baseBody)
     : baseBody;
-  const displayBody = proxiedBody?.source === body ? proxiedBody.html : body;
+  const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
+  const displayBody =
+    proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
   // Whether the body already opens with its own image/video — if so, the hero
   // thumbnail is suppressed to avoid a redundant top image (issue #97).
   const leadsWithMedia = useMemo(() => bodyLeadsWithMedia(baseBody), [baseBody]);
@@ -933,11 +1188,11 @@ export default function Reader({ onToast }: Props) {
   // builds. The fetched bytes are inlined as data: URLs (not blob:) so they
   // survive the webview dropping blob backing data while scrolling.
   useEffect(() => {
-    if (!body) {
+    if (!preparedBody) {
       setProxiedBody(null);
       return;
     }
-    const doc = new DOMParser().parseFromString(body, "text/html");
+    const doc = new DOMParser().parseFromString(preparedBody, "text/html");
     const imgs = Array.from(doc.body.querySelectorAll("img")).filter((img) => {
       const src = img.getAttribute("src") || "";
       return /^https?:\/\//.test(src) && needsImageProxy(src);
@@ -967,13 +1222,13 @@ export default function Reader({ onToast }: Props) {
         }
       }),
     ).then(() => {
-      if (alive) setProxiedBody({ source: body, html: doc.body.innerHTML });
+      if (alive) setProxiedBody({ source: preparedBody, html: doc.body.innerHTML });
     });
 
     return () => {
       alive = false;
     };
-  }, [body, a?.url]);
+  }, [preparedBody, a?.url]);
 
   // When a translation finishes, refetch the article so its persisted
   // `translatedHtml` lands in the cache — the toggle then keeps working after
@@ -1687,8 +1942,40 @@ export default function Reader({ onToast }: Props) {
         className="reader-scroll"
         ref={scrollRef}
         onScroll={onScroll}
+        onMouseDownCapture={(e) => {
+          // Snapshot the range before WebKit/WKWebView can collapse or replace it
+          // on right-click (or macOS Ctrl+Click). Do not call preventDefault here:
+          // in WKWebView that swallows the contextmenu event itself.
+          if (e.button === 2 || (e.button === 0 && e.ctrlKey)) {
+            if (ctxSyntheticLinkRef.current) {
+              clearCtxVisualHighlight();
+            }
+            rightClickActiveRef.current = true;
+            const sel = window.getSelection();
+            const liveRange =
+              sel && !sel.isCollapsed && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+            if (liveRange && rangeInsideScroller(liveRange)) {
+              ctxSavedRangeRef.current = liveRange.cloneRange();
+              ctxSavedTextRef.current = sel!.toString().trim();
+            } else if (
+              isRangeUsable(lastSelectionRangeRef.current) &&
+              lastSelectionTextRef.current &&
+              (lastSelectionCollapsedAtRef.current === 0 ||
+                Date.now() - lastSelectionCollapsedAtRef.current < 300)
+            ) {
+              ctxSavedRangeRef.current = lastSelectionRangeRef.current.cloneRange();
+              ctxSavedTextRef.current = lastSelectionTextRef.current;
+            } else {
+              ctxSavedRangeRef.current = null;
+              ctxSavedTextRef.current = "";
+            }
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
+          if (ctxSyntheticLinkRef.current) {
+            clearCtxVisualHighlight();
+          }
           // Capture what the click landed on so the menu can add image-, link-,
           // and selection-specific actions (the native menu is suppressed
           // app-wide; see main.tsx).
@@ -1713,9 +2000,64 @@ export default function Reader({ onToast }: Props) {
               }
             }
           }
+          if (ctxActiveLinkRef.current && ctxActiveLinkRef.current !== anchor) {
+            ctxActiveLinkRef.current.removeAttribute("data-ctx-active");
+            ctxActiveLinkRef.current = null;
+          }
           const sel = window.getSelection();
+          const liveRange =
+            sel && !sel.isCollapsed && sel.rangeCount > 0
+              ? sel.getRangeAt(0).cloneRange()
+              : null;
+          const savedRange = isRangeUsable(ctxSavedRangeRef.current)
+            ? ctxSavedRangeRef.current.cloneRange()
+            : null;
+          const activeRange =
+            rightClickActiveRef.current && savedRange
+              ? savedRange
+              : liveRange ?? savedRange;
           const selection =
-            sel && !sel.isCollapsed ? sel.toString().trim() : "";
+            rightClickActiveRef.current && savedRange && ctxSavedTextRef.current
+              ? ctxSavedTextRef.current
+              : (sel && !sel.isCollapsed ? sel.toString().trim() : "") ||
+                (savedRange ? ctxSavedTextRef.current : "");
+
+          let selectionRects: { left: number; top: number; width: number; height: number }[] = [];
+          if (activeRange) {
+            ctxSyntheticLinkRef.current = false;
+            ctxSavedRangeRef.current = activeRange.cloneRange();
+            ctxSavedTextRef.current = selection;
+            selectionRects = measureSelectionRects(activeRange);
+            const useCssHighlight = selectionRects.length === 0;
+            applyCtxVisualHighlight(activeRange, useCssHighlight);
+            if (ctxRafRef.current != null) {
+              window.cancelAnimationFrame(ctxRafRef.current);
+            }
+            ctxRafRef.current = window.requestAnimationFrame(() => {
+              ctxRafRef.current = null;
+              applyCtxVisualHighlight(activeRange, useCssHighlight);
+            });
+          } else if (anchor) {
+            anchor.setAttribute("data-ctx-active", "1");
+            ctxActiveLinkRef.current = anchor;
+            ctxSyntheticLinkRef.current = true;
+            try {
+              const linkRange = document.createRange();
+              linkRange.selectNodeContents(anchor);
+              ctxSavedRangeRef.current = linkRange.cloneRange();
+              applyCtxVisualHighlight(linkRange);
+              if (ctxRafRef.current != null) {
+                window.cancelAnimationFrame(ctxRafRef.current);
+              }
+              ctxRafRef.current = window.requestAnimationFrame(() => {
+                ctxRafRef.current = null;
+                applyCtxVisualHighlight(linkRange);
+              });
+            } catch {
+              // Ignore range errors on detached anchors.
+            }
+          }
+
           setCtxMenu({
             x: e.clientX,
             y: e.clientY,
@@ -1727,9 +2069,27 @@ export default function Reader({ onToast }: Props) {
             imageUrlReferer: img?.getAttribute("data-source-url") || undefined,
             linkUrl,
             selection: selection || undefined,
+            hasActiveRange: Boolean(activeRange),
+            selectionRects: selectionRects.length > 0 ? selectionRects : undefined,
           });
         }}
       >
+        {ctxMenu?.selectionRects && ctxMenu.selectionRects.length > 0 && (
+          <div className="ctx-sel-overlay" aria-hidden="true">
+            {ctxMenu.selectionRects.map((r, i) => (
+              <span
+                key={i}
+                className="ctx-sel-rect"
+                style={{
+                  left: r.left,
+                  top: r.top,
+                  width: r.width,
+                  height: r.height,
+                }}
+              />
+            ))}
+          </div>
+        )}
         <article className="article reader-content" key={a.id}>
           {a.sourceType === "ai_dedup" ? (
             // The AI-dedup virtual source is hidden from the sidebar —
@@ -2088,100 +2448,127 @@ export default function Reader({ onToast }: Props) {
         />
       )}
 
-      {ctxMenu && (
-        <ContextMenu
-          x={ctxMenu.x}
-          y={ctxMenu.y}
-          items={[
-            ...(ctxMenu.selection
-              ? [
-                  {
-                    icon: "copy" as const,
-                    label: t("reader.ctxCopy"),
-                    onClick: () => copyText(ctxMenu.selection!, "reader.textCopied"),
-                  },
-                  {
-                    icon: "sparkle" as const,
-                    label: t("reader.ctxAskAi"),
-                    onClick: () =>
-                      useUi
-                        .getState()
-                        .askAiAboutSelection(a.id, a.title, ctxMenu.selection!),
-                  },
-                ]
-              : []),
-            ...(ctxMenu.linkUrl
-              ? [
-                  {
-                    icon: "open" as const,
-                    label: t("reader.ctxOpenLink"),
-                    onClick: () => {
-                      openUrl(ctxMenu.linkUrl!).catch(() => {});
+      {ctxMenu && (() => {
+        const selectionMatchesLink = Boolean(
+          ctxMenu.linkUrl &&
+            ctxMenu.selection &&
+            urlsMatchIgnoringTrailingSlash(ctxMenu.selection, ctxMenu.linkUrl),
+        );
+        const linkMatchesArticle = Boolean(
+          ctxMenu.linkUrl &&
+            a.url &&
+            urlsMatchIgnoringTrailingSlash(ctxMenu.linkUrl, a.url),
+        );
+        const showCopyArticleLink = Boolean(a.url && !linkMatchesArticle);
+        return (
+          <ContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            preserveSelection={
+              ctxMenu.hasActiveRange || Boolean(ctxMenu.selection) || undefined
+            }
+            items={[
+              ...(ctxMenu.selection
+                ? [
+                    ...(!selectionMatchesLink
+                      ? [
+                          {
+                            icon: "copy" as const,
+                            label: t("reader.ctxCopy"),
+                            onClick: () =>
+                              copyText(ctxMenu.selection!, "reader.textCopied"),
+                          },
+                        ]
+                      : []),
+                    {
+                      icon: "sparkle" as const,
+                      label: t("reader.ctxAskAi"),
+                      onClick: () =>
+                        useUi
+                          .getState()
+                          .askAiAboutSelection(a.id, a.title, ctxMenu.selection!),
                     },
-                  },
-                  {
-                    icon: "copy" as const,
-                    label: t("reader.ctxCopyLink"),
-                    onClick: () => copyText(ctxMenu.linkUrl!, "reader.linkCopied"),
-                  },
-                ]
-              : []),
-            ...(ctxMenu.imageUrl
-              ? [
-                  {
-                    icon: "arrow-down" as const,
-                    label: t("reader.ctxSaveImage"),
-                    onClick: () => saveImage(ctxMenu.imageUrl!, ctxMenu.imageUrlReferer),
-                  },
-                  {
-                    icon: "copy" as const,
-                    label: t("reader.ctxCopyImageAddress"),
-                    onClick: () =>
-                      copyText(ctxMenu.imageUrl!, "reader.imageAddressCopied"),
-                  },
-                ]
-              : []),
-            ...(ctxMenu.selection || ctxMenu.linkUrl || ctxMenu.imageUrl
-              ? [{ separator: true as const }]
-              : []),
-            {
-              icon: aiOpen ? "sparkle-fill" : "sparkle",
-              label: t("reader.tbAiSummary"),
-              onClick: () => setAiOpen(!aiOpen),
-            },
-            {
-              icon: "chat",
-              label: t("reader.tbAiChat"),
-              onClick: () => setAiChatOpen(!aiChatOpen),
-            },
-            ...(canTranslate
-              ? [
-                  {
-                    icon: "globe",
-                    label: showTranslation
-                      ? t("reader.tbShowOriginal")
-                      : t("reader.tbTranslate"),
-                    onClick: () =>
-                      showTranslation
-                        ? setShowTranslation(false)
-                        : run(targetLang, engine),
-                  },
-                ]
-              : []),
-            { separator: true },
-            ...(a.url
-              ? [{ icon: "copy", label: t("reader.tbCopyLink"), onClick: copyLink }]
-              : []),
-            { separator: true },
-            {
-              icon: focusMode ? "eye-off" : "focus",
-              label: t("reader.tbFocusMode"),
-              onClick: () => setFocusMode(!focusMode),
-            },
-          ] as MenuEntry[]}
-          onClose={() => setCtxMenu(null)}
-        />
-      )}
+                  ]
+                : []),
+              ...(ctxMenu.linkUrl
+                ? [
+                    {
+                      icon: "open" as const,
+                      label: t("reader.ctxOpenLink"),
+                      onClick: () => {
+                        openUrl(ctxMenu.linkUrl!).catch(() => {});
+                      },
+                    },
+                    {
+                      icon: "copy" as const,
+                      label: t("reader.ctxCopyLink"),
+                      onClick: () => copyText(ctxMenu.linkUrl!, "reader.linkCopied"),
+                    },
+                  ]
+                : []),
+              ...(ctxMenu.imageUrl
+                ? [
+                    {
+                      icon: "arrow-down" as const,
+                      label: t("reader.ctxSaveImage"),
+                      onClick: () => saveImage(ctxMenu.imageUrl!, ctxMenu.imageUrlReferer),
+                    },
+                    {
+                      icon: "copy" as const,
+                      label: t("reader.ctxCopyImageAddress"),
+                      onClick: () =>
+                        copyText(ctxMenu.imageUrl!, "reader.imageAddressCopied"),
+                    },
+                  ]
+                : []),
+              ...(ctxMenu.selection || ctxMenu.linkUrl || ctxMenu.imageUrl
+                ? [{ separator: true as const }]
+                : []),
+              {
+                icon: aiOpen ? "sparkle-fill" : "sparkle",
+                label: t("reader.tbAiSummary"),
+                onClick: () => setAiOpen(!aiOpen),
+              },
+              {
+                icon: "chat",
+                label: t("reader.tbAiChat"),
+                onClick: () => setAiChatOpen(!aiChatOpen),
+              },
+              ...(canTranslate
+                ? [
+                    {
+                      icon: "globe",
+                      label: showTranslation
+                        ? t("reader.tbShowOriginal")
+                        : t("reader.tbTranslate"),
+                      onClick: () =>
+                        showTranslation
+                          ? setShowTranslation(false)
+                          : run(targetLang, engine),
+                    },
+                  ]
+                : []),
+              ...(showCopyArticleLink
+                ? [
+                    { separator: true as const },
+                    {
+                      icon: "copy" as const,
+                      label: t("reader.ctxCopyArticleLink"),
+                      onClick: copyLink,
+                    },
+                  ]
+                : []),
+              { separator: true },
+              {
+                icon: focusMode ? "eye-off" : "focus",
+                label: t("reader.tbFocusMode"),
+                onClick: () => setFocusMode(!focusMode),
+              },
+            ] as MenuEntry[]}
+            onClose={() => setCtxMenu(null)}
+          />
+        );
+      })()}
     </div>
   );
 }

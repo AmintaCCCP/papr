@@ -15,6 +15,7 @@ import {
   countNewRows,
   currentListKey,
   dedupeById,
+  nextBrowseOffset,
   scrollCompensation,
 } from "../lib/currentList";
 import { relTime } from "../lib/feedMeta";
@@ -104,6 +105,7 @@ export default function ArticleList({ onToast }: Props) {
   // jumped to from inside a merged digest — the list must not touch its
   // filters or scroll (see the locate effect below).
   const readerBackStackLen = useUi((s) => s.readerBackStack.length);
+  const pendingListRefresh = useUi((s) => s.pendingListRefresh);
   const dedup = useDedupJob();
   const dedupRunning = dedup.phase === "scanning" || dedup.phase === "merging";
 
@@ -142,6 +144,8 @@ export default function ArticleList({ onToast }: Props) {
   } | null>(null);
   const [hover, setHover] = useState<Hover | null>(null);
   const hoverTimer = useRef<number | undefined>(undefined);
+  const [savingTranslateMode, setSavingTranslateMode] = useState(false);
+  const savingTranslateModeRef = useRef(false);
 
   // Offset-anchored, *bidirectional* paging. `pageParam` is the row offset of a
   // page, so any page can be the starting one (`initialPageParam: listAnchor`).
@@ -160,8 +164,16 @@ export default function ArticleList({ onToast }: Props) {
         pageParam as number,
         triageFilter,
       ),
-    getNextPageParam: (last, _all, lastParam) =>
-      last.length < PAGE ? undefined : (lastParam as number) + PAGE,
+    getNextPageParam: (last, allPages, lastParam, allPageParams) =>
+      nextBrowseOffset(
+        last,
+        allPages,
+        lastParam as number,
+        (allPageParams[0] as number | undefined) ?? listAnchor,
+        PAGE,
+        query,
+        unreadOnly,
+      ),
     getPreviousPageParam: (_first, _all, firstParam) =>
       (firstParam as number) > 0 ? Math.max(0, (firstParam as number) - PAGE) : undefined,
   });
@@ -417,22 +429,30 @@ export default function ArticleList({ onToast }: Props) {
     estimateSize: () => rowEstimate,
     overscan: 8,
   });
+  const vItems = virt.getVirtualItems();
+  const lastVirtualIndex = vItems.at(-1)?.index ?? -1;
 
   // Load the next page as the end approaches. Keyed on the last visible index
   // (a primitive) rather than `getVirtualItems()` — which returns a fresh
   // array every render and would re-run this effect unconditionally.
   useEffect(() => {
-    const last = virt.getVirtualItems().at(-1);
     if (
-      last &&
-      last.index >= items.length - 6 &&
+      lastVirtualIndex >= 0 &&
+      lastVirtualIndex >= items.length - 6 &&
       browse.hasNextPage &&
-      !browse.isFetchingNextPage
+      !browse.isFetchingNextPage &&
+      !browse.isFetchNextPageError
     ) {
       browse.fetchNextPage();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [virt.range?.endIndex, items.length, browse.hasNextPage, browse.isFetchingNextPage]);
+  }, [
+    lastVirtualIndex,
+    items.length,
+    browse.hasNextPage,
+    browse.isFetchingNextPage,
+    browse.isFetchNextPageError,
+  ]);
 
   // Load the previous (newer) page as the top approaches — only ever non-empty
   // when the list is anchored mid-feed (an article opened from search), so a
@@ -831,8 +851,6 @@ export default function ArticleList({ onToast }: Props) {
       : []),
   ];
 
-  const vItems = virt.getVirtualItems();
-
   // List translation only covers the article currently open in the reader.
   // Enqueuing every visible row on each scroll fired one request per row at the
   // translation engine — rate-limited engines such as Google answer 429 long
@@ -877,12 +895,19 @@ export default function ArticleList({ onToast }: Props) {
   };
 
   const setListTranslateMode = (mode: "off" | "auto") => {
+    if (savingTranslateModeRef.current) return;
+    savingTranslateModeRef.current = true;
+    setSavingTranslateMode(true);
     api
       .setSetting("list_translate_mode", mode)
       .then(() => {
         qc.setQueryData(["setting", "list_translate_mode"], mode);
       })
-      .catch((e) => reportError(e));
+      .catch((e) => reportError(e))
+      .finally(() => {
+        savingTranslateModeRef.current = false;
+        setSavingTranslateMode(false);
+      });
   };
 
   // AI dedup is a read-and-merge over unread articles — it has nothing to do
@@ -925,59 +950,6 @@ export default function ArticleList({ onToast }: Props) {
             </span>
           </h1>
           <div className="list-head-actions">
-            {!timelineMode && (
-              <>
-                {/* Sort and the unread toggle are icon-only and live on row one:
-                    their labels pushed row two past the narrow list pane. The
-                    arrow shows the direction; each title spells it out. */}
-                {!topicDetailMode && (
-                  <>
-                    <button
-                      className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
-                      onClick={toggleSort}
-                      title={`${t("articleList.sort")} · ${
-                        sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")
-                      }`}
-                      aria-label={t("articleList.sort")}
-                    >
-                      <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
-                    </button>
-                    <button
-                      className={`list-meta-btn ${unreadOnly ? "on" : ""}`}
-                      onClick={toggleUnreadOnly}
-                      title={`${t("articleList.hideRead")} · ${
-                        unreadOnly ? t("articleList.unreadOnly") : t("smart.all")
-                      }`}
-                      aria-label={t("articleList.hideRead")}
-                    >
-                      <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
-                    </button>
-                  </>
-                )}
-                {!triageProtected && (
-                  <button
-                    className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
-                    onClick={() => startTriage()}
-                    title={
-                      triageRun.running
-                        ? t("triage.running", { done: triageRun.done, total: triageRun.total })
-                        : t("triage.runBtn")
-                    }
-                    aria-label={t("triage.runBtn")}
-                  >
-                    <Icon name="sparkle" size={12} />
-                  </button>
-                )}
-                <button
-                  className="list-meta-btn"
-                  onClick={markAll}
-                  title={`${t("articleList.markAllRead")} · ${t("articleList.markRead")}`}
-                  aria-label={t("articleList.markAllRead")}
-                >
-                  <Icon name="check-all" size={12} />
-                </button>
-              </>
-            )}
             {topicId != null && (
               <span className="topic-list-actions">
                 <button
@@ -1004,9 +976,7 @@ export default function ArticleList({ onToast }: Props) {
           </div>
         </div>
 
-        {/* Row 2: the filters and view switches. Everything left here must fit
-            the narrowest pane on one line — sort and the unread toggle moved up
-            to row one for exactly that. */}
+        {/* Row 2: toolbar controls and action buttons aligned on one baseline. */}
         <div className="list-toolbar">
           {topicId != null && (
             <div className="s-seg" role="group" aria-label={t("topics.viewList")}>
@@ -1059,57 +1029,135 @@ export default function ArticleList({ onToast }: Props) {
                 ))}
               </select>
             )}
-          {/* One control for the reading mode: original text, auto-translate, and
-              the on-demand AI dedup run, so three separate pills become one row. */}
-          <div className="s-seg" role="group" aria-label={t("articleList.translateMode")}>
-            <button
-              className={listTranslateMode === "off" ? "on" : ""}
-              type="button"
-              title={t("articleList.translateOff")}
-              aria-pressed={listTranslateMode === "off"}
-              onClick={() => setListTranslateMode("off")}
+          {listTranslateModeSetting.isError && listTranslateModeSetting.data === undefined ? (
+            <div
+              className="list-translate-error-actions"
+              role="group"
+              aria-label={t("articleList.translateMode")}
             >
-              <Icon name="text" size={11} />
-              {t("articleList.translateOffShort")}
-            </button>
-            <button
-              className={listTranslateMode === "auto" ? "on" : ""}
-              type="button"
-              title={t("articleList.translateAuto")}
-              aria-pressed={listTranslateMode === "auto"}
-              onClick={() => setListTranslateMode("auto")}
-            >
-              <Icon name="sparkle" size={11} />
-              {t("articleList.translateAutoShort")}
-            </button>
-            {canDedup && (
               <button
-                className={dedupRunning ? "on" : ""}
                 type="button"
-                disabled={dedupRunning}
-                title={t("dedup.buttonTooltip")}
-                onClick={() => {
-                  const scopeTitle =
-                    query.kind === "feed" ||
-                    query.kind === "folder" ||
-                    query.kind === "tag" ||
-                    query.kind === "topic"
-                      ? queryLabel
-                      : t(`smart.${query.kind}`);
-                  void dedupStart(query, scopeTitle, () => {
-                    actions.refreshAfterBulk();
-                  });
-                }}
+                className="list-action-btn"
+                disabled={savingTranslateMode}
+                title={t("articleList.translateOff")}
+                onClick={() => setListTranslateMode("off")}
               >
-                <Icon
-                  name={dedupRunning ? "refresh" : "layers"}
-                  size={11}
-                  className={dedupRunning ? "spinning" : undefined}
-                />
-                {dedupRunning ? t("dedup.runningShort") : t("dedup.buttonShort")}
+                {t("articleList.translateOffShort")}
               </button>
-            )}
-          </div>
+              <button
+                type="button"
+                className="list-action-btn"
+                disabled={savingTranslateMode}
+                title={t("articleList.translateAuto")}
+                onClick={() => setListTranslateMode("auto")}
+              >
+                {t("articleList.translateAutoShort")}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className={`list-toggle-btn${listTranslateMode === "auto" ? " on" : ""}`}
+              aria-pressed={listTranslateMode === "auto"}
+              disabled={savingTranslateMode || !listTranslateModeSetting.isFetched}
+              title={t(
+                listTranslateMode === "auto"
+                  ? "articleList.translateToggleOn"
+                  : "articleList.translateToggleOff",
+              )}
+              onClick={() =>
+                setListTranslateMode(listTranslateMode === "auto" ? "off" : "auto")
+              }
+            >
+              <span className="list-toggle-pill" aria-hidden="true">
+                <span className="list-toggle-thumb" />
+              </span>
+              <span>{t("articleList.translateAutoShort")}</span>
+            </button>
+          )}
+          {canDedup && (
+            <button
+              type="button"
+              className={`list-action-btn${dedupRunning ? " is-running" : ""}`}
+              disabled={dedupRunning}
+              title={t("dedup.buttonTooltip")}
+              onClick={() => {
+                const scopeTitle =
+                  query.kind === "feed" ||
+                  query.kind === "folder" ||
+                  query.kind === "tag" ||
+                  query.kind === "topic"
+                    ? queryLabel
+                    : t(`smart.${query.kind}`);
+                void dedupStart(query, scopeTitle, () => {
+                  actions.refreshAfterBulk();
+                });
+              }}
+            >
+              <Icon
+                name={dedupRunning ? "refresh" : "layers"}
+                size={11}
+                className={dedupRunning ? "spinning" : undefined}
+              />
+              <span>
+                {dedupRunning ? t("dedup.runningShort") : t("dedup.buttonShort")}
+              </span>
+            </button>
+          )}
+          {!timelineMode && (
+            <div className="list-toolbar-actions">
+              {!topicDetailMode && (
+                <>
+                  <button
+                    type="button"
+                    className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
+                    onClick={toggleSort}
+                    title={`${t("articleList.sort")} · ${
+                      sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")
+                    }`}
+                    aria-label={t("articleList.sort")}
+                  >
+                    <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className={`list-meta-btn ${unreadOnly ? "on" : ""}`}
+                    onClick={toggleUnreadOnly}
+                    title={`${t("articleList.hideRead")} · ${
+                      unreadOnly ? t("articleList.unreadOnly") : t("smart.all")
+                    }`}
+                    aria-label={t("articleList.hideRead")}
+                  >
+                    <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
+                  </button>
+                </>
+              )}
+              {!triageProtected && (
+                <button
+                  type="button"
+                  className={`list-meta-btn ${triageRun.running ? "spinning" : ""}`}
+                  onClick={() => startTriage()}
+                  title={
+                    triageRun.running
+                      ? t("triage.running", { done: triageRun.done, total: triageRun.total })
+                      : t("triage.runBtn")
+                  }
+                  aria-label={t("triage.runBtn")}
+                >
+                  <Icon name="sparkle" size={12} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="list-meta-btn"
+                onClick={markAll}
+                title={`${t("articleList.markAllRead")} · ${t("articleList.markRead")}`}
+                aria-label={t("articleList.markAllRead")}
+              >
+                <Icon name="check-all" size={12} />
+              </button>
+            </div>
+          )}
         </div>
 
         {triageRun.running && (
@@ -1145,6 +1193,27 @@ export default function ArticleList({ onToast }: Props) {
               onClick={() => setTriageNotice(null)}
             >
               ×
+            </button>
+          </div>
+        )}
+
+        {pendingListRefresh && !timelineMode && !topicDetailMode && (
+          <div className="list-refresh-bar" role="status">
+            <span className="list-refresh-bar-text">
+              {t("articleList.pendingRefreshBanner")}
+            </span>
+            <button
+              type="button"
+              className="list-refresh-bar-action"
+              onClick={() => {
+                useUi.getState().consumePendingListRefresh();
+                if (listAnchor !== 0) useUi.getState().setListAnchor(0);
+                void qc.invalidateQueries({ queryKey: ["articles"] });
+                void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+                virt.scrollToOffset(0);
+              }}
+            >
+              {t("articleList.pendingRefreshAction")}
             </button>
           </div>
         )}
@@ -1500,6 +1569,19 @@ export default function ArticleList({ onToast }: Props) {
                 </div>
               );
             })}
+          </div>
+        )}
+        {browse.isFetchNextPageError && (
+          <div className="list-load-more-retry">
+            <button
+              type="button"
+              className="empty-retry"
+              onClick={() => browse.fetchNextPage()}
+              disabled={browse.isFetchingNextPage}
+            >
+              <Icon name="refresh" size={12} />
+              {t("common.retry")}
+            </button>
           </div>
         )}
         <div style={{ height: 60 }} />

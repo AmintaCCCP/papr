@@ -6,10 +6,13 @@ import {
   emptyCatalog,
   extractParams,
   filterHits,
+  formatNamespaceDomain,
+  groupHitsByNamespace,
   paramsFromExample,
   parseCatalog,
   parseEnvJson,
   requiredEnv,
+  resolveRouteSite,
   templateMatches,
 } from "./rsshub";
 import type { RsshubCatalog } from "../types";
@@ -362,5 +365,83 @@ describe("parseEnvJson", () => {
     expect(parseEnvJson("not json")).toEqual({});
     expect(parseEnvJson('{"bad":3,"ok":"yes"}')).toEqual({ ok: "yes" });
     expect(parseEnvJson(null)).toEqual({});
+  });
+});
+
+describe("groupHitsByNamespace", () => {
+  it("returns an empty array for empty input", () => {
+    expect(groupHitsByNamespace([])).toEqual([]);
+  });
+
+  it("inserts a group header before each contiguous namespace run with counts", () => {
+    const hits = filterHits(catalogHits(fixture()), { hideNsfw: true });
+    const rows = groupHitsByNamespace(hits);
+    expect(
+      rows.map((r) =>
+        r.kind === "group"
+          ? `group:${r.namespace}:${r.namespaceName}:${r.count}`
+          : `route:${r.hit.routePath}`,
+      ),
+    ).toEqual([
+      "group:bilibili:哔哩哔哩:2",
+      "route:/bilibili/user/video/:id",
+      "route:/bilibili/platform/:area?",
+      "group:github:GitHub:2",
+      "route:/github/activity/:user",
+      "route:/github/issue/:user/:repo",
+    ]);
+    const ghGroup = rows[3];
+    expect(ghGroup.kind).toBe("group");
+    if (ghGroup.kind === "group") {
+      expect(ghGroup.namespaceUrl).toBe("https://github.com");
+    }
+  });
+
+  it("keeps non-contiguous runs separate when hits are interleaved", () => {
+    const hits = filterHits(catalogHits(fixture()), { hideNsfw: true });
+    const interleaved = [hits[0], hits[2], hits[1]];
+    const rows = groupHitsByNamespace(interleaved);
+    expect(rows.filter((r) => r.kind === "group")).toHaveLength(3);
+  });
+});
+
+describe("formatNamespaceDomain", () => {
+  it("strips scheme, www prefix, and path from URLs and bare hosts", () => {
+    expect(formatNamespaceDomain("bilibili.com")).toBe("bilibili.com");
+    expect(formatNamespaceDomain("https://www.bilibili.com/")).toBe("bilibili.com");
+    expect(formatNamespaceDomain("https://github.com/DIYgod/RSSHub")).toBe("github.com");
+    expect(formatNamespaceDomain("  ")).toBeNull();
+    expect(formatNamespaceDomain(null)).toBeNull();
+  });
+});
+
+describe("resolveRouteSite", () => {
+  it("resolves site name, url, and route name from the catalog", () => {
+    const cat = fixture();
+    expect(resolveRouteSite(cat, "/bilibili/user/video/:id")).toEqual({
+      namespace: "bilibili",
+      namespaceName: "哔哩哔哩",
+      namespaceUrl: null,
+      routeName: "UP 主投稿",
+    });
+    expect(resolveRouteSite(cat, "/github/activity/:user")).toEqual({
+      namespace: "github",
+      namespaceName: "GitHub",
+      namespaceUrl: "https://github.com",
+      routeName: "User activity",
+    });
+  });
+
+  it("falls back to the leading path segment when catalog is missing or unknown", () => {
+    expect(resolveRouteSite(undefined, "/bilibili/user/video/:id")).toEqual({
+      namespace: "bilibili",
+      namespaceName: "bilibili",
+      namespaceUrl: null,
+    });
+    expect(resolveRouteSite(fixture(), "/unknown/route")).toEqual({
+      namespace: "unknown",
+      namespaceName: "unknown",
+      namespaceUrl: null,
+    });
   });
 });

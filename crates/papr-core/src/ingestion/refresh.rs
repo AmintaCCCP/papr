@@ -507,6 +507,31 @@ async fn poll_parsers(
     total_new
 }
 
+fn should_migrate_x_feed_title(stored_title: &str, handle: &str) -> bool {
+    let trimmed = stored_title.trim();
+    let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+    stripped.eq_ignore_ascii_case(handle)
+}
+
+/// Migrate an existing X feed whose title is still its handle (or `@handle`)
+/// to the author's non-empty display name, respecting manual renames.
+fn migrate_x_feed_title_if_needed(
+    conn: &Connection,
+    feed_id: i64,
+    handle: &str,
+    display_name: &str,
+) {
+    let display_name = display_name.trim();
+    if display_name.is_empty() {
+        return;
+    }
+    if let Ok(Some(feed)) = db::feed_by_id(conn, feed_id) {
+        if should_migrate_x_feed_title(&feed.title, handle) {
+            let _ = db::update_feed_meta(conn, feed_id, Some(display_name), None, None, None);
+        }
+    }
+}
+
 /// The X (Twitter) leg: fetch each feed's timeline page through the X parser
 /// and ingest the tweets. Credentials are per-login-session and shared
 /// across feeds; the enabled toggle gates the whole leg.
@@ -566,6 +591,7 @@ async fn poll_x_feeds(
         match x::fetch_user_tweets(client, &auth_token, &ct0, &handle, &mut state).await {
             Ok(page) => {
                 let conn = db.lock().await;
+                migrate_x_feed_title_if_needed(&conn, *feed_id, &handle, &page.profile.display_name);
                 for tweet in &page.tweets {
                     let article = x::tweet_to_article(tweet);
                     let mut write_ok = false;
@@ -578,7 +604,12 @@ async fn poll_x_feeds(
                             // Re-render rows that already existed: without this a
                             // tweet stored before a renderer change or before its
                             // full article was fetched keeps the old markup.
-                            match db::refresh_parser_article_with_status(&conn, *feed_id, &article) {
+                            match db::refresh_parser_article_with_status(
+                                &conn,
+                                *feed_id,
+                                &article,
+                                rules,
+                            ) {
                                 Ok(
                                     db::ParserRefreshOutcome::Updated
                                     | db::ParserRefreshOutcome::Unchanged,
@@ -740,7 +771,8 @@ async fn poll_xiaohongshu_feeds(
             // the refreshed markup (and enclosures) into them.
             let conn = db.lock().await;
             for article in &retried {
-                let _ = db::refresh_parser_article(&conn, *feed_id, article);
+                let _ =
+                    db::refresh_parser_article_with_status(&conn, *feed_id, article, rules);
             }
         }
 
@@ -822,7 +854,8 @@ async fn poll_xiaohongshu_feeds(
                 total_new += inserted;
                 let conn = db.lock().await;
                 for article in &fresh {
-                    let _ = db::refresh_parser_article(&conn, *feed_id, article);
+                    let _ =
+                        db::refresh_parser_article_with_status(&conn, *feed_id, article, rules);
                 }
                 let _ = db::touch_feed(&conn, *feed_id);
             }
@@ -906,7 +939,8 @@ async fn poll_kuaishou_feeds(
                 total_new += inserted;
                 let conn = db.lock().await;
                 for article in &articles {
-                    let _ = db::refresh_parser_article(&conn, *feed_id, article);
+                    let _ =
+                        db::refresh_parser_article_with_status(&conn, *feed_id, article, rules);
                 }
                 let _ = db::touch_feed(&conn, *feed_id);
             }
@@ -1128,4 +1162,137 @@ async fn poll_rsshub(
         }
     }
     total_new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_x_feed_title_updates_handle_titles_only() {
+        let conn = db::test_conn();
+        let feed_handle = db::insert_feed(
+            &conn,
+            "https://x.com/jack",
+            Some("https://x.com/jack"),
+            "jack",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let feed_at_handle = db::insert_feed(
+            &conn,
+            "https://x.com/elonmusk",
+            Some("https://x.com/elonmusk"),
+            "@ElonMusk",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let feed_renamed = db::insert_feed(
+            &conn,
+            "https://x.com/naval",
+            Some("https://x.com/naval"),
+            "naval",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        // Manual rename sets custom_title = 1 — even if renamed to `@naval`,
+        // migration must not overwrite it.
+        db::rename_feed(&conn, feed_renamed, "@naval").unwrap();
+
+        let feed_custom_existing = db::insert_feed(
+            &conn,
+            "https://x.com/paulg",
+            Some("https://x.com/paulg"),
+            "Paul Graham's Feed",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+
+        // Empty display name leaves existing title intact.
+        migrate_x_feed_title_if_needed(&conn, feed_handle, "jack", "   ");
+        assert_eq!(db::feed_by_id(&conn, feed_handle).unwrap().unwrap().title, "jack");
+
+        // Non-empty display name migrates handle and @handle (case-insensitive).
+        migrate_x_feed_title_if_needed(&conn, feed_handle, "jack", "  Jack Dorsey  ");
+        assert_eq!(
+            db::feed_by_id(&conn, feed_handle).unwrap().unwrap().title,
+            "Jack Dorsey"
+        );
+
+        migrate_x_feed_title_if_needed(&conn, feed_at_handle, "elonmusk", "Elon Musk");
+        assert_eq!(
+            db::feed_by_id(&conn, feed_at_handle).unwrap().unwrap().title,
+            "Elon Musk"
+        );
+
+        // Manual rename and non-handle titles are preserved.
+        migrate_x_feed_title_if_needed(&conn, feed_renamed, "naval", "Naval");
+        assert_eq!(
+            db::feed_by_id(&conn, feed_renamed).unwrap().unwrap().title,
+            "@naval"
+        );
+
+        migrate_x_feed_title_if_needed(&conn, feed_custom_existing, "paulg", "Paul Graham");
+        assert_eq!(
+            db::feed_by_id(&conn, feed_custom_existing).unwrap().unwrap().title,
+            "Paul Graham's Feed"
+        );
+    }
+
+    #[test]
+    fn refresh_parser_article_migrates_existing_x_tweet_title_and_tco_link() {
+        let conn = db::test_conn();
+        let feed_id = db::insert_feed(
+            &conn,
+            "https://x.com/jack",
+            Some("https://x.com/jack"),
+            "jack",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        let old = db::NewArticle {
+            guid: "111".into(),
+            url: Some("https://x.com/jack/status/111".into()),
+            title: "jack".into(),
+            author: None,
+            summary: Some("hello https://example.com/page".into()),
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-tweet-body">hello <a href="https://example.com/page">https://t.co/abc</a></div></div>"#.into(),
+            ),
+            body_text: "hello https://example.com/page".into(),
+            image_url: None,
+            published_at: Some("2026-09-13T06:17:25+00:00".into()),
+            enclosures: Vec::new(),
+        };
+        assert!(db::upsert_article(&conn, feed_id, &old, false, &[]).unwrap());
+
+        let updated = db::NewArticle {
+            title: "Jack Dorsey".into(),
+            content_html: Some(
+                r#"<div class="x-tweet"><div class="x-tweet-body">hello <a href="https://example.com/page">https://example.com/page</a></div></div>"#.into(),
+            ),
+            ..old
+        };
+        assert_eq!(
+            db::refresh_parser_article_with_status(&conn, feed_id, &updated, &[]).unwrap(),
+            db::ParserRefreshOutcome::Updated
+        );
+        let stored = db::get_article(&conn, 1).unwrap();
+        assert_eq!(stored.title, "Jack Dorsey");
+        assert!(stored
+            .content_html
+            .as_deref()
+            .unwrap()
+            .contains(r#"<a href="https://example.com/page">https://example.com/page</a>"#));
+    }
 }

@@ -291,14 +291,17 @@ async fn add_x_feed(
     // for; queryId / rest_id caches are pure accelerators but cost nothing to
     // keep honest here.
     let tx = conn.unchecked_transaction()?;
-    // 用户名 as both feed and article title, per the parser's contract. The
-    // avatar doubles as the favicon (a favicon request to x.com would need
-    // the same cookies anyway).
+    // 作者显示名（为空时回退到 handle）作为 feed 标题；avatar 作为 favicon
+    //（请求 x.com 同样需要登录 Cookie）。
+    let feed_title = match page.profile.display_name.trim() {
+        "" => handle.clone(),
+        name => name.to_string(),
+    };
     let feed_id = db::insert_feed(
         &tx,
         feed_url,
         Some(feed_url),
-        &handle,
+        &feed_title,
         page.profile.bio.as_deref(),
         SourceType::X,
         folder_id,
@@ -314,13 +317,7 @@ async fn add_x_feed(
         let Some(effects) = db::article_precheck(&tx, feed_id, &article, dedup, &rules)? else {
             continue;
         };
-        let new_id = if effects.rewrites.is_empty() {
-            db::insert_article_row(&tx, feed_id, &article, effects.read, effects.starred)?
-        } else {
-            let mut rewritten = article.clone();
-            db::apply_rewrites(&mut rewritten, &effects.rewrites);
-            db::insert_article_row(&tx, feed_id, &rewritten, effects.read, effects.starred)?
-        };
+        let new_id = db::insert_article_with_effects(&tx, feed_id, &article, &effects)?;
         landed.extend(new_id);
     }
     parser_state.save(&tx);
@@ -345,7 +342,7 @@ async fn add_x_feed(
         id: feed_id,
         feed_url: feed_url.to_string(),
         site_url: Some(feed_url.to_string()),
-        title: handle,
+        title: feed_title,
         description: page.profile.bio,
         favicon_url: page.profile.avatar,
         folder_id,
@@ -1290,22 +1287,11 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
         let mut landed = Vec::new();
         for article in &parsed.articles {
             if let Some(effects) = db::article_precheck(&tx, id, article, dedup, &rules)? {
-                // Rewrites land on a clone; the borrow checker is happier with
-                // an owned option than with a conditional temporary.
-                let mut rewritten;
-                let stored: &db::NewArticle = if effects.rewrites.is_empty() {
-                    article
-                } else {
-                    rewritten = article.clone();
-                    db::apply_rewrites(&mut rewritten, &effects.rewrites);
-                    &rewritten
-                };
-                landed.extend(db::insert_article_row(
+                landed.extend(db::insert_article_with_effects(
                     &tx,
                     id,
-                    stored,
-                    effects.read,
-                    effects.starred,
+                    article,
+                    &effects,
                 )?);
             }
         }

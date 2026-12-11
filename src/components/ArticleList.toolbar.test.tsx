@@ -1,0 +1,225 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import ArticleList from "./ArticleList";
+import { useUi } from "../store";
+import i18n from "../i18n";
+import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
+
+vi.hoisted(() => {
+  if (
+    typeof globalThis.localStorage === "undefined" ||
+    typeof globalThis.localStorage?.getItem !== "function"
+  ) {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => void store.set(k, String(v)),
+        removeItem: (k: string) => void store.delete(k),
+        clear: () => store.clear(),
+      },
+    });
+  }
+});
+
+const h = vi.hoisted(() => ({
+  getSetting: vi.fn<(key: string) => Promise<string | null>>(async () => null),
+  listFeeds: vi.fn(async () => []),
+  listArticles: vi.fn(async () => []),
+  articleIndex: vi.fn(async () => null),
+  markAllRead: vi.fn(async () => 0),
+  setSetting: vi.fn(async () => {}),
+}));
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    getSetting: h.getSetting,
+    listFeeds: h.listFeeds,
+    listArticles: h.listArticles,
+    articleIndex: h.articleIndex,
+    markAllRead: h.markAllRead,
+    setSetting: h.setSetting,
+  };
+});
+
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  h.getSetting.mockReset().mockResolvedValue(null);
+  h.setSetting.mockReset().mockResolvedValue(undefined);
+  useUi.setState({
+    query: { kind: "all" },
+    queryLabel: "All",
+    unreadOnly: false,
+    sortOldest: false,
+    listAnchor: 0,
+    selectedArticleId: null,
+    viewMode: "list",
+    density: "cozy",
+    readerBackStack: [],
+  });
+});
+
+afterEach(async () => {
+  cleanup();
+  await flushVirtualizerTimers();
+});
+
+const renderToolbar = () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <ArticleList onToast={() => {}} />
+    </QueryClientProvider>,
+  );
+};
+
+describe("ArticleList toolbar controls", () => {
+  it("renders separate auto-translate toggle and AI dedup action outside any segmented group", async () => {
+    const { container } = renderToolbar();
+
+    const toggle = await waitFor(() =>
+      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    );
+    const dedupBtn = container.querySelector<HTMLButtonElement>(".list-action-btn");
+
+    expect(toggle).toBeTruthy();
+    expect(dedupBtn).toBeTruthy();
+    expect(toggle.closest(".s-seg")).toBeNull();
+    expect(dedupBtn!.closest(".s-seg")).toBeNull();
+    const toolbar = container.querySelector(".list-toolbar");
+    const toolbarActions = toolbar?.querySelector(".list-toolbar-actions");
+    expect(toolbarActions).toBeTruthy();
+    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(4);
+    expect(toggle.closest(".list-toolbar")).toBe(toolbar);
+    expect(dedupBtn!.closest(".list-toolbar")).toBe(toolbar);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(toggle.getAttribute("title")).toBe(i18n.t("articleList.translateToggleOff"));
+    // The toggle stays disabled until the stored mode has been read.
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith("list_translate_mode", "auto");
+    });
+    await waitFor(() => {
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+      expect(toggle.classList.contains("on")).toBe(true);
+      expect(toggle.getAttribute("title")).toBe(i18n.t("articleList.translateToggleOn"));
+    });
+
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith("list_translate_mode", "off");
+      expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    });
+  });
+
+  it("hides the AI dedup action button in starred view while keeping the translate toggle", async () => {
+    act(() => useUi.setState({ query: { kind: "starred" } }));
+    const { container } = renderToolbar();
+
+    await waitFor(() => {
+      expect(container.querySelector(".list-toggle-btn")).toBeTruthy();
+    });
+    expect(container.querySelector(".list-action-btn")).toBeNull();
+  });
+
+  it("ignores rapid double-clicks while saving and re-enables on error for retry", async () => {
+    let rejectFirst!: (err: Error) => void;
+    h.setSetting.mockImplementationOnce(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectFirst = reject;
+        }),
+    );
+
+    const { container } = renderToolbar();
+    const toggle = await waitFor(() =>
+      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    );
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+
+    fireEvent.click(toggle);
+    expect(toggle.disabled).toBe(true);
+    fireEvent.click(toggle);
+    expect(h.setSetting).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      rejectFirst(new Error("save failed"));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(toggle.disabled).toBe(false));
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledTimes(2);
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    });
+  });
+
+  it("disables the translate toggle while list_translate_mode is still loading", async () => {
+    let resolveMode!: (val: string | null) => void;
+    h.getSetting.mockImplementation((key?: string) =>
+      key === "list_translate_mode"
+        ? new Promise<string | null>((resolve) => {
+            resolveMode = resolve;
+          })
+        : Promise.resolve(null),
+    );
+
+    const { container } = renderToolbar();
+    const toggle = await waitFor(() =>
+      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    );
+    expect(toggle.disabled).toBe(true);
+    fireEvent.click(toggle);
+    expect(h.setSetting).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveMode("auto");
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(toggle.disabled).toBe(false);
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    });
+  });
+
+  it("allows saving Original directly when loading list_translate_mode fails", async () => {
+    h.getSetting.mockImplementation((key?: string) =>
+      key === "list_translate_mode"
+        ? Promise.reject(new Error("read failed"))
+        : Promise.resolve(null),
+    );
+
+    const { container, getByRole } = renderToolbar();
+    const group = await waitFor(() =>
+      getByRole("group", { name: i18n.t("articleList.translateMode") }),
+    );
+    expect(container.querySelector(".list-toggle-btn")).toBeNull();
+
+    const originalBtn = group.querySelectorAll("button")[0];
+    const autoBtn = group.querySelectorAll("button")[1];
+    expect(originalBtn.textContent).toBe(i18n.t("articleList.translateOffShort"));
+    expect(autoBtn.textContent).toBe(i18n.t("articleList.translateAutoShort"));
+
+    fireEvent.click(originalBtn);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith("list_translate_mode", "off");
+    });
+    expect(h.setSetting).toHaveBeenCalledTimes(1);
+
+    const toggle = await waitFor(() =>
+      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    );
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+  });
+});

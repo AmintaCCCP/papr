@@ -114,8 +114,21 @@ export default function Sidebar({
   const qc = useQueryClient();
   const actions = useArticleActions();
   const query = useUi((s) => s.query);
-  const select = useUi((s) => s.select);
+  const selectStore = useUi((s) => s.select);
   const briefingOpen = useUi((s) => s.briefingOpen);
+  const select = (nextQuery: ArticleQuery, label: string) => {
+    const sameView = !briefingOpen && sameQuery(nextQuery, query);
+    selectStore(nextQuery, label);
+    if (sameView) {
+      useUi.getState().consumePendingListRefresh();
+      void qc.invalidateQueries({ queryKey: ["articles"] });
+      void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+      if (nextQuery.kind === "topic") {
+        void qc.invalidateQueries({ queryKey: ["topic-articles", nextQuery.value] });
+        void qc.invalidateQueries({ queryKey: ["topic-timeline", nextQuery.value] });
+      }
+    }
+  };
   const setBriefingOpen = useUi((s) => s.setBriefingOpen);
   const aiChatOpen = useUi((s) => s.aiChatOpen);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
@@ -808,12 +821,6 @@ export default function Sidebar({
           active={briefingOpen}
           onClick={() => setBriefingOpen(true)}
         />
-        <SbItem
-          icon="chat"
-          label={t("ai.title")}
-          active={aiChatOpen}
-          onClick={() => setAiChatOpen(!aiChatOpen)}
-        />
 
         <div className="sb-section-title">
           <span>{t("topics.sectionTitle")}</span>
@@ -1076,6 +1083,22 @@ export default function Sidebar({
         ))}
 
         <div style={{ height: 30 }} />
+      </div>
+
+      <div className="sb-ai-bar">
+        <button
+          type="button"
+          className={`sb-ai-toggle ${aiChatOpen ? "active" : ""}`}
+          aria-pressed={aiChatOpen}
+          onClick={() => setAiChatOpen(!aiChatOpen)}
+          title={`${t("ai.title")} (${modCombo("J")})`}
+        >
+          <span className="sb-ai-icon">
+            <Icon name="chat" size={14} />
+          </span>
+          <span className="sb-ai-label">{t("ai.title")}</span>
+          <kbd className="sb-ai-kbd">{modCombo("J")}</kbd>
+        </button>
       </div>
 
       <div className="sb-footer">

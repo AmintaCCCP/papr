@@ -537,10 +537,8 @@ fn encode_query_value(value: &str) -> String {
 /// The user resolved via `UserByScreenName`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XUserProfile {
-    // `display_name` is informational (retweets share the followed author's
-    // name, so it must not become the article author); the title contract is
-    // the handle.
     pub rest_id: String,
+    /// Display name from the user profile (empty when the payload omitted it).
     pub display_name: String,
     pub bio: Option<String>,
     /// Avatar URL (the ~48px `_normal` variant — plenty for a favicon).
@@ -730,15 +728,24 @@ fn split_on_entities(
 }
 
 /// Build tweet HTML: `full_text` with t.co links resolved to their
-/// `expanded_url`, media rendered below the text, newlines → `<br/>`.
+/// `expanded_url` (used for both `href` and visible text), media rendered below
+/// the text, newlines → `<br/>`.
 /// Output still passes through `sanitize` at ingestion — this only escapes.
 fn render_tweet_html(full_text: &str, entities: &[TextEntity], media: &[XMedia]) -> String {
     let mut html = split_on_entities(full_text, entities, |entity, segment| match &entity.href {
-        Some(href) => format!(
-            "<a href=\"{}\">{}</a>",
-            escape_html_text(href),
-            escape_html_text(segment)
-        ),
+        Some(href) => {
+            let target = escape_html_text(href);
+            let orig = escape_html_text(segment);
+            if target == orig || !is_tco_url(segment) {
+                format!("<a href=\"{target}\">{target}</a>")
+            } else {
+                // Keep the original `t.co` text on the expanded anchor so
+                // highlights saved against the short link still resolve
+                // after a refresh rewrites the body (Reader.tsx uses the same
+                // attribute for the render-time rewrite).
+                format!("<a href=\"{target}\" data-orig-text=\"{orig}\">{target}</a>")
+            }
+        }
         None => String::new(),
     })
     .replace('\n', "<br/>");
@@ -849,8 +856,9 @@ pub fn parse_user_by_screen_name(body: &str) -> XResult<XUserProfile> {
         .pointer("/core/name")
         .or_else(|| result.pointer("/legacy/name"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("user")
+        .unwrap_or_default()
         .to_string();
     let bio = result
         .pointer("/profile_bio/description")
@@ -927,6 +935,20 @@ fn extract_media(legacy: &serde_json::Value) -> Vec<XMedia> {
     )
 }
 
+fn resolved_entity_href(url: &serde_json::Value) -> Option<String> {
+    url.get("expanded_url")
+        .and_then(|u| u.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            url.get("url")
+                .and_then(|u| u.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
+}
+
 /// Build the text-range entities for one tweet: `urls` become anchors to
 /// their `expanded_url`, media t.co placeholders become dropped ranges.
 fn tweet_text_entities(legacy: &serde_json::Value) -> Vec<TextEntity> {
@@ -945,11 +967,7 @@ fn tweet_text_entities(legacy: &serde_json::Value) -> Vec<TextEntity> {
             entities.push(TextEntity {
                 start: start.min(u64::from(u32::MAX)) as usize,
                 end: end.min(u64::from(u32::MAX)) as usize,
-                href: url
-                    .get("expanded_url")
-                    .or_else(|| url.get("url"))
-                    .and_then(|u| u.as_str())
-                    .map(str::to_string),
+                href: resolved_entity_href(url),
             });
         }
     }
@@ -1038,11 +1056,7 @@ fn text_source(
                 entities.push(TextEntity {
                     start,
                     end,
-                    href: url
-                        .get("expanded_url")
-                        .or_else(|| url.get("url"))
-                        .and_then(|u| u.as_str())
-                        .map(str::to_string),
+                    href: resolved_entity_href(url),
                 });
             }
         }
@@ -1209,7 +1223,8 @@ fn card_head(
     let handle = handle.unwrap_or_default();
     let name = escape_html_text(
         author_name
-            .filter(|n| !n.trim().is_empty())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
             .unwrap_or(handle),
     );
     let chip_html = chip
@@ -1255,6 +1270,13 @@ fn nested_block(tweet: &XNestedTweet) -> String {
     )
 }
 
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Read `(display name, screen name)` off a tweet result, modern `core` shape
 /// first, then the legacy one. Screen names are lowercased to match the feed
 /// URL convention; an invalid one is dropped rather than rendered.
@@ -1263,9 +1285,11 @@ fn result_author(result: &serde_json::Value) -> (Option<String>, Option<String>)
     let name = user
         .and_then(|u| u.pointer("/core/name"))
         .or_else(|| user.and_then(|u| u.pointer("/legacy/name")))
+        .or_else(|| result.pointer("/user/core/name"))
         .or_else(|| result.pointer("/user/legacy/name"))
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
     let handle = user
         .and_then(|u| u.pointer("/legacy/screen_name"))
@@ -1338,7 +1362,12 @@ fn nested_tweet(result: &serde_json::Value) -> Option<XNestedTweet> {
 
 /// Map one timeline entry's tweet (`result` value) to an [`XTweet`], or
 /// `None` when the entry is a tombstone / reference without full text.
-fn tweet_from_result(result: &serde_json::Value, handle: &str, entry_id: &str) -> Option<XTweet> {
+fn tweet_from_result(
+    result: &serde_json::Value,
+    handle: &str,
+    entry_id: &str,
+    profile_display_name: Option<&str>,
+) -> Option<XTweet> {
     if result.get("__typename").and_then(|t| t.as_str()) == Some("TweetTombstone") {
         return None;
     }
@@ -1394,7 +1423,10 @@ fn tweet_from_result(result: &serde_json::Value, handle: &str, entry_id: &str) -
         .and_then(|c| c.as_str())
         .and_then(tweet_created_at_to_rfc3339)
         .or_else(|| tweet_snowflake_to_rfc3339(&tweet_id));
-    let (author_name, author_handle) = result_author(tweet_obj);
+    let (tweet_author_name, author_handle) = result_author(tweet_obj);
+    let author_name = tweet_author_name
+        .or_else(|| result_author(result).0)
+        .or_else(|| non_empty_trimmed(profile_display_name));
     let url = format!(
         "https://x.com/{}/status/{tweet_id}",
         author_handle.as_deref().unwrap_or(handle)
@@ -1473,6 +1505,14 @@ fn tweet_from_result(result: &serde_json::Value, handle: &str, entry_id: &str) -
 /// with the timeline payload); X "Article" tweets render as their linked
 /// title until the enrichment pass swaps in the full article body.
 pub fn parse_user_tweets_json(body: &str, handle: &str) -> XResult<Vec<XTweet>> {
+    parse_user_tweets_json_with_profile(body, handle, None)
+}
+
+fn parse_user_tweets_json_with_profile(
+    body: &str,
+    handle: &str,
+    profile_display_name: Option<&str>,
+) -> XResult<Vec<XTweet>> {
     let data: serde_json::Value =
         serde_json::from_str(body).map_err(|e| XError::Parse(e.to_string()))?;
     check_graphql_errors(&data, "UserTweets")?;
@@ -1482,6 +1522,13 @@ pub fn parse_user_tweets_json(body: &str, handle: &str) -> XResult<Vec<XTweet>> 
     if result.get("__typename").and_then(|t| t.as_str()) == Some("UserUnavailable") {
         return Err(XError::Unavailable("user unavailable".into()));
     }
+    let fallback_display_name = non_empty_trimmed(
+        result
+            .pointer("/core/name")
+            .or_else(|| result.pointer("/legacy/name"))
+            .and_then(|v| v.as_str()),
+    )
+    .or_else(|| non_empty_trimmed(profile_display_name));
     let instructions = result
         .pointer("/timeline_v2/timeline/instructions")
         .or_else(|| result.pointer("/timeline/timeline/instructions"))
@@ -1499,7 +1546,9 @@ pub fn parse_user_tweets_json(body: &str, handle: &str) -> XResult<Vec<XTweet>> 
                     .into_iter()
                     .flatten()
                 {
-                    if let Some(tweet) = tweet_from_entry(entry, handle) {
+                    if let Some(tweet) =
+                        tweet_from_entry(entry, handle, fallback_display_name.as_deref())
+                    {
                         // The same tweet can surface twice (pinned +
                         // timeline); the DB dedupes, keep the page honest.
                         if seen.insert(tweet.id.clone()) {
@@ -1514,7 +1563,9 @@ pub fn parse_user_tweets_json(body: &str, handle: &str) -> XResult<Vec<XTweet>> 
             // like any other, deduped by tweet id against the regular page.
             Some("TimelinePinEntry") => {
                 if let Some(entry) = instruction.get("entry") {
-                    if let Some(tweet) = tweet_from_entry(entry, handle) {
+                    if let Some(tweet) =
+                        tweet_from_entry(entry, handle, fallback_display_name.as_deref())
+                    {
                         if seen.insert(tweet.id.clone()) {
                             tweets.push(tweet);
                         }
@@ -1529,32 +1580,43 @@ pub fn parse_user_tweets_json(body: &str, handle: &str) -> XResult<Vec<XTweet>> 
 
 /// Map one timeline (or pin) entry to an [`XTweet`]; cursor entries, promoted
 /// content and tombstones yield `None`.
-fn tweet_from_entry(entry: &serde_json::Value, handle: &str) -> Option<XTweet> {
+fn tweet_from_entry(
+    entry: &serde_json::Value,
+    handle: &str,
+    profile_display_name: Option<&str>,
+) -> Option<XTweet> {
     let entry_id = entry.get("entryId").and_then(|e| e.as_str()).unwrap_or("");
     if !entry_id.starts_with("tweet-") {
         return None;
     }
     entry
         .pointer("/content/itemContent/tweet_results/result")
-        .and_then(|r| tweet_from_result(r, handle, entry_id))
+        .and_then(|r| tweet_from_result(r, handle, entry_id, profile_display_name))
 }
 
 /// Map one fetched tweet to an article row — the single definition shared by
 /// the add flow, the refresh leg (and any future consumer). guid is the tweet
 /// id (stable across fetches, so the (feed_id, guid) dedup makes refreshes
-/// idempotent); the title is the user's handle — the parser's contract — and
-/// the body is the rendered tweet card (author head, content, any nested
-/// retweet/quote) with the first photo promoted to the thumbnail and the best
-/// mp4 exposed as a video enclosure.
+/// idempotent); the title is the author's display name (falling back to the
+/// handle when missing), and the body is the rendered tweet card (author head,
+/// content, any nested retweet/quote) with the first photo promoted to the
+/// thumbnail and the best mp4 exposed as a video enclosure.
 pub fn tweet_to_article(t: &XTweet) -> crate::db::NewArticle {
     // The HTML is built from escaped fragments above and re-sanitized here
     // with the permalink as base, so the ammonia allow-list has the final say
     // on every tag and URL before storage.
     let content_html = crate::sanitize::sanitize_parser(&t.content_html, Some(&t.url));
+    let title = t
+        .author_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&t.handle)
+        .to_string();
     crate::db::NewArticle {
         guid: t.id.clone(),
         url: Some(t.url.clone()),
-        title: t.handle.clone(),
+        title,
         author: None,
         summary: Some(t.text.clone()),
         content_html: Some(content_html),
@@ -1752,13 +1814,24 @@ fn block_ranges(
     out
 }
 
-/// The `data.url` of the LINK entity registered under `key`.
+fn is_tco_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(path) = lower
+        .strip_prefix("https://t.co/")
+        .or_else(|| lower.strip_prefix("http://t.co/"))
+    else {
+        return false;
+    };
+    !path.is_empty()
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'?' | b'=' | b'&' | b'%' | b'.'))
+}
+
+/// The `data.expanded_url` (or `data.url`) of the LINK entity registered under `key`.
 fn v_url(entity_map: &BTreeMap<usize, &serde_json::Value>, key: i64) -> Option<String> {
-    entity_map
-        .get(&(key.max(0) as usize))
-        .and_then(|v| v.pointer("/data/url"))
-        .and_then(|u| u.as_str())
-        .map(str::to_string)
+    let entry = entity_map.get(&(key.max(0) as usize))?;
+    entry.get("data").and_then(resolved_entity_href)
 }
 
 /// Render one block's text with its entity + style ranges. `plain` produces
@@ -1848,28 +1921,66 @@ fn render_block_text(
                     }
                 }
             } else if !suppressed {
-                for (_, _, k) in &active {
-                    match k {
-                        BlockRange::Bold => out.push_str("<strong>"),
-                        BlockRange::Italic => out.push_str("<em>"),
-                        BlockRange::Link(url) => {
-                            out.push_str(&format!("<a href=\"{}\">", escape_html_text(url)))
+                // Check whether any active LINK range covers a full `t.co` URL
+                // that expands to a non-t.co destination; if so, emit the
+                // expanded URL once on the link's first segment and swallow
+                // any split continuation segments (e.g. overlapping Bold).
+                let link_expansion = active.iter().rev().find_map(|(s, e, k)| match k {
+                    BlockRange::Link(url) => {
+                        let full_slice = text[to_byte(*s)..to_byte(*e)].trim();
+                        if is_tco_url(full_slice) && !is_tco_url(url) {
+                            Some((*s, full_slice.to_string(), url.as_str()))
+                        } else {
+                            None
                         }
-                        BlockRange::Drop => {}
                     }
-                }
-                let escaped = escape_html_text(segment);
-                if is_code {
-                    out.push_str(&escaped);
-                } else {
-                    out.push_str(&escaped.replace("\r\n", "<br/>").replace('\n', "<br/>"));
-                }
-                for (_, _, k) in active.iter().rev() {
-                    match k {
-                        BlockRange::Bold => out.push_str("</strong>"),
-                        BlockRange::Italic => out.push_str("</em>"),
-                        BlockRange::Link(_) => out.push_str("</a>"),
-                        BlockRange::Drop => {}
+                    _ => None,
+                });
+                let swallow_continuation =
+                    matches!(link_expansion.as_ref(), Some((s, _, _)) if *s < seg_start);
+                if !swallow_continuation {
+                    for (_, _, k) in &active {
+                        match k {
+                            BlockRange::Bold => out.push_str("<strong>"),
+                            BlockRange::Italic => out.push_str("<em>"),
+                            BlockRange::Link(url) => {
+                                let orig = link_expansion
+                                    .as_ref()
+                                    .filter(|entry| entry.0 == seg_start)
+                                    .map(|entry| entry.1.as_str());
+                                match orig {
+                                    Some(orig) => out.push_str(&format!(
+                                        "<a href=\"{}\" data-orig-text=\"{}\">",
+                                        escape_html_text(url),
+                                        escape_html_text(orig)
+                                    )),
+                                    None => out.push_str(&format!(
+                                        "<a href=\"{}\">",
+                                        escape_html_text(url)
+                                    )),
+                                }
+                            }
+                            BlockRange::Drop => {}
+                        }
+                    }
+                    let display_text = link_expansion
+                        .as_ref()
+                        .filter(|entry| entry.0 == seg_start)
+                        .map(|entry| entry.2)
+                        .unwrap_or(segment);
+                    let escaped = escape_html_text(display_text);
+                    if is_code {
+                        out.push_str(&escaped);
+                    } else {
+                        out.push_str(&escaped.replace("\r\n", "<br/>").replace('\n', "<br/>"));
+                    }
+                    for (_, _, k) in active.iter().rev() {
+                        match k {
+                            BlockRange::Bold => out.push_str("</strong>"),
+                            BlockRange::Italic => out.push_str("</em>"),
+                            BlockRange::Link(_) => out.push_str("</a>"),
+                            BlockRange::Drop => {}
+                        }
                     }
                 }
             }
@@ -2537,7 +2648,8 @@ pub async fn fetch_user_tweets(
         )
         .await;
     }
-    let mut tweets = parse_user_tweets_json(&body?, handle)?;
+    let mut tweets =
+        parse_user_tweets_json_with_profile(&body?, handle, Some(&profile.display_name))?;
     enrich_article_tweets(client, auth_token, ct0, handle, &mut tweets, state).await;
     Ok(XUserPage { profile, tweets })
 }
@@ -2913,9 +3025,15 @@ mod tests {
         assert!(t.content_html.contains(
             r#"<a class="x-permalink" href="https://x.com/jack/status/111">2026-09-13</a>"#
         ));
+        assert!(t.content_html.contains(
+            r#"<div class="x-tweet-body">hello <a href="https://example.com/page" data-orig-text="https://t.co/abc">https://example.com/page</a> world</div>"#
+        ));
+        // The short link survives only as the re-anchoring mapping, never as
+        // visible body text.
         assert!(t
             .content_html
-            .contains(r#"<div class="x-tweet-body">hello <a href="https://example.com/page">https://t.co/abc</a> world</div>"#));
+            .contains(r#"data-orig-text="https://t.co/abc""#));
+        assert!(!t.content_html.contains(">https://t.co/abc<"));
         // Only who-posted-what: no duplicated title/handle line inside the body.
         assert!(!t.content_html.contains("x-chip"));
         assert!(t.content_html.ends_with("</div>"));
@@ -3014,7 +3132,7 @@ mod tests {
         );
         assert!(
             t.content_html
-                .contains(r#"original words <a href="https://example.com/orig">"#)
+                .contains(r#"original words <a href="https://example.com/orig" data-orig-text="https://t.co/orig">"#)
         );
 
         // The list snippet and thumbnail follow the visible content.
@@ -3099,10 +3217,10 @@ mod tests {
         // The body is the full note text — the truncation never leaks in.
         assert!(t.content_html.contains("第 281 字之后的完整正文"));
         assert!(t.content_html.contains("😀"));
-        assert!(
-            t.content_html
-                .contains(r#"<a href="https://example.com/long">https://t.co/long</a>"#)
-        );
+        assert!(t.content_html.contains(
+            r#"<a href="https://example.com/long" data-orig-text="https://t.co/long">https://example.com/long</a>"#
+        ));
+        assert!(!t.content_html.contains(">https://t.co/long<"));
         // The trailing t.co media placeholder is dropped from the text and
         // the photo renders below instead — once, with no leftover leading char.
         assert!(!t.content_html.contains("t.co/pic"));
@@ -3460,8 +3578,8 @@ mod tests {
         assert!(html.contains(r#"class="x-tweet""#));
         assert!(html.contains(r#"class="x-quote""#));
         assert!(!html.contains("<script"));
-        // Title stays the handle contract; the card carries the authorship.
-        assert_eq!(article.title, "jack");
+        // Title uses the author's display name; the card carries the full authorship.
+        assert_eq!(article.title, "Display Name");
         assert_eq!(article.guid, "800");
         assert!(article.enclosures.is_empty());
     }
@@ -3478,7 +3596,7 @@ mod tests {
             href: Some("https://example.com".into()),
         }];
         let html = render_tweet_html(full_text, &entities, &[]);
-        assert!(html.starts_with("😀 <a href=\"https://example.com\">h</a>i there"));
+        assert!(html.starts_with("😀 <a href=\"https://example.com\">https://example.com</a>i there"));
         let text = tweet_plain_text(full_text, &entities);
         assert_eq!(text, "😀 https://example.comi there");
 
@@ -3493,8 +3611,9 @@ mod tests {
         }];
         let live_html = render_tweet_html(live_text, &live_entities, &[]);
         assert!(live_html.contains(
-            r#"关注我们 👉 <a href="https://github.com/nexu-io/openmotion">https://t.co/WtckFYQ20q</a>"#
+            r#"关注我们 👉 <a href="https://github.com/nexu-io/openmotion" data-orig-text="https://t.co/WtckFYQ20q">https://github.com/nexu-io/openmotion</a>"#
         ));
+        assert!(!live_html.contains(">https://t.co/WtckFYQ20q<"));
     }
 
     #[test]
@@ -4021,5 +4140,238 @@ mod tests {
             false,
         );
         assert_eq!(html_styled, "<strong>第一行<br/>第二行</strong>");
+    }
+
+    #[test]
+    fn tweet_to_article_prefers_trimmed_display_name_and_falls_back_to_handle() {
+        let mut t = article_tweet("101");
+        t.author_name = Some("  Jack Dorsey  ".into());
+        assert_eq!(tweet_to_article(&t).title, "Jack Dorsey");
+
+        t.author_name = Some("   ".into());
+        assert_eq!(tweet_to_article(&t).title, "jack");
+
+        t.author_name = None;
+        assert_eq!(tweet_to_article(&t).title, "jack");
+    }
+
+    #[test]
+    fn author_name_falls_back_to_profile_display_name_across_tweet_shapes() {
+        // Normal tweet, quote tweet, retweet, and X article all without
+        // per-tweet `core.user_results` — profile display name fills them in.
+        let body = json!({
+            "data": {"user": {"result": {"__typename": "User", "timeline_v2": {"timeline": {"instructions": [
+                {"type": "TimelineAddEntries", "entries": [
+                    {"entryId": "tweet-1", "content": {"entryType": "TimelineTimelineItem", "itemContent": {"tweet_results": {"result": {
+                        "__typename": "Tweet", "rest_id": "1",
+                        "legacy": {"full_text": "normal post", "created_at": "Sun Sep 13 06:00:00 +0000 2026", "entities": {}}
+                    }}}}},
+                    {"entryId": "tweet-2", "content": {"entryType": "TimelineTimelineItem", "itemContent": {"tweet_results": {"result": {
+                        "__typename": "Tweet", "rest_id": "2",
+                        "quoted_status_result": {"result": {
+                            "rest_id": "20",
+                            "core": {"user_results": {"result": {"__typename": "User", "core": {"name": "Quoted Author"}, "legacy": {"screen_name": "quoted"}}}},
+                            "legacy": {"full_text": "quoted", "created_at": "Sun Sep 13 05:00:00 +0000 2026", "entities": {}}
+                        }},
+                        "legacy": {"full_text": "quoting this", "created_at": "Sun Sep 13 06:10:00 +0000 2026", "entities": {}}
+                    }}}}},
+                    {"entryId": "tweet-3", "content": {"entryType": "TimelineTimelineItem", "itemContent": {"tweet_results": {"result": {
+                        "__typename": "Tweet", "rest_id": "3",
+                        "legacy": {
+                            "full_text": "RT @orig: hello",
+                            "created_at": "Sun Sep 13 06:20:00 +0000 2026",
+                            "entities": {},
+                            "retweeted_status_result": {"result": {
+                                "rest_id": "30",
+                                "core": {"user_results": {"result": {"__typename": "User", "core": {"name": "Orig Author"}, "legacy": {"screen_name": "orig"}}}},
+                                "legacy": {"full_text": "hello", "created_at": "Sun Sep 13 04:00:00 +0000 2026", "entities": {}}
+                            }}
+                        }
+                    }}}}},
+                    {"entryId": "tweet-4", "content": {"entryType": "TimelineTimelineItem", "itemContent": {"tweet_results": {"result": {
+                        "__typename": "Tweet", "rest_id": "4",
+                        "article": {"article_results": {"result": {"__typename": "TweetArticle", "title": "Long Read"}}},
+                        "legacy": {
+                            "full_text": "https://t.co/art",
+                            "created_at": "Sun Sep 13 06:30:00 +0000 2026",
+                            "entities": {"urls": [{"url": "https://t.co/art", "expanded_url": "https://x.com/i/article/4", "indices": [0, 16]}]}
+                        }
+                    }}}}}
+                ]}
+            ]}}}}}
+        })
+        .to_string();
+
+        let tweets = parse_user_tweets_json_with_profile(&body, "jack", Some("  Jack Dorsey  "))
+            .unwrap();
+        assert_eq!(tweets.len(), 4);
+        for t in &tweets {
+            assert_eq!(t.author_name.as_deref(), Some("Jack Dorsey"));
+            assert!(t.content_html.contains("<strong>Jack Dorsey</strong>"));
+            assert_eq!(tweet_to_article(t).title, "Jack Dorsey");
+        }
+
+        // Without any display name anywhere, `tweet_to_article` falls back to handle.
+        let fallback_tweets = parse_user_tweets_json(&body, "jack").unwrap();
+        for t in &fallback_tweets {
+            assert_eq!(t.author_name, None);
+            assert_eq!(tweet_to_article(t).title, "jack");
+        }
+    }
+
+    #[test]
+    fn expanded_urls_replace_tco_display_text_in_quotes_retweets_and_articles() {
+        // Quote tweet with t.co links in both commentary and quoted tweet.
+        let quote_body = json!({
+            "data": {"user": {"result": {"__typename": "User", "timeline_v2": {"timeline": {"instructions": [
+                {"type": "TimelineAddEntries", "entries": [
+                    {"entryId": "tweet-500", "content": {"entryType": "TimelineTimelineItem", "itemContent": {"tweet_results": {"result": {
+                        "__typename": "Tweet", "rest_id": "500",
+                        "core": {"user_results": {"result": {"__typename": "User", "core": {"name": "Jack"}, "legacy": {"screen_name": "jack"}}}},
+                        "quoted_status_result": {"result": {
+                            "rest_id": "499",
+                            "core": {"user_results": {"result": {"__typename": "User", "core": {"name": "Quoted"}, "legacy": {"screen_name": "quoted"}}}},
+                            "legacy": {
+                                "full_text": "source https://t.co/q1",
+                                "created_at": "Fri Sep 11 08:00:00 +0000 2026",
+                                "entities": {"urls": [{"url": "https://t.co/q1", "expanded_url": "https://example.com/quoted", "indices": [7, 22]}]}
+                            }
+                        }},
+                        "legacy": {
+                            "full_text": "commentary https://t.co/c1",
+                            "created_at": "Sun Sep 13 06:30:00 +0000 2026",
+                            "entities": {"urls": [{"url": "https://t.co/c1", "expanded_url": "https://example.com/comment", "indices": [11, 26]}]}
+                        }
+                    }}}}}
+                ]}
+            ]}}}}}
+        })
+        .to_string();
+        let quote_tweets = parse_user_tweets_json(&quote_body, "jack").unwrap();
+        let qt = &quote_tweets[0];
+        assert!(qt.content_html.contains(
+            r#"<a href="https://example.com/comment" data-orig-text="https://t.co/c1">https://example.com/comment</a>"#
+        ));
+        assert!(qt.content_html.contains(
+            r#"<a href="https://example.com/quoted" data-orig-text="https://t.co/q1">https://example.com/quoted</a>"#
+        ));
+        assert!(!qt.content_html.contains(">https://t.co/c1<"));
+        assert!(!qt.content_html.contains(">https://t.co/q1<"));
+
+        // Retweet with t.co link in original tweet.
+        let rt_tweets = parse_user_tweets_json(&retweet_fixture(), "jack").unwrap();
+        let rt = &rt_tweets[0];
+        assert!(rt.content_html.contains(
+            r#"<a href="https://example.com/orig" data-orig-text="https://t.co/orig">https://example.com/orig</a>"#
+        ));
+        assert!(!rt.content_html.contains(">https://t.co/orig<"));
+
+        // X Article DraftJS block with raw t.co link text vs custom label.
+        let article_state = json!({
+            "content_state": {"blocks": [
+                {"key": "a", "type": "unstyled", "text": "raw https://t.co/art1 and custom",
+                 "entityRanges": [
+                     {"key": 0, "offset": 4, "length": 17},
+                     {"key": 1, "offset": 26, "length": 6}
+                 ],
+                 "inlineStyleRanges": []}
+            ], "entityMap": [
+                {"key": "0", "value": {"type": "LINK", "data": {"url": "https://example.com/raw"}}},
+                {"key": "1", "value": {"type": "LINK", "data": {"url": "https://example.com/custom"}}}
+            ], "media_entities": []}
+        });
+        let (html, _) = render_content_state(&article_state).unwrap();
+        assert!(html.contains(
+            r#"<a href="https://example.com/raw" data-orig-text="https://t.co/art1">https://example.com/raw</a>"#
+        ));
+        assert!(html.contains(r#"<a href="https://example.com/custom">custom</a>"#));
+        assert!(!html.contains(">https://t.co/art1<"));
+    }
+
+    #[test]
+    fn user_by_screen_name_omits_missing_display_name() {
+        let body = r#"{"data":{"user":{"result":{"__typename":"User","rest_id":"42","core":{"name":"   "}}}}}"#;
+        let profile = parse_user_by_screen_name(body).unwrap();
+        assert_eq!(profile.display_name, "");
+    }
+
+    #[test]
+    fn draftjs_links_fallback_when_expanded_url_blank_and_expand_across_overlapping_styles() {
+        // Blank/null expanded_url must fall back to valid `url`.
+        let fallback_state = json!({
+            "content_state": {"blocks": [
+                {"key": "a", "type": "unstyled", "text": "one and two",
+                 "entityRanges": [
+                     {"key": 0, "offset": 0, "length": 3},
+                     {"key": 1, "offset": 8, "length": 3}
+                 ],
+                 "inlineStyleRanges": []}
+            ], "entityMap": [
+                {"key": "0", "value": {"type": "LINK", "data": {"expanded_url": "   ", "url": "https://example.com/one"}}},
+                {"key": "1", "value": {"type": "LINK", "data": {"expanded_url": null, "url": "https://example.com/two"}}}
+            ], "media_entities": []}
+        });
+        let (fallback_html, fallback_plain) = render_content_state(&fallback_state).unwrap();
+        assert!(fallback_html.contains(r#"<a href="https://example.com/one">one</a>"#));
+        assert!(fallback_html.contains(r#"<a href="https://example.com/two">two</a>"#));
+        assert!(fallback_plain.contains("https://example.com/one"));
+        assert!(fallback_plain.contains("https://example.com/two"));
+
+        // Overlapping Bold at the tail ([13, 16)) or head ([0, 5)) of a t.co LINK ([0, 16))
+        // must still expand to the destination URL once without trailing `abc` fragments.
+        let overlap_state = json!({
+            "content_state": {"blocks": [
+                {"key": "b1", "type": "unstyled", "text": "https://t.co/abc",
+                 "entityRanges": [{"key": 0, "offset": 0, "length": 16}],
+                 "inlineStyleRanges": [{"offset": 13, "length": 3, "style": "Bold"}]},
+                {"key": "b2", "type": "unstyled", "text": "https://t.co/xyz",
+                 "entityRanges": [{"key": 1, "offset": 0, "length": 16}],
+                 "inlineStyleRanges": [{"offset": 0, "length": 5, "style": "Bold"}]}
+            ], "entityMap": [
+                {"key": "0", "value": {"type": "LINK", "data": {"url": "https://example.com"}}},
+                {"key": "1", "value": {"type": "LINK", "data": {"url": "https://example.org"}}}
+            ], "media_entities": []}
+        });
+        let (overlap_html, overlap_plain) = render_content_state(&overlap_state).unwrap();
+        assert_eq!(
+            overlap_html
+                .matches(r#"<a href="https://example.com" data-orig-text="https://t.co/abc">https://example.com</a>"#)
+                .count(),
+            1
+        );
+        assert!(!overlap_html.contains("https://example.comabc"));
+        assert!(overlap_html.contains(r#"<a href="https://example.org" data-orig-text="https://t.co/xyz">"#));
+        let visible_overlap = crate::sanitize::html_to_text(&overlap_html);
+        assert!(!visible_overlap.contains("t.co"));
+        assert!(!overlap_plain.contains("t.co"));
+        assert!(visible_overlap.contains("https://example.com"));
+        assert!(visible_overlap.contains("https://example.org"));
+        assert_eq!(overlap_html.matches("https://example.org").count(), 2); // href + text
+        assert!(!overlap_html.contains("https://example.orgxyz"));
+
+        // A LINK range whose visible text combines a t.co URL with extra custom
+        // prose (e.g. "https://t.co/abc (备用入口)") must keep the custom label
+        // instead of overwriting the whole range with the expanded URL, while a
+        // bare t.co URL still expands.
+        let labeled = "https://t.co/abc (备用入口) and https://t.co/def";
+        let custom_len = "https://t.co/abc (备用入口)".encode_utf16().count();
+        let bare_off = "https://t.co/abc (备用入口) and ".encode_utf16().count();
+        let bare_len = "https://t.co/def".encode_utf16().count();
+        let labeled_state = json!({
+            "content_state": {"blocks": [
+                {"key": "c1", "type": "unstyled", "text": labeled,
+                 "entityRanges": [
+                     {"key": 0, "offset": 0, "length": custom_len},
+                     {"key": 1, "offset": bare_off, "length": bare_len}
+                 ],
+                 "inlineStyleRanges": []}
+            ], "entityMap": [
+                {"key": "0", "value": {"type": "LINK", "data": {"url": "https://example.com"}}},
+                {"key": "1", "value": {"type": "LINK", "data": {"url": "https://example.net"}}}
+            ], "media_entities": []}
+        });
+        let (labeled_html, _) = render_content_state(&labeled_state).unwrap();
+        assert!(labeled_html.contains(r#"<a href="https://example.com">https://t.co/abc (备用入口)</a>"#));
+        assert!(labeled_html.contains(r#"<a href="https://example.net" data-orig-text="https://t.co/def">https://example.net</a>"#));
     }
 }

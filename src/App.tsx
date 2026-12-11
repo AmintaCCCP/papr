@@ -285,21 +285,66 @@ export default function App() {
   // left the list that was being protected. User-initiated refreshes (⌘R,
   // mark-all-read) still refetch immediately — explicit intent.
   useEffect(() => {
-    const un1 = listen("feeds-updated", () => {
+    // A refresh emits `feeds-updated` every few seconds for as long as its
+    // slower legs run, so invalidate once per burst instead of once per event;
+    // otherwise the sidebar refetched its whole query set for minutes.
+    const invalidateSidebarCounts = () => {
       qc.invalidateQueries({ queryKey: ["feeds"] });
+      qc.invalidateQueries({ queryKey: ["folders"] });
       qc.invalidateQueries({ queryKey: ["counts"] });
+      qc.invalidateQueries({ queryKey: ["tags"] });
+    };
+    // Topic lanes follow `feeds-updated` through Sidebar's own listener (the
+    // single owner of those keys); `mobile-sync` has no such listener, so
+    // that path invalidates them here.
+    const invalidateTopics = () => {
+      qc.invalidateQueries({ queryKey: ["topics"] });
+      qc.invalidateQueries({ queryKey: ["topic-articles"] });
+      qc.invalidateQueries({ queryKey: ["article-topics"] });
+    };
+    let disposed = false;
+    let flush: number | null = null;
+    const scheduleRefresh = () => {
+      // Record the pending list refresh at once: a navigation in the next
+      // 500 ms must see the flag, and no later timer tick can re-trigger the
+      // list's effect for it. Only the query invalidation is coalesced.
       useUi.getState().markListRefreshPending();
-    });
-    const un2 = listen("mobile-sync", () => {
-      qc.invalidateQueries({ queryKey: ["feeds"] });
-      qc.invalidateQueries({ queryKey: ["counts"] });
-      useUi.getState().markListRefreshPending();
-      qc.invalidateQueries({ queryKey: ["article"] });
-      qc.invalidateQueries({ queryKey: ["cp-search"] });
-    });
+      if (flush != null) return;
+      flush = window.setTimeout(() => {
+        flush = null;
+        if (disposed) return;
+        invalidateSidebarCounts();
+      }, 500);
+    };
+    const unlisteners: Array<() => void> = [];
+    const register = (p: Promise<() => void>) => {
+      void p
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisteners.push(fn);
+        })
+        .catch(() => {});
+    };
+
+    register(listen("feeds-updated", scheduleRefresh));
+    register(
+      listen("mobile-sync", () => {
+        if (disposed) return;
+        if (flush != null) {
+          window.clearTimeout(flush);
+          flush = null;
+        }
+        invalidateSidebarCounts();
+        invalidateTopics();
+        useUi.getState().markListRefreshPending();
+        qc.invalidateQueries({ queryKey: ["article"] });
+        qc.invalidateQueries({ queryKey: ["cp-search"] });
+      }),
+    );
     return () => {
-      un1.then((f) => f());
-      un2.then((f) => f());
+      disposed = true;
+      if (flush != null) window.clearTimeout(flush);
+      for (const fn of unlisteners) fn();
     };
   }, [qc]);
 

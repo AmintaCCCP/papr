@@ -1,6 +1,10 @@
 (function () {
   "use strict";
 
+  if (window.navigator.standalone === true) {
+    document.documentElement.classList.add("is-standalone");
+  }
+
   const I18N = {
     zh: {
       unread: "未读",
@@ -49,6 +53,8 @@
       dedupCancelled: "已取消去重",
       dedupSearchBlocked: "搜索时无法去重，请先清空搜索",
       dedupDisabled: "桌面端未开启手机端 AI 去重",
+      expandFolder: "展开文件夹",
+      collapseFolder: "折叠文件夹",
     },
     en: {
       unread: "Unread",
@@ -97,6 +103,8 @@
       dedupCancelled: "Dedup cancelled",
       dedupSearchBlocked: "Clear the search before running dedup",
       dedupDisabled: "AI dedup is disabled for the mobile web service",
+      expandFolder: "Expand folder",
+      collapseFolder: "Collapse folder",
     },
     ja: {
       unread: "未読",
@@ -145,6 +153,8 @@
       dedupCancelled: "重複整理をキャンセルしました",
       dedupSearchBlocked: "検索中は重複整理を実行できません。検索をクリアしてください",
       dedupDisabled: "モバイル Web の AI 重複整理が無効になっています",
+      expandFolder: "フォルダを展開",
+      collapseFolder: "フォルダを折りたたむ",
     },
   };
 
@@ -178,10 +188,33 @@
     },
   };
 
+  const COLLAPSED_FOLDERS_KEY = "papr_mobile_collapsed_folders";
+  function loadCollapsedFolders() {
+    try {
+      const raw = localStorage.getItem(COLLAPSED_FOLDERS_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed
+        : {};
+    } catch {
+      return {};
+    }
+  }
+  function saveCollapsedFolders() {
+    try {
+      localStorage.setItem(
+        COLLAPSED_FOLDERS_KEY,
+        JSON.stringify(state.collapsedFolders),
+      );
+    } catch {}
+  }
+
   const state = {
     lang: "zh",
     folders: [],
     feeds: [],
+    collapsedFolders: loadCollapsedFolders(),
     counts: { unread: 0, starred: 0, readLater: 0 },
     integrations: null,
     dedupEnabled: false,
@@ -434,8 +467,30 @@
     return "Papr";
   }
 
+  function renderFeedItem(feed, isChild) {
+    const q = state.query;
+    const act = q.kind === "feed" && q.value === feed.id ? "active" : "";
+    return `<button type="button" class="nav-item${isChild ? " is-child" : ""} ${act}" data-kind="feed" data-value="${feed.id}">
+      <span class="nav-item-label">${escapeHtml(feed.title)}</span>
+      <span class="nav-count">${feed.unreadCount || ""}</span>
+    </button>`;
+  }
+
+  function bindNavItemClicks(root) {
+    root.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const kind = btn.getAttribute("data-kind");
+        const rawVal = btn.getAttribute("data-value");
+        state.query = { kind, value: rawVal ? Number(rawVal) : null };
+        closeDrawer();
+        loadArticles(true);
+      });
+    });
+  }
+
   function renderDrawer() {
     const box = $("drawer-content");
+    const prevScrollTop = box.scrollTop;
     const q = state.query;
     const isAct = (kind, value = null) =>
       q.kind === kind && (value === null || q.value === value) ? "active" : "";
@@ -448,7 +503,7 @@
       { kind: "readLater", label: tr("readLater"), count: state.counts.readLater },
     ];
     for (const s of smart) {
-      html += `<button class="nav-item ${isAct(s.kind)}" data-kind="${s.kind}">
+      html += `<button type="button" class="nav-item ${isAct(s.kind)}" data-kind="${s.kind}">
         <span class="nav-item-label">${escapeHtml(s.label)}</span>
         <span class="nav-count">${s.count || ""}</span>
       </button>`;
@@ -458,17 +513,38 @@
       html += `<div class="nav-section-title">${escapeHtml(tr("folders"))}</div>`;
       for (const folder of state.folders) {
         const folderFeeds = state.feeds.filter((f) => f.folderId === folder.id);
+        const hasFeeds = folderFeeds.length > 0;
+        const isCollapsed = hasFeeds && Boolean(state.collapsedFolders[String(folder.id)]);
         const unread = folderFeeds.reduce((sum, f) => sum + (f.unreadCount || 0), 0);
-        html += `<button class="nav-item ${isAct("folder", folder.id)}" data-kind="folder" data-value="${folder.id}">
-          <span class="nav-item-label">📁 ${escapeHtml(folder.name)}</span>
-          <span class="nav-count">${unread || ""}</span>
-        </button>`;
-        for (const feed of folderFeeds) {
-          html += `<button class="nav-item is-child ${isAct("feed", feed.id)}" data-kind="feed" data-value="${feed.id}">
-            <span class="nav-item-label">${escapeHtml(feed.title)}</span>
-            <span class="nav-count">${feed.unreadCount || ""}</span>
+        const folderAct = isAct("folder", folder.id);
+
+        html += `<div class="nav-folder-group" data-folder-id="${folder.id}">`;
+        html += `<div class="nav-folder-row ${folderAct}">`;
+        if (hasFeeds) {
+          const toggleLabel = isCollapsed ? tr("expandFolder") : tr("collapseFolder");
+          html += `<button type="button" class="nav-folder-toggle${isCollapsed ? " is-collapsed" : ""}" data-folder-id="${folder.id}" aria-expanded="${!isCollapsed}" aria-label="${escapeHtml(toggleLabel)}">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
           </button>`;
+        } else {
+          html += `<span class="nav-folder-spacer" aria-hidden="true"></span>`;
         }
+        html += `<button type="button" class="nav-item nav-folder-btn ${folderAct}" data-kind="folder" data-value="${folder.id}">
+            <span class="nav-item-label">📁 ${escapeHtml(folder.name)}</span>
+            <span class="nav-count">${unread || ""}</span>
+          </button>`;
+        html += `</div>`;
+        if (hasFeeds) {
+          html += `<div class="nav-folder-children${isCollapsed ? " hidden" : ""}">`;
+          if (!isCollapsed) {
+            for (const feed of folderFeeds) {
+              html += renderFeedItem(feed, true);
+            }
+          }
+          html += `</div>`;
+        }
+        html += `</div>`;
       }
     }
 
@@ -476,21 +552,48 @@
     if (ungrouped.length > 0) {
       html += `<div class="nav-section-title">${escapeHtml(tr("feeds"))}</div>`;
       for (const feed of ungrouped) {
-        html += `<button class="nav-item ${isAct("feed", feed.id)}" data-kind="feed" data-value="${feed.id}">
-          <span class="nav-item-label">${escapeHtml(feed.title)}</span>
-          <span class="nav-count">${feed.unreadCount || ""}</span>
-        </button>`;
+        html += renderFeedItem(feed, false);
       }
     }
 
     box.innerHTML = html;
-    box.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const kind = btn.getAttribute("data-kind");
-        const rawVal = btn.getAttribute("data-value");
-        state.query = { kind, value: rawVal ? Number(rawVal) : null };
-        closeDrawer();
-        loadArticles(true);
+    box.scrollTop = prevScrollTop;
+    bindNavItemClicks(box);
+
+    box.querySelectorAll(".nav-folder-toggle").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const fid = btn.getAttribute("data-folder-id");
+        const nextCollapsed = !Boolean(state.collapsedFolders[fid]);
+        if (nextCollapsed) {
+          state.collapsedFolders[fid] = true;
+        } else {
+          delete state.collapsedFolders[fid];
+        }
+        saveCollapsedFolders();
+        btn.classList.toggle("is-collapsed", nextCollapsed);
+        btn.setAttribute("aria-expanded", String(!nextCollapsed));
+        btn.setAttribute(
+          "aria-label",
+          nextCollapsed ? tr("expandFolder") : tr("collapseFolder"),
+        );
+        const group = btn.closest(".nav-folder-group");
+        const childrenEl = group && group.querySelector(".nav-folder-children");
+        if (childrenEl) {
+          if (nextCollapsed) {
+            childrenEl.innerHTML = "";
+            childrenEl.classList.add("hidden");
+          } else {
+            const folderFeeds = state.feeds.filter(
+              (f) => f.folderId != null && String(f.folderId) === fid,
+            );
+            childrenEl.innerHTML = folderFeeds
+              .map((f) => renderFeedItem(f, true))
+              .join("");
+            childrenEl.classList.remove("hidden");
+            bindNavItemClicks(childrenEl);
+          }
+        }
       });
     });
   }

@@ -61,6 +61,49 @@ export function dedupeById<T extends { id: number }>(items: T[]): T[] {
   return out;
 }
 
+/**
+ * Compute the next `OFFSET` page parameter for `ArticleList`'s infinite query.
+ *
+ * When a list is live-filtered (`unreadOnly`, `unread`, `starred`, `readLater`),
+ * mutating rows in the loaded window (e.g. reading articles as you scroll)
+ * shrinks the SQL result set before `lastParam + pageSize`, which would skip
+ * unread items right after the loaded window. Anchoring the next offset to the
+ * count of loaded items that still match the live filter keeps pagination
+ * contiguous, while falling back to advancing past `lastParam + pageSize` if
+ * a background prepend filled `lastPage` entirely with already-seen ids.
+ */
+export function nextBrowseOffset(
+  lastPage: readonly ArticleSummary[],
+  allPages: readonly (readonly ArticleSummary[])[],
+  lastParam: number,
+  firstParam: number,
+  pageSize: number,
+  query: ArticleQuery,
+  unreadOnly: boolean,
+): number | undefined {
+  if (lastPage.length < pageSize) return undefined;
+  const filterUnread = unreadOnly || query.kind === "unread";
+  const filterStarred = query.kind === "starred";
+  const filterReadLater = query.kind === "readLater";
+  if (!filterUnread && !filterStarred && !filterReadLater) {
+    return lastParam + pageSize;
+  }
+  const loaded = dedupeById(allPages.flat());
+  const liveCount = loaded.filter((a) => {
+    if (filterUnread && a.isRead) return false;
+    if (filterStarred && !a.isStarred) return false;
+    if (filterReadLater && !a.readLater) return false;
+    return true;
+  }).length;
+  const desired = firstParam + liveCount;
+  const prevIds = new Set(allPages.slice(0, -1).flat().map((a) => a.id));
+  const addedByLast = lastPage.filter((a) => !prevIds.has(a.id)).length;
+  if (addedByLast === 0) {
+    return Math.max(desired, lastParam + pageSize);
+  }
+  return desired;
+}
+
 /** How many rows of a freshly fetched page are genuinely new to the list —
  *  ids absent from the `knownIds` snapshot of the rows already loaded. Under
  *  OFFSET paging the fetched page can overlap the cached pages (see
