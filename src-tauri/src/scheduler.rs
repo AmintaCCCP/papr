@@ -52,8 +52,19 @@ pub async fn refresh_all(
     };
 
     let client = state.http();
-    let mut last_progress_emit: Option<std::time::Instant> = None;
-    let mut pending_new: usize = 0;
+    // Coalesced sidebar updates: the first `FeedDone` in a window emits at
+    // once; later ones accumulate and a trailing task flushes them when the
+    // three-second floor elapses. Relying on the next `FeedDone` alone would
+    // drop the last feed's count until the end-of-refresh emit, because the
+    // newsletter/parser/RSSHub legs emit no `FeedDone`.
+    #[derive(Default)]
+    struct FeedEmitState {
+        pending_new: usize,
+        last_emit: Option<std::time::Instant>,
+        timer_armed: bool,
+        finished: bool,
+    }
+    let emit_state = std::sync::Arc::new(std::sync::Mutex::new(FeedEmitState::default()));
     let summary = refresh::refresh_core(
         &state.db,
         &client,
@@ -67,14 +78,43 @@ pub async fn refresh_all(
             // queries (and re-arm the list-refresh flag) over and over for
             // the whole length of a slow refresh.
             if let RefreshProgress::FeedDone { new_articles, .. } = &event {
-                pending_new += *new_articles;
-                if pending_new > 0
-                    && last_progress_emit
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                let mut st = emit_state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.pending_new += *new_articles;
+                if st.pending_new == 0 {
+                    // Nothing new to announce.
+                } else if st
+                    .last_emit
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                 {
-                    let _ = app.emit("feeds-updated", pending_new);
-                    pending_new = 0;
-                    last_progress_emit = Some(std::time::Instant::now());
+                    let count = st.pending_new;
+                    st.pending_new = 0;
+                    st.last_emit = Some(std::time::Instant::now());
+                    drop(st);
+                    let _ = app.emit("feeds-updated", count);
+                } else if !st.timer_armed {
+                    let remaining = Duration::from_secs(3)
+                        .saturating_sub(st.last_emit.map(|t| t.elapsed()).unwrap_or_default());
+                    st.timer_armed = true;
+                    drop(st);
+                    let app = app.clone();
+                    let emit_state = emit_state.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(remaining).await;
+                        let mut st = emit_state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        st.timer_armed = false;
+                        if st.finished || st.pending_new == 0 {
+                            return;
+                        }
+                        let count = st.pending_new;
+                        st.pending_new = 0;
+                        st.last_emit = Some(std::time::Instant::now());
+                        drop(st);
+                        let _ = app.emit("feeds-updated", count);
+                    });
                 }
             }
             if let Some(p) = &progress {
@@ -83,6 +123,16 @@ pub async fn refresh_all(
         },
     )
     .await?;
+
+    // The refresh finished: the total emit below supersedes anything still
+    // pending, so a trailing timer that has not run yet must not fire.
+    {
+        let mut st = emit_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        st.finished = true;
+        st.pending_new = 0;
+    }
 
     // Background scheduler with nothing due this cycle: bow out before the
     // heavier tail (sync, notifications, tray) so an idle tick is genuinely idle.

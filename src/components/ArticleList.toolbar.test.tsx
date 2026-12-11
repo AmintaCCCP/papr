@@ -99,6 +99,8 @@ describe("ArticleList toolbar controls", () => {
     expect(dedupBtn!.closest(".list-toolbar")).toBe(toolbar);
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
     expect(toggle.getAttribute("title")).toBe(i18n.t("articleList.translateToggleOff"));
+    // The toggle stays disabled until the stored mode has been read.
+    await waitFor(() => expect(toggle.disabled).toBe(false));
 
     fireEvent.click(toggle);
     await waitFor(() => {
@@ -140,6 +142,7 @@ describe("ArticleList toolbar controls", () => {
     const toggle = await waitFor(() =>
       container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
+    await waitFor(() => expect(toggle.disabled).toBe(false));
 
     fireEvent.click(toggle);
     expect(toggle.disabled).toBe(true);

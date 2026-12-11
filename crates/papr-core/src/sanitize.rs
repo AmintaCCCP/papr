@@ -96,6 +96,9 @@ pub fn sanitize_parser(html: &str, base: Option<&str>) -> String {
     // pass over content we authored.
     let mut builder = base_builder();
     builder.add_generic_attributes(["class"]);
+    // `data-orig-text` keeps the pre-expansion `t.co` label of an X link so
+    // highlights saved against the short link still anchor after a refresh.
+    builder.add_tag_attributes("a", ["data-orig-text"]);
     let cleaned = clean_with(builder, html, base);
     keep_parser_classes(&cleaned)
 }

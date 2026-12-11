@@ -732,12 +732,20 @@ fn split_on_entities(
 /// the text, newlines → `<br/>`.
 /// Output still passes through `sanitize` at ingestion — this only escapes.
 fn render_tweet_html(full_text: &str, entities: &[TextEntity], media: &[XMedia]) -> String {
-    let mut html = split_on_entities(full_text, entities, |entity, _segment| match &entity.href {
-        Some(href) => format!(
-            "<a href=\"{}\">{}</a>",
-            escape_html_text(href),
-            escape_html_text(href)
-        ),
+    let mut html = split_on_entities(full_text, entities, |entity, segment| match &entity.href {
+        Some(href) => {
+            let target = escape_html_text(href);
+            let orig = escape_html_text(segment);
+            if target == orig || !is_tco_url(segment) {
+                format!("<a href=\"{target}\">{target}</a>")
+            } else {
+                // Keep the original `t.co` text on the expanded anchor so
+                // highlights saved against the short link still resolve
+                // after a refresh rewrites the body (Reader.tsx uses the same
+                // attribute for the render-time rewrite).
+                format!("<a href=\"{target}\" data-orig-text=\"{orig}\">{target}</a>")
+            }
+        }
         None => String::new(),
     })
     .replace('\n', "<br/>");
@@ -1921,28 +1929,44 @@ fn render_block_text(
                     BlockRange::Link(url) => {
                         let full_slice = text[to_byte(*s)..to_byte(*e)].trim();
                         if is_tco_url(full_slice) && !is_tco_url(url) {
-                            Some((*s, url.as_str()))
+                            Some((*s, full_slice.to_string(), url.as_str()))
                         } else {
                             None
                         }
                     }
                     _ => None,
                 });
-                let swallow_continuation = matches!(link_expansion, Some((s, _)) if s < seg_start);
+                let swallow_continuation =
+                    matches!(link_expansion.as_ref(), Some((s, _, _)) if *s < seg_start);
                 if !swallow_continuation {
                     for (_, _, k) in &active {
                         match k {
                             BlockRange::Bold => out.push_str("<strong>"),
                             BlockRange::Italic => out.push_str("<em>"),
                             BlockRange::Link(url) => {
-                                out.push_str(&format!("<a href=\"{}\">", escape_html_text(url)))
+                                let orig = link_expansion
+                                    .as_ref()
+                                    .filter(|entry| entry.0 == seg_start)
+                                    .map(|entry| entry.1.as_str());
+                                match orig {
+                                    Some(orig) => out.push_str(&format!(
+                                        "<a href=\"{}\" data-orig-text=\"{}\">",
+                                        escape_html_text(url),
+                                        escape_html_text(orig)
+                                    )),
+                                    None => out.push_str(&format!(
+                                        "<a href=\"{}\">",
+                                        escape_html_text(url)
+                                    )),
+                                }
                             }
                             BlockRange::Drop => {}
                         }
                     }
                     let display_text = link_expansion
-                        .filter(|(s, _)| *s == seg_start)
-                        .map(|(_, url)| url)
+                        .as_ref()
+                        .filter(|entry| entry.0 == seg_start)
+                        .map(|entry| entry.2)
                         .unwrap_or(segment);
                     let escaped = escape_html_text(display_text);
                     if is_code {
@@ -3001,10 +3025,15 @@ mod tests {
         assert!(t.content_html.contains(
             r#"<a class="x-permalink" href="https://x.com/jack/status/111">2026-09-13</a>"#
         ));
+        assert!(t.content_html.contains(
+            r#"<div class="x-tweet-body">hello <a href="https://example.com/page" data-orig-text="https://t.co/abc">https://example.com/page</a> world</div>"#
+        ));
+        // The short link survives only as the re-anchoring mapping, never as
+        // visible body text.
         assert!(t
             .content_html
-            .contains(r#"<div class="x-tweet-body">hello <a href="https://example.com/page">https://example.com/page</a> world</div>"#));
-        assert!(!t.content_html.contains("https://t.co/abc"));
+            .contains(r#"data-orig-text="https://t.co/abc""#));
+        assert!(!t.content_html.contains(">https://t.co/abc<"));
         // Only who-posted-what: no duplicated title/handle line inside the body.
         assert!(!t.content_html.contains("x-chip"));
         assert!(t.content_html.ends_with("</div>"));
@@ -3103,7 +3132,7 @@ mod tests {
         );
         assert!(
             t.content_html
-                .contains(r#"original words <a href="https://example.com/orig">"#)
+                .contains(r#"original words <a href="https://example.com/orig" data-orig-text="https://t.co/orig">"#)
         );
 
         // The list snippet and thumbnail follow the visible content.
@@ -3188,11 +3217,10 @@ mod tests {
         // The body is the full note text — the truncation never leaks in.
         assert!(t.content_html.contains("第 281 字之后的完整正文"));
         assert!(t.content_html.contains("😀"));
-        assert!(
-            t.content_html
-                .contains(r#"<a href="https://example.com/long">https://example.com/long</a>"#)
-        );
-        assert!(!t.content_html.contains("https://t.co/long"));
+        assert!(t.content_html.contains(
+            r#"<a href="https://example.com/long" data-orig-text="https://t.co/long">https://example.com/long</a>"#
+        ));
+        assert!(!t.content_html.contains(">https://t.co/long<"));
         // The trailing t.co media placeholder is dropped from the text and
         // the photo renders below instead — once, with no leftover leading char.
         assert!(!t.content_html.contains("t.co/pic"));
@@ -3583,9 +3611,9 @@ mod tests {
         }];
         let live_html = render_tweet_html(live_text, &live_entities, &[]);
         assert!(live_html.contains(
-            r#"关注我们 👉 <a href="https://github.com/nexu-io/openmotion">https://github.com/nexu-io/openmotion</a>"#
+            r#"关注我们 👉 <a href="https://github.com/nexu-io/openmotion" data-orig-text="https://t.co/WtckFYQ20q">https://github.com/nexu-io/openmotion</a>"#
         ));
-        assert!(!live_html.contains("https://t.co/WtckFYQ20q"));
+        assert!(!live_html.contains(">https://t.co/WtckFYQ20q<"));
     }
 
     #[test]
@@ -4221,22 +4249,22 @@ mod tests {
         .to_string();
         let quote_tweets = parse_user_tweets_json(&quote_body, "jack").unwrap();
         let qt = &quote_tweets[0];
-        assert!(qt
-            .content_html
-            .contains(r#"<a href="https://example.com/comment">https://example.com/comment</a>"#));
-        assert!(qt
-            .content_html
-            .contains(r#"<a href="https://example.com/quoted">https://example.com/quoted</a>"#));
-        assert!(!qt.content_html.contains("https://t.co/c1"));
-        assert!(!qt.content_html.contains("https://t.co/q1"));
+        assert!(qt.content_html.contains(
+            r#"<a href="https://example.com/comment" data-orig-text="https://t.co/c1">https://example.com/comment</a>"#
+        ));
+        assert!(qt.content_html.contains(
+            r#"<a href="https://example.com/quoted" data-orig-text="https://t.co/q1">https://example.com/quoted</a>"#
+        ));
+        assert!(!qt.content_html.contains(">https://t.co/c1<"));
+        assert!(!qt.content_html.contains(">https://t.co/q1<"));
 
         // Retweet with t.co link in original tweet.
         let rt_tweets = parse_user_tweets_json(&retweet_fixture(), "jack").unwrap();
         let rt = &rt_tweets[0];
-        assert!(rt
-            .content_html
-            .contains(r#"<a href="https://example.com/orig">https://example.com/orig</a>"#));
-        assert!(!rt.content_html.contains("https://t.co/orig"));
+        assert!(rt.content_html.contains(
+            r#"<a href="https://example.com/orig" data-orig-text="https://t.co/orig">https://example.com/orig</a>"#
+        ));
+        assert!(!rt.content_html.contains(">https://t.co/orig<"));
 
         // X Article DraftJS block with raw t.co link text vs custom label.
         let article_state = json!({
@@ -4253,9 +4281,11 @@ mod tests {
             ], "media_entities": []}
         });
         let (html, _) = render_content_state(&article_state).unwrap();
-        assert!(html.contains(r#"<a href="https://example.com/raw">https://example.com/raw</a>"#));
+        assert!(html.contains(
+            r#"<a href="https://example.com/raw" data-orig-text="https://t.co/art1">https://example.com/raw</a>"#
+        ));
         assert!(html.contains(r#"<a href="https://example.com/custom">custom</a>"#));
-        assert!(!html.contains("https://t.co/art1"));
+        assert!(!html.contains(">https://t.co/art1<"));
     }
 
     #[test]

@@ -1496,7 +1496,11 @@ pub fn refresh_parser_article_with_status(
     // Re-apply the same literal rewrites the insert path applied. Without this
     // a refresh that re-renders an existing tweet (e.g. a degraded timeline
     // stub after a failed detail fetch) would write the raw title back and
-    // silently undo a `rewrite` rule.
+    // silently undo a `rewrite` rule. Keep the un-rewritten input: the
+    // downgrade guard below must match rules against the original title, not
+    // against a title this function already rewrote, or a non-idempotent rule
+    // (`Jack` -> `Jack Dorsey`) would run twice.
+    let incoming = a;
     let rewrites = matching_rewrites(feed_id, a, rules);
     let rewritten;
     let a: &NewArticle = if rewrites.is_empty() {
@@ -1584,7 +1588,7 @@ pub fn refresh_parser_article_with_status(
         // The title stays the incoming one so title-based conditions see the
         // raw handle/display name they were written against; the body fields
         // come from the stored row so full-text conditions still match.
-        let mut stored_source = a.clone();
+        let mut stored_source = incoming.clone();
         stored_source.summary = stored_summary.clone();
         stored_source.content_html = content_html.clone();
         stored_source.body_text = stored_body.clone().unwrap_or_else(|| body_text.clone());

@@ -1017,7 +1017,10 @@ export default function ArticleList({ onToast }: Props) {
             type="button"
             className={`list-toggle-btn${listTranslateMode === "auto" ? " on" : ""}`}
             aria-pressed={listTranslateMode === "auto"}
-            disabled={savingTranslateMode}
+            disabled={
+              savingTranslateMode ||
+              (!listTranslateModeSetting.isFetched && !listTranslateModeSetting.isError)
+            }
             title={t(
               listTranslateMode === "auto"
                 ? "articleList.translateToggleOn"

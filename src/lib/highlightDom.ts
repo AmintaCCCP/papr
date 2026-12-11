@@ -66,8 +66,10 @@ function wrapRange(
   spans: TextSpan[],
   start: number,
   end: number,
-  hl: Highlight,
+  group: Highlight[],
 ): HTMLElement[] {
+  const primary = group[0];
+  const ids = group.map((h) => h.id);
   const marks: HTMLElement[] = [];
   for (const span of spans) {
     const nodeEnd = span.start + span.node.data.length;
@@ -82,11 +84,14 @@ function wrapRange(
     range.setEnd(span.node, localEnd);
 
     const mark = document.createElement("mark");
-    mark.dataset.hl = String(hl.id);
-    mark.style.backgroundColor = highlightBg(hl.color);
+    mark.dataset.hl = String(primary.id);
+    // Highlights that resolve to exactly the same range share one mark; keep
+    // every id so none of them is silently dropped from the database view.
+    if (ids.length > 1) mark.dataset.hlIds = ids.join(",");
+    mark.style.backgroundColor = highlightBg(primary.color);
     mark.style.borderRadius = "2px";
     mark.style.cursor = "pointer";
-    if (hl.note.trim()) mark.dataset.note = "1";
+    if (group.some((h) => h.note.trim())) mark.dataset.note = "1";
     try {
       range.surroundContents(mark);
       marks.push(mark);
@@ -247,7 +252,7 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
         };
         const currentMatch = findAnchorScored(text, anchor);
         const legacyMatch = findAnchorScored(view.legacyText, anchor);
-        if (currentMatch) {
+        if (currentMatch && !preferLegacy(currentMatch, legacyMatch)) {
           for (const seg of view.segments) {
             if (
               seg.anchorEl &&
@@ -295,6 +300,12 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
   // highlight expanded to the whole anchor plus a new highlight on part of the
   // expanded URL. Both stay visible when the inner one lands first.
   const initialLen = new Map<number, number>();
+  // Highlights whose resolved range is identical — a legacy short-link
+  // highlight expanded to the whole anchor plus a new highlight on the whole
+  // expanded URL — map to the same characters. Wrapping them separately would
+  // leave the later one with no unmarked text and silently orphan it, so group
+  // them and wrap each group once with every id recorded on the mark.
+  const rangeKeys = new Map<number, string | null>();
   for (const hl of highlights) {
     const { spans, text } = collectTextSpans(root);
     const anchor = anchorOf(hl);
@@ -305,19 +316,36 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
         ? legacyResult
         : currentMatch;
     initialLen.set(hl.id, range ? range.end - range.start : Number.POSITIVE_INFINITY);
+    rangeKeys.set(hl.id, range ? `${range.start}:${range.end}` : null);
   }
-  const ordered = [...highlights].sort((x, y) => {
-    const dx = initialLen.get(x.id) ?? Number.POSITIVE_INFINITY;
-    const dy = initialLen.get(y.id) ?? Number.POSITIVE_INFINITY;
+  const groups = new Map<string, Highlight[]>();
+  const unresolved: Highlight[] = [];
+  for (const hl of highlights) {
+    const key = rangeKeys.get(hl.id);
+    if (key == null) {
+      unresolved.push(hl);
+      continue;
+    }
+    const group = groups.get(key);
+    if (group) group.push(hl);
+    else groups.set(key, [hl]);
+  }
+  const orderedKeys = [...groups.keys()].sort((x, y) => {
+    const gx = groups.get(x)!;
+    const gy = groups.get(y)!;
+    const dx = initialLen.get(gx[0].id) ?? Number.POSITIVE_INFINITY;
+    const dy = initialLen.get(gy[0].id) ?? Number.POSITIVE_INFINITY;
     if (dx !== dy) return dx - dy;
-    return x.textOffset - y.textOffset;
+    return Math.min(...gx.map((h) => h.textOffset)) - Math.min(...gy.map((h) => h.textOffset));
   });
 
-  const orphaned: number[] = [];
-  // Each wrap mutates the DOM, so re-collect spans per highlight.
-  for (const hl of ordered) {
+  const orphaned: number[] = unresolved.map((hl) => hl.id);
+  // Each wrap mutates the DOM, so re-collect spans per group.
+  for (const key of orderedKeys) {
+    const group = groups.get(key)!;
+    const rep = group[0];
     const { spans, text } = collectTextSpans(root);
-    const anchor = anchorOf(hl);
+    const anchor = anchorOf(rep);
     const currentMatch = findAnchorScored(text, anchor);
     const legacyResult = findLegacyRewrittenRange(spans, anchor);
     const range =
@@ -327,10 +355,10 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
           ? { start: currentMatch.start, end: currentMatch.end }
           : null;
     if (!range) {
-      orphaned.push(hl.id);
+      orphaned.push(...group.map((hl) => hl.id));
       continue;
     }
-    wrapRange(spans, range.start, range.end, hl);
+    wrapRange(spans, range.start, range.end, group);
   }
   return orphaned;
 }
