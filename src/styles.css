@@ -1010,6 +1010,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .tb-btn:disabled:hover { background: none; color: var(--muted); }
 
 .reader-scroll {
+  position: relative;
   flex: 1;
   overflow-y: auto;
 }
@@ -2568,6 +2569,20 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 ::highlight(papr-ctx-selection) { background-color: var(--accent-soft); color: var(--accent-ink); }
 :root[data-mode="dark"]::highlight(papr-ctx-selection),
 [data-mode="dark"] ::highlight(papr-ctx-selection) { background-color: rgba(246, 240, 238, 0.20); color: var(--ink); }
+.ctx-sel-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+.ctx-sel-rect {
+  position: absolute;
+  background: color-mix(in oklch, var(--accent) 22%, transparent);
+  border-radius: 2px;
+}
+[data-mode="dark"] .ctx-sel-rect {
+  background: rgba(246, 240, 238, 0.18);
+}
 .article-body a[data-ctx-active="1"],
 .reader-content a[data-ctx-active="1"] {
   background: var(--accent-soft);

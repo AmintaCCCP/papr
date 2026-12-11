@@ -319,6 +319,7 @@ export default function Reader({ onToast }: Props) {
     linkUrl?: string;
     selection?: string;
     hasActiveRange?: boolean;
+    selectionRects?: { left: number; top: number; width: number; height: number }[];
   } | null>(null);
   // Full-screen image viewer: the article's image srcs + the one to open on
   // (issue #87). Null when closed.
@@ -366,8 +367,29 @@ export default function Reader({ onToast }: Props) {
     );
   }, []);
 
+  const measureSelectionRects = useCallback(
+    (range: Range | null): { left: number; top: number; width: number; height: number }[] => {
+      const scroller = scrollRef.current;
+      if (!range || !scroller || typeof range.getClientRects !== "function") return [];
+      const scrollerRect = scroller.getBoundingClientRect();
+      const seen = new Set<string>();
+      const rects: { left: number; top: number; width: number; height: number }[] = [];
+      for (const r of Array.from(range.getClientRects())) {
+        if (r.width <= 0 || r.height <= 0) continue;
+        const left = r.left - scrollerRect.left + scroller.scrollLeft;
+        const top = r.top - scrollerRect.top + scroller.scrollTop;
+        const key = `${Math.round(left)}:${Math.round(top)}:${Math.round(r.width)}:${Math.round(r.height)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rects.push({ left, top, width: r.width, height: r.height });
+      }
+      return rects;
+    },
+    [],
+  );
+
   const applyCtxVisualHighlight = useCallback(
-    (range: Range | null) => {
+    (range: Range | null, useCssHighlight: boolean = true) => {
       if (!isRangeUsable(range)) return;
       restoringSelectionRef.current = true;
       try {
@@ -381,6 +403,7 @@ export default function Reader({ onToast }: Props) {
       } finally {
         restoringSelectionRef.current = false;
       }
+      if (!useCssHighlight) return;
       try {
         const highlights = (
           CSS as unknown as { highlights?: { set: (name: string, hl: unknown) => void } }
@@ -448,7 +471,8 @@ export default function Reader({ onToast }: Props) {
       ) {
         const curText = sel && !sel.isCollapsed ? sel.toString().trim() : "";
         if (!sel || sel.isCollapsed || (ctxSavedTextRef.current && curText !== ctxSavedTextRef.current)) {
-          applyCtxVisualHighlight(ctxSavedRangeRef.current);
+          const useCssHighlight = !(ctxMenuRef.current.selectionRects?.length);
+          applyCtxVisualHighlight(ctxSavedRangeRef.current, useCssHighlight);
         }
         return;
       }
@@ -489,13 +513,14 @@ export default function Reader({ onToast }: Props) {
           isRangeUsable(ctxSavedRangeRef.current)
         ) {
           const saved = ctxSavedRangeRef.current.cloneRange();
-          applyCtxVisualHighlight(saved);
+          const useCssHighlight = !(ctxMenuRef.current.selectionRects?.length);
+          applyCtxVisualHighlight(saved, useCssHighlight);
           if (ctxRafRef.current != null) {
             window.cancelAnimationFrame(ctxRafRef.current);
           }
           ctxRafRef.current = window.requestAnimationFrame(() => {
             ctxRafRef.current = null;
-            applyCtxVisualHighlight(saved);
+            applyCtxVisualHighlight(saved, useCssHighlight);
           });
         }
       }
@@ -1997,17 +2022,20 @@ export default function Reader({ onToast }: Props) {
               : (sel && !sel.isCollapsed ? sel.toString().trim() : "") ||
                 (savedRange ? ctxSavedTextRef.current : "");
 
+          let selectionRects: { left: number; top: number; width: number; height: number }[] = [];
           if (activeRange) {
             ctxSyntheticLinkRef.current = false;
             ctxSavedRangeRef.current = activeRange.cloneRange();
             ctxSavedTextRef.current = selection;
-            applyCtxVisualHighlight(activeRange);
+            selectionRects = measureSelectionRects(activeRange);
+            const useCssHighlight = selectionRects.length === 0;
+            applyCtxVisualHighlight(activeRange, useCssHighlight);
             if (ctxRafRef.current != null) {
               window.cancelAnimationFrame(ctxRafRef.current);
             }
             ctxRafRef.current = window.requestAnimationFrame(() => {
               ctxRafRef.current = null;
-              applyCtxVisualHighlight(activeRange);
+              applyCtxVisualHighlight(activeRange, useCssHighlight);
             });
           } else if (anchor) {
             anchor.setAttribute("data-ctx-active", "1");
@@ -2042,9 +2070,26 @@ export default function Reader({ onToast }: Props) {
             linkUrl,
             selection: selection || undefined,
             hasActiveRange: Boolean(activeRange),
+            selectionRects: selectionRects.length > 0 ? selectionRects : undefined,
           });
         }}
       >
+        {ctxMenu?.selectionRects && ctxMenu.selectionRects.length > 0 && (
+          <div className="ctx-sel-overlay" aria-hidden="true">
+            {ctxMenu.selectionRects.map((r, i) => (
+              <span
+                key={i}
+                className="ctx-sel-rect"
+                style={{
+                  left: r.left,
+                  top: r.top,
+                  width: r.width,
+                  height: r.height,
+                }}
+              />
+            ))}
+          </div>
+        )}
         <article className="article reader-content" key={a.id}>
           {a.sourceType === "ai_dedup" ? (
             // The AI-dedup virtual source is hidden from the sidebar —

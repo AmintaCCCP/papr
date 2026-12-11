@@ -508,6 +508,45 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     expect(screen.queryByRole("menuitem", { name: "Copy article link" })).toBeNull();
   });
 
+  it("renders a DOM selection overlay from activeRange rects while context menu is open and clears on close", async () => {
+    const { container } = renderReader();
+    await waitFor(() => expect(screen.getByText(/Hello world/)).toBeTruthy());
+
+    const scroller = container.querySelector(".reader-scroll") as HTMLElement;
+    expect(scroller).toBeTruthy();
+    scroller.getBoundingClientRect = () =>
+      ({ left: 100, top: 50, right: 900, bottom: 850, width: 800, height: 800, x: 100, y: 50, toJSON: () => ({}) }) as DOMRect;
+    Object.defineProperty(scroller, "scrollLeft", { configurable: true, value: 0 });
+    Object.defineProperty(scroller, "scrollTop", { configurable: true, value: 40 });
+
+    const targetEl = screen.getByText(/Hello world/);
+    mockSelection("Hello world");
+    const range = window.getSelection()!.getRangeAt(0);
+    range.getClientRects = () =>
+      [
+        { left: 120, top: 90, width: 80, height: 18, right: 200, bottom: 108, x: 120, y: 90, toJSON: () => ({}) },
+      ] as unknown as DOMRectList;
+
+    fireEvent.mouseDown(targetEl, { button: 2 });
+    fireEvent.contextMenu(targetEl, { clientX: 130, clientY: 95 });
+
+    const rects = container.querySelectorAll(".ctx-sel-overlay .ctx-sel-rect");
+    expect(rects.length).toBe(1);
+    const rectEl = rects[0] as HTMLElement;
+    expect(rectEl.style.left).toBe("20px");
+    expect(rectEl.style.top).toBe("80px");
+    expect(rectEl.style.width).toBe("80px");
+    expect(rectEl.style.height).toBe("18px");
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(container.querySelectorAll(".ctx-sel-overlay .ctx-sel-rect").length).toBe(0),
+    );
+  });
+
   it("rewrites t.co visible link text to expanded href for already-stored tweets", async () => {
     const raw =
       '<p>Check <a href="https://example.com/deep/post?a=1&b=2">https://t.co/abc123</a> and <a href="http://example.org/x">http://t.co/xyz</a></p>';
