@@ -305,12 +305,15 @@ export default function App() {
     let disposed = false;
     let flush: number | null = null;
     const scheduleRefresh = () => {
+      // Record the pending list refresh at once: a navigation in the next
+      // 500 ms must see the flag, and no later timer tick can re-trigger the
+      // list's effect for it. Only the query invalidation is coalesced.
+      useUi.getState().markListRefreshPending();
       if (flush != null) return;
       flush = window.setTimeout(() => {
         flush = null;
         if (disposed) return;
         invalidateSidebarCounts();
-        useUi.getState().markListRefreshPending();
       }, 500);
     };
     const unlisteners: Array<() => void> = [];

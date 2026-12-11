@@ -235,6 +235,9 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
     const view = buildLegacyView(spans);
     if (view.hasRewritten) {
       const anchorsToRevert = new Set<HTMLElement>();
+      // Anchors that a current-text highlight anchors into. Their expanded
+      // text is still in use, so reverting them would orphan that highlight.
+      const protectedAnchors = new Set<HTMLElement>();
       for (const hl of highlights) {
         const anchor: HighlightAnchor = {
           quote: hl.quote,
@@ -244,6 +247,17 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
         };
         const currentMatch = findAnchorScored(text, anchor);
         const legacyMatch = findAnchorScored(view.legacyText, anchor);
+        if (currentMatch) {
+          for (const seg of view.segments) {
+            if (
+              seg.anchorEl &&
+              currentMatch.start < seg.rEnd &&
+              currentMatch.end > seg.rStart
+            ) {
+              protectedAnchors.add(seg.anchorEl);
+            }
+          }
+        }
         if (!legacyMatch || !preferLegacy(currentMatch, legacyMatch)) continue;
         for (const seg of view.segments) {
           if (
@@ -257,6 +271,9 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
         }
       }
       for (const anchorEl of anchorsToRevert) {
+        // A highlight on the expanded destination still needs the rewritten
+        // text; keep it and let the legacy match cover the whole anchor.
+        if (protectedAnchors.has(anchorEl)) continue;
         const origText = anchorEl.getAttribute("data-orig-text");
         if (origText !== null) {
           anchorEl.setAttribute("data-expanded-text", anchorEl.textContent ?? "");
@@ -266,16 +283,41 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
     }
   }
 
-  const orphaned: number[] = [];
-  // Each wrap mutates the DOM, so re-collect spans per highlight.
+  const anchorOf = (hl: Highlight): HighlightAnchor => ({
+    quote: hl.quote,
+    prefix: hl.prefix,
+    suffix: hl.suffix,
+    textOffset: hl.textOffset,
+  });
+  // Resolve every range once up front and wrap narrower ranges first. Text
+  // inside an existing <mark> is skipped, so a wide mark applied first would
+  // hide the text a narrower overlapping mark needs — e.g. a legacy short-link
+  // highlight expanded to the whole anchor plus a new highlight on part of the
+  // expanded URL. Both stay visible when the inner one lands first.
+  const initialLen = new Map<number, number>();
   for (const hl of highlights) {
     const { spans, text } = collectTextSpans(root);
-    const anchor: HighlightAnchor = {
-      quote: hl.quote,
-      prefix: hl.prefix,
-      suffix: hl.suffix,
-      textOffset: hl.textOffset,
-    };
+    const anchor = anchorOf(hl);
+    const currentMatch = findAnchorScored(text, anchor);
+    const legacyResult = findLegacyRewrittenRange(spans, anchor);
+    const range =
+      legacyResult && preferLegacy(currentMatch, legacyResult.scored)
+        ? legacyResult
+        : currentMatch;
+    initialLen.set(hl.id, range ? range.end - range.start : Number.POSITIVE_INFINITY);
+  }
+  const ordered = [...highlights].sort((x, y) => {
+    const dx = initialLen.get(x.id) ?? Number.POSITIVE_INFINITY;
+    const dy = initialLen.get(y.id) ?? Number.POSITIVE_INFINITY;
+    if (dx !== dy) return dx - dy;
+    return x.textOffset - y.textOffset;
+  });
+
+  const orphaned: number[] = [];
+  // Each wrap mutates the DOM, so re-collect spans per highlight.
+  for (const hl of ordered) {
+    const { spans, text } = collectTextSpans(root);
+    const anchor = anchorOf(hl);
     const currentMatch = findAnchorScored(text, anchor);
     const legacyResult = findLegacyRewrittenRange(spans, anchor);
     const range =

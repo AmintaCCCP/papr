@@ -1571,7 +1571,36 @@ pub fn refresh_parser_article_with_status(
             .as_deref()
             .is_some_and(|h| h.contains(r#"class="x-article-body""#))
     {
-        if stored_title == a.title {
+        // The incoming card is a timeline stub whose body is only the article
+        // title, so `matching_rewrites` above (evaluated against it) can miss
+        // `content contains …` rules that matched the full article. Re-evaluate
+        // against the stored full body before choosing the title; otherwise a
+        // refresh would write the raw handle title back over a rewritten one.
+        let stored_body = extracted_html
+            .as_deref()
+            .filter(|h| !h.trim().is_empty())
+            .map(crate::sanitize::html_to_text)
+            .filter(|t| !t.trim().is_empty());
+        // The title stays the incoming one so title-based conditions see the
+        // raw handle/display name they were written against; the body fields
+        // come from the stored row so full-text conditions still match.
+        let mut stored_source = a.clone();
+        stored_source.summary = stored_summary.clone();
+        stored_source.content_html = content_html.clone();
+        stored_source.body_text = stored_body.clone().unwrap_or_else(|| body_text.clone());
+        let stored_rewrites = matching_rewrites(feed_id, &stored_source, rules);
+        // With no rule matching the stored article, the incoming display name
+        // is the desired title (the handle -> display-name migration).
+        // Otherwise the rewrite result wins: it reproduces an already-rewritten
+        // stored title, and rewrites a stored raw title that now needs it.
+        let target_title = if stored_rewrites.is_empty() {
+            a.title.clone()
+        } else {
+            let mut rewritten_stored = stored_source;
+            apply_rewrites(&mut rewritten_stored, &stored_rewrites);
+            rewritten_stored.title
+        };
+        if stored_title == target_title {
             return Ok(ParserRefreshOutcome::Unchanged);
         }
         // Preserve the stored enriched body while still migrating the article
@@ -1580,15 +1609,10 @@ pub fn refresh_parser_article_with_status(
         let tx = conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE articles SET title = ?2, translated_title = NULL WHERE id = ?1",
-            params![id, a.title],
+            params![id, target_title],
         )?;
-        let fts_body = extracted_html
-            .as_deref()
-            .filter(|h| !h.trim().is_empty())
-            .map(crate::sanitize::html_to_text)
-            .filter(|t| !t.trim().is_empty());
-        let effective_fts_body = fts_body.as_deref().unwrap_or(&body_text);
-        sync_article_fts(&tx, id, &a.title, effective_fts_body)?;
+        let effective_fts_body = stored_body.as_deref().unwrap_or(&body_text);
+        sync_article_fts(&tx, id, &target_title, effective_fts_body)?;
         tx.commit()?;
         let _ = crate::topics::match_single_article_all_topics(conn, id);
         let _ = crate::triage::recompute_article_triage_score(conn, id);
