@@ -61,6 +61,9 @@
       briefingScopeAll: "全部文章",
       briefingScopeUnread: "未读",
       briefingScopeStarred: "星标",
+      briefingScopeLabel: "简报范围",
+      briefingAiNotConfigured: "电脑端尚未配置 AI 服务",
+      briefingAiEmpty: "AI 返回了空内容，请重试",
       briefingDays: "近 {{n}} 天",
       expandFolder: "展开文件夹",
       collapseFolder: "折叠文件夹",
@@ -120,6 +123,9 @@
       briefingScopeAll: "All articles",
       briefingScopeUnread: "Unread",
       briefingScopeStarred: "Starred",
+      briefingScopeLabel: "Briefing scope",
+      briefingAiNotConfigured: "No AI provider is set up on the desktop",
+      briefingAiEmpty: "The AI returned nothing. Try again",
       briefingDays: "Last {{n}} days",
       expandFolder: "Expand folder",
       collapseFolder: "Collapse folder",
@@ -179,6 +185,9 @@
       briefingScopeAll: "すべての記事",
       briefingScopeUnread: "未読",
       briefingScopeStarred: "スター付き",
+      briefingScopeLabel: "ブリーフィングの範囲",
+      briefingAiNotConfigured: "PC 側で AI が設定されていません",
+      briefingAiEmpty: "AI の応答が空でした。もう一度お試しください",
       briefingDays: "過去 {{n}} 日",
       expandFolder: "フォルダを展開",
       collapseFolder: "フォルダを折りたたむ",
@@ -539,7 +548,9 @@
       });
     });
     root.querySelectorAll('[data-nav="briefing"]').forEach((btn) => {
-      btn.addEventListener("click", openBriefing);
+      // Wrap: the click event must not land in openBriefing's `fromHistory`
+      // slot, or the history entry (and system back) is skipped.
+      btn.addEventListener("click", () => openBriefing());
     });
   }
 
@@ -1335,15 +1346,33 @@
   // ── AI briefing ───────────────────────────────────────────────────────
   // The LAN server persists briefings next to the desktop's own history, so
   // both clients read and write the same rows.
-  function hideBriefing() {
+  // One history entry per briefing opening, the same way the reader keeps one
+  // per article: system/Android back closes the briefing instead of leaving the
+  // app. `fromHistory` means the browser already popped our entry.
+  let briefingHistoryEntry = false;
+
+  function hideBriefing(fromHistory) {
     state.briefingOpen = false;
     $("briefing-view").classList.remove("active");
     renderDrawer();
+    if (!briefingHistoryEntry) return;
+    briefingHistoryEntry = false;
+    // A button press keeps the entry count, so the next system back still
+    // leaves the app instead of returning to the briefing. replaceState (not
+    // history.back()) keeps this synchronous, so a following openArticle()
+    // cannot race the pop and lose its own entry.
+    if (!fromHistory) {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
   }
 
-  function openBriefing() {
+  function openBriefing(fromHistory) {
     if (state.currentArticle) closeReader(false);
     state.briefingOpen = true;
+    if (!fromHistory && !briefingHistoryEntry) {
+      window.history.pushState({ paprBriefing: true }, "");
+      briefingHistoryEntry = true;
+    }
     closeDrawer();
     $("briefing-view").classList.add("active");
     renderDrawer();
@@ -1397,7 +1426,7 @@
           `<option value="${escapeHtml(o.value)}"${o.value === state.briefingScope ? " selected" : ""}>${escapeHtml(o.label)}</option>`
       )
       .join("");
-    select.setAttribute("aria-label", tr("briefingScopeAll"));
+    select.setAttribute("aria-label", tr("briefingScopeLabel"));
 
     const gen = $("briefing-generate");
     gen.textContent = state.briefingBusy
@@ -1409,6 +1438,7 @@
       .forEach((btn) => {
         const active = Number(btn.getAttribute("data-days")) === state.briefingDays;
         btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
         btn.textContent = tr("briefingDays", { n: btn.getAttribute("data-days") });
       });
   }
@@ -1478,8 +1508,17 @@
       }
       await loadBriefings();
     } catch (e) {
+      // Server errors are stable codes, not prose: localise the ones the
+      // user can act on instead of showing e.g. "noAiKey".
+      const msg = String(e.message || "");
       showToast(
-        /noArticles/.test(e.message) ? tr("briefingNoArticles") : e.message
+        /noArticles/.test(msg)
+          ? tr("briefingNoArticles")
+          : /noAiKey/.test(msg)
+            ? tr("briefingAiNotConfigured")
+            : /aiEmptyResponse/.test(msg)
+              ? tr("briefingAiEmpty")
+              : msg
       );
     } finally {
       state.briefingBusy = false;
@@ -1519,7 +1558,7 @@
     $("sync-btn").addEventListener("click", () => syncNow(false));
     $("dedup-btn").addEventListener("click", startDedup);
 
-    $("briefing-back-btn").addEventListener("click", hideBriefing);
+    $("briefing-back-btn").addEventListener("click", () => hideBriefing());
     $("briefing-generate").addEventListener("click", generateBriefing);
     $("briefing-scope").addEventListener("change", (e) => {
       state.briefingScope = e.target.value;
@@ -1576,6 +1615,15 @@
       const inEntry = Boolean(e.state && e.state.paprReader);
       const wasOurs = readerHistoryEntry;
       readerHistoryEntry = inEntry;
+      // Same pattern for the briefing view.
+      const inBriefing = Boolean(e.state && e.state.paprBriefing);
+      const wasBriefing = briefingHistoryEntry;
+      briefingHistoryEntry = inBriefing;
+      if (inBriefing) {
+        openBriefing(true);
+      } else if (wasBriefing) {
+        hideBriefing(true);
+      }
       // Back/forward onto our entry (e.g. forward after closing) reopens the
       // reader; leaving it closes the reader instead of the app.
       if (inEntry) restoreReader();
