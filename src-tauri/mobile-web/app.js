@@ -65,6 +65,7 @@
       briefingAiNotConfigured: "电脑端尚未配置 AI 服务",
       briefingAiEmpty: "AI 返回了空内容，请重试",
       briefingAiIncomplete: "AI 输出被截断，请重试",
+      briefingAiBudget: "本月 AI 预算已用完。请在电脑端调整预算，或等待预算重置",
       briefingDays: "近 {{n}} 天",
       expandFolder: "展开文件夹",
       collapseFolder: "折叠文件夹",
@@ -128,6 +129,7 @@
       briefingAiNotConfigured: "No AI provider is set up on the desktop",
       briefingAiEmpty: "The AI returned nothing. Try again",
       briefingAiIncomplete: "The AI reply was cut off. Try again",
+      briefingAiBudget: "This month's AI budget is used up. Change the budget on the desktop, or wait for it to reset",
       briefingDays: "Last {{n}} days",
       expandFolder: "Expand folder",
       collapseFolder: "Collapse folder",
@@ -191,6 +193,7 @@
       briefingAiNotConfigured: "PC 側で AI が設定されていません",
       briefingAiEmpty: "AI の応答が空でした。もう一度お試しください",
       briefingAiIncomplete: "AI の応答が途中で切れました。もう一度お試しください",
+      briefingAiBudget: "今月の AI 予算を使い切りました。PC 側で予算を変更するか、リセットまでお待ちください",
       briefingDays: "過去 {{n}} 日",
       expandFolder: "フォルダを展開",
       collapseFolder: "フォルダを折りたたむ",
@@ -1583,7 +1586,9 @@
               ? tr("briefingAiEmpty")
               : /aiIncompleteResponse/.test(msg)
                 ? tr("briefingAiIncomplete")
-                : msg
+                : /aiBudgetExceeded/.test(msg)
+                  ? tr("briefingAiBudget")
+                  : msg
       );
     } finally {
       state.briefingBusy = false;
