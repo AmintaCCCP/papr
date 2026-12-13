@@ -53,6 +53,20 @@
       dedupCancelled: "已取消去重",
       dedupSearchBlocked: "搜索时无法去重，请先清空搜索",
       dedupDisabled: "桌面端未开启手机端 AI 去重",
+      briefing: "AI 简报",
+      briefingGenerate: "生成简报",
+      briefingGenerating: "生成中…",
+      briefingEmpty: "还没有简报，点上方「生成简报」",
+      briefingNoArticles: "所选范围内近期没有文章",
+      briefingScopeAll: "全部文章",
+      briefingScopeUnread: "未读",
+      briefingScopeStarred: "星标",
+      briefingScopeLabel: "简报范围",
+      briefingAiNotConfigured: "电脑端尚未配置 AI 服务",
+      briefingAiEmpty: "AI 返回了空内容，请重试",
+      briefingAiIncomplete: "AI 输出被截断，请重试",
+      briefingAiBudget: "本月 AI 预算已用完。请在电脑端调整预算，或等待预算重置",
+      briefingDays: "近 {{n}} 天",
       expandFolder: "展开文件夹",
       collapseFolder: "折叠文件夹",
     },
@@ -103,6 +117,20 @@
       dedupCancelled: "Dedup cancelled",
       dedupSearchBlocked: "Clear the search before running dedup",
       dedupDisabled: "AI dedup is disabled for the mobile web service",
+      briefing: "AI Briefing",
+      briefingGenerate: "Generate",
+      briefingGenerating: "Generating…",
+      briefingEmpty: "No briefings yet. Tap Generate above.",
+      briefingNoArticles: "No recent articles in this scope",
+      briefingScopeAll: "All articles",
+      briefingScopeUnread: "Unread",
+      briefingScopeStarred: "Starred",
+      briefingScopeLabel: "Briefing scope",
+      briefingAiNotConfigured: "No AI provider is set up on the desktop",
+      briefingAiEmpty: "The AI returned nothing. Try again",
+      briefingAiIncomplete: "The AI reply was cut off. Try again",
+      briefingAiBudget: "This month's AI budget is used up. Change the budget on the desktop, or wait for it to reset",
+      briefingDays: "Last {{n}} days",
       expandFolder: "Expand folder",
       collapseFolder: "Collapse folder",
     },
@@ -153,6 +181,20 @@
       dedupCancelled: "重複整理をキャンセルしました",
       dedupSearchBlocked: "検索中は重複整理を実行できません。検索をクリアしてください",
       dedupDisabled: "モバイル Web の AI 重複整理が無効になっています",
+      briefing: "AI ブリーフィング",
+      briefingGenerate: "生成",
+      briefingGenerating: "生成中…",
+      briefingEmpty: "まだブリーフィングがありません。上の「生成」を押してください。",
+      briefingNoArticles: "この範囲に最近の記事がありません",
+      briefingScopeAll: "すべての記事",
+      briefingScopeUnread: "未読",
+      briefingScopeStarred: "スター付き",
+      briefingScopeLabel: "ブリーフィングの範囲",
+      briefingAiNotConfigured: "PC 側で AI が設定されていません",
+      briefingAiEmpty: "AI の応答が空でした。もう一度お試しください",
+      briefingAiIncomplete: "AI の応答が途中で切れました。もう一度お試しください",
+      briefingAiBudget: "今月の AI 予算を使い切りました。PC 側で予算を変更するか、リセットまでお待ちください",
+      briefingDays: "過去 {{n}} 日",
       expandFolder: "フォルダを展開",
       collapseFolder: "フォルダを折りたたむ",
     },
@@ -215,7 +257,7 @@
     folders: [],
     feeds: [],
     collapsedFolders: loadCollapsedFolders(),
-    counts: { unread: 0, starred: 0, readLater: 0 },
+    counts: { unread: 0, starred: 0, readLater: 0, aiDedup: 0 },
     integrations: null,
     dedupEnabled: false,
     translateEngine: "llm",
@@ -231,6 +273,12 @@
     translating: false,
     summarizing: false,
     dedupRunId: null,
+    briefingOpen: false,
+    briefings: [],
+    briefingId: null,
+    briefingDays: 1,
+    briefingScope: "all",
+    briefingBusy: false,
   };
 
   function tr(key, vars) {
@@ -335,7 +383,13 @@
 
   function relTime(iso) {
     if (!iso) return "";
-    const d = new Date(iso);
+    // SQLite `datetime('now')` rows read "YYYY-MM-DD HH:MM:SS" (UTC); Safari
+    // rejects that form, so normalise it to ISO before parsing.
+    const raw =
+      typeof iso === "string" && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(iso)
+        ? `${iso.replace(" ", "T")}Z`
+        : iso;
+    const d = new Date(raw);
     if (Number.isNaN(d.getTime())) return "";
     const mins = Math.floor((Date.now() - d.getTime()) / 60000);
     if (mins < 1) return "now";
@@ -413,7 +467,16 @@
   function inlineMd(s) {
     return s
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(/`([^`]+)`/g, "<code>$1</code>");
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      // Only in-app citations and http(s) links become anchors; anything else
+      // stays plain text, so a feed cannot inject a javascript: URL.
+      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, text, href) => {
+        if (!/^(https?:\/\/|papr:\/\/article\/\d+$)/i.test(href)) return text;
+        const target = /^https?:/i.test(href)
+          ? ' target="_blank" rel="noopener noreferrer"'
+          : "";
+        return `<a href="${href}"${target}>${text}</a>`;
+      });
   }
 
   function getActiveIntegrations() {
@@ -430,6 +493,7 @@
 
   function updateStaticLabels() {
     $("search-input").placeholder = tr("searchPlaceholder");
+    $("briefing-head-title").textContent = tr("briefing");
     $("sheet-title").textContent = tr("shareTitle");
     $("sheet-cancel").textContent = tr("cancel");
     $("dedup-cancel-btn").textContent = tr("cancel");
@@ -456,6 +520,7 @@
     if (q.kind === "all") return tr("all");
     if (q.kind === "starred") return tr("starred");
     if (q.kind === "readLater") return tr("readLater");
+    if (q.kind === "aiDedup") return tr("dedup");
     if (q.kind === "folder") {
       const f = state.folders.find((x) => x.id === q.value);
       return f ? f.name : tr("folders");
@@ -480,11 +545,18 @@
     root.querySelectorAll(".nav-item").forEach((btn) => {
       btn.addEventListener("click", () => {
         const kind = btn.getAttribute("data-kind");
+        if (!kind) return;
         const rawVal = btn.getAttribute("data-value");
         state.query = { kind, value: rawVal ? Number(rawVal) : null };
+        hideBriefing();
         closeDrawer();
         loadArticles(true);
       });
+    });
+    root.querySelectorAll('[data-nav="briefing"]').forEach((btn) => {
+      // Wrap: the click event must not land in openBriefing's `fromHistory`
+      // slot, or the history entry (and system back) is skipped.
+      btn.addEventListener("click", () => openBriefing());
     });
   }
 
@@ -501,6 +573,7 @@
       { kind: "all", label: tr("all"), count: "" },
       { kind: "starred", label: tr("starred"), count: state.counts.starred },
       { kind: "readLater", label: tr("readLater"), count: state.counts.readLater },
+      { kind: "aiDedup", label: tr("dedup"), count: state.counts.aiDedup },
     ];
     for (const s of smart) {
       html += `<button type="button" class="nav-item ${isAct(s.kind)}" data-kind="${s.kind}">
@@ -508,6 +581,10 @@
         <span class="nav-count">${s.count || ""}</span>
       </button>`;
     }
+    html += `<button type="button" class="nav-item ${state.briefingOpen ? "active" : ""}" data-nav="briefing">
+      <span class="nav-item-label">${escapeHtml(tr("briefing"))}</span>
+      <span class="nav-count"></span>
+    </button>`;
 
     if (state.folders.length > 0) {
       html += `<div class="nav-section-title">${escapeHtml(tr("folders"))}</div>`;
@@ -732,7 +809,8 @@
       const data = await apiFetch("/api/bootstrap");
       state.folders = data.folders || [];
       state.feeds = data.feeds || [];
-      state.counts = data.counts || { unread: 0, starred: 0, readLater: 0 };
+      state.counts =
+        data.counts || { unread: 0, starred: 0, readLater: 0, aiDedup: 0 };
       state.integrations = data.integrations || null;
       state.dedupEnabled = Boolean(data.dedupEnabled);
       state.translateEngine = data.translateEngine || "llm";
@@ -979,6 +1057,9 @@
   }
 
   function openDrawer() {
+    // Re-sync the active rows: the briefing view toggles outside the drawer,
+    // so a cached render could still highlight the wrong entry.
+    renderDrawer();
     $("drawer-backdrop").classList.remove("hidden");
     $("drawer").classList.add("open");
     $("drawer").setAttribute("aria-hidden", "false");
@@ -1268,6 +1349,253 @@
     }
   }
 
+  // ── AI briefing ───────────────────────────────────────────────────────
+  // The LAN server persists briefings next to the desktop's own history, so
+  // both clients read and write the same rows.
+  // One history entry per briefing opening, the same way the reader keeps one
+  // per article: system/Android back closes the briefing instead of leaving the
+  // app. `fromHistory` means the browser already popped our entry.
+  // Seeded from history.state so a reload while the briefing is open still
+  // knows its entry is on the stack (and does not push a second one).
+  let briefingHistoryEntry = Boolean(window.history.state && window.history.state.paprBriefing);
+  // Whether *this* page load created that entry. After a reload it did not, so
+  // history.back() below would leave the app instead of popping our entry.
+  let briefingEntryPushed = false;
+  // Sequence for the history GET: an older reply must not replace a newer list.
+  let briefingListSeq = 0;
+  // Set while a button close asks history.back() to drop our entry. `pendingNav`
+  // holds an openArticle() that must wait for that pop instead of racing it.
+  let briefingBackPending = false;
+  let briefingPendingNav = null;
+
+  function hideBriefing(fromHistory) {
+    state.briefingOpen = false;
+    $("briefing-view").classList.remove("active");
+    renderDrawer();
+    if (!briefingHistoryEntry) return;
+    briefingHistoryEntry = false;
+    if (fromHistory) return;
+    // Pop our own entry. replaceState would leave a dead entry on the stack, so
+    // the next system back would look like it did nothing. An entry inherited
+    // from a previous page load is not ours to pop: clear its marker instead.
+    if (briefingEntryPushed) {
+      briefingBackPending = true;
+      try {
+        window.history.back();
+      } catch {
+        briefingBackPending = false;
+      }
+    } else {
+      try {
+        window.history.replaceState(null, "", window.location.pathname);
+      } catch {}
+    }
+  }
+
+  function openBriefing(fromHistory) {
+    // Any article request still in flight must not open behind the briefing.
+    // A reader entry pushed by this page load becomes the briefing entry, so it
+    // is replaced instead of racing an async history.back().
+    const reuseReaderEntry = readerHistoryEntry && readerEntryPushed;
+    closeReader(reuseReaderEntry);
+    state.briefingOpen = true;
+    if (!fromHistory && !briefingHistoryEntry) {
+      try {
+        if (reuseReaderEntry) {
+          window.history.replaceState({ paprBriefing: true }, "");
+        } else {
+          window.history.pushState({ paprBriefing: true }, "");
+        }
+        briefingHistoryEntry = true;
+        briefingEntryPushed = true;
+      } catch {}
+    }
+    closeDrawer();
+    $("briefing-view").classList.add("active");
+    renderDrawer();
+    renderBriefingControls();
+    renderBriefing();
+    loadBriefings();
+  }
+
+  async function loadBriefings() {
+    const seq = ++briefingListSeq;
+    try {
+      const list = await apiFetch("/api/briefings");
+      if (seq !== briefingListSeq) return;
+      state.briefings = Array.isArray(list) ? list : [];
+      if (!state.briefings.some((b) => b.id === state.briefingId)) {
+        state.briefingId = state.briefings.length ? state.briefings[0].id : null;
+      }
+    } catch (e) {
+      // Keep the list already on screen (for example the briefing the POST
+      // just returned); only the newest request shows the error.
+      if (seq === briefingListSeq) showToast(e.message);
+      return;
+    }
+    renderBriefing();
+  }
+
+  // The select can hold a folder/feed the desktop deleted before the next
+  // sync; fall back to All so the request and the label always agree.
+  function currentBriefingScope() {
+    const value = state.briefingScope;
+    if (value === "unread" || value === "starred") return value;
+    if (value.startsWith("folder:") && state.folders.some((f) => `folder:${f.id}` === value)) {
+      return value;
+    }
+    if (value.startsWith("feed:") && state.feeds.some((f) => `feed:${f.id}` === value)) {
+      return value;
+    }
+    return "all";
+  }
+
+  function briefingScopeLabel(value) {
+    if (value === "unread") return tr("briefingScopeUnread");
+    if (value === "starred") return tr("briefingScopeStarred");
+    if (value.startsWith("folder:")) {
+      const f = state.folders.find((x) => `folder:${x.id}` === value);
+      return f ? f.name : tr("briefingScopeAll");
+    }
+    if (value.startsWith("feed:")) {
+      const f = state.feeds.find((x) => `feed:${x.id}` === value);
+      return f ? f.title : tr("briefingScopeAll");
+    }
+    return tr("briefingScopeAll");
+  }
+
+  function renderBriefingControls() {
+    const select = $("briefing-scope");
+    const options = [
+      { value: "all", label: tr("briefingScopeAll") },
+      { value: "unread", label: tr("briefingScopeUnread") },
+      { value: "starred", label: tr("briefingScopeStarred") },
+      ...state.folders.map((f) => ({ value: `folder:${f.id}`, label: f.name })),
+      ...state.feeds.map((f) => ({ value: `feed:${f.id}`, label: f.title })),
+    ];
+    if (!options.some((o) => o.value === state.briefingScope)) {
+      state.briefingScope = "all";
+    }
+    select.innerHTML = options
+      .map(
+        (o) =>
+          `<option value="${escapeHtml(o.value)}"${o.value === state.briefingScope ? " selected" : ""}>${escapeHtml(o.label)}</option>`
+      )
+      .join("");
+    select.setAttribute("aria-label", tr("briefingScopeLabel"));
+
+    const gen = $("briefing-generate");
+    gen.textContent = state.briefingBusy
+      ? tr("briefingGenerating")
+      : tr("briefingGenerate");
+    gen.disabled = state.briefingBusy;
+    $("briefing-days")
+      .querySelectorAll("button")
+      .forEach((btn) => {
+        const active = Number(btn.getAttribute("data-days")) === state.briefingDays;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+        btn.textContent = tr("briefingDays", { n: btn.getAttribute("data-days") });
+      });
+  }
+
+  function renderBriefing() {
+    renderBriefingControls();
+    const history = $("briefing-history");
+    history.innerHTML = state.briefings
+      .map((b) => {
+        const active = b.id === state.briefingId ? "active" : "";
+        return `<button type="button" class="briefing-chip ${active}" data-id="${b.id}" title="${escapeHtml(b.title)}">
+          <span class="briefing-chip-title">${escapeHtml(b.title)}</span>
+          <span class="briefing-chip-meta">${escapeHtml(relTime(b.createdAt))}</span>
+        </button>`;
+      })
+      .join("");
+    history.classList.toggle("hidden", state.briefings.length === 0);
+    history.querySelectorAll(".briefing-chip").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.briefingId = Number(btn.getAttribute("data-id"));
+        renderBriefing();
+      });
+    });
+
+    const active = state.briefings.find((b) => b.id === state.briefingId) || null;
+    const content = $("briefing-content");
+    if (!active) {
+      content.innerHTML = `<div class="empty-state">${escapeHtml(tr("briefingEmpty"))}</div>`;
+      return;
+    }
+    content.innerHTML = `
+      <h2 class="briefing-title">${escapeHtml(active.title)}</h2>
+      <div class="briefing-meta">${escapeHtml(
+        `${active.scopeLabel} · ${active.articleCount}`
+      )}</div>
+      <div class="briefing-prose">${renderMarkdown(active.content || "")}</div>`;
+    content.scrollTop = 0;
+  }
+
+  async function generateBriefing() {
+    if (state.briefingBusy) return;
+    // Validate once, then build every request field from that same snapshot.
+    state.briefingScope = currentBriefingScope();
+    const scope = state.briefingScope;
+    let kind = "all";
+    let value = null;
+    if (scope === "unread" || scope === "starred") {
+      kind = scope;
+    } else if (scope.startsWith("folder:")) {
+      kind = "folder";
+      value = Number(scope.slice(7));
+    } else if (scope.startsWith("feed:")) {
+      kind = "feed";
+      value = Number(scope.slice(5));
+    }
+    state.briefingBusy = true;
+    renderBriefingControls();
+    try {
+      const res = await apiFetch("/api/briefings/generate", {
+        method: "POST",
+        body: JSON.stringify({
+          days: state.briefingDays,
+          kind,
+          value,
+          scopeLabel: briefingScopeLabel(scope),
+        }),
+      });
+      if (res && res.briefing) {
+        // Show the saved row before refreshing: a failed history GET must not
+        // hide a briefing the server already generated.
+        state.briefingId = res.briefing.id;
+        state.briefings = [
+          res.briefing,
+          ...state.briefings.filter((b) => b.id !== res.briefing.id),
+        ];
+        renderBriefing();
+      }
+      await loadBriefings();
+    } catch (e) {
+      // Server errors are stable codes, not prose: localise the ones the
+      // user can act on instead of showing e.g. "noAiKey".
+      const msg = String(e.message || "");
+      showToast(
+        /noArticles/.test(msg)
+          ? tr("briefingNoArticles")
+          : /noAiKey/.test(msg)
+            ? tr("briefingAiNotConfigured")
+            : /aiEmptyResponse/.test(msg)
+              ? tr("briefingAiEmpty")
+              : /aiIncompleteResponse/.test(msg)
+                ? tr("briefingAiIncomplete")
+                : /aiBudgetExceeded/.test(msg)
+                  ? tr("briefingAiBudget")
+                  : msg
+      );
+    } finally {
+      state.briefingBusy = false;
+      renderBriefingControls();
+    }
+  }
+
   function bindEvents() {
     $("menu-btn").addEventListener("click", openDrawer);
     $("title-cat-btn").addEventListener("click", openDrawer);
@@ -1299,6 +1627,37 @@
 
     $("sync-btn").addEventListener("click", () => syncNow(false));
     $("dedup-btn").addEventListener("click", startDedup);
+
+    $("briefing-back-btn").addEventListener("click", () => hideBriefing());
+    $("briefing-generate").addEventListener("click", generateBriefing);
+    $("briefing-scope").addEventListener("change", (e) => {
+      state.briefingScope = e.target.value;
+    });
+    $("briefing-days")
+      .querySelectorAll("button")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.briefingDays = Number(btn.getAttribute("data-days")) || 1;
+          renderBriefingControls();
+        });
+      });
+    // `papr://article/<id>` citations jump to the article in the mobile reader.
+    $("briefing-content").addEventListener("click", (e) => {
+      const a = e.target.closest && e.target.closest("a[href]");
+      if (!a) return;
+      const href = a.getAttribute("href") || "";
+      const m = /^papr:\/\/article\/(\d+)$/i.exec(href);
+      if (!m) return;
+      e.preventDefault();
+      hideBriefing();
+      // A button close pops its entry asynchronously; the article must push
+      // only after that pop, or the pop would land on the article entry.
+      if (briefingBackPending) {
+        briefingPendingNav = () => openArticle(Number(m[1]));
+      } else {
+        openArticle(Number(m[1]));
+      }
+    });
     $("dedup-cancel-btn").addEventListener("click", cancelDedup);
 
     let searchTimer = null;
@@ -1329,9 +1688,22 @@
     // entry is ours only when state.paprReader is set; anything else is the
     // user navigating back out of the app.
     window.addEventListener("popstate", (e) => {
+      const droppedBriefingEntry = briefingBackPending;
+      briefingBackPending = false;
+      const pendingNav = briefingPendingNav;
+      briefingPendingNav = null;
       const inEntry = Boolean(e.state && e.state.paprReader);
       const wasOurs = readerHistoryEntry;
       readerHistoryEntry = inEntry;
+      // Same pattern for the briefing view.
+      const inBriefing = Boolean(e.state && e.state.paprBriefing);
+      const wasBriefing = briefingHistoryEntry;
+      briefingHistoryEntry = inBriefing;
+      if (inBriefing) {
+        openBriefing(true);
+      } else if (wasBriefing) {
+        hideBriefing(true);
+      }
       // Back/forward onto our entry (e.g. forward after closing) reopens the
       // reader; leaving it closes the reader instead of the app.
       if (inEntry) restoreReader();
@@ -1340,6 +1712,7 @@
       // that fetch would otherwise pass the openSeq check and reopen the
       // reader after the user backed out of it.
       else if (wasOurs) closeReader(true);
+      if (droppedBriefingEntry && pendingNav) pendingNav();
     });
 
     // Never navigate the PWA away on an article link: http(s) links open in a
@@ -1610,6 +1983,8 @@
     // A reload while reading leaves history.state naming the article; reopen
     // it now that the list (and the API token) are ready.
     restoreReader();
+    // Same for an open briefing: reopen the view without pushing a new entry.
+    if (briefingHistoryEntry) openBriefing(true);
     // Same for a dedup run started before the reload: pick the poll back up.
     try {
       const runId = sessionStorage.getItem(DEDUP_RUN_KEY);

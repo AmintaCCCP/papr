@@ -16,12 +16,13 @@
 
 use crate::commands::{
     build_translate_selection, escape_preview_text, extract_fulltext_with_state, load_ai_config,
-    mark_all_read, mark_read, mark_starred, referer_candidates, summary_system_prompt,
-    summary_user_turn, text_for_selector, translate_target_lang, IMAGE_UA, MAX_IMAGE_BYTES,
+    mark_all_read, mark_read, mark_starred, referer_candidates, resolve_for_ui,
+    summary_system_prompt, summary_user_turn, text_for_selector, translate_target_lang, usage_status,
+    UsageStamp, IMAGE_UA, MAX_IMAGE_BYTES,
 };
 use crate::error::{AppError, AppResult};
 use crate::integrations::{run_integration_with_state, IntegrationConfig};
-use crate::models::ArticleQuery;
+use crate::models::{AiBriefing, AiTaskKind, ArticleQuery};
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
 use crate::{ai, db, dedup, sanitize, translate};
 use bytes::Bytes;
@@ -1300,6 +1301,145 @@ async fn dedup_run_web(
     Ok(())
 }
 
+/// Map the mobile view filter to the scope arguments the briefing writer
+/// accepts. Only All / Unread / Starred / Folder / Feed make sense as a
+/// briefing scope; everything else (tag, topic, AI dedup) falls back to All.
+fn briefing_scope(query: &ArticleQuery) -> (Option<i64>, Option<i64>, bool, bool) {
+    match query {
+        ArticleQuery::Folder(id) => (Some(*id), None, false, false),
+        ArticleQuery::Feed(id) => (None, Some(*id), false, false),
+        ArticleQuery::Unread => (None, None, true, false),
+        ArticleQuery::Starred => (None, None, false, true),
+        _ => (None, None, false, false),
+    }
+}
+
+/// Bound a user-supplied scope label before it reaches the prompt and the DB.
+fn clamp_scope_label(raw: Option<&str>) -> String {
+    let s = raw.unwrap_or("").trim();
+    if s.is_empty() {
+        return "All".to_string();
+    }
+    s.chars().take(80).collect()
+}
+
+async fn api_list_briefings(app: &AppHandle) -> AppResult<Vec<AiBriefing>> {
+    let state = app.state::<AppState>();
+    let conn = state.read().await;
+    db::list_ai_briefings(&conn, 40)
+}
+
+/// Generate and persist one briefing without streaming to the client. The LAN
+/// client shows a busy state and renders the stored markdown when the call
+/// returns. Routing, budget and usage use the same path as the desktop command.
+async fn api_generate_briefing(
+    app: &AppHandle,
+    days: i64,
+    kind: Option<&str>,
+    value: Option<i64>,
+    scope_label: Option<&str>,
+) -> AppResult<AiBriefing> {
+    let days = days.clamp(1, 30);
+    let state = app.state::<AppState>();
+    let (folder_id, feed_id, unread_only, starred_only) =
+        briefing_scope(&build_article_query(kind, value));
+    let label = clamp_scope_label(scope_label);
+
+    let (resolved, articles, lang) = {
+        let conn = state.read().await;
+        // Honour the briefing task route (Fast/Strong) and the monthly cloud
+        // budget, exactly like the desktop command.
+        let resolved = resolve_for_ui(app, &conn, AiTaskKind::Briefing, false)?;
+        let articles = db::tool_list_recent_articles(
+            &conn,
+            feed_id,
+            folder_id,
+            None,
+            unread_only,
+            starred_only,
+            false,
+            Some(days),
+            40,
+        )?;
+        let lang = match db::get_setting(&conn, "language").ok().flatten().as_deref() {
+            Some("zh") => "\n\nAlways write your response in Simplified Chinese.",
+            Some("ja") => "\n\nAlways write your response in Japanese.",
+            _ => "\n\nAlways write your response in English.",
+        };
+        (resolved, articles, lang)
+    };
+    if articles.is_empty() {
+        return Err(AppError::code("noArticles"));
+    }
+
+    let article_count = articles.len() as i64;
+    let mut corpus = String::new();
+    for a in &articles {
+        corpus.push_str(&format!(
+            "- [id={}] [{}] {} ({}): {}\n",
+            a.id,
+            a.feed_title,
+            a.title,
+            a.published_at.as_deref().unwrap_or(""),
+            a.snippet.chars().take(300).collect::<String>()
+        ));
+    }
+    let system = format!(
+        "You are Papr's personal news briefer. Synthesize the provided recent articles into \
+         a crisp, skimmable briefing:\n\
+         - Group related stories into 2–5 themed sections with `##` headers.\n\
+         - Lead with the most important takeaways and notable trends.\n\
+         - Cite every mentioned article as a clickable markdown link `[Article Title](papr://article/<id>)`.\n\
+         - Keep it concise, factual, and free of filler preamble.{lang}"
+    );
+    let user = format!(
+        "Scope: {label} (last {days} day(s), {article_count} articles)\n\n{corpus}"
+    );
+
+    let http = state.http();
+    let stamp = UsageStamp::new(&resolved);
+    // Deltas are discarded (the phone waits for the stored row), but the
+    // streaming path still reports `completed`, so a reply cut off by
+    // `finish_reason: "length"` is rejected instead of saved as finished.
+    let mut sink = |_tok: &str| true;
+    let outcome = match ai::stream_chat_cancellable(
+        &http,
+        &resolved.cfg,
+        &system,
+        &user,
+        &mut sink,
+        ai::CHAT_MAX_TOKENS,
+        None,
+    )
+    .await
+    {
+        Ok(o) => {
+            stamp.record(
+                &*state.db.lock().await,
+                o.usage,
+                usage_status(o.completed, false),
+            );
+            o
+        }
+        Err(e) => {
+            stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+            return Err(e);
+        }
+    };
+    if !outcome.completed {
+        return Err(AppError::code("aiIncompleteResponse"));
+    }
+    let text = outcome.text;
+    if text.trim().is_empty() {
+        return Err(AppError::code("aiEmptyResponse"));
+    }
+
+    let title = format!("{label} · {days}d");
+    let conn = state.db.lock().await;
+    let saved = db::save_ai_briefing(&conn, &title, &label, days, article_count, text.trim())?;
+    Ok(saved)
+}
+
 async fn handle_request(
     app: AppHandle,
     expected_token: String,
@@ -1542,6 +1682,38 @@ async fn handle_request(
                         ),
                     }
                 }
+                Err(e) => err_resp(e),
+            }
+        }
+
+        // ── AI briefings (history + generate) ──
+        (Method::GET, "/api/briefings") => match api_list_briefings(&app).await {
+            Ok(list) => json_resp(StatusCode::OK, &list),
+            Err(e) => err_resp(e),
+        },
+        (Method::POST, "/api/briefings/generate") => {
+            #[derive(Deserialize)]
+            struct Body {
+                #[serde(default)]
+                days: Option<i64>,
+                kind: Option<String>,
+                value: Option<i64>,
+                #[serde(rename = "scopeLabel")]
+                scope_label: Option<String>,
+            }
+            match read_json_body::<Body>(req).await {
+                Ok(b) => match api_generate_briefing(
+                    &app,
+                    b.days.unwrap_or(1),
+                    b.kind.as_deref(),
+                    b.value,
+                    b.scope_label.as_deref(),
+                )
+                .await
+                {
+                    Ok(saved) => json_resp(StatusCode::OK, &json!({ "briefing": saved })),
+                    Err(e) => err_resp(e),
+                },
                 Err(e) => err_resp(e),
             }
         }
@@ -2103,6 +2275,44 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "unsupported scope is a bad request, not a conflict"
         );
+    }
+
+    #[test]
+    fn briefing_scope_follows_the_view_filter() {
+        assert_eq!(
+            briefing_scope(&ArticleQuery::Folder(4)),
+            (Some(4), None, false, false)
+        );
+        assert_eq!(
+            briefing_scope(&ArticleQuery::Feed(9)),
+            (None, Some(9), false, false)
+        );
+        assert_eq!(
+            briefing_scope(&ArticleQuery::Unread),
+            (None, None, true, false)
+        );
+        assert_eq!(
+            briefing_scope(&ArticleQuery::Starred),
+            (None, None, false, true)
+        );
+        // A tag/topic/dedup view has no briefing scope of its own: All.
+        assert_eq!(
+            briefing_scope(&ArticleQuery::Tag(3)),
+            (None, None, false, false)
+        );
+        assert_eq!(
+            briefing_scope(&ArticleQuery::AiDedup),
+            (None, None, false, false)
+        );
+    }
+
+    #[test]
+    fn briefing_scope_label_is_bounded() {
+        assert_eq!(clamp_scope_label(None), "All");
+        assert_eq!(clamp_scope_label(Some("   ")), "All");
+        assert_eq!(clamp_scope_label(Some(" Tech ")), "Tech");
+        let long = "x".repeat(200);
+        assert_eq!(clamp_scope_label(Some(long.as_str())).chars().count(), 80);
     }
 
     #[test]
