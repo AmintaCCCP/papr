@@ -90,6 +90,29 @@
         <div id="article-list" class="article-list"></div>
       </section>
 
+      <!-- AI Briefing View -->
+      <section id="briefing-view" class="view briefing-view">
+        <header class="top-bar">
+          <button id="briefing-back-btn" class="icon-btn back-btn" aria-label="Back">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
+          </button>
+          <div id="briefing-head-title" class="reader-feed-name">AI Briefing</div>
+        </header>
+        <div class="briefing-controls">
+          <div id="briefing-days" class="briefing-days" role="group">
+            <button type="button" data-days="1" class="active"></button>
+            <button type="button" data-days="3"></button>
+            <button type="button" data-days="7"></button>
+          </div>
+          <select id="briefing-scope" class="briefing-scope"></select>
+          <button id="briefing-generate" type="button" class="briefing-generate"></button>
+        </div>
+        <div id="briefing-history" class="briefing-history hidden"></div>
+        <article id="briefing-content" class="briefing-content"></article>
+      </section>
+
       <!-- Reader View -->
       <section id="reader-view" class="view">
         <header class="top-bar reader-top-bar">
