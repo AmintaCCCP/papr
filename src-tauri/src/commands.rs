@@ -2503,7 +2503,7 @@ pub(crate) fn resolve_ai_for_task(
 /// Ledger status for a finished stream: only a real cancel signal means
 /// `cancelled`; an un-cancelled incomplete reply (e.g. `finish_reason:
 /// length`) is an `error`, so the ledger does not under-report failures.
-fn usage_status(completed: bool, cancelled: bool) -> &'static str {
+pub(crate) fn usage_status(completed: bool, cancelled: bool) -> &'static str {
     if completed {
         "ok"
     } else if cancelled {
@@ -2598,7 +2598,7 @@ fn emit_budget_status<R: Runtime>(app: &AppHandle<R>, status: &BudgetStatus) {
 /// (no local fallback, policy `block`) push the red "cloud requests paused"
 /// banner before returning the error. Without this the §4.2 state-3 banner
 /// could never render — the only signal was the error toast.
-fn resolve_for_ui(
+pub(crate) fn resolve_for_ui(
     app: &AppHandle,
     conn: &rusqlite::Connection,
     task: AiTaskKind,

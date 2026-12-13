@@ -16,12 +16,13 @@
 
 use crate::commands::{
     build_translate_selection, escape_preview_text, extract_fulltext_with_state, load_ai_config,
-    mark_all_read, mark_read, mark_starred, referer_candidates, summary_system_prompt,
-    summary_user_turn, text_for_selector, translate_target_lang, IMAGE_UA, MAX_IMAGE_BYTES,
+    mark_all_read, mark_read, mark_starred, referer_candidates, resolve_for_ui,
+    summary_system_prompt, summary_user_turn, text_for_selector, translate_target_lang, usage_status,
+    UsageStamp, IMAGE_UA, MAX_IMAGE_BYTES,
 };
 use crate::error::{AppError, AppResult};
 use crate::integrations::{run_integration_with_state, IntegrationConfig};
-use crate::models::{AiBriefing, ArticleQuery};
+use crate::models::{AiBriefing, AiTaskKind, ArticleQuery};
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
 use crate::{ai, db, dedup, sanitize, translate};
 use bytes::Bytes;
@@ -1328,8 +1329,9 @@ async fn api_list_briefings(app: &AppHandle) -> AppResult<Vec<AiBriefing>> {
     db::list_ai_briefings(&conn, 40)
 }
 
-/// Generate and persist one briefing without streaming. The LAN client shows a
-/// busy state and renders the stored markdown when the call returns.
+/// Generate and persist one briefing without streaming to the client. The LAN
+/// client shows a busy state and renders the stored markdown when the call
+/// returns. Routing, budget and usage use the same path as the desktop command.
 async fn api_generate_briefing(
     app: &AppHandle,
     days: i64,
@@ -1343,9 +1345,11 @@ async fn api_generate_briefing(
         briefing_scope(&build_article_query(kind, value));
     let label = clamp_scope_label(scope_label);
 
-    let (cfg, articles, lang) = {
+    let (resolved, articles, lang) = {
         let conn = state.read().await;
-        let cfg = load_ai_config(&conn)?;
+        // Honour the briefing task route (Fast/Strong) and the monthly cloud
+        // budget, exactly like the desktop command.
+        let resolved = resolve_for_ui(app, &conn, AiTaskKind::Briefing, false)?;
         let articles = db::tool_list_recent_articles(
             &conn,
             feed_id,
@@ -1362,7 +1366,7 @@ async fn api_generate_briefing(
             Some("ja") => "\n\nAlways write your response in Japanese.",
             _ => "\n\nAlways write your response in English.",
         };
-        (cfg, articles, lang)
+        (resolved, articles, lang)
     };
     if articles.is_empty() {
         return Err(AppError::code("noArticles"));
@@ -1393,7 +1397,39 @@ async fn api_generate_briefing(
     );
 
     let http = state.http();
-    let text = ai::complete_chat(&http, &cfg, &system, &user, ai::CHAT_MAX_TOKENS).await?;
+    let stamp = UsageStamp::new(&resolved);
+    // Deltas are discarded (the phone waits for the stored row), but the
+    // streaming path still reports `completed`, so a reply cut off by
+    // `finish_reason: "length"` is rejected instead of saved as finished.
+    let mut sink = |_tok: &str| true;
+    let outcome = match ai::stream_chat_cancellable(
+        &http,
+        &resolved.cfg,
+        &system,
+        &user,
+        &mut sink,
+        ai::CHAT_MAX_TOKENS,
+        None,
+    )
+    .await
+    {
+        Ok(o) => {
+            stamp.record(
+                &*state.db.lock().await,
+                o.usage,
+                usage_status(o.completed, false),
+            );
+            o
+        }
+        Err(e) => {
+            stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+            return Err(e);
+        }
+    };
+    if !outcome.completed {
+        return Err(AppError::code("aiIncompleteResponse"));
+    }
+    let text = outcome.text;
     if text.trim().is_empty() {
         return Err(AppError::code("aiEmptyResponse"));
     }

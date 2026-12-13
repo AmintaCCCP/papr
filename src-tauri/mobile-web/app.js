@@ -64,6 +64,7 @@
       briefingScopeLabel: "简报范围",
       briefingAiNotConfigured: "电脑端尚未配置 AI 服务",
       briefingAiEmpty: "AI 返回了空内容，请重试",
+      briefingAiIncomplete: "AI 输出被截断，请重试",
       briefingDays: "近 {{n}} 天",
       expandFolder: "展开文件夹",
       collapseFolder: "折叠文件夹",
@@ -126,6 +127,7 @@
       briefingScopeLabel: "Briefing scope",
       briefingAiNotConfigured: "No AI provider is set up on the desktop",
       briefingAiEmpty: "The AI returned nothing. Try again",
+      briefingAiIncomplete: "The AI reply was cut off. Try again",
       briefingDays: "Last {{n}} days",
       expandFolder: "Expand folder",
       collapseFolder: "Collapse folder",
@@ -188,6 +190,7 @@
       briefingScopeLabel: "ブリーフィングの範囲",
       briefingAiNotConfigured: "PC 側で AI が設定されていません",
       briefingAiEmpty: "AI の応答が空でした。もう一度お試しください",
+      briefingAiIncomplete: "AI の応答が途中で切れました。もう一度お試しください",
       briefingDays: "過去 {{n}} 日",
       expandFolder: "フォルダを展開",
       collapseFolder: "フォルダを折りたたむ",
@@ -1349,7 +1352,18 @@
   // One history entry per briefing opening, the same way the reader keeps one
   // per article: system/Android back closes the briefing instead of leaving the
   // app. `fromHistory` means the browser already popped our entry.
-  let briefingHistoryEntry = false;
+  // Seeded from history.state so a reload while the briefing is open still
+  // knows its entry is on the stack (and does not push a second one).
+  let briefingHistoryEntry = Boolean(window.history.state && window.history.state.paprBriefing);
+  // Whether *this* page load created that entry. After a reload it did not, so
+  // history.back() below would leave the app instead of popping our entry.
+  let briefingEntryPushed = false;
+  // Sequence for the history GET: an older reply must not replace a newer list.
+  let briefingListSeq = 0;
+  // Set while a button close asks history.back() to drop our entry. `pendingNav`
+  // holds an openArticle() that must wait for that pop instead of racing it.
+  let briefingBackPending = false;
+  let briefingPendingNav = null;
 
   function hideBriefing(fromHistory) {
     state.briefingOpen = false;
@@ -1357,21 +1371,41 @@
     renderDrawer();
     if (!briefingHistoryEntry) return;
     briefingHistoryEntry = false;
-    // A button press keeps the entry count, so the next system back still
-    // leaves the app instead of returning to the briefing. replaceState (not
-    // history.back()) keeps this synchronous, so a following openArticle()
-    // cannot race the pop and lose its own entry.
-    if (!fromHistory) {
-      window.history.replaceState(null, "", window.location.pathname);
+    if (fromHistory) return;
+    // Pop our own entry. replaceState would leave a dead entry on the stack, so
+    // the next system back would look like it did nothing. An entry inherited
+    // from a previous page load is not ours to pop: clear its marker instead.
+    if (briefingEntryPushed) {
+      briefingBackPending = true;
+      try {
+        window.history.back();
+      } catch {
+        briefingBackPending = false;
+      }
+    } else {
+      try {
+        window.history.replaceState(null, "", window.location.pathname);
+      } catch {}
     }
   }
 
   function openBriefing(fromHistory) {
-    if (state.currentArticle) closeReader(false);
+    // Any article request still in flight must not open behind the briefing.
+    // A reader entry pushed by this page load becomes the briefing entry, so it
+    // is replaced instead of racing an async history.back().
+    const reuseReaderEntry = readerHistoryEntry && readerEntryPushed;
+    closeReader(reuseReaderEntry);
     state.briefingOpen = true;
     if (!fromHistory && !briefingHistoryEntry) {
-      window.history.pushState({ paprBriefing: true }, "");
-      briefingHistoryEntry = true;
+      try {
+        if (reuseReaderEntry) {
+          window.history.replaceState({ paprBriefing: true }, "");
+        } else {
+          window.history.pushState({ paprBriefing: true }, "");
+        }
+        briefingHistoryEntry = true;
+        briefingEntryPushed = true;
+      } catch {}
     }
     closeDrawer();
     $("briefing-view").classList.add("active");
@@ -1382,16 +1416,35 @@
   }
 
   async function loadBriefings() {
+    const seq = ++briefingListSeq;
     try {
       const list = await apiFetch("/api/briefings");
+      if (seq !== briefingListSeq) return;
       state.briefings = Array.isArray(list) ? list : [];
       if (!state.briefings.some((b) => b.id === state.briefingId)) {
         state.briefingId = state.briefings.length ? state.briefings[0].id : null;
       }
     } catch (e) {
-      showToast(e.message);
+      // Keep the list already on screen (for example the briefing the POST
+      // just returned); only the newest request shows the error.
+      if (seq === briefingListSeq) showToast(e.message);
+      return;
     }
     renderBriefing();
+  }
+
+  // The select can hold a folder/feed the desktop deleted before the next
+  // sync; fall back to All so the request and the label always agree.
+  function currentBriefingScope() {
+    const value = state.briefingScope;
+    if (value === "unread" || value === "starred") return value;
+    if (value.startsWith("folder:") && state.folders.some((f) => `folder:${f.id}` === value)) {
+      return value;
+    }
+    if (value.startsWith("feed:") && state.feeds.some((f) => `feed:${f.id}` === value)) {
+      return value;
+    }
+    return "all";
   }
 
   function briefingScopeLabel(value) {
@@ -1480,16 +1533,19 @@
 
   async function generateBriefing() {
     if (state.briefingBusy) return;
+    // Validate once, then build every request field from that same snapshot.
+    state.briefingScope = currentBriefingScope();
+    const scope = state.briefingScope;
     let kind = "all";
     let value = null;
-    if (state.briefingScope === "unread" || state.briefingScope === "starred") {
-      kind = state.briefingScope;
-    } else if (state.briefingScope.startsWith("folder:")) {
+    if (scope === "unread" || scope === "starred") {
+      kind = scope;
+    } else if (scope.startsWith("folder:")) {
       kind = "folder";
-      value = Number(state.briefingScope.slice(7));
-    } else if (state.briefingScope.startsWith("feed:")) {
+      value = Number(scope.slice(7));
+    } else if (scope.startsWith("feed:")) {
       kind = "feed";
-      value = Number(state.briefingScope.slice(5));
+      value = Number(scope.slice(5));
     }
     state.briefingBusy = true;
     renderBriefingControls();
@@ -1500,11 +1556,18 @@
           days: state.briefingDays,
           kind,
           value,
-          scopeLabel: briefingScopeLabel(state.briefingScope),
+          scopeLabel: briefingScopeLabel(scope),
         }),
       });
       if (res && res.briefing) {
+        // Show the saved row before refreshing: a failed history GET must not
+        // hide a briefing the server already generated.
         state.briefingId = res.briefing.id;
+        state.briefings = [
+          res.briefing,
+          ...state.briefings.filter((b) => b.id !== res.briefing.id),
+        ];
+        renderBriefing();
       }
       await loadBriefings();
     } catch (e) {
@@ -1518,7 +1581,9 @@
             ? tr("briefingAiNotConfigured")
             : /aiEmptyResponse/.test(msg)
               ? tr("briefingAiEmpty")
-              : msg
+              : /aiIncompleteResponse/.test(msg)
+                ? tr("briefingAiIncomplete")
+                : msg
       );
     } finally {
       state.briefingBusy = false;
@@ -1580,7 +1645,13 @@
       if (!m) return;
       e.preventDefault();
       hideBriefing();
-      openArticle(Number(m[1]));
+      // A button close pops its entry asynchronously; the article must push
+      // only after that pop, or the pop would land on the article entry.
+      if (briefingBackPending) {
+        briefingPendingNav = () => openArticle(Number(m[1]));
+      } else {
+        openArticle(Number(m[1]));
+      }
     });
     $("dedup-cancel-btn").addEventListener("click", cancelDedup);
 
@@ -1612,6 +1683,10 @@
     // entry is ours only when state.paprReader is set; anything else is the
     // user navigating back out of the app.
     window.addEventListener("popstate", (e) => {
+      const droppedBriefingEntry = briefingBackPending;
+      briefingBackPending = false;
+      const pendingNav = briefingPendingNav;
+      briefingPendingNav = null;
       const inEntry = Boolean(e.state && e.state.paprReader);
       const wasOurs = readerHistoryEntry;
       readerHistoryEntry = inEntry;
@@ -1632,6 +1707,7 @@
       // that fetch would otherwise pass the openSeq check and reopen the
       // reader after the user backed out of it.
       else if (wasOurs) closeReader(true);
+      if (droppedBriefingEntry && pendingNav) pendingNav();
     });
 
     // Never navigate the PWA away on an article link: http(s) links open in a
@@ -1902,6 +1978,8 @@
     // A reload while reading leaves history.state naming the article; reopen
     // it now that the list (and the API token) are ready.
     restoreReader();
+    // Same for an open briefing: reopen the view without pushing a new entry.
+    if (briefingHistoryEntry) openBriefing(true);
     // Same for a dedup run started before the reload: pick the poll back up.
     try {
       const runId = sessionStorage.getItem(DEDUP_RUN_KEY);
