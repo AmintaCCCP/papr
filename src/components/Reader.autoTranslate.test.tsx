@@ -2,8 +2,8 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import Reader from "./Reader";
 import { useUi } from "../store";
+import Reader from "./Reader";
 
 // The review scenario, executed against the real Reader component: the user
 // saved ja/google while the UI runs in zh. The translate-settings query is
@@ -108,7 +108,9 @@ vi.mock("../api", async (importOriginal) => {
   };
 });
 
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => {}) }));
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => {}),
+}));
 
 // jsdom gaps the reader's render path touches.
 Element.prototype.scrollIntoView ??= () => {};

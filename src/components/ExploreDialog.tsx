@@ -3,11 +3,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
-import { useFocusTrap } from "../hooks/useFocusTrap";
-import { reportError } from "../toast";
-import { isComposingKey } from "../lib/ime";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { useFocusTrap } from "../hooks/useFocusTrap";
+import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { reportError } from "../toast";
 import FeedAvatar from "./FeedAvatar";
 import Icon from "./Icon";
 
@@ -76,7 +76,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
     },
     onError: (e) => reportError(e),
   });
-  const pendingUrl = add.isPending ? add.variables ?? null : null;
+  const pendingUrl = add.isPending ? (add.variables ?? null) : null;
 
   const entries = directory.data ?? [];
 
@@ -118,6 +118,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
 
   return (
     <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="modal modal-explore"
         ref={dialogRef}
@@ -136,6 +137,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
             </p>
           </div>
           <button
+            type="button"
             className="explore-close"
             onClick={onClose}
             aria-label={t("common.close")}
@@ -149,6 +151,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
             <Icon name="search" size={14} />
             <input
               type="text"
+              // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
               autoFocus
               placeholder={t("explore.searchPlaceholder")}
               aria-label={t("explore.searchLabel")}
@@ -163,6 +166,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
             aria-label={t("explore.categories")}
           >
             <button
+              type="button"
               role="tab"
               aria-selected={category === null}
               className={`explore-chip${category === null ? " active" : ""}`}
@@ -172,6 +176,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
             </button>
             {categories.map((c) => (
               <button
+                type="button"
                 key={c}
                 role="tab"
                 aria-selected={category === c}
@@ -222,6 +227,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
                   <p className="explore-card-desc">{r.description}</p>
                 )}
                 <button
+                  type="button"
                   className={`s-btn explore-card-add${
                     subscribed ? "" : " primary"
                   }`}
@@ -266,7 +272,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
           ) : (
             <span />
           )}
-          <button className="s-btn primary" onClick={onClose}>
+          <button type="button" className="s-btn primary" onClick={onClose}>
             {t("common.done")}
           </button>
         </div>

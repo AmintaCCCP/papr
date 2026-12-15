@@ -20,7 +20,7 @@
  * Every function takes its inputs explicitly (no `document`/`window` access)
  * so the same code runs unchanged under Node and inside a tab.
  */
-(function (root, factory) {
+((root, factory) => {
   const api = factory();
   // Classic-script / extension use: expose a global.
   if (typeof globalThis !== "undefined") {
@@ -30,7 +30,7 @@
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
   }
-})(this, function () {
+})(this, () => {
   "use strict";
 
   /** MIME types that mark a `<link rel="alternate">` as a feed. */
@@ -235,7 +235,7 @@
     const cfg = input || {};
     const results = [];
     const seen = new Set();
-    const push = function (item) {
+    const push = (item) => {
       if (item && !seen.has(item.feedUrl)) {
         seen.add(item.feedUrl);
         results.push(item);

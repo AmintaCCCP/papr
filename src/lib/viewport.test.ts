@@ -2,7 +2,7 @@
 // `viewport.ts` is pure (viewport dimensions are injectable), so it is fully
 // exercisable in node without a DOM.
 
-import { describe, it, expect } from "vitest";
+import { describe, expect, it } from "vitest";
 import { clampAxis, clampToViewport } from "./viewport";
 
 describe("clampAxis", () => {

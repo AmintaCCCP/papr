@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { usePlayer, PLAYBACK_RATES } from "../player";
+import { PLAYBACK_RATES, usePlayer } from "../player";
 import { useUi } from "../store";
 import Icon from "./Icon";
 
@@ -42,6 +42,7 @@ export default function PlayerBar() {
   const loadingRef = useRef(false);
 
   // Load a new src and reset the timeline when the track changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const el = audioRef.current;
     if (!el || !track) return;
@@ -54,6 +55,7 @@ export default function PlayerBar() {
   }, [track?.src]);
 
   // Reflect play/pause intent onto the element.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const el = audioRef.current;
     if (!el || !track) return;
@@ -83,6 +85,7 @@ export default function PlayerBar() {
   // without this a track switch would silently snap the user's chosen speed
   // back to 1×. The `onLoadedMetadata` handler re-asserts it after the load
   // actually completes, which is when the reset would otherwise land.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const el = audioRef.current;
     if (el) {
@@ -125,6 +128,7 @@ export default function PlayerBar() {
 
   return (
     <div className="player-bar">
+      {/* biome-ignore lint/a11y/useMediaCaption: pre-existing accessibility pattern preserved during Biome adoption */}
       <audio
         ref={audioRef}
         onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
@@ -169,6 +173,7 @@ export default function PlayerBar() {
 
       <div className="player-meta">
         <button
+          type="button"
           className="player-title"
           onClick={() => useUi.getState().openArticle(track.articleId)}
           title={track.title}
@@ -181,6 +186,7 @@ export default function PlayerBar() {
 
       <div className="player-controls">
         <button
+          type="button"
           className="player-btn"
           onClick={() => nudge(-15)}
           title={t("player.back15")}
@@ -190,6 +196,7 @@ export default function PlayerBar() {
           <Icon name="skip-back" size={15} />
         </button>
         <button
+          type="button"
           className="player-btn play"
           onClick={toggle}
           title={playLabel}
@@ -198,6 +205,7 @@ export default function PlayerBar() {
           <Icon name={playing ? "pause" : "play"} size={15} />
         </button>
         <button
+          type="button"
           className="player-btn"
           onClick={() => nudge(30)}
           title={t("player.fwd30")}
@@ -237,6 +245,7 @@ export default function PlayerBar() {
       )}
 
       <button
+        type="button"
         className="player-btn rate"
         onClick={cycleRate}
         title={t("player.speed")}
@@ -245,6 +254,7 @@ export default function PlayerBar() {
         {rate}×
       </button>
       <button
+        type="button"
         className="player-btn"
         onClick={close}
         title={t("player.close")}

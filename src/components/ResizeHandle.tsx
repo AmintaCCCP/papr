@@ -34,7 +34,14 @@ interface Props {
  * handle draws no line on hover/drag now (the `col-resize` cursor is the
  * affordance); only keyboard focus shows one, where capture loss can't apply.
  */
-export default function ResizeHandle({ width, side, min, max, onResize, label }: Props) {
+export default function ResizeHandle({
+  width,
+  side,
+  min,
+  max,
+  onResize,
+  label,
+}: Props) {
   // Latest props in a ref so the move/up listeners (bound once per drag) always
   // read fresh values without re-binding mid-drag.
   const latest = useRef({ width, side, min, max, onResize });
@@ -91,8 +98,10 @@ export default function ResizeHandle({ width, side, min, max, onResize, label }:
   }, []);
 
   return (
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div
       className="resize-handle"
+      // biome-ignore lint/a11y/useAriaPropsForRole: pre-existing accessibility pattern preserved during Biome adoption
       role="separator"
       aria-orientation="vertical"
       aria-label={label}

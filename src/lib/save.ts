@@ -7,5 +7,10 @@ export function saveTextFile(
   filterName: string,
   extensions: string[],
 ): Promise<boolean> {
-  return invoke<boolean>("save_text_file", { content, defaultName, filterName, extensions });
+  return invoke<boolean>("save_text_file", {
+    content,
+    defaultName,
+    filterName,
+    extensions,
+  });
 }

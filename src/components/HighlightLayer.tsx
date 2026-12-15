@@ -12,18 +12,18 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { useUi } from "../store";
-import { reportError, withUndo } from "../toast";
+import { captureContext } from "../lib/anchor";
+import { HIGHLIGHT_COLORS } from "../lib/highlightColors";
 import {
   applyHighlights,
   clearHighlights,
   plainText,
   selectionAnchor,
 } from "../lib/highlightDom";
-import { captureContext } from "../lib/anchor";
-import { HIGHLIGHT_COLORS } from "../lib/highlightColors";
 import { isComposingKey } from "../lib/ime";
 import { clampAxis } from "../lib/viewport";
+import { useUi } from "../store";
+import { reportError, withUndo } from "../toast";
 import type { Highlight } from "../types";
 import Icon from "./Icon";
 
@@ -82,7 +82,9 @@ export default function HighlightLayer({
         .filter((h): h is Highlight => Boolean(h))
     : [];
   const editingHl = editing
-    ? (editingGroup.find((h) => h.id === editing.hlId) ?? editingGroup[0] ?? null)
+    ? (editingGroup.find((h) => h.id === editing.hlId) ??
+      editingGroup[0] ??
+      null)
     : null;
 
   // Load the article's stored highlights.
@@ -92,6 +94,7 @@ export default function HighlightLayer({
       .then(setHighlights)
       .catch(() => setHighlights([]));
   };
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     setHighlights([]);
     reload();
@@ -110,6 +113,7 @@ export default function HighlightLayer({
   // MutationObserver re-applies them whenever the body's child list changes;
   // `bodyVersion` alone misses a body rebuilt with identical markup and the
   // initial mount ordering.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
@@ -185,8 +189,9 @@ export default function HighlightLayer({
       // When a merged mark carries a note badge from a non-primary member,
       // open the first noted member by default while still exposing all peers.
       const initialId =
-        groupIds.find((id) => highlights.find((h) => h.id === id)?.note.trim()) ??
-        groupIds[0];
+        groupIds.find((id) =>
+          highlights.find((h) => h.id === id)?.note.trim(),
+        ) ?? groupIds[0];
       const r = mark.getBoundingClientRect();
       setEditing({ hlId: initialId, groupIds, x: r.left, y: r.bottom + 6 });
     };
@@ -198,7 +203,11 @@ export default function HighlightLayer({
     const el = bodyRef.current;
     const pending = pendingRef.current;
     if (!el || !pending) return;
-    const ctx = captureContext(plainText(el), pending.textOffset, pending.textOffset + pending.quote.length);
+    const ctx = captureContext(
+      plainText(el),
+      pending.textOffset,
+      pending.textOffset + pending.quote.length,
+    );
     try {
       await api.createHighlight({
         articleId,
@@ -238,7 +247,9 @@ export default function HighlightLayer({
   const askAiSelection = () => {
     const pending = pendingRef.current;
     if (!pending?.quote.trim()) return;
-    useUi.getState().askAiAboutSelection(articleId, articleTitle, pending.quote.trim());
+    useUi
+      .getState()
+      .askAiAboutSelection(articleId, articleTitle, pending.quote.trim());
     window.getSelection()?.removeAllRanges();
     setToolbar(null);
     pendingRef.current = null;
@@ -320,6 +331,7 @@ function SelectionToolbar({
     >
       {HIGHLIGHT_COLORS.map((c) => (
         <button
+          type="button"
           key={c.key}
           className="hl-swatch"
           style={{ background: c.swatch }}
@@ -385,6 +397,7 @@ function HighlightPopover({
     setPlace({ left, top: Math.max(8, top) });
   }, [x, y]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) save();
@@ -462,12 +475,15 @@ function HighlightPopover({
           aria-label={t("highlights.editTitle")}
         >
           {group.map((item) => {
-            const swatch =
-              (HIGHLIGHT_COLORS.find((c) => c.key === item.color) ?? HIGHLIGHT_COLORS[0])
-                .swatch;
+            const swatch = (
+              HIGHLIGHT_COLORS.find((c) => c.key === item.color) ??
+              HIGHLIGHT_COLORS[0]
+            ).swatch;
             const hasNote = item.note.trim().length > 0;
             const label =
-              item.quote.length > 18 ? `${item.quote.slice(0, 18)}…` : item.quote;
+              item.quote.length > 18
+                ? `${item.quote.slice(0, 18)}…`
+                : item.quote;
             return (
               <button
                 key={item.id}
@@ -485,7 +501,9 @@ function HighlightPopover({
                   aria-hidden="true"
                 />
                 <span className="hl-group-tab-label">{label}</span>
-                {hasNote && <span className="hl-group-tab-note" aria-hidden="true" />}
+                {hasNote && (
+                  <span className="hl-group-tab-note" aria-hidden="true" />
+                )}
               </button>
             );
           })}
@@ -495,6 +513,7 @@ function HighlightPopover({
       <div className="hl-swatch-row">
         {HIGHLIGHT_COLORS.map((c) => (
           <button
+            type="button"
             key={c.key}
             className={`hl-swatch ${hl.color === c.key ? "active" : ""}`}
             style={{ background: c.swatch }}
@@ -508,14 +527,15 @@ function HighlightPopover({
         className="hl-note-input"
         placeholder={t("highlights.notePlaceholder")}
         value={note}
+        // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
         autoFocus
         onChange={(e) => setNote(e.target.value)}
       />
       <div className="hl-popover-actions">
-        <button className="s-btn danger" onClick={remove}>
+        <button type="button" className="s-btn danger" onClick={remove}>
           <Icon name="trash" size={12} /> {t("common.delete")}
         </button>
-        <button className="s-btn primary" onClick={save}>
+        <button type="button" className="s-btn primary" onClick={save}>
           {t("common.done")}
         </button>
       </div>

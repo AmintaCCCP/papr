@@ -9,8 +9,12 @@ describe("locale key parity", () => {
   it("topics and error namespaces have identical keys in en / zh / ja", () => {
     for (const ns of ["topics", "error"]) {
       const reference = Object.keys((en as Record<string, object>)[ns]).sort();
-      expect(Object.keys((zh as Record<string, object>)[ns]).sort()).toEqual(reference);
-      expect(Object.keys((ja as Record<string, object>)[ns]).sort()).toEqual(reference);
+      expect(Object.keys((zh as Record<string, object>)[ns]).sort()).toEqual(
+        reference,
+      );
+      expect(Object.keys((ja as Record<string, object>)[ns]).sort()).toEqual(
+        reference,
+      );
     }
   });
 

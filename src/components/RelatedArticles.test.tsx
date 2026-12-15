@@ -1,10 +1,16 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import RelatedArticles from "./RelatedArticles";
 import { useUi } from "../store";
 import type { RelatedArticle } from "../types";
+import RelatedArticles from "./RelatedArticles";
 
 const items: RelatedArticle[] = [
   {
@@ -94,11 +100,17 @@ describe("RelatedArticles", () => {
     expect(await screen.findByText("Older related piece")).toBeTruthy();
     expect(screen.getByText("Similarity 79%")).toBeTruthy();
 
-    fireEvent.click(screen.getByRole("button", { name: /Related in Your Library/ }));
-    await waitFor(() => expect(screen.queryByText("Older related piece")).toBeNull());
+    fireEvent.click(
+      screen.getByRole("button", { name: /Related in Your Library/ }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText("Older related piece")).toBeNull(),
+    );
     expect(localStorage.getItem("pref.relatedCollapsed")).toBe("1");
 
-    fireEvent.click(screen.getByRole("button", { name: /Related in Your Library/ }));
+    fireEvent.click(
+      screen.getByRole("button", { name: /Related in Your Library/ }),
+    );
     const card = await screen.findByText("Older related piece");
     fireEvent.click(card);
     expect(onSelectArticle).toHaveBeenCalledWith(items[0]);

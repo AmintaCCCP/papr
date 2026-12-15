@@ -3,10 +3,10 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDismiss } from "../hooks/useDismiss";
-import { reportError } from "../toast";
+import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { tagColor } from "../lib/tagColors";
 import { clampToViewport } from "../lib/viewport";
-import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { reportError } from "../toast";
 import Icon from "./Icon";
 
 interface Props {
@@ -47,9 +47,7 @@ export default function TagPicker({
   // restore it to the trigger (the toolbar tag button) on close.
   useEffect(() => {
     const trigger = document.activeElement as HTMLElement | null;
-    ref.current
-      ?.querySelector<HTMLElement>('[role="button"], input')
-      ?.focus();
+    ref.current?.querySelector<HTMLElement>('[role="button"], input')?.focus();
     return () => trigger?.focus?.();
   }, []);
 
@@ -81,7 +79,13 @@ export default function TagPicker({
   // is ~232px wide and ~320px tall; the 248/320 footprint plus the 0px margin
   // reproduces the historical pull-back while flooring the top-left corner so
   // a narrow/short window can't push the popover off-screen.
-  const { left, top } = clampToViewport({ x, y, width: 248, height: 320, margin: 0 });
+  const { left, top } = clampToViewport({
+    x,
+    y,
+    width: 248,
+    height: 320,
+    margin: 0,
+  });
 
   return (
     <div className="tag-picker" ref={ref} style={{ left, top }}>
@@ -90,6 +94,7 @@ export default function TagPicker({
         {(tags.data ?? []).map((tag) => {
           const on = attachedSet.has(tag.id);
           return (
+            // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
             <div
               key={tag.id}
               className={`tag-picker-row ${on ? "on" : ""}`}
@@ -124,13 +129,18 @@ export default function TagPicker({
           onKeyDown={(e) => {
             // Skip the Enter that confirms an IME candidate (CJK input) so a
             // half-composed draft isn't turned into a tag.
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) createAndAttach();
+            if (e.key === "Enter" && !e.nativeEvent.isComposing)
+              createAndAttach();
           }}
           placeholder={t("tagPicker.createPlaceholder")}
           aria-label={t("tagPicker.createPlaceholder")}
           {...NO_AUTOCORRECT}
         />
-        <button onClick={createAndAttach} disabled={!draft.trim()}>
+        <button
+          type="button"
+          onClick={createAndAttach}
+          disabled={!draft.trim()}
+        >
           <Icon name="plus" size={13} />
         </button>
       </div>

@@ -2,16 +2,16 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { useUi } from "../store";
+import { useBackdropClose } from "../hooks/useBackdropClose";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { feedHost, relTime } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
-import { modCombo } from "../lib/platform";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { modCombo } from "../lib/platform";
+import { useUi } from "../store";
 import type { ArticleSummary, Feed, SearchMode } from "../types";
-import Icon, { type IconName } from "./Icon";
 import FeedAvatar from "./FeedAvatar";
-import { useFocusTrap } from "../hooks/useFocusTrap";
-import { useBackdropClose } from "../hooks/useBackdropClose";
+import Icon, { type IconName } from "./Icon";
 
 export type CommandAction =
   | "mark-all-read"
@@ -57,25 +57,120 @@ interface Item {
 /** Hybrid → exact → semantic, in the Tab / pill cycle order. */
 const SEARCH_MODES: SearchMode[] = ["hybrid", "exact", "semantic"];
 
-const ACTIONS: { icon: IconName; labelKey: string; hint: string; action: CommandAction }[] = [
-  { icon: "check-all", labelKey: "commandPalette.actionMarkAllRead", hint: "⇧A", action: "mark-all-read" },
-  { icon: "globe", labelKey: "commandPalette.actionToggleTheme", hint: "⇧D", action: "toggle-theme" },
-  { icon: "focus", labelKey: "commandPalette.actionToggleFocus", hint: "F", action: "toggle-focus" },
-  { icon: "sparkle", labelKey: "commandPalette.actionToggleAi", hint: "I", action: "toggle-ai" },
-  { icon: "chat", labelKey: "commandPalette.actionToggleAiChat", hint: modCombo("J"), action: "toggle-ai-chat" },
-  { icon: "sparkle", labelKey: "commandPalette.actionOpenBriefing", hint: "", action: "open-briefing" },
-  { icon: "refresh", labelKey: "commandPalette.actionRefresh", hint: modCombo("R"), action: "refresh" },
-  { icon: "plus", labelKey: "commandPalette.actionAddFeed", hint: "A", action: "add-feed" },
-  { icon: "folder", labelKey: "commandPalette.actionNewFolder", hint: "", action: "new-folder" },
-  { icon: "open", labelKey: "commandPalette.actionOpml", hint: "", action: "opml" },
-  { icon: "settings", labelKey: "commandPalette.actionOpenSettings", hint: modCombo(","), action: "open-settings" },
-  { icon: "sparkle", labelKey: "commandPalette.actionTriageRun", hint: "", action: "triage-run" },
-  { icon: "sparkle", labelKey: "commandPalette.actionTriageFilterAll", hint: "⌥1", action: "triage-filter-all" },
-  { icon: "sparkle", labelKey: "commandPalette.actionTriageFilterPick", hint: "⌥2", action: "triage-filter-pick" },
-  { icon: "sparkle", labelKey: "commandPalette.actionTriageFilterUntriaged", hint: "⌥3", action: "triage-filter-untriaged" },
-  { icon: "sparkle", labelKey: "commandPalette.actionTriageFilterLow", hint: "⌥4", action: "triage-filter-low" },
-  { icon: "sort", labelKey: "commandPalette.actionTriageToggleDrawer", hint: "⌥D", action: "triage-toggle-drawer" },
-  { icon: "pin", labelKey: "commandPalette.actionTriageRescue", hint: "⇧R", action: "triage-rescue" },
+const ACTIONS: {
+  icon: IconName;
+  labelKey: string;
+  hint: string;
+  action: CommandAction;
+}[] = [
+  {
+    icon: "check-all",
+    labelKey: "commandPalette.actionMarkAllRead",
+    hint: "⇧A",
+    action: "mark-all-read",
+  },
+  {
+    icon: "globe",
+    labelKey: "commandPalette.actionToggleTheme",
+    hint: "⇧D",
+    action: "toggle-theme",
+  },
+  {
+    icon: "focus",
+    labelKey: "commandPalette.actionToggleFocus",
+    hint: "F",
+    action: "toggle-focus",
+  },
+  {
+    icon: "sparkle",
+    labelKey: "commandPalette.actionToggleAi",
+    hint: "I",
+    action: "toggle-ai",
+  },
+  {
+    icon: "chat",
+    labelKey: "commandPalette.actionToggleAiChat",
+    hint: modCombo("J"),
+    action: "toggle-ai-chat",
+  },
+  {
+    icon: "sparkle",
+    labelKey: "commandPalette.actionOpenBriefing",
+    hint: "",
+    action: "open-briefing",
+  },
+  {
+    icon: "refresh",
+    labelKey: "commandPalette.actionRefresh",
+    hint: modCombo("R"),
+    action: "refresh",
+  },
+  {
+    icon: "plus",
+    labelKey: "commandPalette.actionAddFeed",
+    hint: "A",
+    action: "add-feed",
+  },
+  {
+    icon: "folder",
+    labelKey: "commandPalette.actionNewFolder",
+    hint: "",
+    action: "new-folder",
+  },
+  {
+    icon: "open",
+    labelKey: "commandPalette.actionOpml",
+    hint: "",
+    action: "opml",
+  },
+  {
+    icon: "settings",
+    labelKey: "commandPalette.actionOpenSettings",
+    hint: modCombo(","),
+    action: "open-settings",
+  },
+  {
+    icon: "sparkle",
+    labelKey: "commandPalette.actionTriageRun",
+    hint: "",
+    action: "triage-run",
+  },
+  {
+    icon: "sparkle",
+    labelKey: "commandPalette.actionTriageFilterAll",
+    hint: "⌥1",
+    action: "triage-filter-all",
+  },
+  {
+    icon: "sparkle",
+    labelKey: "commandPalette.actionTriageFilterPick",
+    hint: "⌥2",
+    action: "triage-filter-pick",
+  },
+  {
+    icon: "sparkle",
+    labelKey: "commandPalette.actionTriageFilterUntriaged",
+    hint: "⌥3",
+    action: "triage-filter-untriaged",
+  },
+  {
+    icon: "sparkle",
+    labelKey: "commandPalette.actionTriageFilterLow",
+    hint: "⌥4",
+    action: "triage-filter-low",
+  },
+  {
+    icon: "sort",
+    labelKey: "commandPalette.actionTriageToggleDrawer",
+    hint: "⌥D",
+    action: "triage-toggle-drawer",
+  },
+  {
+    icon: "pin",
+    labelKey: "commandPalette.actionTriageRescue",
+    hint: "⇧R",
+    action: "triage-rescue",
+  },
 ];
 
 export default function CommandPalette({
@@ -159,7 +254,9 @@ export default function CommandPalette({
 
   const openSemanticSettings = () => {
     onClose();
-    window.dispatchEvent(new CustomEvent("papr:open-settings", { detail: "ai" }));
+    window.dispatchEvent(
+      new CustomEvent("papr:open-settings", { detail: "ai" }),
+    );
   };
 
   const items: Item[] = useMemo(() => {
@@ -218,7 +315,16 @@ export default function CommandPalette({
     }
 
     return out;
-  }, [debounced, hasArticle, feeds.data, articleResults.data, onAction, onNavigateFeed, onNavigateArticle, t]);
+  }, [
+    debounced,
+    hasArticle,
+    feeds.data,
+    articleResults.data,
+    onAction,
+    onNavigateFeed,
+    onNavigateArticle,
+    t,
+  ]);
 
   useEffect(() => {
     if (active >= items.length) setActive(0);
@@ -227,6 +333,7 @@ export default function CommandPalette({
   // A new query reselects the first row — scroll the list back to the top so
   // that row is visible (the `keyboardNav`-gated effect below deliberately
   // ignores this non-keyboard `active` reset).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (listRef.current) listRef.current.scrollTop = 0;
   }, [debounced]);
@@ -293,6 +400,7 @@ export default function CommandPalette({
     const list = items.filter((i) => i.group === key);
     if (list.length === 0) return null;
     return (
+      // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
       <div key={key} role="group" aria-label={title}>
         <div className="cp-group-title" aria-hidden="true">
           {title}
@@ -301,6 +409,8 @@ export default function CommandPalette({
           flat++;
           const idx = flat;
           return (
+            // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
+            // biome-ignore lint/a11y/useFocusableInteractive: pre-existing accessibility pattern preserved during Biome adoption
             <div
               key={it.id}
               data-cp-index={idx}
@@ -329,9 +439,13 @@ export default function CommandPalette({
                   title={t("commandPalette.groupArticles")}
                 >
                   {it.matchSource === "both"
-                    ? t("commandPalette.matchBoth", { pct: it.similarityPct ?? 0 })
+                    ? t("commandPalette.matchBoth", {
+                        pct: it.similarityPct ?? 0,
+                      })
                     : it.matchSource === "semantic"
-                      ? t("commandPalette.matchSemantic", { pct: it.similarityPct ?? 0 })
+                      ? t("commandPalette.matchSemantic", {
+                          pct: it.similarityPct ?? 0,
+                        })
                       : t("commandPalette.matchLexical")}
                 </span>
               )}
@@ -345,6 +459,8 @@ export default function CommandPalette({
 
   return (
     <div className="cp-backdrop" {...backdropProps}>
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div className="cp" ref={cpRef} onClick={(e) => e.stopPropagation()}>
         <div className="cp-input">
           <Icon name="search" size={16} />
@@ -364,7 +480,12 @@ export default function CommandPalette({
             }
             aria-autocomplete="list"
           />
-          <div className="cp-mode-tabs" role="group" aria-label={t("commandPalette.modeHybrid")}>
+          {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
+          <div
+            className="cp-mode-tabs"
+            role="group"
+            aria-label={t("commandPalette.modeHybrid")}
+          >
             {SEARCH_MODES.map((mode) => (
               <button
                 key={mode}
@@ -373,7 +494,9 @@ export default function CommandPalette({
                 aria-pressed={searchMode === mode}
                 onClick={() => setPref({ searchMode: mode })}
               >
-                {t(`commandPalette.mode${mode[0].toUpperCase()}${mode.slice(1)}`)}
+                {t(
+                  `commandPalette.mode${mode[0].toUpperCase()}${mode.slice(1)}`,
+                )}
               </button>
             ))}
           </div>
@@ -387,7 +510,8 @@ export default function CommandPalette({
                 : articleResults.isError && debounced.length > 0
                   ? t("commandPalette.searchError")
                   : searchMode === "semantic" &&
-                      indexStatus.data && !indexStatus.data.modelReady
+                      indexStatus.data &&
+                      !indexStatus.data.modelReady
                     ? t("commandPalette.semanticNeedsModel")
                     : searchMode === "semantic"
                       ? t("commandPalette.semanticEmpty")
@@ -431,7 +555,11 @@ export default function CommandPalette({
                 })}
               </span>
             ) : (
-              <button type="button" className="cp-enable-semantic" onClick={openSemanticSettings}>
+              <button
+                type="button"
+                className="cp-enable-semantic"
+                onClick={openSemanticSettings}
+              >
                 {t("commandPalette.indexEnableCta")}
               </button>
             )}

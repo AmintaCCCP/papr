@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 
 /**
  * Keep the selected row of one virtualized list in view.
@@ -32,6 +32,7 @@ export function useRevealSelected(
     setReveal(selectedId);
   }, [selectedId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (reveal == null || index < 0) return;
     scrollToIndexRef.current(index, { align: "auto" });

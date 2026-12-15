@@ -1,7 +1,10 @@
 // Minimal, zero-dependency QR Code SVG generator (Byte mode, ECC Level M,
 // Versions 1–6) for rendering local LAN URLs in Settings.
 
-const EC_CODEWORDS_M: Record<number, { total: number; ec: number; blocks: number }> = {
+const EC_CODEWORDS_M: Record<
+  number,
+  { total: number; ec: number; blocks: number }
+> = {
   1: { total: 26, ec: 10, blocks: 1 },
   2: { total: 44, ec: 16, blocks: 1 },
   3: { total: 70, ec: 26, blocks: 1 },
@@ -159,7 +162,11 @@ function buildMatrix(text: string): boolean[][] {
           dr <= 6 &&
           dc >= 0 &&
           dc <= 6 &&
-          (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+          (dr === 0 ||
+            dr === 6 ||
+            dc === 0 ||
+            dc === 6 ||
+            (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
         setFixed(r, c, on);
       }
     }
@@ -213,7 +220,8 @@ function buildMatrix(text: string): boolean[][] {
         const c = col + dc;
         if (reserved[r][c]) continue;
         const byteI = bitIdx >> 3;
-        const bit = byteI < data.length ? (data[byteI] >> (7 - (bitIdx & 7))) & 1 : 0;
+        const bit =
+          byteI < data.length ? (data[byteI] >> (7 - (bitIdx & 7))) & 1 : 0;
         bitIdx++;
         const masked = (r + c) % 2 === 0 ? bit ^ 1 : bit;
         modules[r][c] = masked === 1;

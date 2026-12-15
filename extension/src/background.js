@@ -18,12 +18,15 @@ function setBadge(tabId, count) {
       title: count + " feed" + (count === 1 ? "" : "s") + " found — open Papr",
     });
   } else {
-    chrome.action.setTitle({ tabId: tabId, title: "Papr — no feeds on this page" });
+    chrome.action.setTitle({
+      tabId: tabId,
+      title: "Papr — no feeds on this page",
+    });
   }
 }
 
 // Content scripts report their feed count here.
-chrome.runtime.onMessage.addListener(function (msg, sender) {
+chrome.runtime.onMessage.addListener((msg, sender) => {
   if (msg && msg.type === "feeds-detected" && sender.tab) {
     setBadge(sender.tab.id, msg.count || 0);
   }
@@ -32,7 +35,7 @@ chrome.runtime.onMessage.addListener(function (msg, sender) {
 // Clear the badge when a tab navigates to a new URL — the new page re-reports.
 // Gated on `changeInfo.url` so same-document status flips don't flicker the
 // badge between the old count and 0.
-chrome.tabs.onUpdated.addListener(function (tabId, changeInfo) {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === "loading" && changeInfo.url) {
     setBadge(tabId, 0);
   }

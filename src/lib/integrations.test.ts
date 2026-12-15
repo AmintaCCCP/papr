@@ -11,7 +11,14 @@ import {
 
 describe("parseIntegrations", () => {
   it("returns defaults for absent / corrupt blobs", () => {
-    for (const raw of [null, "", "not json", "[]", "42", '{"builtins":"oops"}']) {
+    for (const raw of [
+      null,
+      "",
+      "not json",
+      "[]",
+      "42",
+      '{"builtins":"oops"}',
+    ]) {
       const parsed = parseIntegrations(raw);
       expect(parsed).toEqual(defaultIntegrations());
     }
@@ -21,7 +28,11 @@ describe("parseIntegrations", () => {
     const blob = JSON.stringify({
       useAiSummary: true,
       builtins: {
-        cubox: { enabled: true, apiUrl: " https://cubox.pro/c/api/save/x ", junk: 1 },
+        cubox: {
+          enabled: true,
+          apiUrl: " https://cubox.pro/c/api/save/x ",
+          junk: 1,
+        },
       },
       customs: [
         {
@@ -57,15 +68,17 @@ describe("parseIntegrations", () => {
       name: `n${i}`,
       enabled: false,
     }));
-    expect(parseIntegrations(JSON.stringify({ customs })).customs).toHaveLength(50);
+    expect(parseIntegrations(JSON.stringify({ customs })).customs).toHaveLength(
+      50,
+    );
   });
 });
 
 describe("builtinReady", () => {
   it("requires every credential the kind needs", () => {
-    expect(
-      builtinReady("cubox", { enabled: true, apiUrl: "https://x" }),
-    ).toBe(true);
+    expect(builtinReady("cubox", { enabled: true, apiUrl: "https://x" })).toBe(
+      true,
+    );
     expect(builtinReady("cubox", { enabled: true })).toBe(false);
     expect(
       builtinReady("outline", {
@@ -76,11 +89,15 @@ describe("builtinReady", () => {
       }),
     ).toBe(true);
     expect(
-      builtinReady("outline", { enabled: true, endpoint: "https://w/api", token: "t" }),
+      builtinReady("outline", {
+        enabled: true,
+        endpoint: "https://w/api",
+        token: "t",
+      }),
     ).toBe(false);
-    expect(
-      builtinReady("readwise", { enabled: false, token: "t" }),
-    ).toBe(false);
+    expect(builtinReady("readwise", { enabled: false, token: "t" })).toBe(
+      false,
+    );
   });
 });
 
@@ -99,14 +116,23 @@ describe("customReady", () => {
     expect(customReady({ ...hook, enabled: false })).toBe(false);
   });
   it("url scheme needs a statically valid scheme", () => {
-    const scheme = { id: "b", name: "s", kind: "urlScheme" as const, enabled: true };
+    const scheme = {
+      id: "b",
+      name: "s",
+      kind: "urlScheme" as const,
+      enabled: true,
+    };
     expect(customReady({ ...scheme, scheme: "obsidian://new" })).toBe(true);
     // dynamic template — the prefix contains a token, validated in Rust
-    expect(customReady({ ...scheme, scheme: "obsidian://new?name=[title]" })).toBe(true);
+    expect(
+      customReady({ ...scheme, scheme: "obsidian://new?name=[title]" }),
+    ).toBe(true);
     // rejected shapes
     expect(customReady({ ...scheme, scheme: "obsidian" })).toBe(false);
     expect(customReady({ ...scheme })).toBe(false);
-    expect(customReady({ ...scheme, scheme: "javascript://alert(1)" })).toBe(false);
+    expect(customReady({ ...scheme, scheme: "javascript://alert(1)" })).toBe(
+      false,
+    );
     expect(customReady({ ...scheme, scheme: "file:///etc" })).toBe(false);
     expect(customReady({ ...scheme, scheme: "x://" })).toBe(false);
     expect(customReady({ ...scheme, scheme: "://x" })).toBe(false);
@@ -158,9 +184,16 @@ describe("resolveIntegrationIcon", () => {
   it("keeps a valid icon through a parse round-trip", () => {
     const parsed = parseIntegrations(
       JSON.stringify({
-        builtins: { cubox: { enabled: true, icon: "star", apiUrl: "https://x" } },
+        builtins: {
+          cubox: { enabled: true, icon: "star", apiUrl: "https://x" },
+        },
         customs: [
-          { id: "a", name: "n", icon: "data:image/svg+xml;base64,AA", enabled: true },
+          {
+            id: "a",
+            name: "n",
+            icon: "data:image/svg+xml;base64,AA",
+            enabled: true,
+          },
         ],
       }),
     );
@@ -170,7 +203,12 @@ describe("resolveIntegrationIcon", () => {
     const bad = parseIntegrations(
       JSON.stringify({
         builtins: { cubox: { icon: "bogus" } },
-        customs: [{ id: "b", icon: "data:image/png;base64," + "A".repeat(MAX_ICON_LENGTH) }],
+        customs: [
+          {
+            id: "b",
+            icon: "data:image/png;base64," + "A".repeat(MAX_ICON_LENGTH),
+          },
+        ],
       }),
     );
     expect(bad.builtins.cubox.icon).toBeUndefined();

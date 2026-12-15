@@ -51,7 +51,11 @@ export default function TriageBadge({ triage, variant, onRescue }: Props) {
             )}
           </div>
           {onRescue && (
-            <button className="triage-rescue-btn primary" onClick={onRescue}>
+            <button
+              type="button"
+              className="triage-rescue-btn primary"
+              onClick={onRescue}
+            >
               {t("triage.rescueFull")}
             </button>
           )}
@@ -100,10 +104,12 @@ export default function TriageBadge({ triage, variant, onRescue }: Props) {
 
   return (
     <>
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
       <span
         ref={anchor}
         className={`triage-badge ${triage.status === "rescued" ? "rescued" : ""}`}
         data-no-hover-preview
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: pre-existing accessibility pattern preserved during Biome adoption
         tabIndex={0}
         aria-describedby={open ? id : undefined}
         onMouseEnter={show}

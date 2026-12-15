@@ -1,11 +1,11 @@
 // Contain keyboard focus within a modal dialog while it is open, so Tab can't
 // walk into the (visually obscured) background behind it.
 
-import { useEffect, useRef, type RefObject } from "react";
+import { type RefObject, useEffect, useRef } from "react";
 
 const FOCUSABLE =
-  'a[href], button:not([disabled]), input:not([disabled]), ' +
-  'select:not([disabled]), textarea:not([disabled]), ' +
+  "a[href], button:not([disabled]), input:not([disabled]), " +
+  "select:not([disabled]), textarea:not([disabled]), " +
   '[tabindex]:not([tabindex="-1"])';
 
 /**
@@ -40,7 +40,9 @@ export function useFocusTrap(
   // focus would go nowhere.
   if (enabled && restoreRef.current === null) {
     restoreRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
   }
   useEffect(() => {
     if (!enabled) return;
@@ -50,9 +52,9 @@ export function useFocusTrap(
     // autofocused field). Without this, a dialog opened from a context menu
     // leaves focus on the (now obscured) trigger and tabs nowhere.
     if (!el.contains(document.activeElement)) {
-      const first = Array.from(el.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-        isVisible,
-      )[0];
+      const first = Array.from(
+        el.querySelectorAll<HTMLElement>(FOCUSABLE),
+      ).filter(isVisible)[0];
       (first ?? el).focus({ preventScroll: true });
     }
     const onKey = (e: KeyboardEvent) => {

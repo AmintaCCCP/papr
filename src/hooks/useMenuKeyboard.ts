@@ -7,7 +7,13 @@
 //   - returns an `onKeyDown` handler for Arrow / Home / End navigation
 //     (Enter / Space activation is left to the items' native <button>).
 
-import { useCallback, useEffect, useRef, type KeyboardEvent, type RefObject } from "react";
+import {
+  type KeyboardEvent,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useRef,
+} from "react";
 
 export interface UseMenuKeyboardOptions {
   /** Keep any active DOM text selection intact by skipping auto-focus on mount
@@ -42,6 +48,7 @@ export function useMenuKeyboard(
 
   // Restore focus to the trigger element when the menu unmounts, unless we
   // are preserving an active DOM text selection (refocusing can clear it).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (preserveSelection) return;
     const trigger = document.activeElement as HTMLElement | null;
@@ -54,7 +61,8 @@ export function useMenuKeyboard(
   // Focus the first enabled menu item once the items are on screen.
   useEffect(() => {
     if (!ready || preserveSelection) return;
-    const items = ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]');
+    const items =
+      ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]');
     const first = Array.from(items ?? []).find(
       (el) => !(el as HTMLButtonElement).disabled,
     );
@@ -82,10 +90,18 @@ export function useMenuKeyboard(
         items[(i + items.length) % items.length]?.focus();
       };
       switch (e.key) {
-        case "ArrowDown": focusAt(idx + 1); break;
-        case "ArrowUp": focusAt(idx < 0 ? -1 : idx - 1); break;
-        case "Home": focusAt(0); break;
-        case "End": focusAt(items.length - 1); break;
+        case "ArrowDown":
+          focusAt(idx + 1);
+          break;
+        case "ArrowUp":
+          focusAt(idx < 0 ? -1 : idx - 1);
+          break;
+        case "Home":
+          focusAt(0);
+          break;
+        case "End":
+          focusAt(items.length - 1);
+          break;
         case "Enter":
         case " ": {
           // The menu items are real <button>s, which already fire `click` on

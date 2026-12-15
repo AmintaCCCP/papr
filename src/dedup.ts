@@ -6,9 +6,9 @@
 import { create } from "zustand";
 import * as api from "./api";
 import { errorText } from "./lib/errors";
-import type { ArticleQuery, DedupEvent } from "./types";
-import { reportError } from "./toast";
 import { useUi } from "./store";
+import { reportError } from "./toast";
+import type { ArticleQuery, DedupEvent } from "./types";
 
 export type DedupPhase = "idle" | "scanning" | "merging" | "done" | "error";
 
@@ -90,7 +90,10 @@ export const useDedupJob = create<DedupJobState>((set, get) => ({
           if (get().runId !== runId) return;
           switch (ev.type) {
             case "scanning":
-              set({ phase: "scanning", candidateCount: ev.data.candidateCount });
+              set({
+                phase: "scanning",
+                candidateCount: ev.data.candidateCount,
+              });
               break;
             case "clustersFound":
               // A zero-cluster result stays "running" until the `done` event:
@@ -113,9 +116,14 @@ export const useDedupJob = create<DedupJobState>((set, get) => ({
             case "clusterMerged":
               set((s) => ({
                 doneClusters: s.doneClusters + 1,
-                mergedSourceCount: s.mergedSourceCount + ev.data.sourceArticleIds.length,
-                firstMergedArticleId: s.firstMergedArticleId ?? ev.data.mergedArticleId,
-                mergedArticleIds: [...s.mergedArticleIds, ev.data.mergedArticleId],
+                mergedSourceCount:
+                  s.mergedSourceCount + ev.data.sourceArticleIds.length,
+                firstMergedArticleId:
+                  s.firstMergedArticleId ?? ev.data.mergedArticleId,
+                mergedArticleIds: [
+                  ...s.mergedArticleIds,
+                  ev.data.mergedArticleId,
+                ],
               }));
               onMutated(); // 每合并完 1 组立刻刷新列表和未读数！
               break;

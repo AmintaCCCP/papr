@@ -59,10 +59,12 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
     }
   };
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   const prev = useCallback(() => {
     resetView();
     setI((v) => (v - 1 + srcs.length) % srcs.length);
   }, [srcs.length]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   const next = useCallback(() => {
     resetView();
     setI((v) => (v + 1) % srcs.length);
@@ -130,6 +132,7 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
   }, []);
 
   // Reset zoom/pan whenever the shown image changes (arrows, keys).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     resetView();
   }, [i]);
@@ -138,7 +141,12 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
   const onPointerDown = (e: React.PointerEvent<HTMLImageElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     const v = view.current;
-    drag.current = { startX: e.clientX, startY: e.clientY, tx0: v.tx, ty0: v.ty };
+    drag.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      tx0: v.tx,
+      ty0: v.ty,
+    };
     e.currentTarget.style.cursor = "grabbing";
     e.stopPropagation();
   };
@@ -183,6 +191,8 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
   };
 
   return (
+    // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
+    // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
     <div
       className="lightbox"
       ref={rootRef}
@@ -198,6 +208,7 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
       }}
     >
       <button
+        type="button"
         className="lightbox-btn lightbox-close"
         aria-label={t("reader.lightboxClose")}
         onClick={onClose}
@@ -207,6 +218,7 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
 
       {many && (
         <button
+          type="button"
           className="lightbox-btn lightbox-prev"
           aria-label={t("reader.lightboxPrev")}
           onClick={(e) => {
@@ -218,6 +230,8 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
         </button>
       )}
 
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <img
         ref={imgRef}
         className="lightbox-img"
@@ -238,6 +252,7 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
 
       {many && (
         <button
+          type="button"
           className="lightbox-btn lightbox-next"
           aria-label={t("reader.lightboxNext")}
           onClick={(e) => {
@@ -250,6 +265,8 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
       )}
 
       {many && (
+        // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
+        // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
         <div className="lightbox-counter" onClick={stop}>
           {i + 1} / {srcs.length}
         </div>

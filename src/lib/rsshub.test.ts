@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { RsshubCatalog } from "../types";
 import {
   catalogCategories,
   catalogHits,
@@ -15,7 +16,6 @@ import {
   resolveRouteSite,
   templateMatches,
 } from "./rsshub";
-import type { RsshubCatalog } from "../types";
 
 /** A tiny catalog shaped like the bundled snapshot (namespace-level
  *  categories, routes keyed by canonical full path). */
@@ -49,7 +49,13 @@ function fixture(): RsshubCatalog {
             path: "issue/:user/:repo",
             name: "Issues",
             features: {
-              requireConfig: [{ name: "GITHUB_TOKEN", optional: true, description: "a token" }],
+              requireConfig: [
+                {
+                  name: "GITHUB_TOKEN",
+                  optional: true,
+                  description: "a token",
+                },
+              ],
               requirePuppeteer: false,
               antiCrawler: true,
               supportBT: false,
@@ -153,9 +159,9 @@ describe("parseCatalog", () => {
       },
     });
     expect(requiredEnv(cat.namespaces.a!.routes["/a/x"]!.features)).toEqual([]);
-    expect(
-      requiredEnv(cat.namespaces.a!.routes["/a/y"]!.features),
-    ).toEqual([{ name: "K", optional: false, description: null }]);
+    expect(requiredEnv(cat.namespaces.a!.routes["/a/y"]!.features)).toEqual([
+      { name: "K", optional: false, description: null },
+    ]);
   });
 });
 
@@ -184,7 +190,11 @@ describe("catalogHits + filterHits", () => {
   it("filters by category (case-insensitive) and hides nsfw", () => {
     const hits = catalogHits(fixture());
     const social = filterHits(hits, { category: "Social-Media" });
-    expect(social.every((h) => h.categories.map((c) => c.toLowerCase()).includes("social-media"))).toBe(true);
+    expect(
+      social.every((h) =>
+        h.categories.map((c) => c.toLowerCase()).includes("social-media"),
+      ),
+    ).toBe(true);
     expect(social.some((h) => h.namespace === "github")).toBe(true);
 
     const hidden = filterHits(hits, { hideNsfw: true });
@@ -240,21 +250,26 @@ describe("extractParams / concretePath", () => {
     expect(extractParams("/81/81rc/:category{.+}?")).toEqual([
       { name: "category", optional: true, catchAll: true },
     ]);
-    expect(extractParams("/npm/package/:name{(@[a-z0-9-~][a-z0-9-._~]*/)?[a-z0-9-~][a-z0-9-._~]*}"))
-      .toEqual([{ name: "name", optional: false, catchAll: true }]);
+    expect(
+      extractParams(
+        "/npm/package/:name{(@[a-z0-9-~][a-z0-9-._~]*/)?[a-z0-9-~][a-z0-9-._~]*}",
+      ),
+    ).toEqual([{ name: "name", optional: false, catchAll: true }]);
   });
 
   it("substitutes values into the template", () => {
     expect(concretePath("/github/activity/:user", { user: "DIYgod" })).toBe(
       "/github/activity/DIYgod",
     );
-    expect(
-      concretePath("/slack/user/:id", { id: "W123" }),
-    ).toBe("/slack/user/W123");
+    expect(concretePath("/slack/user/:id", { id: "W123" })).toBe(
+      "/slack/user/W123",
+    );
   });
 
   it("drops empty optionals and refuses missing requireds", () => {
-    expect(concretePath("/bilibili/platform/:area?", {})).toBe("/bilibili/platform");
+    expect(concretePath("/bilibili/platform/:area?", {})).toBe(
+      "/bilibili/platform",
+    );
     expect(concretePath("/bilibili/platform/:area?", { area: "-1" })).toBe(
       "/bilibili/platform/-1",
     );
@@ -272,10 +287,15 @@ describe("extractParams / concretePath", () => {
   it("handles a regex constraint containing a slash (npm scoped packages)", () => {
     // The npm template's regex carries a literal `/` inside the braces —
     // splitting there produced garbage literal fragments in the path.
-    const npm = "/npm/package/:name{(@[a-z0-9-~][a-z0-9-._~]*/)?[a-z0-9-~][a-z0-9-._~]*}";
+    const npm =
+      "/npm/package/:name{(@[a-z0-9-~][a-z0-9-._~]*/)?[a-z0-9-~][a-z0-9-._~]*}";
     expect(concretePath(npm, { name: "react" })).toBe("/npm/package/react");
-    expect(concretePath(npm, { name: "@rsshub/app" })).toBe("/npm/package/%40rsshub/app");
-    expect(paramsFromExample(npm, "/npm/package/react")).toEqual({ name: "react" });
+    expect(concretePath(npm, { name: "@rsshub/app" })).toBe(
+      "/npm/package/%40rsshub/app",
+    );
+    expect(paramsFromExample(npm, "/npm/package/react")).toEqual({
+      name: "react",
+    });
     expect(templateMatches("/npm/package/react", npm)).toBe(true);
     expect(templateMatches("/npm/package/@rsshub/app", npm)).toBe(true);
     expect(templateMatches("/npm/package", npm)).toBe(false);
@@ -312,10 +332,16 @@ describe("paramsFromExample", () => {
 
   it("tolerates origins and scheme prefixes, and bails on shape mismatch", () => {
     expect(
-      paramsFromExample("/github/activity/:user", "https://rsshub.app/github/activity/DIYgod"),
+      paramsFromExample(
+        "/github/activity/:user",
+        "https://rsshub.app/github/activity/DIYgod",
+      ),
     ).toEqual({ user: "DIYgod" });
     expect(
-      paramsFromExample("/github/activity/:user", "rsshub:///github/activity/DIYgod"),
+      paramsFromExample(
+        "/github/activity/:user",
+        "rsshub:///github/activity/DIYgod",
+      ),
     ).toEqual({ user: "DIYgod" });
     expect(paramsFromExample("/a/:x", "/b/c/d")).toEqual({});
     expect(paramsFromExample("/a/:x", null)).toEqual({});
@@ -327,7 +353,9 @@ describe("paramsFromExample", () => {
       paramsFromExample("/81/81rc/:category{.+}?", "/81/81rc/sy/gzdt_210283"),
     ).toEqual({ category: "sy/gzdt_210283" });
     // Literals before the catch-all must still line up.
-    expect(paramsFromExample("/81/other/:category{.+}?", "/81/81rc/sy/x")).toEqual({});
+    expect(
+      paramsFromExample("/81/other/:category{.+}?", "/81/81rc/sy/x"),
+    ).toEqual({});
     // An optional catch-all with nothing left simply stays empty.
     expect(paramsFromExample("/1x/:category{.+}?", "/1x")).toEqual({});
   });
@@ -335,26 +363,56 @@ describe("paramsFromExample", () => {
 
 describe("templateMatches", () => {
   it("mirrors the Rust gate: params match any non-empty segment", () => {
-    expect(templateMatches("/bilibili/user/video/2267573", "/bilibili/user/video/:id")).toBe(true);
-    expect(templateMatches("/github/issue/a/b", "/github/issue/:user/:repo")).toBe(true);
-    expect(templateMatches("/bilibili/user/board/1", "/bilibili/user/video/:id")).toBe(false);
-    expect(templateMatches("/bilibili/user/video/1/extra", "/bilibili/user/video/:id")).toBe(false);
-    expect(templateMatches("/bilibili/user/video", "/bilibili/user/video/:id")).toBe(false);
-    expect(templateMatches("/bilibili/platform/-1", "/bilibili/platform/:area?")).toBe(true);
+    expect(
+      templateMatches(
+        "/bilibili/user/video/2267573",
+        "/bilibili/user/video/:id",
+      ),
+    ).toBe(true);
+    expect(
+      templateMatches("/github/issue/a/b", "/github/issue/:user/:repo"),
+    ).toBe(true);
+    expect(
+      templateMatches("/bilibili/user/board/1", "/bilibili/user/video/:id"),
+    ).toBe(false);
+    expect(
+      templateMatches(
+        "/bilibili/user/video/1/extra",
+        "/bilibili/user/video/:id",
+      ),
+    ).toBe(false);
+    expect(
+      templateMatches("/bilibili/user/video", "/bilibili/user/video/:id"),
+    ).toBe(false);
+    expect(
+      templateMatches("/bilibili/platform/-1", "/bilibili/platform/:area?"),
+    ).toBe(true);
   });
 
   it("ignores query strings and fragments", () => {
-    expect(templateMatches("/bilibili/hot/search?keyword=x", "/bilibili/hot/search")).toBe(true);
-    expect(templateMatches("github/activity/DIYgod#top", "/github/activity/:user")).toBe(true);
-    expect(templateMatches("/bilibili/hot/other?keyword=x", "/bilibili/hot/search")).toBe(false);
+    expect(
+      templateMatches("/bilibili/hot/search?keyword=x", "/bilibili/hot/search"),
+    ).toBe(true);
+    expect(
+      templateMatches("github/activity/DIYgod#top", "/github/activity/:user"),
+    ).toBe(true);
+    expect(
+      templateMatches("/bilibili/hot/other?keyword=x", "/bilibili/hot/search"),
+    ).toBe(false);
   });
 
   it("lets catch-all params consume the rest of the path", () => {
-    expect(templateMatches("/81/81rc/sy/gzdt_210283", "/81/81rc/:category{.+}?")).toBe(true);
-    expect(templateMatches("/rss/https://example.com/feed.xml", "/rss/:url{.+}")).toBe(true);
+    expect(
+      templateMatches("/81/81rc/sy/gzdt_210283", "/81/81rc/:category{.+}?"),
+    ).toBe(true);
+    expect(
+      templateMatches("/rss/https://example.com/feed.xml", "/rss/:url{.+}"),
+    ).toBe(true);
     expect(templateMatches("/81/81rc", "/81/81rc/:category{.+}?")).toBe(true);
     expect(templateMatches("/rss", "/rss/:url{.+}")).toBe(false);
-    expect(templateMatches("/81/other/sy", "/81/81rc/:category{.+}?")).toBe(false);
+    expect(templateMatches("/81/other/sy", "/81/81rc/:category{.+}?")).toBe(
+      false,
+    );
   });
 });
 
@@ -408,8 +466,12 @@ describe("groupHitsByNamespace", () => {
 describe("formatNamespaceDomain", () => {
   it("strips scheme, www prefix, and path from URLs and bare hosts", () => {
     expect(formatNamespaceDomain("bilibili.com")).toBe("bilibili.com");
-    expect(formatNamespaceDomain("https://www.bilibili.com/")).toBe("bilibili.com");
-    expect(formatNamespaceDomain("https://github.com/DIYgod/RSSHub")).toBe("github.com");
+    expect(formatNamespaceDomain("https://www.bilibili.com/")).toBe(
+      "bilibili.com",
+    );
+    expect(formatNamespaceDomain("https://github.com/DIYgod/RSSHub")).toBe(
+      "github.com",
+    );
     expect(formatNamespaceDomain("  ")).toBeNull();
     expect(formatNamespaceDomain(null)).toBeNull();
   });

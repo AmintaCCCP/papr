@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { applyHighlights } from "./highlightDom";
 import type { Highlight } from "../types";
+import { applyHighlights } from "./highlightDom";
 
-function makeHl(overrides: Partial<Highlight> & { id: number; quote: string }): Highlight {
+function makeHl(
+  overrides: Partial<Highlight> & { id: number; quote: string },
+): Highlight {
   return {
     articleId: 1,
     prefix: "",
@@ -83,9 +85,9 @@ describe("applyHighlights", () => {
     expect(orphaned).not.toContain(1);
     expect(orphaned).not.toContain(3);
 
-    const markIds = [...root.querySelectorAll<HTMLElement>("mark[data-hl]")].map((m) =>
-      Number(m.dataset.hl),
-    );
+    const markIds = [
+      ...root.querySelectorAll<HTMLElement>("mark[data-hl]"),
+    ].map((m) => Number(m.dataset.hl));
     expect(markIds).toContain(3);
     expect(markIds).toContain(1);
   });

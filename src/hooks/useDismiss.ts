@@ -4,7 +4,7 @@
 // `keydown` listener, and a `setTimeout(0)` so the very click/keypress that
 // opened the popover does not immediately close it. Centralised here.
 
-import { useEffect, type RefObject } from "react";
+import { type RefObject, useEffect } from "react";
 import { isComposingKey } from "../lib/ime";
 
 interface Options {

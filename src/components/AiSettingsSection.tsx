@@ -9,12 +9,12 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { useUi } from "../store";
 import { LANGUAGES, type Language } from "../i18n";
-import { NO_AUTOCORRECT } from "../lib/inputProps";
-import { isComposingKey } from "../lib/ime";
-import { saveTextFile } from "../lib/save";
 import { errorText } from "../lib/errors";
+import { isComposingKey } from "../lib/ime";
+import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { saveTextFile } from "../lib/save";
+import { useUi } from "../store";
 import { reportError } from "../toast";
 import type {
   AiProvider,
@@ -62,7 +62,9 @@ const DEFAULT_TIER: Record<AiTaskKind, AiTier> = {
 function isLoopbackUrl(url: string): boolean {
   try {
     const h = new URL(url).hostname;
-    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+    return (
+      h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]"
+    );
   } catch {
     return false;
   }
@@ -142,7 +144,9 @@ export default function AiSettingsSection({
         // Keep the cached routing config in step with what was just persisted;
         // otherwise a remount can re-seed the form from the stale pre-save copy.
         qc.setQueryData(["ai-routing-config"], next);
-        onToast(t("settings.advanced.aiSaved", { label: t("settings.nav.ai") }));
+        onToast(
+          t("settings.advanced.aiSaved", { label: t("settings.nav.ai") }),
+        );
       })
       .catch(reportError);
   };
@@ -242,13 +246,19 @@ export default function AiSettingsSection({
   };
 
   // ── Ollama model probe ──
-  const [models, setModels] = useState<Record<"strong" | "fast", OllamaModelInfo[]>>({
+  const [models, setModels] = useState<
+    Record<"strong" | "fast", OllamaModelInfo[]>
+  >({
     strong: [],
     fast: [],
   });
   const [detecting, setDetecting] = useState<"strong" | "fast" | null>(null);
-  const [detectError, setDetectError] = useState<"strong" | "fast" | null>(null);
-  const [detectEmpty, setDetectEmpty] = useState<"strong" | "fast" | null>(null);
+  const [detectError, setDetectError] = useState<"strong" | "fast" | null>(
+    null,
+  );
+  const [detectEmpty, setDetectEmpty] = useState<"strong" | "fast" | null>(
+    null,
+  );
 
   const detect = async (which: "strong" | "fast") => {
     const cur = configRef.current;
@@ -257,7 +267,9 @@ export default function AiSettingsSection({
     setDetectError(null);
     setDetectEmpty(null);
     try {
-      const found = await api.detectOllamaModels(cur[which].baseUrl.trim() || undefined);
+      const found = await api.detectOllamaModels(
+        cur[which].baseUrl.trim() || undefined,
+      );
       setModels((m) => ({ ...m, [which]: found }));
       // A valid empty list means Ollama is up but has no models — distinct
       // from an unreachable/invalid endpoint, which rejects above.
@@ -331,7 +343,12 @@ export default function AiSettingsSection({
         // known: a later blur may safely treat an equal value as "no change".
         promptLoaded.current = true;
         if (typeof dp === "string") setDefaultPrompt(dp);
-        if (eng === "google" || eng === "deepl" || eng === "bing" || eng === "llm")
+        if (
+          eng === "google" ||
+          eng === "deepl" ||
+          eng === "bing" ||
+          eng === "llm"
+        )
           setEngine(eng);
         if (tl) setTranslateLang(tl);
         if (cap) {
@@ -384,7 +401,11 @@ export default function AiSettingsSection({
         <>
           <div className="settings-group">
             <p className="settings-group-desc">{errorText(routing.error)}</p>
-            <button className="s-btn" type="button" onClick={() => routing.refetch()}>
+            <button
+              className="s-btn"
+              type="button"
+              onClick={() => routing.refetch()}
+            >
               {t("common.retry")}
             </button>
           </div>
@@ -405,7 +426,10 @@ export default function AiSettingsSection({
   const warnPct = config.warnPct;
   const pct = limit > 0 ? Math.min(100, (used / limit) * 100) : 0;
   const barClass = pct >= 100 ? "is-danger" : pct >= warnPct ? "is-warn" : "";
-  const maxTaskUsd = Math.max(0, ...(usageData?.byTask ?? []).map((b) => b.estimatedUsd));
+  const maxTaskUsd = Math.max(
+    0,
+    ...(usageData?.byTask ?? []).map((b) => b.estimatedUsd),
+  );
 
   return (
     <>
@@ -429,7 +453,10 @@ export default function AiSettingsSection({
 
       <div className="settings-group">
         <h3 className="settings-group-title">{t("settings.ai.fastTitle")}</h3>
-        <Row label={t("settings.ai.fastEnabled")} desc={t("settings.ai.fastEnabledDesc")}>
+        <Row
+          label={t("settings.ai.fastEnabled")}
+          desc={t("settings.ai.fastEnabledDesc")}
+        >
           <Toggle
             id="ai-fast-toggle"
             checked={config.fastEnabled}
@@ -455,13 +482,17 @@ export default function AiSettingsSection({
             }
           />
         ) : (
-          <p className="settings-group-desc">{t("settings.ai.fastFallbackHint")}</p>
+          <p className="settings-group-desc">
+            {t("settings.ai.fastFallbackHint")}
+          </p>
         )}
       </div>
 
       <div className="settings-group">
         <div className="ai-group-head">
-          <h3 className="settings-group-title">{t("settings.ai.routingTitle")}</h3>
+          <h3 className="settings-group-title">
+            {t("settings.ai.routingTitle")}
+          </h3>
           <button className="s-btn" type="button" onClick={resetRoutes}>
             {t("settings.ai.routingReset")}
           </button>
@@ -493,12 +524,17 @@ export default function AiSettingsSection({
             <span>
               {t("settings.ai.budgetUsedLabel", {
                 used: formatUsd(used),
-                limit: limit > 0 ? formatUsd(limit) : t("settings.ai.budgetUnlimited"),
+                limit:
+                  limit > 0
+                    ? formatUsd(limit)
+                    : t("settings.ai.budgetUnlimited"),
               })}
             </span>
             {usageData && usageData.localRequests > 0 && (
               <span className="ai-budget-local">
-                {t("settings.ai.budgetLocalSaved", { count: usageData.localRequests })}
+                {t("settings.ai.budgetLocalSaved", {
+                  count: usageData.localRequests,
+                })}
               </span>
             )}
           </div>
@@ -510,7 +546,10 @@ export default function AiSettingsSection({
             aria-valuemax={100}
             aria-valuenow={Math.round(pct)}
           >
-            <div className={`ai-budget-fill ${barClass}`} style={{ width: `${pct}%` }} />
+            <div
+              className={`ai-budget-fill ${barClass}`}
+              style={{ width: `${pct}%` }}
+            />
           </div>
           <div className="ai-budget-meta">
             {limit > 0 ? `${pct.toFixed(1)}%` : "—"}
@@ -525,7 +564,9 @@ export default function AiSettingsSection({
             )}
           </div>
           {usageData && usageData.totalRequests === 0 && (
-            <div className="ai-budget-empty">{t("settings.ai.budgetEmpty")}</div>
+            <div className="ai-budget-empty">
+              {t("settings.ai.budgetEmpty")}
+            </div>
           )}
           {usage.isPending && (
             <div className="ai-usage-skeleton" aria-hidden="true">
@@ -540,13 +581,18 @@ export default function AiSettingsSection({
                 .map((b) => (
                   <div className="ai-usage-row" key={b.taskKind}>
                     <span className="ai-usage-name">
-                      {t(`settings.ai.task.${b.taskKind}`, { defaultValue: b.taskKind })}
+                      {t(`settings.ai.task.${b.taskKind}`, {
+                        defaultValue: b.taskKind,
+                      })}
                     </span>
                     <div className="ai-budget-bar">
                       <div
                         className="ai-budget-fill"
                         style={{
-                          width: maxTaskUsd > 0 ? `${(b.estimatedUsd / maxTaskUsd) * 100}%` : "0%",
+                          width:
+                            maxTaskUsd > 0
+                              ? `${(b.estimatedUsd / maxTaskUsd) * 100}%`
+                              : "0%",
                         }}
                       />
                     </div>
@@ -570,7 +616,10 @@ export default function AiSettingsSection({
             </button>
           </div>
         </div>
-        <Row label={t("settings.ai.budgetMonthlyLimit")} desc={t("settings.ai.budgetMonthlyLimitDesc")}>
+        <Row
+          label={t("settings.ai.budgetMonthlyLimit")}
+          desc={t("settings.ai.budgetMonthlyLimitDesc")}
+        >
           <input
             className="s-text-input"
             type="number"
@@ -581,7 +630,10 @@ export default function AiSettingsSection({
               patch({ ...config, monthlyLimitUsd: Number(e.target.value) || 0 })
             }
             onBlur={() =>
-              commitField("monthlyLimitUsd", Math.max(0, configRef.current?.monthlyLimitUsd ?? 0))
+              commitField(
+                "monthlyLimitUsd",
+                Math.max(0, configRef.current?.monthlyLimitUsd ?? 0),
+              )
             }
           />
         </Row>
@@ -593,11 +645,16 @@ export default function AiSettingsSection({
             max={99}
             step={1}
             value={config.warnPct}
-            onChange={(e) => patch({ ...config, warnPct: Number(e.target.value) || 80 })}
+            onChange={(e) =>
+              patch({ ...config, warnPct: Number(e.target.value) || 80 })
+            }
             onBlur={() =>
               commitField(
                 "warnPct",
-                Math.min(99, Math.max(50, Math.round(configRef.current?.warnPct ?? 80))),
+                Math.min(
+                  99,
+                  Math.max(50, Math.round(configRef.current?.warnPct ?? 80)),
+                ),
               )
             }
           />
@@ -608,19 +665,30 @@ export default function AiSettingsSection({
             value={config.exceededPolicy}
             options={[
               { value: "block", label: t("settings.ai.budgetPolicyBlock") },
-              { value: "fallback_local", label: t("settings.ai.budgetPolicyFallback") },
+              {
+                value: "fallback_local",
+                label: t("settings.ai.budgetPolicyFallback"),
+              },
             ]}
             onChange={(v) => commitField("exceededPolicy", v)}
           />
         </Row>
-        {config.exceededPolicy === "fallback_local" && !hasLocalSlot(config) && (
-          <div className="ai-budget-hint">{t("settings.ai.budgetPolicyFallbackHint")}</div>
-        )}
+        {config.exceededPolicy === "fallback_local" &&
+          !hasLocalSlot(config) && (
+            <div className="ai-budget-hint">
+              {t("settings.ai.budgetPolicyFallbackHint")}
+            </div>
+          )}
       </div>
 
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.advanced.aiSummary")}</h3>
-        <Row label={t("settings.advanced.autoSummarize")} desc={t("settings.advanced.autoSummarizeDesc")}>
+        <h3 className="settings-group-title">
+          {t("settings.advanced.aiSummary")}
+        </h3>
+        <Row
+          label={t("settings.advanced.autoSummarize")}
+          desc={t("settings.advanced.autoSummarizeDesc")}
+        >
           <Toggle
             checked={autoSummarize}
             onChange={(v) => setPref({ autoSummarize: v })}
@@ -636,25 +704,29 @@ export default function AiSettingsSection({
               onClick={() => {
                 promptEdited.current = true;
                 setPrompt("");
-                promptSaveChain.current = promptSaveChain.current.then(async () => {
-                  // Only a persisted clear moves the baseline; on failure the
-                  // old text stays so a refocus+blur retries the reset.
-                  const ok = await saveSetting(
-                    "ai_summary_prompt",
-                    "",
-                    t("settings.advanced.aiPromptLabel"),
-                  );
-                  if (ok) {
-                    savedPromptRef.current = "";
-                    setSavedPrompt("");
-                  }
-                });
+                promptSaveChain.current = promptSaveChain.current.then(
+                  async () => {
+                    // Only a persisted clear moves the baseline; on failure the
+                    // old text stays so a refocus+blur retries the reset.
+                    const ok = await saveSetting(
+                      "ai_summary_prompt",
+                      "",
+                      t("settings.advanced.aiPromptLabel"),
+                    );
+                    if (ok) {
+                      savedPromptRef.current = "";
+                      setSavedPrompt("");
+                    }
+                  },
+                );
               }}
             >
               {t("settings.advanced.aiPromptReset")}
             </button>
           </div>
-          <p className="settings-group-desc">{t("settings.advanced.aiPromptDesc")}</p>
+          <p className="settings-group-desc">
+            {t("settings.advanced.aiPromptDesc")}
+          </p>
           <textarea
             className="rule-input ai-prompt-input"
             {...NO_AUTOCORRECT}
@@ -671,47 +743,68 @@ export default function AiSettingsSection({
               promptEdited.current = true;
               const trimmed = prompt.trim();
               if (trimmed !== prompt) setPrompt(trimmed);
-              promptSaveChain.current = promptSaveChain.current.then(async () => {
-                // Compare inside the chain: a previous save may have just moved
-                // the baseline, and this one must not re-send its own text.
-                // Before the init read returns the baseline is unknown (not ""),
-                // so an explicit clear must still be written rather than
-                // matching the placeholder baseline and being dropped.
-                if (promptLoaded.current && trimmed === savedPromptRef.current) return;
-                const ok = await saveSetting(
-                  "ai_summary_prompt",
-                  trimmed,
-                  t("settings.advanced.aiPromptLabel"),
-                );
-                // Keep the old baseline on failure so the same text can be
-                // submitted again; move it only once the write landed.
-                if (ok) {
-                  savedPromptRef.current = trimmed;
-                  setSavedPrompt(trimmed);
-                }
-              });
+              promptSaveChain.current = promptSaveChain.current.then(
+                async () => {
+                  // Compare inside the chain: a previous save may have just moved
+                  // the baseline, and this one must not re-send its own text.
+                  // Before the init read returns the baseline is unknown (not ""),
+                  // so an explicit clear must still be written rather than
+                  // matching the placeholder baseline and being dropped.
+                  if (
+                    promptLoaded.current &&
+                    trimmed === savedPromptRef.current
+                  )
+                    return;
+                  const ok = await saveSetting(
+                    "ai_summary_prompt",
+                    trimmed,
+                    t("settings.advanced.aiPromptLabel"),
+                  );
+                  // Keep the old baseline on failure so the same text can be
+                  // submitted again; move it only once the write landed.
+                  if (ok) {
+                    savedPromptRef.current = trimmed;
+                    setSavedPrompt(trimmed);
+                  }
+                },
+              );
             }}
             rows={6}
           />
         </div>
-        <Row label={t("settings.advanced.translateEngine")} desc={t("settings.advanced.translateEngineDesc")}>
+        <Row
+          label={t("settings.advanced.translateEngine")}
+          desc={t("settings.advanced.translateEngineDesc")}
+        >
           <Select
             value={engine}
             options={[
-              { value: "llm", label: t("settings.advanced.translateEngineLlm") },
+              {
+                value: "llm",
+                label: t("settings.advanced.translateEngineLlm"),
+              },
               { value: "google", label: "Google" },
               { value: "deepl", label: "DeepL" },
               { value: "bing", label: "Bing" },
             ]}
             onChange={(v) => {
               setEngine(v);
-              saveSetting("translate_engine", v, t("settings.advanced.translateEngineLabel")).then(
-                () => qc.invalidateQueries({ queryKey: ["setting", "translate_engine"] }),
+              saveSetting(
+                "translate_engine",
+                v,
+                t("settings.advanced.translateEngineLabel"),
+              ).then(() =>
+                qc.invalidateQueries({
+                  queryKey: ["setting", "translate_engine"],
+                }),
               );
             }}
           />
         </Row>
-        <Row label={t("settings.advanced.translateLang")} desc={t("settings.advanced.translateLangDesc")}>
+        <Row
+          label={t("settings.advanced.translateLang")}
+          desc={t("settings.advanced.translateLangDesc")}
+        >
           <Select
             value={translateLang || i18n.language}
             options={LANGUAGES.map((l) => ({ value: l.code, label: l.label }))}
@@ -722,12 +815,17 @@ export default function AiSettingsSection({
                 v,
                 t("settings.advanced.translateLangLabel"),
               ).then(() =>
-                qc.invalidateQueries({ queryKey: ["setting", "translate_target_lang"] }),
+                qc.invalidateQueries({
+                  queryKey: ["setting", "translate_target_lang"],
+                }),
               );
             }}
           />
         </Row>
-        <Row label={t("settings.advanced.dedupMaxCandidates")} desc={t("settings.advanced.dedupMaxCandidatesDesc")}>
+        <Row
+          label={t("settings.advanced.dedupMaxCandidates")}
+          desc={t("settings.advanced.dedupMaxCandidatesDesc")}
+        >
           <input
             className="s-text-input"
             type="number"
@@ -743,7 +841,9 @@ export default function AiSettingsSection({
             onBlur={(e) => {
               if (!dedupCapLoaded || !dedupCapEdited.current) return;
               const raw = e.currentTarget.valueAsNumber;
-              const n = Number.isFinite(raw) ? Math.min(1000, Math.max(10, Math.round(raw))) : 100;
+              const n = Number.isFinite(raw)
+                ? Math.min(1000, Math.max(10, Math.round(raw)))
+                : 100;
               const next = String(n);
               setDedupCap(next);
               dedupSaveChain.current = dedupSaveChain.current.then(async () => {
@@ -786,8 +886,7 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
   const status = useQuery({
     queryKey: ["embedding-status"],
     queryFn: api.embeddingGetStatus,
-    refetchInterval: (q) =>
-      q.state.data?.downloading ? 1500 : false,
+    refetchInterval: (q) => (q.state.data?.downloading ? 1500 : false),
   });
   const scope = useQuery({
     queryKey: ["setting", "embedding_scope_days"],
@@ -801,25 +900,27 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
     if (!("__TAURI_INTERNALS__" in window)) return;
     const download = listen<number>("embedding:download-progress", (event) => {
       qc.setQueryData<EmbeddingIndexStatus>(["embedding-status"], (old) =>
-        old
-          ? { ...old, downloading: true, downloadPct: event.payload }
-          : old,
+        old ? { ...old, downloading: true, downloadPct: event.payload } : old,
       );
     });
-    const indexed = listen<EmbeddingIndexStatus>("embedding:index-progress", (event) => {
-      // A batch that was already running for the previous engine can land after
-      // the user switched engines; keep the newer status instead of regressing it.
-      qc.setQueryData<EmbeddingIndexStatus>(["embedding-status"], (old) =>
-        old && old.modelId !== event.payload.modelId ? old : event.payload,
-      );
-    });
+    const indexed = listen<EmbeddingIndexStatus>(
+      "embedding:index-progress",
+      (event) => {
+        // A batch that was already running for the previous engine can land after
+        // the user switched engines; keep the newer status instead of regressing it.
+        qc.setQueryData<EmbeddingIndexStatus>(["embedding-status"], (old) =>
+          old && old.modelId !== event.payload.modelId ? old : event.payload,
+        );
+      },
+    );
     return () => {
       download.then((f) => f());
       indexed.then((f) => f());
     };
   }, [qc]);
 
-  const refresh = () => qc.invalidateQueries({ queryKey: ["embedding-status"] });
+  const refresh = () =>
+    qc.invalidateQueries({ queryKey: ["embedding-status"] });
   const run = async (action: () => Promise<unknown>) => {
     try {
       await action();
@@ -833,9 +934,11 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
   const engine = data?.engine ?? "builtin";
   const builtinSupported = data?.builtinSupported ?? true;
   const scopeValue = scope.data ?? "90";
-  const pct = Math.round(data?.indexedCount && data.totalEligible
-    ? (data.indexedCount / data.totalEligible) * 100
-    : 0);
+  const pct = Math.round(
+    data?.indexedCount && data.totalEligible
+      ? (data.indexedCount / data.totalEligible) * 100
+      : 0,
+  );
 
   return (
     <div className="settings-group">
@@ -844,7 +947,11 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
       {status.isError && (
         <p className="settings-group-desc">
           {errorText(status.error)}{" "}
-          <button type="button" className="s-btn" onClick={() => status.refetch()}>
+          <button
+            type="button"
+            className="s-btn"
+            onClick={() => status.refetch()}
+          >
             {t("common.retry")}
           </button>
         </p>
@@ -855,14 +962,18 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
           options={[
             { value: "builtin", label: t("settings.ai.semanticEngineBuiltin") },
             { value: "ollama", label: t("settings.ai.semanticEngineOllama") },
-            { value: "disabled", label: t("settings.ai.semanticEngineDisabled") },
+            {
+              value: "disabled",
+              label: t("settings.ai.semanticEngineDisabled"),
+            },
           ]}
           onChange={(value) =>
-            run(
-              () =>
-                api
-                  .setSetting("embedding_engine", value)
-                  .then(() => qc.invalidateQueries({ queryKey: ["embedding-status"] })),
+            run(() =>
+              api
+                .setSetting("embedding_engine", value)
+                .then(() =>
+                  qc.invalidateQueries({ queryKey: ["embedding-status"] }),
+                ),
             )
           }
         />
@@ -876,13 +987,12 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
             { value: "0", label: t("settings.ai.semanticScopeAll") },
           ]}
           onChange={(value) =>
-            run(
-              () =>
-                api
-                  .setSetting("embedding_scope_days", value)
-                  .then(() =>
-                    qc.invalidateQueries({ queryKey: ["setting", "embedding_scope_days"] }),
-                  ),
+            run(() =>
+              api.setSetting("embedding_scope_days", value).then(() =>
+                qc.invalidateQueries({
+                  queryKey: ["setting", "embedding_scope_days"],
+                }),
+              ),
             )
           }
         />
@@ -923,7 +1033,9 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
         )}
         {engine === "builtin" && data?.modelReady && (
           <>
-            <span className="settings-group-desc">{t("settings.ai.semanticModelReady")}</span>
+            <span className="settings-group-desc">
+              {t("settings.ai.semanticModelReady")}
+            </span>
             <button
               type="button"
               className="s-btn"
@@ -941,11 +1053,11 @@ function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
               // Without loaded status we cannot know the current pause state,
               // so toggling would guess (and always "pause").
               disabled={!data}
-              onClick={() =>
-                run(() => api.embeddingSetPaused(!data?.paused))
-              }
+              onClick={() => run(() => api.embeddingSetPaused(!data?.paused))}
             >
-              {data?.paused ? t("settings.ai.semanticResume") : t("settings.ai.semanticPause")}
+              {data?.paused
+                ? t("settings.ai.semanticResume")
+                : t("settings.ai.semanticPause")}
             </button>
             <button
               type="button"
@@ -989,13 +1101,19 @@ function SlotSection({
   detectEmpty: boolean;
   onDetect: () => void;
   onTest: () => void;
-  onChange: (field: keyof AiSlotConfig, value: string, persist: boolean) => void;
+  onChange: (
+    field: keyof AiSlotConfig,
+    value: string,
+    persist: boolean,
+  ) => void;
   nested?: boolean;
 }) {
   const { t } = useTranslation();
   // Last model/baseUrl seen per provider, so switching away and back restores
   // a custom value instead of wiping it to the provider default.
-  const remembered = useRef<Partial<Record<string, { model: string; baseUrl: string }>>>({});
+  const remembered = useRef<
+    Partial<Record<string, { model: string; baseUrl: string }>>
+  >({});
   const isOllama = slot.provider === "ollama";
   const canTest = !testing && (!needsKey(slot) || slot.apiKey.trim() !== "");
 
@@ -1017,12 +1135,22 @@ function SlotSection({
           value={slot.provider}
           options={PROVIDERS.map((p) => ({
             value: p,
-            label: p === "ollama" ? t("settings.ai.providerOllama") : p === "openai" ? "OpenAI" : p === "deepseek" ? "DeepSeek" : "Anthropic",
+            label:
+              p === "ollama"
+                ? t("settings.ai.providerOllama")
+                : p === "openai"
+                  ? "OpenAI"
+                  : p === "deepseek"
+                    ? "DeepSeek"
+                    : "Anthropic",
           }))}
           onChange={(v) => {
             // A provider switch loads its defaults; a blank Base URL / model
             // then resolves to the new provider's own defaults backend-side.
-            const defaults: Record<AiProvider, { model: string; baseUrl: string }> = {
+            const defaults: Record<
+              AiProvider,
+              { model: string; baseUrl: string }
+            > = {
               anthropic: { model: "", baseUrl: "" },
               openai: { model: "", baseUrl: "" },
               deepseek: { model: "", baseUrl: "" },
@@ -1041,27 +1169,43 @@ function SlotSection({
             const back = remembered.current[v];
             onChange("provider", v, false);
             onChange("apiKey", "", false);
-            onChange("model", back?.model ?? defaults[v as AiProvider].model, false);
-            onChange("baseUrl", back?.baseUrl ?? defaults[v as AiProvider].baseUrl, true);
+            onChange(
+              "model",
+              back?.model ?? defaults[v as AiProvider].model,
+              false,
+            );
+            onChange(
+              "baseUrl",
+              back?.baseUrl ?? defaults[v as AiProvider].baseUrl,
+              true,
+            );
             // Spec §5.1 chain A: switching to Ollama probes the local server
             // straight away so the model picker fills without a second click.
             if (v === "ollama") onDetect();
           }}
         />
       </Row>
-      <Row label={t("settings.advanced.aiApiKey")} desc={t("settings.advanced.aiApiKeyDesc")}>
+      <Row
+        label={t("settings.advanced.aiApiKey")}
+        desc={t("settings.advanced.aiApiKeyDesc")}
+      >
         <input
           className="s-text-input"
           id={`ai-${which}-apikey`}
           type="password"
           {...NO_AUTOCORRECT}
           value={slot.apiKey}
-          placeholder={isOllama ? t("settings.ai.apiKeyLocalPlaceholder") : "sk-…"}
+          placeholder={
+            isOllama ? t("settings.ai.apiKeyLocalPlaceholder") : "sk-…"
+          }
           onChange={(e) => onChange("apiKey", e.target.value, false)}
           onBlur={() => onChange("apiKey", slot.apiKey.trim(), true)}
         />
       </Row>
-      <Row label={t("settings.advanced.aiModel")} desc={t("settings.advanced.aiModelDesc")}>
+      <Row
+        label={t("settings.advanced.aiModel")}
+        desc={t("settings.advanced.aiModelDesc")}
+      >
         <div className="ai-slot-row">
           <input
             className="s-text-input"
@@ -1078,18 +1222,26 @@ function SlotSection({
           {isOllama && (
             <button
               className="s-btn"
-              id={which === "strong" ? "ai-ollama-detect-btn" : "ai-ollama-detect-btn-fast"}
+              id={
+                which === "strong"
+                  ? "ai-ollama-detect-btn"
+                  : "ai-ollama-detect-btn-fast"
+              }
               type="button"
               disabled={detecting}
               onClick={onDetect}
             >
-              {detecting ? t("settings.ai.detectingOllama") : t("settings.ai.detectOllama")}
+              {detecting
+                ? t("settings.ai.detectingOllama")
+                : t("settings.ai.detectOllama")}
             </button>
           )}
         </div>
       </Row>
       {isOllama && models.length > 0 && (
-        <Row label={t("settings.ai.ollamaModelsFound", { count: models.length })}>
+        <Row
+          label={t("settings.ai.ollamaModelsFound", { count: models.length })}
+        >
           <Select
             value={slot.model}
             options={models.map((m) => ({
@@ -1115,18 +1267,26 @@ function SlotSection({
           </span>
         </Row>
       )}
-      <Row label={t("settings.advanced.aiBaseUrl")} desc={t("settings.advanced.aiBaseUrlDesc")}>
+      <Row
+        label={t("settings.advanced.aiBaseUrl")}
+        desc={t("settings.advanced.aiBaseUrlDesc")}
+      >
         <input
           className="s-text-input"
           type="text"
           {...NO_AUTOCORRECT}
           value={slot.baseUrl}
-          placeholder={isOllama ? "http://127.0.0.1:11434/v1" : "https://api.openai.com/v1"}
+          placeholder={
+            isOllama ? "http://127.0.0.1:11434/v1" : "https://api.openai.com/v1"
+          }
           onChange={(e) => onChange("baseUrl", e.target.value, false)}
           onBlur={() => onChange("baseUrl", slot.baseUrl.trim(), true)}
         />
       </Row>
-      <Row label={t("settings.advanced.aiTest")} desc={t("settings.advanced.aiTestDesc")}>
+      <Row
+        label={t("settings.advanced.aiTest")}
+        desc={t("settings.advanced.aiTestDesc")}
+      >
         <div className="ai-test">
           <button
             className="s-btn"
@@ -1134,10 +1294,15 @@ function SlotSection({
             disabled={!canTest}
             onClick={onTest}
           >
-            {testing ? t("settings.advanced.aiTesting") : t("settings.advanced.aiTest")}
+            {testing
+              ? t("settings.advanced.aiTesting")
+              : t("settings.advanced.aiTest")}
           </button>
           {testResult && (
-            <span className={testResult.ok ? "ai-test-ok" : "ai-test-err"} role="status">
+            <span
+              className={testResult.ok ? "ai-test-ok" : "ai-test-err"}
+              role="status"
+            >
               {testResult.text}
             </span>
           )}
@@ -1278,7 +1443,9 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
     try {
       await api.setSetting(key, value);
       await qc.invalidateQueries({ queryKey: ["setting", key] });
-      onToast(t("settings.advanced.aiSaved", { label: t("triage.settingsHeading") }));
+      onToast(
+        t("settings.advanced.aiSaved", { label: t("triage.settingsHeading") }),
+      );
     } catch (e) {
       reportError(e);
     }
@@ -1337,7 +1504,10 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           </button>
         </div>
       )}
-      <Row label={t("triage.autoOnRefresh")} desc={t("triage.autoOnRefreshDesc")}>
+      <Row
+        label={t("triage.autoOnRefresh")}
+        desc={t("triage.autoOnRefreshDesc")}
+      >
         <Toggle
           checked={auto}
           disabled={!seeded}
@@ -1347,7 +1517,10 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           }}
         />
       </Row>
-      <Row label={t("triage.highThreshold")} desc={t("triage.highThresholdDesc")}>
+      <Row
+        label={t("triage.highThreshold")}
+        desc={t("triage.highThresholdDesc")}
+      >
         <input
           type="range"
           min={6}
@@ -1363,7 +1536,11 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           onMouseUp={commitHigh}
           onTouchEnd={commitHigh}
           onKeyUp={(e) => {
-            if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") {
+            if (
+              e.key.startsWith("Arrow") ||
+              e.key === "Home" ||
+              e.key === "End"
+            ) {
               commitHigh();
             }
           }}
@@ -1378,20 +1555,29 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           value={low}
           disabled={!seeded}
           onChange={(e) => {
-            const next = Math.min(high - 1, Math.max(2, Number(e.target.value)));
+            const next = Math.min(
+              high - 1,
+              Math.max(2, Number(e.target.value)),
+            );
             setLow(next);
           }}
           onMouseUp={commitLow}
           onTouchEnd={commitLow}
           onKeyUp={(e) => {
-            if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") {
+            if (
+              e.key.startsWith("Arrow") ||
+              e.key === "Home" ||
+              e.key === "End"
+            ) {
               commitLow();
             }
           }}
         />
       </Row>
 
-      <h4 className="settings-subtitle">{t("triage.interestProfileHeading")}</h4>
+      <h4 className="settings-subtitle">
+        {t("triage.interestProfileHeading")}
+      </h4>
       <div className="triage-signal-list">
         {(signalsQ.data ?? []).map((s) => (
           <span
@@ -1415,7 +1601,9 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           </span>
         ))}
         {(signalsQ.data ?? []).length === 0 && (
-          <span className="settings-group-desc">{t("triage.profileEmpty")}</span>
+          <span className="settings-group-desc">
+            {t("triage.profileEmpty")}
+          </span>
         )}
       </div>
       <div className="triage-signal-add">
@@ -1435,10 +1623,18 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
           autoCapitalize="off"
           spellCheck={false}
         />
-        <button type="button" className="s-btn" onClick={() => void addSignal(1.5)}>
+        <button
+          type="button"
+          className="s-btn"
+          onClick={() => void addSignal(1.5)}
+        >
           {t("triage.addSignal")}
         </button>
-        <button type="button" className="s-btn" onClick={() => void addSignal(-2.0)}>
+        <button
+          type="button"
+          className="s-btn"
+          onClick={() => void addSignal(-2.0)}
+        >
           {t("triage.blockSignal")}
         </button>
         <button

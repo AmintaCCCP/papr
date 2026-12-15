@@ -2,8 +2,8 @@
 // host label) from the backend's richer-but-plainer Feed model, plus the
 // relative / absolute time formatting the prototype shows.
 
-import type { Feed } from "../types";
 import i18n from "../i18n";
+import type { Feed } from "../types";
 
 /** Maps the active app language to a BCP-47 locale for date formatting. */
 function dateLocale(): string {
@@ -11,9 +11,22 @@ function dateLocale(): string {
 }
 
 const PALETTE = [
-  "#7c5cff", "#2c8a3e", "#0a6bd4", "#d23a8b", "#a8501f", "#ff6600",
-  "#c0392b", "#d05050", "#3a4cb8", "#4a4a4a", "#1d8a8a", "#b85c00",
-  "#1c1c1c", "#5200ff", "#1a73e8", "#0f9d8c",
+  "#7c5cff",
+  "#2c8a3e",
+  "#0a6bd4",
+  "#d23a8b",
+  "#a8501f",
+  "#ff6600",
+  "#c0392b",
+  "#d05050",
+  "#3a4cb8",
+  "#4a4a4a",
+  "#1d8a8a",
+  "#b85c00",
+  "#1c1c1c",
+  "#5200ff",
+  "#1a73e8",
+  "#0f9d8c",
 ];
 
 /** Stable accent color for a feed, hashed off its id so it never shifts. */
@@ -76,9 +89,12 @@ export function relTime(iso: string | null): string {
   // 小时, not a bare latin "h" — keeping the relative bucket in step with the
   // already-localised "just now" label and calendar-date fallback below.
   if (mins < 1) return i18n.t("common.justNow");
-  if (mins < 60) return i18n.t("common.relMinutes", { count: Math.floor(mins) });
-  if (mins < 1440) return i18n.t("common.relHours", { count: Math.floor(mins / 60) });
-  if (mins < 1440 * 7) return i18n.t("common.relDays", { count: Math.floor(mins / 1440) });
+  if (mins < 60)
+    return i18n.t("common.relMinutes", { count: Math.floor(mins) });
+  if (mins < 1440)
+    return i18n.t("common.relHours", { count: Math.floor(mins / 60) });
+  if (mins < 1440 * 7)
+    return i18n.t("common.relDays", { count: Math.floor(mins / 1440) });
   // Beyond a week, show the calendar date — with the year for anything not
   // from the current year, so an archived article isn't ambiguously dated.
   const sameYear = d.getFullYear() === new Date().getFullYear();

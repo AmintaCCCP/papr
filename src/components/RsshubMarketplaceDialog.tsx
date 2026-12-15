@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
@@ -19,13 +20,12 @@ import {
   paramsFromExample,
   parseCatalog,
   parseEnvJson,
+  type RsshubHit,
   requiredEnv,
   resolveRouteSite,
-  type RsshubHit,
 } from "../lib/rsshub";
 import type { RsshubRouteRow } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
-import { useBackdropClose } from "../hooks/useBackdropClose";
 import Icon from "./Icon";
 
 interface Props {
@@ -85,6 +85,7 @@ export default function RsshubMarketplaceDialog({
 
   return (
     <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="modal modal-explore"
         ref={dialogRef}
@@ -99,6 +100,7 @@ export default function RsshubMarketplaceDialog({
             <p className="explore-sub">{t("settings.rsshub.marketSub")}</p>
           </div>
           <button
+            type="button"
             className="explore-close"
             onClick={onClose}
             aria-label={t("common.close")}
@@ -108,6 +110,7 @@ export default function RsshubMarketplaceDialog({
         </div>
         <div className="rsshub-tabs" role="tablist">
           <button
+            type="button"
             role="tab"
             aria-selected={tab === "market"}
             className={`explore-chip${tab === "market" ? " active" : ""}`}
@@ -116,6 +119,7 @@ export default function RsshubMarketplaceDialog({
             {t("settings.rsshub.tabMarket")}
           </button>
           <button
+            type="button"
             role="tab"
             aria-selected={tab === "installed"}
             className={`explore-chip${tab === "installed" ? " active" : ""}`}
@@ -128,7 +132,10 @@ export default function RsshubMarketplaceDialog({
           </button>
         </div>
         {tab === "market" ? (
-          <MarketTab onToast={onToast} onOpenEngineSettings={onOpenEngineSettings} />
+          <MarketTab
+            onToast={onToast}
+            onOpenEngineSettings={onOpenEngineSettings}
+          />
         ) : (
           <InstalledTab onToast={onToast} />
         )}
@@ -179,13 +186,20 @@ function MarketTab({
     queryFn: api.rsshubRoutesInstalled,
   });
 
-  const hits = useMemo(() => catalogHits(catalog.data ?? { generatedAt: "", namespaces: {} }), [catalog.data]);
+  const hits = useMemo(
+    () => catalogHits(catalog.data ?? { generatedAt: "", namespaces: {} }),
+    [catalog.data],
+  );
   const filtered = useMemo(
     () => filterHits(hits, { query: search, category, hideNsfw }),
     [hits, search, category, hideNsfw],
   );
   const rows = useMemo(() => groupHitsByNamespace(filtered), [filtered]);
-  const categories = useMemo(() => catalogCategories(catalog.data ?? { generatedAt: "", namespaces: {} }), [catalog.data]);
+  const categories = useMemo(
+    () =>
+      catalogCategories(catalog.data ?? { generatedAt: "", namespaces: {} }),
+    [catalog.data],
+  );
 
   const installedPaths = useMemo(
     () => new Set((installed.data ?? []).map((r) => r.routePath)),
@@ -285,7 +299,9 @@ function MarketTab({
                       }}
                     >
                       <div className="rsshub-group-header">
-                        <span className="rsshub-group-name">{row.namespaceName}</span>
+                        <span className="rsshub-group-name">
+                          {row.namespaceName}
+                        </span>
                         {domain && (
                           <span className="rsshub-group-domain">{domain}</span>
                         )}
@@ -306,6 +322,7 @@ function MarketTab({
                 const active = selected?.routePath === hit.routePath;
                 return (
                   <button
+                    type="button"
                     key={vi.key}
                     ref={virt.measureElement}
                     data-index={vi.index}
@@ -335,11 +352,7 @@ function MarketTab({
                     <span className="rsshub-row-meta">
                       <span className="rsshub-ns">{hit.namespaceName}</span>
                       {requiredEnv(hit.route.features).length > 0 && (
-                        <Icon
-                          name="settings"
-                          size={12}
-                          color="var(--muted)"
-                        />
+                        <Icon name="settings" size={12} color="var(--muted)" />
                       )}
                       {hit.route.features.antiCrawler && (
                         <Icon name="info" size={12} color="var(--muted)" />
@@ -347,11 +360,12 @@ function MarketTab({
                       {/* Same condition the detail pane gates install on —
                           with the browser engine these routes are ordinary
                           routes, so no badge. */}
-                      {hit.route.features.requirePuppeteer && !browserEngine && (
-                        <span className="rsshub-unsupported">
-                          {t("settings.rsshub.unsupported")}
-                        </span>
-                      )}
+                      {hit.route.features.requirePuppeteer &&
+                        !browserEngine && (
+                          <span className="rsshub-unsupported">
+                            {t("settings.rsshub.unsupported")}
+                          </span>
+                        )}
                     </span>
                   </button>
                 );
@@ -463,7 +477,10 @@ function RouteDetail({
   const siteDomain = formatNamespaceDomain(hit.namespaceUrl);
 
   return (
-    <aside className="rsshub-detail" aria-label={hit.route.name || hit.routePath}>
+    <aside
+      className="rsshub-detail"
+      aria-label={hit.route.name || hit.routePath}
+    >
       <div className="rsshub-detail-head">
         <div className="rsshub-detail-site">
           <span className="rsshub-ns">{hit.namespaceName}</span>
@@ -481,6 +498,7 @@ function RouteDetail({
           <Icon name="alert" size={13} />
           {t("settings.rsshub.unsupportedDesc")}
           <button
+            type="button"
             className="s-btn"
             style={{ marginLeft: 8, verticalAlign: "middle" }}
             onClick={onOpenEngineSettings}
@@ -562,6 +580,7 @@ function RouteDetail({
 
       <div className="rsshub-actions">
         <button
+          type="button"
           className="s-btn"
           disabled={unsupported || testing || !concrete}
           onClick={runTest}
@@ -569,6 +588,7 @@ function RouteDetail({
           {t(testing ? "settings.rsshub.testing" : "settings.rsshub.test")}
         </button>
         <button
+          type="button"
           className="s-btn"
           disabled={unsupported || install.isPending}
           onClick={() => install.mutate(false)}
@@ -584,8 +604,11 @@ function RouteDetail({
           )}
         </button>
         <button
+          type="button"
           className="s-btn primary"
-          disabled={unsupported || install.isPending || !concrete || alreadySubscribed}
+          disabled={
+            unsupported || install.isPending || !concrete || alreadySubscribed
+          }
           onClick={() => install.mutate(true)}
         >
           {alreadySubscribed ? (
@@ -608,7 +631,9 @@ function RouteDetail({
       {testResult && (
         <p
           className="rsshub-field-hint"
-          style={{ color: testOk ? "var(--ok, #2E7D4F)" : "var(--danger, #CC2936)" }}
+          style={{
+            color: testOk ? "var(--ok, #2E7D4F)" : "var(--danger, #CC2936)",
+          }}
         >
           {testResult}
         </p>
@@ -650,8 +675,7 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
   const toggle = useMutation({
     mutationFn: (r: RsshubRouteRow) =>
       api.rsshubRouteSetEnabled(r.routePath, !r.enabled),
-    onSuccess: () =>
-      qc.invalidateQueries({ queryKey: ["rsshub-routes"] }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["rsshub-routes"] }),
     onError: (e) => onToast(errorText(e)),
   });
   const remove = useMutation({
@@ -696,6 +720,7 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
                   <span className="rsshub-ns">{site.namespaceName}</span>
                 )}
                 <button
+                  type="button"
                   className="icon-btn"
                   title={t("settings.rsshub.editEnv")}
                   onClick={() => setEditing(r)}
@@ -703,6 +728,7 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
                   <Icon name="settings" size={13} />
                 </button>
                 <button
+                  type="button"
                   className="icon-btn"
                   title={t("settings.rsshub.uninstall")}
                   onClick={() => setRemoving(r)}
@@ -816,6 +842,7 @@ function EnvEditorModal({
 
   return (
     <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="modal"
         ref={dialogRef}
@@ -827,6 +854,7 @@ function EnvEditorModal({
         <h2 id="rsshub-env-title">{t("settings.rsshub.editEnvTitle")}</h2>
         <p className="modal-hint">{t("settings.rsshub.editEnvHint")}</p>
         {rows.map((row, i) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
           <div key={i} className="rsshub-env-row">
             <input
               value={row.key}
@@ -834,7 +862,9 @@ function EnvEditorModal({
               aria-label={t("settings.rsshub.envName")}
               onChange={(e) =>
                 setRows((rs) =>
-                  rs.map((r, j) => (j === i ? { ...r, key: e.target.value } : r)),
+                  rs.map((r, j) =>
+                    j === i ? { ...r, key: e.target.value } : r,
+                  ),
                 )
               }
               spellCheck={false}
@@ -854,6 +884,7 @@ function EnvEditorModal({
               spellCheck={false}
             />
             <button
+              type="button"
               className="icon-btn"
               title={t("settings.rsshub.envRemove")}
               onClick={() => setRows((rs) => rs.filter((_, j) => j !== i))}
@@ -863,6 +894,7 @@ function EnvEditorModal({
           </div>
         ))}
         <button
+          type="button"
           className="s-btn"
           onClick={() => setRows((rs) => [...rs, { key: "", value: "" }])}
         >
@@ -876,10 +908,10 @@ function EnvEditorModal({
             marginTop: 16,
           }}
         >
-          <button className="s-btn primary" onClick={save}>
+          <button type="button" className="s-btn primary" onClick={save}>
             {t("common.save")}
           </button>
-          <button className="s-btn" onClick={onClose}>
+          <button type="button" className="s-btn" onClick={onClose}>
             {t("common.cancel")}
           </button>
         </div>

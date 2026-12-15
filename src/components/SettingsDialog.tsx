@@ -1,4 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { getVersion } from "@tauri-apps/api/app";
+import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import {
   cloneElement,
   isValidElement,
@@ -9,48 +11,48 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { getVersion } from "@tauri-apps/api/app";
-import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import * as api from "../api";
-import { useUi, READER_BOUNDS, type OpenMode } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { LANGUAGES, setLanguage, type Language } from "../i18n";
+import { LANGUAGES, type Language, setLanguage } from "../i18n";
+import { errorText } from "../lib/errors";
+import { feedHost } from "../lib/feedMeta";
+import { isComposingKey } from "../lib/ime";
+import { NO_AUTOCORRECT } from "../lib/inputProps";
 import {
   BUILTIN_KEYS,
   BUILTIN_META,
+  type BuiltinConfig,
+  type BuiltinKey,
+  builtinReady,
+  type CustomIntegration,
+  type IntegrationSettings,
   MAX_ICON_BYTES,
   MAX_ICON_LENGTH,
-  PLACEHOLDERS,
-  WEBHOOK_METHODS,
-  builtinReady,
   newIntegrationId,
+  PLACEHOLDERS,
   parseIntegrations,
   resolveIntegrationIcon,
   schemeStaticallyValid,
-  type BuiltinConfig,
-  type BuiltinKey,
-  type CustomIntegration,
-  type IntegrationSettings,
+  WEBHOOK_METHODS,
 } from "../lib/integrations";
-import { feedHost } from "../lib/feedMeta";
 import {
   PARSER_FIELDS,
   PARSER_KEYS,
   PARSER_META,
-  parseParsers,
-  parserReady,
   type ParserConfig,
   type ParserKey,
   type ParsersSettings,
+  parseParsers,
+  parserReady,
 } from "../lib/parsers";
-import { modKey, modCombo } from "../lib/platform";
-import { isComposingKey } from "../lib/ime";
-import { reportError, toast } from "../toast";
-import { checkForUpdates } from "../lib/updater";
+import { modCombo, modKey } from "../lib/platform";
+import { qrSvgDataUrl } from "../lib/qrcode";
 import { saveTextFile } from "../lib/save";
-import { NO_AUTOCORRECT } from "../lib/inputProps";
-import { errorText } from "../lib/errors";
+import { checkForUpdates } from "../lib/updater";
+import { type OpenMode, READER_BOUNDS, useUi } from "../store";
+import { reportError, toast } from "../toast";
 import type {
   Feed,
   RsshubEngineUpdateInfo,
@@ -63,13 +65,16 @@ import type {
   RulePreview,
   RuleRewrite,
 } from "../types";
-import { RULE_ACTIONS, RULE_FIELDS, RULE_OPEN_ACTIONS, RULE_OPERATORS } from "../types";
-import Icon, { type IconName } from "./Icon";
-import ConfirmDialog from "./ConfirmDialog";
-import { useBackdropClose } from "../hooks/useBackdropClose";
+import {
+  RULE_ACTIONS,
+  RULE_FIELDS,
+  RULE_OPEN_ACTIONS,
+  RULE_OPERATORS,
+} from "../types";
 import AiSettingsSection from "./AiSettingsSection";
+import ConfirmDialog from "./ConfirmDialog";
 import FeedAvatar from "./FeedAvatar";
-import { qrSvgDataUrl } from "../lib/qrcode";
+import Icon, { type IconName } from "./Icon";
 
 interface Props {
   onClose: () => void;
@@ -95,7 +100,11 @@ const SECTIONS: { id: string; labelKey: string; icon: IconName }[] = [
   { id: "integrations", labelKey: "settings.nav.integrations", icon: "link" },
   { id: "parsers", labelKey: "settings.nav.parsers", icon: "flask" },
   { id: "shortcuts", labelKey: "settings.nav.shortcuts", icon: "command" },
-  { id: "notifications", labelKey: "settings.nav.notifications", icon: "inbox" },
+  {
+    id: "notifications",
+    labelKey: "settings.nav.notifications",
+    icon: "inbox",
+  },
   { id: "advanced", labelKey: "settings.nav.advanced", icon: "sort" },
   { id: "about", labelKey: "settings.nav.about", icon: "sparkle" },
 ];
@@ -171,6 +180,7 @@ export default function SettingsDialog({
 
   return (
     <div className="settings-backdrop" {...useBackdropClose(onClose)}>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="settings-window"
         ref={windowRef}
@@ -185,6 +195,8 @@ export default function SettingsDialog({
             <span className="badge">{modCombo(",")}</span>
           </div>
           {SECTIONS.map((s) => (
+            // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
+            // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
             <div
               key={s.id}
               id={`settings-nav-${s.id}`}
@@ -198,9 +210,7 @@ export default function SettingsDialog({
             </div>
           ))}
           <div className="settings-nav-spacer" />
-          <div className="settings-version">
-            Papr{version && ` ${version}`}
-          </div>
+          <div className="settings-version">Papr{version && ` ${version}`}</div>
         </div>
 
         <div className="settings-content">
@@ -209,6 +219,7 @@ export default function SettingsDialog({
             <span className="sub">{subs[section]}</span>
           </div>
           <button
+            type="button"
             className="settings-close"
             onClick={onClose}
             title={t("settings.closeTitle")}
@@ -338,9 +349,11 @@ function Segmented<T extends string>({
   "aria-label"?: string;
 }) {
   return (
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div className="s-seg" role="group" aria-label={ariaLabel}>
       {options.map((o) => (
         <button
+          type="button"
           key={o.value}
           className={value === o.value ? "on" : ""}
           aria-pressed={value === o.value}
@@ -361,8 +374,14 @@ function Segmented<T extends string>({
  *  user simply Tab-navigating through Settings would trigger one. Restrict the
  *  commit to releases of a value-changing key. */
 const SLIDER_KEYS = new Set([
-  "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown",
-  "Home", "End", "PageUp", "PageDown",
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
 ]);
 
 function Slider({
@@ -472,7 +491,9 @@ function LaunchAtLogin() {
   const { t } = useTranslation();
   const [on, setOn] = useState(false);
   useEffect(() => {
-    isEnabled().then(setOn).catch(() => {});
+    isEnabled()
+      .then(setOn)
+      .catch(() => {});
   }, []);
   const change = async (v: boolean) => {
     try {
@@ -506,7 +527,12 @@ const OFF_INTERVAL = 525600;
 // contradicting number, and a NaN renders the value as a literal "NaN". This
 // mirrors `store.ts`'s `ls.num`, which validates the localStorage-backed
 // reader sliders for exactly the same reason.
-function clampSetting(raw: string | null, fallback: number, min: number, max: number): number {
+function clampSetting(
+  raw: string | null,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
   if (raw == null || raw === "") return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n)) return fallback;
@@ -540,14 +566,19 @@ function GeneralSection() {
 
   const writeInterval = (auto: boolean, mins: number) => {
     api
-      .setSetting("refresh_interval_min", auto ? String(mins) : String(OFF_INTERVAL))
+      .setSetting(
+        "refresh_interval_min",
+        auto ? String(mins) : String(OFF_INTERVAL),
+      )
       .catch(() => {});
   };
 
   return (
     <>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.general.refresh")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.general.refresh")}
+        </h3>
         <Row
           label={t("settings.general.autoRefresh")}
           desc={t("settings.general.autoRefreshDesc")}
@@ -578,7 +609,9 @@ function GeneralSection() {
         )}
       </div>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.general.readBehavior")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.general.readBehavior")}
+        </h3>
         <Row label={t("settings.general.markReadOnOpen")}>
           <Toggle
             checked={prefs.markReadOnOpen}
@@ -596,7 +629,9 @@ function GeneralSection() {
         </Row>
       </div>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.general.startup")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.general.startup")}
+        </h3>
         <LaunchAtLogin />
         <Row
           label={t("settings.general.startupView")}
@@ -641,7 +676,9 @@ function AppearanceSection() {
   return (
     <>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.appearance.language")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.appearance.language")}
+        </h3>
         <Row
           label={t("settings.appearance.uiLanguage")}
           desc={t("settings.appearance.languageDesc")}
@@ -654,7 +691,9 @@ function AppearanceSection() {
         </Row>
       </div>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.appearance.theme")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.appearance.theme")}
+        </h3>
         <Row
           label={t("settings.appearance.palette")}
           desc={t("settings.appearance.paletteDesc")}
@@ -664,7 +703,10 @@ function AppearanceSection() {
             options={[
               { value: "paper", label: t("settings.appearance.palettePaper") },
               { value: "frost", label: t("settings.appearance.paletteFrost") },
-              { value: "contrast", label: t("settings.appearance.paletteContrast") },
+              {
+                value: "contrast",
+                label: t("settings.appearance.paletteContrast"),
+              },
             ]}
             onChange={setPalette}
           />
@@ -685,7 +727,9 @@ function AppearanceSection() {
         </Row>
       </div>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.appearance.layout")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.appearance.layout")}
+        </h3>
         <Row
           label={t("settings.appearance.density")}
           desc={t("settings.appearance.densityDesc")}
@@ -693,9 +737,15 @@ function AppearanceSection() {
           <Segmented
             value={density}
             options={[
-              { value: "compact", label: t("settings.appearance.densityCompact") },
+              {
+                value: "compact",
+                label: t("settings.appearance.densityCompact"),
+              },
               { value: "cozy", label: t("settings.appearance.densityCozy") },
-              { value: "spacious", label: t("settings.appearance.densitySpacious") },
+              {
+                value: "spacious",
+                label: t("settings.appearance.densitySpacious"),
+              },
             ]}
             onChange={setDensity}
           />
@@ -712,7 +762,9 @@ function AppearanceSection() {
         </Row>
       </div>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.appearance.details")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.appearance.details")}
+        </h3>
         <Row label={t("settings.appearance.sidebarCounts")}>
           <Toggle
             checked={prefs.showSidebarCounts}
@@ -766,7 +818,10 @@ function ReadingSection() {
             options={[
               { value: "serif", label: t("settings.reading.serif") },
               { value: "sans", label: t("settings.reading.sans") },
-              { value: "hyperlegible", label: t("settings.reading.hyperlegible") },
+              {
+                value: "hyperlegible",
+                label: t("settings.reading.hyperlegible"),
+              },
             ]}
             onChange={setReaderFont}
           />
@@ -814,7 +869,9 @@ function ReadingSection() {
         </Row>
       </div>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.reading.openModeTitle")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.reading.openModeTitle")}
+        </h3>
         <Row
           label={t("settings.reading.defaultOpenMode")}
           desc={t("settings.reading.defaultOpenModeDesc")}
@@ -822,7 +879,10 @@ function ReadingSection() {
           <Select
             value={prefs.defaultOpenMode}
             options={[
-              { value: "reader", label: t("settings.subscriptions.openReader") },
+              {
+                value: "reader",
+                label: t("settings.subscriptions.openReader"),
+              },
               {
                 value: "extracted",
                 label: t("settings.subscriptions.openExtracted"),
@@ -959,7 +1019,8 @@ function SubscriptionsSection({
   const intervalValue = (m: number | null) =>
     m == null ? "default" : m >= REFRESH_OFF ? "off" : String(m);
   const updateInterval = (f: Feed, v: string) => {
-    const minutes = v === "default" ? null : v === "off" ? REFRESH_OFF : Number(v);
+    const minutes =
+      v === "default" ? null : v === "off" ? REFRESH_OFF : Number(v);
     api
       .setFeedRefreshInterval(f.id, minutes)
       .then(() => qc.invalidateQueries({ queryKey: ["feeds"] }))
@@ -1068,13 +1129,19 @@ function SubscriptionsSection({
               }}
             />
           </div>
-          <button className="s-btn" onClick={() => fileRef.current?.click()}>
-            <Icon name="arrow-down" size={12} /> {t("settings.subscriptions.importOpml")}
+          <button
+            type="button"
+            className="s-btn"
+            onClick={() => fileRef.current?.click()}
+          >
+            <Icon name="arrow-down" size={12} />{" "}
+            {t("settings.subscriptions.importOpml")}
           </button>
-          <button className="s-btn" onClick={exportOpml}>
-            <Icon name="arrow-up" size={12} /> {t("settings.subscriptions.export")}
+          <button type="button" className="s-btn" onClick={exportOpml}>
+            <Icon name="arrow-up" size={12} />{" "}
+            {t("settings.subscriptions.export")}
           </button>
-          <button className="s-btn primary" onClick={onAddFeed}>
+          <button type="button" className="s-btn primary" onClick={onAddFeed}>
             <Icon name="plus" size={12} /> {t("common.add")}
           </button>
         </div>
@@ -1097,6 +1164,7 @@ function SubscriptionsSection({
               <span className="name">{f.title}</span>
               <span className="url">{feedHost(f)}</span>
               <div className="actions">
+                {/* biome-ignore lint/a11y/noLabelWithoutControl: pre-existing accessibility pattern preserved during Biome adoption */}
                 <label
                   className="s-feed-autotr"
                   title={t("settings.subscriptions.autoTranslateDesc")}
@@ -1121,6 +1189,7 @@ function SubscriptionsSection({
                   aria-label={t("settings.subscriptions.refreshInterval")}
                 />
                 <button
+                  type="button"
                   className="icon-btn"
                   title={t("settings.subscriptions.unsubscribe")}
                   onClick={() => unsubscribe(f)}
@@ -1132,7 +1201,11 @@ function SubscriptionsSection({
           ))}
           {filtered.length === 0 && (
             <div
-              style={{ padding: "16px 4px", fontSize: 13, color: "var(--muted)" }}
+              style={{
+                padding: "16px 4px",
+                fontSize: 13,
+                color: "var(--muted)",
+              }}
             >
               {t("settings.subscriptions.noMatch")}
             </div>
@@ -1166,7 +1239,7 @@ const engineActionListeners = new Set<() => void>();
 
 function setEnginePendingAction(next: EngineAction) {
   enginePendingAction = next;
-  engineActionListeners.forEach((fn) => fn());
+  for (const fn of engineActionListeners) fn();
 }
 
 const subscribeEnginePendingAction = (fn: () => void) => {
@@ -1198,7 +1271,7 @@ const engineUpdateListeners = new Set<() => void>();
 
 function setEngineUpdateResult(next: EngineUpdateResult) {
   engineUpdateResult = next;
-  engineUpdateListeners.forEach((fn) => fn());
+  for (const fn of engineUpdateListeners) fn();
 }
 
 const subscribeEngineUpdateResult = (fn: () => void) => {
@@ -1241,8 +1314,7 @@ function RsshubEngineGroup() {
   const updateInfo =
     updateResult?.mirror === cnMirror ? updateResult.info : null;
 
-  const refresh = () =>
-    qc.invalidateQueries({ queryKey: ["rsshub-engine"] });
+  const refresh = () => qc.invalidateQueries({ queryKey: ["rsshub-engine"] });
 
   const toggleCnMirror = (next: boolean) => {
     setCnMirror(next);
@@ -1324,7 +1396,9 @@ function RsshubEngineGroup() {
 
   return (
     <div className="settings-group" style={{ marginBottom: 18 }}>
-      <h3 className="settings-group-title">{t("settings.rsshub.engineTitle")}</h3>
+      <h3 className="settings-group-title">
+        {t("settings.rsshub.engineTitle")}
+      </h3>
       <p className="settings-group-desc">{t("settings.rsshub.engineDesc")}</p>
       <Row
         label={
@@ -1355,6 +1429,7 @@ function RsshubEngineGroup() {
               )}
               {updateInfo?.updateAvailable && (
                 <button
+                  type="button"
                   className="s-btn primary"
                   disabled={busy}
                   onClick={installOrUpdate}
@@ -1368,7 +1443,12 @@ function RsshubEngineGroup() {
                   )}
                 </button>
               )}
-              <button className="s-btn" disabled={busy} onClick={checkUpdate}>
+              <button
+                type="button"
+                className="s-btn"
+                disabled={busy}
+                onClick={checkUpdate}
+              >
                 <Icon name="refresh" size={12} />
                 {t(
                   busyAction === "check"
@@ -1377,6 +1457,7 @@ function RsshubEngineGroup() {
                 )}
               </button>
               <button
+                type="button"
                 className="icon-btn"
                 title={t("settings.rsshub.engineUninstall")}
                 disabled={busy}
@@ -1387,6 +1468,7 @@ function RsshubEngineGroup() {
             </>
           ) : status.isError ? (
             <button
+              type="button"
               className="s-btn"
               onClick={() => void status.refetch()}
             >
@@ -1395,6 +1477,7 @@ function RsshubEngineGroup() {
             </button>
           ) : (
             <button
+              type="button"
               className="s-btn primary"
               disabled={busy || status.isPending}
               onClick={installOrUpdate}
@@ -1413,11 +1496,7 @@ function RsshubEngineGroup() {
         label={t("settings.rsshub.cnMirrorLabel")}
         desc={t("settings.rsshub.cnMirrorDesc")}
       >
-        <Toggle
-          checked={cnMirror}
-          disabled={busy}
-          onChange={toggleCnMirror}
-        />
+        <Toggle checked={cnMirror} disabled={busy} onChange={toggleCnMirror} />
       </Row>
       {installed && (
         <Row
@@ -1434,6 +1513,7 @@ function RsshubEngineGroup() {
         >
           {hasBrowser ? (
             <button
+              type="button"
               className="s-btn"
               disabled={busy}
               onClick={uninstallBrowser}
@@ -1446,6 +1526,7 @@ function RsshubEngineGroup() {
             </button>
           ) : (
             <button
+              type="button"
               className="s-btn"
               disabled={busy}
               onClick={installBrowser}
@@ -1541,7 +1622,10 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
         await api.webServerStop();
       } else {
         const parsed = parseInt(portInput, 10);
-        const validPort = Number.isFinite(parsed) && parsed >= 1024 && parsed <= 65535 ? parsed : 14320;
+        const validPort =
+          Number.isFinite(parsed) && parsed >= 1024 && parsed <= 65535
+            ? parsed
+            : 14320;
         await api.webServerStart(validPort);
       }
     } catch (e) {
@@ -1576,28 +1660,52 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
 
   return (
     <div className="settings-group">
-      <h3 className="settings-group-title">{t("settings.sync.mobileWebTitle")}</h3>
+      <h3 className="settings-group-title">
+        {t("settings.sync.mobileWebTitle")}
+      </h3>
       <p className="settings-group-desc" style={{ marginBottom: 12 }}>
         {t("settings.sync.mobileWebDesc")}
       </p>
 
       <div className="s-service" style={{ marginBottom: 12 }}>
-        <div className="logo" style={{ background: running ? "#2E7D4F" : "#6B7280" }}>
+        <div
+          className="logo"
+          style={{ background: running ? "#2E7D4F" : "#6B7280" }}
+        >
           <Icon name="globe" size={16} />
         </div>
         <div className="info">
           <div className="title">{t("settings.sync.mobileWebTitle")}</div>
           <div className="desc">
-            {running ? accessUrl : `${t("settings.sync.mobileWebPort")}: ${portInput}`}
+            {running
+              ? accessUrl
+              : `${t("settings.sync.mobileWebPort")}: ${portInput}`}
           </div>
         </div>
         <span className={`status ${running ? "on" : ""}`}>
-          {running ? t("settings.sync.mobileWebRunning") : t("settings.sync.mobileWebStopped")}
+          {running
+            ? t("settings.sync.mobileWebRunning")
+            : t("settings.sync.mobileWebStopped")}
         </span>
       </div>
 
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <label style={{ fontSize: 13, color: "var(--muted)", display: "flex", alignItems: "center", gap: 6 }}>
+      <div
+        style={{
+          display: "flex",
+          alignItems: "center",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <label
+          style={{
+            fontSize: 13,
+            color: "var(--muted)",
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+          }}
+        >
           {t("settings.sync.mobileWebPort")}
           <input
             className="modal-input"
@@ -1611,14 +1719,17 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
           />
         </label>
         <button
+          type="button"
           className={`s-btn ${running ? "" : "primary"}`}
           onClick={toggleServer}
           disabled={busy}
         >
-          {running ? t("settings.sync.mobileWebStop") : t("settings.sync.mobileWebStart")}
+          {running
+            ? t("settings.sync.mobileWebStop")
+            : t("settings.sync.mobileWebStart")}
         </button>
         {running && accessUrl && (
-          <button className="s-btn" onClick={copyUrl}>
+          <button type="button" className="s-btn" onClick={copyUrl}>
             {t("settings.sync.mobileWebCopy")}
           </button>
         )}
@@ -1692,15 +1803,23 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <input
                     className="s-text-input"
-                    style={{ flex: 1, minWidth: 0, width: "auto", wordBreak: "break-all" }}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      width: "auto",
+                      wordBreak: "break-all",
+                    }}
                     readOnly
                     value={token}
                     aria-label={t("settings.sync.mobileWebToken")}
                     onFocus={(e) => e.currentTarget.select()}
                   />
                   <button
+                    type="button"
                     className="s-btn"
-                    onClick={() => copyText(token, t("settings.sync.mobileWebTokenCopied"))}
+                    onClick={() =>
+                      copyText(token, t("settings.sync.mobileWebTokenCopied"))
+                    }
                   >
                     {t("settings.sync.mobileWebCopy")}
                   </button>
@@ -1726,9 +1845,13 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
                     {stableUrl}
                   </div>
                   <button
+                    type="button"
                     className="s-btn"
                     onClick={() =>
-                      copyText(stableUrl, t("settings.sync.mobileWebStableLinkCopied"))
+                      copyText(
+                        stableUrl,
+                        t("settings.sync.mobileWebStableLinkCopied"),
+                      )
                     }
                   >
                     {t("settings.sync.mobileWebCopy")}
@@ -1821,9 +1944,24 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
   };
 
   const unavailable = [
-    { name: "Feedly", initial: "F", color: "#2BB24C", reason: t("settings.sync.reasonOauth") },
-    { name: "Inoreader", initial: "I", color: "#1976D2", reason: t("settings.sync.reasonOauth") },
-    { name: "iCloud", initial: "☁", color: "#0089E0", reason: t("settings.sync.reasonEntitlements") },
+    {
+      name: "Feedly",
+      initial: "F",
+      color: "#2BB24C",
+      reason: t("settings.sync.reasonOauth"),
+    },
+    {
+      name: "Inoreader",
+      initial: "I",
+      color: "#1976D2",
+      reason: t("settings.sync.reasonOauth"),
+    },
+    {
+      name: "iCloud",
+      initial: "☁",
+      color: "#0089E0",
+      reason: t("settings.sync.reasonEntitlements"),
+    },
   ];
 
   return (
@@ -1848,10 +1986,13 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                 <div className="title">{providerLabel(connectedProvider)}</div>
                 <div className="desc">{status.data?.url}</div>
               </div>
-              <span className="status on">{t("settings.sync.statusConnected")}</span>
+              <span className="status on">
+                {t("settings.sync.statusConnected")}
+              </span>
             </div>
             <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
               <button
+                type="button"
                 className="s-btn primary"
                 onClick={syncNow}
                 disabled={busy}
@@ -1859,7 +2000,12 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
                 <Icon name="refresh" size={12} />{" "}
                 {busy ? t("settings.sync.syncing") : t("settings.sync.syncNow")}
               </button>
-              <button className="s-btn" onClick={disconnect} disabled={busy}>
+              <button
+                type="button"
+                className="s-btn"
+                onClick={disconnect}
+                disabled={busy}
+              >
                 {t("settings.sync.disconnect")}
               </button>
             </div>
@@ -1939,11 +2085,14 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
               )}
               <div>
                 <button
+                  type="button"
                   className="s-btn primary"
                   onClick={connect}
                   disabled={busy || !url.trim() || !user.trim()}
                 >
-                  {busy ? t("settings.sync.connecting") : t("settings.sync.connect")}
+                  {busy
+                    ? t("settings.sync.connecting")
+                    : t("settings.sync.connect")}
                 </button>
               </div>
             </div>
@@ -1952,7 +2101,9 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
       </div>
 
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.sync.otherServices")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.sync.otherServices")}
+        </h3>
         {unavailable.map((s) => (
           <div key={s.name} className="s-service" style={{ opacity: 0.6 }}>
             <div className="logo" style={{ background: s.color }}>
@@ -1962,7 +2113,9 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
               <div className="title">{s.name}</div>
               <div className="desc">{s.reason}</div>
             </div>
-            <span className="status">{t("settings.sync.statusUnavailable")}</span>
+            <span className="status">
+              {t("settings.sync.statusUnavailable")}
+            </span>
           </div>
         ))}
       </div>
@@ -1985,7 +2138,11 @@ const BUILTIN_FIELDS: Record<
   cubox: [{ key: "apiUrl" }],
   readwise: [{ key: "token", password: true }],
   instapaper: [{ key: "username" }, { key: "password", password: true }],
-  outline: [{ key: "endpoint" }, { key: "token", password: true }, { key: "collection" }],
+  outline: [
+    { key: "endpoint" },
+    { key: "token", password: true },
+    { key: "collection" },
+  ],
   readeck: [{ key: "endpoint" }, { key: "token", password: true }],
   zotero: [{ key: "userId" }, { key: "token", password: true }],
   obsidian: [{ key: "vaultPath" }],
@@ -2019,9 +2176,30 @@ export function IntegrationIcon({
 
 /** The icons offered in the picker grid. */
 const PICKER_ICONS: IconName[] = [
-  "box", "book", "book-open", "doc", "link", "send", "star", "bookmark",
-  "tag", "inbox", "globe", "flask", "gem", "terminal", "layers", "sparkle",
-  "chat", "copy", "list", "grid", "text", "rss", "share", "more",
+  "box",
+  "book",
+  "book-open",
+  "doc",
+  "link",
+  "send",
+  "star",
+  "bookmark",
+  "tag",
+  "inbox",
+  "globe",
+  "flask",
+  "gem",
+  "terminal",
+  "layers",
+  "sparkle",
+  "chat",
+  "copy",
+  "list",
+  "grid",
+  "text",
+  "rss",
+  "share",
+  "more",
 ];
 
 /** Icon button + inline panel: pick from the library, upload an image, or
@@ -2068,7 +2246,8 @@ function IconPicker({
       }
     };
     reader.onerror = () => {
-      if (seq === pickSeq.current) toast.error(t("settings.integrations.iconUploadFailed"));
+      if (seq === pickSeq.current)
+        toast.error(t("settings.integrations.iconUploadFailed"));
     };
     reader.readAsDataURL(file);
   };
@@ -2090,6 +2269,7 @@ function IconPicker({
       </div>
       {open && (
         <div className="integ-icon-panel">
+          {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
           <div
             className="integ-icon-grid"
             role="group"
@@ -2118,7 +2298,8 @@ function IconPicker({
               className="s-btn"
               onClick={() => fileRef.current?.click()}
             >
-              <Icon name="open" size={12} /> {t("settings.integrations.iconUpload")}
+              <Icon name="open" size={12} />{" "}
+              {t("settings.integrations.iconUpload")}
             </button>
             <button
               type="button"
@@ -2160,7 +2341,9 @@ function IntegrationsSection() {
     [settingsQ.data],
   );
   // `null` = list view, "new" = the add form, a CustomIntegration = editing it.
-  const [editing, setEditing] = useState<CustomIntegration | "new" | null>(null);
+  const [editing, setEditing] = useState<CustomIntegration | "new" | null>(
+    null,
+  );
   const [deleting, setDeleting] = useState<CustomIntegration | null>(null);
 
   /** Persist a new blob. The query cache is patched optimistically first, so
@@ -2218,8 +2401,12 @@ function IntegrationsSection() {
   return (
     <>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.integrations.general")}</h3>
-        <p className="settings-group-desc">{t("settings.integrations.intro")}</p>
+        <h3 className="settings-group-title">
+          {t("settings.integrations.general")}
+        </h3>
+        <p className="settings-group-desc">
+          {t("settings.integrations.intro")}
+        </p>
         <Row
           label={t("settings.integrations.useAiSummary")}
           desc={t("settings.integrations.useAiSummaryDesc")}
@@ -2232,7 +2419,9 @@ function IntegrationsSection() {
       </div>
 
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.integrations.builtins")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.integrations.builtins")}
+        </h3>
         {BUILTIN_KEYS.map((key) => (
           <BuiltinCard
             key={key}
@@ -2245,7 +2434,9 @@ function IntegrationsSection() {
       </div>
 
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.integrations.customTitle")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.integrations.customTitle")}
+        </h3>
         {editing === "new" && (
           <CustomEditor
             custom={null}
@@ -2254,7 +2445,9 @@ function IntegrationsSection() {
           />
         )}
         {settings.customs.length === 0 && editing !== "new" && (
-          <div style={{ padding: "14px 4px", fontSize: 13, color: "var(--muted)" }}>
+          <div
+            style={{ padding: "14px 4px", fontSize: 13, color: "var(--muted)" }}
+          >
             {t("settings.integrations.customEmpty")}
           </div>
         )}
@@ -2285,8 +2478,13 @@ function IntegrationsSection() {
                 }
                 aria-label={c.name}
               />
-              <div className="rule-text" style={{ opacity: c.enabled ? 1 : 0.5 }}>
-                <div className="rule-name">{c.name || t("settings.integrations.untitled")}</div>
+              <div
+                className="rule-text"
+                style={{ opacity: c.enabled ? 1 : 0.5 }}
+              >
+                <div className="rule-name">
+                  {c.name || t("settings.integrations.untitled")}
+                </div>
                 <div className="rule-summary">
                   {c.kind === "webhook"
                     ? `${c.method ?? "POST"} · ${c.url ?? "—"}`
@@ -2295,6 +2493,7 @@ function IntegrationsSection() {
               </div>
               <div className="actions">
                 <button
+                  type="button"
                   className="icon-btn"
                   title={t("common.rename")}
                   onClick={() => setEditing(c)}
@@ -2302,6 +2501,7 @@ function IntegrationsSection() {
                   <Icon name="settings" size={13} />
                 </button>
                 <button
+                  type="button"
                   className="icon-btn"
                   title={t("common.delete")}
                   onClick={() => setDeleting(c)}
@@ -2314,11 +2514,13 @@ function IntegrationsSection() {
         )}
         {editing !== "new" && (
           <button
+            type="button"
             className="s-btn primary"
             style={{ marginTop: 12 }}
             onClick={() => setEditing("new")}
           >
-            <Icon name="plus" size={12} /> {t("settings.integrations.addCustom")}
+            <Icon name="plus" size={12} />{" "}
+            {t("settings.integrations.addCustom")}
           </button>
         )}
       </div>
@@ -2387,6 +2589,7 @@ function BuiltinCard({
         </span>
         <div className="s-service-actions">
           <button
+            type="button"
             className="icon-btn"
             title={t("settings.integrations.configure")}
             aria-expanded={open}
@@ -2417,7 +2620,9 @@ function BuiltinCard({
             fallback={meta.icon}
             onChange={onIconChange}
           />
-          <p className="integ-hint">{t(`settings.integrations.${idKey}Hint`)}</p>
+          <p className="integ-hint">
+            {t(`settings.integrations.${idKey}Hint`)}
+          </p>
         </div>
       )}
     </div>
@@ -2467,7 +2672,11 @@ function IntegTextField({
 // persists as one JSON blob under the `parsers` setting, read back by the
 // Rust ingestion side — the same shape/trade-off as the `integrations` blob.
 
-function ParsersSection({ onOpenMarketplace }: { onOpenMarketplace: () => void }) {
+function ParsersSection({
+  onOpenMarketplace,
+}: {
+  onOpenMarketplace: () => void;
+}) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const settingsQ = useQuery({
@@ -2547,6 +2756,7 @@ function ParsersSection({ onOpenMarketplace }: { onOpenMarketplace: () => void }
             </span>
             <div className="s-service-actions">
               <button
+                type="button"
                 className="s-btn"
                 onClick={onOpenMarketplace}
                 aria-label={t("settings.rsshub.entryOpen")}
@@ -2615,6 +2825,7 @@ function ParserCard({
         </span>
         <div className="s-service-actions">
           <button
+            type="button"
             className="icon-btn"
             title={t("settings.integrations.configure")}
             onClick={onConfigure}
@@ -2706,6 +2917,7 @@ function ParserSettingsModal({
 
   return (
     <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="modal"
         ref={dialogRef}
@@ -2729,7 +2941,12 @@ function ParserSettingsModal({
         <p className="integ-hint">{t(meta.cookieHintKey)}</p>
 
         <div
-          style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 10 }}
+          style={{
+            display: "flex",
+            gap: 8,
+            alignItems: "center",
+            marginTop: 10,
+          }}
         >
           <input
             className="s-text-input"
@@ -2744,6 +2961,7 @@ function ParserSettingsModal({
             }}
           />
           <button
+            type="button"
             className="s-btn"
             disabled={testing || !testHandle.trim()}
             onClick={runTest}
@@ -2754,7 +2972,9 @@ function ParserSettingsModal({
         {testResult && (
           <p
             className="integ-hint"
-            style={{ color: testOk ? "var(--ok, #2E7D4F)" : "var(--danger, #CC2936)" }}
+            style={{
+              color: testOk ? "var(--ok, #2E7D4F)" : "var(--danger, #CC2936)",
+            }}
           >
             {testResult}
           </p>
@@ -2768,10 +2988,10 @@ function ParserSettingsModal({
             marginTop: 16,
           }}
         >
-          <button className="s-btn" onClick={clear}>
+          <button type="button" className="s-btn" onClick={clear}>
             {t("settings.parsers.clear")}
           </button>
-          <button className="s-btn primary" onClick={onClose}>
+          <button type="button" className="s-btn primary" onClick={onClose}>
             {t("common.done")}
           </button>
         </div>
@@ -2792,7 +3012,9 @@ function CustomEditor({
 }) {
   const { t } = useTranslation();
   const [name, setName] = useState(custom?.name ?? "");
-  const [kind, setKind] = useState<CustomIntegration["kind"]>(custom?.kind ?? "webhook");
+  const [kind, setKind] = useState<CustomIntegration["kind"]>(
+    custom?.kind ?? "webhook",
+  );
   const [method, setMethod] = useState(custom?.method ?? "POST");
   const [url, setUrl] = useState(custom?.url ?? "");
   const [body, setBody] = useState(custom?.body ?? "");
@@ -2843,14 +3065,20 @@ function CustomEditor({
         placeholder={t("settings.integrations.namePlaceholder")}
       />
       <IconPicker icon={icon} fallback="send" onChange={setIcon} />
-      <div className="integ-kind" role="group" aria-label={t("settings.integrations.kind")}>
+      {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
+      <div
+        className="integ-kind"
+        role="group"
+        aria-label={t("settings.integrations.kind")}
+      >
         <button
           type="button"
           className={kind === "webhook" ? "on" : ""}
           aria-pressed={kind === "webhook"}
           onClick={() => setKind("webhook")}
         >
-          <Icon name="link" size={12} /> {t("settings.integrations.kindWebhook")}
+          <Icon name="link" size={12} />{" "}
+          {t("settings.integrations.kindWebhook")}
         </button>
         <button
           type="button"
@@ -2858,7 +3086,8 @@ function CustomEditor({
           aria-pressed={kind === "urlScheme"}
           onClick={() => setKind("urlScheme")}
         >
-          <Icon name="terminal" size={12} /> {t("settings.integrations.kindUrlScheme")}
+          <Icon name="terminal" size={12} />{" "}
+          {t("settings.integrations.kindUrlScheme")}
         </button>
       </div>
       {kind === "webhook" ? (
@@ -2885,6 +3114,7 @@ function CustomEditor({
             />
           </div>
           {headers.map((h, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
             <div className="integ-row" key={i}>
               <input
                 className="rule-input"
@@ -2893,7 +3123,11 @@ function CustomEditor({
                 aria-label={t("settings.integrations.headerKey")}
                 placeholder="X-Auth"
                 onChange={(e) =>
-                  setHeaders(headers.map((x, j) => (j === i ? { ...x, k: e.target.value } : x)))
+                  setHeaders(
+                    headers.map((x, j) =>
+                      j === i ? { ...x, k: e.target.value } : x,
+                    ),
+                  )
                 }
               />
               <input
@@ -2903,10 +3137,15 @@ function CustomEditor({
                 aria-label={t("settings.integrations.headerValue")}
                 placeholder="…"
                 onChange={(e) =>
-                  setHeaders(headers.map((x, j) => (j === i ? { ...x, v: e.target.value } : x)))
+                  setHeaders(
+                    headers.map((x, j) =>
+                      j === i ? { ...x, v: e.target.value } : x,
+                    ),
+                  )
                 }
               />
               <button
+                type="button"
                 className="icon-btn"
                 title={t("settings.integrations.removeHeader")}
                 onClick={() => setHeaders(headers.filter((_, j) => j !== i))}
@@ -2916,11 +3155,13 @@ function CustomEditor({
             </div>
           ))}
           <button
+            type="button"
             className="s-btn"
             style={{ alignSelf: "flex-start" }}
             onClick={() => setHeaders([...headers, { k: "", v: "" }])}
           >
-            <Icon name="plus" size={12} /> {t("settings.integrations.addHeader")}
+            <Icon name="plus" size={12} />{" "}
+            {t("settings.integrations.addHeader")}
           </button>
           <textarea
             className="rule-input integ-body"
@@ -2954,10 +3195,15 @@ function CustomEditor({
         </div>
       </div>
       <div className="rule-card-actions">
-        <button className="s-btn" onClick={onCancel}>
+        <button type="button" className="s-btn" onClick={onCancel}>
           {t("common.cancel")}
         </button>
-        <button className="s-btn primary" onClick={save} disabled={!valid}>
+        <button
+          type="button"
+          className="s-btn primary"
+          onClick={save}
+          disabled={!valid}
+        >
           {t("common.save")}
         </button>
       </div>
@@ -3013,10 +3259,12 @@ function ShortcutsSection() {
           <h3 className="settings-group-title">{g.title}</h3>
           <div className="s-shortcuts">
             {g.items.map((it, i) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
               <div className="s-shortcut" key={i}>
                 <span className="desc">{it.desc}</span>
                 <span className="keys">
                   {it.keys.map((k, j) => (
+                    // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
                     <span className="s-key" key={j}>
                       {k}
                     </span>
@@ -3037,7 +3285,9 @@ function NotificationsSection() {
   return (
     <>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.notifications.system")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.notifications.system")}
+        </h3>
         <SettingFlag
           settingKey="notify_enabled"
           fallback
@@ -3057,7 +3307,9 @@ function NotificationsSection() {
         />
       </div>
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.notifications.dnd")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.notifications.dnd")}
+        </h3>
         <SettingFlag
           settingKey="notify_dnd_night"
           label={t("settings.notifications.dndNight")}
@@ -3076,7 +3328,9 @@ function AdvancedSection({ onToast }: { onToast: (m: string) => void }) {
       <StorageGroup onToast={onToast} />
       <NetworkGroup onToast={onToast} />
       <div className="settings-group">
-        <h3 className="settings-group-title">{t("settings.advanced.experimental")}</h3>
+        <h3 className="settings-group-title">
+          {t("settings.advanced.experimental")}
+        </h3>
         <SettingFlag
           settingKey="dedup_enabled"
           label={t("settings.advanced.dedup")}
@@ -3168,7 +3422,10 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
             { value: "30", label: t("settings.advanced.retention30") },
             { value: "90", label: t("settings.advanced.retention90") },
             { value: "180", label: t("settings.advanced.retention180") },
-            { value: "forever", label: t("settings.advanced.retentionForever") },
+            {
+              value: "forever",
+              label: t("settings.advanced.retentionForever"),
+            },
           ]}
           onChange={(v) => {
             setRetention(v);
@@ -3180,7 +3437,12 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
         label={t("settings.advanced.cleanupNow")}
         desc={t("settings.advanced.cleanupNowDesc")}
       >
-        <button className="s-btn" onClick={cleanup} disabled={busy}>
+        <button
+          type="button"
+          className="s-btn"
+          onClick={cleanup}
+          disabled={busy}
+        >
           {t("settings.advanced.cleanup")}
         </button>
       </Row>
@@ -3188,7 +3450,12 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
         label={t("settings.advanced.vacuum")}
         desc={t("settings.advanced.vacuumDesc")}
       >
-        <button className="s-btn" onClick={vacuum} disabled={busy}>
+        <button
+          type="button"
+          className="s-btn"
+          onClick={vacuum}
+          disabled={busy}
+        >
           {t("settings.advanced.compress")}
         </button>
       </Row>
@@ -3318,8 +3585,18 @@ function DangerZone({ onToast }: { onToast: (m: string) => void }) {
             // accent picker / dark-shade picker.
             // "theme" is the pre-6-theme key; still cleared so a reset wipes it
             // for migrated installs. "palette"/"mode" are the current keys.
-            "palette", "mode", "theme", "accent", "darkShade", "density", "viewMode", "readerFont",
-            "useSerif", "readerSize", "readerLeading", "readerWidth",
+            "palette",
+            "mode",
+            "theme",
+            "accent",
+            "darkShade",
+            "density",
+            "viewMode",
+            "readerFont",
+            "useSerif",
+            "readerSize",
+            "readerLeading",
+            "readerWidth",
             "collapsedFolders",
           ].includes(k)
         ) {
@@ -3344,12 +3621,18 @@ function DangerZone({ onToast }: { onToast: (m: string) => void }) {
 
   return (
     <div className="settings-group">
-      <h3 className="settings-group-title">{t("settings.advanced.dangerZone")}</h3>
+      <h3 className="settings-group-title">
+        {t("settings.advanced.dangerZone")}
+      </h3>
       <Row
         label={t("settings.advanced.resetSettings")}
         desc={t("settings.advanced.resetSettingsDesc")}
       >
-        <button className="s-btn" onClick={() => setConfirming("reset")}>
+        <button
+          type="button"
+          className="s-btn"
+          onClick={() => setConfirming("reset")}
+        >
           {t("settings.advanced.reset")}
         </button>
       </Row>
@@ -3357,7 +3640,11 @@ function DangerZone({ onToast }: { onToast: (m: string) => void }) {
         label={t("settings.advanced.clearData")}
         desc={t("settings.advanced.clearDataDesc")}
       >
-        <button className="s-btn danger" onClick={() => setConfirming("clear")}>
+        <button
+          type="button"
+          className="s-btn danger"
+          onClick={() => setConfirming("clear")}
+        >
           {t("settings.advanced.clear")}
         </button>
       </Row>
@@ -3382,7 +3669,6 @@ function DangerZone({ onToast }: { onToast: (m: string) => void }) {
     </div>
   );
 }
-
 
 /* ── filters ─────────────────────────────────────────────── */
 function FiltersSection({
@@ -3420,7 +3706,8 @@ function FiltersSection({
   const feedName = (id: number | null) =>
     id == null
       ? t("settings.filters.allFeeds")
-      : feeds.find((f) => f.id === id)?.title ?? t("settings.filters.allFeeds");
+      : (feeds.find((f) => f.id === id)?.title ??
+        t("settings.filters.allFeeds"));
 
   const toggle = (r: Rule) =>
     api
@@ -3476,6 +3763,7 @@ function FiltersSection({
         <p className="settings-group-desc">{t("settings.filters.intro")}</p>
         {editing !== "new" && (
           <button
+            type="button"
             className="s-btn primary"
             style={{ marginTop: 10 }}
             onClick={() => setEditing("new")}
@@ -3497,12 +3785,16 @@ function FiltersSection({
 
       <div className="settings-group">
         {list.length === 0 && editing !== "new" && (
-          <div style={{ padding: "16px 4px", fontSize: 13, color: "var(--muted)" }}>
+          <div
+            style={{ padding: "16px 4px", fontSize: 13, color: "var(--muted)" }}
+          >
             {t("settings.filters.empty")}
           </div>
         )}
         {list.map((r) =>
-          editing !== "new" && typeof editing === "object" && editing?.id === r.id ? (
+          editing !== "new" &&
+          typeof editing === "object" &&
+          editing?.id === r.id ? (
             <RuleEditor
               key={r.id}
               rule={r}
@@ -3514,7 +3806,10 @@ function FiltersSection({
           ) : (
             <div className="rule-row" key={r.id}>
               <Toggle checked={r.enabled} onChange={() => toggle(r)} />
-              <div className="rule-text" style={{ opacity: r.enabled ? 1 : 0.5 }}>
+              <div
+                className="rule-text"
+                style={{ opacity: r.enabled ? 1 : 0.5 }}
+              >
                 <div className="rule-name">
                   {r.name || t("settings.filters.untitled")}
                 </div>
@@ -3522,6 +3817,7 @@ function FiltersSection({
               </div>
               <div className="actions">
                 <button
+                  type="button"
                   className="icon-btn"
                   title={t("common.rename")}
                   onClick={() => setEditing(r)}
@@ -3529,6 +3825,7 @@ function FiltersSection({
                   <Icon name="settings" size={13} />
                 </button>
                 <button
+                  type="button"
                   className="icon-btn"
                   title={t("common.delete")}
                   onClick={() => remove(r)}
@@ -3572,7 +3869,9 @@ function RuleEditor({
       ? rule.rewrites.map((r) => ({ ...r }))
       : [{ from: "", to: "" }],
   );
-  const [scope, setScope] = useState(rule?.feedId == null ? "" : String(rule.feedId));
+  const [scope, setScope] = useState(
+    rule?.feedId == null ? "" : String(rule.feedId),
+  );
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<RulePreview | null>(null);
   const [previewing, setPreviewing] = useState(false);
@@ -3597,7 +3896,9 @@ function RuleEditor({
       ),
     );
   const addCond = (gi: number) =>
-    setGroups((gs) => gs.map((g, i) => (i !== gi ? g : [...g, newCondition()])));
+    setGroups((gs) =>
+      gs.map((g, i) => (i !== gi ? g : [...g, newCondition()])),
+    );
   const removeCond = (gi: number, ci: number) =>
     setGroups((gs) => {
       const next = gs
@@ -3624,6 +3925,7 @@ function RuleEditor({
     action !== "rewrite" || rewrites.every((r) => r.from.trim() !== "");
 
   // Debounced dry-run: count matching stored articles as the draft changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (!draftComplete) {
       setPreview(null);
@@ -3744,12 +4046,14 @@ function RuleEditor({
       <div className="rule-when">
         <div className="rule-when-title">{t("settings.filters.whenLabel")}</div>
         {groups.map((group, gi) => (
+          // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
           <div key={gi}>
             {gi > 0 && (
               <div className="rule-group-op">{t("settings.filters.or")}</div>
             )}
             <div className="rule-group">
               {group.map((c, ci) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
                 <div key={`${gi}-${ci}`}>
                   {ci > 0 && (
                     <div className="rule-cond-op">
@@ -3759,7 +4063,9 @@ function RuleEditor({
                   <div className="rule-cond-row">
                     <Select
                       value={c.field}
-                      onChange={(v) => patchCond(gi, ci, { field: v as RuleField })}
+                      onChange={(v) =>
+                        patchCond(gi, ci, { field: v as RuleField })
+                      }
                       options={RULE_FIELDS.map((f) => ({
                         value: f,
                         label: t(`settings.filters.field.${f}`),
@@ -3789,6 +4095,7 @@ function RuleEditor({
                       }
                     />
                     <button
+                      type="button"
                       className="icon-btn"
                       title={t("common.delete")}
                       disabled={groups.length === 1 && group.length === 1}
@@ -3800,19 +4107,22 @@ function RuleEditor({
                 </div>
               ))}
               <button
+                type="button"
                 className="rule-add"
                 onClick={() => addCond(gi)}
               >
-                <Icon name="plus" size={11} /> {t("settings.filters.addCondition")}
+                <Icon name="plus" size={11} />{" "}
+                {t("settings.filters.addCondition")}
               </button>
             </div>
           </div>
         ))}
-        <button className="rule-add" onClick={addGroup}>
+        <button type="button" className="rule-add" onClick={addGroup}>
           <Icon name="plus" size={11} /> {t("settings.filters.addGroup")}
         </button>
       </div>
       <div className="rule-fields">
+        {/* biome-ignore lint/a11y/noLabelWithoutControl: pre-existing accessibility pattern preserved during Biome adoption */}
         <label>
           {t("settings.filters.thenLabel")}
           <Select
@@ -3824,6 +4134,7 @@ function RuleEditor({
             }))}
           />
         </label>
+        {/* biome-ignore lint/a11y/noLabelWithoutControl: pre-existing accessibility pattern preserved during Biome adoption */}
         <label>
           {t("settings.filters.scopeLabel")}
           <Select
@@ -3837,12 +4148,17 @@ function RuleEditor({
         </label>
       </div>
       {RULE_OPEN_ACTIONS.includes(action as RuleOpenAction) && (
-        <p className="rule-rewrites-hint">{t("settings.filters.openActionsHint")}</p>
+        <p className="rule-rewrites-hint">
+          {t("settings.filters.openActionsHint")}
+        </p>
       )}
       {action === "rewrite" && (
         <div className="rule-rewrites">
-          <div className="rule-when-title">{t("settings.filters.rewritesTitle")}</div>
+          <div className="rule-when-title">
+            {t("settings.filters.rewritesTitle")}
+          </div>
           {rewrites.map((r, i) => (
+            // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
             <div className="rule-rewrite-row" key={i}>
               <input
                 className="rule-input"
@@ -3860,6 +4176,7 @@ function RuleEditor({
                 placeholder={t("settings.filters.rewriteTo")}
               />
               <button
+                type="button"
                 className="icon-btn"
                 title={t("common.delete")}
                 disabled={rewrites.length === 1}
@@ -3874,12 +4191,15 @@ function RuleEditor({
             </div>
           ))}
           <button
+            type="button"
             className="rule-add"
             onClick={() => setRewrites((rs) => [...rs, { from: "", to: "" }])}
           >
             <Icon name="plus" size={11} /> {t("settings.filters.addRewrite")}
           </button>
-          <p className="rule-rewrites-hint">{t("settings.filters.rewritesHint")}</p>
+          <p className="rule-rewrites-hint">
+            {t("settings.filters.rewritesHint")}
+          </p>
         </div>
       )}
       {draftComplete && (
@@ -3896,6 +4216,7 @@ function RuleEditor({
           {preview && preview.samples.length > 0 && (
             <ul className="rule-preview-samples">
               {preview.samples.map((s, i) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
                 <li key={i}>{s}</li>
               ))}
             </ul>
@@ -3903,17 +4224,29 @@ function RuleEditor({
         </div>
       )}
       <div className="rule-card-actions">
-        <button className="s-btn" onClick={onCancel} disabled={busy}>
+        <button
+          type="button"
+          className="s-btn"
+          onClick={onCancel}
+          disabled={busy}
+        >
           {t("common.cancel")}
         </button>
-        <button className="s-btn primary" onClick={save} disabled={busy}>
+        <button
+          type="button"
+          className="s-btn primary"
+          onClick={save}
+          disabled={busy}
+        >
           {t("common.save")}
         </button>
       </div>
       {pendingDelete != null && (
         <ConfirmDialog
           title={t("settings.filters.confirmSkipTitle")}
-          message={t("settings.filters.confirmSkipMessage", { count: pendingDelete })}
+          message={t("settings.filters.confirmSkipMessage", {
+            count: pendingDelete,
+          })}
           confirmLabel={t("settings.filters.confirmSkipConfirm")}
           onConfirm={persist}
           onClose={() => setPendingDelete(null)}
@@ -3943,10 +4276,13 @@ function AboutSection() {
       </div>
       <h1 className="app-name">Papr</h1>
       <p className="tagline">{t("settings.about.tagline")}</p>
-      <div className="version">
-        Version{version && ` ${version}`}
-      </div>
-      <button className="s-btn about-update" onClick={onCheck} disabled={checking}>
+      <div className="version">Version{version && ` ${version}`}</div>
+      <button
+        type="button"
+        className="s-btn about-update"
+        onClick={onCheck}
+        disabled={checking}
+      >
         {checking ? t("update.checking") : t("update.checkButton")}
       </button>
       <p className="credits">

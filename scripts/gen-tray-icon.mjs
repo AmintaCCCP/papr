@@ -4,8 +4,8 @@
 //
 //   node scripts/gen-tray-icon.mjs  →  src-tauri/icons/tray.png
 
-import zlib from "node:zlib";
 import fs from "node:fs";
+import zlib from "node:zlib";
 
 const SIZE = 44;
 const SS = 4; // supersampling factor for antialiasing
@@ -19,7 +19,10 @@ const STROKE_HALF = 0.8; // 1.6-unit stroke
 function inked(u, v) {
   const r = Math.hypot(u - ORIGIN_X, v - ORIGIN_Y);
   const inQuadrant = u >= ORIGIN_X - 0.4 && v <= ORIGIN_Y + 0.4;
-  if (inQuadrant && (Math.abs(r - 9) < STROKE_HALF || Math.abs(r - 16) < STROKE_HALF))
+  if (
+    inQuadrant &&
+    (Math.abs(r - 9) < STROKE_HALF || Math.abs(r - 16) < STROKE_HALF)
+  )
     return true;
   return Math.hypot(u - 5, v - 19) < 1.55; // the dot
 }
@@ -78,4 +81,6 @@ const png = Buffer.concat([
   chunk("IEND", Buffer.alloc(0)),
 ]);
 fs.writeFileSync("src-tauri/icons/tray.png", png);
-console.log(`wrote src-tauri/icons/tray.png (${SIZE}×${SIZE}, ${png.length} bytes)`);
+console.log(
+  `wrote src-tauri/icons/tray.png (${SIZE}×${SIZE}, ${png.length} bytes)`,
+);

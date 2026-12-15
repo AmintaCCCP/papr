@@ -52,6 +52,7 @@ export class ErrorBoundary extends Component<Props, State> {
         </div>
         <div style={{ fontSize: 13, opacity: 0.7 }}>{i18n.t("crash.body")}</div>
         <button
+          type="button"
           onClick={() => location.reload()}
           style={{
             marginTop: 6,

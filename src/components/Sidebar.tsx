@@ -1,17 +1,17 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { listen } from "@tauri-apps/api/event";
 import * as api from "../api";
-import { useUi } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
-import { withUndo, reportError } from "../toast";
 import { isMac, modCombo } from "../lib/platform";
-import { tagColor, TAG_PALETTE } from "../lib/tagColors";
+import { TAG_PALETTE, tagColor } from "../lib/tagColors";
+import { useUi } from "../store";
+import { reportError, withUndo } from "../toast";
 import type { ArticleQuery, Feed, Folder, Tag, Topic } from "../types";
-import Icon, { type IconName } from "./Icon";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import FeedAvatar from "./FeedAvatar";
+import Icon, { type IconName } from "./Icon";
 import PromptDialog from "./PromptDialog";
 import TopicEditorDialog from "./TopicEditorDialog";
 import TopicHealthDialog from "./TopicHealthDialog";
@@ -71,6 +71,7 @@ function SbItem({
   onClick: () => void;
 }) {
   return (
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div
       className={`sb-item ${active ? "active" : ""}`}
       role="button"
@@ -91,10 +92,7 @@ function SbItem({
 /** A feed's `fetch_error` for display: coded errors (`xAuthRequired`, …)
  *  localize through `error.<code>`; free-form text (newsletter IMAP errors)
  *  shows as-is — `t()` echoes the key when no translation exists. */
-function fetchErrorText(
-  code: string,
-  t: (key: string) => string,
-): string {
+function fetchErrorText(code: string, t: (key: string) => string): string {
   const key = `error.${code}`;
   const msg = t(key);
   return msg && msg !== key ? msg : code;
@@ -124,8 +122,12 @@ export default function Sidebar({
       void qc.invalidateQueries({ queryKey: ["articles"] });
       void qc.invalidateQueries({ queryKey: ["triage-counts"] });
       if (nextQuery.kind === "topic") {
-        void qc.invalidateQueries({ queryKey: ["topic-articles", nextQuery.value] });
-        void qc.invalidateQueries({ queryKey: ["topic-timeline", nextQuery.value] });
+        void qc.invalidateQueries({
+          queryKey: ["topic-articles", nextQuery.value],
+        });
+        void qc.invalidateQueries({
+          queryKey: ["topic-timeline", nextQuery.value],
+        });
       }
     }
   };
@@ -140,7 +142,10 @@ export default function Sidebar({
   const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
   const counts = useQuery({ queryKey: ["counts"], queryFn: api.smartCounts });
   const tags = useQuery({ queryKey: ["tags"], queryFn: api.listTags });
-  const topicsQuery = useQuery({ queryKey: ["topics"], queryFn: api.listTopics });
+  const topicsQuery = useQuery({
+    queryKey: ["topics"],
+    queryFn: api.listTopics,
+  });
   const [topicEditor, setTopicEditor] = useState<{
     topic?: Topic | null;
     seedTag?: string;
@@ -215,9 +220,7 @@ export default function Sidebar({
         // from the tree during the undo window.
         if (kind === "folder") {
           qc.setQueryData<Feed[]>(["feeds"], (old) =>
-            old?.map((f) =>
-              f.folderId === id ? { ...f, folderId: null } : f,
-            ),
+            old?.map((f) => (f.folderId === id ? { ...f, folderId: null } : f)),
           );
         }
         const st = useUi.getState();
@@ -296,7 +299,7 @@ export default function Sidebar({
     const folderName =
       target == null
         ? t("sidebar.uncategorized")
-        : allFolders.find((f) => f.id === target)?.name ?? "";
+        : (allFolders.find((f) => f.id === target)?.name ?? "");
     guard(
       api.moveFeed(feed.id, target),
       t("sidebar.toastMoved", { feed: feed.title, folder: folderName }),
@@ -419,65 +422,65 @@ export default function Sidebar({
   const tagMenu = (tag: Tag): MenuEntry[] => {
     const idx = allTags.findIndex((tg) => tg.id === tag.id);
     return [
-    // Drag-reorder isn't reachable by keyboard — these give it parity.
-    ...(idx > 0
-      ? ([
-          {
-            icon: "arrow-up",
-            label: t("sidebar.moveTagUp"),
-            onClick: () => moveTag(tag.id, -1),
-          },
-        ] as MenuEntry[])
-      : []),
-    ...(idx >= 0 && idx < allTags.length - 1
-      ? ([
-          {
-            icon: "arrow-down",
-            label: t("sidebar.moveTagDown"),
-            onClick: () => moveTag(tag.id, 1),
-          },
-        ] as MenuEntry[])
-      : []),
-    ...(allTags.length > 1 ? [{ separator: true } as MenuEntry] : []),
-    {
-      icon: "settings",
-      label: t("sidebar.renameMenu"),
-      onClick: () =>
-        setPrompt({
-          title: t("sidebar.renameTagTitle"),
-          initial: tag.name,
-          placeholder: t("sidebar.tagNamePlaceholder"),
-          onSubmit: (v) =>
-            guard(api.renameTag(tag.id, v), t("sidebar.toastRenamed")),
-        }),
-    },
-    {
-      swatches: Object.entries(TAG_PALETTE).map(([value, color]) => ({
-        value,
-        color,
-      })),
-      current: tag.color,
-      // The recolour is instantly visible on the dot, so no toast — just
-      // refresh the caches that embed the tag colour.
-      onPick: (color) =>
-        api
-          .setTagColor(tag.id, color)
-          .then(() => actions.refreshAfterBulk())
-          .catch((e) => reportError(e)),
-    },
-    { separator: true },
-    {
-      icon: "trash",
-      label: t("sidebar.deleteTag"),
-      danger: true,
-      onClick: () =>
-        guardDelete(
-          () => api.deleteTag(tag.id),
-          t("sidebar.toastTagDeleted"),
-          "tag",
-          tag.id,
-        ),
-    },
+      // Drag-reorder isn't reachable by keyboard — these give it parity.
+      ...(idx > 0
+        ? ([
+            {
+              icon: "arrow-up",
+              label: t("sidebar.moveTagUp"),
+              onClick: () => moveTag(tag.id, -1),
+            },
+          ] as MenuEntry[])
+        : []),
+      ...(idx >= 0 && idx < allTags.length - 1
+        ? ([
+            {
+              icon: "arrow-down",
+              label: t("sidebar.moveTagDown"),
+              onClick: () => moveTag(tag.id, 1),
+            },
+          ] as MenuEntry[])
+        : []),
+      ...(allTags.length > 1 ? [{ separator: true } as MenuEntry] : []),
+      {
+        icon: "settings",
+        label: t("sidebar.renameMenu"),
+        onClick: () =>
+          setPrompt({
+            title: t("sidebar.renameTagTitle"),
+            initial: tag.name,
+            placeholder: t("sidebar.tagNamePlaceholder"),
+            onSubmit: (v) =>
+              guard(api.renameTag(tag.id, v), t("sidebar.toastRenamed")),
+          }),
+      },
+      {
+        swatches: Object.entries(TAG_PALETTE).map(([value, color]) => ({
+          value,
+          color,
+        })),
+        current: tag.color,
+        // The recolour is instantly visible on the dot, so no toast — just
+        // refresh the caches that embed the tag colour.
+        onPick: (color) =>
+          api
+            .setTagColor(tag.id, color)
+            .then(() => actions.refreshAfterBulk())
+            .catch((e) => reportError(e)),
+      },
+      { separator: true },
+      {
+        icon: "trash",
+        label: t("sidebar.deleteTag"),
+        danger: true,
+        onClick: () =>
+          guardDelete(
+            () => api.deleteTag(tag.id),
+            t("sidebar.toastTagDeleted"),
+            "tag",
+            tag.id,
+          ),
+      },
     ];
   };
 
@@ -556,11 +559,13 @@ export default function Sidebar({
       setTopicEditor({ seedTag: seedTag || undefined });
     };
     window.addEventListener("papr:create-topic-from-tag", onTopicFromTag);
-    return () => window.removeEventListener("papr:create-topic-from-tag", onTopicFromTag);
+    return () =>
+      window.removeEventListener("papr:create-topic-from-tag", onTopicFromTag);
   }, []);
 
   useEffect(() => {
-    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
+      return;
     // These come from the Rust scheduler / commands over Tauri's event bus; a
     // DOM window listener would never receive them.
     const refresh = () => {
@@ -572,11 +577,12 @@ export default function Sidebar({
     };
     let disposed = false;
     const unlisteners: Array<() => void> = [];
-    const subs = ["topics-updated", "feeds-updated", "triage-updated"].map((name) =>
-      listen(name, refresh).then((fn) => {
-        if (disposed) fn();
-        else unlisteners.push(fn);
-      }),
+    const subs = ["topics-updated", "feeds-updated", "triage-updated"].map(
+      (name) =>
+        listen(name, refresh).then((fn) => {
+          if (disposed) fn();
+          else unlisteners.push(fn);
+        }),
     );
     void Promise.all(subs);
     return () => {
@@ -680,6 +686,7 @@ export default function Sidebar({
   ];
 
   const topicRow = (topic: Topic) => (
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div
       key={topic.id}
       className={`sb-item topic-row ${
@@ -697,7 +704,9 @@ export default function Sidebar({
         setTopicDragId(null);
       }}
       onClick={() => select({ kind: "topic", value: topic.id }, topic.name)}
-      onKeyDown={onActivate(() => select({ kind: "topic", value: topic.id }, topic.name))}
+      onKeyDown={onActivate(() =>
+        select({ kind: "topic", value: topic.id }, topic.name),
+      )}
       onContextMenu={(e) => {
         e.preventDefault();
         setMenu({ x: e.clientX, y: e.clientY, kind: "topic", topic });
@@ -718,6 +727,7 @@ export default function Sidebar({
 
   // ── feed row ──
   const feedRow = (f: Feed) => (
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div
       key={f.id}
       ref={isActive({ kind: "feed", value: f.id }) ? activeFeedRef : undefined}
@@ -734,7 +744,9 @@ export default function Sidebar({
         setDropFolder(null);
       }}
       onClick={() => select({ kind: "feed", value: f.id }, f.title)}
-      onKeyDown={onActivate(() => select({ kind: "feed", value: f.id }, f.title))}
+      onKeyDown={onActivate(() =>
+        select({ kind: "feed", value: f.id }, f.title),
+      )}
       onContextMenu={(e) => {
         e.preventDefault();
         setMenu({ x: e.clientX, y: e.clientY, kind: "feed", feed: f });
@@ -744,7 +756,11 @@ export default function Sidebar({
       <FeedAvatar title={f.title} faviconUrl={f.faviconUrl} seed={f.id} />
       <span className="sb-label">{f.title}</span>
       {f.fetchError && (
-        <span className="sb-warn" role="img" aria-label={t("sidebar.feedError")}>
+        <span
+          className="sb-warn"
+          role="img"
+          aria-label={t("sidebar.feedError")}
+        >
           !
         </span>
       )}
@@ -755,6 +771,7 @@ export default function Sidebar({
   );
 
   return (
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div className="sidebar" role="navigation">
       {isMac && <div className="titlebar" data-tauri-drag-region />}
 
@@ -765,6 +782,7 @@ export default function Sidebar({
         </div>
       )}
 
+      {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="sidebar-search"
         role="button"
@@ -826,6 +844,7 @@ export default function Sidebar({
           <span>{t("topics.sectionTitle")}</span>
           <span className="sb-section-actions">
             <button
+              type="button"
               onClick={() => setTopicEditor({})}
               title={t("topics.createNew")}
               aria-label={t("topics.createNew")}
@@ -851,6 +870,7 @@ export default function Sidebar({
           <span>{t("sidebar.feeds")}</span>
           <span className="sb-section-actions">
             <button
+              type="button"
               className={unreadOnly ? "active" : ""}
               onClick={() => setPref({ sidebarUnreadOnly: !unreadOnly })}
               title={t("sidebar.unreadOnly")}
@@ -860,6 +880,7 @@ export default function Sidebar({
               <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
             </button>
             <button
+              type="button"
               onClick={createFolder}
               title={t("app.newFolderTitle")}
               aria-label={t("app.newFolderTitle")}
@@ -867,6 +888,7 @@ export default function Sidebar({
               <Icon name="folder" size={12} />
             </button>
             <button
+              type="button"
               onClick={onAddFeed}
               title={t("sidebar.addFeed")}
               aria-label={t("sidebar.addFeed")}
@@ -916,6 +938,7 @@ export default function Sidebar({
         {(ungrouped.length > 0 ||
           (dragId != null &&
             allFeeds.find((f) => f.id === dragId)?.folderId != null)) && (
+          // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
           <div
             onDragOver={(e) => {
               if (dragId != null) {
@@ -944,7 +967,12 @@ export default function Sidebar({
           // active, when it must stay as a drop target. `unreadCount` counts
           // every feed in the folder *including* the hidden `ai_dedup` virtual
           // sources, so a folder holding only unread merged articles survives.
-          if (unreadOnly && dragId == null && inFolder.length === 0 && (folder.unreadCount ?? 0) === 0)
+          if (
+            unreadOnly &&
+            dragId == null &&
+            inFolder.length === 0 &&
+            (folder.unreadCount ?? 0) === 0
+          )
             return null;
           const isCollapsed = collapsed[folder.id];
           const folderActive = isActive({ kind: "folder", value: folder.id });
@@ -955,8 +983,10 @@ export default function Sidebar({
           // the hidden ai_dedup sources) wins; the feed-sum is the fallback
           // for backends older than the field.
           const folderUnread =
-            folder.unreadCount ?? inFolder.reduce((n, f) => n + f.unreadCount, 0);
+            folder.unreadCount ??
+            inFolder.reduce((n, f) => n + f.unreadCount, 0);
           return (
+            // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
             <div
               key={folder.id}
               onDragOver={(e) => {
@@ -972,6 +1002,7 @@ export default function Sidebar({
                   : undefined
               }
             >
+              {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
               <div
                 className={`sb-folder ${isCollapsed ? "collapsed" : ""} ${
                   folderActive ? "active" : ""
@@ -979,13 +1010,20 @@ export default function Sidebar({
                 role="button"
                 tabIndex={0}
                 aria-current={folderActive || undefined}
-                onClick={() => select({ kind: "folder", value: folder.id }, folder.name)}
+                onClick={() =>
+                  select({ kind: "folder", value: folder.id }, folder.name)
+                }
                 onKeyDown={onActivate(() =>
                   select({ kind: "folder", value: folder.id }, folder.name),
                 )}
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  setMenu({ x: e.clientX, y: e.clientY, kind: "folder", folder });
+                  setMenu({
+                    x: e.clientX,
+                    y: e.clientY,
+                    kind: "folder",
+                    folder,
+                  });
                 }}
               >
                 {/* The chevron is the expand/collapse affordance; clicking the
@@ -994,7 +1032,9 @@ export default function Sidebar({
                   type="button"
                   className="sb-folder-toggle"
                   aria-label={t(
-                    isCollapsed ? "sidebar.expandFolder" : "sidebar.collapseFolder",
+                    isCollapsed
+                      ? "sidebar.expandFolder"
+                      : "sidebar.collapseFolder",
                   )}
                   aria-expanded={!isCollapsed}
                   onClick={(e) => {
@@ -1005,9 +1045,11 @@ export default function Sidebar({
                   <Icon name="chevron-down" size={11} />
                 </button>
                 <span className="sb-folder-name">{folder.name}</span>
-                {showCounts && (isCollapsed || folderActive) && folderUnread > 0 && (
-                  <span className="sb-count">{folderUnread}</span>
-                )}
+                {showCounts &&
+                  (isCollapsed || folderActive) &&
+                  folderUnread > 0 && (
+                    <span className="sb-count">{folderUnread}</span>
+                  )}
               </div>
               {!isCollapsed && inFolder.map(feedRow)}
             </div>
@@ -1017,6 +1059,7 @@ export default function Sidebar({
         <div className="sb-section-title">
           <span>{t("sidebar.tags")}</span>
           <button
+            type="button"
             onClick={createTag}
             title={t("sidebar.newTagTitle")}
             aria-label={t("sidebar.newTagTitle")}
@@ -1037,6 +1080,7 @@ export default function Sidebar({
           </div>
         )}
         {allTags.map((tag) => (
+          // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
           <div
             key={tag.id}
             className={`sb-item ${
@@ -1103,6 +1147,7 @@ export default function Sidebar({
 
       <div className="sb-footer">
         <button
+          type="button"
           title={t("sidebar.addFeedShortcut")}
           aria-label={t("sidebar.addFeedShortcut")}
           onClick={onAddFeed}
@@ -1110,6 +1155,7 @@ export default function Sidebar({
           <Icon name="plus" size={14} />
         </button>
         <button
+          type="button"
           title={t("sidebar.refreshAll")}
           aria-label={t("sidebar.refreshAll")}
           onClick={() => onRefresh()}
@@ -1119,6 +1165,7 @@ export default function Sidebar({
           <Icon name="refresh" size={14} />
         </button>
         <button
+          type="button"
           title={t("sidebar.explore")}
           aria-label={t("sidebar.explore")}
           onClick={onExplore}
@@ -1127,6 +1174,7 @@ export default function Sidebar({
         </button>
         <div className="spacer" />
         <button
+          type="button"
           title={t("sidebar.settings")}
           aria-label={t("sidebar.settings")}
           onClick={() => onOpenSettings()}

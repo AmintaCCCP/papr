@@ -1,7 +1,7 @@
 // Thin typed wrappers over the Tauri command surface (src-tauri/src/commands.rs).
 
-import { invoke, Channel } from "@tauri-apps/api/core";
-import { imageBytes, type ImageBytesResponse } from "./lib/imageBytes";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { type ImageBytesResponse, imageBytes } from "./lib/imageBytes";
 import type {
   AiBriefing,
   AiChatMessageRow,
@@ -18,48 +18,48 @@ import type {
   DiscoveryResult,
   EmbeddingIndexStatus,
   Feed,
+  Folder,
   FoloImportReport,
   FoloListPreview,
-  Folder,
   Highlight,
   HybridSearchHit,
+  InterestSignal,
   NewsletterInput,
   NewsletterSource,
   OllamaModelInfo,
   ParserTestResult,
   RefreshProgress,
   RelatedArticle,
-  Rule,
-  RuleAction,
-  RuleCondition,
-  RulePreview,
-  RuleRewrite,
   RsshubCatalog,
   RsshubEngineInfo,
   RsshubEngineStatus,
   RsshubEngineUpdateInfo,
   RsshubRouteRow,
+  Rule,
+  RuleAction,
+  RuleCondition,
+  RulePreview,
+  RuleRewrite,
   SearchMode,
   SmartCounts,
   Tag,
-  TranslateEvent,
-  UndoDedupResult,
-  TriageCounts,
-  TriageFilter,
-  InterestSignal,
   TagSuggestion,
-  TriageProgressEvent,
   Topic,
+  TopicArticlePage,
+  TopicArticleSort,
+  TopicBriefingFilter,
+  TopicEvidenceFilter,
   TopicHealthReport,
   TopicInput,
   TopicMatch,
   TopicMilestone,
   TopicPreviewResult,
   TopicTimelineDay,
-  TopicArticlePage,
-  TopicArticleSort,
-  TopicBriefingFilter,
-  TopicEvidenceFilter,
+  TranslateEvent,
+  TriageCounts,
+  TriageFilter,
+  TriageProgressEvent,
+  UndoDedupResult,
 } from "./types";
 
 // ── folders ──
@@ -78,9 +78,10 @@ export const deleteFolder = (id: number) =>
  *  reader's "Save image" action and to retry images the webview itself failed
  *  to load. `pageUrl` is the embedding article's link. */
 export const fetchImage = (url: string, pageUrl?: string | null) =>
-  invoke<ImageBytesResponse>("fetch_image", { url, pageUrl: pageUrl ?? null }).then(
-    imageBytes,
-  );
+  invoke<ImageBytesResponse>("fetch_image", {
+    url,
+    pageUrl: pageUrl ?? null,
+  }).then(imageBytes);
 
 /** "Save image" via a native save dialog, entirely in Rust (fetch → dialog →
  *  write). Returns whether a file was actually written — false when the user
@@ -192,7 +193,12 @@ export const triageListLowReview = (
   query: ArticleQuery,
   unreadOnly: boolean,
   limit = 100,
-) => invoke<ArticleSummary[]>("triage_list_low_review", { query, unreadOnly, limit });
+) =>
+  invoke<ArticleSummary[]>("triage_list_low_review", {
+    query,
+    unreadOnly,
+    limit,
+  });
 
 export const triageRescueArticle = (articleId: number) =>
   invoke<string[]>("triage_rescue_article", { articleId });
@@ -218,7 +224,8 @@ export const searchArticlesHybrid = (
   query: string,
   mode: SearchMode,
   limit = 10,
-) => invoke<HybridSearchHit[]>("search_articles_hybrid", { query, mode, limit });
+) =>
+  invoke<HybridSearchHit[]>("search_articles_hybrid", { query, mode, limit });
 
 /** Related older articles from cached vectors (empty until the index is warm). */
 export const getRelatedArticles = (articleId: number, limit = 5) =>
@@ -228,7 +235,8 @@ export const embeddingGetStatus = () =>
   invoke<EmbeddingIndexStatus>("embedding_get_status");
 export const embeddingDownloadModel = () =>
   invoke<void>("embedding_download_model");
-export const embeddingDeleteModel = () => invoke<void>("embedding_delete_model");
+export const embeddingDeleteModel = () =>
+  invoke<void>("embedding_delete_model");
 export const embeddingSetPaused = (paused: boolean) =>
   invoke<void>("embedding_set_paused", { paused });
 export const embeddingRebuildIndex = () =>
@@ -413,11 +421,16 @@ export interface AiRating {
 /** Score article importance for the reader's empty-state "sort by
  *  importance" quick action. One one-shot completion; the strict-JSON reply
  *  is parsed backend-side so callers get clean typed data. */
-export const aiRateArticles = (articles: AiRateInput[], bypassBudgetOnce?: boolean) =>
-  invoke<AiRating[]>("ai_rate_articles", { articles, bypassBudgetOnce: bypassBudgetOnce ?? null });
+export const aiRateArticles = (
+  articles: AiRateInput[],
+  bypassBudgetOnce?: boolean,
+) =>
+  invoke<AiRating[]>("ai_rate_articles", {
+    articles,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
 
-export const aiListBriefings = () =>
-  invoke<AiBriefing[]>("ai_list_briefings");
+export const aiListBriefings = () => invoke<AiBriefing[]>("ai_list_briefings");
 export const aiDeleteBriefing = (id: number) =>
   invoke<void>("ai_delete_briefing", { id });
 export function aiGenerateBriefing(
@@ -470,7 +483,9 @@ export function aiDedupArticles(
 
 /** Undo one AI-dedup merge: delete the merged article and restore its original
  *  sources to unread. */
-export function dedupUndoMerge(mergedArticleId: number): Promise<UndoDedupResult> {
+export function dedupUndoMerge(
+  mergedArticleId: number,
+): Promise<UndoDedupResult> {
   return invoke("dedup_undo_merge", { mergedArticleId });
 }
 
@@ -540,11 +555,13 @@ export const rsshubRouteSetEnv = (path: string, env: Record<string, string>) =>
 export const rsshubTestRoute = (path: string) =>
   invoke<ParserTestResult>("rsshub_test_route", { path });
 
-export const engineStatus = () =>
-  invoke<RsshubEngineStatus>("engine_status");
+export const engineStatus = () => invoke<RsshubEngineStatus>("engine_status");
 export const engineCheckUpdate = (useCnMirror: boolean) =>
   invoke<RsshubEngineUpdateInfo>("engine_check_update", { useCnMirror });
-export const engineInstallOrUpdate = (useCnMirror: boolean, targetVersion?: string) =>
+export const engineInstallOrUpdate = (
+  useCnMirror: boolean,
+  targetVersion?: string,
+) =>
   invoke<RsshubEngineInfo>("engine_install_or_update", {
     useCnMirror,
     targetVersion: targetVersion ?? null,
@@ -786,8 +803,16 @@ export const setPageViewVisible = (visible: boolean) =>
   invoke<void>("set_page_view_visible", { visible });
 export const closePageView = () => invoke<void>("close_page_view");
 
-export const configureAiProvider = (provider: string, model?: string, baseUrl?: string) =>
-  invoke<[string, string]>("configure_ai_provider", { provider, model, baseUrl });
+export const configureAiProvider = (
+  provider: string,
+  model?: string,
+  baseUrl?: string,
+) =>
+  invoke<[string, string]>("configure_ai_provider", {
+    provider,
+    model,
+    baseUrl,
+  });
 
 // ── integrations ──
 /** What a successful `runIntegration` reports back: a "view it" link when the
@@ -819,8 +844,7 @@ export const webServerStatus = () =>
   invoke<WebServerStatus>("web_server_status");
 export const webServerStart = (port?: number) =>
   invoke<WebServerStatus>("web_server_start", { port: port ?? null });
-export const webServerStop = () =>
-  invoke<WebServerStatus>("web_server_stop");
+export const webServerStop = () => invoke<WebServerStatus>("web_server_stop");
 
 // ── topics (PR-04) ──
 export const listTopics = () => invoke<Topic[]>("list_topics");
@@ -838,14 +862,16 @@ export const topicSuggestTags = (
   query: string | undefined,
   selectedTags: string[],
   limit = 40,
-) => invoke<TagSuggestion[]>("topic_suggest_tags", { query, selectedTags, limit });
+) =>
+  invoke<TagSuggestion[]>("topic_suggest_tags", { query, selectedTags, limit });
 export const topicGetHealth = (topicId: number, windowDays = 30) =>
   invoke<TopicHealthReport>("topic_get_health", { topicId, windowDays });
 export const topicToggleTagRule = (
   topicId: number,
   tag: string,
   action: "promote_seed" | "remove_seed" | "mute" | "unmute",
-) => invoke<TopicHealthReport>("topic_toggle_tag_rule", { topicId, tag, action });
+) =>
+  invoke<TopicHealthReport>("topic_toggle_tag_rule", { topicId, tag, action });
 export const topicListTimeline = (topicId: number, days: number) =>
   invoke<TopicTimelineDay[]>("topic_list_timeline", { topicId, days });
 export const topicListArticles = (
@@ -870,7 +896,8 @@ export const topicPinMilestone = (
   topicId: number,
   articleId: number,
   note: string,
-) => invoke<TopicMilestone>("topic_pin_milestone", { topicId, articleId, note });
+) =>
+  invoke<TopicMilestone>("topic_pin_milestone", { topicId, articleId, note });
 export const topicUnpinMilestone = (topicId: number, articleId: number) =>
   invoke<void>("topic_unpin_milestone", { topicId, articleId });
 export const topicBuildTimelinePrompt = (topicId: number, days: number) =>

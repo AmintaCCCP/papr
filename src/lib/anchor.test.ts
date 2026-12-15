@@ -1,8 +1,13 @@
 // Unit tests for the highlight re-anchoring algorithm (feature F7).
 // `anchor.ts` is pure and DOM-free, so it is fully exercisable in node.
 
-import { describe, it, expect } from "vitest";
-import { findAnchor, captureContext, CONTEXT_LEN, type HighlightAnchor } from "./anchor";
+import { describe, expect, it } from "vitest";
+import {
+  CONTEXT_LEN,
+  captureContext,
+  findAnchor,
+  type HighlightAnchor,
+} from "./anchor";
 
 const TEXT =
   "The quick brown fox jumps over the lazy dog. " +
@@ -12,12 +17,25 @@ describe("findAnchor — exact offset", () => {
   it("resolves a highlight at its stored offset", () => {
     const quote = "quick brown fox";
     const offset = TEXT.indexOf(quote);
-    const a: HighlightAnchor = { quote, prefix: "The ", suffix: " jumps", textOffset: offset };
-    expect(findAnchor(TEXT, a)).toEqual({ start: offset, end: offset + quote.length });
+    const a: HighlightAnchor = {
+      quote,
+      prefix: "The ",
+      suffix: " jumps",
+      textOffset: offset,
+    };
+    expect(findAnchor(TEXT, a)).toEqual({
+      start: offset,
+      end: offset + quote.length,
+    });
   });
 
   it("resolves a highlight at the very start of the text", () => {
-    const a: HighlightAnchor = { quote: "The quick", prefix: "", suffix: " brown", textOffset: 0 };
+    const a: HighlightAnchor = {
+      quote: "The quick",
+      prefix: "",
+      suffix: " brown",
+      textOffset: 0,
+    };
     expect(findAnchor(TEXT, a)).toEqual({ start: 0, end: 9 });
   });
 });
@@ -33,14 +51,25 @@ describe("findAnchor — shifted offset", () => {
       suffix: ".",
       textOffset: realOffset - 50,
     };
-    expect(findAnchor(TEXT, a)).toEqual({ start: realOffset, end: realOffset + quote.length });
+    expect(findAnchor(TEXT, a)).toEqual({
+      start: realOffset,
+      end: realOffset + quote.length,
+    });
   });
 
   it("finds a unique quote even with a wildly wrong offset", () => {
     const quote = "second sentence";
     const realOffset = TEXT.indexOf(quote);
-    const a: HighlightAnchor = { quote, prefix: "A ", suffix: " mentions", textOffset: 99999 };
-    expect(findAnchor(TEXT, a)).toEqual({ start: realOffset, end: realOffset + quote.length });
+    const a: HighlightAnchor = {
+      quote,
+      prefix: "A ",
+      suffix: " mentions",
+      textOffset: 99999,
+    };
+    expect(findAnchor(TEXT, a)).toEqual({
+      start: realOffset,
+      end: realOffset + quote.length,
+    });
   });
 });
 
@@ -56,7 +85,10 @@ describe("findAnchor — duplicate quotes disambiguated by context", () => {
       suffix: " jumps over",
       textOffset: 9999, // offset unhelpful — context must decide
     };
-    expect(findAnchor(TEXT, a)).toEqual({ start: first, end: first + quote.length });
+    expect(findAnchor(TEXT, a)).toEqual({
+      start: first,
+      end: first + quote.length,
+    });
   });
 
   it("picks the second occurrence by its suffix context", () => {
@@ -66,13 +98,24 @@ describe("findAnchor — duplicate quotes disambiguated by context", () => {
       suffix: " again here",
       textOffset: 9999,
     };
-    expect(findAnchor(TEXT, a)).toEqual({ start: second, end: second + quote.length });
+    expect(findAnchor(TEXT, a)).toEqual({
+      start: second,
+      end: second + quote.length,
+    });
   });
 
   it("breaks a context tie by proximity to the stored offset", () => {
     // Both occurrences have no matching context — fall back to the offset.
-    const a: HighlightAnchor = { quote, prefix: "zzz", suffix: "zzz", textOffset: second };
-    expect(findAnchor(TEXT, a)).toEqual({ start: second, end: second + quote.length });
+    const a: HighlightAnchor = {
+      quote,
+      prefix: "zzz",
+      suffix: "zzz",
+      textOffset: second,
+    };
+    expect(findAnchor(TEXT, a)).toEqual({
+      start: second,
+      end: second + quote.length,
+    });
   });
 });
 
@@ -88,12 +131,22 @@ describe("findAnchor — quote not found", () => {
   });
 
   it("returns null for an empty quote", () => {
-    const a: HighlightAnchor = { quote: "", prefix: "a", suffix: "b", textOffset: 0 };
+    const a: HighlightAnchor = {
+      quote: "",
+      prefix: "a",
+      suffix: "b",
+      textOffset: 0,
+    };
     expect(findAnchor(TEXT, a)).toBeNull();
   });
 
   it("returns null when the quote is longer than the whole text", () => {
-    const a: HighlightAnchor = { quote: TEXT + " extra", prefix: "", suffix: "", textOffset: 0 };
+    const a: HighlightAnchor = {
+      quote: TEXT + " extra",
+      prefix: "",
+      suffix: "",
+      textOffset: 0,
+    };
     expect(findAnchor(TEXT, a)).toBeNull();
   });
 });
@@ -101,18 +154,33 @@ describe("findAnchor — quote not found", () => {
 describe("findAnchor — whitespace and edge cases", () => {
   it("anchors a whitespace-only quote", () => {
     const text = "a   b";
-    const a: HighlightAnchor = { quote: "   ", prefix: "a", suffix: "b", textOffset: 1 };
+    const a: HighlightAnchor = {
+      quote: "   ",
+      prefix: "a",
+      suffix: "b",
+      textOffset: 1,
+    };
     expect(findAnchor(text, a)).toEqual({ start: 1, end: 4 });
   });
 
   it("handles an empty text", () => {
-    const a: HighlightAnchor = { quote: "x", prefix: "", suffix: "", textOffset: 0 };
+    const a: HighlightAnchor = {
+      quote: "x",
+      prefix: "",
+      suffix: "",
+      textOffset: 0,
+    };
     expect(findAnchor("", a)).toBeNull();
   });
 
   it("anchors a quote at the exact end of the text", () => {
     const text = "hello world";
-    const a: HighlightAnchor = { quote: "world", prefix: "hello ", suffix: "", textOffset: 6 };
+    const a: HighlightAnchor = {
+      quote: "world",
+      prefix: "hello ",
+      suffix: "",
+      textOffset: 6,
+    };
     expect(findAnchor(text, a)).toEqual({ start: 6, end: 11 });
   });
 

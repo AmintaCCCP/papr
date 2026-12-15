@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import * as api from "../api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import type { ChatTurn } from "../api";
-import { PANEL_BOUNDS, timelineContextRef, useUi } from "../store";
+import * as api from "../api";
 import { renderMarkdown } from "../lib/markdown";
+import { PANEL_BOUNDS, timelineContextRef, useUi } from "../store";
 import { reportError, toast } from "../toast";
 import type { AiContextRef, AiToolTrace } from "../types";
 import Icon from "./Icon";
@@ -76,7 +76,10 @@ function toolDisplayName(name: string, t: (k: string) => string): string {
 }
 
 function newSessionId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
     return crypto.randomUUID();
   }
   return `sess-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
@@ -185,6 +188,7 @@ export default function AIChatPanel({
   }, [activeAutoContext, pinnedContexts]);
 
   // Focus the composer when the pane opens or when a selection quote is added.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (open) {
       const id = window.setTimeout(() => inputRef.current?.focus(), 30);
@@ -203,12 +207,14 @@ export default function AIChatPanel({
   // loadingSession changes when a prompt is queued, and without it the queued
   // prompt would sit unsent until some later interaction. Consuming is
   // one-shot, so re-runs on other renders only find an empty queue.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (!open || busy || loadingSession) return;
     const pending = useUi.getState().consumeAiPendingPrompt();
     // Queued auto-send: never touch the composer draft — the user may have
     // typed the next question while the reply was streaming.
-    if (pending) sendQuestion(pending.text, pending.contexts, { clearDraft: false });
+    if (pending)
+      sendQuestion(pending.text, pending.contexts, { clearDraft: false });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, busy, loadingSession, aiPendingPrompt]);
 
@@ -222,6 +228,7 @@ export default function AIChatPanel({
     };
   }, []);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const el = scrollRef.current;
     if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
@@ -481,7 +488,12 @@ export default function AIChatPanel({
 
   const pickerItems = useMemo(() => {
     const q = pickerFilter.trim().toLowerCase();
-    const out: { key: string; icon: "folder" | "rss" | "tag"; label: string; ctx: AiContextRef }[] = [];
+    const out: {
+      key: string;
+      icon: "folder" | "rss" | "tag";
+      label: string;
+      ctx: AiContextRef;
+    }[] = [];
     for (const f of folders.data ?? []) {
       if (!q || f.name.toLowerCase().includes(q)) {
         out.push({
@@ -522,6 +534,7 @@ export default function AIChatPanel({
   return (
     <aside
       className="ai-chat ai-chat--docked open"
+      // biome-ignore lint/a11y/noRedundantRoles: pre-existing accessibility pattern preserved during Biome adoption
       role="complementary"
       aria-label={t("ai.title")}
       style={{ width: aiChatWidth }}
@@ -577,7 +590,11 @@ export default function AIChatPanel({
         <div className="ai-history-drawer">
           <div className="ai-history-head">
             <span>{t("ai.history")}</span>
-            <button type="button" className="ai-history-new" onClick={startNewChat}>
+            <button
+              type="button"
+              className="ai-history-new"
+              onClick={startNewChat}
+            >
               <Icon name="plus" size={11} />
               {t("ai.newChat")}
             </button>
@@ -587,6 +604,7 @@ export default function AIChatPanel({
           ) : (
             <div className="ai-history-list">
               {(sessions.data ?? []).map((s) => (
+                // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
                 <div
                   key={s.id}
                   className={`ai-history-row ${activeSessionId === s.id ? "active" : ""}`}
@@ -601,7 +619,9 @@ export default function AIChatPanel({
                     }
                   }}
                 >
-                  <span className="ai-history-title">{s.title || t("ai.untitledSession")}</span>
+                  <span className="ai-history-title">
+                    {s.title || t("ai.untitledSession")}
+                  </span>
                   <button
                     type="button"
                     className="ai-history-del"
@@ -649,10 +669,12 @@ export default function AIChatPanel({
 
         {messages.map((m, i) =>
           m.role === "user" ? (
+            // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
             <div className="ai-chat-msg user" key={i}>
               {m.contexts && m.contexts.length > 0 && (
                 <div className="ai-msg-contexts">
                   {m.contexts.map((c, ci) => (
+                    // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
                     <span className="ai-msg-ctx-tag" key={ci}>
                       {contextLabel(c, t)}
                     </span>
@@ -662,6 +684,7 @@ export default function AIChatPanel({
               <div>{m.content}</div>
             </div>
           ) : (
+            // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
             <div className="ai-chat-msg assistant" key={i}>
               {m.tools && m.tools.length > 0 && (
                 <div className="ai-tool-traces">
@@ -671,7 +694,9 @@ export default function AIChatPanel({
                       className={`ai-tool-pill ${tr.summary ? "done" : "running"}`}
                     >
                       <Icon name="search" size={11} />
-                      <span className="ai-tool-name">{toolDisplayName(tr.name, t)}</span>
+                      <span className="ai-tool-name">
+                        {toolDisplayName(tr.name, t)}
+                      </span>
                       {tr.summary ? (
                         <span className="ai-tool-summary">{tr.summary}</span>
                       ) : (
@@ -682,9 +707,12 @@ export default function AIChatPanel({
                 </div>
               )}
               {m.content ? (
+                // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
+                // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
                 <div
                   className="ai-prose"
                   onClick={chatLinkClick}
+                  // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
                   dangerouslySetInnerHTML={{ __html: rendered[i] }}
                 />
               ) : (
@@ -716,12 +744,17 @@ export default function AIChatPanel({
       {/* Context chips bar + `@` context picker */}
       <div className="ai-context-bar">
         {activeAutoContext && (
-          <span className="ai-ctx-chip ai-ctx-chip--auto" title={contextLabel(activeAutoContext, t)}>
+          <span
+            className="ai-ctx-chip ai-ctx-chip--auto"
+            title={contextLabel(activeAutoContext, t)}
+          >
             <Icon
               name={activeAutoContext.kind === "article" ? "doc" : "rss"}
               size={11}
             />
-            <span className="ai-ctx-label">{contextLabel(activeAutoContext, t)}</span>
+            <span className="ai-ctx-label">
+              {contextLabel(activeAutoContext, t)}
+            </span>
             <button
               type="button"
               className="ai-ctx-x"
@@ -734,6 +767,7 @@ export default function AIChatPanel({
         )}
         {pinnedContexts.map((ctx, idx) => (
           <span
+            // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
             key={idx}
             className={`ai-ctx-chip ${ctx.kind === "selection" ? "ai-ctx-chip--quote" : ""}`}
             title={contextLabel(ctx, t)}
@@ -786,6 +820,7 @@ export default function AIChatPanel({
             value={pickerFilter}
             onChange={(e) => setPickerFilter(e.target.value)}
             placeholder={t("ai.searchContextPlaceholder")}
+            // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
             autoFocus
           />
           <div className="ai-ctx-picker-list">

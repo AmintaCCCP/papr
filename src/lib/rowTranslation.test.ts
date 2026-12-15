@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { resolveRowTranslation } from "./rowTranslation";
 import type { ListTranslationJob } from "../listTranslation";
+import { resolveRowTranslation } from "./rowTranslation";
 
 const source = { title: "Original title", snippet: "Original snippet" };
 
@@ -60,7 +60,12 @@ describe("resolveRowTranslation", () => {
 
   it("reports queued and translating jobs as in-flight without altering text", () => {
     for (const status of ["queued", "translating"] as const) {
-      const rt = resolveRowTranslation(source, job({ status }), "auto", "unknown");
+      const rt = resolveRowTranslation(
+        source,
+        job({ status }),
+        "auto",
+        "unknown",
+      );
       expect(rt.isTranslating).toBe(true);
       expect(rt.hasTranslation).toBe(false);
       expect(rt.title).toBe("Original title");
@@ -69,11 +74,16 @@ describe("resolveRowTranslation", () => {
 
   it("surfaces the job error, using the fallback when none is attached", () => {
     expect(
-      resolveRowTranslation(source, job({ status: "error", error: "boom" }), "auto", "unknown")
-        .error,
+      resolveRowTranslation(
+        source,
+        job({ status: "error", error: "boom" }),
+        "auto",
+        "unknown",
+      ).error,
     ).toBe("boom");
     expect(
-      resolveRowTranslation(source, job({ status: "error" }), "auto", "unknown").error,
+      resolveRowTranslation(source, job({ status: "error" }), "auto", "unknown")
+        .error,
     ).toBe("unknown");
   });
 

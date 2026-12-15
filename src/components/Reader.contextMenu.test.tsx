@@ -1,19 +1,26 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
+import { applyHighlights, clearHighlights } from "../lib/highlightDom";
+import en from "../locales/en.json";
+import ja from "../locales/ja.json";
+import zh from "../locales/zh.json";
+import { useUi } from "../store";
 import ContextMenu from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
-import { applyHighlights, clearHighlights } from "../lib/highlightDom";
 import Reader, {
   rewriteTcoLinkText,
   urlsMatchIgnoringTrailingSlash,
 } from "./Reader";
-import { useUi } from "../store";
-import i18n from "../i18n";
-import en from "../locales/en.json";
-import ja from "../locales/ja.json";
-import zh from "../locales/zh.json";
 
 const h = vi.hoisted(() => {
   if (
@@ -176,7 +183,10 @@ describe("ContextMenu selection preservation and keyboard navigation", () => {
 
     // Clicking a menu item prevents default on mousedown so selection stays intact.
     const menu = screen.getByRole("menu");
-    const mousedown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    const mousedown = new MouseEvent("mousedown", {
+      bubbles: true,
+      cancelable: true,
+    });
     menu.dispatchEvent(mousedown);
     expect(mousedown.defaultPrevented).toBe(true);
 
@@ -279,7 +289,11 @@ describe("ContextMenu selection preservation and keyboard navigation", () => {
     externalInput.focus();
 
     for (const key of ["ArrowDown", "Home", "End"]) {
-      const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      const ev = new KeyboardEvent("keydown", {
+        key,
+        bubbles: true,
+        cancelable: true,
+      });
       externalInput.dispatchEvent(ev);
       expect(document.activeElement).toBe(externalInput);
     }
@@ -335,7 +349,9 @@ describe("HighlightLayer right-click guard", () => {
   });
 
   it("ignores right-click mouseup so active selection is not disturbed", async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
     const bodyEl = document.createElement("div");
     bodyEl.textContent = "Some selectable paragraph text";
     document.body.appendChild(bodyEl);
@@ -373,7 +389,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
   });
 
   function renderReader() {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
     return render(
       <QueryClientProvider client={qc}>
         <Reader onToast={vi.fn()} />
@@ -383,7 +401,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
 
   it("snapshots the selection on right-mousedown without suppressing the contextmenu event", async () => {
     const { container } = renderReader();
-    await waitFor(() => expect(screen.getByText("Context Menu Article")).toBeTruthy());
+    await waitFor(() =>
+      expect(screen.getByText("Context Menu Article")).toBeTruthy(),
+    );
 
     const scroller = container.querySelector(".reader-scroll")!;
     mockSelection("selected text");
@@ -426,7 +446,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
 
     fireEvent.contextMenu(scroller, { clientX: 30, clientY: 40 });
     expect(addRangeSpy).toHaveBeenCalled();
-    expect(screen.getByRole("menuitem", { name: "Copy selected text" })).toBeTruthy();
+    expect(
+      screen.getByRole("menuitem", { name: "Copy selected text" }),
+    ).toBeTruthy();
 
     // Dismiss menu after useDismiss attaches its listener on setTimeout(0).
     await act(async () => {
@@ -443,8 +465,12 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     fireEvent.contextMenu(link, { clientX: 50, clientY: 50 });
 
     expect(link.getAttribute("data-ctx-active")).toBe("1");
-    expect(screen.queryByRole("menuitem", { name: "Copy selected text" })).toBeNull();
-    expect(screen.getByRole("menuitem", { name: "Copy link address" })).toBeTruthy();
+    expect(
+      screen.queryByRole("menuitem", { name: "Copy selected text" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("menuitem", { name: "Copy link address" }),
+    ).toBeTruthy();
 
     await act(async () => {
       await new Promise((r) => setTimeout(r, 10));
@@ -462,7 +488,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     const link = screen.getByText("click target");
     fireEvent.contextMenu(link, { clientX: 50, clientY: 50 });
 
-    const menuItems = screen.getAllByRole("menuitem").map((el) => el.textContent);
+    const menuItems = screen
+      .getAllByRole("menuitem")
+      .map((el) => el.textContent);
     expect(menuItems).toContain("Copy selected text");
     expect(menuItems).toContain("Copy link address");
     expect(menuItems).toContain("Copy article link");
@@ -479,9 +507,7 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     // Also verify image right-click label.
     const img = container.querySelector("img")!;
     fireEvent.contextMenu(img, { clientX: 60, clientY: 60 });
-    expect(
-      screen.getByRole("menuitem", { name: "复制图片地址" }),
-    ).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "复制图片地址" })).toBeTruthy();
   });
 
   it("omits duplicate selected-text copy when selection matches linkUrl (ignoring trailing slash/whitespace)", async () => {
@@ -491,10 +517,16 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     mockSelection("  https://other.example.com/target/  ");
     fireEvent.contextMenu(screen.getByText("click target"));
 
-    expect(screen.queryByRole("menuitem", { name: "Copy selected text" })).toBeNull();
+    expect(
+      screen.queryByRole("menuitem", { name: "Copy selected text" }),
+    ).toBeNull();
     expect(screen.getByRole("menuitem", { name: "Ask AI" })).toBeTruthy();
-    expect(screen.getByRole("menuitem", { name: "Copy link address" })).toBeTruthy();
-    expect(screen.getByRole("menuitem", { name: "Copy article link" })).toBeTruthy();
+    expect(
+      screen.getByRole("menuitem", { name: "Copy link address" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("menuitem", { name: "Copy article link" }),
+    ).toBeTruthy();
   });
 
   it("omits Copy article link when clicked link matches article url (ignoring trailing slash)", async () => {
@@ -504,8 +536,12 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     mockSelection(null);
     fireEvent.contextMenu(screen.getByText("self link"));
 
-    expect(screen.getByRole("menuitem", { name: "Copy link address" })).toBeTruthy();
-    expect(screen.queryByRole("menuitem", { name: "Copy article link" })).toBeNull();
+    expect(
+      screen.getByRole("menuitem", { name: "Copy link address" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("menuitem", { name: "Copy article link" }),
+    ).toBeNull();
   });
 
   it("renders a DOM selection overlay from activeRange rects while context menu is open and clears on close", async () => {
@@ -515,16 +551,42 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     const scroller = container.querySelector(".reader-scroll") as HTMLElement;
     expect(scroller).toBeTruthy();
     scroller.getBoundingClientRect = () =>
-      ({ left: 100, top: 50, right: 900, bottom: 850, width: 800, height: 800, x: 100, y: 50, toJSON: () => ({}) }) as DOMRect;
-    Object.defineProperty(scroller, "scrollLeft", { configurable: true, value: 0 });
-    Object.defineProperty(scroller, "scrollTop", { configurable: true, value: 40 });
+      ({
+        left: 100,
+        top: 50,
+        right: 900,
+        bottom: 850,
+        width: 800,
+        height: 800,
+        x: 100,
+        y: 50,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    Object.defineProperty(scroller, "scrollLeft", {
+      configurable: true,
+      value: 0,
+    });
+    Object.defineProperty(scroller, "scrollTop", {
+      configurable: true,
+      value: 40,
+    });
 
     const targetEl = screen.getByText(/Hello world/);
     mockSelection("Hello world");
     const range = window.getSelection()!.getRangeAt(0);
     range.getClientRects = () =>
       [
-        { left: 120, top: 90, width: 80, height: 18, right: 200, bottom: 108, x: 120, y: 90, toJSON: () => ({}) },
+        {
+          left: 120,
+          top: 90,
+          width: 80,
+          height: 18,
+          right: 200,
+          bottom: 108,
+          x: 120,
+          y: 90,
+          toJSON: () => ({}),
+        },
       ] as unknown as DOMRectList;
 
     fireEvent.mouseDown(targetEl, { button: 2 });
@@ -543,7 +605,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     });
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() =>
-      expect(container.querySelectorAll(".ctx-sel-overlay .ctx-sel-rect").length).toBe(0),
+      expect(
+        container.querySelectorAll(".ctx-sel-overlay .ctx-sel-rect").length,
+      ).toBe(0),
     );
   });
 
@@ -551,7 +615,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     const raw =
       '<p>Check <a href="https://example.com/deep/post?a=1&b=2">https://t.co/abc123</a> and <a href="http://example.org/x">http://t.co/xyz</a></p>';
     const rewritten = rewriteTcoLinkText(raw);
-    expect(rewritten).toContain(">https://example.com/deep/post?a=1&amp;b=2</a>");
+    expect(rewritten).toContain(
+      ">https://example.com/deep/post?a=1&amp;b=2</a>",
+    );
     expect(rewritten).toContain(">http://example.org/x</a>");
 
     // Leaves t.co hrefs and non-t.co link labels unchanged.
@@ -575,12 +641,20 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
 
   it("urlsMatchIgnoringTrailingSlash normalizes whitespace and trailing slashes", () => {
     expect(
-      urlsMatchIgnoringTrailingSlash(" https://example.com/a/ ", "https://example.com/a"),
+      urlsMatchIgnoringTrailingSlash(
+        " https://example.com/a/ ",
+        "https://example.com/a",
+      ),
     ).toBe(true);
     expect(
-      urlsMatchIgnoringTrailingSlash("https://example.com/a", "https://example.com/b"),
+      urlsMatchIgnoringTrailingSlash(
+        "https://example.com/a",
+        "https://example.com/b",
+      ),
     ).toBe(false);
-    expect(urlsMatchIgnoringTrailingSlash("", "https://example.com")).toBe(false);
+    expect(urlsMatchIgnoringTrailingSlash("", "https://example.com")).toBe(
+      false,
+    );
   });
 
   it("restores pre-right-click multi-word selection if WebKit collapses/replaces it before contextmenu", async () => {
@@ -600,7 +674,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
 
     fireEvent.contextMenu(scroller, { clientX: 30, clientY: 40 });
     expect(addRangeSpy).toHaveBeenCalled();
-    expect(screen.getByRole("menuitem", { name: "Copy selected text" })).toBeTruthy();
+    expect(
+      screen.getByRole("menuitem", { name: "Copy selected text" }),
+    ).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: "Ask AI" })).toBeTruthy();
 
     // Simulate window mouseup landing on the newly mounted .ctx-menu (outside .reader-scroll)
@@ -628,7 +704,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     vi.restoreAllMocks();
     mockSelection(null);
     fireEvent.contextMenu(scroller, { clientX: 25, clientY: 25 });
-    expect(screen.getByRole("menuitem", { name: "Copy selected text" })).toBeTruthy();
+    expect(
+      screen.getByRole("menuitem", { name: "Copy selected text" }),
+    ).toBeTruthy();
 
     // Dismiss via left-click outside the menu: clears tracked selection so a
     // subsequent right-click without selection does not resurrect the old quote.
@@ -640,7 +718,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
 
     fireEvent.mouseDown(scroller, { button: 2 });
     fireEvent.contextMenu(scroller, { clientX: 25, clientY: 25 });
-    expect(screen.queryByRole("menuitem", { name: "Copy selected text" })).toBeNull();
+    expect(
+      screen.queryByRole("menuitem", { name: "Copy selected text" }),
+    ).toBeNull();
   });
 
   it("does not promote synthetic link selection into user Copy selected text on a second right-click", async () => {
@@ -652,8 +732,12 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     const link = screen.getByText("click target").closest("a")!;
     fireEvent.mouseDown(link, { button: 2 });
     fireEvent.contextMenu(link, { clientX: 50, clientY: 50 });
-    expect(screen.queryByRole("menuitem", { name: "Copy selected text" })).toBeNull();
-    expect(screen.getByRole("menuitem", { name: "Copy link address" })).toBeTruthy();
+    expect(
+      screen.queryByRole("menuitem", { name: "Copy selected text" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("menuitem", { name: "Copy link address" }),
+    ).toBeTruthy();
 
     // Suppose WebKit left the synthetic link range inside window.getSelection().
     // Right-clicking another link without closing first must clear the synthetic
@@ -662,7 +746,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
     const selfLink = screen.getByText("self link").closest("a")!;
     fireEvent.mouseDown(selfLink, { button: 2 });
     fireEvent.contextMenu(selfLink, { clientX: 60, clientY: 60 });
-    expect(screen.queryByRole("menuitem", { name: "Copy selected text" })).toBeNull();
+    expect(
+      screen.queryByRole("menuitem", { name: "Copy selected text" }),
+    ).toBeNull();
     expect(selfLink.getAttribute("data-ctx-active")).toBe("1");
     expect(link.getAttribute("data-ctx-active")).toBeNull();
   });
@@ -707,7 +793,9 @@ describe("Reader context menu deduplication, labels, and t.co safeguard", () => 
 
     expect(orphans).toEqual([]);
     const marks1 = Array.from(root.querySelectorAll('mark[data-hl="1"]'));
-    expect(marks1.map((m) => m.textContent).join("")).toBe("https://example.com/deep");
+    expect(marks1.map((m) => m.textContent).join("")).toBe(
+      "https://example.com/deep",
+    );
     const marks2 = Array.from(root.querySelectorAll('mark[data-hl="2"]'));
     expect(marks2.map((m) => m.textContent).join("")).toBe(
       "and https://example.com/second for",

@@ -1,14 +1,14 @@
-import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { reportError } from "../toast";
-import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useBackdropClose } from "../hooks/useBackdropClose";
-import { useUi } from "../store";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isComposingKey } from "../lib/ime";
-import Icon from "./Icon";
+import { useUi } from "../store";
+import { reportError } from "../toast";
 import type { TopicHealthReport } from "../types";
+import Icon from "./Icon";
 
 interface Props {
   topicId: number;
@@ -21,7 +21,11 @@ type TagAction = "promote_seed" | "remove_seed" | "mute" | "unmute";
 /** "Topic health check": the top contributing tags of one swimlane, with
  *  one-click seed promotion / noise muting. Every action is a zero-LLM
  *  local rematch. */
-export default function TopicHealthDialog({ topicId, topicName, onClose }: Props) {
+export default function TopicHealthDialog({
+  topicId,
+  topicName,
+  onClose,
+}: Props) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const pushTopicModal = useUi((s) => s.pushTopicModal);
@@ -48,7 +52,10 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
   // The health report doesn't carry the topic's own definition; subscribe to
   // the (shared, cached) topic list so the slider follows the saved threshold
   // and never commits a default before the row has loaded.
-  const topicsQuery = useQuery({ queryKey: ["topics"], queryFn: api.listTopics });
+  const topicsQuery = useQuery({
+    queryKey: ["topics"],
+    queryFn: api.listTopics,
+  });
   const topic = topicsQuery.data?.find((x) => x.id === topicId);
   const savedThreshold = topic?.threshold ?? null;
 
@@ -56,7 +63,8 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
   // A tag rule changing seed/muted tags must land (and the topic row refresh)
   // before a threshold write reuses those lists — and vice versa: the threshold
   // write sends the whole definition, so it must not race a tag rule either.
-  const thresholdReady = savedThreshold != null && busyTag == null && !savingThreshold;
+  const thresholdReady =
+    savedThreshold != null && busyTag == null && !savingThreshold;
 
   // Escape closes the dialog wherever focus sits inside it; an IME candidate
   // cancel (isComposingKey) must not.
@@ -85,7 +93,11 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
     if (busyTag || savingThreshold) return;
     setBusyTag(tag);
     try {
-      const updated: TopicHealthReport = await api.topicToggleTagRule(topicId, tag, action);
+      const updated: TopicHealthReport = await api.topicToggleTagRule(
+        topicId,
+        tag,
+        action,
+      );
       qc.setQueryData(["topic-health", topicId], updated);
       setLastFeedback(
         action === "mute"
@@ -147,6 +159,7 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
 
   return (
     <div className="settings-backdrop" {...backdropProps}>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="settings-window topic-health-window"
         role="dialog"
@@ -171,167 +184,200 @@ export default function TopicHealthDialog({ topicId, topicName, onClose }: Props
             <Icon name="x" size={15} />
           </button>
           <div className="settings-scroll topic-health-body">
-          <p className="topic-health-subtitle">{t("topics.healthSubtitle")}</p>
+            <p className="topic-health-subtitle">
+              {t("topics.healthSubtitle")}
+            </p>
 
-          {report.isLoading && <div className="topic-preview-muted">{t("common.loading")}</div>}
+            {report.isLoading && (
+              <div className="topic-preview-muted">{t("common.loading")}</div>
+            )}
 
-          {!report.isLoading && report.isError && (
-            <div className="empty-state topic-health-empty">
-              <p>{t("articleList.loadError")}</p>
-              <button
-                type="button"
-                className="empty-retry"
-                onClick={() => void report.refetch()}
-                disabled={report.isFetching}
-              >
-                {t("common.retry")}
-              </button>
-            </div>
-          )}
-
-          {data && !report.isError && (
-            <>
-              <div className="topic-health-stats">
-                <div>
-                  <strong>{data.totalMatches}</strong>
-                  <span>{t("topics.previewCount", { count: data.totalMatches, tag: data.tagMatches, vector: data.vectorOnlyMatches })}</span>
-                </div>
-                <div>
-                  <strong>{data.milestoneCount}</strong>
-                  <span>{t("topics.milestoneBadge")}</span>
-                </div>
+            {!report.isLoading && report.isError && (
+              <div className="empty-state topic-health-empty">
+                <p>{t("articleList.loadError")}</p>
+                <button
+                  type="button"
+                  className="empty-retry"
+                  onClick={() => void report.refetch()}
+                  disabled={report.isFetching}
+                >
+                  {t("common.retry")}
+                </button>
               </div>
+            )}
 
-              <ul className="topic-health-tags">
-                {data.topTags.map((tag) => {
-                  const isMuted = data.mutedTags.includes(tag.tagNorm);
-                  const isSeed = tag.role === "seed";
-                  return (
-                    <li key={tag.tagNorm} className={`topic-health-tag role-${tag.role}`}>
-                      <div className="topic-health-tag-head">
-                        <span className="topic-health-tag-name">#{tag.tagDisplay}</span>
-                        <span className="topic-health-tag-count">{tag.hitCount}</span>
-                      </div>
-                      {isSeed && tag.broad && !isMuted && (
-                        <p className="topic-health-tag-hint">{t("topics.broadSeedHint")}</p>
-                      )}
-                      <div className="topic-health-bar">
-                        <span
-                          className={`topic-health-bar-fill ${tag.role}`}
-                          style={{ width: `${pct(tag.hitCount)}%` }}
-                        />
-                      </div>
-                      <div className="topic-health-tag-actions">
-                        <span className="topic-health-role">
-                          {isMuted
-                            ? "✕"
-                            : isSeed
-                              ? t("topics.roleSeed")
-                              : tag.role === "suspect_noise"
-                                ? t("topics.roleNoise")
-                                : t("topics.roleOrganic")}
-                        </span>
-                        {isMuted ? (
-                          <button
-                            type="button"
-                            disabled={busyTag === tag.tagNorm}
-                            onClick={() => applyTag(tag.tagNorm, "unmute")}
-                          >
-                            {t("topics.unmuteTag")}
-                          </button>
-                        ) : (
-                          <>
-                            {isSeed ? (
-                              <button
-                                type="button"
-                                disabled={busyTag === tag.tagNorm}
-                                onClick={() => applyTag(tag.tagNorm, "remove_seed")}
-                              >
-                                {t("topics.removeSeed")}
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={busyTag === tag.tagNorm}
-                                onClick={() => applyTag(tag.tagNorm, "promote_seed")}
-                              >
-                                {t("topics.promoteSeed")}
-                              </button>
-                            )}
+            {data && !report.isError && (
+              <>
+                <div className="topic-health-stats">
+                  <div>
+                    <strong>{data.totalMatches}</strong>
+                    <span>
+                      {t("topics.previewCount", {
+                        count: data.totalMatches,
+                        tag: data.tagMatches,
+                        vector: data.vectorOnlyMatches,
+                      })}
+                    </span>
+                  </div>
+                  <div>
+                    <strong>{data.milestoneCount}</strong>
+                    <span>{t("topics.milestoneBadge")}</span>
+                  </div>
+                </div>
+
+                <ul className="topic-health-tags">
+                  {data.topTags.map((tag) => {
+                    const isMuted = data.mutedTags.includes(tag.tagNorm);
+                    const isSeed = tag.role === "seed";
+                    return (
+                      <li
+                        key={tag.tagNorm}
+                        className={`topic-health-tag role-${tag.role}`}
+                      >
+                        <div className="topic-health-tag-head">
+                          <span className="topic-health-tag-name">
+                            #{tag.tagDisplay}
+                          </span>
+                          <span className="topic-health-tag-count">
+                            {tag.hitCount}
+                          </span>
+                        </div>
+                        {isSeed && tag.broad && !isMuted && (
+                          <p className="topic-health-tag-hint">
+                            {t("topics.broadSeedHint")}
+                          </p>
+                        )}
+                        <div className="topic-health-bar">
+                          <span
+                            className={`topic-health-bar-fill ${tag.role}`}
+                            style={{ width: `${pct(tag.hitCount)}%` }}
+                          />
+                        </div>
+                        <div className="topic-health-tag-actions">
+                          <span className="topic-health-role">
+                            {isMuted
+                              ? "✕"
+                              : isSeed
+                                ? t("topics.roleSeed")
+                                : tag.role === "suspect_noise"
+                                  ? t("topics.roleNoise")
+                                  : t("topics.roleOrganic")}
+                          </span>
+                          {isMuted ? (
                             <button
                               type="button"
                               disabled={busyTag === tag.tagNorm}
-                              onClick={() => applyTag(tag.tagNorm, "mute")}
+                              onClick={() => applyTag(tag.tagNorm, "unmute")}
                             >
-                              {t("topics.muteTag")}
+                              {t("topics.unmuteTag")}
                             </button>
-                          </>
-                        )}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
+                          ) : (
+                            <>
+                              {isSeed ? (
+                                <button
+                                  type="button"
+                                  disabled={busyTag === tag.tagNorm}
+                                  onClick={() =>
+                                    applyTag(tag.tagNorm, "remove_seed")
+                                  }
+                                >
+                                  {t("topics.removeSeed")}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={busyTag === tag.tagNorm}
+                                  onClick={() =>
+                                    applyTag(tag.tagNorm, "promote_seed")
+                                  }
+                                >
+                                  {t("topics.promoteSeed")}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={busyTag === tag.tagNorm}
+                                onClick={() => applyTag(tag.tagNorm, "mute")}
+                              >
+                                {t("topics.muteTag")}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
 
-              {data.mutedTags.length > 0 && (
-                <div className="topic-muted-section">
-                  <span>{t("topics.mutedSection")}</span>
-                  {data.mutedTags.map((tag) => (
+                {data.mutedTags.length > 0 && (
+                  <div className="topic-muted-section">
+                    <span>{t("topics.mutedSection")}</span>
+                    {data.mutedTags.map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        className="topic-muted-chip"
+                        onClick={() => applyTag(tag, "unmute")}
+                      >
+                        #{tag} ×
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <label className="integ-field">
+                  <span>{t("topics.sensitivityLabel")}</span>
+                  <input
+                    type="range"
+                    min={0.84}
+                    max={0.9}
+                    step={0.02}
+                    value={threshold ?? 0.86}
+                    disabled={!thresholdReady}
+                    onChange={(e) => setThresholdDraft(Number(e.target.value))}
+                    onMouseUp={(e) =>
+                      commitThreshold(
+                        Number((e.target as HTMLInputElement).value),
+                      )
+                    }
+                    onKeyUp={(e) =>
+                      commitThreshold(
+                        Number((e.target as HTMLInputElement).value),
+                      )
+                    }
+                  />
+                </label>
+
+                {!data.hasVectorEngine && (
+                  <div className="topic-preview-muted">
+                    {t("topics.noVectorFallbackHint")}{" "}
                     <button
-                      key={tag}
                       type="button"
-                      className="topic-muted-chip"
-                      onClick={() => applyTag(tag, "unmute")}
+                      className="link-btn"
+                      onClick={() => {
+                        // Settings may only open once this dialog has closed: two
+                        // stacked focus traps and Escape listeners fight.
+                        onClose();
+                        window.dispatchEvent(
+                          new CustomEvent("papr:open-settings", {
+                            detail: "search",
+                          }),
+                        );
+                      }}
                     >
-                      #{tag} ×
+                      {t("topics.enableVectorCta")}
                     </button>
-                  ))}
-                </div>
-              )}
+                  </div>
+                )}
+              </>
+            )}
 
-              <label className="integ-field">
-                <span>{t("topics.sensitivityLabel")}</span>
-                <input
-                  type="range"
-                  min={0.84}
-                  max={0.9}
-                  step={0.02}
-                  value={threshold ?? 0.86}
-                  disabled={!thresholdReady}
-                  onChange={(e) => setThresholdDraft(Number(e.target.value))}
-                  onMouseUp={(e) => commitThreshold(Number((e.target as HTMLInputElement).value))}
-                  onKeyUp={(e) => commitThreshold(Number((e.target as HTMLInputElement).value))}
-                />
-              </label>
-
-              {!data.hasVectorEngine && (
-                <div className="topic-preview-muted">
-                  {t("topics.noVectorFallbackHint")}{" "}
-                  <button
-                    type="button"
-                    className="link-btn"
-                    onClick={() => {
-                      // Settings may only open once this dialog has closed: two
-                      // stacked focus traps and Escape listeners fight.
-                      onClose();
-                      window.dispatchEvent(
-                        new CustomEvent("papr:open-settings", { detail: "search" }),
-                      );
-                    }}
-                  >
-                    {t("topics.enableVectorCta")}
-                  </button>
-                </div>
-              )}
-            </>
-          )}
-
-          {lastFeedback && (
-            <div className="topic-feedback" role="status">
-              {lastFeedback}
-            </div>
-          )}
-        </div>
+            {lastFeedback && (
+              <div className="topic-feedback" role="status">
+                {lastFeedback}
+              </div>
+            )}
+          </div>
           <div className="topic-dialog-actions">
             <button type="button" className="s-btn" onClick={onClose}>
               {t("common.close")}

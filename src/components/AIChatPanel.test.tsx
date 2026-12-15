@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import AIChatPanel from "./AIChatPanel";
-import { useUi } from "../store";
 import i18n from "../i18n";
+import { useUi } from "../store";
 import type { AiContextRef } from "../types";
+import AIChatPanel from "./AIChatPanel";
 
 const h = vi.hoisted(() => {
   if (
@@ -88,7 +94,9 @@ vi.mock("../toast", () => ({
   reportError: (...args: unknown[]) => h.reportError(...args),
 }));
 
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => {}) }));
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => {}),
+}));
 
 const renderPanel = (open = true) => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -151,10 +159,15 @@ describe("AIChatPanel (Global)", () => {
     );
     const { container } = renderPanel();
     await waitFor(() => expect(h.getArticle).toHaveBeenCalledWith(7));
-    const [, , contexts, history, question] = await ask("这篇文章讲了什么？", container);
+    const [, , contexts, history, question] = await ask(
+      "这篇文章讲了什么？",
+      container,
+    );
     expect(history).toEqual([]);
     expect(question).toBe("这篇文章讲了什么？");
-    expect(contexts).toEqual([{ kind: "article", articleId: 7, title: "An Article" }]);
+    expect(contexts).toEqual([
+      { kind: "article", articleId: 7, title: "An Article" },
+    ]);
     await waitFor(() => expect(container.textContent).toContain("Hello there"));
     expect(container.textContent).toContain("3 articles");
   });
@@ -176,7 +189,9 @@ describe("AIChatPanel (Global)", () => {
     );
     const { container } = renderPanel();
     await ask("第一问", container);
-    await waitFor(() => expect(container.textContent).toContain("first answer"));
+    await waitFor(() =>
+      expect(container.textContent).toContain("first answer"),
+    );
 
     h.aiGlobalChat.mockImplementation(
       (
@@ -193,7 +208,9 @@ describe("AIChatPanel (Global)", () => {
     );
     await ask("第二问", container);
     await waitFor(() => expect(container.textContent).toContain("第二问"));
-    const retry = container.querySelector(".ai-chat-failed .empty-retry") as HTMLButtonElement;
+    const retry = container.querySelector(
+      ".ai-chat-failed .empty-retry",
+    ) as HTMLButtonElement;
     expect(retry).not.toBeNull();
 
     h.aiGlobalChat.mockImplementation(

@@ -1,5 +1,5 @@
-import { useEffect } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useUi } from "../store";
 import type { BudgetStatus } from "../types";
@@ -46,7 +46,9 @@ export default function BudgetGuardBanner() {
   // App owns the settings dialog; a window event keeps this component from
   // reaching into its local state.
   const openSettings = () =>
-    window.dispatchEvent(new CustomEvent("papr:open-settings", { detail: "ai" }));
+    window.dispatchEvent(
+      new CustomEvent("papr:open-settings", { detail: "ai" }),
+    );
 
   const limit = `$${banner.limitUsd.toFixed(2)}`;
   const used = `$${banner.usedUsd.toFixed(2)}`;
@@ -56,7 +58,11 @@ export default function BudgetGuardBanner() {
       <div className="budget-banner is-warn" role="status">
         <span className="budget-banner-text">
           <Icon name="alert" size={14} />
-          {t("budget.banner.warning", { used, limit, pct: Math.round(banner.pct) })}
+          {t("budget.banner.warning", {
+            used,
+            limit,
+            pct: Math.round(banner.pct),
+          })}
         </span>
         <div className="budget-banner-actions">
           <button className="s-btn" type="button" onClick={openSettings}>

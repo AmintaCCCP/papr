@@ -149,7 +149,13 @@ export const PLACEHOLDERS: { token: string; descKey: string }[] = [
 ];
 
 /** The HTTP methods a webhook may declare (mirrors the Rust allowlist). */
-export const WEBHOOK_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE"] as const;
+export const WEBHOOK_METHODS = [
+  "GET",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+] as const;
 
 /** Scheme families the OS handler must never open (mirrors the Rust
  *  blocklist in integrations.rs). */
@@ -191,21 +197,72 @@ export const MAX_ICON_BYTES = 150_000;
 /** Longest icon string we persist. Base64 inflates a raw file by ~4/3, plus
  *  the `data:image/...;base64,` prefix, so the encoded cap must exceed the raw
  *  cap or a file that passes the size check would be dropped on reload. */
-export const MAX_ICON_LENGTH = Math.ceil(MAX_ICON_BYTES * 4 / 3) + 256;
+export const MAX_ICON_LENGTH = Math.ceil((MAX_ICON_BYTES * 4) / 3) + 256;
 
 /** Runtime list of valid icon names. `Icon.tsx` exports only the type, so the
  *  union is mirrored here to validate persisted values. */
 const ICON_NAMES: ReadonlySet<string> = new Set<IconName>([
-  "inbox", "circle", "unread", "star", "star-fill", "bookmark",
-  "bookmark-fill", "clock", "tag", "folder", "rss", "search",
-  "plus", "check", "check-all", "sort", "sparkle", "sparkle-fill",
-  "open", "share", "send", "more", "refresh", "settings", "chevron-down",
-  "chevron-right", "globe", "focus", "arrow-down", "arrow-up", "arrow-left",
-  "eye", "eye-off", "trash", "mute", "pin", "x", "command",
-  "copy", "list", "grid", "text", "alert", "papr", "layers",
-  "play", "pause", "skip-back", "skip-fwd", "headphones",
-  "box", "book", "book-open", "doc", "info", "flask", "gem",
-  "link", "terminal", "chat", "send-fill",
+  "inbox",
+  "circle",
+  "unread",
+  "star",
+  "star-fill",
+  "bookmark",
+  "bookmark-fill",
+  "clock",
+  "tag",
+  "folder",
+  "rss",
+  "search",
+  "plus",
+  "check",
+  "check-all",
+  "sort",
+  "sparkle",
+  "sparkle-fill",
+  "open",
+  "share",
+  "send",
+  "more",
+  "refresh",
+  "settings",
+  "chevron-down",
+  "chevron-right",
+  "globe",
+  "focus",
+  "arrow-down",
+  "arrow-up",
+  "arrow-left",
+  "eye",
+  "eye-off",
+  "trash",
+  "mute",
+  "pin",
+  "x",
+  "command",
+  "copy",
+  "list",
+  "grid",
+  "text",
+  "alert",
+  "papr",
+  "layers",
+  "play",
+  "pause",
+  "skip-back",
+  "skip-fwd",
+  "headphones",
+  "box",
+  "book",
+  "book-open",
+  "doc",
+  "info",
+  "flask",
+  "gem",
+  "link",
+  "terminal",
+  "chat",
+  "send-fill",
 ]);
 
 /** A persisted icon string, or undefined when absent / malformed / oversized.
@@ -279,11 +336,15 @@ function parseCustoms(raw: unknown): CustomIntegration[] {
     if (!id) continue;
     const headers: Record<string, string> = {};
     if (typeof o.headers === "object" && o.headers !== null) {
-      for (const [k, v] of Object.entries(o.headers as Record<string, unknown>)) {
+      for (const [k, v] of Object.entries(
+        o.headers as Record<string, unknown>,
+      )) {
         const key = k.trim();
         // Header values coerce from JSON scalars; anything else drops.
         const str =
-          typeof v === "string" || typeof v === "number" || typeof v === "boolean"
+          typeof v === "string" ||
+          typeof v === "number" ||
+          typeof v === "boolean"
             ? String(v)
             : undefined;
         if (key && str !== undefined) headers[key] = str;
@@ -340,7 +401,10 @@ export function parseIntegrations(raw: string | null): IntegrationSettings {
 
 /** The credentials/URLs a built-in kind requires before it can run. Missing
  *  fields come back as undefined — `builtinReady` only checks presence. */
-function builtinRequired(key: BuiltinKey, cfg: BuiltinConfig): (string | undefined)[] {
+function builtinRequired(
+  key: BuiltinKey,
+  cfg: BuiltinConfig,
+): (string | undefined)[] {
   switch (key) {
     case "cubox":
       return [cfg.apiUrl];
@@ -392,7 +456,9 @@ export interface ActiveIntegration {
 
 /** Every enabled, fully-configured integration, built-ins first (in display
  *  order) then customs (in list order) — the toolbar renders this verbatim. */
-export function activeIntegrations(settings: IntegrationSettings): ActiveIntegration[] {
+export function activeIntegrations(
+  settings: IntegrationSettings,
+): ActiveIntegration[] {
   const out: ActiveIntegration[] = [];
   for (const key of BUILTIN_KEYS) {
     const cfg = settings.builtins[key];
@@ -413,7 +479,12 @@ export function activeIntegrations(settings: IntegrationSettings): ActiveIntegra
     if (!customReady(c)) continue;
     const config: Record<string, unknown> =
       c.kind === "webhook"
-        ? { method: c.method, url: c.url, headers: c.headers ?? {}, body: c.body }
+        ? {
+            method: c.method,
+            url: c.url,
+            headers: c.headers ?? {},
+            body: c.body,
+          }
         : { scheme: c.scheme };
     out.push({
       id: c.id,

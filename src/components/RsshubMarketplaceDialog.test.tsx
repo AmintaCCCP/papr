@@ -2,10 +2,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import RsshubMarketplaceDialog from "./RsshubMarketplaceDialog";
 import i18n from "../i18n";
-import type { RsshubCatalog, RsshubRouteRow } from "../types";
 import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
+import type { RsshubCatalog, RsshubRouteRow } from "../types";
+import RsshubMarketplaceDialog from "./RsshubMarketplaceDialog";
 
 vi.hoisted(() => {
   if (
@@ -77,7 +77,10 @@ const INSTALLED_ROWS: RsshubRouteRow[] = [
 const h = vi.hoisted(() => ({
   rsshubMarketplaceCatalog: vi.fn(async () => SAMPLE_CATALOG),
   rsshubRoutesInstalled: vi.fn(async () => INSTALLED_ROWS),
-  engineStatus: vi.fn(async () => ({ installed: true, info: { flavor: "standard" } })),
+  engineStatus: vi.fn(async () => ({
+    installed: true,
+    info: { flavor: "standard" },
+  })),
   listFeeds: vi.fn(async () => []),
 }));
 
@@ -175,9 +178,15 @@ describe("RsshubMarketplaceDialog", () => {
     });
 
     const group = container.querySelector(".rsshub-group-header")!;
-    expect(group.querySelector(".rsshub-group-name")?.textContent).toBe("哔哩哔哩");
-    expect(group.querySelector(".rsshub-group-domain")?.textContent).toBe("bilibili.com");
-    expect(group.querySelector(".rsshub-group-count")?.textContent).toBe("2 routes");
+    expect(group.querySelector(".rsshub-group-name")?.textContent).toBe(
+      "哔哩哔哩",
+    );
+    expect(group.querySelector(".rsshub-group-domain")?.textContent).toBe(
+      "bilibili.com",
+    );
+    expect(group.querySelector(".rsshub-group-count")?.textContent).toBe(
+      "2 routes",
+    );
 
     const rows = container.querySelectorAll(".rsshub-row");
     expect(rows.length).toBe(2);
@@ -186,7 +195,9 @@ describe("RsshubMarketplaceDialog", () => {
     fireEvent.click(rows[0]);
     const detail = container.querySelector(".rsshub-detail")!;
     expect(detail.querySelector(".rsshub-ns")?.textContent).toBe("哔哩哔哩");
-    expect(detail.querySelector(".rsshub-detail-domain")?.textContent).toBe("bilibili.com");
+    expect(detail.querySelector(".rsshub-detail-domain")?.textContent).toBe(
+      "bilibili.com",
+    );
   });
 
   it("resolves human-readable site name and route name in the Installed tab", async () => {
@@ -197,8 +208,12 @@ describe("RsshubMarketplaceDialog", () => {
     await waitFor(() => {
       const row = container.querySelector(".rsshub-installed .rsshub-row");
       expect(row).toBeTruthy();
-      expect(row!.querySelector(".rsshub-row-title")?.textContent).toBe("UP 主投稿");
-      expect(row!.querySelector(".rsshub-row-path")?.textContent).toContain("/bilibili/user/video/:id");
+      expect(row!.querySelector(".rsshub-row-title")?.textContent).toBe(
+        "UP 主投稿",
+      );
+      expect(row!.querySelector(".rsshub-row-path")?.textContent).toContain(
+        "/bilibili/user/video/:id",
+      );
       expect(row!.querySelector(".rsshub-ns")?.textContent).toBe("哔哩哔哩");
     });
   });

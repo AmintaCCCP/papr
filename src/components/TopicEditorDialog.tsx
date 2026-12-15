@@ -1,22 +1,28 @@
 import {
+  type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { useUi } from "../store";
-import { reportError } from "../toast";
-import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { TAG_PALETTE } from "../lib/tagColors";
+import { useUi } from "../store";
+import { reportError } from "../toast";
+import type {
+  TagSuggestion,
+  Topic,
+  TopicColor,
+  TopicInput,
+  TopicPreviewResult,
+} from "../types";
 import Icon from "./Icon";
-import type { TagSuggestion, Topic, TopicColor, TopicInput, TopicPreviewResult } from "../types";
 
 interface Props {
   topic?: Topic | null;
@@ -183,6 +189,7 @@ export default function TopicEditorDialog({
   // answers are dropped by sequence number. Only fields that change the match
   // set (name / description / tags / threshold) trigger it — recolouring or
   // pinning the lane must not re-rank anything.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const trimmed = name.trim();
     if (!trimmed) {
@@ -217,6 +224,7 @@ export default function TopicEditorDialog({
   }, [tagSearch]);
 
   const suggestSeq = useRef(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const seq = ++suggestSeq.current;
     setSuggestLoading(true);
@@ -241,10 +249,12 @@ export default function TopicEditorDialog({
       });
   }, [tagQuery, seedTags, suggestRetry]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => setActiveTagIndex(0), [tagQuery]);
   // Keyboard navigation moves the active option without moving focus (focus
   // stays in the input). Keep the active row in the list's scroll viewport so
   // the tag Enter would toggle is the one the user can see.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const option = document.getElementById(
       `topic-tag-option-${tagRows[activeTagIndex]?.tagNorm ?? ""}`,
@@ -296,7 +306,9 @@ export default function TopicEditorDialog({
   const listCurrent = trimmedSearch === tagQuery && tagQuery === suggestionsFor;
   const tagRows = suggestions ?? [];
   const activeTag =
-    tagRows.length > 0 ? tagRows[Math.min(activeTagIndex, tagRows.length - 1)] : null;
+    tagRows.length > 0
+      ? tagRows[Math.min(activeTagIndex, tagRows.length - 1)]
+      : null;
   const draftNorm = trimmedSearch.replace(/^#+/, "").trim().toLowerCase();
   const maxSeedReached = seedTags.length >= MAX_SEED_TAGS;
   const showCustomAdd =
@@ -309,7 +321,9 @@ export default function TopicEditorDialog({
     if (e.nativeEvent.isComposing) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      setActiveTagIndex((i) => Math.min(i + 1, Math.max(tagRows.length - 1, 0)));
+      setActiveTagIndex((i) =>
+        Math.min(i + 1, Math.max(tagRows.length - 1, 0)),
+      );
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       setActiveTagIndex((i) => Math.max(i - 1, 0));
@@ -355,6 +369,7 @@ export default function TopicEditorDialog({
 
   return (
     <div className="settings-backdrop" {...backdropProps}>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="settings-window topic-dialog"
         role="dialog"
@@ -441,7 +456,9 @@ export default function TopicEditorDialog({
                     aria-controls="topic-tag-listbox"
                     aria-autocomplete="list"
                     aria-activedescendant={
-                      activeTag ? `topic-tag-option-${activeTag.tagNorm}` : undefined
+                      activeTag
+                        ? `topic-tag-option-${activeTag.tagNorm}`
+                        : undefined
                     }
                     onChange={(e) => setTagSearch(e.target.value)}
                     onKeyDown={onTagSearchKeyDown}
@@ -469,17 +486,25 @@ export default function TopicEditorDialog({
                   aria-multiselectable="true"
                   aria-busy={suggestLoading}
                   aria-label={
-                    suggestLoading ? t("topics.seedTagsLoading") : t("topics.seedTagsLabel")
+                    suggestLoading
+                      ? t("topics.seedTagsLoading")
+                      : t("topics.seedTagsLabel")
                   }
                 >
                   {suggestLoading &&
                     suggestions === null &&
                     [0, 1, 2, 3].map((i) => (
-                      <div key={i} className="sk-line" style={{ width: `${88 - i * 12}%` }} />
+                      <div
+                        key={i}
+                        className="sk-line"
+                        style={{ width: `${88 - i * 12}%` }}
+                      />
                     ))}
                   {suggestions !== null && tagRows.length === 0 && (
                     <p className="topic-tag-empty">
-                      {trimmedSearch ? t("topics.seedTagsNoMatch") : t("topics.seedTagsEmptyDb")}
+                      {trimmedSearch
+                        ? t("topics.seedTagsNoMatch")
+                        : t("topics.seedTagsEmptyDb")}
                     </p>
                   )}
                   {tagRows.map((row) => {
@@ -501,14 +526,19 @@ export default function TopicEditorDialog({
                           // search is still running, a click (or Enter, via the
                           // keyboard handler's own guard) must not pick a tag
                           // the user is no longer looking for.
-                          if (!disabled && listCurrent) toggleSeedTag(row.tagNorm);
+                          if (!disabled && listCurrent)
+                            toggleSeedTag(row.tagNorm);
                         }}
                       >
-                        <span className="topic-tag-label">#{row.tagDisplay}</span>
+                        <span className="topic-tag-label">
+                          #{row.tagDisplay}
+                        </span>
                         <span className="topic-tag-meta">
                           {row.articleCount}
                           {t("topics.seedTagsCountUnit")}
-                          {row.lastUsedAt ? ` · ${row.lastUsedAt.slice(0, 10)}` : ""}
+                          {row.lastUsedAt
+                            ? ` · ${row.lastUsedAt.slice(0, 10)}`
+                            : ""}
                         </span>
                       </button>
                     );
@@ -525,7 +555,9 @@ export default function TopicEditorDialog({
                     + {t("topics.seedTagsAddCustom", { tag: draftNorm })}
                   </button>
                 )}
-                {maxSeedReached && <p className="integ-hint">{t("topics.seedTagsMaxHint")}</p>}
+                {maxSeedReached && (
+                  <p className="integ-hint">{t("topics.seedTagsMaxHint")}</p>
+                )}
                 {suggestError && (
                   <div className="topic-error" role="alert">
                     {t("articleList.loadError")}{" "}
@@ -556,16 +588,21 @@ export default function TopicEditorDialog({
 
             <div className="integ-field">
               <span>{t("topics.sensitivityLabel")}</span>
+              {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
               <div className="s-seg" role="group">
                 {SENSITIVITY.map((s) => (
                   <button
                     key={s.key}
                     type="button"
-                    className={Math.abs(threshold - s.value) < 0.001 ? "on" : ""}
+                    className={
+                      Math.abs(threshold - s.value) < 0.001 ? "on" : ""
+                    }
                     aria-pressed={Math.abs(threshold - s.value) < 0.001}
                     onClick={() => setThreshold(s.value)}
                   >
-                    {t(`topics.sensitivity${s.key[0].toUpperCase()}${s.key.slice(1)}`)}
+                    {t(
+                      `topics.sensitivity${s.key[0].toUpperCase()}${s.key.slice(1)}`,
+                    )}
                   </button>
                 ))}
               </div>
@@ -586,7 +623,11 @@ export default function TopicEditorDialog({
             {/* Fixed-height slot: the previous result stays on screen while the
                 next one computes (stale-while-fetching), so the dialog neither
                 resizes nor blanks out mid-typing. */}
-            <div className="topic-preview" aria-live="polite" aria-busy={previewLoading}>
+            <div
+              className="topic-preview"
+              aria-live="polite"
+              aria-busy={previewLoading}
+            >
               <div className="topic-preview-head">
                 <span>
                   {preview && preview.totalMatches > 0
@@ -597,19 +638,26 @@ export default function TopicEditorDialog({
                       })
                     : t("topics.previewHint")}
                 </span>
-                {previewLoading && <span className="topic-preview-status">{t("common.loading")}</span>}
+                {previewLoading && (
+                  <span className="topic-preview-status">
+                    {t("common.loading")}
+                  </span>
+                )}
               </div>
               {preview && preview.totalMatches > 0 && (
                 <ul>
                   {preview.sampleTitles.map(([id, sampleTitle, feed]) => (
                     <li key={id}>
-                      <span className="topic-preview-feed">{feed}</span> {sampleTitle}
+                      <span className="topic-preview-feed">{feed}</span>{" "}
+                      {sampleTitle}
                     </li>
                   ))}
                 </ul>
               )}
               {!previewLoading && preview && preview.totalMatches === 0 && (
-                <span className="topic-preview-muted">{t("topics.previewEmpty")}</span>
+                <span className="topic-preview-muted">
+                  {t("topics.previewEmpty")}
+                </span>
               )}
               {!previewLoading && preview && !preview.hasVectorEngine && (
                 <div className="topic-preview-muted">
@@ -622,7 +670,9 @@ export default function TopicEditorDialog({
                       // two must never hold a focus trap at once.
                       onClose();
                       window.dispatchEvent(
-                        new CustomEvent("papr:open-settings", { detail: "search" }),
+                        new CustomEvent("papr:open-settings", {
+                          detail: "search",
+                        }),
                       );
                     }}
                   >
@@ -631,14 +681,23 @@ export default function TopicEditorDialog({
                 </div>
               )}
             </div>
-            {error && <div className="topic-error" role="alert">{error}</div>}
+            {error && (
+              <div className="topic-error" role="alert">
+                {error}
+              </div>
+            )}
           </div>
 
           <div className="topic-dialog-actions">
             <button type="button" className="s-btn" onClick={onClose}>
               {t("common.cancel")}
             </button>
-            <button type="button" className="s-btn primary" disabled={saving} onClick={save}>
+            <button
+              type="button"
+              className="s-btn primary"
+              disabled={saving}
+              onClick={save}
+            >
               {topic ? t("topics.saveUpdate") : t("topics.saveCreate")}
             </button>
           </div>

@@ -3,9 +3,9 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
-import { useBackdropClose } from "../hooks/useBackdropClose";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import type { Feed } from "../types";
@@ -143,6 +143,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
 
   return (
     <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="modal"
         ref={dialogRef}
@@ -230,10 +231,11 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
         {error != null && <div className="modal-error">{errorText(error)}</div>}
 
         <div className="modal-actions">
-          <button className="s-btn" onClick={onClose}>
+          <button type="button" className="s-btn" onClick={onClose}>
             {t("common.cancel")}
           </button>
           <button
+            type="button"
             className="s-btn primary"
             onClick={save}
             disabled={saving || !canSave}

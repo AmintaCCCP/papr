@@ -56,7 +56,9 @@ const pruneJobs = (
     return s === "done" || s === "error";
   });
   if (evictable.length === 0) return jobs;
-  const drop = new Set(evictable.slice(0, Math.min(overflow, evictable.length)));
+  const drop = new Set(
+    evictable.slice(0, Math.min(overflow, evictable.length)),
+  );
   const next: Record<string, ListTranslationJob> = {};
   for (const k of keys) if (!drop.has(k)) next[k] = jobs[k];
   return next;
@@ -65,10 +67,14 @@ const pruneJobs = (
 export const useListTranslation = create<ListTranslationState>((set, get) => {
   const runNext = () => {
     const state = get();
-    const active = Object.values(state.jobs).filter((j) => j.status === "translating").length;
+    const active = Object.values(state.jobs).filter(
+      (j) => j.status === "translating",
+    ).length;
     if (active >= MAX_CONCURRENT) return;
 
-    const nextKey = Object.keys(state.jobs).find((key) => state.jobs[key].status === "queued");
+    const nextKey = Object.keys(state.jobs).find(
+      (key) => state.jobs[key].status === "queued",
+    );
     if (!nextKey) return;
 
     const next = state.jobs[nextKey];

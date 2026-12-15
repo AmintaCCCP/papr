@@ -64,7 +64,12 @@ export function decideAutoTranslate(
     !i.canTranslate ||
     i.alreadyMarked;
   if (blocked) {
-    return { proceed: false, start: false, lang: i.targetLang, engine: i.engine };
+    return {
+      proceed: false,
+      start: false,
+      lang: i.targetLang,
+      engine: i.engine,
+    };
   }
   return {
     proceed: true,

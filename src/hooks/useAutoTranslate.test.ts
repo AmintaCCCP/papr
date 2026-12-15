@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import { renderHook } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { useAutoTranslateOnOpen, type AutoTranslateHookInput } from "./useAutoTranslate";
+import {
+  type AutoTranslateHookInput,
+  useAutoTranslateOnOpen,
+} from "./useAutoTranslate";
 
 // The review scenario: the user saved ja/google while the UI runs in zh —
 // the loading fallbacks would start the job in the wrong language/engine.
@@ -100,7 +103,9 @@ describe("useAutoTranslateOnOpen", () => {
     const onSurface = vi.fn();
     const { rerender } = renderHook(
       (p: AutoTranslateHookInput) => useAutoTranslateOnOpen(p),
-      { initialProps: { ...base, extractionBlocking: true, onStart, onSurface } },
+      {
+        initialProps: { ...base, extractionBlocking: true, onStart, onSurface },
+      },
     );
     expect(onStart).not.toHaveBeenCalled();
     rerender({ ...base, extractionBlocking: false, onStart, onSurface });

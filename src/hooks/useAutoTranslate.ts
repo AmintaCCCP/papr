@@ -46,9 +46,11 @@ export function useAutoTranslateOnOpen(i: AutoTranslateHookInput): void {
   // Reset the marker with the view: the reader hides the translation panel on
   // article change, so the guard must not survive it. Declared before the
   // decision effect below so it wins the same commit on a switch.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     attemptedRef.current = null;
   }, [i.articleId]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const decision = decideAutoTranslate({
       requested: i.requested,

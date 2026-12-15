@@ -19,8 +19,8 @@
 // mirror as fallback (GitHub raw is unreachable from some networks).
 
 import { writeFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const SOURCES = [
   "https://raw.githubusercontent.com/RSSNext/rsshub-docs/main/src/public/routes.json",
@@ -53,7 +53,8 @@ async function fetchCatalog() {
 }
 
 /** Route features we keep — the badges/gating the marketplace UI shows. */
-function slimFeatures(raw) {  const f = raw?.features ?? {};
+function slimFeatures(raw) {
+  const f = raw?.features ?? {};
   // requireConfig is `false` or an array of { name, optional, description }.
   // Normalize `true` (never emitted by the docs build, but harmless) to false:
   // only a concrete list is actionable.
@@ -64,7 +65,9 @@ function slimFeatures(raw) {  const f = raw?.features ?? {};
       .map((c) => ({
         name: c.name,
         optional: c.optional === true,
-        ...(typeof c.description === "string" ? { description: c.description } : {}),
+        ...(typeof c.description === "string"
+          ? { description: c.description }
+          : {}),
       }));
   }
   return {
@@ -110,7 +113,9 @@ function slimRoute(rawPath, raw) {
   return {
     path: typeof raw.path === "string" ? raw.path : rawPath,
     name: typeof raw.name === "string" ? raw.name : "",
-    ...(typeof raw.example === "string" && raw.example ? { example: raw.example } : {}),
+    ...(typeof raw.example === "string" && raw.example
+      ? { example: raw.example }
+      : {}),
     ...(raw.parameters && typeof raw.parameters === "object"
       ? {
           parameters: Object.fromEntries(
@@ -120,7 +125,9 @@ function slimRoute(rawPath, raw) {
           ),
         }
       : {}),
-    ...(typeof raw.description === "string" ? { description: raw.description } : {}),
+    ...(typeof raw.description === "string"
+      ? { description: raw.description }
+      : {}),
     features: slimFeatures(raw),
   };
 }
@@ -142,8 +149,12 @@ function slim(raw) {
     namespaces[ns] = {
       name: typeof body.name === "string" ? body.name : ns,
       ...(typeof body.url === "string" && body.url ? { url: body.url } : {}),
-      ...(typeof body.description === "string" ? { description: body.description } : {}),
-      ...(Array.isArray(body.categories) ? { categories: body.categories } : {}),
+      ...(typeof body.description === "string"
+        ? { description: body.description }
+        : {}),
+      ...(Array.isArray(body.categories)
+        ? { categories: body.categories }
+        : {}),
       ...(typeof body.heat === "number" ? { heat: body.heat } : {}),
       routes,
     };
@@ -151,7 +162,11 @@ function slim(raw) {
   return {
     generatedAt: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
     namespaces,
-    _stats: { namespaces: Object.keys(namespaces).length, routes: routeCount, requireConfig: configCount },
+    _stats: {
+      namespaces: Object.keys(namespaces).length,
+      routes: routeCount,
+      requireConfig: configCount,
+    },
   };
 }
 

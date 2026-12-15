@@ -1,6 +1,6 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "./i18n";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -33,7 +33,12 @@ document.documentElement.dataset.platform = isMac ? "mac" : "other";
 // supplies its own context menu (copy / save image / …) in ContextMenu.tsx.
 window.addEventListener("contextmenu", (e) => {
   const t = e.target as HTMLElement | null;
-  if (t?.closest("input, textarea, [contenteditable=''], [contenteditable='true']")) return;
+  if (
+    t?.closest(
+      "input, textarea, [contenteditable=''], [contenteditable='true']",
+    )
+  )
+    return;
   e.preventDefault();
 });
 

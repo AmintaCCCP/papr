@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { StrictMode, createElement, useMemo, useRef, useState } from "react";
+
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { act, cleanup, render } from "@testing-library/react";
+import { createElement, StrictMode, useMemo, useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scrollCompensation } from "../lib/currentList";
-import { useViewportAnchor, type ViewportAnchor } from "./useViewportAnchor";
 import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
+import { useViewportAnchor, type ViewportAnchor } from "./useViewportAnchor";
 
 // scrollCompensation pulls the store chain (currentList → store → i18n), and
 // i18n reads localStorage at import time, which this jsdom build does not
@@ -76,15 +77,32 @@ function Harness({ ids, tracking }: Props) {
 
 const initial = { ids: [101, 102, 103], tracking: false };
 
+function TestRoot({
+  initialProps,
+  strict,
+  onRegister,
+}: {
+  initialProps: Props;
+  strict: boolean;
+  onRegister: (setter: (p: Props) => void) => void;
+}) {
+  const [p, setP] = useState(initialProps);
+  onRegister(setP);
+  const harness = createElement(Harness, p);
+  return strict ? createElement(StrictMode, null, harness) : harness;
+}
+
 function mount(props: Props = initial, strict = false) {
   let update: ((p: Props) => void) | null = null;
-  const Root = () => {
-    const [p, setP] = useState(props);
-    update = setP;
-    const harness = createElement(Harness, p);
-    return strict ? createElement(StrictMode, null, harness) : harness;
-  };
-  render(createElement(Root));
+  render(
+    createElement(TestRoot, {
+      initialProps: props,
+      strict,
+      onRegister: (setter) => {
+        update = setter;
+      },
+    }),
+  );
   return {
     rerender: (next: Props) => {
       act(() => update!(next));

@@ -1,10 +1,10 @@
-import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
+import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { useUi } from "../store";
 import { relTime } from "../lib/feedMeta";
+import { useUi } from "../store";
 import type { RelatedArticle } from "../types";
 import Icon from "./Icon";
 
@@ -32,7 +32,8 @@ export default function RelatedArticles({ articleId, onSelectArticle }: Props) {
   // batch lands, refresh every mounted related strip so a row that was empty
   // (not yet embedded) appears without reopening the article.
   useEffect(() => {
-    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
+      return;
     const unlisten = listen("embedding:index-progress", () => {
       void qc.invalidateQueries({ queryKey: ["related"] });
     });

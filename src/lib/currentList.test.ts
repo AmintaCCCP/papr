@@ -27,6 +27,7 @@ vi.hoisted(() => {
   }
 });
 
+import type { ArticleQuery, ArticleSummary } from "../types";
 import {
   applyIdOrder,
   countNewRows,
@@ -35,7 +36,6 @@ import {
   nextBrowseOffset,
   scrollCompensation,
 } from "./currentList";
-import type { ArticleQuery } from "../types";
 
 const row = (id: number) => ({ id, title: `row ${id}` });
 
@@ -137,7 +137,12 @@ describe("applyIdOrder (importance ordering)", () => {
     const items = [row(1), row(2), row(3), row(4)];
     // Scores ranked 3 best, then 1; 2 and 4 were never scored (model skipped
     // them, or they paged in after scoring).
-    expect(applyIdOrder(items, [3, 1])).toEqual([row(3), row(1), row(2), row(4)]);
+    expect(applyIdOrder(items, [3, 1])).toEqual([
+      row(3),
+      row(1),
+      row(2),
+      row(4),
+    ]);
   });
 
   it("ignores stale ids that are no longer in the list, without dropping rows", () => {
@@ -170,7 +175,9 @@ describe("currentListKey (list-context signature)", () => {
 
   it("distinguishes query, unread filter and sort order", () => {
     const base = currentListKey(feed, true, false, "all");
-    expect(currentListKey({ kind: "feed", value: 6 }, true, false, "all")).not.toBe(base);
+    expect(
+      currentListKey({ kind: "feed", value: 6 }, true, false, "all"),
+    ).not.toBe(base);
     expect(currentListKey(feed, false, false, "all")).not.toBe(base);
     expect(currentListKey(feed, true, true, "all")).not.toBe(base);
     expect(currentListKey(feed, true, false, "pick")).not.toBe(base);
@@ -180,7 +187,9 @@ describe("currentListKey (list-context signature)", () => {
 describe("nextBrowseOffset (live-filtered pagination)", () => {
   const mk = (
     id: number,
-    flags: Partial<Pick<ArticleSummary, "isRead" | "isStarred" | "readLater">> = {},
+    flags: Partial<
+      Pick<ArticleSummary, "isRead" | "isStarred" | "readLater">
+    > = {},
   ): ArticleSummary => ({
     id,
     feedId: 1,
@@ -253,7 +262,15 @@ describe("nextBrowseOffset (live-filtered pagination)", () => {
       ...makePage(21, 40, { isStarred: true }),
     ];
     expect(
-      nextBrowseOffset(p0Starred, [p0Starred], 0, 0, 60, { kind: "starred" }, false),
+      nextBrowseOffset(
+        p0Starred,
+        [p0Starred],
+        0,
+        0,
+        60,
+        { kind: "starred" },
+        false,
+      ),
     ).toBe(40);
 
     const p0ReadLater = [
@@ -276,7 +293,15 @@ describe("nextBrowseOffset (live-filtered pagination)", () => {
   it("advances past lastParam + PAGE when a pure-overlap page adds zero new ids", () => {
     const p0 = makePage(1, 60);
     expect(
-      nextBrowseOffset(p0, [p0, p0], 60, 0, 60, { kind: "folder", value: 1 }, true),
+      nextBrowseOffset(
+        p0,
+        [p0, p0],
+        60,
+        0,
+        60,
+        { kind: "folder", value: 1 },
+        true,
+      ),
     ).toBe(120);
   });
 
