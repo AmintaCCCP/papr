@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   useCallback,
   useEffect,
@@ -8,39 +9,42 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import * as api from "../api";
-import { isComposingKey } from "../lib/ime";
-import { LANGUAGES } from "../i18n";
-import { useUi } from "../store";
-import { usePlayer } from "../player";
-import { useTranslationJobs } from "../translation";
 import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
-import { renderMarkdown } from "../lib/markdown";
 import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
-import { isParserSourceType, PARSER_META, type ParserKey } from "../lib/parsers";
-import { imageDataUrl } from "../lib/imageBytes";
-import { fullDate } from "../lib/feedMeta";
+import { LANGUAGES } from "../i18n";
 import { currentListKey, loadedListRows } from "../lib/currentList";
-import { isMac } from "../lib/platform";
-import { reportError, toast } from "../toast";
-import { tagColor } from "../lib/tagColors";
 import { errorText } from "../lib/errors";
+import { fullDate } from "../lib/feedMeta";
+import { imageDataUrl } from "../lib/imageBytes";
+import { isComposingKey } from "../lib/ime";
 import {
+  type ActiveIntegration,
   activeIntegrations,
   parseIntegrations,
-  type ActiveIntegration,
 } from "../lib/integrations";
+import { renderMarkdown } from "../lib/markdown";
+import {
+  isParserSourceType,
+  PARSER_META,
+  type ParserKey,
+} from "../lib/parsers";
+import { isMac } from "../lib/platform";
+import { tagColor } from "../lib/tagColors";
+import { usePlayer } from "../player";
+import { useUi } from "../store";
+import { reportError, toast } from "../toast";
+import { useTranslationJobs } from "../translation";
 import type { ArticleDetail } from "../types";
-import Icon from "./Icon";
-import { IntegrationIcon } from "./SettingsDialog";
-import TagPicker from "./TagPicker";
-import HighlightLayer from "./HighlightLayer";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
-import TriageBadge from "./TriageBadge";
+import HighlightLayer from "./HighlightLayer";
+import Icon from "./Icon";
 import Lightbox from "./Lightbox";
 import RelatedArticles from "./RelatedArticles";
+import { IntegrationIcon } from "./SettingsDialog";
+import TagPicker from "./TagPicker";
+import TriageBadge from "./TriageBadge";
 
 interface Props {
   onToast: (msg: string) => void;
@@ -77,7 +81,9 @@ function needsImageProxy(src: string): boolean {
 function bodyPlainText(html: string): string {
   if (!html) return "";
   // DOMParser documents are inert — nothing here executes or loads.
-  return new DOMParser().parseFromString(html, "text/html").body.textContent ?? "";
+  return (
+    new DOMParser().parseFromString(html, "text/html").body.textContent ?? ""
+  );
 }
 
 /** Safeguard for already-stored X/Twitter posts: if an `<a href="https://...">`
@@ -145,7 +151,8 @@ function bodyLeadsWithMedia(html: string): boolean {
     if (node.nodeType === Node.TEXT_NODE) {
       if ((node.textContent ?? "").trim().length > 0) return false;
     } else if (node instanceof Element) {
-      if (["IMG", "VIDEO", "IFRAME", "PICTURE"].includes(node.tagName)) return true;
+      if (["IMG", "VIDEO", "IFRAME", "PICTURE"].includes(node.tagName))
+        return true;
     }
   }
   return false;
@@ -319,13 +326,19 @@ export default function Reader({ onToast }: Props) {
     linkUrl?: string;
     selection?: string;
     hasActiveRange?: boolean;
-    selectionRects?: { left: number; top: number; width: number; height: number }[];
+    selectionRects?: {
+      left: number;
+      top: number;
+      width: number;
+      height: number;
+    }[];
   } | null>(null);
   // Full-screen image viewer: the article's image srcs + the one to open on
   // (issue #87). Null when closed.
-  const [lightbox, setLightbox] = useState<{ srcs: string[]; index: number } | null>(
-    null,
-  );
+  const [lightbox, setLightbox] = useState<{
+    srcs: string[];
+    index: number;
+  } | null>(null);
   const [heroBroken, setHeroBroken] = useState(false);
   // data: URL of a hero image recovered through the backend after the webview
   // failed to load it directly (see the body-image retry effect below). A data:
@@ -368,12 +381,20 @@ export default function Reader({ onToast }: Props) {
   }, []);
 
   const measureSelectionRects = useCallback(
-    (range: Range | null): { left: number; top: number; width: number; height: number }[] => {
+    (
+      range: Range | null,
+    ): { left: number; top: number; width: number; height: number }[] => {
       const scroller = scrollRef.current;
-      if (!range || !scroller || typeof range.getClientRects !== "function") return [];
+      if (!range || !scroller || typeof range.getClientRects !== "function")
+        return [];
       const scrollerRect = scroller.getBoundingClientRect();
       const seen = new Set<string>();
-      const rects: { left: number; top: number; width: number; height: number }[] = [];
+      const rects: {
+        left: number;
+        top: number;
+        width: number;
+        height: number;
+      }[] = [];
       for (const r of Array.from(range.getClientRects())) {
         if (r.width <= 0 || r.height <= 0) continue;
         const left = r.left - scrollerRect.left + scroller.scrollLeft;
@@ -406,13 +427,20 @@ export default function Reader({ onToast }: Props) {
       if (!useCssHighlight) return;
       try {
         const highlights = (
-          CSS as unknown as { highlights?: { set: (name: string, hl: unknown) => void } }
+          CSS as unknown as {
+            highlights?: { set: (name: string, hl: unknown) => void };
+          }
         )?.highlights;
         const HighlightCtor = (
-          globalThis as unknown as { Highlight?: new (...ranges: Range[]) => unknown }
+          globalThis as unknown as {
+            Highlight?: new (...ranges: Range[]) => unknown;
+          }
         ).Highlight;
         if (highlights && HighlightCtor) {
-          highlights.set("papr-ctx-selection", new HighlightCtor(range.cloneRange()));
+          highlights.set(
+            "papr-ctx-selection",
+            new HighlightCtor(range.cloneRange()),
+          );
         }
       } catch {
         // Ignore if CSS Custom Highlight API is unavailable.
@@ -455,6 +483,7 @@ export default function Reader({ onToast }: Props) {
     }
   }, []);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     lastSelectionRangeRef.current = null;
     lastSelectionTextRef.current = "";
@@ -470,8 +499,12 @@ export default function Reader({ onToast }: Props) {
         isRangeUsable(ctxSavedRangeRef.current)
       ) {
         const curText = sel && !sel.isCollapsed ? sel.toString().trim() : "";
-        if (!sel || sel.isCollapsed || (ctxSavedTextRef.current && curText !== ctxSavedTextRef.current)) {
-          const useCssHighlight = !(ctxMenuRef.current.selectionRects?.length);
+        if (
+          !sel ||
+          sel.isCollapsed ||
+          (ctxSavedTextRef.current && curText !== ctxSavedTextRef.current)
+        ) {
+          const useCssHighlight = !ctxMenuRef.current.selectionRects?.length;
           applyCtxVisualHighlight(ctxSavedRangeRef.current, useCssHighlight);
         }
         return;
@@ -513,7 +546,7 @@ export default function Reader({ onToast }: Props) {
           isRangeUsable(ctxSavedRangeRef.current)
         ) {
           const saved = ctxSavedRangeRef.current.cloneRange();
-          const useCssHighlight = !(ctxMenuRef.current.selectionRects?.length);
+          const useCssHighlight = !ctxMenuRef.current.selectionRects?.length;
           applyCtxVisualHighlight(saved, useCssHighlight);
           if (ctxRafRef.current != null) {
             window.cancelAnimationFrame(ctxRafRef.current);
@@ -635,10 +668,12 @@ export default function Reader({ onToast }: Props) {
 
   // `M` pins the open article as a milestone. In a topic view the current
   // topic wins; otherwise the first matched topic is used.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || isComposingKey(e)) return;
-      if (e.metaKey || e.ctrlKey || e.altKey || e.key.toLowerCase() !== "m") return;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.key.toLowerCase() !== "m")
+        return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -683,7 +718,9 @@ export default function Reader({ onToast }: Props) {
   // The one integration currently sending — its button spins and the rest
   // pause, so two sends can't race the article switch beneath them. The ref
   // guard also closes the double-click race before the state round-trips.
-  const [runningIntegration, setRunningIntegration] = useState<string | null>(null);
+  const [runningIntegration, setRunningIntegration] = useState<string | null>(
+    null,
+  );
   const runningRef = useRef<string | null>(null);
   const runIntegration = async (item: ActiveIntegration, articleId: number) => {
     if (runningRef.current) return;
@@ -742,12 +779,11 @@ export default function Reader({ onToast }: Props) {
   // before the whole picture is known. A failed feed list degrades to "no
   // feed override" (the global default) instead of stalling the effects for
   // good.
-  const feedOpenMode =
-    feeds.isError
-      ? null
-      : a && feeds.data
-        ? feeds.data.find((f) => f.id === a.feedId)?.openMode ?? null
-        : undefined;
+  const feedOpenMode = feeds.isError
+    ? null
+    : a && feeds.data
+      ? (feeds.data.find((f) => f.id === a.feedId)?.openMode ?? null)
+      : undefined;
   const ruleOpenMode = ruleActionsQ.isFetching
     ? undefined
     : ruleActions.includes("open_original")
@@ -758,15 +794,18 @@ export default function Reader({ onToast }: Props) {
   const openMode =
     feedOpenMode === undefined || ruleOpenMode === undefined
       ? undefined
-      : (ruleOpenMode ?? (feedOpenMode ?? defaultOpenMode));
+      : (ruleOpenMode ?? feedOpenMode ?? defaultOpenMode);
 
   const readMinutes = useMemo(() => {
-    return estimateReadMinutes(bodyPlainText(a?.extractedHtml || a?.contentHtml || ""));
+    return estimateReadMinutes(
+      bodyPlainText(a?.extractedHtml || a?.contentHtml || ""),
+    );
     // Recompute when the body changes — including after full-text extraction
     // replaces the short feed snippet, which keeps the same article id.
   }, [a?.extractedHtml, a?.contentHtml]);
 
   // Reset scroll + extraction view on article change.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     setShowExtracted(useUi.getState().prefs.defaultOpenMode === "extracted");
     setShowTranslation(false);
@@ -805,6 +844,7 @@ export default function Reader({ onToast }: Props) {
   // scroll position is committed before the first paint — a post-paint reset
   // would visibly flash, and a restore would lose to any earlier reset.
   const lastScrolledIdRef = useRef<number | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useLayoutEffect(() => {
     if (!a || !scrollRef.current) return;
     const pending = useUi.getState().pendingRestoreScrollTop;
@@ -829,6 +869,7 @@ export default function Reader({ onToast }: Props) {
   // Applied once per open, so the toolbar toggles keep working afterwards
   // and a feeds refetch never yanks the view back mid-read.
   const openModeAppliedRef = useRef<number | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (!a || openMode === undefined || openModeAppliedRef.current === a.id)
       return;
@@ -883,7 +924,8 @@ export default function Reader({ onToast }: Props) {
         }
         // Created visible by default; if an overlay is already up (e.g. a
         // modal was open when web mode was toggled on), hide it at once.
-        if (overlayOpenRef.current) api.setPageViewVisible(false).catch(() => {});
+        if (overlayOpenRef.current)
+          api.setPageViewVisible(false).catch(() => {});
       },
       () => {},
     );
@@ -924,6 +966,7 @@ export default function Reader({ onToast }: Props) {
   // inline data: bytes always repaint. Images the backend can't recover are
   // hidden — a broken-image icon mid-article is just noise. Runs whenever the
   // body changes (article switch, extract toggle, extraction finishing).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
@@ -954,7 +997,8 @@ export default function Reader({ onToast }: Props) {
       if (img.dataset.paprRetried) return;
       if (img.complete && img.naturalWidth === 0) void recover(img);
     };
-    const onError = (e: Event) => void recover(e.currentTarget as HTMLImageElement);
+    const onError = (e: Event) =>
+      void recover(e.currentTarget as HTMLImageElement);
     const watched: HTMLImageElement[] = [];
     el.querySelectorAll("img").forEach((img) => {
       img.addEventListener("error", onError);
@@ -972,20 +1016,37 @@ export default function Reader({ onToast }: Props) {
     // that state synchronously. A few delayed sweeps make the fallback
     // deterministic without retrying images that are still loading.
     [250, 1000, 2500].forEach((delay) => {
-      timers.push(window.setTimeout(() => watched.forEach(recoverIfBroken), delay));
+      timers.push(
+        window.setTimeout(() => watched.forEach(recoverIfBroken), delay),
+      );
     });
     return () => {
       alive = false;
       timers.forEach(window.clearTimeout);
-      watched.forEach((img) => img.removeEventListener("error", onError));
+      watched.forEach((img) => {
+        img.removeEventListener("error", onError);
+      });
     };
-  }, [a?.id, a?.url, showExtracted, a?.extractedHtml, showTranslation, a?.translatedHtml]);
+  }, [
+    a?.id,
+    a?.url,
+    showExtracted,
+    a?.extractedHtml,
+    showTranslation,
+    a?.translatedHtml,
+  ]);
 
   // Same proactive proxy for the reader hero. These hosts need a Referer that
   // only the Rust fetch path can provide; waiting for `onError` leaves a broken
   // image visible in WKWebView on some builds.
   useEffect(() => {
-    if (!a?.imageUrl || heroDataUrl || heroBroken || !needsImageProxy(a.imageUrl)) return;
+    if (
+      !a?.imageUrl ||
+      heroDataUrl ||
+      heroBroken ||
+      !needsImageProxy(a.imageUrl)
+    )
+      return;
     let alive = true;
     const articleId = a.id;
     api
@@ -1004,6 +1065,7 @@ export default function Reader({ onToast }: Props) {
   }, [a?.id, a?.imageUrl, a?.url, heroDataUrl, heroBroken]);
 
   // Mark as read once when an unread article is opened (if the user opted in).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (a && !a.isRead && markReadOnOpen) actions.setRead(a.id, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1060,6 +1122,7 @@ export default function Reader({ onToast }: Props) {
     translateSetting.isSuccess && engineSetting.isSuccess;
   // Drop the temporary overrides when the article changes so each article opens
   // on the configured defaults.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     setTmpLang(null);
     setTmpEngine(null);
@@ -1126,6 +1189,7 @@ export default function Reader({ onToast }: Props) {
   // only while the card is closed, so dismissing it keeps it closed for this
   // article; switching away and back loads it again.
   const autoSummarizeNow = autoSummarize || ruleAutoSummarize;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (
       !a ||
@@ -1143,17 +1207,24 @@ export default function Reader({ onToast }: Props) {
     autoSummarizedRef.current = a.id;
     setAiOpen(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [a?.id, autoSummarizeNow, openMode, ruleActionsQ.isFetching, extractionBlocking]);
+  }, [
+    a?.id,
+    autoSummarizeNow,
+    openMode,
+    ruleActionsQ.isFetching,
+    extractionBlocking,
+  ]);
   const hasExtracted = !!a?.extractedHtml && !isXPost;
   const canTranslate = !!(a?.extractedHtml || a?.contentHtml);
   const baseBody = isXPost
     ? a?.contentHtml || ""
-    : (showExtracted && a?.extractedHtml ? a.extractedHtml : a?.contentHtml) || "";
+    : (showExtracted && a?.extractedHtml ? a.extractedHtml : a?.contentHtml) ||
+      "";
   const jobForTarget = job && job.lang === targetLang ? job : undefined;
   const translating = jobForTarget?.status === "translating";
   const cachedValid = !!a?.translatedHtml && a.translatedLang === targetLang;
   const translatedBody =
-    jobForTarget?.html || (cachedValid ? a?.translatedHtml ?? "" : "");
+    jobForTarget?.html || (cachedValid ? (a?.translatedHtml ?? "") : "");
   // The title must come from the same translation run as the body on screen:
   // a fresh job's title paired with a still-cached body (or the reverse) would
   // show two different translations at once. So when the displayed body comes
@@ -1167,7 +1238,7 @@ export default function Reader({ onToast }: Props) {
     : bodyFromJob
       ? jobForTarget.title
       : cachedValid
-        ? a?.translatedTitle ?? ""
+        ? (a?.translatedTitle ?? "")
         : "";
   const hasTranslation = !!translatedBody;
   const showToggle = hasTranslation || translating;
@@ -1180,7 +1251,10 @@ export default function Reader({ onToast }: Props) {
     proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
   // Whether the body already opens with its own image/video — if so, the hero
   // thumbnail is suppressed to avoid a redundant top image (issue #97).
-  const leadsWithMedia = useMemo(() => bodyLeadsWithMedia(baseBody), [baseBody]);
+  const leadsWithMedia = useMemo(
+    () => bodyLeadsWithMedia(baseBody),
+    [baseBody],
+  );
 
   // For hosts that require a Referer (notably 少数派's image CDN), proxy image
   // URLs before injecting the HTML. This avoids relying on WKWebView's image
@@ -1222,7 +1296,8 @@ export default function Reader({ onToast }: Props) {
         }
       }),
     ).then(() => {
-      if (alive) setProxiedBody({ source: preparedBody, html: doc.body.innerHTML });
+      if (alive)
+        setProxiedBody({ source: preparedBody, html: doc.body.innerHTML });
     });
 
     return () => {
@@ -1233,6 +1308,7 @@ export default function Reader({ onToast }: Props) {
   // When a translation finishes, refetch the article so its persisted
   // `translatedHtml` lands in the cache — the toggle then keeps working after
   // the in-memory job is gone (e.g. reopening the article in a later session).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (id == null || !job) return;
     if (job.status === "done") {
@@ -1251,6 +1327,7 @@ export default function Reader({ onToast }: Props) {
   // article, when there is no source URL to fetch, or once attempted for this
   // article — so a failed fetch isn't retried on every re-render.
   const autoExtractedRef = useRef<number | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     // `extractionPlanned` (above) owns the whole "should this article be
     // extracted on open" decision — open mode, parser-post exclusion, the
@@ -1271,7 +1348,16 @@ export default function Reader({ onToast }: Props) {
     // this article would never be extracted (nor un-block translate /
     // summarize, which wait on `extractionBlocking`).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [a?.id, a?.extractedHtml, a?.contentHtml, openMode, feedOpenMode, ruleOpenMode, isXPost, extract.isPending]);
+  }, [
+    a?.id,
+    a?.extractedHtml,
+    a?.contentHtml,
+    openMode,
+    feedOpenMode,
+    ruleOpenMode,
+    isXPost,
+    extract.isPending,
+  ]);
 
   // Auto-translate on open: when the article's source feed opts in — or a
   // matching rule asks for `translate` — translate it into the configured
@@ -1348,18 +1434,24 @@ export default function Reader({ onToast }: Props) {
   // chance to load — measuring `scrollHeight` before they do could read a
   // too-small height and mark a genuinely long article read prematurely. The
   // `scrollMarkedRef` guard keeps it idempotent.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const timer = window.setTimeout(markReadIfAtFoot, 400);
     return () => window.clearTimeout(timer);
   }, [markReadIfAtFoot, showExtracted, a?.extractedHtml, a?.contentHtml]);
 
-
   const copyLink = () => {
     if (!a?.url) return;
-    navigator.clipboard.writeText(a.url).then(() => onToast(t("reader.linkCopied")), () => {});
+    navigator.clipboard.writeText(a.url).then(
+      () => onToast(t("reader.linkCopied")),
+      () => {},
+    );
   };
   const copyText = (text: string, toastKey: string) => {
-    navigator.clipboard.writeText(text).then(() => onToast(t(toastKey)), () => {});
+    navigator.clipboard.writeText(text).then(
+      () => onToast(t(toastKey)),
+      () => {},
+    );
   };
   // Save a feed image to disk. Fetch and save both run in Rust (`save_image`):
   // the request's Referer can walk the same hotlink-protection fallbacks that
@@ -1405,8 +1497,7 @@ export default function Reader({ onToast }: Props) {
         if (!sources.some((s) => s.articleId === targetId)) {
           const position = Number(link?.getAttribute("data-ai-position") ?? 0);
           const snapshot =
-            sources.find((s) => s.position === position)?.url ??
-            null;
+            sources.find((s) => s.position === position)?.url ?? null;
           if (snapshot) {
             openUrl(snapshot).catch(() => {});
           } else {
@@ -1459,7 +1550,9 @@ export default function Reader({ onToast }: Props) {
   // falls through to the link handler (in-page anchors, external links).
   const linkClick = makeLinkClickHandler(a?.url ?? null, handleInternalJump);
   const handleBodyClick = (e: React.MouseEvent) => {
-    const img = (e.target as HTMLElement).closest("img") as HTMLImageElement | null;
+    const img = (e.target as HTMLElement).closest(
+      "img",
+    ) as HTMLImageElement | null;
     const root = bodyRef.current;
     if (img && root?.contains(img)) {
       // Use the src the DOM actually renders — a proxied data: URL when the
@@ -1468,7 +1561,9 @@ export default function Reader({ onToast }: Props) {
       const imgs = Array.from(
         root.querySelectorAll<HTMLImageElement>("img"),
       ).filter(
-        (im) => im.style.display !== "none" && (im.currentSrc || im.getAttribute("src")),
+        (im) =>
+          im.style.display !== "none" &&
+          (im.currentSrc || im.getAttribute("src")),
       );
       const index = imgs.indexOf(img);
       if (index >= 0) {
@@ -1544,7 +1639,12 @@ export default function Reader({ onToast }: Props) {
         .sort((x, y) => y.score - x.score || x.i - y.i)
         .map((e) => e.id);
       setImportanceOrder({
-        key: currentListKey(st.query, st.unreadOnly, st.sortOldest, st.triageFilter),
+        key: currentListKey(
+          st.query,
+          st.unreadOnly,
+          st.sortOldest,
+          st.triageFilter,
+        ),
         ids: ranked,
       });
     } catch (e) {
@@ -1590,6 +1690,7 @@ export default function Reader({ onToast }: Props) {
       borderRadius: 3,
     };
     return (
+      // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
       <div className="reader" role="main">
         {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
         <div className="empty" style={{ flex: 1 }}>
@@ -1597,6 +1698,7 @@ export default function Reader({ onToast }: Props) {
             <Icon name="rss" size={22} />
           </div>
           <div className="empty-title">{t("reader.emptyStartTitle")}</div>
+          {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
           <div
             className="empty-actions"
             role="group"
@@ -1619,7 +1721,11 @@ export default function Reader({ onToast }: Props) {
               >
                 <Icon
                   name={
-                    importanceSorting ? "refresh" : importanceActive ? "check-all" : "sort"
+                    importanceSorting
+                      ? "refresh"
+                      : importanceActive
+                        ? "check-all"
+                        : "sort"
                   }
                   size={14}
                   className={importanceSorting ? "spinning" : undefined}
@@ -1648,6 +1754,7 @@ export default function Reader({ onToast }: Props) {
   // to the "select an article" empty state, which would be misleading.
   if (!a) {
     return (
+      // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
       <div className="reader" role="main">
         {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
         {backBar}
@@ -1662,6 +1769,7 @@ export default function Reader({ onToast }: Props) {
                 : t("reader.loadError")}
             </div>
             <button
+              type="button"
               className="empty-retry"
               onClick={() => article.refetch()}
               disabled={article.isFetching}
@@ -1684,6 +1792,7 @@ export default function Reader({ onToast }: Props) {
               />
               {Array.from({ length: 9 }).map((_, i) => (
                 <div
+                  // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
                   key={i}
                   className="sk-line"
                   style={{ width: i % 3 === 2 ? "58%" : "100%", height: 12 }}
@@ -1743,12 +1852,14 @@ export default function Reader({ onToast }: Props) {
   // which would only repeat the handle — is dropped below as well.)
 
   return (
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div className="reader" role="main">
       <div
         className={`reader-toolbar ${scrolled ? "scrolled" : ""}`}
         {...(isMac && { "data-tauri-drag-region": true })}
       >
         <button
+          type="button"
           className={`tb-btn ${a.isStarred ? "on" : ""}`}
           onClick={() => actions.setStarred(a.id, !a.isStarred)}
           title={t("reader.tbStar")}
@@ -1758,6 +1869,7 @@ export default function Reader({ onToast }: Props) {
           <Icon name={a.isStarred ? "star-fill" : "star"} size={16} />
         </button>
         <button
+          type="button"
           className={`tb-btn ${a.readLater ? "on" : ""}`}
           onClick={() => actions.setReadLater(a.id, !a.readLater)}
           title={t("reader.tbReadLater")}
@@ -1767,6 +1879,7 @@ export default function Reader({ onToast }: Props) {
           <Icon name={a.readLater ? "bookmark-fill" : "bookmark"} size={16} />
         </button>
         <button
+          type="button"
           className={`tb-btn ${a.tags.length > 0 ? "on" : ""}`}
           onClick={(e) => {
             const r = e.currentTarget.getBoundingClientRect();
@@ -1781,6 +1894,7 @@ export default function Reader({ onToast }: Props) {
         </button>
         {!isXPost && (
           <button
+            type="button"
             className={`tb-btn ${hasExtracted && showExtracted ? "on" : ""} ${
               extract.isPending ? "spinning" : ""
             }`}
@@ -1790,8 +1904,16 @@ export default function Reader({ onToast }: Props) {
             // Extraction needs the source URL; without one (and nothing
             // extracted yet) the button can only error, so disable it.
             disabled={extract.isPending || (!hasExtracted && !a.url)}
-            title={hasExtracted ? t("reader.tbToggleFullText") : t("reader.tbExtractFullText")}
-            aria-label={hasExtracted ? t("reader.tbToggleFullText") : t("reader.tbExtractFullText")}
+            title={
+              hasExtracted
+                ? t("reader.tbToggleFullText")
+                : t("reader.tbExtractFullText")
+            }
+            aria-label={
+              hasExtracted
+                ? t("reader.tbToggleFullText")
+                : t("reader.tbExtractFullText")
+            }
             aria-pressed={hasExtracted ? showExtracted : undefined}
             aria-busy={extract.isPending}
           >
@@ -1799,6 +1921,7 @@ export default function Reader({ onToast }: Props) {
           </button>
         )}
         <button
+          type="button"
           className={`tb-btn ${aiOpen ? "on" : ""}`}
           title={t("reader.tbAiSummary")}
           aria-label={t("reader.tbAiSummary")}
@@ -1819,6 +1942,7 @@ export default function Reader({ onToast }: Props) {
           <Icon name={aiOpen ? "sparkle-fill" : "sparkle"} size={16} />
         </button>
         <button
+          type="button"
           className={`tb-btn ${aiChatOpen ? "on" : ""}`}
           title={t("reader.tbAiChat")}
           aria-label={t("reader.tbAiChat")}
@@ -1838,6 +1962,7 @@ export default function Reader({ onToast }: Props) {
           <Icon name="chat" size={16} />
         </button>
         <button
+          type="button"
           className="tb-btn"
           title={t("reader.tbShare")}
           aria-label={t("reader.tbShare")}
@@ -1854,6 +1979,7 @@ export default function Reader({ onToast }: Props) {
           const label = item.nameKey ? t(item.nameKey) : item.name;
           return (
             <button
+              type="button"
               key={item.id}
               className={`tb-btn ${runningIntegration === item.id ? "spinning" : ""}`}
               title={t("reader.tbIntegration", { name: label })}
@@ -1861,11 +1987,16 @@ export default function Reader({ onToast }: Props) {
               disabled={!a.url || runningIntegration != null}
               onClick={() => void runIntegration(item, a.id)}
             >
-              <IntegrationIcon icon={item.iconOverride} fallback={item.icon} size={16} />
+              <IntegrationIcon
+                icon={item.iconOverride}
+                fallback={item.icon}
+                size={16}
+              />
             </button>
           );
         })}
         <button
+          type="button"
           className={`tb-btn ${showTranslation ? "on" : ""}`}
           title={t("reader.tbTranslate")}
           aria-label={t("reader.tbTranslate")}
@@ -1874,7 +2005,9 @@ export default function Reader({ onToast }: Props) {
           onClick={() =>
             // One click: translate with the default language + engine, or flip
             // back to the original. Switch engine/language inline on the toggle.
-            showTranslation ? setShowTranslation(false) : run(targetLang, engine)
+            showTranslation
+              ? setShowTranslation(false)
+              : run(targetLang, engine)
           }
         >
           <Icon name="globe" size={16} />
@@ -1891,6 +2024,7 @@ export default function Reader({ onToast }: Props) {
         <div className="tb-btn spacer" />
         {a.url && (
           <button
+            type="button"
             className={`tb-btn ${readerView === "web" ? "on" : ""}`}
             title={t("reader.tbWebView")}
             aria-label={t("reader.tbWebView")}
@@ -1909,6 +2043,7 @@ export default function Reader({ onToast }: Props) {
         )}
         {a.url && (
           <button
+            type="button"
             className="tb-btn"
             title={t("reader.tbOpenInBrowser")}
             aria-label={t("reader.tbOpenInBrowser")}
@@ -1926,6 +2061,7 @@ export default function Reader({ onToast }: Props) {
           <div className="reader-webview-bar">
             <span className="reader-webview-url">{a.url}</span>
             <button
+              type="button"
               className="reader-webview-open"
               onClick={() => openUrl(a.url!).catch(() => {})}
             >
@@ -1938,496 +2074,575 @@ export default function Reader({ onToast }: Props) {
           <div className="reader-webview-host" ref={pageHostRef} />
         </div>
       ) : (
-      <div
-        className="reader-scroll"
-        ref={scrollRef}
-        onScroll={onScroll}
-        onMouseDownCapture={(e) => {
-          // Snapshot the range before WebKit/WKWebView can collapse or replace it
-          // on right-click (or macOS Ctrl+Click). Do not call preventDefault here:
-          // in WKWebView that swallows the contextmenu event itself.
-          if (e.button === 2 || (e.button === 0 && e.ctrlKey)) {
+        // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
+        <div
+          className="reader-scroll"
+          ref={scrollRef}
+          onScroll={onScroll}
+          onMouseDownCapture={(e) => {
+            // Snapshot the range before WebKit/WKWebView can collapse or replace it
+            // on right-click (or macOS Ctrl+Click). Do not call preventDefault here:
+            // in WKWebView that swallows the contextmenu event itself.
+            if (e.button === 2 || (e.button === 0 && e.ctrlKey)) {
+              if (ctxSyntheticLinkRef.current) {
+                clearCtxVisualHighlight();
+              }
+              rightClickActiveRef.current = true;
+              const sel = window.getSelection();
+              const liveRange =
+                sel && !sel.isCollapsed && sel.rangeCount > 0
+                  ? sel.getRangeAt(0)
+                  : null;
+              if (liveRange && rangeInsideScroller(liveRange)) {
+                ctxSavedRangeRef.current = liveRange.cloneRange();
+                ctxSavedTextRef.current = sel!.toString().trim();
+              } else if (
+                isRangeUsable(lastSelectionRangeRef.current) &&
+                lastSelectionTextRef.current &&
+                (lastSelectionCollapsedAtRef.current === 0 ||
+                  Date.now() - lastSelectionCollapsedAtRef.current < 300)
+              ) {
+                ctxSavedRangeRef.current =
+                  lastSelectionRangeRef.current.cloneRange();
+                ctxSavedTextRef.current = lastSelectionTextRef.current;
+              } else {
+                ctxSavedRangeRef.current = null;
+                ctxSavedTextRef.current = "";
+              }
+            }
+          }}
+          onContextMenu={(e) => {
+            e.preventDefault();
             if (ctxSyntheticLinkRef.current) {
               clearCtxVisualHighlight();
             }
-            rightClickActiveRef.current = true;
-            const sel = window.getSelection();
-            const liveRange =
-              sel && !sel.isCollapsed && sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-            if (liveRange && rangeInsideScroller(liveRange)) {
-              ctxSavedRangeRef.current = liveRange.cloneRange();
-              ctxSavedTextRef.current = sel!.toString().trim();
-            } else if (
-              isRangeUsable(lastSelectionRangeRef.current) &&
-              lastSelectionTextRef.current &&
-              (lastSelectionCollapsedAtRef.current === 0 ||
-                Date.now() - lastSelectionCollapsedAtRef.current < 300)
-            ) {
-              ctxSavedRangeRef.current = lastSelectionRangeRef.current.cloneRange();
-              ctxSavedTextRef.current = lastSelectionTextRef.current;
-            } else {
-              ctxSavedRangeRef.current = null;
-              ctxSavedTextRef.current = "";
-            }
-          }
-        }}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          if (ctxSyntheticLinkRef.current) {
-            clearCtxVisualHighlight();
-          }
-          // Capture what the click landed on so the menu can add image-, link-,
-          // and selection-specific actions (the native menu is suppressed
-          // app-wide; see main.tsx).
-          const target = e.target as HTMLElement;
-          const img = target.closest("img") as HTMLImageElement | null;
-          const anchor = target.closest("a[href]") as HTMLAnchorElement | null;
-          let linkUrl: string | undefined;
-          if (anchor) {
-            const rawHref = anchor.getAttribute("href")?.trim();
-            if (rawHref && !rawHref.startsWith("#")) {
-              try {
-                const parsed = a.url ? new URL(rawHref, a.url) : new URL(rawHref);
-                if (
-                  parsed.protocol === "http:" ||
-                  parsed.protocol === "https:" ||
-                  parsed.protocol === "mailto:"
-                ) {
-                  linkUrl = parsed.href;
+            // Capture what the click landed on so the menu can add image-, link-,
+            // and selection-specific actions (the native menu is suppressed
+            // app-wide; see main.tsx).
+            const target = e.target as HTMLElement;
+            const img = target.closest("img") as HTMLImageElement | null;
+            const anchor = target.closest(
+              "a[href]",
+            ) as HTMLAnchorElement | null;
+            let linkUrl: string | undefined;
+            if (anchor) {
+              const rawHref = anchor.getAttribute("href")?.trim();
+              if (rawHref && !rawHref.startsWith("#")) {
+                try {
+                  const parsed = a.url
+                    ? new URL(rawHref, a.url)
+                    : new URL(rawHref);
+                  if (
+                    parsed.protocol === "http:" ||
+                    parsed.protocol === "https:" ||
+                    parsed.protocol === "mailto:"
+                  ) {
+                    linkUrl = parsed.href;
+                  }
+                } catch {
+                  // Ignore malformed or unsupported link URLs.
                 }
-              } catch {
-                // Ignore malformed or unsupported link URLs.
               }
             }
-          }
-          if (ctxActiveLinkRef.current && ctxActiveLinkRef.current !== anchor) {
-            ctxActiveLinkRef.current.removeAttribute("data-ctx-active");
-            ctxActiveLinkRef.current = null;
-          }
-          const sel = window.getSelection();
-          const liveRange =
-            sel && !sel.isCollapsed && sel.rangeCount > 0
-              ? sel.getRangeAt(0).cloneRange()
-              : null;
-          const savedRange = isRangeUsable(ctxSavedRangeRef.current)
-            ? ctxSavedRangeRef.current.cloneRange()
-            : null;
-          const activeRange =
-            rightClickActiveRef.current && savedRange
-              ? savedRange
-              : liveRange ?? savedRange;
-          const selection =
-            rightClickActiveRef.current && savedRange && ctxSavedTextRef.current
-              ? ctxSavedTextRef.current
-              : (sel && !sel.isCollapsed ? sel.toString().trim() : "") ||
-                (savedRange ? ctxSavedTextRef.current : "");
-
-          let selectionRects: { left: number; top: number; width: number; height: number }[] = [];
-          if (activeRange) {
-            ctxSyntheticLinkRef.current = false;
-            ctxSavedRangeRef.current = activeRange.cloneRange();
-            ctxSavedTextRef.current = selection;
-            selectionRects = measureSelectionRects(activeRange);
-            const useCssHighlight = selectionRects.length === 0;
-            applyCtxVisualHighlight(activeRange, useCssHighlight);
-            if (ctxRafRef.current != null) {
-              window.cancelAnimationFrame(ctxRafRef.current);
+            if (
+              ctxActiveLinkRef.current &&
+              ctxActiveLinkRef.current !== anchor
+            ) {
+              ctxActiveLinkRef.current.removeAttribute("data-ctx-active");
+              ctxActiveLinkRef.current = null;
             }
-            ctxRafRef.current = window.requestAnimationFrame(() => {
-              ctxRafRef.current = null;
+            const sel = window.getSelection();
+            const liveRange =
+              sel && !sel.isCollapsed && sel.rangeCount > 0
+                ? sel.getRangeAt(0).cloneRange()
+                : null;
+            const savedRange = isRangeUsable(ctxSavedRangeRef.current)
+              ? ctxSavedRangeRef.current.cloneRange()
+              : null;
+            const activeRange =
+              rightClickActiveRef.current && savedRange
+                ? savedRange
+                : (liveRange ?? savedRange);
+            const selection =
+              rightClickActiveRef.current &&
+              savedRange &&
+              ctxSavedTextRef.current
+                ? ctxSavedTextRef.current
+                : (sel && !sel.isCollapsed ? sel.toString().trim() : "") ||
+                  (savedRange ? ctxSavedTextRef.current : "");
+
+            let selectionRects: {
+              left: number;
+              top: number;
+              width: number;
+              height: number;
+            }[] = [];
+            if (activeRange) {
+              ctxSyntheticLinkRef.current = false;
+              ctxSavedRangeRef.current = activeRange.cloneRange();
+              ctxSavedTextRef.current = selection;
+              selectionRects = measureSelectionRects(activeRange);
+              const useCssHighlight = selectionRects.length === 0;
               applyCtxVisualHighlight(activeRange, useCssHighlight);
-            });
-          } else if (anchor) {
-            anchor.setAttribute("data-ctx-active", "1");
-            ctxActiveLinkRef.current = anchor;
-            ctxSyntheticLinkRef.current = true;
-            try {
-              const linkRange = document.createRange();
-              linkRange.selectNodeContents(anchor);
-              ctxSavedRangeRef.current = linkRange.cloneRange();
-              applyCtxVisualHighlight(linkRange);
               if (ctxRafRef.current != null) {
                 window.cancelAnimationFrame(ctxRafRef.current);
               }
               ctxRafRef.current = window.requestAnimationFrame(() => {
                 ctxRafRef.current = null;
-                applyCtxVisualHighlight(linkRange);
+                applyCtxVisualHighlight(activeRange, useCssHighlight);
               });
-            } catch {
-              // Ignore range errors on detached anchors.
-            }
-          }
-
-          setCtxMenu({
-            x: e.clientX,
-            y: e.clientY,
-            // data-papr-src holds the real address when the image was
-            // recovered through the backend and src is an inline data: URL.
-            imageUrl: img?.dataset.paprSrc || img?.currentSrc || img?.getAttribute("src") || undefined,
-            // Merged-digest images carry the original article URL for the
-            // Referer walk (see saveImage); absent for ordinary articles.
-            imageUrlReferer: img?.getAttribute("data-source-url") || undefined,
-            linkUrl,
-            selection: selection || undefined,
-            hasActiveRange: Boolean(activeRange),
-            selectionRects: selectionRects.length > 0 ? selectionRects : undefined,
-          });
-        }}
-      >
-        {ctxMenu?.selectionRects && ctxMenu.selectionRects.length > 0 && (
-          <div className="ctx-sel-overlay" aria-hidden="true">
-            {ctxMenu.selectionRects.map((r, i) => (
-              <span
-                key={i}
-                className="ctx-sel-rect"
-                style={{
-                  left: r.left,
-                  top: r.top,
-                  width: r.width,
-                  height: r.height,
-                }}
-              />
-            ))}
-          </div>
-        )}
-        <article className="article reader-content" key={a.id}>
-          {a.sourceType === "ai_dedup" ? (
-            // The AI-dedup virtual source is hidden from the sidebar —
-            // rendering it as a clickable feed button would jump to an
-            // orphaned query, so it stays a plain label.
-            <span className="article-feed">
-              <Icon name="rss" size={13} />
-              {a.feedTitle}
-            </span>
-          ) : (
-            <button
-              type="button"
-              className="article-feed"
-              title={t("reader.viewAllFromFeed")}
-              onClick={() =>
-                useUi.getState().select({ kind: "feed", value: a.feedId }, a.feedTitle)
+            } else if (anchor) {
+              anchor.setAttribute("data-ctx-active", "1");
+              ctxActiveLinkRef.current = anchor;
+              ctxSyntheticLinkRef.current = true;
+              try {
+                const linkRange = document.createRange();
+                linkRange.selectNodeContents(anchor);
+                ctxSavedRangeRef.current = linkRange.cloneRange();
+                applyCtxVisualHighlight(linkRange);
+                if (ctxRafRef.current != null) {
+                  window.cancelAnimationFrame(ctxRafRef.current);
+                }
+                ctxRafRef.current = window.requestAnimationFrame(() => {
+                  ctxRafRef.current = null;
+                  applyCtxVisualHighlight(linkRange);
+                });
+              } catch {
+                // Ignore range errors on detached anchors.
               }
-            >
-              {isXPost ? (
-                <span className="src-badge" aria-hidden="true">
-                  {parserGlyph}
-                </span>
-              ) : (
-                <Icon name="rss" size={13} />
-              )}
-              {a.feedTitle}
-            </button>
-          )}
-          {!isXPost && (
-            <h1 className="article-title">{translatedTitle || a.title}</h1>
-          )}
-          {/* An X post's date lives in the card head, so the generic meta line
-              would print it twice — it only surfaces here while a full-text
-              extraction is in flight. */}
-          {(!isXPost || extract.isPending) && (
-            <div className="article-meta">
-              {!isXPost && a.author && <span className="author">{a.author}</span>}
-              {!isXPost && a.author && a.publishedAt && <span>·</span>}
-              {!isXPost && a.publishedAt && <span>{fullDate(a.publishedAt)}</span>}
-              {showReadingTime && !isXPost && (
-                <>
-                  <span>·</span>
-                  <span>{t("reader.readMinutes", { count: readMinutes })}</span>
-                </>
-              )}
-              {extract.isPending && (
-                <>
-                  {!isXPost && <span>·</span>}
-                  <span>{t("reader.extractingFullText")}</span>
-                </>
-              )}
+            }
+
+            setCtxMenu({
+              x: e.clientX,
+              y: e.clientY,
+              // data-papr-src holds the real address when the image was
+              // recovered through the backend and src is an inline data: URL.
+              imageUrl:
+                img?.dataset.paprSrc ||
+                img?.currentSrc ||
+                img?.getAttribute("src") ||
+                undefined,
+              // Merged-digest images carry the original article URL for the
+              // Referer walk (see saveImage); absent for ordinary articles.
+              imageUrlReferer:
+                img?.getAttribute("data-source-url") || undefined,
+              linkUrl,
+              selection: selection || undefined,
+              hasActiveRange: Boolean(activeRange),
+              selectionRects:
+                selectionRects.length > 0 ? selectionRects : undefined,
+            });
+          }}
+        >
+          {ctxMenu?.selectionRects && ctxMenu.selectionRects.length > 0 && (
+            <div className="ctx-sel-overlay" aria-hidden="true">
+              {ctxMenu.selectionRects.map((r, i) => (
+                <span
+                  // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                  key={i}
+                  className="ctx-sel-rect"
+                  style={{
+                    left: r.left,
+                    top: r.top,
+                    width: r.width,
+                    height: r.height,
+                  }}
+                />
+              ))}
             </div>
           )}
+          <article className="article reader-content" key={a.id}>
+            {a.sourceType === "ai_dedup" ? (
+              // The AI-dedup virtual source is hidden from the sidebar —
+              // rendering it as a clickable feed button would jump to an
+              // orphaned query, so it stays a plain label.
+              <span className="article-feed">
+                <Icon name="rss" size={13} />
+                {a.feedTitle}
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="article-feed"
+                title={t("reader.viewAllFromFeed")}
+                onClick={() =>
+                  useUi
+                    .getState()
+                    .select({ kind: "feed", value: a.feedId }, a.feedTitle)
+                }
+              >
+                {isXPost ? (
+                  <span className="src-badge" aria-hidden="true">
+                    {parserGlyph}
+                  </span>
+                ) : (
+                  <Icon name="rss" size={13} />
+                )}
+                {a.feedTitle}
+              </button>
+            )}
+            {!isXPost && (
+              <h1 className="article-title">{translatedTitle || a.title}</h1>
+            )}
+            {/* An X post's date lives in the card head, so the generic meta line
+              would print it twice — it only surfaces here while a full-text
+              extraction is in flight. */}
+            {(!isXPost || extract.isPending) && (
+              <div className="article-meta">
+                {!isXPost && a.author && (
+                  <span className="author">{a.author}</span>
+                )}
+                {!isXPost && a.author && a.publishedAt && <span>·</span>}
+                {!isXPost && a.publishedAt && (
+                  <span>{fullDate(a.publishedAt)}</span>
+                )}
+                {showReadingTime && !isXPost && (
+                  <>
+                    <span>·</span>
+                    <span>
+                      {t("reader.readMinutes", { count: readMinutes })}
+                    </span>
+                  </>
+                )}
+                {extract.isPending && (
+                  <>
+                    {!isXPost && <span>·</span>}
+                    <span>{t("reader.extractingFullText")}</span>
+                  </>
+                )}
+              </div>
+            )}
 
-          <TriageBadge triage={a.triage} variant="reader" onRescue={rescueFromTriage} />
+            <TriageBadge
+              triage={a.triage}
+              variant="reader"
+              onRescue={rescueFromTriage}
+            />
 
-          {articleTopics.data && articleTopics.data.length > 0 && (
-            <div className="article-topics">
-              {articleTopics.data.map((tp) => (
-                <span key={tp.topicId} className="article-topic-chip-wrap">
+            {articleTopics.data && articleTopics.data.length > 0 && (
+              <div className="article-topics">
+                {articleTopics.data.map((tp) => (
+                  <span key={tp.topicId} className="article-topic-chip-wrap">
+                    <button
+                      type="button"
+                      className="article-topic-chip"
+                      style={
+                        { "--tag-c": tagColor(tp.color) } as React.CSSProperties
+                      }
+                      onClick={() =>
+                        useUi
+                          .getState()
+                          .select(
+                            { kind: "topic", value: tp.topicId },
+                            tp.topicName,
+                          )
+                      }
+                    >
+                      <span className="tag-dot" />
+                      {tp.topicName}
+                    </button>
+                    <button
+                      type="button"
+                      className="article-topic-pin"
+                      title={t("topics.pinMilestone")}
+                      aria-label={t("topics.pinMilestone")}
+                      onClick={() => openPinEditor(tp.topicId)}
+                    >
+                      📌
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {topicPinId != null && (
+              // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+              <div
+                className="topic-pin-bar"
+                role="group"
+                aria-label={t("topics.pinMilestone")}
+              >
+                <span>
+                  {t("topics.pinMilestone")} ·{" "}
+                  {
+                    articleTopics.data?.find((tp) => tp.topicId === topicPinId)
+                      ?.topicName
+                  }
+                </span>
+                <input
+                  // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+                  autoFocus
+                  value={topicNote}
+                  maxLength={100}
+                  placeholder={t("topics.milestoneNotePlaceholder")}
+                  onChange={(e) => {
+                    noteVersionRef.current += 1;
+                    setTopicNote(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      pinTopicMilestone(topicPinId);
+                    }
+                    if (e.key === "Escape" && !e.nativeEvent.isComposing)
+                      setTopicPinId(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => pinTopicMilestone(topicPinId)}
+                >
+                  {t("common.save")}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => unpinTopicMilestone(topicPinId)}
+                >
+                  {t("topics.unpinMilestone")}
+                </button>
+              </div>
+            )}
+
+            {a.tags.length > 0 && (
+              <div className="article-tags">
+                {a.tags.map((tag) => (
                   <button
                     type="button"
-                    className="article-topic-chip"
-                    style={{ "--tag-c": tagColor(tp.color) } as React.CSSProperties}
+                    key={tag.id}
+                    className="article-tag"
+                    style={
+                      { "--tag-c": tagColor(tag.color) } as React.CSSProperties
+                    }
                     onClick={() =>
-                      useUi.getState().select({ kind: "topic", value: tp.topicId }, tp.topicName)
+                      useUi
+                        .getState()
+                        .select({ kind: "tag", value: tag.id }, tag.name)
                     }
                   >
                     <span className="tag-dot" />
-                    {tp.topicName}
+                    {tag.name}
                   </button>
-                  <button
-                    type="button"
-                    className="article-topic-pin"
-                    title={t("topics.pinMilestone")}
-                    aria-label={t("topics.pinMilestone")}
-                    onClick={() => openPinEditor(tp.topicId)}
-                  >
-                    📌
-                  </button>
+                ))}
+              </div>
+            )}
+
+            {a.articleKind === "ai_merged" && (
+              <div className="reader-merged-banner">
+                <span>
+                  <Icon name="layers" size={13} />{" "}
+                  {t("dedup.mergedBanner", { count: a.mergedSources.length })}
                 </span>
-              ))}
-            </div>
-          )}
-
-
-          {topicPinId != null && (
-            <div className="topic-pin-bar" role="group" aria-label={t("topics.pinMilestone")}>
-              <span>
-                {t("topics.pinMilestone")} ·{" "}
-                {articleTopics.data?.find((tp) => tp.topicId === topicPinId)?.topicName}
-              </span>
-              <input
-                autoFocus
-                value={topicNote}
-                maxLength={100}
-                placeholder={t("topics.milestoneNotePlaceholder")}
-                onChange={(e) => {
-                  noteVersionRef.current += 1;
-                  setTopicNote(e.target.value);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    pinTopicMilestone(topicPinId);
-                  }
-                  if (e.key === "Escape" && !e.nativeEvent.isComposing) setTopicPinId(null);
-                }}
-              />
-              <button type="button" onClick={() => pinTopicMilestone(topicPinId)}>
-                {t("common.save")}
-              </button>
-              <button
-                type="button"
-                onClick={() => unpinTopicMilestone(topicPinId)}
-              >
-                {t("topics.unpinMilestone")}
-              </button>
-            </div>
-          )}
-
-          {a.tags.length > 0 && (
-            <div className="article-tags">
-              {a.tags.map((tag) => (
                 <button
-                  key={tag.id}
-                  className="article-tag"
-                  style={{ "--tag-c": tagColor(tag.color) } as React.CSSProperties}
-                  onClick={() =>
-                    useUi.getState().select({ kind: "tag", value: tag.id }, tag.name)
-                  }
+                  type="button"
+                  className="reader-merged-undo"
+                  disabled={undoingMerge}
+                  onClick={handleUndoMerge}
                 >
-                  <span className="tag-dot" />
-                  {tag.name}
+                  {t("dedup.undoMerge")}
                 </button>
-              ))}
-            </div>
-          )}
+              </div>
+            )}
 
-          {a.articleKind === "ai_merged" && (
-            <div className="reader-merged-banner">
-              <span>
-                <Icon name="layers" size={13} />{" "}
-                {t("dedup.mergedBanner", { count: a.mergedSources.length })}
-              </span>
-              <button
-                type="button"
-                className="reader-merged-undo"
-                disabled={undoingMerge}
-                onClick={handleUndoMerge}
-              >
-                {t("dedup.undoMerge")}
-              </button>
-            </div>
-          )}
-
-          {/* The AI summary card sits between the article head (title, meta,
+            {/* The AI summary card sits between the article head (title, meta,
               tags) and its content — the same above-the-article placement
               Folo uses. Keyed with the article element, so it remounts and
               re-seeds from the new article's cached summary on switch. */}
-          <AISummary article={a} />
+            <AISummary article={a} />
 
-          {ytId ? (
-            <iframe
-              style={{ width: "100%", aspectRatio: "16 / 9" }}
-              // Privacy-enhanced host: YouTube sets no tracking cookies
-              // until the viewer actually starts the video.
-              src={`https://www.youtube-nocookie.com/embed/${ytId}`}
-              title={a.title}
-              referrerPolicy="strict-origin-when-cross-origin"
-              allowFullScreen
-            />
-          ) : (
-            a.imageUrl &&
-            !heroBroken &&
-            // Skip the hero when the body already embeds the same image, so
-            // feeds that repeat their lead image don't show it twice.
-            !body.includes(a.imageUrl) &&
-            // Also skip it when the body opens with its own image/video — the
-            // article already leads with a visual, so a separate thumbnail on
-            // top would just be a redundant (often mismatched) image (#97).
-            !leadsWithMedia && (
-              <img
-                className="reader-hero"
-                src={heroDataUrl ?? a.imageUrl}
-                alt=""
-                // The original URL when src is a recovered data: URL, so the
-                // context-menu copy/save actions see a real address.
-                data-papr-src={heroDataUrl ? a.imageUrl : undefined}
-                // No Referer, for the same hotlink-protection reason feed-body
-                // images are sanitized this way (e.g. *.sinaimg.cn 403s a
-                // request carrying our origin). See `sanitize`.
-                referrerPolicy="no-referrer"
-                // Same recovery as body images: hosts that *require* a Referer
-                // (cdnfile.sspai.com) 403 the direct load, so retry through
-                // the backend's Referer-fallback fetch before giving up.
-                onError={() => {
-                  // A failing data: URL means the recovered bytes weren't a
-                  // renderable image — don't loop, give up.
-                  if (heroDataUrl) {
-                    setHeroBroken(true);
-                    return;
-                  }
-                  const articleId = a.id;
-                  api
-                    .fetchImage(a.imageUrl!, a.url)
-                    .then((buf) => {
-                      if (useUi.getState().selectedArticleId !== articleId) return;
-                      setHeroDataUrl(imageDataUrl(a.imageUrl!, buf));
-                    })
-                    .catch(() => {
-                      if (useUi.getState().selectedArticleId !== articleId) return;
-                      setHeroBroken(true);
-                    });
-                }}
+            {ytId ? (
+              <iframe
+                style={{ width: "100%", aspectRatio: "16 / 9" }}
+                // Privacy-enhanced host: YouTube sets no tracking cookies
+                // until the viewer actually starts the video.
+                src={`https://www.youtube-nocookie.com/embed/${ytId}`}
+                title={a.title}
+                referrerPolicy="strict-origin-when-cross-origin"
+                allowFullScreen
               />
-            )
-          )}
+            ) : (
+              a.imageUrl &&
+              !heroBroken &&
+              // Skip the hero when the body already embeds the same image, so
+              // feeds that repeat their lead image don't show it twice.
+              !body.includes(a.imageUrl) &&
+              // Also skip it when the body opens with its own image/video — the
+              // article already leads with a visual, so a separate thumbnail on
+              // top would just be a redundant (often mismatched) image (#97).
+              !leadsWithMedia && (
+                <img
+                  className="reader-hero"
+                  src={heroDataUrl ?? a.imageUrl}
+                  alt=""
+                  // The original URL when src is a recovered data: URL, so the
+                  // context-menu copy/save actions see a real address.
+                  data-papr-src={heroDataUrl ? a.imageUrl : undefined}
+                  // No Referer, for the same hotlink-protection reason feed-body
+                  // images are sanitized this way (e.g. *.sinaimg.cn 403s a
+                  // request carrying our origin). See `sanitize`.
+                  referrerPolicy="no-referrer"
+                  // Same recovery as body images: hosts that *require* a Referer
+                  // (cdnfile.sspai.com) 403 the direct load, so retry through
+                  // the backend's Referer-fallback fetch before giving up.
+                  onError={() => {
+                    // A failing data: URL means the recovered bytes weren't a
+                    // renderable image — don't loop, give up.
+                    if (heroDataUrl) {
+                      setHeroBroken(true);
+                      return;
+                    }
+                    const articleId = a.id;
+                    api
+                      .fetchImage(a.imageUrl!, a.url)
+                      .then((buf) => {
+                        if (useUi.getState().selectedArticleId !== articleId)
+                          return;
+                        setHeroDataUrl(imageDataUrl(a.imageUrl!, buf));
+                      })
+                      .catch(() => {
+                        if (useUi.getState().selectedArticleId !== articleId)
+                          return;
+                        setHeroBroken(true);
+                      });
+                  }}
+                />
+              )
+            )}
 
-          {a.enclosures
-            .filter((e) => e.mimeType?.startsWith("audio"))
-            .map((e, i) => {
-              const isPlaying = playingSrc === e.url;
-              return (
+            {a.enclosures
+              .filter((e) => e.mimeType?.startsWith("audio"))
+              .map((e, i) => {
+                const isPlaying = playingSrc === e.url;
+                return (
+                  <button
+                    type="button"
+                    className={`episode ${isPlaying ? "playing" : ""}`}
+                    // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                    key={`a${i}`}
+                    onClick={() =>
+                      playTrack({
+                        articleId: a.id,
+                        title: a.title,
+                        feedTitle: a.feedTitle,
+                        src: e.url,
+                      })
+                    }
+                  >
+                    <span className="episode-play">
+                      <Icon name={isPlaying ? "pause" : "play"} size={15} />
+                    </span>
+                    <span className="episode-text">
+                      {isPlaying
+                        ? t("reader.episodePlaying")
+                        : t("reader.episodePlay")}
+                    </span>
+                  </button>
+                );
+              })}
+            {a.enclosures
+              .filter((e) => e.mimeType?.startsWith("video"))
+              .map((e, i) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                <div className="enclosure" key={`v${i}`}>
+                  {/* biome-ignore lint/a11y/useMediaCaption: pre-existing accessibility pattern preserved during Biome adoption */}
+                  <video controls src={e.url} />
+                </div>
+              ))}
+
+            {showToggle && (
+              // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+              <div
+                className="tr-toggle"
+                role="group"
+                aria-label={t("reader.tbTranslate")}
+              >
                 <button
-                  className={`episode ${isPlaying ? "playing" : ""}`}
-                  key={`a${i}`}
-                  onClick={() =>
-                    playTrack({
-                      articleId: a.id,
-                      title: a.title,
-                      feedTitle: a.feedTitle,
-                      src: e.url,
-                    })
-                  }
+                  type="button"
+                  className={!showTranslation ? "on" : ""}
+                  aria-pressed={!showTranslation}
+                  onClick={() => setShowTranslation(false)}
                 >
-                  <span className="episode-play">
-                    <Icon name={isPlaying ? "pause" : "play"} size={15} />
-                  </span>
-                  <span className="episode-text">
-                    {isPlaying
-                      ? t("reader.episodePlaying")
-                      : t("reader.episodePlay")}
-                  </span>
+                  {t("reader.original")}
                 </button>
-              );
-            })}
-          {a.enclosures
-            .filter((e) => e.mimeType?.startsWith("video"))
-            .map((e, i) => (
-              <div className="enclosure" key={`v${i}`}>
-                <video controls src={e.url} />
-              </div>
-            ))}
-
-          {showToggle && (
-            <div className="tr-toggle" role="group" aria-label={t("reader.tbTranslate")}>
-              <button
-                className={!showTranslation ? "on" : ""}
-                aria-pressed={!showTranslation}
-                onClick={() => setShowTranslation(false)}
-              >
-                {t("reader.original")}
-              </button>
-              <button
-                className={showTranslation ? "on" : ""}
-                aria-pressed={showTranslation}
-                onClick={() => setShowTranslation(true)}
-              >
-                {t("reader.translation")}
-              </button>
-              {/* Temporary per-article switchers — change engine or language for
+                <button
+                  type="button"
+                  className={showTranslation ? "on" : ""}
+                  aria-pressed={showTranslation}
+                  onClick={() => setShowTranslation(true)}
+                >
+                  {t("reader.translation")}
+                </button>
+                {/* Temporary per-article switchers — change engine or language for
                   this translation only, without touching the configured defaults;
                   switching re-translates with the new choice straight away. */}
-              <select
-                className="s-select tr-sel"
-                value={engine}
-                aria-label={t("reader.translateEngine")}
-                onChange={(e) => {
-                  setTmpEngine(e.target.value);
-                  run(targetLang, e.target.value);
-                }}
-              >
-                <option value="llm">{t("reader.translateEngineLlm")}</option>
-                <option value="google">Google</option>
-                <option value="deepl">DeepL</option>
-                <option value="bing">Bing</option>
-              </select>
-              <select
-                className="s-select tr-sel"
-                value={targetLang}
-                aria-label={t("reader.translateTitle")}
-                onChange={(e) => {
-                  setTmpLang(e.target.value);
-                  run(e.target.value, engine);
-                }}
-              >
-                {LANGUAGES.map((l) => (
-                  <option key={l.code} value={l.code}>
-                    {l.label}
-                  </option>
-                ))}
-              </select>
-              {translating && (
-                <span className="tr-progress">
-                  {t("reader.translating")}
-                  {jobForTarget && jobForTarget.total > 0 &&
-                    ` ${jobForTarget.done}/${jobForTarget.total}`}
-                </span>
-              )}
-            </div>
-          )}
+                <select
+                  className="s-select tr-sel"
+                  value={engine}
+                  aria-label={t("reader.translateEngine")}
+                  onChange={(e) => {
+                    setTmpEngine(e.target.value);
+                    run(targetLang, e.target.value);
+                  }}
+                >
+                  <option value="llm">{t("reader.translateEngineLlm")}</option>
+                  <option value="google">Google</option>
+                  <option value="deepl">DeepL</option>
+                  <option value="bing">Bing</option>
+                </select>
+                <select
+                  className="s-select tr-sel"
+                  value={targetLang}
+                  aria-label={t("reader.translateTitle")}
+                  onChange={(e) => {
+                    setTmpLang(e.target.value);
+                    run(e.target.value, engine);
+                  }}
+                >
+                  {LANGUAGES.map((l) => (
+                    <option key={l.code} value={l.code}>
+                      {l.label}
+                    </option>
+                  ))}
+                </select>
+                {translating && (
+                  <span className="tr-progress">
+                    {t("reader.translating")}
+                    {jobForTarget &&
+                      jobForTarget.total > 0 &&
+                      ` ${jobForTarget.done}/${jobForTarget.total}`}
+                  </span>
+                )}
+              </div>
+            )}
 
-          <div
-            className="article-body"
-            ref={bodyRef}
-            onClick={handleBodyClick}
-            dangerouslySetInnerHTML={{
-              __html: displayBody || `<p><em>${t("reader.noContent")}</em></p>`,
-            }}
-          />
-        </article>
-        {a && (
-          <RelatedArticles
-            articleId={a.id}
-            onSelectArticle={(item) => {
-              // Push the current position onto the reader back stack so ←
-              // returns here; don't touch the list filters/selection.
-              useUi.getState().jumpToCitedArticle(item.id, {
-                articleId: a.id,
-                title: a.title,
-                scrollTop: scrollRef.current?.scrollTop ?? 0,
-                isMergedDigest: a.articleKind === "ai_merged",
-              });
-            }}
-          />
-        )}
-      </div>
+            {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
+            {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
+            <div
+              className="article-body"
+              ref={bodyRef}
+              onClick={handleBodyClick}
+              // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
+              dangerouslySetInnerHTML={{
+                __html:
+                  displayBody || `<p><em>${t("reader.noContent")}</em></p>`,
+              }}
+            />
+          </article>
+          {a && (
+            <RelatedArticles
+              articleId={a.id}
+              onSelectArticle={(item) => {
+                // Push the current position onto the reader back stack so ←
+                // returns here; don't touch the list filters/selection.
+                useUi.getState().jumpToCitedArticle(item.id, {
+                  articleId: a.id,
+                  title: a.title,
+                  scrollTop: scrollRef.current?.scrollTop ?? 0,
+                  isMergedDigest: a.articleKind === "ai_merged",
+                });
+              }}
+            />
+          )}
+        </div>
       )}
 
       {lightbox && (
@@ -2448,127 +2663,150 @@ export default function Reader({ onToast }: Props) {
         />
       )}
 
-      {ctxMenu && (() => {
-        const selectionMatchesLink = Boolean(
-          ctxMenu.linkUrl &&
-            ctxMenu.selection &&
-            urlsMatchIgnoringTrailingSlash(ctxMenu.selection, ctxMenu.linkUrl),
-        );
-        const linkMatchesArticle = Boolean(
-          ctxMenu.linkUrl &&
-            a.url &&
-            urlsMatchIgnoringTrailingSlash(ctxMenu.linkUrl, a.url),
-        );
-        const showCopyArticleLink = Boolean(a.url && !linkMatchesArticle);
-        return (
-          <ContextMenu
-            x={ctxMenu.x}
-            y={ctxMenu.y}
-            preserveSelection={
-              ctxMenu.hasActiveRange || Boolean(ctxMenu.selection) || undefined
-            }
-            items={[
-              ...(ctxMenu.selection
-                ? [
-                    ...(!selectionMatchesLink
-                      ? [
-                          {
-                            icon: "copy" as const,
-                            label: t("reader.ctxCopy"),
-                            onClick: () =>
-                              copyText(ctxMenu.selection!, "reader.textCopied"),
+      {ctxMenu &&
+        (() => {
+          const selectionMatchesLink = Boolean(
+            ctxMenu.linkUrl &&
+              ctxMenu.selection &&
+              urlsMatchIgnoringTrailingSlash(
+                ctxMenu.selection,
+                ctxMenu.linkUrl,
+              ),
+          );
+          const linkMatchesArticle = Boolean(
+            ctxMenu.linkUrl &&
+              a.url &&
+              urlsMatchIgnoringTrailingSlash(ctxMenu.linkUrl, a.url),
+          );
+          const showCopyArticleLink = Boolean(a.url && !linkMatchesArticle);
+          return (
+            <ContextMenu
+              x={ctxMenu.x}
+              y={ctxMenu.y}
+              preserveSelection={
+                ctxMenu.hasActiveRange ||
+                Boolean(ctxMenu.selection) ||
+                undefined
+              }
+              items={
+                [
+                  ...(ctxMenu.selection
+                    ? [
+                        ...(!selectionMatchesLink
+                          ? [
+                              {
+                                icon: "copy" as const,
+                                label: t("reader.ctxCopy"),
+                                onClick: () =>
+                                  copyText(
+                                    ctxMenu.selection!,
+                                    "reader.textCopied",
+                                  ),
+                              },
+                            ]
+                          : []),
+                        {
+                          icon: "sparkle" as const,
+                          label: t("reader.ctxAskAi"),
+                          onClick: () =>
+                            useUi
+                              .getState()
+                              .askAiAboutSelection(
+                                a.id,
+                                a.title,
+                                ctxMenu.selection!,
+                              ),
+                        },
+                      ]
+                    : []),
+                  ...(ctxMenu.linkUrl
+                    ? [
+                        {
+                          icon: "open" as const,
+                          label: t("reader.ctxOpenLink"),
+                          onClick: () => {
+                            openUrl(ctxMenu.linkUrl!).catch(() => {});
                           },
-                        ]
-                      : []),
-                    {
-                      icon: "sparkle" as const,
-                      label: t("reader.ctxAskAi"),
-                      onClick: () =>
-                        useUi
-                          .getState()
-                          .askAiAboutSelection(a.id, a.title, ctxMenu.selection!),
-                    },
-                  ]
-                : []),
-              ...(ctxMenu.linkUrl
-                ? [
-                    {
-                      icon: "open" as const,
-                      label: t("reader.ctxOpenLink"),
-                      onClick: () => {
-                        openUrl(ctxMenu.linkUrl!).catch(() => {});
-                      },
-                    },
-                    {
-                      icon: "copy" as const,
-                      label: t("reader.ctxCopyLink"),
-                      onClick: () => copyText(ctxMenu.linkUrl!, "reader.linkCopied"),
-                    },
-                  ]
-                : []),
-              ...(ctxMenu.imageUrl
-                ? [
-                    {
-                      icon: "arrow-down" as const,
-                      label: t("reader.ctxSaveImage"),
-                      onClick: () => saveImage(ctxMenu.imageUrl!, ctxMenu.imageUrlReferer),
-                    },
-                    {
-                      icon: "copy" as const,
-                      label: t("reader.ctxCopyImageAddress"),
-                      onClick: () =>
-                        copyText(ctxMenu.imageUrl!, "reader.imageAddressCopied"),
-                    },
-                  ]
-                : []),
-              ...(ctxMenu.selection || ctxMenu.linkUrl || ctxMenu.imageUrl
-                ? [{ separator: true as const }]
-                : []),
-              {
-                icon: aiOpen ? "sparkle-fill" : "sparkle",
-                label: t("reader.tbAiSummary"),
-                onClick: () => setAiOpen(!aiOpen),
-              },
-              {
-                icon: "chat",
-                label: t("reader.tbAiChat"),
-                onClick: () => setAiChatOpen(!aiChatOpen),
-              },
-              ...(canTranslate
-                ? [
-                    {
-                      icon: "globe",
-                      label: showTranslation
-                        ? t("reader.tbShowOriginal")
-                        : t("reader.tbTranslate"),
-                      onClick: () =>
-                        showTranslation
-                          ? setShowTranslation(false)
-                          : run(targetLang, engine),
-                    },
-                  ]
-                : []),
-              ...(showCopyArticleLink
-                ? [
-                    { separator: true as const },
-                    {
-                      icon: "copy" as const,
-                      label: t("reader.ctxCopyArticleLink"),
-                      onClick: copyLink,
-                    },
-                  ]
-                : []),
-              { separator: true },
-              {
-                icon: focusMode ? "eye-off" : "focus",
-                label: t("reader.tbFocusMode"),
-                onClick: () => setFocusMode(!focusMode),
-              },
-            ] as MenuEntry[]}
-            onClose={() => setCtxMenu(null)}
-          />
-        );
-      })()}
+                        },
+                        {
+                          icon: "copy" as const,
+                          label: t("reader.ctxCopyLink"),
+                          onClick: () =>
+                            copyText(ctxMenu.linkUrl!, "reader.linkCopied"),
+                        },
+                      ]
+                    : []),
+                  ...(ctxMenu.imageUrl
+                    ? [
+                        {
+                          icon: "arrow-down" as const,
+                          label: t("reader.ctxSaveImage"),
+                          onClick: () =>
+                            saveImage(
+                              ctxMenu.imageUrl!,
+                              ctxMenu.imageUrlReferer,
+                            ),
+                        },
+                        {
+                          icon: "copy" as const,
+                          label: t("reader.ctxCopyImageAddress"),
+                          onClick: () =>
+                            copyText(
+                              ctxMenu.imageUrl!,
+                              "reader.imageAddressCopied",
+                            ),
+                        },
+                      ]
+                    : []),
+                  ...(ctxMenu.selection || ctxMenu.linkUrl || ctxMenu.imageUrl
+                    ? [{ separator: true as const }]
+                    : []),
+                  {
+                    icon: aiOpen ? "sparkle-fill" : "sparkle",
+                    label: t("reader.tbAiSummary"),
+                    onClick: () => setAiOpen(!aiOpen),
+                  },
+                  {
+                    icon: "chat",
+                    label: t("reader.tbAiChat"),
+                    onClick: () => setAiChatOpen(!aiChatOpen),
+                  },
+                  ...(canTranslate
+                    ? [
+                        {
+                          icon: "globe",
+                          label: showTranslation
+                            ? t("reader.tbShowOriginal")
+                            : t("reader.tbTranslate"),
+                          onClick: () =>
+                            showTranslation
+                              ? setShowTranslation(false)
+                              : run(targetLang, engine),
+                        },
+                      ]
+                    : []),
+                  ...(showCopyArticleLink
+                    ? [
+                        { separator: true as const },
+                        {
+                          icon: "copy" as const,
+                          label: t("reader.ctxCopyArticleLink"),
+                          onClick: copyLink,
+                        },
+                      ]
+                    : []),
+                  { separator: true },
+                  {
+                    icon: focusMode ? "eye-off" : "focus",
+                    label: t("reader.tbFocusMode"),
+                    onClick: () => setFocusMode(!focusMode),
+                  },
+                ] as MenuEntry[]
+              }
+              onClose={() => setCtxMenu(null)}
+            />
+          );
+        })()}
     </div>
   );
 }
@@ -2606,6 +2844,7 @@ function AISummary({ article }: { article: ArticleDetail }) {
   // run settles: reopening the card mid-stream (before the old promise
   // resolves) would otherwise find `busy` still true, skip starting a run,
   // and never retry once `busy` cleared — wedging the card on an empty body.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (!open || busy || text || failed) return;
     const run = ++runRef.current;
@@ -2674,7 +2913,10 @@ function AISummary({ article }: { article: ArticleDetail }) {
   // bullets) is what's useful elsewhere.
   const onCopy = () => {
     if (!text) return;
-    navigator.clipboard.writeText(text).then(() => toast.show(t("reader.aiCopied")), () => {});
+    navigator.clipboard.writeText(text).then(
+      () => toast.show(t("reader.aiCopied")),
+      () => {},
+    );
   };
   const onRegenerate = () => {
     setText("");
@@ -2688,7 +2930,12 @@ function AISummary({ article }: { article: ArticleDetail }) {
   if (!open) return null;
 
   return (
-    <div className="ai-card" role="region" aria-label={t("reader.aiSummaryTitle")}>
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+    <div
+      className="ai-card"
+      role="region"
+      aria-label={t("reader.aiSummaryTitle")}
+    >
       <div className="ai-card-head">
         <span className="accent-ico">
           <Icon name="sparkle-fill" size={14} />
@@ -2696,6 +2943,7 @@ function AISummary({ article }: { article: ArticleDetail }) {
         <span className="ai-card-title">{t("reader.aiSummaryTitle")}</span>
         <span className="ai-card-actions">
           <button
+            type="button"
             className="tb-btn"
             onClick={onCopy}
             disabled={!text || busy}
@@ -2705,6 +2953,7 @@ function AISummary({ article }: { article: ArticleDetail }) {
             <Icon name="copy" size={13} />
           </button>
           <button
+            type="button"
             className="tb-btn"
             onClick={onRegenerate}
             disabled={busy}
@@ -2714,6 +2963,7 @@ function AISummary({ article }: { article: ArticleDetail }) {
             <Icon name="refresh" size={13} />
           </button>
           <button
+            type="button"
             className="tb-btn"
             onClick={() => useUi.getState().setAiOpen(false)}
             title={t("common.close")}
@@ -2729,14 +2979,20 @@ function AISummary({ article }: { article: ArticleDetail }) {
             <span className="ai-dot" />
             <span className="ai-dot" />
             <span className="ai-dot" />
-            <span style={{ marginLeft: 4 }}>{t("reader.aiReadingFullText")}</span>
+            <span style={{ marginLeft: 4 }}>
+              {t("reader.aiReadingFullText")}
+            </span>
           </div>
         )}
         {failed && !busy && (
           <div className="ai-error">
             <Icon name="alert" size={18} />
             <span>{t("reader.aiError")}</span>
-            <button className="empty-retry" onClick={onRegenerate}>
+            <button
+              type="button"
+              className="empty-retry"
+              onClick={onRegenerate}
+            >
               <Icon name="refresh" size={12} />
               {t("common.retry")}
             </button>
@@ -2744,9 +3000,12 @@ function AISummary({ article }: { article: ArticleDetail }) {
         )}
         {text && !failed && (
           <>
+            {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
+            {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
             <div
               className="ai-prose"
               onClick={makeLinkClickHandler(article.url)}
+              // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
               dangerouslySetInnerHTML={{ __html: html }}
             />
             <div className="ai-card-foot">{t("reader.aiDisclaimer")}</div>

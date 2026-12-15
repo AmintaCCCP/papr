@@ -3,10 +3,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
+import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
-import { useBackdropClose } from "../hooks/useBackdropClose";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import type { DiscoveryResult, FoloListPreview } from "../types";
 import Icon from "./Icon";
@@ -187,9 +187,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
       if (r.unsupported > 0)
         parts.push(t("addFeed.foloUnsupportedNote", { count: r.unsupported }));
       if (r.truncatedTotal != null)
-        parts.push(
-          t("addFeed.foloTruncatedNote", { total: r.truncatedTotal }),
-        );
+        parts.push(t("addFeed.foloTruncatedNote", { total: r.truncatedTotal }));
       onToast(parts.join(" "));
       onClose();
     },
@@ -208,6 +206,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
    *  shows a rewrite the import won't do. An in-flight fetch for the old
    *  option is dropped (its result would be accepted against inputs it
    *  wasn't asked for); a preview shown or a fetch running gets redone. */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     foloReqRef.current = null;
     if (foloUrl.trim() && (foloPreview || fetchPreview.isPending)) {
@@ -235,7 +234,10 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
         )
           importFolo.mutate();
       } else if (foloUrl.trim() && !fetchPreview.isPending) {
-        fetchPreview.mutate({ url: foloUrl.trim(), mapTwitter: foloMapTwitter });
+        fetchPreview.mutate({
+          url: foloUrl.trim(),
+          mapTwitter: foloMapTwitter,
+        });
       }
     } else {
       if (nlHost.trim() && nlUser.trim() && nlPass && !addNewsletter.isPending)
@@ -277,11 +279,11 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
     nlHost.trim() !== "" && nlUser.trim() !== "" && nlPass !== "";
 
   const showDiscovery = tab === "feed" && debounced.length >= 2;
-  const hasResults =
-    grouped.scraped.length > 0 || grouped.byCategory.size > 0;
+  const hasResults = grouped.scraped.length > 0 || grouped.byCategory.size > 0;
 
   return (
     <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="modal"
         ref={dialogRef}
@@ -295,6 +297,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
         {/* Source-type tabs: a plain feed/site URL, or an IMAP mailbox. */}
         <div className="seg" role="tablist" style={{ marginBottom: 4 }}>
           <button
+            type="button"
             role="tab"
             aria-selected={tab === "feed"}
             className={`seg-btn${tab === "feed" ? " active" : ""}`}
@@ -303,6 +306,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
             {t("addFeed.tabFeed")}
           </button>
           <button
+            type="button"
             role="tab"
             aria-selected={tab === "newsletter"}
             className={`seg-btn${tab === "newsletter" ? " active" : ""}`}
@@ -311,6 +315,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
             {t("addFeed.tabNewsletter")}
           </button>
           <button
+            type="button"
             role="tab"
             aria-selected={tab === "folo"}
             className={`seg-btn${tab === "folo" ? " active" : ""}`}
@@ -326,6 +331,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
             <input
               className="modal-input"
               type="text"
+              // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
               autoFocus
               placeholder={t("addFeed.discoverPlaceholder")}
               aria-label={t("addFeed.urlLabel")}
@@ -418,6 +424,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
             <input
               className="modal-input"
               type="text"
+              // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
               autoFocus
               placeholder={t("addFeed.foloUrlPlaceholder")}
               aria-label={t("addFeed.foloUrlLabel")}
@@ -429,9 +436,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
               }}
             />
             {fetchPreview.isError && (
-              <div className="modal-error">
-                {errorText(fetchPreview.error)}
-              </div>
+              <div className="modal-error">{errorText(fetchPreview.error)}</div>
             )}
             {foloPreview && (
               <div className="folo-preview">
@@ -462,6 +467,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
                 <div className="folo-feed-list">
                   {foloPreview.feeds.map((f, i) => (
                     <div
+                      // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
                       key={`${i}-${f.url}`}
                       className={`discover-row${f.unsupported ? " folo-unsupported" : ""}`}
                     >
@@ -529,6 +535,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
             <input
               className="modal-input"
               type="text"
+              // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
               autoFocus
               placeholder={t("addFeed.nlTitlePlaceholder")}
               aria-label={t("addFeed.nlTitleLabel")}
@@ -600,11 +607,12 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
         )}
 
         <div className="modal-actions">
-          <button className="s-btn" onClick={onClose}>
+          <button type="button" className="s-btn" onClick={onClose}>
             {t("common.cancel")}
           </button>
           {tab === "feed" ? (
             <button
+              type="button"
               className="s-btn primary"
               onClick={submit}
               disabled={!url.trim() || add.isPending}
@@ -614,6 +622,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
             </button>
           ) : tab === "folo" ? (
             <button
+              type="button"
               className="s-btn primary"
               onClick={submit}
               disabled={
@@ -635,6 +644,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
             </button>
           ) : (
             <button
+              type="button"
               className="s-btn primary"
               onClick={submit}
               disabled={!newsletterReady || addNewsletter.isPending}
@@ -664,6 +674,7 @@ function DiscoverRow({
   addLabel: string;
 }) {
   return (
+    // biome-ignore lint/a11y/useFocusableInteractive: pre-existing accessibility pattern preserved during Biome adoption
     <div className="discover-row" role="option" aria-selected={false}>
       <div className="discover-text">
         <span className="discover-title">{result.title}</span>
@@ -675,6 +686,7 @@ function DiscoverRow({
         )}
       </div>
       <button
+        type="button"
         className="s-btn discover-add"
         onClick={onSubscribe}
         disabled={disabled}

@@ -5,8 +5,9 @@
  * assigns its API to `module.exports` when a CommonJS `module` is present.
  * `createRequire` lets this ESM test file `require()` it directly.
  */
-import { describe, it, expect } from "vitest";
+
 import { createRequire } from "node:module";
+import { describe, expect, it } from "vitest";
 
 const require = createRequire(import.meta.url);
 const PaprDetect = require("../src/detect.js");
@@ -23,7 +24,14 @@ const {
 describe("detectDeclaredFeeds", () => {
   it("finds an RSS link", () => {
     const feeds = detectDeclaredFeeds(
-      [{ rel: "alternate", type: "application/rss+xml", href: "/feed.xml", title: "Blog" }],
+      [
+        {
+          rel: "alternate",
+          type: "application/rss+xml",
+          href: "/feed.xml",
+          title: "Blog",
+        },
+      ],
       "https://example.com/posts",
     );
     expect(feeds).toHaveLength(1);
@@ -35,8 +43,16 @@ describe("detectDeclaredFeeds", () => {
   it("finds atom and json feeds", () => {
     const feeds = detectDeclaredFeeds(
       [
-        { rel: "alternate", type: "application/atom+xml", href: "https://x.com/atom" },
-        { rel: "alternate", type: "application/feed+json", href: "https://x.com/feed.json" },
+        {
+          rel: "alternate",
+          type: "application/atom+xml",
+          href: "https://x.com/atom",
+        },
+        {
+          rel: "alternate",
+          type: "application/feed+json",
+          href: "https://x.com/feed.json",
+        },
       ],
       "https://x.com",
     );
@@ -56,7 +72,13 @@ describe("detectDeclaredFeeds", () => {
 
   it("falls back to the feed URL when no title is given", () => {
     const feeds = detectDeclaredFeeds(
-      [{ rel: "alternate", type: "application/rss+xml", href: "https://x.com/feed" }],
+      [
+        {
+          rel: "alternate",
+          type: "application/rss+xml",
+          href: "https://x.com/feed",
+        },
+      ],
       "https://x.com",
     );
     expect(feeds[0].title).toBe("https://x.com/feed");
@@ -67,7 +89,11 @@ describe("detectDeclaredFeeds", () => {
       [
         { rel: "alternate", type: "text/html", href: "https://x.com/amp" },
         { rel: "stylesheet", type: "text/css", href: "https://x.com/app.css" },
-        { rel: "alternate", type: "application/rss+xml", href: "https://x.com/feed" },
+        {
+          rel: "alternate",
+          type: "application/rss+xml",
+          href: "https://x.com/feed",
+        },
       ],
       "https://x.com",
     );
@@ -77,7 +103,13 @@ describe("detectDeclaredFeeds", () => {
 
   it("matches rel tokens case-insensitively and within a list", () => {
     const feeds = detectDeclaredFeeds(
-      [{ rel: "ALTERNATE home", type: "application/rss+xml", href: "https://x.com/feed" }],
+      [
+        {
+          rel: "ALTERNATE home",
+          type: "application/rss+xml",
+          href: "https://x.com/feed",
+        },
+      ],
       "https://x.com",
     );
     expect(feeds).toHaveLength(1);
@@ -86,8 +118,16 @@ describe("detectDeclaredFeeds", () => {
   it("deduplicates identical feed URLs", () => {
     const feeds = detectDeclaredFeeds(
       [
-        { rel: "alternate", type: "application/rss+xml", href: "https://x.com/feed" },
-        { rel: "alternate", type: "application/rss+xml", href: "https://x.com/feed" },
+        {
+          rel: "alternate",
+          type: "application/rss+xml",
+          href: "https://x.com/feed",
+        },
+        {
+          rel: "alternate",
+          type: "application/rss+xml",
+          href: "https://x.com/feed",
+        },
       ],
       "https://x.com",
     );
@@ -121,7 +161,8 @@ describe("detectWellKnown — YouTube", () => {
   });
 
   it("resolves a vanity @handle URL using page HTML", () => {
-    const html = '<html><script>{"channelId":"UCXuqSBlHAE6Xw-yeJA0Tunw"}</script></html>';
+    const html =
+      '<html><script>{"channelId":"UCXuqSBlHAE6Xw-yeJA0Tunw"}</script></html>';
     const r = detectWellKnown("https://www.youtube.com/@veritasium", html);
     expect(r.feedUrl).toContain("channel_id=UCXuqSBlHAE6Xw-yeJA0Tunw");
   });
@@ -224,7 +265,11 @@ describe("detectFeeds", () => {
     const feeds = detectFeeds({
       pageUrl: "https://www.reddit.com/r/rust",
       links: [
-        { rel: "alternate", type: "application/rss+xml", href: "https://www.reddit.com/r/rust.rss" },
+        {
+          rel: "alternate",
+          type: "application/rss+xml",
+          href: "https://www.reddit.com/r/rust.rss",
+        },
       ],
     });
     expect(feeds.length).toBeGreaterThanOrEqual(1);
@@ -235,7 +280,11 @@ describe("detectFeeds", () => {
     const feeds = detectFeeds({
       pageUrl: "https://www.reddit.com/r/rust",
       links: [
-        { rel: "alternate", type: "application/rss+xml", href: "https://www.reddit.com/r/rust/.rss" },
+        {
+          rel: "alternate",
+          type: "application/rss+xml",
+          href: "https://www.reddit.com/r/rust/.rss",
+        },
       ],
     });
     const urls = feeds.map((f) => f.feedUrl);
@@ -243,7 +292,9 @@ describe("detectFeeds", () => {
   });
 
   it("returns an empty list for a plain page with no feeds", () => {
-    expect(detectFeeds({ pageUrl: "https://example.com", links: [] })).toEqual([]);
+    expect(detectFeeds({ pageUrl: "https://example.com", links: [] })).toEqual(
+      [],
+    );
   });
 
   it("tolerates missing input", () => {

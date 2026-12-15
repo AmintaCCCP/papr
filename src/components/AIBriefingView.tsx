@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useTranslation } from "react-i18next";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { useUi } from "../store";
 import { renderMarkdown } from "../lib/markdown";
 import { isMac } from "../lib/platform";
+import { useUi } from "../store";
 import { reportError, toast } from "../toast";
 import type { AiBriefing } from "../types";
 import Icon from "./Icon";
@@ -72,10 +72,22 @@ export default function AIBriefingView() {
     label: string;
   } => {
     if (scopeKey === "unread") {
-      return { folderId: null, feedId: null, unreadOnly: true, starredOnly: false, label: t("smart.unread") };
+      return {
+        folderId: null,
+        feedId: null,
+        unreadOnly: true,
+        starredOnly: false,
+        label: t("smart.unread"),
+      };
     }
     if (scopeKey === "starred") {
-      return { folderId: null, feedId: null, unreadOnly: false, starredOnly: true, label: t("smart.starred") };
+      return {
+        folderId: null,
+        feedId: null,
+        unreadOnly: false,
+        starredOnly: true,
+        label: t("smart.starred"),
+      };
     }
     if (scopeKey.startsWith("folder:")) {
       const fid = Number(scopeKey.slice(7));
@@ -99,7 +111,13 @@ export default function AIBriefingView() {
         label: f?.title ?? t("smart.all"),
       };
     }
-    return { folderId: null, feedId: null, unreadOnly: false, starredOnly: false, label: t("smart.all") };
+    return {
+      folderId: null,
+      feedId: null,
+      unreadOnly: false,
+      starredOnly: false,
+      label: t("smart.all"),
+    };
   };
 
   const generate = async () => {
@@ -163,13 +181,16 @@ export default function AIBriefingView() {
     }
   };
 
-  const displayMarkdown = streaming ? streamText : activeBriefing?.content ?? "";
+  const displayMarkdown = streaming
+    ? streamText
+    : (activeBriefing?.content ?? "");
   const renderedHtml = useMemo(
     () => (displayMarkdown ? renderMarkdown(displayMarkdown) : ""),
     [displayMarkdown],
   );
 
   return (
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div className="briefing-view" role="main" aria-label={t("briefing.title")}>
       <div
         className="briefing-header"
@@ -183,7 +204,12 @@ export default function AIBriefingView() {
         </div>
 
         <div className="briefing-controls">
-          <div className="briefing-days" role="group" aria-label={t("briefing.timeRange")}>
+          {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
+          <div
+            className="briefing-days"
+            role="group"
+            aria-label={t("briefing.timeRange")}
+          >
             {DAY_OPTIONS.map((d) => (
               <button
                 key={d}
@@ -237,12 +263,15 @@ export default function AIBriefingView() {
         <aside className="briefing-history" aria-label={t("briefing.history")}>
           <div className="briefing-history-head">{t("briefing.history")}</div>
           {list.length === 0 ? (
-            <div className="briefing-history-empty">{t("briefing.noHistory")}</div>
+            <div className="briefing-history-empty">
+              {t("briefing.noHistory")}
+            </div>
           ) : (
             <div className="briefing-history-list">
               {list.map((b) => {
                 const isSel = !streaming && activeBriefing?.id === b.id;
                 return (
+                  // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
                   <div
                     key={b.id}
                     className={`briefing-history-item ${isSel ? "active" : ""}`}
@@ -261,7 +290,9 @@ export default function AIBriefingView() {
                     <div className="briefing-history-meta">
                       <span>{b.createdAt.slice(0, 16)}</span>
                       <span>·</span>
-                      <span>{t("briefing.articleCount", { count: b.articleCount })}</span>
+                      <span>
+                        {t("briefing.articleCount", { count: b.articleCount })}
+                      </span>
                     </div>
                     <button
                       type="button"
@@ -290,7 +321,11 @@ export default function AIBriefingView() {
               </div>
               <h3>{t("briefing.emptyTitle")}</h3>
               <p>{t("briefing.emptyDesc")}</p>
-              <button type="button" className="s-btn primary" onClick={generate}>
+              <button
+                type="button"
+                className="s-btn primary"
+                onClick={generate}
+              >
                 <Icon name="sparkle" size={13} />
                 {t("briefing.generateNow")}
               </button>
@@ -305,7 +340,9 @@ export default function AIBriefingView() {
                       <span>{activeBriefing.createdAt.slice(0, 16)}</span>
                       <span>·</span>
                       <span>
-                        {t("briefing.articleCount", { count: activeBriefing.articleCount })}
+                        {t("briefing.articleCount", {
+                          count: activeBriefing.articleCount,
+                        })}
                       </span>
                     </div>
                   </div>
@@ -327,9 +364,12 @@ export default function AIBriefingView() {
                 </div>
               )}
               {renderedHtml && (
+                // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
+                // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
                 <div
                   className="ai-prose briefing-prose"
                   onClick={handleBriefingLinkClick}
+                  // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
                   dangerouslySetInnerHTML={{ __html: renderedHtml }}
                 />
               )}

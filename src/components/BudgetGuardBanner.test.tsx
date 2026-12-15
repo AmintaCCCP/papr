@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import BudgetGuardBanner from "./BudgetGuardBanner";
-import { useUi } from "../store";
 import i18n from "../i18n";
+import { useUi } from "../store";
 import type { BudgetStatus } from "../types";
+import BudgetGuardBanner from "./BudgetGuardBanner";
 
 const h = vi.hoisted(() => {
   if (
@@ -45,7 +45,11 @@ const status = (s: BudgetStatus["state"]): BudgetStatus => ({
 });
 
 beforeEach(() => {
-  useUi.setState({ budgetBanner: null, budgetWarningDismissed: false, budgetBypassOnce: false });
+  useUi.setState({
+    budgetBanner: null,
+    budgetWarningDismissed: false,
+    budgetBypassOnce: false,
+  });
 });
 
 afterEach(cleanup);
@@ -64,7 +68,9 @@ describe("BudgetGuardBanner", () => {
   it("renders the fallback state and arms the one-shot bypass", () => {
     useUi.setState({ budgetBanner: status("exceeded_fallback") });
     const { container, getByText } = render(<BudgetGuardBanner />);
-    expect(container.querySelector(".budget-banner.is-fallback")).not.toBeNull();
+    expect(
+      container.querySelector(".budget-banner.is-fallback"),
+    ).not.toBeNull();
     expect(container.textContent).toContain("qwen2.5:7b");
 
     fireEvent.click(getByText(i18n.t("budget.banner.allowOnce")));

@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
+import { useUi } from "../store";
 import ArticleList from "./ArticleList";
 import Reader from "./Reader";
-import { useUi } from "../store";
-import i18n from "../i18n";
 
 // The AI-dedup navigation loop, executed against the real Reader + ArticleList
 // components: a merged digest cites its source articles with `papr://article/<id>`
@@ -209,8 +215,12 @@ describe("Reader dedup navigation (citations, back stack, unread-only guard)", (
       expect(el).toBeTruthy();
       return el!;
     });
-    expect(banner.textContent).toContain(i18n.t("dedup.mergedBanner", { count: 1 }));
-    const undo = container.querySelector(".reader-merged-undo") as HTMLButtonElement;
+    expect(banner.textContent).toContain(
+      i18n.t("dedup.mergedBanner", { count: 1 }),
+    );
+    const undo = container.querySelector(
+      ".reader-merged-undo",
+    ) as HTMLButtonElement;
     expect(undo).toBeTruthy();
     expect(undo.textContent).toBe(i18n.t("dedup.undoMerge"));
 
@@ -227,7 +237,9 @@ describe("Reader dedup navigation (citations, back stack, unread-only guard)", (
     useUi.setState({ selectedArticleId: 101 });
     const { container } = renderWithQc(<Reader onToast={() => {}} />);
 
-    await waitFor(() => expect(container.querySelector(".article-body")).toBeTruthy());
+    await waitFor(() =>
+      expect(container.querySelector(".article-body")).toBeTruthy(),
+    );
     const cite = container.querySelector('a[href="papr://article/202"]');
     expect(cite).toBeTruthy();
     fireEvent.click(cite!);

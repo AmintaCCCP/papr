@@ -31,7 +31,11 @@ describe("decideAutoTranslate", () => {
   });
 
   it("holds off while the settings are loading, despite the fallback args", () => {
-    const d = decideAutoTranslate({ ...base, configReady: false, ...fallbacks });
+    const d = decideAutoTranslate({
+      ...base,
+      configReady: false,
+      ...fallbacks,
+    });
     expect(d.proceed).toBe(false);
     expect(d.start).toBe(false);
   });
@@ -41,7 +45,8 @@ describe("decideAutoTranslate", () => {
     // settings afterwards. The first decision (settings in flight) must not
     // start; the second (settings loaded) must carry the saved values.
     expect(
-      decideAutoTranslate({ ...base, configReady: false, ...fallbacks }).proceed,
+      decideAutoTranslate({ ...base, configReady: false, ...fallbacks })
+        .proceed,
     ).toBe(false);
     expect(decideAutoTranslate(base)).toEqual({
       proceed: true,
@@ -54,7 +59,11 @@ describe("decideAutoTranslate", () => {
   it("skips auto-translate when the settings query failed (config never ready), leaving the toolbar path untouched", () => {
     // A failed query never reaches isSuccess, so configReady stays false and
     // the decision stays blocked for the session.
-    const d = decideAutoTranslate({ ...base, configReady: false, ...fallbacks });
+    const d = decideAutoTranslate({
+      ...base,
+      configReady: false,
+      ...fallbacks,
+    });
     expect(d.proceed).toBe(false);
   });
 
@@ -70,7 +79,10 @@ describe("decideAutoTranslate", () => {
     const cases: Array<[string, Partial<typeof base>]> = [
       ["nothing asks for translation", { requested: false }],
       ["no article is open", { articleId: null }],
-      ["the open mode is unknown (feed list still loading)", { openModeKnown: false }],
+      [
+        "the open mode is unknown (feed list still loading)",
+        { openModeKnown: false },
+      ],
       ["the rule-action fetch is in flight", { rulesFetching: true }],
       ["a full-text extraction is blocking", { extractionBlocking: true }],
       ["there is no body to translate", { canTranslate: false }],

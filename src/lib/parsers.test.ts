@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-  PARSER_KEYS,
-  PARSER_SOURCE_TYPES,
   defaultParsers,
   isParserSourceType,
+  PARSER_KEYS,
+  PARSER_SOURCE_TYPES,
   parseParsers,
   parserReady,
 } from "./parsers";
@@ -37,8 +37,12 @@ describe("parseParsers", () => {
     expect(parseParsers('{"x":{"enabled":"yes"}}').x.enabled).toBe(false);
     expect(parseParsers('{"x":{"enabled":1}}').x.enabled).toBe(false);
     // Blank credentials are stored as undefined, not empty strings.
-    expect(parseParsers('{"x":{"authToken":"   "}}').x.authToken).toBeUndefined();
-    expect(parseParsers('{"kuaishou":{"cookie":""}}').kuaishou.cookie).toBeUndefined();
+    expect(
+      parseParsers('{"x":{"authToken":"   "}}').x.authToken,
+    ).toBeUndefined();
+    expect(
+      parseParsers('{"kuaishou":{"cookie":""}}').kuaishou.cookie,
+    ).toBeUndefined();
   });
 
   it("covers every registered parser key", () => {
@@ -56,9 +60,9 @@ describe("parserReady", () => {
     expect(parserReady("x", { enabled: false })).toBe(false);
     expect(parserReady("x", { enabled: true, authToken: "a" })).toBe(false);
     expect(parserReady("x", { enabled: true, ct0: "c" })).toBe(false);
-    expect(
-      parserReady("x", { enabled: true, authToken: "a", ct0: "c" }),
-    ).toBe(true);
+    expect(parserReady("x", { enabled: true, authToken: "a", ct0: "c" })).toBe(
+      true,
+    );
   });
 
   it("treats the cookie as the credential for the cookie-based parsers", () => {
@@ -66,7 +70,9 @@ describe("parserReady", () => {
     expect(parserReady("xiaohongshu", { enabled: true, cookie: "a=1" })).toBe(
       true,
     );
-    expect(parserReady("kuaishou", { enabled: true, cookie: "a=1" })).toBe(true);
+    expect(parserReady("kuaishou", { enabled: true, cookie: "a=1" })).toBe(
+      true,
+    );
     // authToken/ct0 never satisfy the cookie parsers.
     expect(
       parserReady("xiaohongshu", { enabled: true, authToken: "a", ct0: "c" }),

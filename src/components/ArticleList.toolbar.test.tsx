@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import ArticleList from "./ArticleList";
-import { useUi } from "../store";
 import i18n from "../i18n";
+import { useUi } from "../store";
 import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
+import ArticleList from "./ArticleList";
 
 vi.hoisted(() => {
   if (
@@ -82,10 +88,11 @@ describe("ArticleList toolbar controls", () => {
   it("renders separate auto-translate toggle and AI dedup action outside any segmented group", async () => {
     const { container } = renderToolbar();
 
-    const toggle = await waitFor(() =>
-      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    const toggle = await waitFor(
+      () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
-    const dedupBtn = container.querySelector<HTMLButtonElement>(".list-action-btn");
+    const dedupBtn =
+      container.querySelector<HTMLButtonElement>(".list-action-btn");
 
     expect(toggle).toBeTruthy();
     expect(dedupBtn).toBeTruthy();
@@ -98,7 +105,9 @@ describe("ArticleList toolbar controls", () => {
     expect(toggle.closest(".list-toolbar")).toBe(toolbar);
     expect(dedupBtn!.closest(".list-toolbar")).toBe(toolbar);
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
-    expect(toggle.getAttribute("title")).toBe(i18n.t("articleList.translateToggleOff"));
+    expect(toggle.getAttribute("title")).toBe(
+      i18n.t("articleList.translateToggleOff"),
+    );
     // The toggle stays disabled until the stored mode has been read.
     await waitFor(() => expect(toggle.disabled).toBe(false));
 
@@ -109,7 +118,9 @@ describe("ArticleList toolbar controls", () => {
     await waitFor(() => {
       expect(toggle.getAttribute("aria-pressed")).toBe("true");
       expect(toggle.classList.contains("on")).toBe(true);
-      expect(toggle.getAttribute("title")).toBe(i18n.t("articleList.translateToggleOn"));
+      expect(toggle.getAttribute("title")).toBe(
+        i18n.t("articleList.translateToggleOn"),
+      );
     });
 
     fireEvent.click(toggle);
@@ -139,8 +150,8 @@ describe("ArticleList toolbar controls", () => {
     );
 
     const { container } = renderToolbar();
-    const toggle = await waitFor(() =>
-      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    const toggle = await waitFor(
+      () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
     await waitFor(() => expect(toggle.disabled).toBe(false));
 
@@ -175,8 +186,8 @@ describe("ArticleList toolbar controls", () => {
     );
 
     const { container } = renderToolbar();
-    const toggle = await waitFor(() =>
-      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    const toggle = await waitFor(
+      () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
     expect(toggle.disabled).toBe(true);
     fireEvent.click(toggle);
@@ -208,7 +219,9 @@ describe("ArticleList toolbar controls", () => {
 
     const originalBtn = group.querySelectorAll("button")[0];
     const autoBtn = group.querySelectorAll("button")[1];
-    expect(originalBtn.textContent).toBe(i18n.t("articleList.translateOffShort"));
+    expect(originalBtn.textContent).toBe(
+      i18n.t("articleList.translateOffShort"),
+    );
     expect(autoBtn.textContent).toBe(i18n.t("articleList.translateAutoShort"));
 
     fireEvent.click(originalBtn);
@@ -217,8 +230,8 @@ describe("ArticleList toolbar controls", () => {
     });
     expect(h.setSetting).toHaveBeenCalledTimes(1);
 
-    const toggle = await waitFor(() =>
-      container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
+    const toggle = await waitFor(
+      () => container.querySelector<HTMLButtonElement>(".list-toggle-btn")!,
     );
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
   });

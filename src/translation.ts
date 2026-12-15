@@ -98,9 +98,15 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
           engine,
           (e) => {
             if (e.type === "start") {
-              patchIfCurrent(articleId, token, (j) => ({ ...j, total: e.data.total }));
+              patchIfCurrent(articleId, token, (j) => ({
+                ...j,
+                total: e.data.total,
+              }));
             } else if (e.type === "title") {
-              patchIfCurrent(articleId, token, (j) => ({ ...j, title: e.data.title }));
+              patchIfCurrent(articleId, token, (j) => ({
+                ...j,
+                title: e.data.title,
+              }));
             } else if (e.type === "batch") {
               patchIfCurrent(articleId, token, (j) => ({
                 ...j,

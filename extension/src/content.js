@@ -9,7 +9,7 @@
  * `detect.js` is listed before this file in the manifest's `content_scripts`,
  * so `globalThis.PaprDetect` is already defined here.
  */
-(function () {
+(() => {
   "use strict";
 
   /** Snapshot the page's `<link>` tags as plain descriptors. */
@@ -65,7 +65,7 @@
 
   // The popup asks the active tab for its feeds on open. The response is
   // synchronous, so the listener does not return `true`.
-  chrome.runtime.onMessage.addListener(function (msg, _sender, sendResponse) {
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg && msg.type === "get-feeds") {
       sendResponse({ feeds: detect(), pageUrl: location.href });
     }
@@ -79,7 +79,7 @@
     // <link> tag — synchronously per mutation would pile up needless work on
     // the main thread; coalesce a burst into a single trailing report.
     let timer = 0;
-    const observer = new MutationObserver(function () {
+    const observer = new MutationObserver(() => {
       cached = null;
       clearTimeout(timer);
       timer = setTimeout(report, 300);
@@ -87,7 +87,7 @@
     observer.observe(document.head, { childList: true, subtree: true });
     // Stop observing when the page is torn down — an SPA that mutates its
     // <head> forever would otherwise keep the observer (and `detect()`) alive.
-    window.addEventListener("pagehide", function () {
+    window.addEventListener("pagehide", () => {
       observer.disconnect();
       clearTimeout(timer);
     });

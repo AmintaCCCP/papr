@@ -24,11 +24,15 @@ const h = vi.hoisted(() => ({ preview: vi.fn(), suggest: vi.fn() }));
 
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
-  return { ...actual, topicPreviewMatches: h.preview, topicSuggestTags: h.suggest };
+  return {
+    ...actual,
+    topicPreviewMatches: h.preview,
+    topicSuggestTags: h.suggest,
+  };
 });
 
-import TopicEditorDialog from "./TopicEditorDialog";
 import type { Topic } from "../types";
+import TopicEditorDialog from "./TopicEditorDialog";
 
 const noMatches = {
   totalMatches: 0,
@@ -88,8 +92,12 @@ describe("TopicEditorDialog", () => {
 
   it("runs one preview per typing pause and none for a colour change", async () => {
     vi.useFakeTimers();
-    const { container } = render(<TopicEditorDialog onSaved={() => {}} onClose={() => {}} />);
-    const nameInput = container.querySelector<HTMLInputElement>(".topic-dialog-body input")!;
+    const { container } = render(
+      <TopicEditorDialog onSaved={() => {}} onClose={() => {}} />,
+    );
+    const nameInput = container.querySelector<HTMLInputElement>(
+      ".topic-dialog-body input",
+    )!;
 
     for (const value of ["A", "AI", "AI A", "AI Agent"]) {
       fireEvent.change(nameInput, { target: { value } });
@@ -105,26 +113,36 @@ describe("TopicEditorDialog", () => {
   });
 
   it("uses the settings shell, a fixed preview slot and the close button", () => {
-    const { container } = render(<TopicEditorDialog onSaved={() => {}} onClose={() => {}} />);
+    const { container } = render(
+      <TopicEditorDialog onSaved={() => {}} onClose={() => {}} />,
+    );
     // Reserved even with no result yet: the dialog must not resize as the
     // preview fills in.
-    expect(container.querySelector(".topic-dialog .topic-preview")).not.toBeNull();
+    expect(
+      container.querySelector(".topic-dialog .topic-preview"),
+    ).not.toBeNull();
     // Same shell as the Settings dialog: header + close button + scroll body.
     expect(container.querySelector(".settings-header h2")).not.toBeNull();
     expect(container.querySelector(".settings-close")).not.toBeNull();
-    expect(container.querySelector(".settings-scroll.topic-dialog-body")).not.toBeNull();
+    expect(
+      container.querySelector(".settings-scroll.topic-dialog-body"),
+    ).not.toBeNull();
   });
 
   it("queries the tag table once per typing pause", async () => {
     vi.useFakeTimers();
     h.suggest.mockResolvedValue(suggestions);
-    const { container } = render(<TopicEditorDialog onSaved={() => {}} onClose={() => {}} />);
+    const { container } = render(
+      <TopicEditorDialog onSaved={() => {}} onClose={() => {}} />,
+    );
     await vi.advanceTimersByTimeAsync(0);
     // The dialog opens on the library's most-used tags.
     expect(h.suggest).toHaveBeenCalledTimes(1);
     expect(h.suggest).toHaveBeenLastCalledWith(undefined, [], 40);
 
-    const search = container.querySelector<HTMLInputElement>(".topic-tag-search input")!;
+    const search = container.querySelector<HTMLInputElement>(
+      ".topic-tag-search input",
+    )!;
     for (const value of ["r", "ru", "rus", "rust"]) {
       fireEvent.change(search, { target: { value } });
     }
@@ -136,28 +154,44 @@ describe("TopicEditorDialog", () => {
   it("picks a tag from the list and removes it from the chips", async () => {
     vi.useFakeTimers();
     h.suggest.mockResolvedValue(suggestions);
-    const { container } = render(<TopicEditorDialog onSaved={() => {}} onClose={() => {}} />);
+    const { container } = render(
+      <TopicEditorDialog onSaved={() => {}} onClose={() => {}} />,
+    );
     await vi.advanceTimersByTimeAsync(0);
 
-    fireEvent.click(container.querySelector<HTMLButtonElement>("#topic-tag-option-rust")!);
-    expect(container.querySelector(".topic-dialog-tags .tag")?.textContent).toContain("Rust");
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>("#topic-tag-option-rust")!,
+    );
+    expect(
+      container.querySelector(".topic-dialog-tags .tag")?.textContent,
+    ).toContain("Rust");
     // The picked tag is part of the next query: it decides co-occurrence.
     await vi.advanceTimersByTimeAsync(0);
     expect(h.suggest).toHaveBeenLastCalledWith(undefined, ["rust"], 40);
 
-    fireEvent.click(container.querySelector<HTMLButtonElement>(".topic-dialog-tags .tag button")!);
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>(
+        ".topic-dialog-tags .tag button",
+      )!,
+    );
     expect(container.querySelector(".topic-dialog-tags .tag")).toBeNull();
   });
 
   it("falls back to a custom tag when no existing tag matches", async () => {
     vi.useFakeTimers();
-    const { container } = render(<TopicEditorDialog onSaved={() => {}} onClose={() => {}} />);
+    const { container } = render(
+      <TopicEditorDialog onSaved={() => {}} onClose={() => {}} />,
+    );
     await vi.advanceTimersByTimeAsync(0);
 
-    const search = container.querySelector<HTMLInputElement>(".topic-tag-search input")!;
+    const search = container.querySelector<HTMLInputElement>(
+      ".topic-tag-search input",
+    )!;
     fireEvent.change(search, { target: { value: "#EdgeCase" } });
     await act(() => vi.advanceTimersByTimeAsync(200));
-    expect(container.querySelector(".topic-tag-empty")?.textContent).toContain("No matching");
+    expect(container.querySelector(".topic-tag-empty")?.textContent).toContain(
+      "No matching",
+    );
 
     fireEvent.keyDown(search, { key: "Enter" });
     const chips = container.querySelectorAll(".topic-dialog-tags .tag");
@@ -170,14 +204,22 @@ describe("TopicEditorDialog", () => {
     h.suggest.mockResolvedValue(suggestions);
     const seeds = Array.from({ length: 20 }, (_, i) => `seed${i}`);
     const { container } = render(
-      <TopicEditorDialog topic={makeTopic(seeds)} onSaved={() => {}} onClose={() => {}} />,
+      <TopicEditorDialog
+        topic={makeTopic(seeds)}
+        onSaved={() => {}}
+        onClose={() => {}}
+      />,
     );
     await vi.advanceTimersByTimeAsync(0);
 
-    const option = container.querySelector<HTMLButtonElement>("#topic-tag-option-rust")!;
+    const option = container.querySelector<HTMLButtonElement>(
+      "#topic-tag-option-rust",
+    )!;
     expect(option.getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(option);
-    expect(container.querySelectorAll(".topic-dialog-tags .tag")).toHaveLength(20);
+    expect(container.querySelectorAll(".topic-dialog-tags .tag")).toHaveLength(
+      20,
+    );
     expect(container.textContent).toContain("Up to 20 seed tags");
   });
 });

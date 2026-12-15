@@ -3,10 +3,10 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useRevealSelected } from "../hooks/useRevealSelected";
 import { relTime } from "../lib/feedMeta";
 import { resolveRowTranslation } from "../lib/rowTranslation";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
-import { useRevealSelected } from "../hooks/useRevealSelected";
 import { useUi } from "../store";
 import type {
   TopicArticleRow,
@@ -36,9 +36,11 @@ function Seg<T extends string>({
   ariaLabel?: string;
 }) {
   return (
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div className="s-seg" role="group" aria-label={ariaLabel}>
       {options.map((o) => (
         <button
+          type="button"
           key={o.value}
           className={value === o.value ? "on" : ""}
           aria-pressed={value === o.value}
@@ -54,7 +56,11 @@ function Seg<T extends string>({
 /** The topic detail list: §9.3 stats bar, two orthogonal filter groups, and a
  *  virtualized evidence list. Uses its own paged query so the filters and the
  *  briefing status come from the backend's real derivation. */
-export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: Props) {
+export default function TopicDetailList({
+  topicId,
+  onOpenHealth,
+  onRunTriage,
+}: Props) {
   const { t, i18n } = useTranslation();
   const selectedId = useUi((s) => s.selectedArticleId);
   const openArticle = useUi((s) => s.openArticle);
@@ -104,7 +110,8 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
     },
   });
 
-  const items: TopicArticleRow[] = page.data?.pages.flatMap((p) => p.items) ?? [];
+  const items: TopicArticleRow[] =
+    page.data?.pages.flatMap((p) => p.items) ?? [];
 
   // Mirror the displayed rows into the store so J/K and the reader's
   // importance scorer walk this list — the hidden generic list behind it has a
@@ -141,6 +148,7 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
   });
 
   const lastItem = virt.getVirtualItems().at(-1);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (!lastItem) return;
     if (
@@ -150,7 +158,12 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
     ) {
       void page.fetchNextPage();
     }
-  }, [lastItem?.index, items.length, page.hasNextPage, page.isFetchingNextPage]);
+  }, [
+    lastItem?.index,
+    items.length,
+    page.hasNextPage,
+    page.isFetchingNextPage,
+  ]);
 
   useRevealSelected(
     scrollRef,
@@ -171,7 +184,8 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
     if (row.matchSource === "vector" && row.matchScore < 0.65) {
       return t("topics.matchWeak", { pct: score });
     }
-    if (row.matchSource === "vector") return t("topics.matchVector", { pct: score });
+    if (row.matchSource === "vector")
+      return t("topics.matchVector", { pct: score });
     return t("topics.matchTag", { pct: score });
   };
 
@@ -181,17 +195,26 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
         <div className="topic-detail-stats">
           <span>{t("topics.statTotal", { count: stats.total })}</span>
           <span>·</span>
-          <span>{t("topics.statInBriefing", { count: stats.inBriefing, pct })}</span>
+          <span>
+            {t("topics.statInBriefing", { count: stats.inBriefing, pct })}
+          </span>
           <span>·</span>
-          <span>{t("topics.statNotInBriefing", { count: stats.notInBriefing })}</span>
+          <span>
+            {t("topics.statNotInBriefing", { count: stats.notInBriefing })}
+          </span>
           <span>·</span>
           <span>{t("topics.statWeak", { count: stats.weak })}</span>
-          {page.data?.pages[0] && page.data.pages[0].totalFiltered !== stats.total && (
-            <>
-              <span>·</span>
-              <span>{t("topics.statFiltered", { count: page.data.pages[0].totalFiltered })}</span>
-            </>
-          )}
+          {page.data?.pages[0] &&
+            page.data.pages[0].totalFiltered !== stats.total && (
+              <>
+                <span>·</span>
+                <span>
+                  {t("topics.statFiltered", {
+                    count: page.data.pages[0].totalFiltered,
+                  })}
+                </span>
+              </>
+            )}
         </div>
       )}
       <div className="topic-filter-bar">
@@ -217,6 +240,7 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
           ]}
         />
         <button
+          type="button"
           className="topic-sort-toggle"
           onClick={() => setSortBy((s) => (s === "score" ? "newest" : "score"))}
           title={t("topics.sortToggleTitle")}
@@ -230,6 +254,7 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
         {page.isLoading && (
           <div>
             {Array.from({ length: 6 }).map((_, i) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
               <div className="sk-art" key={i}>
                 <div className="sk-line" style={{ width: "40%" }} />
                 <div className="sk-line" style={{ width: "92%", height: 12 }} />
@@ -245,6 +270,7 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
             </div>
             <div>{t("articleList.loadError")}</div>
             <button
+              type="button"
               className="empty-retry"
               onClick={() => page.refetch()}
               disabled={page.isFetching}
@@ -269,13 +295,21 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
                     query), so they arrive as callbacks rather than a re-query. */}
                 <div className="topic-empty-actions">
                   {onOpenHealth && (
-                    <button type="button" className="empty-retry" onClick={onOpenHealth}>
+                    <button
+                      type="button"
+                      className="empty-retry"
+                      onClick={onOpenHealth}
+                    >
                       <Icon name="flask" size={12} />
                       {t("topics.detailEmptyCta")}
                     </button>
                   )}
                   {onRunTriage && (
-                    <button type="button" className="empty-retry" onClick={onRunTriage}>
+                    <button
+                      type="button"
+                      className="empty-retry"
+                      onClick={onRunTriage}
+                    >
                       <Icon name="sparkle" size={12} />
                       {t("triage.runBtn")}
                     </button>
@@ -294,7 +328,9 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
               const ev = row.evidenceTags;
               const rt = resolveRowTranslation(
                 a,
-                translationJobs[listTranslationKey(a.id, targetLang, translateEngine)],
+                translationJobs[
+                  listTranslationKey(a.id, targetLang, translateEngine)
+                ],
                 listTranslateMode,
                 t("error.unknown"),
               );
@@ -328,7 +364,10 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
                       <span className="art-time">{relTime(a.publishedAt)}</span>
                     </div>
                     <div className="art-title-row">
-                      <h3 className="art-title" title={rt.hasTranslation ? a.title : undefined}>
+                      <h3
+                        className="art-title"
+                        title={rt.hasTranslation ? a.title : undefined}
+                      >
                         {rt.title}
                       </h3>
                     </div>
@@ -342,7 +381,9 @@ export default function TopicDetailList({ topicId, onOpenHealth, onRunTriage }: 
                         </span>
                       ))}
                       {ev.length > 3 && (
-                        <span className="topic-evidence-more">+{ev.length - 3}</span>
+                        <span className="topic-evidence-more">
+                          +{ev.length - 3}
+                        </span>
                       )}
                       <span
                         className={`topic-strongest ${

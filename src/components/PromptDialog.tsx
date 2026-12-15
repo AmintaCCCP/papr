@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useFocusTrap } from "../hooks/useFocusTrap";
 import { useBackdropClose } from "../hooks/useBackdropClose";
+import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 
@@ -59,6 +59,7 @@ export default function PromptDialog({
 
   return (
     <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="modal"
         ref={dialogRef}
@@ -71,6 +72,7 @@ export default function PromptDialog({
         <input
           className="modal-input"
           ref={inputRef}
+          // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
           autoFocus
           value={value}
           placeholder={placeholder}
@@ -85,10 +87,15 @@ export default function PromptDialog({
           style={{ marginTop: 8 }}
         />
         <div className="modal-actions">
-          <button className="s-btn" onClick={onClose}>
+          <button type="button" className="s-btn" onClick={onClose}>
             {t("common.cancel")}
           </button>
-          <button className="s-btn primary" onClick={submit} disabled={!value.trim()}>
+          <button
+            type="button"
+            className="s-btn primary"
+            onClick={submit}
+            disabled={!value.trim()}
+          >
             {confirmLabel ?? t("common.confirm")}
           </button>
         </div>

@@ -26,8 +26,12 @@ describe("imageMime", () => {
   });
 
   it("detects JPEG, GIF and WebP signatures", () => {
-    expect(imageMime("x", new Uint8Array([0xff, 0xd8, 0xff]))).toBe("image/jpeg");
-    expect(imageMime("x", new Uint8Array([0x47, 0x49, 0x46]))).toBe("image/gif");
+    expect(imageMime("x", new Uint8Array([0xff, 0xd8, 0xff]))).toBe(
+      "image/jpeg",
+    );
+    expect(imageMime("x", new Uint8Array([0x47, 0x49, 0x46]))).toBe(
+      "image/gif",
+    );
     const webp = new Uint8Array([
       0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50,
     ]);
@@ -43,13 +47,15 @@ describe("imageMime", () => {
     const junk = new Uint8Array([0, 1, 2, 3]);
     expect(imageMime("https://cdn.example/a.png?v=2", junk)).toBe("image/png");
     expect(imageMime("https://cdn.example/a.svg", junk)).toBe("image/svg+xml");
-    expect(imageMime("https://cdn.example/a.webp#frag", junk)).toBe("image/webp");
+    expect(imageMime("https://cdn.example/a.webp#frag", junk)).toBe(
+      "image/webp",
+    );
   });
 
   it("defaults to image/jpeg when nothing identifies the type", () => {
-    expect(imageMime("https://cdn.example/no-ext", new Uint8Array([0, 1, 2]))).toBe(
-      "image/jpeg",
-    );
+    expect(
+      imageMime("https://cdn.example/no-ext", new Uint8Array([0, 1, 2])),
+    ).toBe("image/jpeg");
   });
 });
 

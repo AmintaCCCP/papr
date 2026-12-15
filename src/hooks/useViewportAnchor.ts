@@ -1,5 +1,5 @@
 import type { Virtualizer } from "@tanstack/react-virtual";
-import { useCallback, useEffect, useRef, type RefObject } from "react";
+import { type RefObject, useCallback, useEffect, useRef } from "react";
 
 /** The row under the viewport's top edge: its article id and its index in
  *  the *display* order (the same dedupe + importance ordering the list

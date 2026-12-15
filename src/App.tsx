@@ -1,55 +1,89 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useTranslation } from "react-i18next";
 import { useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import * as api from "./api";
-import { useUi, READER_FONTS, resolveMode, systemPrefersDark } from "./store";
-import type { Palette, ResolvedMode } from "./store";
-import { useArticleActions } from "./hooks/articleActions";
-import { readCurrentItems } from "./lib/currentList";
-import { checkForUpdates } from "./lib/updater";
-import { useToasts, toast as toastApi, reportError } from "./toast";
-import { isComposingKey } from "./lib/ime";
-import type { ArticleQuery, ArticleSummary, Feed } from "./types";
-import Sidebar from "./components/Sidebar";
-import ArticleList from "./components/ArticleList";
-import Reader from "./components/Reader";
-import AIChatPanel from "./components/AIChatPanel";
-import AIBriefingView from "./components/AIBriefingView";
-import CommandPalette, { type CommandAction } from "./components/CommandPalette";
-import SettingsDialog from "./components/SettingsDialog";
-import BudgetGuardBanner from "./components/BudgetGuardBanner";
 import AddFeedDialog from "./components/AddFeedDialog";
+import AIBriefingView from "./components/AIBriefingView";
+import AIChatPanel from "./components/AIChatPanel";
+import ArticleList from "./components/ArticleList";
+import BudgetGuardBanner from "./components/BudgetGuardBanner";
+import CommandPalette, {
+  type CommandAction,
+} from "./components/CommandPalette";
 import EditFeedDialog from "./components/EditFeedDialog";
 import ExploreDialog from "./components/ExploreDialog";
-import RsshubMarketplaceDialog from "./components/RsshubMarketplaceDialog";
-import PromptDialog from "./components/PromptDialog";
-import PlayerBar from "./components/PlayerBar";
-import ResizeHandle from "./components/ResizeHandle";
 import Icon from "./components/Icon";
-import { PANEL_BOUNDS } from "./store";
+import PlayerBar from "./components/PlayerBar";
+import PromptDialog from "./components/PromptDialog";
+import Reader from "./components/Reader";
+import ResizeHandle from "./components/ResizeHandle";
+import RsshubMarketplaceDialog from "./components/RsshubMarketplaceDialog";
+import SettingsDialog from "./components/SettingsDialog";
+import Sidebar from "./components/Sidebar";
+import { useArticleActions } from "./hooks/articleActions";
+import { readCurrentItems } from "./lib/currentList";
+import { isComposingKey } from "./lib/ime";
+import { checkForUpdates } from "./lib/updater";
+import type { Palette, ResolvedMode } from "./store";
+import {
+  PANEL_BOUNDS,
+  READER_FONTS,
+  resolveMode,
+  systemPrefersDark,
+  useUi,
+} from "./store";
+import { reportError, toast as toastApi, useToasts } from "./toast";
+import type { ArticleQuery, ArticleSummary, Feed } from "./types";
 
 // The accent per (palette, mode), fed to --accent / --accent-soft / --accent-ink.
 // `accent` is the mark, `soft` the active-row/selection wash, `ink` text on that
 // wash. Paper keeps the terracotta clay brand mark in both modes; Frost and
 // Contrast use a system-blue so those families read cool. "One accent, used
 // rarely" still holds — it only ever tints small marks.
-const ACCENTS: Record<Palette, Record<ResolvedMode, { accent: string; soft: string; ink: string }>> = {
+const ACCENTS: Record<
+  Palette,
+  Record<ResolvedMode, { accent: string; soft: string; ink: string }>
+> = {
   paper: {
-    light: { accent: "oklch(0.60 0.13 38)", soft: "oklch(0.94 0.04 50)", ink: "oklch(0.42 0.10 38)" },
-    dark: { accent: "oklch(0.74 0.13 45)", soft: "oklch(0.32 0.06 40)", ink: "oklch(0.80 0.10 45)" },
+    light: {
+      accent: "oklch(0.60 0.13 38)",
+      soft: "oklch(0.94 0.04 50)",
+      ink: "oklch(0.42 0.10 38)",
+    },
+    dark: {
+      accent: "oklch(0.74 0.13 45)",
+      soft: "oklch(0.32 0.06 40)",
+      ink: "oklch(0.80 0.10 45)",
+    },
   },
   frost: {
-    light: { accent: "#007AFF", soft: "rgba(0, 122, 255, 0.13)", ink: "#0062CC" },
-    dark: { accent: "#0A84FF", soft: "rgba(10, 132, 255, 0.20)", ink: "#6FB4FF" },
+    light: {
+      accent: "#007AFF",
+      soft: "rgba(0, 122, 255, 0.13)",
+      ink: "#0062CC",
+    },
+    dark: {
+      accent: "#0A84FF",
+      soft: "rgba(10, 132, 255, 0.20)",
+      ink: "#6FB4FF",
+    },
   },
   contrast: {
-    light: { accent: "#0057D9", soft: "rgba(0, 87, 217, 0.14)", ink: "#003E9E" },
-    dark: { accent: "#0A84FF", soft: "rgba(10, 132, 255, 0.24)", ink: "#8CC4FF" },
+    light: {
+      accent: "#0057D9",
+      soft: "rgba(0, 87, 217, 0.14)",
+      ink: "#003E9E",
+    },
+    dark: {
+      accent: "#0A84FF",
+      soft: "rgba(10, 132, 255, 0.24)",
+      ink: "#8CC4FF",
+    },
   },
 };
 
@@ -92,7 +126,8 @@ export default function App() {
   }, []);
   // The concrete light/dark actually applied: `mode` unless it's "system", in
   // which case the OS decides.
-  const effectiveMode: ResolvedMode = mode === "system" ? (systemDark ? "dark" : "light") : mode;
+  const effectiveMode: ResolvedMode =
+    mode === "system" ? (systemDark ? "dark" : "light") : mode;
   const readerFont = useUi((s) => s.readerFont);
   const readerSize = useUi((s) => s.readerSize);
   const readerLeading = useUi((s) => s.readerLeading);
@@ -110,9 +145,11 @@ export default function App() {
   const dismissToast = useToasts((s) => s.dismiss);
   const [refreshing, setRefreshing] = useState(false);
   const [cpOpen, setCpOpen] = useState(false);
-  const [settings, setSettings] = useState<{ open: boolean; section?: string }>({
-    open: false,
-  });
+  const [settings, setSettings] = useState<{ open: boolean; section?: string }>(
+    {
+      open: false,
+    },
+  );
   const [addFeed, setAddFeed] = useState(false);
   // Feed URL handed over by a `papr://subscribe` deep link (browser extension).
   const [addFeedUrl, setAddFeedUrl] = useState<string | undefined>(undefined);
@@ -172,8 +209,12 @@ export default function App() {
     // webview is opaque, so setBackgroundColor here mainly covers their own
     // resize/overscroll; harmless on macOS where it's the NSWindow colour.)
     const backing = BACKING[palette][effectiveMode];
-    getCurrentWindow().setBackgroundColor(backing).catch(() => {});
-    getCurrentWebview().setBackgroundColor(backing).catch(() => {});
+    getCurrentWindow()
+      .setBackgroundColor(backing)
+      .catch(() => {});
+    getCurrentWebview()
+      .setBackgroundColor(backing)
+      .catch(() => {});
     // macOS only: the calls above can't reach `underPageBackgroundColor`, the
     // overscroll/resize *gutter* that otherwise stays stuck on the light config
     // colour and flashes white at a fast-resize edge. set_native_backing pins it
@@ -196,6 +237,7 @@ export default function App() {
   }, [reduceMotion]);
 
   // Apply the startup view preference once, on first mount.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const { startupView, hideReadOnStartup } = useUi.getState().prefs;
     // Smart-view header labels in the *current* UI language. Smart-view
@@ -218,7 +260,10 @@ export default function App() {
       try {
         const raw = localStorage.getItem("lastView");
         if (raw) {
-          const saved = JSON.parse(raw) as { query?: ArticleQuery; label?: string };
+          const saved = JSON.parse(raw) as {
+            query?: ArticleQuery;
+            label?: string;
+          };
           if (saved.query?.kind) {
             // The persisted label was captured in whatever language was
             // active when the view was last selected — for a smart view it
@@ -396,51 +441,62 @@ export default function App() {
   // twice under StrictMode, which previously fired the refresh twice in dev.
   // `refreshing` state is kept purely to drive the sidebar spinner.
   const refreshingRef = useRef(false);
-  const doRefresh = useCallback((scope?: { feedId?: number; folderId?: number }) => {
-    if (refreshingRef.current) return;
-    refreshingRef.current = true;
-    setRefreshing(true);
-    showToast(
-      scope?.feedId != null
-        ? t("app.refreshingFeed")
-        : scope?.folderId != null
-          ? t("app.refreshingFolder")
-          : t("app.refreshing"),
-    );
-    api
-      .refreshFeeds(undefined, scope)
-      .then((n) => {
-        // Refresh only the caches a feed fetch can actually change — a bare
-        // `invalidateQueries()` would also refetch unrelated queries (rules,
-        // FreshRSS status, the open feed-discovery search).
-        actions.refreshAfterFetch();
-        showToast(n > 0 ? t("app.foundNew", { count: n }) : t("app.upToDate"));
-      })
-      .catch(reportError)
-      .finally(() => {
-        refreshingRef.current = false;
-        setRefreshing(false);
-      });
-  }, [actions, showToast, t]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
+  const doRefresh = useCallback(
+    (scope?: { feedId?: number; folderId?: number }) => {
+      if (refreshingRef.current) return;
+      refreshingRef.current = true;
+      setRefreshing(true);
+      showToast(
+        scope?.feedId != null
+          ? t("app.refreshingFeed")
+          : scope?.folderId != null
+            ? t("app.refreshingFolder")
+            : t("app.refreshing"),
+      );
+      api
+        .refreshFeeds(undefined, scope)
+        .then((n) => {
+          // Refresh only the caches a feed fetch can actually change — a bare
+          // `invalidateQueries()` would also refetch unrelated queries (rules,
+          // FreshRSS status, the open feed-discovery search).
+          actions.refreshAfterFetch();
+          showToast(
+            n > 0 ? t("app.foundNew", { count: n }) : t("app.upToDate"),
+          );
+        })
+        .catch(reportError)
+        .finally(() => {
+          refreshingRef.current = false;
+          setRefreshing(false);
+        });
+    },
+    [actions, showToast, t],
+  );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   const markAllRead = useCallback(async () => {
     try {
       const n = await api.markAllRead(useUi.getState().query);
       actions.refreshAfterBulk();
-      showToast(n > 0 ? t("app.markedRead", { count: n }) : t("app.nothingToMark"));
+      showToast(
+        n > 0 ? t("app.markedRead", { count: n }) : t("app.nothingToMark"),
+      );
     } catch (e) {
       reportError(e);
     }
   }, [actions, showToast, t]);
 
-  const openSettings = (section?: string) => setSettings({ open: true, section });
+  const openSettings = (section?: string) =>
+    setSettings({ open: true, section });
 
   // The rescue toast's "track as topic" CTA asks PR-04 for topic swimlanes.
   // Until that ships, fall back to a plain tag so the button is never dead.
   useEffect(() => {
     const onCreateTopic = (e: Event) => {
       if (e.defaultPrevented) return;
-      const detail = (e as CustomEvent<{ tag?: string; articleId?: number }>).detail;
+      const detail = (e as CustomEvent<{ tag?: string; articleId?: number }>)
+        .detail;
       const tag = detail?.tag?.trim();
       if (!tag) return;
       e.preventDefault();
@@ -464,7 +520,8 @@ export default function App() {
       })();
     };
     window.addEventListener("papr:create-topic-from-tag", onCreateTopic);
-    return () => window.removeEventListener("papr:create-topic-from-tag", onCreateTopic);
+    return () =>
+      window.removeEventListener("papr:create-topic-from-tag", onCreateTopic);
   }, [qc, t]);
 
   // The budget banner lives outside the settings dialog; it asks App to open
@@ -511,7 +568,9 @@ export default function App() {
       }
     };
     switch (action) {
-      case "mark-all-read": markAllRead(); break;
+      case "mark-all-read":
+        markAllRead();
+        break;
       case "toggle-theme":
         // Flip to the opposite of what's *shown* — so from "system" it lands on
         // an explicit light/dark rather than appearing to do nothing.
@@ -520,25 +579,45 @@ export default function App() {
       case "toggle-focus":
         useUi.getState().setFocusMode(!useUi.getState().focusMode);
         break;
-      case "toggle-ai": toggleAiSummary(); break;
+      case "toggle-ai":
+        toggleAiSummary();
+        break;
       case "toggle-ai-chat":
         useUi.getState().setAiChatOpen(!useUi.getState().aiChatOpen);
         break;
       case "open-briefing":
         useUi.getState().setBriefingOpen(true);
         break;
-      case "refresh": doRefresh(); break;
-      case "add-feed": setAddFeed(true); break;
-      case "new-folder": setNewFolder(true); break;
-      case "opml": openSettings("subscriptions"); break;
-      case "open-settings": openSettings(); break;
+      case "refresh":
+        doRefresh();
+        break;
+      case "add-feed":
+        setAddFeed(true);
+        break;
+      case "new-folder":
+        setNewFolder(true);
+        break;
+      case "opml":
+        openSettings("subscriptions");
+        break;
+      case "open-settings":
+        openSettings();
+        break;
       case "triage-run":
         dispatchToList("papr:triage-run");
         break;
-      case "triage-filter-all": useUi.getState().setTriageFilter("all"); break;
-      case "triage-filter-pick": useUi.getState().setTriageFilter("pick"); break;
-      case "triage-filter-untriaged": useUi.getState().setTriageFilter("untriaged"); break;
-      case "triage-filter-low": useUi.getState().setTriageFilter("low"); break;
+      case "triage-filter-all":
+        useUi.getState().setTriageFilter("all");
+        break;
+      case "triage-filter-pick":
+        useUi.getState().setTriageFilter("pick");
+        break;
+      case "triage-filter-untriaged":
+        useUi.getState().setTriageFilter("untriaged");
+        break;
+      case "triage-filter-low":
+        useUi.getState().setTriageFilter("low");
+        break;
       case "triage-toggle-drawer":
         dispatchToList("papr:triage-toggle-drawer");
         break;
@@ -564,6 +643,7 @@ export default function App() {
   };
 
   // ── global keyboard shortcuts (design app.jsx parity) ──
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
@@ -687,32 +767,53 @@ export default function App() {
       const sel = idx >= 0 ? items[idx] : undefined;
       const go = (delta: number) => {
         if (items.length === 0) return;
-        const next = items[Math.min(items.length - 1, Math.max(0, idx + delta))];
+        const next =
+          items[Math.min(items.length - 1, Math.max(0, idx + delta))];
         if (next) st.openArticle(next.id);
       };
 
       switch (e.key.toLowerCase()) {
-        case "j": e.preventDefault(); go(idx < 0 ? 0 : 1); break;
-        case "k": e.preventDefault(); go(-1); break;
+        case "j":
+          e.preventDefault();
+          go(idx < 0 ? 0 : 1);
+          break;
+        case "k":
+          e.preventDefault();
+          go(-1);
+          break;
         case "o":
-          if (sel?.url) { e.preventDefault(); openUrl(sel.url).catch(() => {}); }
+          if (sel?.url) {
+            e.preventDefault();
+            openUrl(sel.url).catch(() => {});
+          }
           break;
         case "s":
           if (sel) {
             e.preventDefault();
             actions.setStarred(sel.id, !sel.isStarred);
-            showToast(sel.isStarred ? t("app.starRemoved") : t("app.starred"), "S");
+            showToast(
+              sel.isStarred ? t("app.starRemoved") : t("app.starred"),
+              "S",
+            );
           }
           break;
         case "b":
           if (sel) {
             e.preventDefault();
             actions.setReadLater(sel.id, !sel.readLater);
-            showToast(sel.readLater ? t("app.readLaterRemoved") : t("app.readLaterAdded"), "B");
+            showToast(
+              sel.readLater
+                ? t("app.readLaterRemoved")
+                : t("app.readLaterAdded"),
+              "B",
+            );
           }
           break;
         case "u":
-          if (sel) { e.preventDefault(); actions.setRead(sel.id, !sel.isRead); }
+          if (sel) {
+            e.preventDefault();
+            actions.setRead(sel.id, !sel.isRead);
+          }
           break;
         case "i":
           if (st.selectedArticleId != null) {
@@ -720,11 +821,22 @@ export default function App() {
             toggleAiSummary();
           }
           break;
-        case "f": e.preventDefault(); st.setFocusMode(!st.focusMode); break;
-        case "v": e.preventDefault(); st.toggleUnreadOnly(); break;
+        case "f":
+          e.preventDefault();
+          st.setFocusMode(!st.focusMode);
+          break;
+        case "v":
+          e.preventDefault();
+          st.toggleUnreadOnly();
+          break;
         case "a":
-          if (e.shiftKey) { e.preventDefault(); markAllRead(); }
-          else { e.preventDefault(); setAddFeed(true); }
+          if (e.shiftKey) {
+            e.preventDefault();
+            markAllRead();
+          } else {
+            e.preventDefault();
+            setAddFeed(true);
+          }
           break;
         case "d":
           if (e.shiftKey) {
@@ -775,10 +887,7 @@ export default function App() {
               <Reader onToast={showToast} />
             </>
           )}
-          <AIChatPanel
-            open={aiChatOpen}
-            onClose={() => setAiChatOpen(false)}
-          />
+          <AIChatPanel open={aiChatOpen} onClose={() => setAiChatOpen(false)} />
           {/* Pane resize handles. Hidden in focus mode (the sidebar + list are
               hidden then, collapsing the grid to a single reader column). They
               sit at the column boundaries via the `left` offset below. */}
@@ -793,7 +902,9 @@ export default function App() {
                   side="right"
                   min={PANEL_BOUNDS.sidebar.min}
                   max={PANEL_BOUNDS.sidebar.max}
-                  onResize={(w) => useUi.getState().setPanel({ sidebarWidth: w })}
+                  onResize={(w) =>
+                    useUi.getState().setPanel({ sidebarWidth: w })
+                  }
                   label={t("app.resizeSidebar")}
                 />
               </div>
@@ -807,7 +918,9 @@ export default function App() {
                     side="right"
                     min={PANEL_BOUNDS.list.min}
                     max={PANEL_BOUNDS.list.max}
-                    onResize={(w) => useUi.getState().setPanel({ listWidth: w })}
+                    onResize={(w) =>
+                      useUi.getState().setPanel({ listWidth: w })
+                    }
                     label={t("app.resizeList")}
                   />
                 </div>
@@ -854,10 +967,7 @@ export default function App() {
       )}
 
       {explore && (
-        <ExploreDialog
-          onClose={() => setExplore(false)}
-          onToast={showToast}
-        />
+        <ExploreDialog onClose={() => setExplore(false)} onToast={showToast} />
       )}
 
       {editFeed && (
@@ -913,9 +1023,13 @@ export default function App() {
               </span>
             )}
             <span className="toast-text">{activeToast.text}</span>
-            {activeToast.kbd && <kbd aria-hidden="true">{activeToast.kbd}</kbd>}
+            {activeToast.kbd && (
+              // biome-ignore lint/a11y/noAriaHiddenOnFocusable: decorative shortcut hint in toast
+              <kbd aria-hidden="true">{activeToast.kbd}</kbd>
+            )}
             {activeToast.action && (
               <button
+                type="button"
                 className="toast-action"
                 onClick={() => {
                   activeToast.action!.run();
@@ -927,6 +1041,7 @@ export default function App() {
             )}
             {(activeToast.tone === "error" || activeToast.action) && (
               <button
+                type="button"
                 className="toast-dismiss"
                 aria-label={t("common.close")}
                 onClick={() => dismissToast(activeToast.id)}

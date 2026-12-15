@@ -1,13 +1,21 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type Key } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  type Key,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useRevealSelected } from "../hooks/useRevealSelected";
 import { useUi } from "../store";
 import { reportError } from "../toast";
-import { useRevealSelected } from "../hooks/useRevealSelected";
-import Icon from "./Icon";
 import type { TopicTimelineItem } from "../types";
+import Icon from "./Icon";
 
 interface Props {
   topicId: number;
@@ -94,16 +102,21 @@ const TimelineRow = memo(function TimelineRow({
         className={`topic-pin-btn ${pinned ? "is-pinned" : ""}`}
         aria-pressed={pinned}
         title={pinned ? t("topics.unpinMilestone") : t("topics.pinMilestone")}
-        aria-label={pinned ? t("topics.unpinMilestone") : t("topics.pinMilestone")}
+        aria-label={
+          pinned ? t("topics.unpinMilestone") : t("topics.pinMilestone")
+        }
         onClick={() => (pinned ? onUnpin(item) : onStartPin(item))}
       >
         <Icon name="pin" size={12} />
       </button>
-      {pinned && item.milestone?.note && <p className="topic-milestone-note">{item.milestone.note}</p>}
+      {pinned && item.milestone?.note && (
+        <p className="topic-milestone-note">{item.milestone.note}</p>
+      )}
 
       {editing && (
         <div className="topic-milestone-editor">
           <input
+            // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
             autoFocus
             value={noteDraft}
             maxLength={100}
@@ -119,7 +132,11 @@ const TimelineRow = memo(function TimelineRow({
               }
             }}
           />
-          <button type="button" className="s-btn" onClick={() => onSavePin(item)}>
+          <button
+            type="button"
+            className="s-btn"
+            onClick={() => onSavePin(item)}
+          >
             {t("common.save")}
           </button>
         </div>
@@ -173,9 +190,15 @@ export default function TopicTimelineView({
     }
     const now = Date.now();
     return Array.from({ length: 14 }, (_, i) => {
-      const date = new Date(now - (13 - i) * 86_400_000).toISOString().slice(0, 10);
+      const date = new Date(now - (13 - i) * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
       const entry = byDate.get(date);
-      return { date, count: entry?.count ?? 0, milestone: entry?.milestone ?? false };
+      return {
+        date,
+        count: entry?.count ?? 0,
+        milestone: entry?.milestone ?? false,
+      };
     });
   }, [timeline.data]);
   const focusCount = strip.find((c) => c.date === focusDate)?.count ?? 0;
@@ -198,7 +221,8 @@ export default function TopicTimelineView({
     [timeline.data],
   );
   const hasMilestones = useMemo(
-    () => (timeline.data ?? []).some((day) => day.items.some((i) => i.milestone)),
+    () =>
+      (timeline.data ?? []).some((day) => day.items.some((i) => i.milestone)),
     [timeline.data],
   );
 
@@ -286,7 +310,10 @@ export default function TopicTimelineView({
         // Only the editor session that started this save may be cleared, and
         // only while its draft still holds the saved text; a keystroke typed
         // while the request ran stays.
-        if (editSessionRef.current === session && draftVersionRef.current === version) {
+        if (
+          editSessionRef.current === session &&
+          draftVersionRef.current === version
+        ) {
           editSessionRef.current = 0;
           setPinningArticleId(null);
           setNoteDraft("");
@@ -347,18 +374,23 @@ export default function TopicTimelineView({
     getScrollElement: () => scrollRef.current,
     // Only the window in view is mounted; rows are measured once so two-line
     // titles keep the scrollbar honest.
-    estimateSize: (i) => (rows[i]?.kind === "day" ? DAY_ROW_HEIGHT : ITEM_ROW_HEIGHT),
+    estimateSize: (i) =>
+      rows[i]?.kind === "day" ? DAY_ROW_HEIGHT : ITEM_ROW_HEIGHT,
     overscan: 10,
     getItemKey: (i) => rows[i]?.key ?? i,
   });
 
   // Switching window or lane starts a fresh list; keep the old offset out of it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     scrollRef.current?.scrollTo?.({ top: 0 });
   }, [topicId, days, focusDate]);
 
   const selectedIndex = useMemo(
-    () => rows.findIndex((r) => r.kind === "item" && r.item.article.id === selectedArticleId),
+    () =>
+      rows.findIndex(
+        (r) => r.kind === "item" && r.item.article.id === selectedArticleId,
+      ),
     [rows, selectedArticleId],
   );
   useRevealSelected(
@@ -377,10 +409,7 @@ export default function TopicTimelineView({
       rows.flatMap((r) => (r.kind === "item" ? [r.item.article] : [])),
     );
   }, [rows, setTopicDetailItems]);
-  useEffect(
-    () => () => setTopicDetailItems(null),
-    [setTopicDetailItems],
-  );
+  useEffect(() => () => setTopicDetailItems(null), [setTopicDetailItems]);
 
   // The window is empty until the scroll container has been measured (the
   // first frame, and any environment without layout such as jsdom). Render a
@@ -388,7 +417,11 @@ export default function TopicTimelineView({
   const measured = virt.getVirtualItems();
   let renderItems: { index: number; start: number; key: Key }[];
   if (measured.length > 0) {
-    renderItems = measured.map((vi) => ({ index: vi.index, start: vi.start, key: vi.key }));
+    renderItems = measured.map((vi) => ({
+      index: vi.index,
+      start: vi.start,
+      key: vi.key,
+    }));
   } else {
     let offset = 0;
     renderItems = rows.slice(0, 24).map((row, index) => {
@@ -399,9 +432,19 @@ export default function TopicTimelineView({
   }
 
   return (
-    <div className="topic-timeline" role="region" aria-label={t("topics.viewTimeline")}>
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+    <div
+      className="topic-timeline"
+      role="region"
+      aria-label={t("topics.viewTimeline")}
+    >
       <div className="topic-timeline-bar">
-        <div className="s-seg" role="group" aria-label={t("topics.dayStripLabel")}>
+        {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
+        <div
+          className="s-seg"
+          role="group"
+          aria-label={t("topics.dayStripLabel")}
+        >
           <button
             type="button"
             className={days === 14 ? "on" : ""}
@@ -430,12 +473,26 @@ export default function TopicTimelineView({
       </div>
 
       {!timeline.isLoading && !timeline.isError && (
-        <div className="topic-daystrip" role="group" aria-label={t("topics.dayStripLabel")}>
+        // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+        <div
+          className="topic-daystrip"
+          role="group"
+          aria-label={t("topics.dayStripLabel")}
+        >
           {strip.map((cell, i) => {
-            const level = cell.count === 0 ? "" : cell.count <= 2 ? "l1" : cell.count <= 5 ? "l2" : "l3";
+            const level =
+              cell.count === 0
+                ? ""
+                : cell.count <= 2
+                  ? "l1"
+                  : cell.count <= 5
+                    ? "l2"
+                    : "l3";
             // Fourteen `MM-DD` labels cannot fit a 388px column, so the month
             // is spelled out only on the first cell and when it changes.
-            const newMonth = i === 0 || cell.date.slice(5, 7) !== strip[i - 1].date.slice(5, 7);
+            const newMonth =
+              i === 0 ||
+              cell.date.slice(5, 7) !== strip[i - 1].date.slice(5, 7);
             const isToday = cell.date === todayDate;
             return (
               <button
@@ -446,13 +503,17 @@ export default function TopicTimelineView({
                 } ${isToday ? "is-today" : ""}`}
                 aria-pressed={focusDate === cell.date}
                 title={`${cell.date} · ${cell.count}`}
-                onClick={() => setFocusDate((d) => (d === cell.date ? null : cell.date))}
+                onClick={() =>
+                  setFocusDate((d) => (d === cell.date ? null : cell.date))
+                }
               >
                 <span className="topic-daystrip-date">
                   {newMonth ? cell.date.slice(5) : cell.date.slice(8)}
                 </span>
                 <span className="topic-daystrip-count">{cell.count}</span>
-                {cell.milestone && <span className="topic-daystrip-milestone" />}
+                {cell.milestone && (
+                  <span className="topic-daystrip-milestone" />
+                )}
               </button>
             );
           })}
@@ -461,7 +522,12 @@ export default function TopicTimelineView({
 
       {focusDate && (
         <div className="topic-day-focus" role="status">
-          <span>{t("topics.daySelectedBanner", { date: focusDate, count: focusCount })}</span>
+          <span>
+            {t("topics.daySelectedBanner", {
+              date: focusDate,
+              count: focusCount,
+            })}
+          </span>
           <button type="button" onClick={() => setFocusDate(null)}>
             {t("topics.clearDayFilter")}
           </button>
@@ -471,13 +537,19 @@ export default function TopicTimelineView({
       {!hintDismissed && !hasMilestones && total > 0 && (
         <div className="topic-timeline-hint" role="status">
           <span>{t("topics.milestoneHintBanner")}</span>
-          <button type="button" onClick={dismissHint} aria-label={t("common.close")}>
+          <button
+            type="button"
+            onClick={dismissHint}
+            aria-label={t("common.close")}
+          >
             ×
           </button>
         </div>
       )}
 
-      {timeline.isLoading && <div className="topic-preview-muted">{t("common.loading")}</div>}
+      {timeline.isLoading && (
+        <div className="topic-preview-muted">{t("common.loading")}</div>
+      )}
       {!timeline.isLoading && timeline.isError && (
         <div className="empty-state topic-timeline-empty">
           <p>{t("articleList.loadError")}</p>
@@ -496,15 +568,24 @@ export default function TopicTimelineView({
           <p>{t("topics.emptyArticles")}</p>
         </div>
       )}
-      {!timeline.isLoading && !timeline.isError && total > 0 && rows.length === 0 && (
-        <div className="empty-state topic-timeline-empty">
-          <p>{t("topics.dayFocusEmpty")}</p>
-        </div>
-      )}
+      {!timeline.isLoading &&
+        !timeline.isError &&
+        total > 0 &&
+        rows.length === 0 && (
+          <div className="empty-state topic-timeline-empty">
+            <p>{t("topics.dayFocusEmpty")}</p>
+          </div>
+        )}
 
       {rows.length > 0 && (
         <div className="topic-timeline-scroll" ref={scrollRef}>
-          <div style={{ height: virt.getTotalSize(), position: "relative", width: "100%" }}>
+          <div
+            style={{
+              height: virt.getTotalSize(),
+              position: "relative",
+              width: "100%",
+            }}
+          >
             {renderItems.map((vi) => {
               const row = rows[vi.index];
               return (
@@ -527,7 +608,11 @@ export default function TopicTimelineView({
                       item={row.item}
                       active={selectedArticleId === row.item.article.id}
                       editing={pinningArticleId === row.item.article.id}
-                      noteDraft={pinningArticleId === row.item.article.id ? noteDraft : ""}
+                      noteDraft={
+                        pinningArticleId === row.item.article.id
+                          ? noteDraft
+                          : ""
+                      }
                       onOpen={openArticle}
                       onStartPin={startPin}
                       onUnpin={unpin}

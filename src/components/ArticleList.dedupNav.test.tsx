@@ -1,12 +1,18 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import ArticleList from "./ArticleList";
-import { useUi } from "../store";
 import { useDedupJob } from "../dedup";
 import i18n from "../i18n";
+import { useUi } from "../store";
 import type { ArticleSummary } from "../types";
+import ArticleList from "./ArticleList";
 
 // The dedup banner's prev/next stepper: after a run, the open article is one of
 // the run's merged digests and the two buttons walk them in creation order.

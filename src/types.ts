@@ -220,11 +220,7 @@ export interface Tag {
 
 export type RuleField = "title" | "author" | "content" | "any" | "url";
 export type RuleOperator =
-  | "contains"
-  | "not_contains"
-  | "eq"
-  | "not_eq"
-  | "regex";
+  "contains" | "not_contains" | "eq" | "not_eq" | "regex";
 /** What a rule does when it fires. Ingestion-time actions act once as the
  *  article lands (`skip` / `read` / `star` / `rewrite`); open-time actions are
  *  reader behaviours resolved when a matching article is opened — see
@@ -242,7 +238,8 @@ export type RuleAction =
 /** The open-time subset of RULE_ACTIONS: resolved per article by the
  *  rule_actions_for_article command as the reader opens it, so editing a rule
  *  affects every matching article (old or new) with no backfill. */
-export type RuleOpenAction = "translate" | "summarize" | "fulltext" | "open_original";
+export type RuleOpenAction =
+  "translate" | "summarize" | "fulltext" | "open_original";
 export const RULE_OPEN_ACTIONS: RuleOpenAction[] = [
   "translate",
   "summarize",
@@ -452,7 +449,10 @@ export type TriageProgressEvent =
         failed: number;
       };
     }
-  | { type: "budgetPaused"; data: { runId: string; done: number; remaining: number } }
+  | {
+      type: "budgetPaused";
+      data: { runId: string; done: number; remaining: number };
+    }
   | {
       type: "done";
       data: {
@@ -549,8 +549,14 @@ export type RefreshProgress =
  *  field names). `index` is strictly 1-based (`1..=total`). */
 export type DedupEvent =
   | { type: "scanning"; data: { runId: string; candidateCount: number } }
-  | { type: "clustersFound"; data: { runId: string; clusterCount: number; totalSources: number } }
-  | { type: "clusterStarted"; data: { runId: string; index: number; total: number; topic: string } }
+  | {
+      type: "clustersFound";
+      data: { runId: string; clusterCount: number; totalSources: number };
+    }
+  | {
+      type: "clusterStarted";
+      data: { runId: string; index: number; total: number; topic: string };
+    }
   | {
       type: "clusterMerged";
       data: {
@@ -562,7 +568,16 @@ export type DedupEvent =
         sourceArticleIds: number[];
       };
     }
-  | { type: "clusterFailed"; data: { runId: string; index: number; total: number; topic: string; error: string } }
+  | {
+      type: "clusterFailed";
+      data: {
+        runId: string;
+        index: number;
+        total: number;
+        topic: string;
+        error: string;
+      };
+    }
   | {
       type: "done";
       data: {
@@ -688,14 +703,7 @@ export interface EmbeddingIndexStatus {
 // ────────────────────── topic swimlanes (PR-04) ──────────────────────
 
 export type TopicColor =
-  | "clay"
-  | "amber"
-  | "pine"
-  | "teal"
-  | "indigo"
-  | "violet"
-  | "rose"
-  | "slate";
+  "clay" | "amber" | "pine" | "teal" | "indigo" | "violet" | "rose" | "slate";
 
 export interface Topic {
   id: number;
@@ -724,8 +732,6 @@ export interface TopicInput {
   threshold: number;
   pinned: boolean;
 }
-
-
 
 /** One existing AI tag offered when picking a lane's seed tags. */
 export interface TagSuggestion {

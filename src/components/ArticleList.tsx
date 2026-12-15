@@ -1,15 +1,17 @@
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { listen } from "@tauri-apps/api/event";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import * as api from "../api";
 import { useDedupJob } from "../dedup";
-import { useUi } from "../store";
 import { useArticleActions } from "../hooks/articleActions";
 import { useViewportAnchor } from "../hooks/useViewportAnchor";
-import { listTranslationKey, useListTranslation } from "../listTranslation";
-import { resolveRowTranslation } from "../lib/rowTranslation";
 import {
   applyIdOrder,
   countNewRows,
@@ -19,20 +21,22 @@ import {
   scrollCompensation,
 } from "../lib/currentList";
 import { relTime } from "../lib/feedMeta";
-import { isMac, modCombo } from "../lib/platform";
-import { reportError, toast, useToasts } from "../toast";
-import { clampToViewport } from "../lib/viewport";
 import { isComposingKey } from "../lib/ime";
+import { isMac, modCombo } from "../lib/platform";
+import { resolveRowTranslation } from "../lib/rowTranslation";
+import { clampToViewport } from "../lib/viewport";
+import { listTranslationKey, useListTranslation } from "../listTranslation";
+import { useUi } from "../store";
+import { reportError, toast, useToasts } from "../toast";
 import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
-import TopicTimelineView from "./TopicTimelineView";
+import ContextMenu, { type MenuEntry } from "./ContextMenu";
+import Icon from "./Icon";
 import TopicDetailList from "./TopicDetailList";
 import TopicEditorDialog from "./TopicEditorDialog";
 import TopicHealthDialog from "./TopicHealthDialog";
-import Icon from "./Icon";
-import ContextMenu, { type MenuEntry } from "./ContextMenu";
+import TopicTimelineView from "./TopicTimelineView";
 import TriageBadge from "./TriageBadge";
 import TriageDrawer from "./TriageDrawer";
-import { listen } from "@tauri-apps/api/event";
 
 const PAGE = 60;
 
@@ -64,25 +68,33 @@ export default function ArticleList({ onToast }: Props) {
   const setTriageFilter = useUi((s) => s.setTriageFilter);
   const topicViewMode = useUi((s) => s.topicViewMode);
   const setTopicViewMode = useUi((s) => s.setTopicViewMode);
-  const topicsQuery = useQuery({ queryKey: ["topics"], queryFn: api.listTopics });
+  const topicsQuery = useQuery({
+    queryKey: ["topics"],
+    queryFn: api.listTopics,
+  });
   const [topicHealthId, setTopicHealthId] = useState<number | null>(null);
   const [topicEditId, setTopicEditId] = useState<number | null>(null);
   const [topicDays, setTopicDays] = useState<14 | 30>(14);
   const topicId = query.kind === "topic" ? query.value : null;
   const currentTopic: Topic | undefined =
-    topicId != null ? topicsQuery.data?.find((tp) => tp.id === topicId) : undefined;
+    topicId != null
+      ? topicsQuery.data?.find((tp) => tp.id === topicId)
+      : undefined;
   const timelineMode = topicId != null && topicViewMode === "timeline";
   // The topic detail list owns its own query, stats and filters, so the
   // generic browse list and its sort/unread/triage controls step aside.
   const topicDetailMode = topicId != null && !timelineMode;
   const editTopic =
-    topicEditId != null ? topicsQuery.data?.find((tp) => tp.id === topicEditId) : undefined;
+    topicEditId != null
+      ? topicsQuery.data?.find((tp) => tp.id === topicEditId)
+      : undefined;
 
   // A topic edit / rematch changes this list's membership; refetch the rows
   // and the article chips without disturbing unrelated caches. The backend
   // emits this through Tauri's event bus, so a DOM window listener never fires.
   useEffect(() => {
-    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
+      return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen("topics-updated", () => {
@@ -152,7 +164,14 @@ export default function ArticleList({ onToast }: Props) {
   // Opening a deep article from search anchors here so the list loads only that
   // article's page; the user can then page newer (up) or older (down) from it.
   const browse = useInfiniteQuery({
-    queryKey: ["articles", query, unreadOnly, sortOldest, listAnchor, triageFilter],
+    queryKey: [
+      "articles",
+      query,
+      unreadOnly,
+      sortOldest,
+      listAnchor,
+      triageFilter,
+    ],
     initialPageParam: listAnchor,
     queryFn: ({ pageParam }) =>
       api.listArticles(
@@ -175,7 +194,9 @@ export default function ArticleList({ onToast }: Props) {
         unreadOnly,
       ),
     getPreviousPageParam: (_first, _all, firstParam) =>
-      (firstParam as number) > 0 ? Math.max(0, (firstParam as number) - PAGE) : undefined,
+      (firstParam as number) > 0
+        ? Math.max(0, (firstParam as number) - PAGE)
+        : undefined,
   });
 
   // The displayed window. When the AI importance ordering is active for this
@@ -186,7 +207,9 @@ export default function ArticleList({ onToast }: Props) {
   // AI triage: a protected view (saved / read-later / dedup) never folds low
   // rows, and its pills are not rendered at all.
   const triageProtected =
-    query.kind === "starred" || query.kind === "readLater" || query.kind === "aiDedup";
+    query.kind === "starred" ||
+    query.kind === "readLater" ||
+    query.kind === "aiDedup";
   const triageCounts = useQuery({
     queryKey: ["triage-counts", query, unreadOnly],
     queryFn: () => api.triageGetCounts(query, unreadOnly),
@@ -200,7 +223,9 @@ export default function ArticleList({ onToast }: Props) {
   }>({ running: false, done: 0, total: 0, runId: null });
   // A dismissible inline notice under the pills: partial parse failures (with a
   // retry) or a hard budget stop. Closed automatically on the next run.
-  const [triageNotice, setTriageNotice] = useState<"partial" | "budget" | null>(null);
+  const [triageNotice, setTriageNotice] = useState<"partial" | "budget" | null>(
+    null,
+  );
 
   const startTriage = (includeFailed = false) => {
     if (triageRun.running) {
@@ -218,7 +243,11 @@ export default function ArticleList({ onToast }: Props) {
         if (e.type === "started") {
           setTriageRun((s) => ({ ...s, total: e.data.total }));
         } else if (e.type === "batchDone") {
-          setTriageRun((s) => ({ ...s, done: e.data.done, total: e.data.total }));
+          setTriageRun((s) => ({
+            ...s,
+            done: e.data.done,
+            total: e.data.total,
+          }));
           void qc.invalidateQueries({ queryKey: ["triage-counts"] });
           void qc.invalidateQueries({ queryKey: ["articles"] });
           // A triage run re-tags articles, so a lane's members and stats move.
@@ -227,7 +256,12 @@ export default function ArticleList({ onToast }: Props) {
         } else if (e.type === "budgetPaused") {
           setTriageNotice("budget");
         } else if (e.type === "done") {
-          setTriageRun((s) => ({ running: false, done: e.data.done, total: s.total, runId: null }));
+          setTriageRun((s) => ({
+            running: false,
+            done: e.data.done,
+            total: s.total,
+            runId: null,
+          }));
           void qc.invalidateQueries({ queryKey: ["triage-counts"] });
           void qc.invalidateQueries({ queryKey: ["articles"] });
           void qc.invalidateQueries({ queryKey: ["triage-low"] });
@@ -238,7 +272,9 @@ export default function ArticleList({ onToast }: Props) {
           } else if (e.data.done === 0) {
             onToast(t("triage.nothingToTriage"));
           } else {
-            onToast(t("triage.doneToast", { count: e.data.done, high: e.data.high }));
+            onToast(
+              t("triage.doneToast", { count: e.data.done, high: e.data.high }),
+            );
             if (e.data.failed > 0) setTriageNotice("partial");
           }
         }
@@ -265,7 +301,8 @@ export default function ArticleList({ onToast }: Props) {
   };
 
   useEffect(() => {
-    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window))
+      return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<string>("triage-updated", (e) => {
@@ -301,21 +338,31 @@ export default function ArticleList({ onToast }: Props) {
     const flat = dedupeById(browse.data?.pages.flat() ?? []);
     if (
       importanceOrder &&
-      importanceOrder.key === currentListKey(query, unreadOnly, sortOldest, triageFilter)
+      importanceOrder.key ===
+        currentListKey(query, unreadOnly, sortOldest, triageFilter)
     ) {
       return applyIdOrder(flat, importanceOrder.ids);
     }
     return flat;
-  }, [browse.data, importanceOrder, query, unreadOnly, sortOldest, triageFilter]);
+  }, [
+    browse.data,
+    importanceOrder,
+    query,
+    unreadOnly,
+    sortOldest,
+    triageFilter,
+  ]);
   // Global row offset of `items[0]` — the param of the earliest loaded page
   // (which can sit below the anchor once the user pages upward). Global index
   // of `items[k]` is `baseOffset + k`, the bridge between the virtual list's
   // local indices and the backend's absolute positions (`article_index`).
-  const baseOffset = (browse.data?.pageParams?.[0] as number | undefined) ?? listAnchor;
+  const baseOffset =
+    (browse.data?.pageParams?.[0] as number | undefined) ?? listAnchor;
 
   // Triage shortcuts: Alt+1–4 pick a pill, Shift+R rescues the selected low
   // article. Physical `e.code` matters — a remapped layout still maps Digit1
   // to the same concept — and IME composition keys are never ours.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const rescueSelectedLow = () => {
       const art = items.find((a) => a.id === selectedId);
@@ -372,8 +419,15 @@ export default function ArticleList({ onToast }: Props) {
         setTopicViewMode(topicViewMode === "list" ? "timeline" : "list");
         return;
       }
-      if (!e.altKey && !e.metaKey && !e.ctrlKey && e.shiftKey && e.code === "KeyR") {
-        if (items.find((a) => a.id === selectedId)?.triage?.status !== "low") return;
+      if (
+        !e.altKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        e.shiftKey &&
+        e.code === "KeyR"
+      ) {
+        if (items.find((a) => a.id === selectedId)?.triage?.status !== "low")
+          return;
         e.preventDefault();
         rescueSelectedLow();
       }
@@ -411,7 +465,8 @@ export default function ArticleList({ onToast }: Props) {
     if (!triageProtected && triageFilter === "all") return;
     const onToggle = () => toast.show(t("triage.drawerUnavailable"));
     window.addEventListener("papr:triage-toggle-drawer", onToggle);
-    return () => window.removeEventListener("papr:triage-toggle-drawer", onToggle);
+    return () =>
+      window.removeEventListener("papr:triage-toggle-drawer", onToggle);
   }, [triageProtected, triageFilter, t]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -435,6 +490,7 @@ export default function ArticleList({ onToast }: Props) {
   // Load the next page as the end approaches. Keyed on the last visible index
   // (a primitive) rather than `getVirtualItems()` — which returns a fresh
   // array every render and would re-run this effect unconditionally.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (
       lastVirtualIndex >= 0 &&
@@ -477,6 +533,7 @@ export default function ArticleList({ onToast }: Props) {
     items,
     tracking: browse.isFetchingPreviousPage,
   });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const first = virt.getVirtualItems()[0];
     if (
@@ -488,7 +545,9 @@ export default function ArticleList({ onToast }: Props) {
       // The page that comes back can overlap these rows (OFFSET paging under
       // a parked refresh — see dedupeById); the overlap is exactly what the
       // compensation must not count as newly prepended rows.
-      prevPageIdsRef.current = (browse.data?.pages.flat() ?? []).map((a) => a.id);
+      prevPageIdsRef.current = (browse.data?.pages.flat() ?? []).map(
+        (a) => a.id,
+      );
       // The row actually at the viewport's top edge — `first` can sit up to
       // `overscan` rows above it. Left unset when unresolvable; the
       // compensation then falls back to the overlap-aware row count. While
@@ -506,7 +565,11 @@ export default function ArticleList({ onToast }: Props) {
       browse.fetchPreviousPage();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [virt.range?.startIndex, browse.hasPreviousPage, browse.isFetchingPreviousPage]);
+  }, [
+    virt.range?.startIndex,
+    browse.hasPreviousPage,
+    browse.isFetchingPreviousPage,
+  ]);
 
   // Prepending a newer page shifts loaded rows down, so the viewport would
   // jump. Before paint, nudge the scroll position down by the height the
@@ -516,6 +579,7 @@ export default function ArticleList({ onToast }: Props) {
   // `baseOffset` — isn't mistaken for a prepend.
   const prevBaseRef = useRef(baseOffset);
   const listSigRef = useRef("");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useLayoutEffect(() => {
     const sig = `${JSON.stringify(query)}|${unreadOnly}|${sortOldest}|${listAnchor}`;
     const prev = prevBaseRef.current;
@@ -564,7 +628,15 @@ export default function ArticleList({ onToast }: Props) {
     }
     // `items` is read for the anchor lookup; it changes whenever `browse.data`
     // does, so a landing prepend always sees the freshly recomputed order.
-  }, [baseOffset, items, query, unreadOnly, sortOldest, listAnchor, rowEstimate]);
+  }, [
+    baseOffset,
+    items,
+    query,
+    unreadOnly,
+    sortOldest,
+    listAnchor,
+    rowEstimate,
+  ]);
 
   // The article we're keeping in view. A one-shot scroll lands on *estimated*
   // row heights when the list hasn't measured yet — fatal for long rows (an
@@ -576,6 +648,7 @@ export default function ArticleList({ onToast }: Props) {
   // row never jolts the list — it just opens.
   const [reveal, setReveal] = useState<number | null>(null);
   const totalSize = virt.getTotalSize();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (reveal == null) return;
     // Citation navigation owns the viewport while the back stack is open —
@@ -623,7 +696,10 @@ export default function ArticleList({ onToast }: Props) {
   // (null), drop the unread filter so it rejoins the list and locate again.
   const revealedForRef = useRef<number | null>(null);
   const lookupRef = useRef<string | null>(null);
-  const [locate, setLocate] = useState<{ id: number; rank: number } | null>(null);
+  const [locate, setLocate] = useState<{ id: number; rank: number } | null>(
+    null,
+  );
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (readerBackStackLen > 0) return;
     if (selectedId == null) return;
@@ -664,7 +740,16 @@ export default function ArticleList({ onToast }: Props) {
       })
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, items, readerBackStackLen, query, unreadOnly, sortOldest, triageFilter, topicId]);
+  }, [
+    selectedId,
+    items,
+    readerBackStackLen,
+    query,
+    unreadOnly,
+    sortOldest,
+    triageFilter,
+    topicId,
+  ]);
 
   // Drive the located article into view. If it's outside the loaded window,
   // jump the paging anchor to its page so the list reloads *only* there (rather
@@ -683,12 +768,14 @@ export default function ArticleList({ onToast }: Props) {
       return;
     }
     const targetAnchor = Math.floor(locate.rank / PAGE) * PAGE;
-    if (listAnchor !== targetAnchor) useUi.getState().setListAnchor(targetAnchor);
+    if (listAnchor !== targetAnchor)
+      useUi.getState().setListAnchor(targetAnchor);
     // else: anchor already at the target page, still loading — wait for `items`.
   }, [locate, selectedId, items, baseOffset, listAnchor]);
 
   // A new query or filter rebuilds the list, so any in-flight locate is stale —
   // clear it and allow a fresh lookup under the new filters.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     lookupRef.current = null;
     setLocate(null);
@@ -719,6 +806,7 @@ export default function ArticleList({ onToast }: Props) {
   // The hovered row is unmounted by the re-render without firing `mouseleave`,
   // so without this the preview lingers over the new list (or a pending timer
   // fires later and measures a now-detached row, placing the preview at 0,0).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     window.clearTimeout(hoverTimer.current);
     setHover(null);
@@ -732,6 +820,7 @@ export default function ArticleList({ onToast }: Props) {
   // in sync with the DOM scroll position. Skipped when the query change came
   // from opening a specific article (search → feed + article in one step), so
   // the selected-article scroll above isn't overridden back to the top.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (selectedId == null) virt.scrollToOffset(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -795,7 +884,11 @@ export default function ArticleList({ onToast }: Props) {
                 if (useUi.getState().selectedArticleId === a.id) {
                   openArticle(res.restoredArticleIds[0] ?? null);
                 }
-                onToast(t("dedup.undoneToast", { count: res.restoredArticleIds.length }));
+                onToast(
+                  t("dedup.undoneToast", {
+                    count: res.restoredArticleIds.length,
+                  }),
+                );
               } catch (e) {
                 reportError(e);
               }
@@ -804,7 +897,12 @@ export default function ArticleList({ onToast }: Props) {
           { separator: true },
         ] as MenuEntry[])
       : []),
-    { icon: "open", label: t("articleList.menuOpen"), shortcut: "⏎", onClick: () => openArticle(a.id) },
+    {
+      icon: "open",
+      label: t("articleList.menuOpen"),
+      shortcut: "⏎",
+      onClick: () => openArticle(a.id),
+    },
     ...(a.url
       ? ([
           {
@@ -818,7 +916,9 @@ export default function ArticleList({ onToast }: Props) {
     { separator: true },
     {
       icon: a.isStarred ? "star-fill" : "star",
-      label: a.isStarred ? t("articleList.menuUnstar") : t("articleList.menuStar"),
+      label: a.isStarred
+        ? t("articleList.menuUnstar")
+        : t("articleList.menuStar"),
       shortcut: "S",
       onClick: () => actions.setStarred(a.id, !a.isStarred),
     },
@@ -832,7 +932,9 @@ export default function ArticleList({ onToast }: Props) {
     },
     {
       icon: a.isRead ? "circle" : "check",
-      label: a.isRead ? t("articleList.menuMarkUnread") : t("articleList.menuMarkRead"),
+      label: a.isRead
+        ? t("articleList.menuMarkUnread")
+        : t("articleList.menuMarkRead"),
       shortcut: "U",
       onClick: () => actions.setRead(a.id, !a.isRead),
     },
@@ -843,9 +945,10 @@ export default function ArticleList({ onToast }: Props) {
             icon: "copy",
             label: t("articleList.menuCopyLink"),
             onClick: () =>
-              navigator.clipboard
-                .writeText(a.url!)
-                .then(() => onToast(t("articleList.linkCopied")), () => {}),
+              navigator.clipboard.writeText(a.url!).then(
+                () => onToast(t("articleList.linkCopied")),
+                () => {},
+              ),
           },
         ] as MenuEntry[])
       : []),
@@ -926,8 +1029,12 @@ export default function ArticleList({ onToast }: Props) {
   const [undoingRun, setUndoingRun] = useState(false);
 
   return (
+    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
     <div className="list" role="region" aria-labelledby="article-list-title">
-      <div className="list-header" {...(isMac && { "data-tauri-drag-region": true })}>
+      <div
+        className="list-header"
+        {...(isMac && { "data-tauri-drag-region": true })}
+      >
         {/* Row 1: what the list is, how many, and the one-off actions. Title and
             count never compete with filters for horizontal room. */}
         <div className="list-head-row">
@@ -979,7 +1086,12 @@ export default function ArticleList({ onToast }: Props) {
         {/* Row 2: toolbar controls and action buttons aligned on one baseline. */}
         <div className="list-toolbar">
           {topicId != null && (
-            <div className="s-seg" role="group" aria-label={t("topics.viewList")}>
+            // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+            <div
+              className="s-seg"
+              role="group"
+              aria-label={t("topics.viewList")}
+            >
               <button
                 type="button"
                 className={topicViewMode === "list" ? "on" : ""}
@@ -1004,7 +1116,10 @@ export default function ArticleList({ onToast }: Props) {
               ignores this one, so in detail mode it would look active while
               changing nothing on screen. Rendered only once a triage run has
               produced something to filter, so a fresh library has no placeholder. */}
-          {!triageProtected && !timelineMode && !topicDetailMode && triageCounts.data &&
+          {!triageProtected &&
+            !timelineMode &&
+            !topicDetailMode &&
+            triageCounts.data &&
             (triageCounts.data.pick > 0 ||
               triageCounts.data.lowReview > 0 ||
               triageFilter !== "all") && (
@@ -1012,13 +1127,23 @@ export default function ArticleList({ onToast }: Props) {
                 className="s-select triage-filter-select"
                 aria-label={t("triage.runBtn")}
                 value={triageFilter}
-                onChange={(e) => setTriageFilter(e.target.value as TriageFilter)}
+                onChange={(e) =>
+                  setTriageFilter(e.target.value as TriageFilter)
+                }
               >
                 {(
                   [
-                    ["all", t("triage.filterAll"), triageCounts.data.allVisible],
+                    [
+                      "all",
+                      t("triage.filterAll"),
+                      triageCounts.data.allVisible,
+                    ],
                     ["pick", t("triage.filterPick"), triageCounts.data.pick],
-                    ["untriaged", t("triage.filterUntriaged"), triageCounts.data.untriaged],
+                    [
+                      "untriaged",
+                      t("triage.filterUntriaged"),
+                      triageCounts.data.untriaged,
+                    ],
                     ["low", t("triage.filterLow"), triageCounts.data.lowReview],
                   ] as [TriageFilter, string, number][]
                 ).map(([key, label, count]) => (
@@ -1029,7 +1154,9 @@ export default function ArticleList({ onToast }: Props) {
                 ))}
               </select>
             )}
-          {listTranslateModeSetting.isError && listTranslateModeSetting.data === undefined ? (
+          {listTranslateModeSetting.isError &&
+          listTranslateModeSetting.data === undefined ? (
+            // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
             <div
               className="list-translate-error-actions"
               role="group"
@@ -1059,14 +1186,18 @@ export default function ArticleList({ onToast }: Props) {
               type="button"
               className={`list-toggle-btn${listTranslateMode === "auto" ? " on" : ""}`}
               aria-pressed={listTranslateMode === "auto"}
-              disabled={savingTranslateMode || !listTranslateModeSetting.isFetched}
+              disabled={
+                savingTranslateMode || !listTranslateModeSetting.isFetched
+              }
               title={t(
                 listTranslateMode === "auto"
                   ? "articleList.translateToggleOn"
                   : "articleList.translateToggleOff",
               )}
               onClick={() =>
-                setListTranslateMode(listTranslateMode === "auto" ? "off" : "auto")
+                setListTranslateMode(
+                  listTranslateMode === "auto" ? "off" : "auto",
+                )
               }
             >
               <span className="list-toggle-pill" aria-hidden="true">
@@ -1100,7 +1231,9 @@ export default function ArticleList({ onToast }: Props) {
                 className={dedupRunning ? "spinning" : undefined}
               />
               <span>
-                {dedupRunning ? t("dedup.runningShort") : t("dedup.buttonShort")}
+                {dedupRunning
+                  ? t("dedup.runningShort")
+                  : t("dedup.buttonShort")}
               </span>
             </button>
           )}
@@ -1113,11 +1246,16 @@ export default function ArticleList({ onToast }: Props) {
                     className={`list-meta-btn ${!sortOldest ? "on" : ""}`}
                     onClick={toggleSort}
                     title={`${t("articleList.sort")} · ${
-                      sortOldest ? t("articleList.oldestFirst") : t("articleList.newestFirst")
+                      sortOldest
+                        ? t("articleList.oldestFirst")
+                        : t("articleList.newestFirst")
                     }`}
                     aria-label={t("articleList.sort")}
                   >
-                    <Icon name={sortOldest ? "arrow-up" : "arrow-down"} size={12} />
+                    <Icon
+                      name={sortOldest ? "arrow-up" : "arrow-down"}
+                      size={12}
+                    />
                   </button>
                   <button
                     type="button"
@@ -1139,7 +1277,10 @@ export default function ArticleList({ onToast }: Props) {
                   onClick={() => startTriage()}
                   title={
                     triageRun.running
-                      ? t("triage.running", { done: triageRun.done, total: triageRun.total })
+                      ? t("triage.running", {
+                          done: triageRun.done,
+                          total: triageRun.total,
+                        })
                       : t("triage.runBtn")
                   }
                   aria-label={t("triage.runBtn")}
@@ -1163,7 +1304,10 @@ export default function ArticleList({ onToast }: Props) {
         {triageRun.running && (
           <div className="triage-progress-bar" role="status">
             <span>
-              {t("triage.running", { done: triageRun.done, total: triageRun.total })}
+              {t("triage.running", {
+                done: triageRun.done,
+                total: triageRun.total,
+              })}
             </span>
             <button type="button" onClick={() => startTriage()}>
               {t("triage.cancel")}
@@ -1179,7 +1323,9 @@ export default function ArticleList({ onToast }: Props) {
             <span>
               {triageNotice === "budget"
                 ? t("triage.budgetPaused")
-                : t("triage.partialFailed", { count: triageCounts.data?.failed ?? 0 })}
+                : t("triage.partialFailed", {
+                    count: triageCounts.data?.failed ?? 0,
+                  })}
             </span>
             {triageNotice === "partial" && (
               <button type="button" onClick={() => startTriage(true)}>
@@ -1245,7 +1391,8 @@ export default function ArticleList({ onToast }: Props) {
                     : dedup.failedCount > 0
                       ? t("dedup.doneAllFailed", { count: dedup.failedCount })
                       : t("dedup.noDuplicates"))}
-              {dedup.phase === "error" && (dedup.errorMessage || t("error.unknown"))}
+              {dedup.phase === "error" &&
+                (dedup.errorMessage || t("error.unknown"))}
             </span>
 
             {(dedup.phase === "scanning" || dedup.phase === "merging") && (
@@ -1289,41 +1436,50 @@ export default function ArticleList({ onToast }: Props) {
               </>
             )}
 
-            {dedup.phase === "done" && dedup.clusterCount > 0 && dedup.runId && (
-              <button
-                type="button"
-                className="list-dedup-bar-action"
-                disabled={undoingRun}
-                onClick={async () => {
-                  if (undoingRun || !dedup.runId) return;
-                  setUndoingRun(true);
-                  // Pin this undo to the run it started from: a newer run may
-                  // begin while the IPC call is in flight, and only the
-                  // matching banner may be dismissed afterwards.
-                  const runIdAtClick = dedup.runId;
-                  const mergedIdsAtClick = dedup.mergedArticleIds;
-                  try {
-                    const res = await api.dedupUndoRun(runIdAtClick);
-                    actions.refreshAfterBulk();
-                    useUi.getState().removeBackStackEntries(mergedIdsAtClick);
-                    const curSelected = useUi.getState().selectedArticleId;
-                    if (curSelected != null && mergedIdsAtClick.includes(curSelected)) {
-                      openArticle(res.restoredArticleIds[0] ?? null);
+            {dedup.phase === "done" &&
+              dedup.clusterCount > 0 &&
+              dedup.runId && (
+                <button
+                  type="button"
+                  className="list-dedup-bar-action"
+                  disabled={undoingRun}
+                  onClick={async () => {
+                    if (undoingRun || !dedup.runId) return;
+                    setUndoingRun(true);
+                    // Pin this undo to the run it started from: a newer run may
+                    // begin while the IPC call is in flight, and only the
+                    // matching banner may be dismissed afterwards.
+                    const runIdAtClick = dedup.runId;
+                    const mergedIdsAtClick = dedup.mergedArticleIds;
+                    try {
+                      const res = await api.dedupUndoRun(runIdAtClick);
+                      actions.refreshAfterBulk();
+                      useUi.getState().removeBackStackEntries(mergedIdsAtClick);
+                      const curSelected = useUi.getState().selectedArticleId;
+                      if (
+                        curSelected != null &&
+                        mergedIdsAtClick.includes(curSelected)
+                      ) {
+                        openArticle(res.restoredArticleIds[0] ?? null);
+                      }
+                      if (useDedupJob.getState().runId === runIdAtClick) {
+                        dedup.dismissBanner();
+                      }
+                      onToast(
+                        t("dedup.undoneToast", {
+                          count: res.restoredArticleIds.length,
+                        }),
+                      );
+                    } catch (e) {
+                      reportError(e);
+                    } finally {
+                      setUndoingRun(false);
                     }
-                    if (useDedupJob.getState().runId === runIdAtClick) {
-                      dedup.dismissBanner();
-                    }
-                    onToast(t("dedup.undoneToast", { count: res.restoredArticleIds.length }));
-                  } catch (e) {
-                    reportError(e);
-                  } finally {
-                    setUndoingRun(false);
-                  }
-                }}
-              >
-                {t("dedup.undoRun")}
-              </button>
-            )}
+                  }}
+                >
+                  {t("dedup.undoRun")}
+                </button>
+              )}
 
             {(dedup.phase === "done" || dedup.phase === "error") && (
               <button
@@ -1358,234 +1514,252 @@ export default function ArticleList({ onToast }: Props) {
         />
       )}
       {!timelineMode && !topicDetailMode && (
-      <div
-        className="list-scroll"
-        ref={scrollRef}
-      >
-        {browse.isLoading && (
-          <div>
-            {Array.from({ length: 7 }).map((_, i) => (
-              <div className="sk-art" key={i}>
-                <div className="sk-line" style={{ width: "40%" }} />
-                <div className="sk-line" style={{ width: "92%", height: 12 }} />
-                <div className="sk-line" style={{ width: "70%" }} />
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* A failed fetch must not masquerade as "all caught up". */}
-        {!browse.isLoading && browse.isError && items.length === 0 && (
-          <div className="empty" style={{ height: 240 }}>
-            <div className="glyph">
-              <Icon name="alert" size={22} />
-            </div>
-            <div>{t("articleList.loadError")}</div>
-            <button
-              className="empty-retry"
-              onClick={() => browse.refetch()}
-              disabled={browse.isFetching}
-            >
-              <Icon name="refresh" size={12} />
-              {t("common.retry")}
-            </button>
-          </div>
-        )}
-
-        {!browse.isLoading && !browse.isError && items.length === 0 && (
-          <div className="empty" style={{ height: 240 }}>
-            <div className="glyph">
-              <Icon name="check" size={22} />
-            </div>
+        <div className="list-scroll" ref={scrollRef}>
+          {browse.isLoading && (
             <div>
-              {topicId != null
-                ? t("topics.emptyArticles")
-                : !triageProtected && triageFilter === "low"
-                  ? t("triage.emptyLow")
-                  : !triageProtected && triageFilter === "pick"
-                    ? t("triage.emptyPick")
-                    : !triageProtected && triageFilter === "untriaged"
-                      ? t("triage.emptyUntriaged")
-                      : t("articleList.emptyState")}
-            </div>
-            {topicId != null && (
-              <div className="topic-empty-actions">
-                <button
-                  type="button"
-                  onClick={() => setTopicHealthId(topicId)}
-                >
-                  🩺 {t("topics.emptyTryHealth")}
-                </button>
-                <button type="button" onClick={() => startTriage()}>
-                  ⚡ {t("topics.emptyRunTriage")}
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {!browse.isLoading && items.length > 0 && (
-          <div
-            role="listbox"
-            tabIndex={0}
-            aria-labelledby="article-list-title"
-            aria-activedescendant={
-              selectedId != null ? `option-article-${selectedId}` : undefined
-            }
-            onKeyDown={onListKeyDown}
-            style={{
-              height: virt.getTotalSize(),
-              position: "relative",
-              width: "100%",
-            }}
-          >
-            {vItems.map((vi) => {
-              const a = items[vi.index];
-              const feed = feedById[a.feedId];
-              const liveTranslation =
-                listTranslationJobs[listTranslationKey(a.id, targetLang, translateEngine)];
-              const rt = resolveRowTranslation(
-                a,
-                liveTranslation,
-                listTranslateMode,
-                t("error.unknown"),
-              );
-              return (
-                // Key by the virtual slot, not the article id. The window of
-                // rendered rows is a fixed band that slides as you scroll, so
-                // keying by index lets React keep the same ~dozen DOM nodes
-                // mounted and just swap their content + transform. Keying by
-                // `a.id` instead remounts a node every time the window slides,
-                // restarting `measureElement` from its estimate each time — a
-                // freshly mounted row briefly reports the 98px estimate before
-                // the real ~130px is measured, so the row below it renders too
-                // high and overlaps. (It also collides when offset pagination
-                // returns the same article on two pages.)
-                <div
-                  key={vi.key}
-                  data-index={vi.index}
-                  ref={virt.measureElement}
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
-                    transform: `translateY(${vi.start}px)`,
-                  }}
-                >
+              {Array.from({ length: 7 }).map((_, i) => (
+                // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                <div className="sk-art" key={i}>
+                  <div className="sk-line" style={{ width: "40%" }} />
                   <div
-                    className={`art ${viewMode === "card" ? "card" : ""} ${
-                      selectedId === a.id ? "active" : ""
-                    } ${a.isRead ? "read" : ""}`}
-                    role="option"
-                    id={`option-article-${a.id}`}
-                    aria-selected={selectedId === a.id}
-                    onClick={() => openArticle(a.id)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setMenu({ x: e.clientX, y: e.clientY, article: a });
-                    }}
-                    onMouseEnter={(e) => onHover(a, e)}
-                    onMouseLeave={leaveHover}
-                  >
-                    {viewMode === "card" && showCardThumbs && (
-                      <CardThumb article={a} />
-                    )}
-                    <div className="art-head">
-                      {!a.isRead && <span className="art-dot" />}
-                      <span className="art-feed">{a.feedTitle}</span>
-                      {a.articleKind === "ai_merged" ? (
-                        // A merged digest may live inside a non-RSS feed (the
-                        // Feed-scope merge hangs it on the merged feed) — the
-                        // AI badge replaces the platform badge there, never
-                        // stacks with it. Doesn't depend on `feed` resolving:
-                        // global/folder virtual sources aren't in listFeeds.
-                        <span className="src-badge ai-merged-badge">
-                          <Icon name="layers" size={10} />
-                          {t("dedup.mergedBadge", { count: a.mergedSourceCount })}
-                        </span>
-                      ) : (
-                        feed &&
-                        feed.sourceType !== "rss" &&
-                        // An rsshub subscription reads like an ordinary RSS
-                        // feed (it literally is one — served by the local
-                        // engine), so it gets no source badge.
-                        feed.sourceType !== "rsshub" && (
-                        <span className="src-badge">{feed.sourceType}</span>
-                      )
-                      )}
-                      <span className="art-sep">·</span>
-                      <span className="art-time">{relTime(a.publishedAt)}</span>
-                      {(rt.isTranslating || rt.error) && (
-                        <span
-                          className={`art-translate-status ${
-                            rt.error ? "error" : "loading"
-                          }`}
-                          data-no-hover-preview
-                          title={
-                            rt.error || t("articleList.translateStatusLoading")
-                          }
-                          aria-label={
-                            rt.error || t("articleList.translateStatusLoading")
-                          }
-                          onMouseEnter={leaveHover}
-                        >
-                          <Icon
-                            name={rt.error ? "alert" : "refresh"}
-                            size={11}
-                            className={rt.error ? undefined : "spinning"}
-                          />
-                        </span>
-                      )}
-                      {a.isStarred && (
-                        <span className="art-star">
-                          <Icon name="star-fill" size={12} />
-                        </span>
-                      )}
-                      {a.readLater && !a.isStarred && (
-                        <span className="art-star">
-                          <Icon name="bookmark-fill" size={12} />
-                        </span>
-                      )}
-                    </div>
-                    <div className="art-title-row">
-                      <h3
-                        className="art-title"
-                        title={rt.hasTranslation ? a.title : undefined}
-                      >
-                        {rt.title}
-                      </h3>
-                      <TriageBadge triage={a.triage} variant="row" />
-                    </div>
-                    {rt.snippet && (
-                      <p
-                        className="art-snippet"
-                        title={rt.hasTranslation ? (a.snippet ?? undefined) : undefined}
-                      >
-                        {rt.snippet}
-                      </p>
-                    )}
-                  </div>
+                    className="sk-line"
+                    style={{ width: "92%", height: 12 }}
+                  />
+                  <div className="sk-line" style={{ width: "70%" }} />
                 </div>
-              );
-            })}
-          </div>
-        )}
-        {browse.isFetchNextPageError && (
-          <div className="list-load-more-retry">
-            <button
-              type="button"
-              className="empty-retry"
-              onClick={() => browse.fetchNextPage()}
-              disabled={browse.isFetchingNextPage}
+              ))}
+            </div>
+          )}
+
+          {/* A failed fetch must not masquerade as "all caught up". */}
+          {!browse.isLoading && browse.isError && items.length === 0 && (
+            <div className="empty" style={{ height: 240 }}>
+              <div className="glyph">
+                <Icon name="alert" size={22} />
+              </div>
+              <div>{t("articleList.loadError")}</div>
+              <button
+                type="button"
+                className="empty-retry"
+                onClick={() => browse.refetch()}
+                disabled={browse.isFetching}
+              >
+                <Icon name="refresh" size={12} />
+                {t("common.retry")}
+              </button>
+            </div>
+          )}
+
+          {!browse.isLoading && !browse.isError && items.length === 0 && (
+            <div className="empty" style={{ height: 240 }}>
+              <div className="glyph">
+                <Icon name="check" size={22} />
+              </div>
+              <div>
+                {topicId != null
+                  ? t("topics.emptyArticles")
+                  : !triageProtected && triageFilter === "low"
+                    ? t("triage.emptyLow")
+                    : !triageProtected && triageFilter === "pick"
+                      ? t("triage.emptyPick")
+                      : !triageProtected && triageFilter === "untriaged"
+                        ? t("triage.emptyUntriaged")
+                        : t("articleList.emptyState")}
+              </div>
+              {topicId != null && (
+                <div className="topic-empty-actions">
+                  <button
+                    type="button"
+                    onClick={() => setTopicHealthId(topicId)}
+                  >
+                    🩺 {t("topics.emptyTryHealth")}
+                  </button>
+                  <button type="button" onClick={() => startTriage()}>
+                    ⚡ {t("topics.emptyRunTriage")}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {!browse.isLoading && items.length > 0 && (
+            <div
+              role="listbox"
+              tabIndex={0}
+              aria-labelledby="article-list-title"
+              aria-activedescendant={
+                selectedId != null ? `option-article-${selectedId}` : undefined
+              }
+              onKeyDown={onListKeyDown}
+              style={{
+                height: virt.getTotalSize(),
+                position: "relative",
+                width: "100%",
+              }}
             >
-              <Icon name="refresh" size={12} />
-              {t("common.retry")}
-            </button>
-          </div>
-        )}
-        <div style={{ height: 60 }} />
-      </div>
+              {vItems.map((vi) => {
+                const a = items[vi.index];
+                const feed = feedById[a.feedId];
+                const liveTranslation =
+                  listTranslationJobs[
+                    listTranslationKey(a.id, targetLang, translateEngine)
+                  ];
+                const rt = resolveRowTranslation(
+                  a,
+                  liveTranslation,
+                  listTranslateMode,
+                  t("error.unknown"),
+                );
+                return (
+                  // Key by the virtual slot, not the article id. The window of
+                  // rendered rows is a fixed band that slides as you scroll, so
+                  // keying by index lets React keep the same ~dozen DOM nodes
+                  // mounted and just swap their content + transform. Keying by
+                  // `a.id` instead remounts a node every time the window slides,
+                  // restarting `measureElement` from its estimate each time — a
+                  // freshly mounted row briefly reports the 98px estimate before
+                  // the real ~130px is measured, so the row below it renders too
+                  // high and overlaps. (It also collides when offset pagination
+                  // returns the same article on two pages.)
+                  <div
+                    key={vi.key}
+                    data-index={vi.index}
+                    ref={virt.measureElement}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      transform: `translateY(${vi.start}px)`,
+                    }}
+                  >
+                    {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
+                    {/* biome-ignore lint/a11y/useFocusableInteractive: pre-existing accessibility pattern preserved during Biome adoption */}
+                    <div
+                      className={`art ${viewMode === "card" ? "card" : ""} ${
+                        selectedId === a.id ? "active" : ""
+                      } ${a.isRead ? "read" : ""}`}
+                      role="option"
+                      id={`option-article-${a.id}`}
+                      aria-selected={selectedId === a.id}
+                      onClick={() => openArticle(a.id)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setMenu({ x: e.clientX, y: e.clientY, article: a });
+                      }}
+                      onMouseEnter={(e) => onHover(a, e)}
+                      onMouseLeave={leaveHover}
+                    >
+                      {viewMode === "card" && showCardThumbs && (
+                        <CardThumb article={a} />
+                      )}
+                      <div className="art-head">
+                        {!a.isRead && <span className="art-dot" />}
+                        <span className="art-feed">{a.feedTitle}</span>
+                        {a.articleKind === "ai_merged" ? (
+                          // A merged digest may live inside a non-RSS feed (the
+                          // Feed-scope merge hangs it on the merged feed) — the
+                          // AI badge replaces the platform badge there, never
+                          // stacks with it. Doesn't depend on `feed` resolving:
+                          // global/folder virtual sources aren't in listFeeds.
+                          <span className="src-badge ai-merged-badge">
+                            <Icon name="layers" size={10} />
+                            {t("dedup.mergedBadge", {
+                              count: a.mergedSourceCount,
+                            })}
+                          </span>
+                        ) : (
+                          feed &&
+                          feed.sourceType !== "rss" &&
+                          // An rsshub subscription reads like an ordinary RSS
+                          // feed (it literally is one — served by the local
+                          // engine), so it gets no source badge.
+                          feed.sourceType !== "rsshub" && (
+                            <span className="src-badge">{feed.sourceType}</span>
+                          )
+                        )}
+                        <span className="art-sep">·</span>
+                        <span className="art-time">
+                          {relTime(a.publishedAt)}
+                        </span>
+                        {(rt.isTranslating || rt.error) && (
+                          // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
+                          // biome-ignore lint/a11y/useAriaPropsSupportedByRole: pre-existing accessibility pattern preserved during Biome adoption
+                          <span
+                            className={`art-translate-status ${
+                              rt.error ? "error" : "loading"
+                            }`}
+                            data-no-hover-preview
+                            title={
+                              rt.error ||
+                              t("articleList.translateStatusLoading")
+                            }
+                            aria-label={
+                              rt.error ||
+                              t("articleList.translateStatusLoading")
+                            }
+                            onMouseEnter={leaveHover}
+                          >
+                            <Icon
+                              name={rt.error ? "alert" : "refresh"}
+                              size={11}
+                              className={rt.error ? undefined : "spinning"}
+                            />
+                          </span>
+                        )}
+                        {a.isStarred && (
+                          <span className="art-star">
+                            <Icon name="star-fill" size={12} />
+                          </span>
+                        )}
+                        {a.readLater && !a.isStarred && (
+                          <span className="art-star">
+                            <Icon name="bookmark-fill" size={12} />
+                          </span>
+                        )}
+                      </div>
+                      <div className="art-title-row">
+                        <h3
+                          className="art-title"
+                          title={rt.hasTranslation ? a.title : undefined}
+                        >
+                          {rt.title}
+                        </h3>
+                        <TriageBadge triage={a.triage} variant="row" />
+                      </div>
+                      {rt.snippet && (
+                        <p
+                          className="art-snippet"
+                          title={
+                            rt.hasTranslation
+                              ? (a.snippet ?? undefined)
+                              : undefined
+                          }
+                        >
+                          {rt.snippet}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {browse.isFetchNextPageError && (
+            <div className="list-load-more-retry">
+              <button
+                type="button"
+                className="empty-retry"
+                onClick={() => browse.fetchNextPage()}
+                disabled={browse.isFetchingNextPage}
+              >
+                <Icon name="refresh" size={12} />
+                {t("common.retry")}
+              </button>
+            </div>
+          )}
+          <div style={{ height: 60 }} />
+        </div>
       )}
 
       {/* The drawer is a second full list; in timeline mode there is nothing
@@ -1623,7 +1797,8 @@ export default function ArticleList({ onToast }: Props) {
         <TopicHealthDialog
           topicId={topicHealthId}
           topicName={
-            topicsQuery.data?.find((tp) => tp.id === topicHealthId)?.name ?? queryLabel
+            topicsQuery.data?.find((tp) => tp.id === topicHealthId)?.name ??
+            queryLabel
           }
           onClose={() => setTopicHealthId(null)}
         />
@@ -1636,8 +1811,12 @@ export default function ArticleList({ onToast }: Props) {
           onSaved={() => {
             void qc.invalidateQueries({ queryKey: ["topics"] });
             void qc.invalidateQueries({ queryKey: ["articles"] });
-            void qc.invalidateQueries({ queryKey: ["topic-timeline", editTopic.id] });
-            void qc.invalidateQueries({ queryKey: ["topic-articles", editTopic.id] });
+            void qc.invalidateQueries({
+              queryKey: ["topic-timeline", editTopic.id],
+            });
+            void qc.invalidateQueries({
+              queryKey: ["topic-articles", editTopic.id],
+            });
           }}
           onClose={() => setTopicEditId(null)}
         />
@@ -1654,6 +1833,7 @@ function CardThumb({ article }: { article: ArticleSummary }) {
   const [broken, setBroken] = useState(false);
   // The virtualizer recycles this instance across rows — clear the error
   // flag whenever the image URL changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => setBroken(false), [article.imageUrl]);
 
   if (!article.imageUrl || broken) return null;
@@ -1700,7 +1880,9 @@ function HoverPreview({
       <div className="hp-title">{article.title}</div>
       {article.snippet && <div className="hp-body">{article.snippet}</div>}
       <div className="hp-meta">
-        {[article.author, relTime(article.publishedAt)].filter(Boolean).join(" · ")}
+        {[article.author, relTime(article.publishedAt)]
+          .filter(Boolean)
+          .join(" · ")}
       </div>
     </div>
   );

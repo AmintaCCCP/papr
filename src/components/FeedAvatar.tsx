@@ -21,6 +21,7 @@ export default function FeedAvatar({ title, faviconUrl, seed, style }: Props) {
 
   // The same component instance is reused across list rows as feeds change,
   // so clear the error flag whenever the icon URL does.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => setBroken(false), [faviconUrl]);
 
   const showIcon = !!faviconUrl && !broken;

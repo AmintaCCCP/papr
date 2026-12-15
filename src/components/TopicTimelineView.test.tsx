@@ -36,8 +36,8 @@ vi.mock("../api", async (importOriginal) => {
   };
 });
 
-import TopicTimelineView from "./TopicTimelineView";
 import { useUi } from "../store";
+import TopicTimelineView from "./TopicTimelineView";
 
 const article = (id: number, title: string): ArticleSummary => ({
   id,
@@ -85,7 +85,9 @@ describe("TopicTimelineView", () => {
     h.timeline.mockResolvedValue(days);
     h.prompt.mockResolvedValue("Summarize this topic");
 
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
     const { findByText, getByText } = render(
       <QueryClientProvider client={qc}>
         <TopicTimelineView
@@ -106,7 +108,9 @@ describe("TopicTimelineView", () => {
 
     const pending = useUi.getState().aiPendingPrompt;
     expect(pending?.text).toBe("Summarize this topic");
-    expect(pending?.contexts).toEqual([{ kind: "topic", topicId: 4, name: "Agents" }]);
+    expect(pending?.contexts).toEqual([
+      { kind: "topic", topicId: 4, name: "Agents" },
+    ]);
     expect(useUi.getState().aiChatOpen).toBe(true);
   });
 
@@ -114,7 +118,9 @@ describe("TopicTimelineView", () => {
     h.timeline.mockResolvedValue(days);
     const onOpen = vi.fn();
 
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
     const { findByText } = render(
       <QueryClientProvider client={qc}>
         <TopicTimelineView
@@ -137,12 +143,16 @@ describe("TopicTimelineView", () => {
     fireEvent.click(row!);
     expect(onOpen).toHaveBeenCalledWith(1);
     // The selected row carries the active style.
-    expect(title.closest(".topic-timeline-item")?.className).toContain("active");
+    expect(title.closest(".topic-timeline-item")?.className).toContain(
+      "active",
+    );
   });
 
   it("focuses one day from the 14-cell strip and restores all on a second click", async () => {
     const today = new Date().toISOString().slice(0, 10);
-    const yesterday = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+    const yesterday = new Date(Date.now() - 86_400_000)
+      .toISOString()
+      .slice(0, 10);
     h.timeline.mockResolvedValue([
       {
         date: today,
@@ -170,7 +180,9 @@ describe("TopicTimelineView", () => {
       },
     ]);
 
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
     const { findByText, getByTitle, queryByText, container } = render(
       <QueryClientProvider client={qc}>
         <TopicTimelineView
@@ -190,14 +202,17 @@ describe("TopicTimelineView", () => {
     const cell = getByTitle(`${today} · 1`);
     fireEvent.click(cell);
     expect(queryByText("Yesterday article")).toBeNull();
-    expect(container.querySelector(".topic-day-focus")?.textContent).toContain(today);
+    expect(container.querySelector(".topic-day-focus")?.textContent).toContain(
+      today,
+    );
 
     fireEvent.click(getByTitle(`${today} · 1`));
     await findByText("Yesterday article");
     expect(container.querySelector(".topic-day-focus")).toBeNull();
   });
 
-  it("mounts only a window of rows for a long timeline", async () => {    const many: TopicTimelineDay[] = [
+  it("mounts only a window of rows for a long timeline", async () => {
+    const many: TopicTimelineDay[] = [
       {
         date: "2026-01-10",
         items: Array.from({ length: 300 }, (_, i) => ({
@@ -211,7 +226,9 @@ describe("TopicTimelineView", () => {
     ];
     h.timeline.mockResolvedValue(many);
 
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
     const { container, findByText } = render(
       <QueryClientProvider client={qc}>
         <TopicTimelineView

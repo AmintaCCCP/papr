@@ -3,9 +3,17 @@
 // design's settings / tweaks controls drive.
 
 import { create } from "zustand";
-import i18n from "./i18n";
 import * as api from "./api";
-import type { AiBriefing, AiContextRef, ArticleQuery, ArticleSummary, BudgetStatus, SearchMode, TriageFilter } from "./types";
+import i18n from "./i18n";
+import type {
+  AiBriefing,
+  AiContextRef,
+  ArticleQuery,
+  ArticleSummary,
+  BudgetStatus,
+  SearchMode,
+  TriageFilter,
+} from "./types";
 
 /** Appearance is two independent axes: a colour `Palette` (the family — warm
  *  Paper, cool Frost, high-contrast) and a light/dark `Mode`. Their product is
@@ -46,10 +54,16 @@ export type ReaderFont = "serif" | "sans" | "hyperlegible";
  *  variable; `adjust` nudges the body font-size — sans and Hyperlegible read
  *  visually larger than the serif at the same pixel size, so they shrink a
  *  touch to keep the optical size even across choices. */
-export const READER_FONTS: Record<ReaderFont, { stack: string; adjust: string }> = {
+export const READER_FONTS: Record<
+  ReaderFont,
+  { stack: string; adjust: string }
+> = {
   serif: { stack: "var(--serif)", adjust: "0px" },
   sans: { stack: "var(--ui)", adjust: "-1.5px" },
-  hyperlegible: { stack: "'Atkinson Hyperlegible', var(--ui)", adjust: "-1.5px" },
+  hyperlegible: {
+    stack: "'Atkinson Hyperlegible', var(--ui)",
+    adjust: "-1.5px",
+  },
 };
 
 /** Valid ranges for the reader appearance sliders — the single source of
@@ -110,7 +124,11 @@ const ls = {
   get: (k: string, fallback: string) => localStorage.getItem(k) ?? fallback,
   /** A persisted enum value, validated against `allowed` — a corrupt or
    *  stale value falls back instead of flowing through an unchecked cast. */
-  oneOf: <T extends string>(k: string, allowed: readonly T[], fallback: T): T => {
+  oneOf: <T extends string>(
+    k: string,
+    allowed: readonly T[],
+    fallback: T,
+  ): T => {
     const v = localStorage.getItem(k);
     return v != null && (allowed as readonly string[]).includes(v)
       ? (v as T)
@@ -134,7 +152,10 @@ const ls = {
     return v == null ? fallback : v === "1";
   },
   set: (k: string, v: string | number | boolean) =>
-    localStorage.setItem(k, typeof v === "boolean" ? (v ? "1" : "0") : String(v)),
+    localStorage.setItem(
+      k,
+      typeof v === "boolean" ? (v ? "1" : "0") : String(v),
+    ),
 };
 
 /** A prompt queued by another surface (the reader's empty-state "summarize
@@ -327,8 +348,12 @@ interface UiState {
   setDensity: (d: Density) => void;
   setViewMode: (v: ViewMode) => void;
   setReaderFont: (v: ReaderFont) => void;
-  setReader: (p: Partial<Pick<UiState, "readerSize" | "readerLeading" | "readerWidth">>) => void;
-  setPanel: (p: Partial<Pick<UiState, "sidebarWidth" | "listWidth" | "aiChatWidth">>) => void;
+  setReader: (
+    p: Partial<Pick<UiState, "readerSize" | "readerLeading" | "readerWidth">>,
+  ) => void;
+  setPanel: (
+    p: Partial<Pick<UiState, "sidebarWidth" | "listWidth" | "aiChatWidth">>,
+  ) => void;
 
   setPref: (patch: Partial<Prefs>) => void;
 
@@ -342,7 +367,11 @@ interface UiState {
   clearAiContexts: () => void;
   setAiPendingPrompt: (p: AiPendingPrompt | null) => void;
   consumeAiPendingPrompt: () => AiPendingPrompt | null;
-  askAiAboutSelection: (articleId: number, title: string, quote: string) => void;
+  askAiAboutSelection: (
+    articleId: number,
+    title: string,
+    quote: string,
+  ) => void;
   askAiAboutBriefing: (briefing: AiBriefing) => void;
   /** Open the AI assistant sidebar and auto-send a "summarize this timeline"
    *  prompt (the reader's empty-state quick action). The prompt rides the
@@ -485,18 +514,43 @@ export const useUi = create<UiState>((set, get) => ({
   ),
   viewMode: ls.oneOf<ViewMode>("viewMode", ["list", "card"], "list"),
   readerFont: loadReaderFont(),
-  readerSize: ls.num("readerSize", 17, READER_BOUNDS.size.min, READER_BOUNDS.size.max),
+  readerSize: ls.num(
+    "readerSize",
+    17,
+    READER_BOUNDS.size.min,
+    READER_BOUNDS.size.max,
+  ),
   readerLeading: ls.num(
     "readerLeading",
     165,
     READER_BOUNDS.leading.min,
     READER_BOUNDS.leading.max,
   ),
-  readerWidth: ls.num("readerWidth", 680, READER_BOUNDS.width.min, READER_BOUNDS.width.max),
+  readerWidth: ls.num(
+    "readerWidth",
+    680,
+    READER_BOUNDS.width.min,
+    READER_BOUNDS.width.max,
+  ),
 
-  sidebarWidth: ls.num("sidebarWidth", 248, PANEL_BOUNDS.sidebar.min, PANEL_BOUNDS.sidebar.max),
-  listWidth: ls.num("listWidth", 388, PANEL_BOUNDS.list.min, PANEL_BOUNDS.list.max),
-  aiChatWidth: ls.num("aiChatWidth", 360, PANEL_BOUNDS.aiChat.min, PANEL_BOUNDS.aiChat.max),
+  sidebarWidth: ls.num(
+    "sidebarWidth",
+    248,
+    PANEL_BOUNDS.sidebar.min,
+    PANEL_BOUNDS.sidebar.max,
+  ),
+  listWidth: ls.num(
+    "listWidth",
+    388,
+    PANEL_BOUNDS.list.min,
+    PANEL_BOUNDS.list.max,
+  ),
+  aiChatWidth: ls.num(
+    "aiChatWidth",
+    360,
+    PANEL_BOUNDS.aiChat.min,
+    PANEL_BOUNDS.aiChat.max,
+  ),
 
   prefs: loadPrefs(),
 
@@ -509,7 +563,8 @@ export const useUi = create<UiState>((set, get) => ({
   aiPendingPrompt: null,
   importanceOrder: null,
   readerView: "reader",
-  topicViewMode: localStorage.getItem("topicViewMode") === "timeline" ? "timeline" : "list",
+  topicViewMode:
+    localStorage.getItem("topicViewMode") === "timeline" ? "timeline" : "list",
   topicDetailItems: null,
   topicModalCount: 0,
   modalOpen: false,
@@ -528,7 +583,9 @@ export const useUi = create<UiState>((set, get) => ({
     // Saved views never fold low-score rows into a drawer, so their filter
     // must be the neutral `all`; other views keep the user's current pill.
     const protectedView =
-      query.kind === "starred" || query.kind === "readLater" || query.kind === "aiDedup";
+      query.kind === "starred" ||
+      query.kind === "readLater" ||
+      query.kind === "aiDedup";
     set({
       query,
       queryLabel: label,
@@ -565,7 +622,10 @@ export const useUi = create<UiState>((set, get) => ({
       readerBackStack: nextStack,
       selectedArticleId: top.articleId,
       briefingOpen: false,
-      pendingRestoreScrollTop: { articleId: top.articleId, scrollTop: top.scrollTop },
+      pendingRestoreScrollTop: {
+        articleId: top.articleId,
+        scrollTop: top.scrollTop,
+      },
     });
   },
   consumeRestoreScrollTop: () => set({ pendingRestoreScrollTop: null }),
@@ -579,13 +639,17 @@ export const useUi = create<UiState>((set, get) => ({
         s.pendingRestoreScrollTop && gone(s.pendingRestoreScrollTop.articleId)
           ? null
           : s.pendingRestoreScrollTop;
-      if (stack.length === s.readerBackStack.length && restore === s.pendingRestoreScrollTop) {
+      if (
+        stack.length === s.readerBackStack.length &&
+        restore === s.pendingRestoreScrollTop
+      ) {
         return {};
       }
       return { readerBackStack: stack, pendingRestoreScrollTop: restore };
     }),
   // Toggling a filter/sort rebuilds the list, so re-anchor to the newest page.
-  toggleUnreadOnly: () => set((s) => ({ unreadOnly: !s.unreadOnly, listAnchor: 0 })),
+  toggleUnreadOnly: () =>
+    set((s) => ({ unreadOnly: !s.unreadOnly, listAnchor: 0 })),
   setTriageFilter: (filter) => set({ triageFilter: filter, listAnchor: 0 }),
   setTopicViewMode: (mode) => {
     localStorage.setItem("topicViewMode", mode);
@@ -594,17 +658,40 @@ export const useUi = create<UiState>((set, get) => ({
   toggleSort: () => set((s) => ({ sortOldest: !s.sortOldest, listAnchor: 0 })),
   setListAnchor: (listAnchor) => set({ listAnchor }),
 
-  setPalette: (palette) => { ls.set("palette", palette); mirrorAppearance(palette, get().mode); set({ palette }); },
-  setMode: (mode) => { ls.set("mode", mode); mirrorAppearance(get().palette, mode); set({ mode }); },
-  setDensity: (density) => { ls.set("density", density); set({ density }); },
-  setViewMode: (viewMode) => { ls.set("viewMode", viewMode); set({ viewMode }); },
-  setReaderFont: (readerFont) => { ls.set("readerFont", readerFont); set({ readerFont }); },
+  setPalette: (palette) => {
+    ls.set("palette", palette);
+    mirrorAppearance(palette, get().mode);
+    set({ palette });
+  },
+  setMode: (mode) => {
+    ls.set("mode", mode);
+    mirrorAppearance(get().palette, mode);
+    set({ mode });
+  },
+  setDensity: (density) => {
+    ls.set("density", density);
+    set({ density });
+  },
+  setViewMode: (viewMode) => {
+    ls.set("viewMode", viewMode);
+    set({ viewMode });
+  },
+  setReaderFont: (readerFont) => {
+    ls.set("readerFont", readerFont);
+    set({ readerFont });
+  },
   setReader: (p) => {
     // Clamp on write too: any caller (or a stale slider range) is kept from
     // pushing an out-of-range value into the persisted store or a CSS var.
-    const next: Partial<Pick<UiState, "readerSize" | "readerLeading" | "readerWidth">> = {};
+    const next: Partial<
+      Pick<UiState, "readerSize" | "readerLeading" | "readerWidth">
+    > = {};
     if (p.readerSize != null) {
-      next.readerSize = clamp(p.readerSize, READER_BOUNDS.size.min, READER_BOUNDS.size.max);
+      next.readerSize = clamp(
+        p.readerSize,
+        READER_BOUNDS.size.min,
+        READER_BOUNDS.size.max,
+      );
       ls.set("readerSize", next.readerSize);
     }
     if (p.readerLeading != null) {
@@ -616,7 +703,11 @@ export const useUi = create<UiState>((set, get) => ({
       ls.set("readerLeading", next.readerLeading);
     }
     if (p.readerWidth != null) {
-      next.readerWidth = clamp(p.readerWidth, READER_BOUNDS.width.min, READER_BOUNDS.width.max);
+      next.readerWidth = clamp(
+        p.readerWidth,
+        READER_BOUNDS.width.min,
+        READER_BOUNDS.width.max,
+      );
       ls.set("readerWidth", next.readerWidth);
     }
     set(next);
@@ -625,17 +716,31 @@ export const useUi = create<UiState>((set, get) => ({
     // Clamp on write so neither a drag past the handle's guard nor a stale
     // persisted value (from an older build with different limits) can push an
     // out-of-range width into the store or its `--col-*` CSS variable.
-    const next: Partial<Pick<UiState, "sidebarWidth" | "listWidth" | "aiChatWidth">> = {};
+    const next: Partial<
+      Pick<UiState, "sidebarWidth" | "listWidth" | "aiChatWidth">
+    > = {};
     if (p.sidebarWidth != null) {
-      next.sidebarWidth = clamp(p.sidebarWidth, PANEL_BOUNDS.sidebar.min, PANEL_BOUNDS.sidebar.max);
+      next.sidebarWidth = clamp(
+        p.sidebarWidth,
+        PANEL_BOUNDS.sidebar.min,
+        PANEL_BOUNDS.sidebar.max,
+      );
       ls.set("sidebarWidth", next.sidebarWidth);
     }
     if (p.listWidth != null) {
-      next.listWidth = clamp(p.listWidth, PANEL_BOUNDS.list.min, PANEL_BOUNDS.list.max);
+      next.listWidth = clamp(
+        p.listWidth,
+        PANEL_BOUNDS.list.min,
+        PANEL_BOUNDS.list.max,
+      );
       ls.set("listWidth", next.listWidth);
     }
     if (p.aiChatWidth != null) {
-      next.aiChatWidth = clamp(p.aiChatWidth, PANEL_BOUNDS.aiChat.min, PANEL_BOUNDS.aiChat.max);
+      next.aiChatWidth = clamp(
+        p.aiChatWidth,
+        PANEL_BOUNDS.aiChat.min,
+        PANEL_BOUNDS.aiChat.max,
+      );
       ls.set("aiChatWidth", next.aiChatWidth);
     }
     set(next);
@@ -643,7 +748,8 @@ export const useUi = create<UiState>((set, get) => ({
 
   setPref: (patch) => {
     for (const k of PREF_KEYS) {
-      if (patch[k] !== undefined) ls.set(`pref.${k}`, patch[k] as string | boolean);
+      if (patch[k] !== undefined)
+        ls.set(`pref.${k}`, patch[k] as string | boolean);
     }
     set((s) => ({ prefs: { ...s.prefs, ...patch } }));
   },
@@ -675,7 +781,12 @@ export const useUi = create<UiState>((set, get) => ({
   },
   askAiAboutSelection: (articleId, title, quote) =>
     set((s) => {
-      const nextCtx: AiContextRef = { kind: "selection", articleId, title, quote };
+      const nextCtx: AiContextRef = {
+        kind: "selection",
+        articleId,
+        title,
+        quote,
+      };
       const filtered = s.aiPinnedContexts.filter((c) => c.kind !== "selection");
       return {
         aiChatOpen: true,
@@ -722,12 +833,14 @@ export const useUi = create<UiState>((set, get) => ({
   setModalOpen: (modalOpen) => set({ modalOpen }),
   setAiPendingPrompt: (aiPendingPrompt) => set({ aiPendingPrompt }),
   setTopicDetailItems: (topicDetailItems) => set({ topicDetailItems }),
-  pushTopicModal: () => set((s) => ({ topicModalCount: s.topicModalCount + 1 })),
+  pushTopicModal: () =>
+    set((s) => ({ topicModalCount: s.topicModalCount + 1 })),
   popTopicModal: () =>
     set((s) => ({ topicModalCount: Math.max(0, s.topicModalCount - 1) })),
   setMenuOpen: (menuOpen) => set({ menuOpen }),
   budgetBanner: null,
-  budgetWarningDismissed: sessionStorage.getItem("budgetWarningDismissed") === "1",
+  budgetWarningDismissed:
+    sessionStorage.getItem("budgetWarningDismissed") === "1",
   setBudgetBanner: (status) => {
     // A fresh call that reports "ok" clears any stale banner; a new warning
     // re-arms the dismissal only if the user hasn't dismissed it this session.

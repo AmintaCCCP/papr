@@ -5,10 +5,10 @@
 // newer version exists. When the user accepts, `downloadAndInstall()` fetches
 // and applies it, then `relaunch()` restarts into the new build.
 
-import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import i18n from "../i18n";
-import { toast, useToasts, reportError } from "../toast";
+import { reportError, toast, useToasts } from "../toast";
 
 // Guards against overlapping checks (startup auto-check racing a manual one).
 let inFlight = false;
@@ -18,7 +18,11 @@ let inFlight = false;
  * toasts — used for the unobtrusive check on launch; the manual button in
  * Settings passes `silent: false` so the user always gets feedback.
  */
-export async function checkForUpdates({ silent }: { silent: boolean }): Promise<void> {
+export async function checkForUpdates({
+  silent,
+}: {
+  silent: boolean;
+}): Promise<void> {
   if (inFlight) return;
   inFlight = true;
   try {

@@ -1,10 +1,16 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import CommandPalette from "./CommandPalette";
 import { useUi } from "../store";
 import type { ArticleSummary, HybridSearchHit } from "../types";
+import CommandPalette from "./CommandPalette";
 
 const hit = (overrides: Partial<HybridSearchHit> = {}): HybridSearchHit => ({
   article: {
@@ -104,7 +110,12 @@ describe("CommandPalette hybrid search", () => {
     fireEvent.change(input, { target: { value: "端侧" } });
 
     await waitFor(
-      () => expect(h.searchArticlesHybrid).toHaveBeenCalledWith("端侧", "hybrid", 10),
+      () =>
+        expect(h.searchArticlesHybrid).toHaveBeenCalledWith(
+          "端侧",
+          "hybrid",
+          10,
+        ),
       { timeout: 1500 },
     );
     expect(await screen.findByText("端侧推理实战")).toBeTruthy();
@@ -113,11 +124,18 @@ describe("CommandPalette hybrid search", () => {
 
   it("switches mode from the tri-state pills", async () => {
     renderPalette();
-    fireEvent.change(screen.getByRole("combobox"), { target: { value: "端侧" } });
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "端侧" },
+    });
     await waitFor(() => expect(h.searchArticlesHybrid).toHaveBeenCalled());
     fireEvent.click(screen.getByText("Semantic"));
     await waitFor(
-      () => expect(h.searchArticlesHybrid).toHaveBeenCalledWith("端侧", "semantic", 10),
+      () =>
+        expect(h.searchArticlesHybrid).toHaveBeenCalledWith(
+          "端侧",
+          "semantic",
+          10,
+        ),
       { timeout: 1500 },
     );
     expect(useUi.getState().prefs.searchMode).toBe("semantic");
@@ -138,7 +156,9 @@ describe("CommandPalette hybrid search", () => {
     });
     useUi.getState().setPref({ searchMode: "semantic" });
     renderPalette();
-    fireEvent.change(screen.getByRole("combobox"), { target: { value: "zzz" } });
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "zzz" },
+    });
 
     expect(
       await screen.findByText("The semantic model is not downloaded yet"),

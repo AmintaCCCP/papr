@@ -49,7 +49,11 @@ function allOccurrences(haystack: string, needle: string): number[] {
 /** Number of trailing characters shared by `a` and `b`. */
 function commonSuffixLen(a: string, b: string): number {
   let n = 0;
-  while (n < a.length && n < b.length && a[a.length - 1 - n] === b[b.length - 1 - n]) {
+  while (
+    n < a.length &&
+    n < b.length &&
+    a[a.length - 1 - n] === b[b.length - 1 - n]
+  ) {
     n++;
   }
   return n;
@@ -73,8 +77,14 @@ function contextScore(
   anchor: HighlightAnchor,
 ): number {
   const before = text.slice(Math.max(0, pos - anchor.prefix.length), pos);
-  const after = text.slice(pos + quoteLen, pos + quoteLen + anchor.suffix.length);
-  return commonSuffixLen(before, anchor.prefix) + commonPrefixLen(after, anchor.suffix);
+  const after = text.slice(
+    pos + quoteLen,
+    pos + quoteLen + anchor.suffix.length,
+  );
+  return (
+    commonSuffixLen(before, anchor.prefix) +
+    commonPrefixLen(after, anchor.suffix)
+  );
 }
 
 /** A resolved character range `[start, end)` plus match quality metadata. */
@@ -152,7 +162,10 @@ export function findAnchorScored(
  * Resolve a highlight to a character range within `text`, or `null` if its
  * quote is absent. Pure and DOM-free, so it is exhaustively unit-testable.
  */
-export function findAnchor(text: string, anchor: HighlightAnchor): AnchorRange | null {
+export function findAnchor(
+  text: string,
+  anchor: HighlightAnchor,
+): AnchorRange | null {
   const scored = findAnchorScored(text, anchor);
   return scored ? { start: scored.start, end: scored.end } : null;
 }

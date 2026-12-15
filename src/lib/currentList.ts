@@ -96,7 +96,12 @@ export function nextBrowseOffset(
     return true;
   }).length;
   const desired = firstParam + liveCount;
-  const prevIds = new Set(allPages.slice(0, -1).flat().map((a) => a.id));
+  const prevIds = new Set(
+    allPages
+      .slice(0, -1)
+      .flat()
+      .map((a) => a.id),
+  );
   const addedByLast = lastPage.filter((a) => !prevIds.has(a.id)).length;
   if (addedByLast === 0) {
     return Math.max(desired, lastParam + pageSize);
@@ -155,8 +160,14 @@ export function scrollCompensation(
  *  actually intersect what the user sees, never a fixed first page the
  *  paging anchor has moved away from. */
 export function loadedListRows(qc: QueryClient): ArticleSummary[] {
-  const { query, unreadOnly, sortOldest, listAnchor, triageFilter, topicDetailItems } =
-    useUi.getState();
+  const {
+    query,
+    unreadOnly,
+    sortOldest,
+    listAnchor,
+    triageFilter,
+    topicDetailItems,
+  } = useUi.getState();
   // In topic detail mode TopicDetailList owns the visible rows (its own query,
   // filters and sort); the generic list behind it is display:none. Score what
   // the user can see, not the hidden cache slice.
@@ -173,8 +184,14 @@ export function loadedListRows(qc: QueryClient): ArticleSummary[] {
 }
 
 export function readCurrentItems(qc: QueryClient): ArticleSummary[] {
-  const { query, unreadOnly, sortOldest, importanceOrder, triageFilter, topicDetailItems } =
-    useUi.getState();
+  const {
+    query,
+    unreadOnly,
+    sortOldest,
+    importanceOrder,
+    triageFilter,
+    topicDetailItems,
+  } = useUi.getState();
   // The topic detail list owns its own query and sort, so the hidden generic
   // list's cache is not what the user sees; TopicDetailList mirrors its rows
   // here instead (see store.topicDetailItems). Returned before the importance
@@ -186,7 +203,8 @@ export function readCurrentItems(qc: QueryClient): ArticleSummary[] {
   // active for this list, navigation walks the reordered window too.
   if (
     importanceOrder &&
-    importanceOrder.key === currentListKey(query, unreadOnly, sortOldest, triageFilter)
+    importanceOrder.key ===
+      currentListKey(query, unreadOnly, sortOldest, triageFilter)
   ) {
     return applyIdOrder(items, importanceOrder.ids);
   }

@@ -1,10 +1,16 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import TriageDrawer from "./TriageDrawer";
 import i18n from "../i18n";
 import type { ArticleSummary } from "../types";
+import TriageDrawer from "./TriageDrawer";
 
 vi.hoisted(() => {
   if (
@@ -89,7 +95,10 @@ beforeEach(async () => {
   h.listLow.mockReset();
   h.dismiss.mockClear();
   h.rescue.mockClear();
-  h.listLow.mockResolvedValue([lowArticle(1, "榫卯书桌"), lowArticle(2, "促销软文")]);
+  h.listLow.mockResolvedValue([
+    lowArticle(1, "榫卯书桌"),
+    lowArticle(2, "促销软文"),
+  ]);
   await i18n.changeLanguage("en");
 });
 

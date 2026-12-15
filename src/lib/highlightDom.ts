@@ -8,13 +8,13 @@
 // Kept apart from `anchor.ts` so the anchoring algorithm stays DOM-free and
 // node-testable; this module is exercised in the running webview.
 
+import type { Highlight } from "../types";
 import {
   findAnchorScored,
   type HighlightAnchor,
   type ScoredAnchorRange,
 } from "./anchor";
 import { highlightBg } from "./highlightColors";
-import type { Highlight } from "../types";
 
 /** A text node plus the running plain-text offset at which it starts. */
 interface TextSpan {
@@ -30,7 +30,10 @@ interface TextSpan {
  * Text inside an existing <mark> is skipped — re-applying highlights should
  * not nest marks, and a fresh render never has any.
  */
-function collectTextSpans(root: HTMLElement): { spans: TextSpan[]; text: string } {
+function collectTextSpans(root: HTMLElement): {
+  spans: TextSpan[];
+  text: string;
+} {
   const spans: TextSpan[] = [];
   let text = "";
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -125,7 +128,9 @@ function buildLegacyView(spans: TextSpan[]): LegacyView {
   let i = 0;
   while (i < spans.length) {
     const span = spans[i];
-    const anchorEl = span.node.parentElement?.closest("a[data-orig-text]") as HTMLElement | null;
+    const anchorEl = span.node.parentElement?.closest(
+      "a[data-orig-text]",
+    ) as HTMLElement | null;
     const origText =
       anchorEl && !anchorEl.hasAttribute("data-expanded-text")
         ? anchorEl.getAttribute("data-orig-text")
@@ -145,7 +150,13 @@ function buildLegacyView(spans: TextSpan[]): LegacyView {
         hasRewritten = true;
         const lStart = legacyText.length;
         legacyText += origText;
-        segments.push({ lStart, lEnd: legacyText.length, rStart, rEnd, anchorEl });
+        segments.push({
+          lStart,
+          lEnd: legacyText.length,
+          rStart,
+          rEnd,
+          anchorEl,
+        });
       }
       i = j;
       continue;
@@ -172,7 +183,11 @@ function mapLegacyMatchToRendered(
 ): { start: number; end: number; scored: ScoredAnchorRange } | null {
   const mapOffset = (lPos: number, isEnd: boolean): number | null => {
     for (const seg of segments) {
-      if (isEnd ? lPos > seg.lStart && lPos <= seg.lEnd : lPos >= seg.lStart && lPos < seg.lEnd) {
+      if (
+        isEnd
+          ? lPos > seg.lStart && lPos <= seg.lEnd
+          : lPos >= seg.lStart && lPos < seg.lEnd
+      ) {
         if (seg.anchorEl) return isEnd ? seg.rEnd : seg.rStart;
         return seg.rStart + (lPos - seg.lStart);
       }
@@ -218,7 +233,9 @@ function resolveHighlightRange(
   if (legacyResult && preferLegacy(currentMatch, legacyResult.scored)) {
     return { start: legacyResult.start, end: legacyResult.end };
   }
-  return currentMatch ? { start: currentMatch.start, end: currentMatch.end } : null;
+  return currentMatch
+    ? { start: currentMatch.start, end: currentMatch.end }
+    : null;
 }
 
 /** Fallback anchor resolver for legacy highlights created before `t.co` anchor
@@ -233,7 +250,11 @@ function findLegacyRewrittenRange(
   if (!view.hasRewritten) return null;
   const legacyMatch = findAnchorScored(view.legacyText, anchor);
   if (!legacyMatch) return null;
-  return mapLegacyMatchToRendered(view.segments, view.legacyText.length, legacyMatch);
+  return mapLegacyMatchToRendered(
+    view.segments,
+    view.legacyText.length,
+    legacyMatch,
+  );
 }
 
 /**
@@ -241,7 +262,10 @@ function findLegacyRewrittenRange(
  * marks are stripped first so this is idempotent. Returns the highlight ids
  * that could not be anchored (their quote is gone from the current text).
  */
-export function applyHighlights(root: HTMLElement, highlights: Highlight[]): number[] {
+export function applyHighlights(
+  root: HTMLElement,
+  highlights: Highlight[],
+): number[] {
   clearHighlights(root);
 
   // If any legacy highlight falls strictly inside a rewritten `t.co` anchor
@@ -294,7 +318,10 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
         if (protectedAnchors.has(anchorEl)) continue;
         const origText = anchorEl.getAttribute("data-orig-text");
         if (origText !== null) {
-          anchorEl.setAttribute("data-expanded-text", anchorEl.textContent ?? "");
+          anchorEl.setAttribute(
+            "data-expanded-text",
+            anchorEl.textContent ?? "",
+          );
           anchorEl.textContent = origText;
         }
       }
@@ -321,8 +348,15 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
   const rangeKeys = new Map<number, string | null>();
   const { spans: initialSpans, text: initialText } = collectTextSpans(root);
   for (const hl of highlights) {
-    const range = resolveHighlightRange(initialSpans, initialText, anchorOf(hl));
-    initialLen.set(hl.id, range ? range.end - range.start : Number.POSITIVE_INFINITY);
+    const range = resolveHighlightRange(
+      initialSpans,
+      initialText,
+      anchorOf(hl),
+    );
+    initialLen.set(
+      hl.id,
+      range ? range.end - range.start : Number.POSITIVE_INFINITY,
+    );
     rangeKeys.set(hl.id, range ? `${range.start}:${range.end}` : null);
   }
   const groups = new Map<string, Highlight[]>();
@@ -343,7 +377,10 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
     const dx = initialLen.get(gx[0].id) ?? Number.POSITIVE_INFINITY;
     const dy = initialLen.get(gy[0].id) ?? Number.POSITIVE_INFINITY;
     if (dx !== dy) return dx - dy;
-    return Math.min(...gx.map((h) => h.textOffset)) - Math.min(...gy.map((h) => h.textOffset));
+    return (
+      Math.min(...gx.map((h) => h.textOffset)) -
+      Math.min(...gy.map((h) => h.textOffset))
+    );
   });
 
   const wrapResolvedGroup = (group: Highlight[]): void => {
@@ -364,7 +401,12 @@ export function applyHighlights(root: HTMLElement, highlights: Highlight[]): num
       const rKey = `${range.start}:${range.end}`;
       const bucket = resolvedByRange.get(rKey);
       if (bucket) bucket.members.push(hl);
-      else resolvedByRange.set(rKey, { start: range.start, end: range.end, members: [hl] });
+      else
+        resolvedByRange.set(rKey, {
+          start: range.start,
+          end: range.end,
+          members: [hl],
+        });
     }
     if (resolvedByRange.size === 0) return;
     if (resolvedByRange.size === 1) {
@@ -466,8 +508,18 @@ export function selectionAnchor(
   // slice the quote out of that same basis — so the quote, the offset and the
   // text `findAnchor` searches all agree even across an existing highlight.
   const { spans, text } = collectTextSpans(root);
-  const textOffset = pointToOffset(spans, range.startContainer, range.startOffset, false);
-  const endOffset = pointToOffset(spans, range.endContainer, range.endOffset, true);
+  const textOffset = pointToOffset(
+    spans,
+    range.startContainer,
+    range.startOffset,
+    false,
+  );
+  const endOffset = pointToOffset(
+    spans,
+    range.endContainer,
+    range.endOffset,
+    true,
+  );
   const quote = text.slice(textOffset, Math.max(textOffset, endOffset));
   if (!quote.trim()) return null;
 

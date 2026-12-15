@@ -42,8 +42,8 @@ vi.mock("../api", async (importOriginal) => {
   };
 });
 
-import Sidebar from "./Sidebar";
 import { modCombo } from "../lib/platform";
+import Sidebar from "./Sidebar";
 
 describe("Sidebar pinned AI Assistant toggle", () => {
   beforeEach(async () => {
@@ -54,7 +54,9 @@ describe("Sidebar pinned AI Assistant toggle", () => {
   afterEach(cleanup);
 
   it("pins AI Assistant toggle in .sb-ai-bar above .sb-footer and not inside Library", async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
     const { container } = render(
       <QueryClientProvider client={qc}>
         <Sidebar
@@ -84,12 +86,16 @@ describe("Sidebar pinned AI Assistant toggle", () => {
     // Not inside .sidebar-scroll (Library section)
     expect(scroll.textContent).not.toContain(i18n.t("ai.title"));
 
-    const toggleBtn = aiBar.querySelector("button.sb-ai-toggle") as HTMLButtonElement;
+    const toggleBtn = aiBar.querySelector(
+      "button.sb-ai-toggle",
+    ) as HTMLButtonElement;
     expect(toggleBtn).toBeTruthy();
     expect(toggleBtn.getAttribute("aria-pressed")).toBe("false");
     expect(toggleBtn.classList.contains("active")).toBe(false);
     expect(toggleBtn.textContent).toContain(i18n.t("ai.title"));
-    expect(toggleBtn.querySelector(".sb-ai-kbd")?.textContent).toBe(modCombo("J"));
+    expect(toggleBtn.querySelector(".sb-ai-kbd")?.textContent).toBe(
+      modCombo("J"),
+    );
 
     // Clicking toggles aiChatOpen and updates aria-pressed + active state
     fireEvent.click(toggleBtn);

@@ -1,10 +1,16 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import HighlightLayer from "./HighlightLayer";
 import i18n from "../i18n";
 import type { Highlight } from "../types";
+import HighlightLayer from "./HighlightLayer";
 
 vi.hoisted(() => {
   if (
@@ -65,6 +71,7 @@ function renderLayer(highlights: Highlight[], html: string) {
       <div
         ref={bodyRef}
         className="reader-body"
+        // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
         dangerouslySetInnerHTML={{ __html: html }}
       />
       <HighlightLayer
@@ -126,7 +133,8 @@ describe("HighlightLayer", () => {
     expect(tabs).toHaveLength(2);
 
     // Noted member (legacy id 1) is active by default so its note is immediately accessible.
-    const textarea = dialog!.querySelector<HTMLTextAreaElement>(".hl-note-input")!;
+    const textarea =
+      dialog!.querySelector<HTMLTextAreaElement>(".hl-note-input")!;
     expect(textarea.value).toBe("Legacy note");
     expect(tabs[1].getAttribute("aria-selected")).toBe("true");
     expect(tabs[1].dataset.hasNote).toBe("1");
@@ -138,11 +146,15 @@ describe("HighlightLayer", () => {
     });
 
     await waitFor(() => {
-      expect(h.updateHighlightNote).toHaveBeenCalledWith(1, "Updated legacy note");
+      expect(h.updateHighlightNote).toHaveBeenCalledWith(
+        1,
+        "Updated legacy note",
+      );
     });
 
     await waitFor(() => {
-      const updatedTabs = container.querySelectorAll<HTMLButtonElement>(".hl-group-tab");
+      const updatedTabs =
+        container.querySelectorAll<HTMLButtonElement>(".hl-group-tab");
       expect(updatedTabs[0].getAttribute("aria-selected")).toBe("true");
       const currentTextarea =
         container.querySelector<HTMLTextAreaElement>(".hl-note-input")!;
@@ -181,8 +193,8 @@ describe("HighlightLayer", () => {
       return d!;
     });
     expect(dialog.querySelector(".hl-group-tabs")).toBeNull();
-    expect(dialog!.querySelector<HTMLTextAreaElement>(".hl-note-input")!.value).toBe(
-      "Solo note",
-    );
+    expect(
+      dialog!.querySelector<HTMLTextAreaElement>(".hl-note-input")!.value,
+    ).toBe("Solo note");
   });
 });

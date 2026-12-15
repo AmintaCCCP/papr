@@ -2,15 +2,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import ArticleList from "./ArticleList";
-import { useUi } from "../store";
 import {
   applyIdOrder,
   currentListKey,
   scrollCompensation,
 } from "../lib/currentList";
-import type { ArticleSummary } from "../types";
+import { useUi } from "../store";
 import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
+import type { ArticleSummary } from "../types";
+import ArticleList from "./ArticleList";
 
 // scrollCompensation (via currentList → store) and the store itself read
 // localStorage at import time, which this jsdom build does not ship — shim it
@@ -332,12 +332,16 @@ describe("ArticleList (live-filtered unread pagination and pending refresh)", ()
   it("loads all remaining unread rows at the bottom even after earlier rows were marked read", async () => {
     const folder = { kind: "folder" as const, value: 7 };
     const total = 91; // 60 initial + 31 remaining unread
-    const allUnread = Array.from({ length: total }, (_, i) => makeArticle(i + 1));
+    const allUnread = Array.from({ length: total }, (_, i) =>
+      makeArticle(i + 1),
+    );
     const readIds = new Set<number>();
 
     h.listArticles.mockImplementation(
       (_q, unread, _s, _o, limit: number, offset: number) => {
-        const pool = unread ? allUnread.filter((a) => !readIds.has(a.id)) : allUnread;
+        const pool = unread
+          ? allUnread.filter((a) => !readIds.has(a.id))
+          : allUnread;
         return Promise.resolve(pool.slice(offset, offset + limit));
       },
     );
@@ -354,7 +358,9 @@ describe("ArticleList (live-filtered unread pagination and pending refresh)", ()
       pendingListRefresh: false,
     });
 
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
     const { container } = renderList(qc);
     const el = container.querySelector(".list-scroll") as HTMLDivElement;
 
@@ -396,14 +402,18 @@ describe("ArticleList (live-filtered unread pagination and pending refresh)", ()
     });
 
     await waitFor(() => {
-      const listbox = container.querySelector('[role="listbox"]') as HTMLElement;
+      const listbox = container.querySelector(
+        '[role="listbox"]',
+      ) as HTMLElement;
       expect(listbox.style.height).toBe(`${total * ROW}px`);
     });
   });
 
   it("shows an in-place refresh banner when pendingListRefresh arrives while parked and refetches on click", async () => {
     const folder = { kind: "folder" as const, value: 8 };
-    h.listArticles.mockImplementation(() => Promise.resolve(pageFor(0).slice(0, 10)));
+    h.listArticles.mockImplementation(() =>
+      Promise.resolve(pageFor(0).slice(0, 10)),
+    );
     useUi.setState({
       query: folder,
       unreadOnly: true,
@@ -426,7 +436,9 @@ describe("ArticleList (live-filtered unread pagination and pending refresh)", ()
     });
 
     const refreshBtn = await waitFor(() => {
-      const btn = container.querySelector<HTMLButtonElement>(".list-refresh-bar-action");
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".list-refresh-bar-action",
+      );
       expect(btn).toBeTruthy();
       return btn!;
     });

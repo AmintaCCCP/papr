@@ -3,8 +3,8 @@
 // the row-display branching is unit-testable in a plain node environment and the
 // row JSX in ArticleList can stay declarative.
 
-import type { ArticleSummary } from "../types";
 import type { ListTranslationJob } from "../listTranslation";
+import type { ArticleSummary } from "../types";
 
 export interface RowTranslation {
   /** A translated title/snippet is being shown, so the row can offer the
@@ -33,8 +33,7 @@ export const resolveRowTranslation = (
   unknownError: string,
 ): RowTranslation => {
   const show = mode === "auto";
-  const translated =
-    job?.status === "done" && (!!job.title || !!job.snippet);
+  const translated = job?.status === "done" && (!!job.title || !!job.snippet);
   const hasTranslation = show && translated;
   return {
     hasTranslation,

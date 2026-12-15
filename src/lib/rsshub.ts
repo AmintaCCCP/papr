@@ -146,9 +146,7 @@ export function parseCatalog(raw: unknown): RsshubCatalog {
 export function catalogHits(catalog: RsshubCatalog): RsshubHit[] {
   const hits: RsshubHit[] = [];
   const namespaces = Object.entries(catalog.namespaces);
-  namespaces.sort(
-    (a, b) => b[1].heat - a[1].heat || a[0].localeCompare(b[0]),
-  );
+  namespaces.sort((a, b) => b[1].heat - a[1].heat || a[0].localeCompare(b[0]));
   for (const [ns, n] of namespaces) {
     for (const [routePath, route] of Object.entries(n.routes)) {
       hits.push({
@@ -182,7 +180,10 @@ function isNsfw(categories: string[]): boolean {
 /** Client-side filter over the flattened hits — substring search across
  *  namespace key/name/url and route name/path/description, category tag
  *  match, NSFW hiding, heat order preserved, optional limit. */
-export function filterHits(hits: RsshubHit[], filter: CatalogFilter): RsshubHit[] {
+export function filterHits(
+  hits: RsshubHit[],
+  filter: CatalogFilter,
+): RsshubHit[] {
   const needle = (filter.query ?? "").trim().toLowerCase();
   const category = filter.category?.toLowerCase() ?? null;
   const out: RsshubHit[] = [];
@@ -424,7 +425,6 @@ export function concretePath(
     if (value) {
       segments.push(encodeURIComponent(value));
     } else if (p.optional) {
-      continue; // drop the empty optional segment
     } else {
       return null; // a required parameter is missing
     }
@@ -472,12 +472,16 @@ export function paramsFromExample(
       exampleSegments.length >= catchIdx &&
       parsed
         .slice(0, catchIdx)
-        .every((p, i) => p !== null || exampleSegments[i] === templateSegments[i]);
+        .every(
+          (p, i) => p !== null || exampleSegments[i] === templateSegments[i],
+        );
     if (!literalsMatch) return values;
     parsed.forEach((p, i) => {
       if (!p || i > catchIdx) return;
       const value =
-        i === catchIdx ? exampleSegments.slice(i).join("/") : exampleSegments[i];
+        i === catchIdx
+          ? exampleSegments.slice(i).join("/")
+          : exampleSegments[i];
       if (p.name && value) values[p.name] = value;
     });
     return values;
@@ -548,7 +552,9 @@ export function requiredEnv(features: RsshubRouteFeatures): RsshubConfigItem[] {
 }
 
 /** Parse a route row's stored `env_json` defensively into a plain record. */
-export function parseEnvJson(raw: string | null | undefined): Record<string, string> {
+export function parseEnvJson(
+  raw: string | null | undefined,
+): Record<string, string> {
   if (typeof raw !== "string" || raw === "") return {};
   let obj: unknown;
   try {

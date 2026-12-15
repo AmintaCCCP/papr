@@ -66,7 +66,14 @@ export default function TriageDrawer({
     };
     const onKey = (e: KeyboardEvent) => {
       if (isComposingKey(e)) return;
-      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.code !== "KeyD") return;
+      if (
+        !e.altKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey ||
+        e.code !== "KeyD"
+      )
+        return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -94,8 +101,12 @@ export default function TriageDrawer({
       text: t("triage.drawerDismissedUndo", { count: ids.length }),
       apply: () => {
         qc.setQueryData<ArticleSummary[]>(listKey, []);
-        qc.setQueryData<TriageCounts>(["triage-counts", query, unreadOnly], (old) =>
-          old ? { ...old, lowReview: Math.max(0, old.lowReview - ids.length) } : old,
+        qc.setQueryData<TriageCounts>(
+          ["triage-counts", query, unreadOnly],
+          (old) =>
+            old
+              ? { ...old, lowReview: Math.max(0, old.lowReview - ids.length) }
+              : old,
         );
       },
       commit: () => {
@@ -160,7 +171,9 @@ export default function TriageDrawer({
     setRescuingIds(new Set(rescuingRef.current));
     try {
       const tags = await api.triageRescueArticle(article.id);
-      void qc.invalidateQueries({ queryKey: ["triage-low", query, unreadOnly] });
+      void qc.invalidateQueries({
+        queryKey: ["triage-low", query, unreadOnly],
+      });
       void qc.invalidateQueries({ queryKey: ["triage-counts"] });
       void qc.invalidateQueries({ queryKey: ["articles"] });
       onRescued(tags);
@@ -211,16 +224,22 @@ export default function TriageDrawer({
           <span className="triage-drawer-title">
             {t("triage.drawerTitle", { count: lowCount })}
           </span>
-          <span className="triage-drawer-subtitle">{t("triage.drawerSubtitle")}</span>
+          <span className="triage-drawer-subtitle">
+            {t("triage.drawerSubtitle")}
+          </span>
         </button>
         <span className="triage-drawer-actions">
           <button
             type="button"
             className="triage-dismiss-btn"
             onClick={() => void dismiss()}
-            disabled={dismissing || (expanded ? rows.length === 0 : lowCount === 0)}
+            disabled={
+              dismissing || (expanded ? rows.length === 0 : lowCount === 0)
+            }
           >
-            {t("triage.drawerDismissAll", { count: expanded ? rows.length : lowCount })}
+            {t("triage.drawerDismissAll", {
+              count: expanded ? rows.length : lowCount,
+            })}
           </button>
           <button
             type="button"
@@ -250,7 +269,9 @@ export default function TriageDrawer({
           {rows.map((a) => (
             <div className="triage-drawer-row" key={a.id}>
               <span className="triage-drawer-score">
-                {a.triage?.finalScore != null ? a.triage.finalScore.toFixed(1) : "—"}
+                {a.triage?.finalScore != null
+                  ? a.triage.finalScore.toFixed(1)
+                  : "—"}
               </span>
               <button
                 type="button"
@@ -262,7 +283,10 @@ export default function TriageDrawer({
               <span className="triage-drawer-meta">
                 <span className="triage-drawer-feed">{a.feedTitle}</span>
                 {a.triage?.reason && (
-                  <span className="triage-drawer-reason"> · {a.triage.reason}</span>
+                  <span className="triage-drawer-reason">
+                    {" "}
+                    · {a.triage.reason}
+                  </span>
                 )}
                 {a.triage?.aiTags.map((tag) => (
                   <span className="triage-tag" key={tag}>

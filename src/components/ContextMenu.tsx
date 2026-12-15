@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import Icon, { type IconName } from "./Icon";
-import { clampToViewport } from "../lib/viewport";
 import { useDismiss } from "../hooks/useDismiss";
 import { useMenuKeyboard } from "../hooks/useMenuKeyboard";
+import { clampToViewport } from "../lib/viewport";
 import { useUi } from "../store";
+import Icon, { type IconName } from "./Icon";
 
 export type MenuEntry =
   | {
@@ -44,7 +44,9 @@ export default function ContextMenu({
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: x, top: y });
-  const [keepSelection] = useState(() => preserveSelection ?? hasActiveSelection());
+  const [keepSelection] = useState(
+    () => preserveSelection ?? hasActiveSelection(),
+  );
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -53,7 +55,9 @@ export default function ContextMenu({
     // The menu is anchored at the mouse cursor, so it can open anywhere. The
     // shared clamp pulls it back from the right/bottom edges and floors it at
     // the 8px margin, so a menu taller/wider than the window stays reachable.
-    setPos(clampToViewport({ x, y, width: r.width, height: r.height, margin: 8 }));
+    setPos(
+      clampToViewport({ x, y, width: r.width, height: r.height, margin: 8 }),
+    );
   }, [x, y]);
 
   useDismiss(ref, onClose);
@@ -70,7 +74,9 @@ export default function ContextMenu({
 
   // Focus management on open/close plus Arrow/Home/End/Enter navigation,
   // shared with the other role="menu" popovers.
-  const onKeyDown = useMenuKeyboard(ref, true, { preserveSelection: keepSelection });
+  const onKeyDown = useMenuKeyboard(ref, true, {
+    preserveSelection: keepSelection,
+  });
 
   return (
     <div
@@ -84,11 +90,16 @@ export default function ContextMenu({
     >
       {items.map((it, i) =>
         "separator" in it ? (
+          // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+          // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
           <div key={i} className="ctx-sep" role="separator" />
         ) : "swatches" in it ? (
+          // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
           <div key={i} className="ctx-swatches">
             {it.swatches.map((sw) => (
+              // biome-ignore lint/a11y/useAriaPropsSupportedByRole: pre-existing accessibility pattern preserved during Biome adoption
               <button
+                type="button"
                 key={sw.value}
                 className={`ctx-swatch ${sw.value === it.current ? "on" : ""}`}
                 role="menuitem"
@@ -104,7 +115,9 @@ export default function ContextMenu({
             ))}
           </div>
         ) : (
+          // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
           <div
+            // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
             key={i}
             className="ctx-item"
             role="menuitem"

@@ -2,7 +2,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ArticleSummary, TopicArticlePage, TopicArticleRow } from "../types";
+import type {
+  ArticleSummary,
+  TopicArticlePage,
+  TopicArticleRow,
+} from "../types";
 
 vi.hoisted(() => {
   if (
@@ -26,7 +30,11 @@ vi.hoisted(() => {
 vi.mock("@tanstack/react-virtual", () => ({
   useVirtualizer: ({ count }: { count: number }) => ({
     getVirtualItems: () =>
-      Array.from({ length: count }, (_, i) => ({ key: i, index: i, start: i * 112 })),
+      Array.from({ length: count }, (_, i) => ({
+        key: i,
+        index: i,
+        start: i * 112,
+      })),
     getTotalSize: () => count * 112,
     measureElement: () => {},
   }),
@@ -72,7 +80,13 @@ const all: TopicArticleRow[] = [
     matchScore: 0.94,
     matchSource: "tag",
     matchedTag: "ai",
-    evidenceTags: [tag("ai", true), tag("agents", true), tag("llm"), tag("tools"), tag("evals")],
+    evidenceTags: [
+      tag("ai", true),
+      tag("agents", true),
+      tag("llm"),
+      tag("tools"),
+      tag("evals"),
+    ],
     isMilestone: false,
     inBriefing: true,
   },
@@ -150,8 +164,9 @@ function renderList() {
 describe("TopicDetailList", () => {
   beforeEach(() => {
     h.list.mockReset();
-    h.list.mockImplementation(async (_id: number, evidence: string, briefing: string) =>
-      pageFor(evidence, briefing),
+    h.list.mockImplementation(
+      async (_id: number, evidence: string, briefing: string) =>
+        pageFor(evidence, briefing),
     );
   });
   afterEach(cleanup);
@@ -163,13 +178,21 @@ describe("TopicDetailList", () => {
     expect(await findByText("In briefing 2 (50%)")).toBeTruthy();
     expect(await findByText("Not in briefing 2")).toBeTruthy();
     expect(await findByText("Weak 1")).toBeTruthy();
-    expect(container.querySelectorAll(".topic-briefing-badge.in")).toHaveLength(2);
-    expect(container.querySelectorAll(".topic-briefing-badge:not(.in)")).toHaveLength(2);
+    expect(container.querySelectorAll(".topic-briefing-badge.in")).toHaveLength(
+      2,
+    );
+    expect(
+      container.querySelectorAll(".topic-briefing-badge:not(.in)"),
+    ).toHaveLength(2);
     // At most three evidence chips, the seed ones highlighted, then "+N".
-    const firstRow = container.querySelector(".topic-briefing-badge.in")?.closest(".art");
+    const firstRow = container
+      .querySelector(".topic-briefing-badge.in")
+      ?.closest(".art");
     expect(firstRow?.querySelectorAll(".tag")).toHaveLength(3);
     expect(firstRow?.querySelectorAll(".tag.seed")).toHaveLength(2);
-    expect(firstRow?.querySelector(".topic-evidence-more")?.textContent).toBe("+2");
+    expect(firstRow?.querySelector(".topic-evidence-more")?.textContent).toBe(
+      "+2",
+    );
     expect(h.list).toHaveBeenCalledWith(7, "all", "all", "score", 60, 0);
   });
 
@@ -178,12 +201,21 @@ describe("TopicDetailList", () => {
     await findByText("Briefed tag hit");
 
     fireEvent.click(getByRole("button", { name: "Tag" }));
-    await waitFor(() => expect(h.list).toHaveBeenLastCalledWith(7, "tag", "all", "score", 60, 0));
+    await waitFor(() =>
+      expect(h.list).toHaveBeenLastCalledWith(7, "tag", "all", "score", 60, 0),
+    );
     expect(queryByText("Weak recall")).toBeNull();
 
     fireEvent.click(getByRole("button", { name: "Not in briefing" }));
     await waitFor(() =>
-      expect(h.list).toHaveBeenLastCalledWith(7, "tag", "not_in_briefing", "score", 60, 0),
+      expect(h.list).toHaveBeenLastCalledWith(
+        7,
+        "tag",
+        "not_in_briefing",
+        "score",
+        60,
+        0,
+      ),
     );
     // Tag hit × not in briefing: only the missed one survives.
     expect(getByText("Missed tag hit")).toBeTruthy();
@@ -191,7 +223,14 @@ describe("TopicDetailList", () => {
 
     fireEvent.click(getByText("Best match"));
     await waitFor(() =>
-      expect(h.list).toHaveBeenLastCalledWith(7, "tag", "not_in_briefing", "newest", 60, 0),
+      expect(h.list).toHaveBeenLastCalledWith(
+        7,
+        "tag",
+        "not_in_briefing",
+        "newest",
+        60,
+        0,
+      ),
     );
   });
 });

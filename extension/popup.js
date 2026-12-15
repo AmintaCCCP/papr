@@ -51,7 +51,7 @@ function render(feeds) {
     const btn = document.createElement("button");
     btn.className = "sub";
     btn.textContent = "Subscribe in Papr";
-    btn.addEventListener("click", function () {
+    btn.addEventListener("click", () => {
       const link = PaprDetect.buildSubscribeLink(feed.feedUrl);
       // Navigating a tab to a custom-scheme URL triggers the OS handler
       // (the Papr desktop app) without leaving a stray http page behind.
@@ -68,13 +68,13 @@ function render(feeds) {
 
 /** Query the active tab's content script and render the result. */
 function init() {
-  chrome.tabs.query({ active: true, currentWindow: true }, function (tabs) {
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     const tab = tabs && tabs[0];
     if (!tab || !tab.id) {
       render([]);
       return;
     }
-    chrome.tabs.sendMessage(tab.id, { type: "get-feeds" }, function (resp) {
+    chrome.tabs.sendMessage(tab.id, { type: "get-feeds" }, (resp) => {
       // No content script on this tab (chrome:// pages, etc.).
       if (chrome.runtime.lastError || !resp) {
         render([]);

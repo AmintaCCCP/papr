@@ -118,7 +118,9 @@ describe("TopicHealthDialog", () => {
     expect(getByText("#noise")).toBeTruthy();
 
     fireEvent.click(getAllByText("✕ Mute")[1]);
-    await waitFor(() => expect(h.toggle).toHaveBeenCalledWith(7, "noise", "mute"));
+    await waitFor(() =>
+      expect(h.toggle).toHaveBeenCalledWith(7, "noise", "mute"),
+    );
     await findByText(/8 recent matches/);
   });
 
@@ -152,6 +154,8 @@ describe("TopicHealthDialog", () => {
     );
 
     fireEvent.click(getByText("#spam ×"));
-    await waitFor(() => expect(h.toggle).toHaveBeenCalledWith(7, "spam", "unmute"));
+    await waitFor(() =>
+      expect(h.toggle).toHaveBeenCalledWith(7, "spam", "unmute"),
+    );
   });
 });
