@@ -300,6 +300,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v5
         with:
           version: 9
@@ -308,13 +310,13 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: AppImage -- prune host-coupled libs, repack, re-sign
+
+      - name: Download Linux AppImage
+        id: download
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
           GH_REPO: ${{ github.repository }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           # All matrix uploads have finished, so latest.json cannot be replaced
@@ -331,13 +333,27 @@ jobs:
           appimage="${images[0]}"
           appdir="$(dirname "$appimage")"
           appname="$(basename "$appimage")"
+          {
+            echo "appimage=$appimage"
+            echo "appdir=$appdir"
+            echo "appname=$appname"
+          } >> "$GITHUB_OUTPUT"
 
+      - name: Repack AppImage without host-coupled libs
+        env:
+          APPIMAGE_PATH: ${{ steps.download.outputs.appimage }}
+          APPIMAGE_DIR: ${{ steps.download.outputs.appdir }}
+          APPIMAGE_NAME: ${{ steps.download.outputs.appname }}
+          APPIMAGETOOL_VERSION: "1.9.1"
+          APPIMAGETOOL_SHA256: "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+        run: |
+          set -euo pipefail
           # tauri-bundler has no "exclude library" setting, so post-process the
           # artifact: unpack it, drop the host-coupled libs, repack with the
           # stock tool. The app then links the host's libwayland, exactly like
           # the .deb does.
-          chmod +x "$appimage"
-          ./"$appimage" --appimage-extract >/dev/null
+          chmod +x "$APPIMAGE_PATH"
+          ./"$APPIMAGE_PATH" --appimage-extract >/dev/null
           find squashfs-root -name 'libwayland-*.so*' -delete
 
           # The hook forces x11 and clobbers a GDK_BACKEND the user exported.
@@ -356,38 +372,56 @@ jobs:
           chmod -R a+rX squashfs-root && chmod a+rx squashfs-root/AppRun
 
           curl -fsSL -o appimagetool \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
+          echo "${APPIMAGETOOL_SHA256}  appimagetool" | sha256sum -c -
           chmod +x appimagetool
           # --appimage-extract-and-run: the runner has no usable FUSE.
           ARCH=x86_64 ./appimagetool --appimage-extract-and-run \
-            squashfs-root "$appdir/repacked.AppImage"
-          mv "$appdir/repacked.AppImage" "$appimage"
+            squashfs-root "$APPIMAGE_DIR/repacked.AppImage"
+          mv "$APPIMAGE_DIR/repacked.AppImage" "$APPIMAGE_PATH"
 
           # Assert the invariant against the file we are about to ship, so a
           # future tauri-bundler change fails here instead of shipping silently.
           rm -rf squashfs-root
-          ./"$appimage" --appimage-extract >/dev/null
+          ./"$APPIMAGE_PATH" --appimage-extract >/dev/null
           test -d squashfs-root/usr
           if find squashfs-root -name 'libwayland-*.so*' | grep -q .; then
-            echo "::error::$appname still bundles libwayland-*"
+            echo "::error::$APPIMAGE_NAME still bundles libwayland-*"
             find squashfs-root -name 'libwayland-*.so*'
             exit 1
           fi
           rm -rf squashfs-root
+          rm -f appimagetool
 
+      - name: Re-sign repacked AppImage
+        env:
+          APPIMAGE_PATH: ${{ steps.download.outputs.appimage }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
           # Repacking changed the bytes, so the signature tauri-action produced
           # for the previous file is stale: regenerate it with the same key.
-          pnpm tauri signer sign "$appimage"
+          pnpm tauri signer sign "$APPIMAGE_PATH"
 
+      - name: Rebuild updater manifest and upload release assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
+          APPIMAGE_PATH: ${{ steps.download.outputs.appimage }}
+          APPIMAGE_NAME: ${{ steps.download.outputs.appname }}
+        run: |
+          set -euo pipefail
           # Concurrent tauri-action jobs can overwrite each other's platform
           # entries. Rebuild from every final signature after the matrix ends.
           # Keep the newly generated AppImage signature instead of downloading
           # its stale predecessor from the release.
           gh release download "$RELEASE_TAG" --pattern latest.json --pattern '*.sig' \
             --clobber --repo "$GH_REPO"
-          cp "$appimage.sig" "$appname.sig"
+          cp "$APPIMAGE_PATH.sig" "$APPIMAGE_NAME.sig"
           python3 "$GITHUB_WORKSPACE/scripts/finalize-updater.py" \
             . "$RELEASE_TAG" "$GH_REPO"
           gh release upload "$RELEASE_TAG" \
-            "$appimage" "$appimage.sig" latest.json \
+            "$APPIMAGE_PATH" "$APPIMAGE_PATH.sig" latest.json \
             --clobber --repo "$GH_REPO"
