@@ -60,6 +60,55 @@ pub enum RefreshScope {
     Folder(i64),
 }
 
+/// Insert one bounded chunk of articles in a single outer transaction with a
+/// preloaded [`crate::topics::TopicBatchMatcher`]. Per-article savepoints
+/// isolate failures so one bad article never rolls back valid siblings.
+pub fn upsert_articles_chunk(
+    conn: &Connection,
+    feed_id: i64,
+    chunk: &[db::NewArticle],
+    dedup: bool,
+    rules: &[crate::models::Rule],
+    label: &str,
+) -> usize {
+    if chunk.is_empty() {
+        return 0;
+    }
+    let tx = match conn.unchecked_transaction() {
+        Ok(tx) => tx,
+        Err(e) => {
+            log::warn!("{label} chunk transaction start failed (feed {feed_id}): {e}");
+            return 0;
+        }
+    };
+    let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            log::warn!("{label} topic matcher load failed (feed {feed_id}): {e}");
+            None
+        }
+    };
+    let mut new_count = 0usize;
+    for article in chunk {
+        let res = match matcher.as_ref() {
+            Some(m) => db::upsert_article_with_matcher(&tx, feed_id, article, dedup, rules, m),
+            None => db::upsert_article(&tx, feed_id, article, dedup, rules),
+        };
+        match res {
+            Ok(true) => new_count += 1,
+            Ok(false) => {}
+            Err(e) => log::warn!("{label} upsert failed (feed {feed_id}): {e}"),
+        }
+    }
+    match tx.commit() {
+        Ok(()) => new_count,
+        Err(e) => {
+            log::warn!("{label} chunk commit failed (feed {feed_id}): {e}");
+            0
+        }
+    }
+}
+
 /// Insert a batch of articles for one feed in bounded chunks, releasing the
 /// shared DB lock between each so concurrent queries aren't starved while a
 /// large feed (hundreds of items) is being ingested. Returns the count newly
@@ -75,13 +124,7 @@ async fn upsert_articles(
     let mut new_count = 0usize;
     for chunk in articles.chunks(64) {
         let conn = db.lock().await;
-        for article in chunk {
-            match db::upsert_article(&conn, feed_id, article, dedup, rules) {
-                Ok(true) => new_count += 1,
-                Ok(false) => {}
-                Err(e) => log::warn!("{label} upsert failed (feed {feed_id}): {e}"),
-            }
-        }
+        new_count += upsert_articles_chunk(&conn, feed_id, chunk, dedup, rules, label);
     }
     new_count
 }
@@ -591,49 +634,107 @@ async fn poll_x_feeds(
         match x::fetch_user_tweets(client, &auth_token, &ct0, &handle, &mut state).await {
             Ok(page) => {
                 let conn = db.lock().await;
-                migrate_x_feed_title_if_needed(&conn, *feed_id, &handle, &page.profile.display_name);
-                for tweet in &page.tweets {
-                    let article = x::tweet_to_article(tweet);
-                    let mut write_ok = false;
-                    match db::upsert_article(&conn, *feed_id, &article, dedup, rules) {
-                        Ok(true) => {
-                            total_new += 1;
-                            write_ok = true;
-                        }
-                        Ok(false) => {
-                            // Re-render rows that already existed: without this a
-                            // tweet stored before a renderer change or before its
-                            // full article was fetched keeps the old markup.
-                            match db::refresh_parser_article_with_status(
-                                &conn,
-                                *feed_id,
-                                &article,
-                                rules,
-                            ) {
-                                Ok(
-                                    db::ParserRefreshOutcome::Updated
-                                    | db::ParserRefreshOutcome::Unchanged,
-                                ) => write_ok = true,
-                                Ok(db::ParserRefreshOutcome::NotFound) => {}
+                match conn.unchecked_transaction() {
+                    Ok(tx) => {
+                        migrate_x_feed_title_if_needed(
+                            &tx,
+                            *feed_id,
+                            &handle,
+                            &page.profile.display_name,
+                        );
+                        let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                log::warn!(
+                                    "x parser: topic matcher load failed (feed {feed_id}): {e}"
+                                );
+                                None
+                            }
+                        };
+                        let mut feed_new = 0usize;
+                        let mut failed_enriched: Vec<String> = Vec::new();
+                        for tweet in &page.tweets {
+                            let article = x::tweet_to_article(tweet);
+                            let mut write_ok = false;
+                            let upsert_res = match matcher.as_ref() {
+                                Some(m) => db::upsert_article_with_matcher(
+                                    &tx, *feed_id, &article, dedup, rules, m,
+                                ),
+                                None => db::upsert_article(&tx, *feed_id, &article, dedup, rules),
+                            };
+                            match upsert_res {
+                                Ok(true) => {
+                                    feed_new += 1;
+                                    write_ok = true;
+                                }
+                                Ok(false) => {
+                                    // Re-render rows that already existed: without this a
+                                    // tweet stored before a renderer change or before its
+                                    // full article was fetched keeps the old markup.
+                                    let refresh_res = match matcher.as_ref() {
+                                        Some(m) => db::refresh_parser_article_with_status_and_matcher(
+                                            &tx, *feed_id, &article, rules, m,
+                                        ),
+                                        None => db::refresh_parser_article_with_status(
+                                            &tx, *feed_id, &article, rules,
+                                        ),
+                                    };
+                                    match refresh_res {
+                                        Ok(
+                                            db::ParserRefreshOutcome::Updated
+                                            | db::ParserRefreshOutcome::Unchanged,
+                                        ) => write_ok = true,
+                                        Ok(db::ParserRefreshOutcome::NotFound) => {}
+                                        Err(e) => {
+                                            log::warn!(
+                                                "x parser: refresh_parser_article failed (feed {feed_id}, guid {}): {e}",
+                                                article.guid
+                                            );
+                                        }
+                                    }
+                                }
                                 Err(e) => {
                                     log::warn!(
-                                        "x parser: refresh_parser_article failed (feed {feed_id}, guid {}): {e}",
+                                        "x parser: upsert failed (feed {feed_id}, guid {}): {e}",
                                         article.guid
                                     );
                                 }
                             }
+                            // If inserting or updating an enriched article failed, drop
+                            // its mark before `state.save` so the next cycle can retry.
+                            if !write_ok && tweet.is_article {
+                                failed_enriched.push(tweet.id.clone());
+                            }
                         }
-                        Err(e) => {
-                            log::warn!("x parser: upsert failed (feed {feed_id}, guid {}): {e}", article.guid);
+                        let _ = db::touch_feed(&tx, *feed_id);
+                        match tx.commit() {
+                            Ok(()) => {
+                                total_new += feed_new;
+                                for tweet_id in failed_enriched {
+                                    state.unmark_enriched(&handle, &tweet_id);
+                                }
+                            }
+                            Err(e) => {
+                                log::warn!("x parser: batch commit failed (feed {feed_id}): {e}");
+                                for tweet in &page.tweets {
+                                    if tweet.is_article {
+                                        state.unmark_enriched(&handle, &tweet.id);
+                                    }
+                                }
+                            }
                         }
                     }
-                    // If inserting or updating an enriched article failed, drop
-                    // its mark before `state.save` so the next cycle can retry.
-                    if !write_ok && tweet.is_article {
-                        state.unmark_enriched(&handle, &tweet.id);
+                    Err(e) => {
+                        log::warn!(
+                            "x parser: batch transaction start failed (feed {feed_id}): {e}"
+                        );
+                        for tweet in &page.tweets {
+                            if tweet.is_article {
+                                state.unmark_enriched(&handle, &tweet.id);
+                            }
+                        }
                     }
-                }
-                let _ = db::touch_feed(&conn, *feed_id);
+                };
             }
             Err(e) => {
                 log::warn!("x parser: timeline fetch failed for @{handle}: {e}");

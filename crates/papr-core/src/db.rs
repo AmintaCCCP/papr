@@ -1497,6 +1497,26 @@ pub fn refresh_parser_article_with_status(
     a: &NewArticle,
     rules: &[Rule],
 ) -> AppResult<ParserRefreshOutcome> {
+    refresh_parser_article_with_status_inner(conn, feed_id, a, rules, None)
+}
+
+pub fn refresh_parser_article_with_status_and_matcher(
+    conn: &Connection,
+    feed_id: i64,
+    a: &NewArticle,
+    rules: &[Rule],
+    matcher: &crate::topics::TopicBatchMatcher,
+) -> AppResult<ParserRefreshOutcome> {
+    refresh_parser_article_with_status_inner(conn, feed_id, a, rules, Some(matcher))
+}
+
+fn refresh_parser_article_with_status_inner(
+    conn: &Connection,
+    feed_id: i64,
+    a: &NewArticle,
+    rules: &[Rule],
+    matcher: Option<&crate::topics::TopicBatchMatcher>,
+) -> AppResult<ParserRefreshOutcome> {
     // Re-apply the same literal rewrites the insert path applied. Without this
     // a refresh that re-renders an existing tweet (e.g. a degraded timeline
     // stub after a failed detail fetch) would write the raw title back and
@@ -1625,15 +1645,19 @@ pub fn refresh_parser_article_with_status(
         // Preserve the stored enriched body while still migrating the article
         // title (e.g. handle -> author display name) when the incoming card
         // is a timeline stub skipped by the enrichment cache.
-        let tx = conn.unchecked_transaction()?;
-        tx.execute(
-            "UPDATE articles SET title = ?2, translated_title = NULL WHERE id = ?1",
-            params![id, target_title],
-        )?;
-        let effective_fts_body = stored_body.as_deref().unwrap_or(&body_text);
-        sync_article_fts(&tx, id, &target_title, effective_fts_body)?;
-        tx.commit()?;
-        let _ = crate::topics::match_single_article_all_topics(conn, id);
+        savepoint(conn, "refresh_parser_article", || {
+            conn.execute(
+                "UPDATE articles SET title = ?2, translated_title = NULL WHERE id = ?1",
+                params![id, target_title],
+            )?;
+            let effective_fts_body = stored_body.as_deref().unwrap_or(&body_text);
+            sync_article_fts(conn, id, &target_title, effective_fts_body)?;
+            Ok(())
+        })?;
+        let _ = match matcher {
+            Some(m) => m.match_article(conn, id),
+            None => crate::topics::match_single_article_all_topics(conn, id),
+        };
         let _ = crate::triage::recompute_article_triage_score(conn, id);
         return Ok(ParserRefreshOutcome::Updated);
     }
@@ -1681,56 +1705,57 @@ pub fn refresh_parser_article_with_status(
         || body_text != effective_body
         || stored_summary != a.summary;
 
-    let tx = conn.unchecked_transaction()?;
-    // `url` follows when the incoming article carries one: an anonymous card
-    // row stored without a permalink gains the real explore URL when its
-    // detail is fetched later. `COALESCE` keeps an absent incoming URL from
-    // clearing a stored one. The derived caches follow `body_changed` and
-    // `title_changed` — `CASE WHEN` on bound flags, so a URL-only backfill
-    // keeps them.
-    tx.execute(
-        "UPDATE articles
-            SET title = ?2, summary = ?3, content_html = ?4, body_text = ?5,
-                image_url = COALESCE(?6, image_url),
-                published_at = COALESCE(?7, published_at),
-                url = COALESCE(?8, url),
-                extracted_html = NULL,
-                translated_html = CASE WHEN ?9 THEN NULL ELSE translated_html END,
-                translated_lang = CASE WHEN ?9 THEN NULL ELSE translated_lang END,
-                translated_title = CASE WHEN ?10 THEN NULL ELSE translated_title END,
-                ai_summary = CASE WHEN ?9 THEN NULL ELSE ai_summary END,
-                raw_body_text = ?11
-          WHERE id = ?1",
-        params![
-            id,
-            a.title,
-            a.summary,
-            a.content_html,
-            effective_body,
-            a.image_url,
-            a.published_at,
-            a.url,
-            body_changed,
-            title_changed,
-            effective_raw_body
-        ],
-    )?;
-    // Enclosures must follow the markup: the xiaohongshu pending-retry path
-    // upgrades a card row (no enclosure) to a full-text video note (mp4), and
-    // leaving the old list in place would make `get_article` return media-less
-    // content. Only an incoming non-empty list rewrites — an empty one never
-    // destroys what is stored.
-    if !a.enclosures.is_empty() {
-        tx.execute("DELETE FROM enclosures WHERE article_id = ?1", params![id])?;
-        for e in &a.enclosures {
-            tx.execute(
-                "INSERT INTO enclosures(article_id, url, mime_type, length) VALUES (?1,?2,?3,?4)",
-                params![id, e.url, e.mime_type, e.length],
-            )?;
+    savepoint(conn, "refresh_parser_article", || {
+        // `url` follows when the incoming article carries one: an anonymous card
+        // row stored without a permalink gains the real explore URL when its
+        // detail is fetched later. `COALESCE` keeps an absent incoming URL from
+        // clearing a stored one. The derived caches follow `body_changed` and
+        // `title_changed` — `CASE WHEN` on bound flags, so a URL-only backfill
+        // keeps them.
+        conn.execute(
+            "UPDATE articles
+                SET title = ?2, summary = ?3, content_html = ?4, body_text = ?5,
+                    image_url = COALESCE(?6, image_url),
+                    published_at = COALESCE(?7, published_at),
+                    url = COALESCE(?8, url),
+                    extracted_html = NULL,
+                    translated_html = CASE WHEN ?9 THEN NULL ELSE translated_html END,
+                    translated_lang = CASE WHEN ?9 THEN NULL ELSE translated_lang END,
+                    translated_title = CASE WHEN ?10 THEN NULL ELSE translated_title END,
+                    ai_summary = CASE WHEN ?9 THEN NULL ELSE ai_summary END,
+                    raw_body_text = ?11
+              WHERE id = ?1",
+            params![
+                id,
+                a.title,
+                a.summary,
+                a.content_html,
+                effective_body,
+                a.image_url,
+                a.published_at,
+                a.url,
+                body_changed,
+                title_changed,
+                effective_raw_body
+            ],
+        )?;
+        // Enclosures must follow the markup: the xiaohongshu pending-retry path
+        // upgrades a card row (no enclosure) to a full-text video note (mp4), and
+        // leaving the old list in place would make `get_article` return media-less
+        // content. Only an incoming non-empty list rewrites — an empty one never
+        // destroys what is stored.
+        if !a.enclosures.is_empty() {
+            conn.execute("DELETE FROM enclosures WHERE article_id = ?1", params![id])?;
+            for e in &a.enclosures {
+                conn.execute(
+                    "INSERT INTO enclosures(article_id, url, mime_type, length) VALUES (?1,?2,?3,?4)",
+                    params![id, e.url, e.mime_type, e.length],
+                )?;
+            }
         }
-    }
-    sync_article_fts(&tx, id, &a.title, &effective_body)?;
-    tx.commit()?;
+        sync_article_fts(conn, id, &a.title, &effective_body)?;
+        Ok(())
+    })?;
     // A rewritten title or body invalidates the topic score computed for the
     // text it used to carry (the vector index lazily re-embeds, but tag /
     // literal matches read the new text immediately). Re-run the incremental
@@ -1740,7 +1765,10 @@ pub fn refresh_parser_article_with_status(
     // Best effort, exactly like ingest: a matcher failure must not turn a
     // committed refresh into an error, and a failed rescore leaves the old
     // score to the next unread recompute.
-    let _ = crate::topics::match_single_article_all_topics(conn, id);
+    let _ = match matcher {
+        Some(m) => m.match_article(conn, id),
+        None => crate::topics::match_single_article_all_topics(conn, id),
+    };
     let _ = crate::triage::recompute_article_triage_score(conn, id);
     Ok(ParserRefreshOutcome::Updated)
 }
@@ -2196,23 +2224,52 @@ pub fn upsert_article(
     dedup: bool,
     rules: &[Rule],
 ) -> AppResult<bool> {
+    upsert_article_inner(conn, feed_id, a, dedup, rules, None)
+}
+
+/// Batch-friendly variant of [`upsert_article`] that reuses a preloaded
+/// [`crate::topics::TopicBatchMatcher`] and composes inside a caller-owned
+/// outer transaction via nested savepoints.
+pub fn upsert_article_with_matcher(
+    conn: &Connection,
+    feed_id: i64,
+    a: &NewArticle,
+    dedup: bool,
+    rules: &[Rule],
+    matcher: &crate::topics::TopicBatchMatcher,
+) -> AppResult<bool> {
+    upsert_article_inner(conn, feed_id, a, dedup, rules, Some(matcher))
+}
+
+fn upsert_article_inner(
+    conn: &Connection,
+    feed_id: i64,
+    a: &NewArticle,
+    dedup: bool,
+    rules: &[Rule],
+    matcher: Option<&crate::topics::TopicBatchMatcher>,
+) -> AppResult<bool> {
     let Some(effects) = article_precheck(conn, feed_id, a, dedup, rules)? else {
         return Ok(false);
     };
     // The article row, its FTS index entry, and its enclosures must land
     // together — a partial insert leaves an unsearchable or enclosure-less
-    // article. Wrap them in a transaction so a mid-loop failure rolls back.
-    let tx = conn.unchecked_transaction()?;
-    let new_id = insert_article_with_effects(&tx, feed_id, a, &effects)?;
-    tx.commit()?;
+    // article. Wrap them in a savepoint so a mid-loop failure rolls back only
+    // this article while composing cleanly inside a batch transaction.
+    let new_id = savepoint(conn, "upsert_article", || {
+        insert_article_with_effects(conn, feed_id, a, &effects)
+    })?;
     if let Some(article_id) = new_id {
         // Zero-LLM topic attribution at ingest: a new article has no AI tags
         // yet, so only the seeded-title fallback can place it in a swimlane.
         // A `read` rule pre-marking the row read must not skip this — the row
         // landed and belongs in its lanes even though it is not countably new.
         // Best effort — a matching failure must never lose the article we just
-        // committed.
-        let _ = crate::topics::match_single_article_all_topics(conn, article_id);
+        // inserted.
+        let _ = match matcher {
+            Some(m) => m.match_article(conn, article_id),
+            None => crate::topics::match_single_article_all_topics(conn, article_id),
+        };
     }
     // "New" for the user means a landed row that was not pre-marked read.
     Ok(new_id.is_some() && !effects.read)
@@ -2860,6 +2917,80 @@ pub fn upsert_article_embedding(
     content_hash: &str,
     vector_blob: &[u8],
 ) -> AppResult<usize> {
+    upsert_article_embedding_inner(
+        conn,
+        article_id,
+        model_id,
+        dim,
+        content_hash,
+        vector_blob,
+        None,
+    )
+}
+
+/// Batch-friendly variant of [`upsert_article_embedding`] that reuses a
+/// preloaded [`crate::topics::TopicBatchMatcher`] while keeping the per-article
+/// `embedding_and_score` savepoint for error isolation.
+pub fn upsert_article_embedding_with_matcher(
+    conn: &Connection,
+    article_id: i64,
+    model_id: &str,
+    dim: usize,
+    content_hash: &str,
+    vector_blob: &[u8],
+    matcher: &crate::topics::TopicBatchMatcher,
+) -> AppResult<usize> {
+    upsert_article_embedding_inner(
+        conn,
+        article_id,
+        model_id,
+        dim,
+        content_hash,
+        vector_blob,
+        Some(matcher),
+    )
+}
+
+/// Persist a batch of freshly computed article embeddings in one outer
+/// transaction with a preloaded [`crate::topics::TopicBatchMatcher`].
+///
+/// Each article runs inside its own nested `embedding_and_score` savepoint so a
+/// single failing article never rolls back valid sibling rows in the batch.
+pub fn upsert_article_embeddings_batch(
+    conn: &Connection,
+    model_id: &str,
+    items: &[(i64, usize, String, Vec<u8>)],
+) -> AppResult<usize> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let matcher = crate::topics::TopicBatchMatcher::load(&tx)?;
+    let mut written = 0usize;
+    for (id, dim, hash, blob) in items {
+        // A skipped row (0 rows: article deleted or changed during inference)
+        // is not an error; a real database error must be logged rather than
+        // silently treated as "nothing to do" or aborting sibling rows.
+        match upsert_article_embedding_with_matcher(&tx, *id, model_id, *dim, hash, blob, &matcher)
+        {
+            Ok(0) => {}
+            Ok(_) => written += 1,
+            Err(e) => log::warn!("embedding write failed for article {id}: {e}"),
+        }
+    }
+    tx.commit()?;
+    Ok(written)
+}
+
+fn upsert_article_embedding_inner(
+    conn: &Connection,
+    article_id: i64,
+    model_id: &str,
+    dim: usize,
+    content_hash: &str,
+    vector_blob: &[u8],
+    matcher: Option<&crate::topics::TopicBatchMatcher>,
+) -> AppResult<usize> {
     // The vector, the membership it flips and the triage score derived from
     // that membership commit together. Committing the vector first would leave
     // a stale score behind on a later failure: the article then no longer
@@ -2879,7 +3010,14 @@ pub fn upsert_article_embedding(
         )?;
         if n > 0 {
             // A new vector may cross a topic's semantic threshold.
-            crate::topics::match_single_article_all_topics(conn, article_id)?;
+            match matcher {
+                Some(m) => {
+                    m.match_article(conn, article_id)?;
+                }
+                None => {
+                    crate::topics::match_single_article_all_topics(conn, article_id)?;
+                }
+            }
             // Membership of a *pinned* topic contributes the +1.0 triage
             // bonus, so a vector that flips it must rescore that one article.
             crate::triage::recompute_article_triage_score(conn, article_id)?;
@@ -5966,58 +6104,114 @@ pub fn upsert_article_triage(
     row: &NewArticleTriage<'_>,
     tags: &[(String, String)],
 ) -> AppResult<()> {
+    upsert_article_triage_inner(conn, article_id, row, tags, None)
+}
+
+/// Batch-friendly variant of [`upsert_article_triage`] that reuses a preloaded
+/// [`crate::topics::TopicBatchMatcher`], updating its in-memory tag document
+/// frequencies as `article_ai_tags` is replaced so `broad_seeds` stays
+/// identical to per-article database scans.
+pub fn upsert_article_triage_with_matcher(
+    conn: &Connection,
+    article_id: i64,
+    row: &NewArticleTriage<'_>,
+    tags: &[(String, String)],
+    matcher: &mut crate::topics::TopicBatchMatcher,
+) -> AppResult<()> {
+    upsert_article_triage_inner(conn, article_id, row, tags, Some(matcher))
+}
+
+fn upsert_article_triage_inner(
+    conn: &Connection,
+    article_id: i64,
+    row: &NewArticleTriage<'_>,
+    tags: &[(String, String)],
+    mut matcher: Option<&mut crate::topics::TopicBatchMatcher>,
+) -> AppResult<()> {
     let tags_json = serde_json::to_string(&row.ai_tags).unwrap_or_else(|_| "[]".into());
-    let tx = conn.unchecked_transaction()?;
-    tx.execute(
-        "INSERT INTO article_triage
-             (article_id, status, base_score, interest_delta, final_score,
-              ai_tags_json, reason, model_used, user_rescued, error_code, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                 COALESCE((SELECT user_rescued FROM article_triage WHERE article_id = ?1), 0),
-                 NULL, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
-         ON CONFLICT(article_id) DO UPDATE SET
-             status = CASE WHEN article_triage.user_rescued = 1
-                           THEN article_triage.status ELSE excluded.status END,
-             base_score = excluded.base_score,
-             interest_delta = excluded.interest_delta,
-             final_score = CASE WHEN article_triage.user_rescued = 1
-                                THEN article_triage.final_score ELSE excluded.final_score END,
-             ai_tags_json = excluded.ai_tags_json,
-             reason = excluded.reason,
-             model_used = excluded.model_used,
-             error_code = NULL,
-             updated_at = excluded.updated_at",
-        params![
-            article_id,
-            row.status,
-            row.base_score,
-            row.interest_delta,
-            row.final_score,
-            tags_json,
-            row.reason,
-            row.model_used,
-        ],
-    )?;
-    tx.execute(
-        "DELETE FROM article_ai_tags WHERE article_id = ?1",
-        params![article_id],
-    )?;
-    for (norm, display) in tags {
-        tx.execute(
+    let old_tags: Option<HashSet<String>> = if matcher.is_some() {
+        Some(
+            article_ai_tags(conn, article_id)?
+                .into_iter()
+                .map(|(norm, _)| norm)
+                .collect(),
+        )
+    } else {
+        None
+    };
+    let new_tags: Option<HashSet<String>> = if matcher.is_some() {
+        Some(tags.iter().map(|(norm, _)| norm.clone()).collect())
+    } else {
+        None
+    };
+    let mut matcher_updated = false;
+    let result = savepoint(conn, "upsert_article_triage", || {
+        conn.execute(
+            "INSERT INTO article_triage
+                 (article_id, status, base_score, interest_delta, final_score,
+                  ai_tags_json, reason, model_used, user_rescued, error_code, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                     COALESCE((SELECT user_rescued FROM article_triage WHERE article_id = ?1), 0),
+                     NULL, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+             ON CONFLICT(article_id) DO UPDATE SET
+                 status = CASE WHEN article_triage.user_rescued = 1
+                               THEN article_triage.status ELSE excluded.status END,
+                 base_score = excluded.base_score,
+                 interest_delta = excluded.interest_delta,
+                 final_score = CASE WHEN article_triage.user_rescued = 1
+                                    THEN article_triage.final_score ELSE excluded.final_score END,
+                 ai_tags_json = excluded.ai_tags_json,
+                 reason = excluded.reason,
+                 model_used = excluded.model_used,
+                 error_code = NULL,
+                 updated_at = excluded.updated_at",
+            params![
+                article_id,
+                row.status,
+                row.base_score,
+                row.interest_delta,
+                row.final_score,
+                tags_json,
+                row.reason,
+                row.model_used,
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM article_ai_tags WHERE article_id = ?1",
+            params![article_id],
+        )?;
+        let mut insert_tag = conn.prepare_cached(
             "INSERT OR REPLACE INTO article_ai_tags(article_id, tag_norm, tag_display)
              VALUES (?1, ?2, ?3)",
-            params![article_id, norm, display],
         )?;
+        for (norm, display) in tags {
+            insert_tag.execute(params![article_id, norm, display])?;
+        }
+        // Zero-LLM incremental topic attribution: the freshly written tags may
+        // now pull the article into (or out of) any swimlane. It runs inside
+        // the same savepoint because `apply_triage_results` may already have
+        // added the pinned-topic +1.0 to this score: the bonus and the
+        // membership that justifies it land together or not at all.
+        match matcher.as_deref_mut() {
+            Some(m) => {
+                if let (Some(old), Some(new)) = (old_tags.as_ref(), new_tags.as_ref()) {
+                    m.replace_article_tags(old, new);
+                    matcher_updated = true;
+                }
+                let _ = m.match_article(conn, article_id)?;
+            }
+            None => {
+                let _ = crate::topics::match_single_article_all_topics(conn, article_id)?;
+            }
+        }
+        Ok(())
+    });
+    if result.is_err() && matcher_updated {
+        if let (Some(m), Some(old), Some(new)) = (matcher, old_tags.as_ref(), new_tags.as_ref()) {
+            m.replace_article_tags(new, old);
+        }
     }
-    // Zero-LLM incremental topic attribution: the freshly written tags may now
-    // pull the article into (or out of) any swimlane. It runs inside the same
-    // transaction because `apply_triage_results` may already have added the
-    // pinned-topic +1.0 to this score: the bonus and the membership that
-    // justifies it land together or not at all. (Ingest and parse-refresh keep
-    // their best-effort call: nothing there depends on the match succeeding.)
-    let _ = crate::topics::match_single_article_all_topics(&tx, article_id)?;
-    tx.commit()?;
-    Ok(())
+    result
 }
 
 /// Record a Fail-Open parse/model failure. The article stays fully visible in
@@ -6660,6 +6854,46 @@ pub fn list_topics(conn: &Connection) -> AppResult<Vec<Topic>> {
     Ok(rows)
 }
 
+/// Lightweight topic definition plus stored centroid columns for topic
+/// matching, fetched in a single query without sidebar count subqueries.
+pub struct TopicMatchConfig {
+    pub id: i64,
+    pub name: String,
+    pub seed_tags: Vec<String>,
+    pub muted_tags: Vec<String>,
+    pub threshold: f64,
+    pub pinned: bool,
+    pub centroid_blob: Option<Vec<u8>>,
+    pub centroid_model: Option<String>,
+    pub centroid_dim: Option<i64>,
+}
+
+/// Fetch every topic's matching configuration and stored centroid in one query.
+pub fn list_topics_for_matching(conn: &Connection) -> AppResult<Vec<TopicMatchConfig>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, name, seed_tags_json, muted_tags_json, threshold, pinned,
+                centroid_blob, centroid_model, centroid_dim
+           FROM topics
+          ORDER BY pinned DESC, position ASC, id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(TopicMatchConfig {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                seed_tags: json_tags(Some(r.get(2)?)),
+                muted_tags: json_tags(Some(r.get(3)?)),
+                threshold: r.get(4)?,
+                pinned: r.get::<_, i64>(5)? != 0,
+                centroid_blob: r.get(6)?,
+                centroid_model: r.get(7)?,
+                centroid_dim: r.get(8)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// One row per lane for the library's topic overview: real 14-day aggregates
 /// on top of `list_topics`. Day buckets match the timeline's
 /// `substr(COALESCE(published_at, fetched_at), 1, 10)` so the heat strip and
@@ -6992,6 +7226,13 @@ pub fn delete_topic_match(conn: &Connection, topic_id: i64, article_id: i64) -> 
         "DELETE FROM topic_articles WHERE topic_id = ?1 AND article_id = ?2",
         params![topic_id, article_id],
     )?;
+    Ok(())
+}
+
+/// Remove one article from every topic's match cache in a single statement.
+pub fn delete_article_topic_matches(conn: &Connection, article_id: i64) -> AppResult<()> {
+    let mut stmt = conn.prepare_cached("DELETE FROM topic_articles WHERE article_id = ?1")?;
+    stmt.execute(params![article_id])?;
     Ok(())
 }
 
