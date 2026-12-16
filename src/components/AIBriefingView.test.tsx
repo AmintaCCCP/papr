@@ -1,0 +1,335 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as markdown from "../lib/markdown";
+import { useUi } from "../store";
+import type { AiBriefing } from "../types";
+import AIBriefingView from "./AIBriefingView";
+
+const h = vi.hoisted(() => {
+  if (
+    typeof globalThis.localStorage === "undefined" ||
+    typeof globalThis.localStorage?.getItem !== "function"
+  ) {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          store.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          store.delete(k);
+        },
+        clear: () => store.clear(),
+      },
+    });
+  }
+
+  return {
+    listFolders: vi.fn(async () => []),
+    listFeeds: vi.fn(async () => []),
+    aiListBriefings: vi.fn(async (): Promise<AiBriefing[]> => []),
+    aiGenerateBriefing: vi.fn(),
+    aiDeleteBriefing: vi.fn(async () => {}),
+    aiChatAbort: vi.fn(async () => {}),
+    toastError: vi.fn(),
+    reportError: vi.fn(),
+  };
+});
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    listFolders: h.listFolders,
+    listFeeds: h.listFeeds,
+    aiListBriefings: h.aiListBriefings,
+    aiGenerateBriefing: h.aiGenerateBriefing,
+    aiDeleteBriefing: h.aiDeleteBriefing,
+    aiChatAbort: h.aiChatAbort,
+  };
+});
+
+vi.mock("../toast", () => ({
+  toast: { error: (...args: unknown[]) => h.toastError(...args) },
+  reportError: (...args: unknown[]) => h.reportError(...args),
+}));
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => {}),
+}));
+
+const renderBriefingView = () => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <AIBriefingView />
+    </QueryClientProvider>,
+  );
+};
+
+describe("AIBriefingView", () => {
+  beforeEach(() => {
+    h.listFolders.mockReset().mockResolvedValue([]);
+    h.listFeeds.mockReset().mockResolvedValue([]);
+    h.aiListBriefings.mockReset().mockResolvedValue([]);
+    h.aiGenerateBriefing.mockReset();
+    h.aiDeleteBriefing.mockReset().mockResolvedValue(undefined);
+    h.aiChatAbort.mockReset().mockResolvedValue(undefined);
+    h.toastError.mockReset();
+    h.reportError.mockReset();
+  });
+
+  afterEach(() => cleanup());
+
+  it("coalesces streaming delta bursts to one renderMarkdown call per animation frame", async () => {
+    const frameCallbacks = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextFrameId++;
+        frameCallbacks.set(id, cb);
+        return id;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        frameCallbacks.delete(id);
+      });
+    const renderSpy = vi.spyOn(markdown, "renderMarkdown");
+
+    const flushFrames = async () => {
+      const pending = Array.from(frameCallbacks.entries());
+      frameCallbacks.clear();
+      await act(async () => {
+        for (const [, cb] of pending) cb(performance.now());
+      });
+    };
+
+    try {
+      let emit!: (e: { type: string; data?: string }) => void;
+      let resolveRun!: (v: AiBriefing | null) => void;
+      h.aiGenerateBriefing.mockImplementationOnce((_args, onToken) => {
+        emit = onToken;
+        return new Promise<AiBriefing | null>((res) => {
+          resolveRun = res;
+        });
+      });
+
+      const { container } = renderBriefingView();
+      const genBtn = container.querySelector(
+        ".briefing-controls .s-btn.primary",
+      ) as HTMLButtonElement;
+      fireEvent.click(genBtn);
+      await waitFor(() => expect(emit).toBeDefined());
+
+      renderSpy.mockClear();
+
+      // Frame 1: 10 delta chunks should coalesce into 1 renderMarkdown call.
+      await act(async () => {
+        for (let i = 0; i < 10; i++) {
+          emit({ type: "delta", data: `chunk${i} ` });
+        }
+      });
+      expect(frameCallbacks.size).toBe(1);
+      expect(renderSpy).toHaveBeenCalledTimes(0);
+
+      await flushFrames();
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+      expect(renderSpy.mock.calls[0][0]).toBe(
+        "chunk0 chunk1 chunk2 chunk3 chunk4 chunk5 chunk6 chunk7 chunk8 chunk9 ",
+      );
+
+      // Frame 2: 10 more delta chunks should coalesce into 1 more call.
+      await act(async () => {
+        for (let i = 10; i < 20; i++) {
+          emit({ type: "delta", data: `chunk${i} ` });
+        }
+      });
+      expect(frameCallbacks.size).toBe(1);
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+
+      await flushFrames();
+      expect(renderSpy).toHaveBeenCalledTimes(2);
+      expect(container.textContent).toContain("chunk19");
+
+      await act(async () => {
+        emit({ type: "done" });
+        resolveRun(null);
+      });
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+      renderSpy.mockRestore();
+    }
+  });
+
+  it("flushes buffered deltas synchronously on done and error without dropping text", async () => {
+    const frameCallbacks = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextFrameId++;
+        frameCallbacks.set(id, cb);
+        return id;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        frameCallbacks.delete(id);
+      });
+
+    try {
+      // 1. Synchronous flush on done
+      let emitDone!: (e: { type: string; data?: string }) => void;
+      let resolveDone!: (v: AiBriefing | null) => void;
+      h.aiGenerateBriefing.mockImplementationOnce((_args, onToken) => {
+        emitDone = onToken;
+        return new Promise<AiBriefing | null>((res) => {
+          resolveDone = res;
+        });
+      });
+
+      const { container } = renderBriefingView();
+      const genBtn = () =>
+        container.querySelector(
+          ".briefing-controls .s-btn.primary",
+        ) as HTMLButtonElement;
+
+      fireEvent.click(genBtn());
+      await waitFor(() => expect(emitDone).toBeDefined());
+
+      await act(async () => {
+        emitDone({ type: "delta", data: "Briefing " });
+        emitDone({ type: "delta", data: "complete." });
+        emitDone({ type: "done" });
+      });
+      expect(frameCallbacks.size).toBe(0);
+      expect(container.textContent).toContain("Briefing complete.");
+
+      await act(async () => {
+        resolveDone(null);
+      });
+
+      // 2. Synchronous flush on error
+      let emitErr!: (e: { type: string; data?: string }) => void;
+      let resolveErr!: (v: AiBriefing | null) => void;
+      h.aiGenerateBriefing.mockImplementationOnce((_args, onToken) => {
+        emitErr = onToken;
+        return new Promise<AiBriefing | null>((res) => {
+          resolveErr = res;
+        });
+      });
+
+      await waitFor(() => expect(genBtn()).not.toBeNull());
+      fireEvent.click(genBtn());
+      await waitFor(() => expect(emitErr).toBeDefined());
+
+      await act(async () => {
+        emitErr({ type: "delta", data: "Partial " });
+        emitErr({ type: "delta", data: "before failure." });
+        emitErr({ type: "error", data: "rate limited" });
+      });
+      expect(frameCallbacks.size).toBe(0);
+      expect(container.textContent).toContain("Partial before failure.");
+      expect(h.toastError).toHaveBeenCalledWith("rate limited");
+
+      await act(async () => {
+        resolveErr(null);
+      });
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
+
+  it("cancels pending animation frames and aborts on unmount without leaking stale callbacks", async () => {
+    const frameCallbacks = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextFrameId++;
+        frameCallbacks.set(id, cb);
+        return id;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        frameCallbacks.delete(id);
+      });
+
+    try {
+      let emit!: (e: { type: string; data?: string }) => void;
+      h.aiGenerateBriefing.mockImplementationOnce((_args, onToken) => {
+        emit = onToken;
+        return new Promise<AiBriefing | null>(() => {});
+      });
+
+      const { container, unmount } = renderBriefingView();
+      const genBtn = container.querySelector(
+        ".briefing-controls .s-btn.primary",
+      ) as HTMLButtonElement;
+      fireEvent.click(genBtn);
+      await waitFor(() => expect(emit).toBeDefined());
+
+      await act(async () => {
+        emit({ type: "delta", data: "pending chunk" });
+      });
+      expect(frameCallbacks.size).toBe(1);
+      const staleCb = Array.from(frameCallbacks.values())[0];
+
+      unmount();
+      expect(cafSpy).toHaveBeenCalled();
+      expect(frameCallbacks.size).toBe(0);
+      expect(h.aiChatAbort).toHaveBeenCalledTimes(1);
+
+      // Firing stale rAF or late delta events after unmount must be safe no-ops.
+      expect(() => {
+        staleCb(performance.now());
+        emit({ type: "delta", data: "late chunk" });
+      }).not.toThrow();
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
+
+  it("opens cited articles when clicking papr://article/<id> links", async () => {
+    const saved: AiBriefing = {
+      id: 1,
+      title: "Morning Briefing",
+      scopeLabel: "All",
+      days: 1,
+      content: "Top story: [Important Post](papr://article/99)",
+      articleCount: 5,
+      createdAt: "2026-12-16 08:00:00",
+    };
+    h.aiListBriefings.mockResolvedValue([saved]);
+
+    const { container } = renderBriefingView();
+    const link = await waitFor(() => {
+      const a = container.querySelector(
+        '.briefing-prose a[href="papr://article/99"]',
+      );
+      expect(a).not.toBeNull();
+      return a as HTMLAnchorElement;
+    });
+
+    const openSpy = vi.spyOn(useUi.getState(), "openArticle");
+    fireEvent.click(link);
+    expect(openSpy).toHaveBeenCalledWith(99);
+    openSpy.mockRestore();
+  });
+});

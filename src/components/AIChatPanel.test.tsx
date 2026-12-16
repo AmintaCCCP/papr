@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
+import * as markdown from "../lib/markdown";
 import { useUi } from "../store";
 import type { AiContextRef } from "../types";
 import AIChatPanel from "./AIChatPanel";
@@ -358,5 +359,327 @@ describe("AIChatPanel (Global)", () => {
     // The queued send left the user's half-typed question untouched.
     expect(box.value).toBe("next question I am typing");
     expect(useUi.getState().aiPendingPrompt).toBeNull();
+  });
+
+  it("skips renderMarkdown for historical turns and coalesces delta bursts per frame", async () => {
+    const frameCallbacks = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextFrameId++;
+        frameCallbacks.set(id, cb);
+        return id;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        frameCallbacks.delete(id);
+      });
+    const renderSpy = vi.spyOn(markdown, "renderMarkdown");
+
+    const flushFrames = async () => {
+      const pending = Array.from(frameCallbacks.entries());
+      frameCallbacks.clear();
+      await act(async () => {
+        for (const [, cb] of pending) cb(performance.now());
+      });
+    };
+
+    try {
+      h.aiGlobalChat.mockImplementation(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          question: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          onToken({ type: "delta", data: `Answer for **${question}**` });
+          onToken({ type: "done" });
+          return Promise.resolve();
+        },
+      );
+
+      const { container } = renderPanel();
+      await waitFor(() => expect(h.getArticle).toHaveBeenCalledWith(7));
+
+      await ask("Turn 1", container);
+      await waitFor(() =>
+        expect(container.textContent).toContain("Answer for Turn 1"),
+      );
+      await ask("Turn 2", container);
+      await waitFor(() =>
+        expect(container.textContent).toContain("Answer for Turn 2"),
+      );
+      await ask("Turn 3", container);
+      await waitFor(() =>
+        expect(container.textContent).toContain("Answer for Turn 3"),
+      );
+
+      renderSpy.mockClear();
+
+      let emit!: (e: { type: string; data?: unknown }) => void;
+      let resolveRun!: () => void;
+      h.aiGlobalChat.mockImplementationOnce(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          emit = onToken;
+          return new Promise<void>((res) => {
+            resolveRun = res;
+          });
+        },
+      );
+
+      await ask("Turn 4", container);
+      await waitFor(() => expect(emit).toBeDefined());
+
+      // 10 chunks in frame 1 should schedule only one rAF and not reparse yet.
+      await act(async () => {
+        for (let i = 0; i < 10; i++) {
+          emit({ type: "delta", data: `chunk${i} ` });
+        }
+      });
+      expect(frameCallbacks.size).toBe(1);
+      expect(renderSpy).toHaveBeenCalledTimes(0);
+
+      await flushFrames();
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+      expect(renderSpy.mock.calls[0][0]).toBe(
+        "chunk0 chunk1 chunk2 chunk3 chunk4 chunk5 chunk6 chunk7 chunk8 chunk9 ",
+      );
+
+      // 10 chunks in frame 2 should coalesce into a single additional renderMarkdown call.
+      await act(async () => {
+        for (let i = 10; i < 20; i++) {
+          emit({ type: "delta", data: `chunk${i} ` });
+        }
+      });
+      expect(frameCallbacks.size).toBe(1);
+      expect(renderSpy).toHaveBeenCalledTimes(1);
+
+      await flushFrames();
+      expect(renderSpy).toHaveBeenCalledTimes(2);
+
+      // Historical turns must never have been reparsed during Turn 4 streaming.
+      for (const [arg] of renderSpy.mock.calls) {
+        expect(arg).not.toContain("Answer for **Turn 1**");
+        expect(arg).not.toContain("Answer for **Turn 2**");
+        expect(arg).not.toContain("Answer for **Turn 3**");
+      }
+
+      await act(async () => {
+        emit({ type: "done" });
+        resolveRun();
+      });
+      expect(container.textContent).toContain("chunk19");
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+      renderSpy.mockRestore();
+    }
+  });
+
+  it("flushes buffered deltas synchronously before toolCall, toolResult, and error", async () => {
+    const frameCallbacks = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextFrameId++;
+        frameCallbacks.set(id, cb);
+        return id;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        frameCallbacks.delete(id);
+      });
+
+    try {
+      let emit!: (e: { type: string; data?: unknown }) => void;
+      let resolveRun!: () => void;
+      h.aiGlobalChat.mockImplementationOnce(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          emit = onToken;
+          return new Promise<void>((res) => {
+            resolveRun = res;
+          });
+        },
+      );
+
+      const { container } = renderPanel();
+      await waitFor(() => expect(h.getArticle).toHaveBeenCalledWith(7));
+      await ask("Tool order", container);
+      await waitFor(() => expect(emit).toBeDefined());
+
+      await act(async () => {
+        emit({ type: "delta", data: "Before " });
+        emit({ type: "delta", data: "tool. " });
+        emit({
+          type: "toolCall",
+          data: { id: "t1", name: "search_articles", args: "{}" },
+        });
+      });
+      expect(container.textContent).toContain("Before tool.");
+      expect(frameCallbacks.size).toBe(0);
+
+      await act(async () => {
+        emit({ type: "delta", data: "After tool. " });
+        emit({
+          type: "toolResult",
+          data: { id: "t1", name: "search_articles", summary: "2 hits" },
+        });
+      });
+      expect(container.textContent).toContain("Before tool. After tool.");
+      expect(container.textContent).toContain("2 hits");
+      expect(frameCallbacks.size).toBe(0);
+
+      await act(async () => {
+        emit({ type: "delta", data: "Trailing before error." });
+        emit({ type: "error", data: "boom" });
+        resolveRun();
+      });
+      expect(container.textContent).toContain("Trailing before error.");
+      expect(h.toastError).toHaveBeenCalledWith("boom");
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
+
+  it("cancels pending frames on new chat and unmount and preserves papr://article links", async () => {
+    const frameCallbacks = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextFrameId++;
+        frameCallbacks.set(id, cb);
+        return id;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        frameCallbacks.delete(id);
+      });
+
+    try {
+      let emit!: (e: { type: string; data?: unknown }) => void;
+      h.aiGlobalChat.mockImplementationOnce(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          emit = onToken;
+          return new Promise<void>(() => {});
+        },
+      );
+
+      const { container, unmount } = renderPanel();
+      await waitFor(() => expect(h.getArticle).toHaveBeenCalledWith(7));
+      await ask("Will abort", container);
+      await waitFor(() => expect(emit).toBeDefined());
+
+      await act(async () => {
+        emit({ type: "delta", data: "stale text" });
+      });
+      expect(frameCallbacks.size).toBe(1);
+      const staleCb = Array.from(frameCallbacks.values())[0];
+
+      // Start new chat cancels pending rAF and clears buffered text.
+      const newChatBtn = container.querySelector(
+        `button[aria-label="${i18n.t("ai.newChat")}"]`,
+      ) as HTMLButtonElement;
+      await act(async () => {
+        fireEvent.click(newChatBtn);
+      });
+      expect(cafSpy).toHaveBeenCalled();
+      expect(frameCallbacks.size).toBe(0);
+
+      // Even if a stale rAF callback fires, it must not leak into the new chat.
+      await act(async () => {
+        staleCb(performance.now());
+      });
+      expect(container.textContent).not.toContain("stale text");
+
+      // Citation link navigation still works inside AssistantMarkdown.
+      h.aiGlobalChat.mockImplementationOnce(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          onToken({
+            type: "delta",
+            data: "Read [this piece](papr://article/42).",
+          });
+          onToken({ type: "done" });
+          return Promise.resolve();
+        },
+      );
+      await ask("Cite article", container);
+      const link = await waitFor(() => {
+        const a = container.querySelector(
+          '.ai-prose a[href="papr://article/42"]',
+        );
+        expect(a).not.toBeNull();
+        return a as HTMLAnchorElement;
+      });
+      const openSpy = vi.spyOn(useUi.getState(), "openArticle");
+      fireEvent.click(link);
+      expect(openSpy).toHaveBeenCalledWith(42);
+      openSpy.mockRestore();
+
+      // Unmounting with a pending frame cancels rAF and aborts the active run.
+      let emit2!: (e: { type: string; data?: unknown }) => void;
+      h.aiGlobalChat.mockImplementationOnce(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          emit2 = onToken;
+          return new Promise<void>(() => {});
+        },
+      );
+      await ask("Unmount mid-stream", container);
+      await waitFor(() => expect(emit2).toBeDefined());
+      await act(async () => {
+        emit2({ type: "delta", data: "pending before unmount" });
+      });
+      expect(frameCallbacks.size).toBe(1);
+
+      unmount();
+      expect(frameCallbacks.size).toBe(0);
+      expect(h.aiChatAbort).toHaveBeenCalled();
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
   });
 });

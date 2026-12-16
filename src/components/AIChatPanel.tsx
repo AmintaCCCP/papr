@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ChatTurn } from "../api";
 import * as api from "../api";
@@ -38,6 +38,24 @@ function chatLinkClick(e: React.MouseEvent) {
     openUrl(link.href).catch(() => {});
   }
 }
+
+const AssistantMarkdown = memo(function AssistantMarkdown({
+  content,
+}: {
+  content: string;
+}) {
+  const html = useMemo(() => renderMarkdown(content), [content]);
+  return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
+    // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
+    <div
+      className="ai-prose"
+      onClick={chatLinkClick}
+      // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+});
 
 function safeParseJson<T>(raw: string | null): T | undefined {
   if (!raw) return undefined;
@@ -154,9 +172,19 @@ export default function AIChatPanel({
   const runRef = useRef(0);
   const sessionLoadRef = useRef(0);
   const activeRunIdRef = useRef<string | null>(null);
+  const pendingDeltaRef = useRef("");
+  const rafIdRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottomRef = useRef(true);
+
+  const cancelPendingDelta = () => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    pendingDeltaRef.current = "";
+  };
 
   // Auto-context tracks the currently open article, or the active timeline view
   // when no article is open — unless the user explicitly dismissed it.
@@ -218,8 +246,10 @@ export default function AIChatPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, busy, loadingSession, aiPendingPrompt]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: unmount-only cleanup
   useEffect(() => {
     return () => {
+      cancelPendingDelta();
       runRef.current = 0;
       if (activeRunIdRef.current) {
         api.aiChatAbort(activeRunIdRef.current).catch(() => {});
@@ -242,6 +272,7 @@ export default function AIChatPanel({
   };
 
   const abortActiveRun = () => {
+    cancelPendingDelta();
     if (activeRunIdRef.current) {
       api.aiChatAbort(activeRunIdRef.current).catch(() => {});
       activeRunIdRef.current = null;
@@ -314,6 +345,7 @@ export default function AIChatPanel({
     contexts: AiContextRef[],
     sessionId: string,
   ) => {
+    cancelPendingDelta();
     setBusy(true);
     setFailed(false);
     const runId = ++runRef.current;
@@ -329,6 +361,36 @@ export default function AIChatPanel({
         return next;
       });
 
+    const flushDelta = () => {
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      if (runRef.current !== runId) {
+        pendingDeltaRef.current = "";
+        return;
+      }
+      const chunk = pendingDeltaRef.current;
+      if (!chunk) return;
+      pendingDeltaRef.current = "";
+      patchLast((m) => ({ ...m, content: m.content + chunk }));
+    };
+
+    const scheduleDeltaFlush = () => {
+      if (rafIdRef.current !== null) return;
+      rafIdRef.current = window.requestAnimationFrame(() => {
+        rafIdRef.current = null;
+        if (runRef.current !== runId) {
+          pendingDeltaRef.current = "";
+          return;
+        }
+        const chunk = pendingDeltaRef.current;
+        if (!chunk) return;
+        pendingDeltaRef.current = "";
+        patchLast((m) => ({ ...m, content: m.content + chunk }));
+      });
+    };
+
     api
       .aiGlobalChat(
         wireRunId,
@@ -339,8 +401,11 @@ export default function AIChatPanel({
         (ev) => {
           if (runRef.current !== runId) return;
           if (ev.type === "delta") {
-            patchLast((m) => ({ ...m, content: m.content + ev.data }));
+            if (!ev.data) return;
+            pendingDeltaRef.current += ev.data;
+            scheduleDeltaFlush();
           } else if (ev.type === "toolCall") {
+            flushDelta();
             patchLast((m) => ({
               ...m,
               tools: [
@@ -349,13 +414,17 @@ export default function AIChatPanel({
               ],
             }));
           } else if (ev.type === "toolResult") {
+            flushDelta();
             patchLast((m) => ({
               ...m,
               tools: (m.tools ?? []).map((tr) =>
                 tr.id === ev.data.id ? { ...tr, summary: ev.data.summary } : tr,
               ),
             }));
+          } else if (ev.type === "done") {
+            flushDelta();
           } else if (ev.type === "error") {
+            flushDelta();
             sawErrorEvent = true;
             setFailed(true);
             toast.error(ev.data);
@@ -365,12 +434,15 @@ export default function AIChatPanel({
         useUi.getState().takeBudgetBypass(),
       )
       .catch((e) => {
-        if (runRef.current !== runId || sawErrorEvent) return;
+        if (runRef.current !== runId) return;
+        flushDelta();
+        if (sawErrorEvent) return;
         setFailed(true);
         reportError(e);
       })
       .finally(() => {
         if (runRef.current === runId) {
+          flushDelta();
           activeRunIdRef.current = null;
           setBusy(false);
           qc.invalidateQueries({ queryKey: ["ai-sessions"] });
@@ -452,14 +524,6 @@ export default function AIChatPanel({
     });
     run(history, lastUser.content, lastUser.contexts ?? effectiveContexts, sid);
   };
-
-  const rendered = useMemo(
-    () =>
-      messages.map((m) =>
-        m.role === "assistant" && m.content ? renderMarkdown(m.content) : "",
-      ),
-    [messages],
-  );
 
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -707,14 +771,7 @@ export default function AIChatPanel({
                 </div>
               )}
               {m.content ? (
-                // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
-                // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
-                <div
-                  className="ai-prose"
-                  onClick={chatLinkClick}
-                  // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
-                  dangerouslySetInnerHTML={{ __html: rendered[i] }}
-                />
+                <AssistantMarkdown content={m.content} />
               ) : (
                 busy &&
                 i === messages.length - 1 && (
