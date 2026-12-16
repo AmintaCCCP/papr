@@ -61,7 +61,7 @@ jobs:
           workspaces: .
 
       - name: Check compile
-        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
+        run: cargo check --workspace --all-targets
 
       - name: Run tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --workspace

@@ -51,6 +51,34 @@ pnpm build
 pnpm test
 ```
 
+## Rust Workspace Quality Checks (CI Parity)
+
+The Cargo workspace root (`Cargo.toml`) includes three members: `src-tauri`, `crates/papr-core`, and `crates/papr-cli`. Run these commands from the repository root before committing or opening a pull request. The GitHub Actions `rust` job in `.github/workflows/ci.yml` enforces these checks across all workspace members.
+
+### Compile & Test
+
+- **Type-check and compile all targets across the workspace (binaries, libraries, tests, examples):**
+  ```bash
+  cargo check --workspace --all-targets
+  ```
+- **Run all default-active tests across the workspace:**
+  ```bash
+  cargo test --workspace
+  ```
+
+### CI Command Sequence
+
+The `rust` job in `.github/workflows/ci.yml` executes:
+
+```bash
+cargo check --workspace --all-targets
+cargo test --workspace
+```
+
+Notes:
+- Do not pass `--ignored` in CI or standard local verification; `#[ignore]` tests require live network access, Bun downloads, or AI credentials.
+- Do not enable the `builtin-embeddings` feature on Linux (`src-tauri` and `crates/papr-cli` disable it on Linux and Intel macOS, and `crates/papr-core` keeps `default = []`).
+
 ## Pre-commit Hook
 
 A pre-commit hook managed by `simple-git-hooks` runs automatically on staged files:
