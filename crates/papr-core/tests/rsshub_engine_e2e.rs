@@ -23,7 +23,8 @@ async fn real_engine_refresh_ingests_articles() {
     let manager = EngineManager::new(engine_root.path().to_path_buf());
 
     let db_dir = tempfile::tempdir().expect("db dir");
-    let conn = db::open(&db_dir.path().join("papr.db")).expect("open database");
+    let db_path = db_dir.path().join("papr.db");
+    let conn = db::open(&db_path).expect("open database");
     if let Ok(proxy_val) = std::env::var("PAPR_E2E_PROXY") {
         db::set_setting(&conn, "net_proxy", &proxy_val).expect("set net_proxy");
     }
@@ -43,39 +44,42 @@ async fn real_engine_refresh_ingests_articles() {
     assert!(!info.bun_version.is_empty());
     assert!(manager.installed());
 
-    let db = tokio::sync::Mutex::new(conn);
+    drop(conn);
+    let db = db::DbPool::open(&db_path).expect("open db pool");
 
     // Install the route template that gates the feed, then subscribe the
     // way the UI does: a verbatim `rsshub://` feed URL.
-    let feed_id = {
-        let conn = db.lock().await;
-        db::rsshub_route_upsert(&conn, "/github/activity/:user").expect("install route");
-        db::insert_feed(
-            &conn,
-            "rsshub:///github/activity/DIYgod",
-            None,
-            "DIYgod's GitHub activity",
-            None,
-            SourceType::Rsshub,
-            None,
-        )
-        .expect("insert rsshub feed")
-    };
+    let feed_id = db
+        .write(|conn| {
+            db::rsshub_route_upsert(conn, "/github/activity/:user").expect("install route");
+            db::insert_feed(
+                conn,
+                "rsshub:///github/activity/DIYgod",
+                None,
+                "DIYgod's GitHub activity",
+                None,
+                SourceType::Rsshub,
+                None,
+            )
+            .expect("insert rsshub feed")
+        })
+        .await;
 
     let client = fetch::build_client(30, "none");
     let summary = refresh_core(&db, &client, Some(&manager), RefreshScope::All, |_| {})
         .await
         .expect("refresh");
 
-    let ingested: i64 = {
-        let conn = db.lock().await;
-        conn.query_row(
-            "SELECT COUNT(*) FROM articles WHERE feed_id = ?1",
-            [feed_id],
-            |row| row.get(0),
-        )
-        .expect("count articles")
-    };
+    let ingested: i64 = db
+        .read(move |conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM articles WHERE feed_id = ?1",
+                [feed_id],
+                |row| row.get(0),
+            )
+            .expect("count articles")
+        })
+        .await;
 
     manager.shutdown().await;
 

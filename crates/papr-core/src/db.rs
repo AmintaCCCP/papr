@@ -688,6 +688,210 @@ pub fn open_reader(path: &Path) -> AppResult<Connection> {
     Ok(conn)
 }
 
+/// Default number of read-only SQLite connections in a [`DbPool`].
+pub const READ_POOL_SIZE: usize = 4;
+
+struct DbPoolInner {
+    writer_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    writer: std::sync::Mutex<Option<Connection>>,
+    reader_sem: std::sync::Arc<tokio::sync::Semaphore>,
+    readers: std::sync::Mutex<Vec<Connection>>,
+    reader_count: usize,
+}
+
+struct ReaderGuard {
+    inner: std::sync::Arc<DbPoolInner>,
+    conn: Option<Connection>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for ReaderGuard {
+    fn drop(&mut self) {
+        // Push the connection back BEFORE `_permit` is dropped (Rust drops
+        // struct fields after `Drop::drop` returns), so any waiter woken by
+        // the permit release is guaranteed to find a connection in `readers`.
+        if let Some(conn) = self.conn.take() {
+            let mut stack = self
+                .inner
+                .readers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            stack.push(conn);
+        }
+    }
+}
+
+struct WriterGuard {
+    inner: std::sync::Arc<DbPoolInner>,
+    conn: Option<Connection>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            let mut slot = self
+                .inner
+                .writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some(conn);
+        }
+    }
+}
+
+/// Async SQLite connection pool that offloads every query to
+/// `tokio::task::spawn_blocking` and checks out readers idle-first.
+///
+/// Raw [`rusqlite::Connection`] handles stay private inside the pool so async
+/// callers cannot run synchronous SQLite work on Tokio worker threads.
+#[derive(Clone)]
+pub struct DbPool {
+    inner: std::sync::Arc<DbPoolInner>,
+}
+
+impl DbPool {
+    /// Open a pool at `path` with 1 writer connection and [`READ_POOL_SIZE`]
+    /// read-only connections.
+    pub fn open(path: &Path) -> AppResult<Self> {
+        Self::open_with_readers(path, READ_POOL_SIZE)
+    }
+
+    /// Open a pool at `path` with 1 writer connection and `reader_count`
+    /// read-only connections (clamped to at least 1).
+    pub fn open_with_readers(path: &Path, reader_count: usize) -> AppResult<Self> {
+        let reader_count = reader_count.max(1);
+        let writer = open(path)?;
+        let readers = (0..reader_count)
+            .map(|_| open_reader(path))
+            .collect::<AppResult<Vec<_>>>()?;
+        Ok(Self::from_connections(writer, readers))
+    }
+
+    /// Wrap an already-opened writer and non-empty set of reader connections.
+    pub fn from_connections(writer: Connection, readers: Vec<Connection>) -> Self {
+        assert!(
+            !readers.is_empty(),
+            "DbPool requires at least one reader connection"
+        );
+        let reader_count = readers.len();
+        Self {
+            inner: std::sync::Arc::new(DbPoolInner {
+                writer_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+                writer: std::sync::Mutex::new(Some(writer)),
+                reader_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(reader_count)),
+                readers: std::sync::Mutex::new(readers),
+                reader_count,
+            }),
+        }
+    }
+
+    /// Total number of reader connections managed by this pool.
+    pub fn reader_count(&self) -> usize {
+        self.inner.reader_count
+    }
+
+    /// Number of reader connections currently idle and ready for checkout.
+    pub fn available_readers(&self) -> usize {
+        self.inner.reader_sem.available_permits()
+    }
+
+    /// Run a read-only closure on an idle reader connection inside
+    /// `tokio::task::spawn_blocking`.
+    pub async fn read<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let permit = self
+            .inner
+            .reader_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("DbPool reader semaphore closed");
+        let conn = {
+            let mut stack = self
+                .inner
+                .readers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            stack
+                .pop()
+                .expect("DbPool reader permit acquired but reader stack empty")
+        };
+        let guard = ReaderGuard {
+            inner: std::sync::Arc::clone(&self.inner),
+            conn: Some(conn),
+            _permit: permit,
+        };
+        match tokio::task::spawn_blocking(move || {
+            let conn = guard.conn.as_ref().expect("ReaderGuard missing connection");
+            f(conn)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => panic!("DbPool read blocking task failed: {err}"),
+        }
+    }
+
+    /// Run a read/write closure on the exclusive writer connection inside
+    /// `tokio::task::spawn_blocking`.
+    pub async fn write<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.write_mut(move |conn| f(conn)).await
+    }
+
+    /// Execute a synchronous write closure requiring `&mut Connection` (e.g.
+    /// `conn.transaction()`) on the exclusive writer connection inside
+    /// `tokio::task::spawn_blocking`.
+    pub async fn write_mut<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut Connection) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let permit = self
+            .inner
+            .writer_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("DbPool writer semaphore closed");
+        let conn = {
+            let mut slot = self
+                .inner
+                .writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.take()
+                .expect("DbPool writer permit acquired but writer slot empty")
+        };
+        let mut guard = WriterGuard {
+            inner: std::sync::Arc::clone(&self.inner),
+            conn: Some(conn),
+            _permit: permit,
+        };
+        match tokio::task::spawn_blocking(move || {
+            let conn = guard.conn.as_mut().expect("WriterGuard missing connection");
+            f(conn)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => std::panic::resume_unwind(err.into_panic()),
+            Err(err) => panic!("DbPool write blocking task failed: {err}"),
+        }
+    }
+}
+
 // ─────────────────────────── folders ───────────────────────────
 
 pub fn list_folders(conn: &Connection) -> AppResult<Vec<Folder>> {

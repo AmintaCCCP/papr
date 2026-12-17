@@ -1704,8 +1704,7 @@ async fn cmd_refresh(
     folder: Option<i64>,
 ) -> Result<String, AxiError> {
     ensure_single_filter(&[("--feed", feed.is_some()), ("--folder", folder.is_some())])?;
-    let conn = db::open(path).map_err(db_err)?;
-    let dbm = tokio::sync::Mutex::new(conn);
+    let pool = db::DbPool::open(path).map_err(db_err)?;
     let client = http_client()?;
     let (scope, label) = match (feed, folder) {
         (Some(id), _) => (refresh::RefreshScope::Feed(id), format!("feed {id}")),
@@ -1716,7 +1715,7 @@ async fn cmd_refresh(
     // Progress is diagnostic — it goes to stderr so stdout stays pure data.
     // The agent CLI has no bundled engine, so rsshub feeds report their
     // actionable `rsshubEngineMissing` error instead of fetching.
-    let summary = refresh::refresh_core(&dbm, &client, None, scope, |event| {
+    let summary = refresh::refresh_core(&pool, &client, None, scope, |event| {
         use papr_core::models::RefreshProgress::*;
         match event {
             Started { total } => eprintln!("refreshing {total} feed(s)…"),
@@ -1754,12 +1753,11 @@ async fn cmd_refresh(
 // ─────────────────────────────── sync ───────────────────────────────
 
 async fn cmd_sync(path: &Path, cmd: SyncCmd) -> Result<String, AxiError> {
-    let conn = db::open(path).map_err(db_err)?;
-    let dbm = tokio::sync::Mutex::new(conn);
+    let pool = db::DbPool::open(path).map_err(db_err)?;
     let client = http_client()?;
     match cmd {
         SyncCmd::Status => {
-            let info = sync::connected_url(&dbm)
+            let info = sync::connected_url(&pool)
                 .await
                 .map_err(|e| clean_err("sync status", e))?;
             let mut d = Doc::new();
@@ -1787,7 +1785,7 @@ async fn cmd_sync(path: &Path, cmd: SyncCmd) -> Result<String, AxiError> {
             password,
             provider,
         } => {
-            sync::connect(&dbm, &client, &url, &user, &password, provider.as_deref())
+            sync::connect(&pool, &client, &url, &user, &password, provider.as_deref())
                 .await
                 .map_err(|e| clean_err("sync connect failed", e))?;
             let mut d = Doc::new();
@@ -1797,11 +1795,11 @@ async fn cmd_sync(path: &Path, cmd: SyncCmd) -> Result<String, AxiError> {
         }
         SyncCmd::Disconnect { yes } => {
             require_yes(yes, "sync disconnect", "papr sync disconnect")?;
-            sync::disconnect(&dbm).await.map_err(db_err)?;
+            sync::disconnect(&pool).await.map_err(db_err)?;
             ok_line("sync: disconnected".into())
         }
         SyncCmd::Run => {
-            let connected = sync::connected_url(&dbm).await.map_err(db_err)?.is_some();
+            let connected = sync::connected_url(&pool).await.map_err(db_err)?.is_some();
             if !connected {
                 let mut d = Doc::new();
                 d.set("ok", "not connected (no-op)");
@@ -1809,7 +1807,7 @@ async fn cmd_sync(path: &Path, cmd: SyncCmd) -> Result<String, AxiError> {
                 return Ok(d.into_toon());
             }
             eprintln!("syncing…");
-            let n = sync::sync_now(&dbm, &client)
+            let n = sync::sync_now(&pool, &client)
                 .await
                 .map_err(|e| clean_err("sync failed", e))?;
             Ok(Doc::new()

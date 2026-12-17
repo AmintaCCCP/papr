@@ -58,7 +58,7 @@ fn handle_deep_links(app: &tauri::AppHandle, urls: &[String]) {
 }
 
 /// Number of read-only connections in the UI query pool.
-const READ_POOL_SIZE: usize = 4;
+const READ_POOL_SIZE: usize = db::READ_POOL_SIZE;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -144,7 +144,8 @@ pub fn run() {
                 http.clone(),
             ));
 
-            app.manage(AppState::new(conn, readers, http, engine, embeddings));
+            let pool = db::DbPool::from_connections(conn, readers);
+            app.manage(AppState::new(pool, http, engine, embeddings));
 
             // ── papr:// deep links (feature F6) ───────────────────────
             // Registered after `app.manage` so the handler can always reach
@@ -236,16 +237,18 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let state = web_handle.state::<AppState>();
                 let _op = state.web_server_lock.lock().await;
-                let (enabled, port) = {
-                    let conn = state.read().await;
-                    let enabled = db::get_setting(&conn, "web_server_enabled")
-                        .ok()
-                        .flatten()
-                        .as_deref()
-                        == Some("1");
-                    let port = web_server::read_saved_port(&conn);
-                    (enabled, port)
-                };
+                let (enabled, port) = state
+                    .db
+                    .read(|conn| {
+                        let enabled = db::get_setting(conn, "web_server_enabled")
+                            .ok()
+                            .flatten()
+                            .as_deref()
+                            == Some("1");
+                        let port = web_server::read_saved_port(conn);
+                        (enabled, port)
+                    })
+                    .await;
                 if enabled {
                     if let Err(e) = web_server::start_server_locked(&web_handle, port).await {
                         log::warn!("auto-start mobile web server failed: {e}");
@@ -278,9 +281,13 @@ pub fn run() {
                 .flatten();
                 let Some(updates) = updates else { return };
                 let state = bf_handle.state::<AppState>();
-                let conn = state.db.lock().await;
-                let _ = db::apply_card_images(&conn, &updates);
-                let _ = db::set_setting(&conn, "card_image_backfill_v2", "1");
+                state
+                    .db
+                    .write(move |conn| {
+                        let _ = db::apply_card_images(conn, &updates);
+                        let _ = db::set_setting(conn, "card_image_backfill_v2", "1");
+                    })
+                    .await;
             });
             Ok(())
         })

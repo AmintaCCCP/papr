@@ -187,12 +187,16 @@ fn handle_event(app: &AppHandle, event: MenuEvent) {
             tauri::async_runtime::spawn(async move {
                 {
                     let state = app.state::<AppState>();
-                    let conn = state.db.lock().await;
-                    let _ = db::mark_all_read(
-                        &conn,
-                        &ArticleQuery::All,
-                        db::is_freshrss_connected(&conn),
-                    );
+                    state
+                        .db
+                        .write(|conn| {
+                            let _ = db::mark_all_read(
+                                conn,
+                                &ArticleQuery::All,
+                                db::is_freshrss_connected(conn),
+                            );
+                        })
+                        .await;
                 }
                 let _ = app.emit("feeds-updated", 0);
                 notify::update_badge(&app).await;
@@ -231,15 +235,19 @@ pub fn build(app: &AppHandle, lang: &str, unread: i64, last: Option<&str>) -> ta
 pub async fn refresh(app: &AppHandle) {
     let (lang, unread, last) = {
         let state = app.state::<AppState>();
-        let conn = state.read().await;
-        (
-            db::get_setting(&conn, "language")
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
-            db::count_unread(&conn).unwrap_or(0),
-            db::latest_fetch(&conn).ok().flatten(),
-        )
+        state
+            .db
+            .read(|conn| {
+                (
+                    db::get_setting(conn, "language")
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default(),
+                    db::count_unread(conn).unwrap_or(0),
+                    db::latest_fetch(conn).ok().flatten(),
+                )
+            })
+            .await
     };
     // Tray mutations touch AppKit, which on macOS must happen on the main
     // thread. Callers reach here from the async runtime (commands and the

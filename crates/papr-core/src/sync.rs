@@ -12,18 +12,16 @@
 //! reading-list (to reconcile read/starred state, matched to local articles by
 //! URL).
 
-use crate::db;
+use crate::db::{self, DbPool};
 use crate::error::{AppError, AppResult};
 use crate::ingestion::parse;
 use reqwest::{Client, RequestBuilder};
-use rusqlite::Connection;
 use serde::Deserialize;
-use tokio::sync::Mutex;
 
-/// The writer connection behind an async mutex — what every sync function reads
-/// and writes through. The desktop app passes `state.db`; the CLI passes the
-/// connection it opened. Paired with a shared [`Client`] for the HTTP calls.
-type Db = Mutex<Connection>;
+/// The shared async SQLite pool — what every sync function reads and writes
+/// through. The desktop app passes `state.db`; the CLI passes the pool it
+/// opened. Paired with a shared [`Client`] for the HTTP calls.
+type Db = DbPool;
 
 const READ_TAG: &str = "user/-/state/com.google/read";
 const STARRED_TAG: &str = "user/-/state/com.google/starred";
@@ -227,23 +225,26 @@ struct Creds {
 /// are still named `freshrss_*` for backwards compatibility with installs
 /// that predate multi-provider support — the values are provider-agnostic.
 async fn creds(db: &Db) -> AppResult<Option<Creds>> {
-    let conn = db.lock().await;
-    let url = db::get_setting(&conn, "freshrss_url")?.unwrap_or_default();
-    let user = db::get_setting(&conn, "freshrss_user")?.unwrap_or_default();
-    let nonempty = |k| db::get_setting(&conn, k).map(|v| v.filter(|s| !s.is_empty()));
-    let auth = nonempty("freshrss_auth")?;
-    let legacy_pass = nonempty("freshrss_pass")?;
-    let provider = Provider::from_setting(db::get_setting(&conn, "freshrss_provider")?.as_deref());
-    if url.trim().is_empty() || user.is_empty() || (auth.is_none() && legacy_pass.is_none()) {
-        return Ok(None);
-    }
-    Ok(Some(Creds {
-        url,
-        user,
-        auth,
-        legacy_pass,
-        provider,
-    }))
+    db.read(|conn| {
+        let url = db::get_setting(conn, "freshrss_url")?.unwrap_or_default();
+        let user = db::get_setting(conn, "freshrss_user")?.unwrap_or_default();
+        let nonempty = |k| db::get_setting(conn, k).map(|v| v.filter(|s| !s.is_empty()));
+        let auth = nonempty("freshrss_auth")?;
+        let legacy_pass = nonempty("freshrss_pass")?;
+        let provider =
+            Provider::from_setting(db::get_setting(conn, "freshrss_provider")?.as_deref());
+        if url.trim().is_empty() || user.is_empty() || (auth.is_none() && legacy_pass.is_none()) {
+            return Ok(None);
+        }
+        Ok(Some(Creds {
+            url,
+            user,
+            auth,
+            legacy_pass,
+            provider,
+        }))
+    })
+    .await
 }
 
 /// The configured GReader server URL and provider, or `None` when not
@@ -263,13 +264,18 @@ async fn persist_session(
     auth: &str,
     provider: Provider,
 ) -> AppResult<()> {
-    let conn = db.lock().await;
-    db::set_setting(&conn, "freshrss_url", url.trim())?;
-    db::set_setting(&conn, "freshrss_user", user)?;
-    db::set_setting(&conn, "freshrss_auth", auth)?;
-    db::set_setting(&conn, "freshrss_pass", "")?;
-    db::set_setting(&conn, "freshrss_provider", provider.as_str())?;
-    Ok(())
+    let url = url.trim().to_string();
+    let user = user.to_string();
+    let auth = auth.to_string();
+    db.write(move |conn| {
+        db::set_setting(conn, "freshrss_url", &url)?;
+        db::set_setting(conn, "freshrss_user", &user)?;
+        db::set_setting(conn, "freshrss_auth", &auth)?;
+        db::set_setting(conn, "freshrss_pass", "")?;
+        db::set_setting(conn, "freshrss_provider", provider.as_str())?;
+        Ok(())
+    })
+    .await
 }
 
 /// Verify credentials against the server and, on success, persist them.
@@ -289,17 +295,19 @@ pub async fn connect(
 
 /// Forget the stored GReader credentials.
 pub async fn disconnect(db: &Db) -> AppResult<()> {
-    let conn = db.lock().await;
-    for key in [
-        "freshrss_url",
-        "freshrss_user",
-        "freshrss_auth",
-        "freshrss_pass",
-        "freshrss_provider",
-    ] {
-        db::set_setting(&conn, key, "")?;
-    }
-    Ok(())
+    db.write(|conn| {
+        for key in [
+            "freshrss_url",
+            "freshrss_user",
+            "freshrss_auth",
+            "freshrss_pass",
+            "freshrss_provider",
+        ] {
+            db::set_setting(conn, key, "")?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Run a full sync if a server is connected. Returns `true` when a sync
@@ -407,10 +415,7 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
     // 1 ── push: flush queued local read/starred changes. `take_sync_queue`
     // removes the rows up front, so any push that fails must be re-queued —
     // otherwise a network blip silently drops the user's change forever.
-    let queue = {
-        let conn = db.lock().await;
-        db::take_sync_queue(&conn)?
-    };
+    let queue = db.write(db::take_sync_queue).await?;
     let mut failed: Vec<db::SyncEntry> = Vec::new();
     for entry in queue {
         let tag = if entry.field == "starred" {
@@ -436,10 +441,12 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
     }
     if !failed.is_empty() {
         log::warn!("sync: {} change(s) failed to push, re-queued", failed.len());
-        let conn = db.lock().await;
-        for entry in &failed {
-            let _ = db::requeue_sync(&conn, entry.article_id, &entry.field, entry.value);
-        }
+        db.write(move |conn| {
+            for entry in &failed {
+                let _ = db::requeue_sync(conn, entry.article_id, &entry.field, entry.value);
+            }
+        })
+        .await;
     }
 
     // 2 ── pull subscriptions: subscribe locally to any feed we don't have.
@@ -456,8 +463,7 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
         .filter_map(|s| s.url.clone())
         .filter(|u| !u.is_empty())
         .collect();
-    {
-        let conn = db.lock().await;
+    db.write(move |conn| -> AppResult<()> {
         for sub in subs.subscriptions {
             // Resolve the server-side folder (GReader "label") before moving
             // `url` out of `sub`, mapping it onto a local folder by name.
@@ -465,39 +471,38 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
                 .categories
                 .iter()
                 .find_map(SubCat::folder_name)
-                .map(|name| db::folder_id_by_name(&conn, &name))
+                .map(|name| db::folder_id_by_name(conn, &name))
                 .transpose()?;
             let Some(feed_url) = sub.url.filter(|u| !u.is_empty()) else {
                 continue;
             };
-            match db::find_feed_by_url(&conn, &feed_url)? {
+            match db::find_feed_by_url(conn, &feed_url)? {
                 None => {
                     let title = sub.title.unwrap_or_else(|| feed_url.clone());
                     let st = parse::detect_source_type(&feed_url);
-                    let _ = db::insert_feed(&conn, &feed_url, None, &title, None, st, folder_id);
+                    let _ = db::insert_feed(conn, &feed_url, None, &title, None, st, folder_id);
                 }
                 // Reconcile the folder for a feed we already track, but only
                 // when it isn't filed locally yet — don't yank a feed the user
                 // has organised by hand back into the server's folder.
                 Some(id) => {
                     if let Some(folder_id) = folder_id {
-                        if db::feed_folder_id(&conn, id)?.is_none() {
-                            db::move_feed(&conn, id, Some(folder_id))?;
+                        if db::feed_folder_id(conn, id)?.is_none() {
+                            db::move_feed(conn, id, Some(folder_id))?;
                         }
                     }
                 }
             }
         }
-    }
+        Ok(())
+    })
+    .await?;
 
     // 2b ── push subscriptions: subscribe the server to any local feed it
     // doesn't have yet, so adding a feed in the app propagates to the server
     // instead of leaving the two sides to drift. Best-effort and idempotent —
     // re-subscribing a feed the server already has is a no-op there.
-    let local_feeds = {
-        let conn = db.lock().await;
-        db::feed_urls_for_sync(&conn)?
-    };
+    let local_feeds = db.read(db::feed_urls_for_sync).await?;
     for url in feeds_to_push(&local_feeds, &server_urls) {
         let stream = format!("feed/{url}");
         let pushed = session
@@ -532,23 +537,24 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
     let starred_urls: std::collections::HashSet<String> =
         starred.iter().map(|i| i.url.clone()).collect();
 
-    let reconciled = {
-        let conn = db.lock().await;
-        // Assign remote ids for the items we did fetch, so a later local edit on
-        // one of them has an id to push. (Read articles in the long tail carry
-        // no id until they next appear in an unread/starred response — pushing a
-        // change on those waits, exactly as before this change.)
-        for item in unread.iter().chain(starred.iter()) {
-            if let Some(aid) = db::article_id_by_url(&conn, &item.url)? {
-                db::set_remote_id(&conn, aid, &item.id)?;
+    let reconciled = db
+        .write(move |conn| -> AppResult<usize> {
+            // Assign remote ids for the items we did fetch, so a later local edit on
+            // one of them has an id to push. (Read articles in the long tail carry
+            // no id until they next appear in an unread/starred response — pushing a
+            // change on those waits, exactly as before this change.)
+            for item in unread.iter().chain(starred.iter()) {
+                if let Some(aid) = db::article_id_by_url(conn, &item.url)? {
+                    db::set_remote_id(conn, aid, &item.id)?;
+                }
             }
-        }
-        // Scope the read/starred sweep to feeds the server actually knows about,
-        // so a local-only feed not yet mirrored server-side isn't wrongly marked
-        // all-read. Articles with an un-pushed local edit are left untouched.
-        let server_feed_ids = db::feed_ids_by_urls(&conn, &server_urls)?;
-        db::reconcile_sync_state(&conn, &server_feed_ids, &unread_urls, &starred_urls)?
-    };
+            // Scope the read/starred sweep to feeds the server actually knows about,
+            // so a local-only feed not yet mirrored server-side isn't wrongly marked
+            // all-read. Articles with an un-pushed local edit are left untouched.
+            let server_feed_ids = db::feed_ids_by_urls(conn, &server_urls)?;
+            db::reconcile_sync_state(conn, &server_feed_ids, &unread_urls, &starred_urls)
+        })
+        .await?;
     Ok(reconciled)
 }
 
