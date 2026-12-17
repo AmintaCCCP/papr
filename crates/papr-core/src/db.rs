@@ -711,6 +711,15 @@ impl Drop for ReaderGuard {
         // struct fields after `Drop::drop` returns), so any waiter woken by
         // the permit release is guaranteed to find a connection in `readers`.
         if let Some(conn) = self.conn.take() {
+            // A read closure can open a deferred transaction (for example
+            // `topics::compute_health` or `search::related_articles`). If it
+            // unwinds or returns before ending that transaction, roll it back
+            // before pooling the connection; otherwise the next read on this
+            // connection keeps seeing the old snapshot (or fails to start a
+            // transaction).
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
             let mut stack = self
                 .inner
                 .readers

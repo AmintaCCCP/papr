@@ -225,7 +225,11 @@ struct Creds {
 /// are still named `freshrss_*` for backwards compatibility with installs
 /// that predate multi-provider support — the values are provider-agnostic.
 async fn creds(db: &Db) -> AppResult<Option<Creds>> {
-    db.read(|conn| {
+    db.read(|conn| -> AppResult<Option<Creds>> {
+        // Snapshot all five settings together so a concurrent credential
+        // update cannot expose a half-written session.
+        let tx = conn.unchecked_transaction()?;
+        let conn = &tx;
         let url = db::get_setting(conn, "freshrss_url")?.unwrap_or_default();
         let user = db::get_setting(conn, "freshrss_user")?.unwrap_or_default();
         let nonempty = |k| db::get_setting(conn, k).map(|v| v.filter(|s| !s.is_empty()));
@@ -267,12 +271,15 @@ async fn persist_session(
     let url = url.trim().to_string();
     let user = user.to_string();
     let auth = auth.to_string();
-    db.write(move |conn| {
-        db::set_setting(conn, "freshrss_url", &url)?;
-        db::set_setting(conn, "freshrss_user", &user)?;
-        db::set_setting(conn, "freshrss_auth", &auth)?;
-        db::set_setting(conn, "freshrss_pass", "")?;
-        db::set_setting(conn, "freshrss_provider", provider.as_str())?;
+    db.write(move |conn| -> AppResult<()> {
+        // Keep the credential fields atomic for readers on the read pool.
+        let tx = conn.unchecked_transaction()?;
+        db::set_setting(&tx, "freshrss_url", &url)?;
+        db::set_setting(&tx, "freshrss_user", &user)?;
+        db::set_setting(&tx, "freshrss_auth", &auth)?;
+        db::set_setting(&tx, "freshrss_pass", "")?;
+        db::set_setting(&tx, "freshrss_provider", provider.as_str())?;
+        tx.commit()?;
         Ok(())
     })
     .await
@@ -295,7 +302,8 @@ pub async fn connect(
 
 /// Forget the stored GReader credentials.
 pub async fn disconnect(db: &Db) -> AppResult<()> {
-    db.write(|conn| {
+    db.write(|conn| -> AppResult<()> {
+        let tx = conn.unchecked_transaction()?;
         for key in [
             "freshrss_url",
             "freshrss_user",
@@ -303,8 +311,9 @@ pub async fn disconnect(db: &Db) -> AppResult<()> {
             "freshrss_pass",
             "freshrss_provider",
         ] {
-            db::set_setting(conn, key, "")?;
+            db::set_setting(&tx, key, "")?;
         }
+        tx.commit()?;
         Ok(())
     })
     .await

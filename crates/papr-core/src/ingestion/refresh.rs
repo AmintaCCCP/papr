@@ -191,6 +191,11 @@ pub async fn refresh_core(
 ) -> AppResult<RefreshSummary> {
     let (feeds, newsletters, parser_feeds, rsshub_feeds, concurrency, dedup, rules) = db
         .read(move |conn| -> AppResult<_> {
+            // One read snapshot for the feed sets, settings and rules: readers
+            // run on separate connections, so without a transaction a
+            // concurrent write could commit between these SELECTs.
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
             // The global default interval for feeds without a per-feed override.
             let global_min = db::get_setting(conn, "refresh_interval_min")
                 .ok()

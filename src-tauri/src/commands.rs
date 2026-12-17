@@ -2459,19 +2459,20 @@ fn translation_budget_action(
     TranslationBudgetAction::Block { used, limit }
 }
 
-/// Apply the per-batch budget action to an in-flight translation. On
-/// `fallback_local` this swaps the backend and the stamp to the local slot so
-/// the remaining batches run free; on `block` it returns the amounts for the
-/// error banner. `None` means keep translating.
-#[cfg(test)]
-fn apply_translation_budget<R: Runtime>(
-    conn: &rusqlite::Connection,
+/// Apply a budget verdict to an in-flight translation. On `fallback_local`
+/// this swaps the backend and the stamp to the local slot so the remaining
+/// batches run free; on `block` it returns the amounts for the error banner.
+/// `None` means keep translating.
+///
+/// Both the production pool path and the sync unit-test wrapper share this
+/// logic so the verdict handling cannot drift between them.
+fn apply_translation_budget_action<R: Runtime>(
+    action: TranslationBudgetAction,
     backend: &mut translate::Backend,
     stamp: &mut Option<UsageStamp>,
-    bypass: bool,
     app: Option<&AppHandle<R>>,
 ) -> Option<(f64, f64)> {
-    match translation_budget_action(conn, stamp.as_ref(), bypass) {
+    match action {
         TranslationBudgetAction::Continue => None,
         TranslationBudgetAction::SwitchLocal { cfg, used, limit } => {
             // Rebuild the backend around the local config and re-point the
@@ -2494,6 +2495,24 @@ fn apply_translation_budget<R: Runtime>(
         }
         TranslationBudgetAction::Block { used, limit } => Some((used, limit)),
     }
+}
+
+/// Sync helper retained for the unit tests that exercise the budget policy
+/// against an already-open connection.
+#[cfg(test)]
+fn apply_translation_budget<R: Runtime>(
+    conn: &rusqlite::Connection,
+    backend: &mut translate::Backend,
+    stamp: &mut Option<UsageStamp>,
+    bypass: bool,
+    app: Option<&AppHandle<R>>,
+) -> Option<(f64, f64)> {
+    apply_translation_budget_action(
+        translation_budget_action(conn, stamp.as_ref(), bypass),
+        backend,
+        stamp,
+        app,
+    )
 }
 
 /// A usable local Ollama slot (Strong preferred), for `fallback_local`.
@@ -5433,21 +5452,7 @@ pub async fn ai_translate(
             .db
             .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass))
             .await;
-        match action {
-            TranslationBudgetAction::Continue => None,
-            TranslationBudgetAction::SwitchLocal { cfg, used, limit } => {
-                backend = translate::Backend::Llm(cfg.clone());
-                if let Some(s) = stamp.as_mut() {
-                    s.to_local(&cfg);
-                }
-                let mut status = BudgetStatus::ok(used, limit);
-                status.state = "exceeded_fallback".to_string();
-                status.fallback_model = Some(cfg.model().to_string());
-                emit_budget_status(&app, &status);
-                None
-            }
-            TranslationBudgetAction::Block { used, limit } => Some((used, limit)),
-        }
+        apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
     };
     let translated_title = if is_card || article_title.trim().is_empty() {
         None
@@ -5497,21 +5502,7 @@ pub async fn ai_translate(
                 .db
                 .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass))
                 .await;
-            match action {
-                TranslationBudgetAction::Continue => None,
-                TranslationBudgetAction::SwitchLocal { cfg, used, limit } => {
-                    backend = translate::Backend::Llm(cfg.clone());
-                    if let Some(s) = stamp.as_mut() {
-                        s.to_local(&cfg);
-                    }
-                    let mut status = BudgetStatus::ok(used, limit);
-                    status.state = "exceeded_fallback".to_string();
-                    status.fallback_model = Some(cfg.model().to_string());
-                    emit_budget_status(&app, &status);
-                    None
-                }
-                TranslationBudgetAction::Block { used, limit } => Some((used, limit)),
-            }
+            apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
         };
         if let Some((used, limit)) = exceeded {
             emit_budget_status(&app, &blocked_budget_status(used, limit));
@@ -6183,6 +6174,10 @@ pub async fn topic_toggle_tag_rule(
     let (before, before_centroid) = state
         .db
         .read(move |conn| {
+            // One snapshot for both reads: the write half compares against
+            // `before_centroid` to detect a concurrent centroid refresh.
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
             let before = db::get_topic(conn, topic_id)?
                 .ok_or_else(|| AppError::code("topicNotFound"))?;
             Ok::<_, AppError>((before, db::topic_centroid(conn, topic_id)?))

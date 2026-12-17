@@ -193,7 +193,49 @@ async fn raii_guards_return_connections_on_error_panic_and_cancellation() {
         .unwrap();
     assert_eq!(persisted.as_deref(), Some("ok"));
 
-    // 4. Task cancellation (abort) while a blocking read is in flight
+    // 4. Reader transactions must also be rolled back before pooling the
+    // connection, both when the closure panics and when it returns normally.
+    let panic_reader_tx_pool = pool.clone();
+    let reader_tx_panic = tokio::spawn(async move {
+        panic_reader_tx_pool
+            .read(|conn| -> i64 {
+                conn.execute_batch("BEGIN").unwrap();
+                let _: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+                    .unwrap();
+                panic!("simulated reader panic mid-transaction");
+            })
+            .await
+    })
+    .await;
+    assert!(reader_tx_panic.is_err() && reader_tx_panic.unwrap_err().is_panic());
+    assert_eq!(pool.available_readers(), pool.reader_count());
+
+    // Normal return with an uncommitted read transaction is cleaned up too.
+    pool.read(|conn| -> i64 {
+        conn.execute_batch("BEGIN").unwrap();
+        let _: i64 = conn
+            .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+            .unwrap();
+        0
+    })
+    .await;
+
+    // Commit a new setting, then read through every pooled reader. The LIFO
+    // stack hands back the same connection first; a leaked read transaction
+    // kept its old snapshot and would not see the committed value.
+    pool.write(|conn| db::set_setting(conn, "after_reader_tx", "visible"))
+        .await
+        .unwrap();
+    for _ in 0..pool.reader_count() {
+        let seen = pool
+            .read(|conn| db::get_setting(conn, "after_reader_tx"))
+            .await
+            .unwrap();
+        assert_eq!(seen.as_deref(), Some("visible"));
+    }
+
+    // 5. Task cancellation (abort) while a blocking read is in flight
     let entered = Arc::new(Notify::new());
     let done = Arc::new(Notify::new());
     let entered_clone = Arc::clone(&entered);
