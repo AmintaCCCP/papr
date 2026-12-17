@@ -2965,14 +2965,25 @@ pub fn upsert_article_embeddings_batch(
         return Ok(0);
     }
     let tx = conn.unchecked_transaction()?;
-    let matcher = crate::topics::TopicBatchMatcher::load(&tx)?;
+    let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            log::warn!("embedding batch: topic matcher load failed: {e}");
+            None
+        }
+    };
     let mut written = 0usize;
     for (id, dim, hash, blob) in items {
         // A skipped row (0 rows: article deleted or changed during inference)
         // is not an error; a real database error must be logged rather than
         // silently treated as "nothing to do" or aborting sibling rows.
-        match upsert_article_embedding_with_matcher(&tx, *id, model_id, *dim, hash, blob, &matcher)
-        {
+        let res = match matcher.as_ref() {
+            Some(m) => {
+                upsert_article_embedding_with_matcher(&tx, *id, model_id, *dim, hash, blob, m)
+            }
+            None => upsert_article_embedding(&tx, *id, model_id, *dim, hash, blob),
+        };
+        match res {
             Ok(0) => {}
             Ok(_) => written += 1,
             Err(e) => log::warn!("embedding write failed for article {id}: {e}"),
