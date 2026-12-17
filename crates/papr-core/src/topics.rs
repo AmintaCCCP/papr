@@ -780,88 +780,273 @@ struct TopicDef {
     model: Option<Arc<TopicModel>>,
 }
 
-fn load_defs(conn: &Connection) -> AppResult<Vec<TopicDef>> {
-    let active = active_embedding_model(conn);
-    let (tag_counts, tagged_articles) = db::tag_document_frequencies(conn)?;
-    let mut defs = Vec::new();
-    for topic in db::list_topics(conn)? {
-        let centroid = db::topic_centroid(conn, topic.id)?;
-        let (blob, model, dim) = match centroid {
-            Some((blob, model, dim)) => (Some(blob), model, dim),
-            None => (None, None, None),
-        };
-        // Only a centroid embedded by the engine that is active *now* may be
-        // scored; a cached vector from a disabled or replaced model would
-        // otherwise keep injecting vector hits after the switch.
-        let scoreable = model.is_some() && model.as_deref() == active.as_deref();
-        let vec = if scoreable {
-            blob.as_ref()
-                .and_then(|b| embeddings::decode_f32_le(b))
-                .filter(|v| dim.map(|d| d as usize == v.len()).unwrap_or(true))
-        } else {
-            None
-        };
-        let seeds: HashSet<String> = topic.seed_tags.into_iter().collect();
-        let muted: HashSet<String> = topic.muted_tags.into_iter().collect();
-        let broad = broad_seeds(&tag_counts, tagged_articles, &seeds);
-        let name_terms = topic_name_terms(&topic.name);
-        let (model_id, vector_model) = match active.as_deref() {
-            Some(model_id) => {
-                let key = (
-                    topic.id,
-                    model_id.to_string(),
-                    model_version(&topic.name, &seeds, &muted, topic.threshold),
-                );
-                let built = cached_model(conn, &key, |candidates| {
-                    build_topic_model(
-                        conn,
-                        model_id,
-                        &name_terms,
-                        &seeds,
-                        &broad,
-                        vec.as_deref(),
-                        candidates,
-                    )
-                });
-                (Some(model_id.to_string()), built)
-            }
-            None => (None, None),
-        };
-        defs.push(TopicDef {
-            id: topic.id,
-            broad,
-            name_terms,
-            seeds,
-            muted,
-            pinned: topic.pinned,
-            z_cut: vector_z_cut(topic.threshold),
-            centroid: vec,
-            centroid_model: model_id,
-            model: vector_model,
-        });
+/// Preloaded topic definitions, tag document frequencies, and cached vector
+/// models for matching a batch of articles without repeating per-article topic
+/// and frequency scans.
+pub struct TopicBatchMatcher {
+    defs: Vec<TopicDef>,
+    tag_counts: HashMap<String, i64>,
+    tagged_articles: i64,
+}
+
+impl TopicBatchMatcher {
+    /// Load tag document frequencies, lightweight topic configs (including
+    /// stored centroids), and cached vector models once for a batch.
+    pub fn load(conn: &Connection) -> AppResult<Self> {
+        let active = active_embedding_model(conn);
+        let (tag_counts, tagged_articles) = db::tag_document_frequencies(conn)?;
+        let mut defs = Vec::new();
+        for topic in db::list_topics_for_matching(conn)? {
+            let (blob, model, dim) = (topic.centroid_blob, topic.centroid_model, topic.centroid_dim);
+            // Only a centroid embedded by the engine that is active *now* may be
+            // scored; a cached vector from a disabled or replaced model would
+            // otherwise keep injecting vector hits after the switch.
+            let scoreable = model.is_some() && model.as_deref() == active.as_deref();
+            let vec = if scoreable {
+                blob.as_ref()
+                    .and_then(|b| embeddings::decode_f32_le(b))
+                    .filter(|v| dim.map(|d| d as usize == v.len()).unwrap_or(true))
+            } else {
+                None
+            };
+            let seeds: HashSet<String> = topic.seed_tags.into_iter().collect();
+            let muted: HashSet<String> = topic.muted_tags.into_iter().collect();
+            let broad = broad_seeds(&tag_counts, tagged_articles, &seeds);
+            let name_terms = topic_name_terms(&topic.name);
+            let (model_id, vector_model) = match active.as_deref() {
+                Some(model_id) => {
+                    let key = (
+                        topic.id,
+                        model_id.to_string(),
+                        model_version(&topic.name, &seeds, &muted, topic.threshold),
+                    );
+                    let built = cached_model(conn, &key, |candidates| {
+                        build_topic_model(
+                            conn,
+                            model_id,
+                            &name_terms,
+                            &seeds,
+                            &broad,
+                            vec.as_deref(),
+                            candidates,
+                        )
+                    });
+                    (Some(model_id.to_string()), built)
+                }
+                None => (None, None),
+            };
+            defs.push(TopicDef {
+                id: topic.id,
+                broad,
+                name_terms,
+                seeds,
+                muted,
+                pinned: topic.pinned,
+                z_cut: vector_z_cut(topic.threshold),
+                centroid: vec,
+                centroid_model: model_id,
+                model: vector_model,
+            });
+        }
+        Ok(Self {
+            defs,
+            tag_counts,
+            tagged_articles,
+        })
     }
-    Ok(defs)
+
+    /// Update in-memory tag document frequencies after an article's rows in
+    /// `article_ai_tags` are replaced, keeping `broad_seeds` identical to
+    /// per-article database scans.
+    pub fn replace_article_tags(
+        &mut self,
+        old_tags: &HashSet<String>,
+        new_tags: &HashSet<String>,
+    ) {
+        if old_tags == new_tags {
+            return;
+        }
+        let had_tags = !old_tags.is_empty();
+        let has_tags = !new_tags.is_empty();
+        if had_tags && !has_tags {
+            self.tagged_articles = (self.tagged_articles - 1).max(0);
+        } else if !had_tags && has_tags {
+            self.tagged_articles += 1;
+        }
+        for tag in old_tags {
+            if let Some(count) = self.tag_counts.get_mut(tag) {
+                *count -= 1;
+                if *count <= 0 {
+                    self.tag_counts.remove(tag);
+                }
+            }
+        }
+        for tag in new_tags {
+            *self.tag_counts.entry(tag.clone()).or_insert(0) += 1;
+        }
+        for def in &mut self.defs {
+            def.broad = broad_seeds(&self.tag_counts, self.tagged_articles, &def.seeds);
+        }
+    }
+
+    /// Re-score one article against every preloaded topic and update the cache.
+    pub fn match_article(&self, conn: &Connection, article_id: i64) -> AppResult<usize> {
+        let Some((kind, title)) = article_row(conn, article_id)? else {
+            return Ok(0);
+        };
+        if kind != "standard" {
+            return Ok(0);
+        }
+        let in_window = article_in_window(conn, article_id, REMATCH_WINDOW_DAYS)?;
+        if !in_window {
+            db::delete_article_topic_matches(conn, article_id)?;
+            return Ok(0);
+        }
+        let tags = article_tags(conn, article_id)?;
+        self.match_with_tags(conn, article_id, &title, &tags)
+    }
+
+    fn match_with_tags(
+        &self,
+        conn: &Connection,
+        article_id: i64,
+        title: &str,
+        tags: &HashSet<String>,
+    ) -> AppResult<usize> {
+        let mut vectors = ArticleVectors::new(conn);
+        let title_lower = title.to_lowercase();
+        // Score every topic before writing any of them: a lookup error half-way
+        // must leave the article's existing memberships untouched instead of
+        // demoting it from the topics that were already rewritten.
+        let mut decisions: Vec<(i64, Option<TopicScore>)> = Vec::with_capacity(self.defs.len());
+        for def in &self.defs {
+            let vector = match (&def.model, def.centroid_model.as_deref()) {
+                (Some(m), Some(model_id)) => vectors
+                    .get(article_id, Some(model_id))?
+                    .and_then(|(v, _, _)| m.admits(v, def.z_cut)),
+                _ => None,
+            };
+            decisions.push((
+                def.id,
+                score_article_for_topic(
+                    tags,
+                    &title_lower,
+                    vector,
+                    &def.seeds,
+                    &def.muted,
+                    &def.broad,
+                    &def.name_terms,
+                ),
+            ));
+        }
+        db::savepoint(conn, "match_with_tags", || {
+            let mut upsert_stmt = conn.prepare_cached(
+                "INSERT OR REPLACE INTO topic_articles
+                    (topic_id, article_id, match_score, match_source, matched_tag, matched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            )?;
+            let mut delete_stmt = conn.prepare_cached(
+                "DELETE FROM topic_articles WHERE topic_id = ?1 AND article_id = ?2",
+            )?;
+            let mut hits = 0usize;
+            for (topic_id, scored) in &decisions {
+                match scored {
+                    Some((score, source, tag)) => {
+                        upsert_stmt.execute(params![
+                            *topic_id,
+                            article_id,
+                            *score,
+                            source,
+                            tag.as_deref(),
+                        ])?;
+                        hits += 1;
+                    }
+                    None => {
+                        delete_stmt.execute(params![*topic_id, article_id])?;
+                    }
+                }
+            }
+            Ok(hits)
+        })
+    }
+
+    /// The `+1.0` triage bonus for an article, judged against the preloaded
+    /// pinned topics and the tags the caller is about to write.
+    pub fn pinned_topic_bonus_for_tags(
+        &self,
+        conn: &Connection,
+        article_id: i64,
+        tags: &HashSet<String>,
+    ) -> f64 {
+        let Some((kind, title)) = article_row(conn, article_id).ok().flatten() else {
+            return 0.0;
+        };
+        if kind != "standard" {
+            return 0.0;
+        }
+        if !article_in_window(conn, article_id, REMATCH_WINDOW_DAYS).unwrap_or(false) {
+            return 0.0;
+        }
+        self.pinned_topic_bonus_for_row(conn, article_id, &title, tags)
+    }
+
+    fn pinned_topic_bonus_for_row(
+        &self,
+        conn: &Connection,
+        article_id: i64,
+        title: &str,
+        tags: &HashSet<String>,
+    ) -> f64 {
+        let mut vectors = ArticleVectors::new(conn);
+        let title_lower = title.to_lowercase();
+        for def in self.defs.iter().filter(|d| d.pinned) {
+            // Best effort: the bonus is a heuristic, so a failed vector read just
+            // means no bonus here; the caller's own write path reports errors.
+            let vector = match (&def.model, def.centroid_model.as_deref()) {
+                (Some(m), Some(model_id)) => vectors
+                    .get(article_id, Some(model_id))
+                    .ok()
+                    .flatten()
+                    .and_then(|(v, _, _)| m.admits(v, def.z_cut)),
+                _ => None,
+            };
+            if score_article_for_topic(
+                tags,
+                &title_lower,
+                vector,
+                &def.seeds,
+                &def.muted,
+                &def.broad,
+                &def.name_terms,
+            )
+            .is_some()
+            {
+                return 1.0;
+            }
+        }
+        0.0
+    }
 }
 
 /// The one age gate both the incremental matcher and the triage `+1.0` bonus
 /// share. An article outside `window_days` must never gain (or keep) a topic
 /// membership: the next full rematch would drop it again, flipping the score.
 fn article_in_window(conn: &Connection, article_id: i64, window_days: i64) -> AppResult<bool> {
-    Ok(conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT datetime(COALESCE(published_at, fetched_at)) >= datetime('now', ?1)
          FROM articles WHERE id = ?2",
-        params![format!("-{window_days} days"), article_id],
-        |r| r.get(0),
-    )?)
+    )?;
+    Ok(stmt.query_row(params![format!("-{window_days} days"), article_id], |r| {
+        r.get(0)
+    })?)
 }
 
 fn article_row(conn: &Connection, article_id: i64) -> AppResult<Option<(String, String)>> {
-    Ok(conn
-        .query_row(
-            "SELECT article_kind, title FROM articles WHERE id = ?1",
-            params![article_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
+    let mut stmt = conn.prepare_cached("SELECT article_kind, title FROM articles WHERE id = ?1")?;
+    Ok(stmt
+        .query_row(params![article_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
         .optional()?)
 }
 
@@ -933,68 +1118,12 @@ pub fn match_single_article_all_topics(conn: &Connection, article_id: i64) -> Ap
     // full rematch, so it must not be written (and an existing row is dropped).
     let in_window = article_in_window(conn, article_id, REMATCH_WINDOW_DAYS)?;
     if !in_window {
-        for topic in db::list_topics(conn)? {
-            db::delete_topic_match(conn, topic.id, article_id)?;
-        }
+        db::delete_article_topic_matches(conn, article_id)?;
         return Ok(0);
     }
     let tags = article_tags(conn, article_id)?;
-    match_with_tags(conn, article_id, &title, &tags)
-}
-
-fn match_with_tags(
-    conn: &Connection,
-    article_id: i64,
-    title: &str,
-    tags: &HashSet<String>,
-) -> AppResult<usize> {
-    let defs = load_defs(conn)?;
-    let mut vectors = ArticleVectors::new(conn);
-    let title_lower = title.to_lowercase();
-    // Score every topic before writing any of them: a lookup error half-way
-    // must leave the article's existing memberships untouched instead of
-    // demoting it from the topics that were already rewritten.
-    let mut decisions: Vec<(i64, Option<TopicScore>)> = Vec::with_capacity(defs.len());
-    for def in &defs {
-        let vector = match (&def.model, def.centroid_model.as_deref()) {
-            (Some(m), Some(model_id)) => vectors
-                .get(article_id, Some(model_id))?
-                .and_then(|(v, _, _)| m.admits(v, def.z_cut)),
-            _ => None,
-        };
-        decisions.push((
-            def.id,
-            score_article_for_topic(
-                tags,
-                &title_lower,
-                vector,
-                &def.seeds,
-                &def.muted,
-                &def.broad,
-                &def.name_terms,
-            ),
-        ));
-    }
-    db::savepoint(conn, "match_with_tags", || {
-        let mut hits = 0usize;
-        for (topic_id, scored) in &decisions {
-            match scored {
-                Some((score, source, tag)) => {
-                    db::upsert_topic_match(
-                        conn,
-                        *topic_id,
-                        article_id,
-                        *score,
-                        source,
-                        tag.as_deref(),
-                    )?;
-                    hits += 1;
-                }
-                None => db::delete_topic_match(conn, *topic_id, article_id)?,
-            }
-        }
-        Ok(hits)
-    })
+    let matcher = TopicBatchMatcher::load(conn)?;
+    matcher.match_with_tags(conn, article_id, &title, &tags)
 }
 
 /// The `+1.0` triage bonus for an article, judged against the tags the caller
@@ -1015,36 +1144,10 @@ pub fn pinned_topic_bonus_for_tags(
     if !article_in_window(conn, article_id, REMATCH_WINDOW_DAYS).unwrap_or(false) {
         return 0.0;
     }
-    let Ok(defs) = load_defs(conn) else {
+    let Ok(matcher) = TopicBatchMatcher::load(conn) else {
         return 0.0;
     };
-    let mut vectors = ArticleVectors::new(conn);
-    for def in defs.iter().filter(|d| d.pinned) {
-        // Best effort: the bonus is a heuristic, so a failed vector read just
-        // means no bonus here; the caller's own write path reports errors.
-        let vector = match (&def.model, def.centroid_model.as_deref()) {
-            (Some(m), Some(model_id)) => vectors
-                .get(article_id, Some(model_id))
-                .ok()
-                .flatten()
-                .and_then(|(v, _, _)| m.admits(v, def.z_cut)),
-            _ => None,
-        };
-        if score_article_for_topic(
-            tags,
-            &title.to_lowercase(),
-            vector,
-            &def.seeds,
-            &def.muted,
-            &def.broad,
-            &def.name_terms,
-        )
-        .is_some()
-        {
-            return 1.0;
-        }
-    }
-    0.0
+    matcher.pinned_topic_bonus_for_row(conn, article_id, &title, tags)
 }
 
 /// Zero-write preview of a topic definition: how many recent articles it would

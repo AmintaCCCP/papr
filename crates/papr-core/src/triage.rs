@@ -343,79 +343,92 @@ pub fn apply_triage_results(
     high_th: f64,
     low_th: f64,
 ) -> AppResult<TriageBatchStats> {
-    let signals = db::interest_signal_map(conn)?;
+    if expected.is_empty() {
+        return Ok(TriageBatchStats::default());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let signals = db::interest_signal_map(&tx)?;
+    let mut matcher = crate::topics::TopicBatchMatcher::load(&tx)?;
     let mut stats = TriageBatchStats::default();
     for article in expected {
-        // The article may have been deleted (or its rowid reused) while the
-        // model request was in flight. Check this before any write, including
-        // the `failed` marker: a dangling FK insert would abort the batch, and
-        // a reused rowid would label the new article failed.
-        let still_same: Option<i64> = conn
-            .query_row(
-                "SELECT title = ?2 FROM articles WHERE id = ?1",
-                rusqlite::params![article.id, article.title],
-                |r| r.get(0),
-            )
-            .ok();
-        if still_same != Some(1) {
+        let step = (|| -> AppResult<()> {
+            // The article may have been deleted (or its rowid reused) while the
+            // model request was in flight. Check this before any write, including
+            // the `failed` marker: a dangling FK insert would abort the batch, and
+            // a reused rowid would label the new article failed.
+            let still_same: Option<i64> = tx
+                .query_row(
+                    "SELECT title = ?2 FROM articles WHERE id = ?1",
+                    rusqlite::params![article.id, article.title],
+                    |r| r.get(0),
+                )
+                .ok();
+            if still_same != Some(1) {
+                stats.failed += 1;
+                return Ok(());
+            }
+            let Some(item) = parsed.get(&article.id) else {
+                db::mark_article_triage_failed(&tx, article.id, "triageParseFailed")?;
+                stats.failed += 1;
+                return Ok(());
+            };
+            // The input row carries no feed id, so resolve it from the article.
+            let feed_bonus = db::feed_star_bonus_for_article(&tx, article.id).unwrap_or(0.0);
+            // Topic bonus must use the tags we are about to write, not the stale
+            // rows: otherwise a freshly extracted seed tag only earns its +1.0 on
+            // the next recompute. Normalize the same way `article_ai_tags` does.
+            let topic_tag_norms: HashSet<String> = item
+                .tags
+                .iter()
+                .filter_map(|t| normalize_tag(t).map(|(n, _)| n))
+                .collect();
+            let topic_bonus = matcher.pinned_topic_bonus_for_tags(&tx, article.id, &topic_tag_norms);
+            let (interest_delta, final_score) =
+                compute_final_score(item.base_score, &item.tags, &signals, feed_bonus, topic_bonus);
+            // A user rescue is sticky: never let a retry relabel it `low`.
+            let rescued = db::article_triage_meta(&tx, article.id)?
+                .map(|m| m.user_rescued)
+                .unwrap_or(false);
+            let status = resolve_triage_status(final_score, rescued, high_th, low_th);
+            let mut seen: HashSet<String> = HashSet::new();
+            let tags: Vec<(String, String)> = item
+                .tags
+                .iter()
+                .filter_map(|t| normalize_tag(t))
+                .filter(|(norm, _)| seen.insert(norm.clone()))
+                .collect();
+            db::upsert_article_triage_with_matcher(
+                &tx,
+                article.id,
+                &db::NewArticleTriage {
+                    status,
+                    base_score: Some(item.base_score),
+                    interest_delta,
+                    final_score: Some(final_score),
+                    ai_tags: item.tags.clone(),
+                    reason: &item.reason,
+                    model_used,
+                },
+                &tags,
+                &mut matcher,
+            )?;
+            stats.done += 1;
+            match status {
+                "high" => stats.high += 1,
+                "low" => stats.low += 1,
+                _ => {}
+            }
+            Ok(())
+        })();
+        if let Err(e) = step {
+            // A single bad article must not discard the whole batch's results.
+            // The inner savepoint already rolled back its writes and matcher
+            // tag-frequency updates; valid siblings still commit below.
+            log::warn!("triage write failed for article {}: {e}", article.id);
             stats.failed += 1;
-            continue;
-        }
-        let Some(item) = parsed.get(&article.id) else {
-            db::mark_article_triage_failed(conn, article.id, "triageParseFailed")?;
-            stats.failed += 1;
-            continue;
-        };
-        // The input row carries no feed id, so resolve it from the article.
-        let feed_bonus = db::feed_star_bonus_for_article(conn, article.id).unwrap_or(0.0);
-        // Topic bonus must use the tags we are about to write, not the stale
-        // rows: otherwise a freshly extracted seed tag only earns its +1.0 on
-        // the next recompute. Normalize the same way `article_ai_tags` does.
-        let topic_tag_norms: HashSet<String> = item
-            .tags
-            .iter()
-            .filter_map(|t| normalize_tag(t).map(|(n, _)| n))
-            .collect();
-        let topic_bonus = crate::topics::pinned_topic_bonus_for_tags(
-            conn,
-            article.id,
-            &topic_tag_norms,
-        );
-        let (interest_delta, final_score) =
-            compute_final_score(item.base_score, &item.tags, &signals, feed_bonus, topic_bonus);
-        // A user rescue is sticky: never let a retry relabel it `low`.
-        let rescued = db::article_triage_meta(conn, article.id)?
-            .map(|m| m.user_rescued)
-            .unwrap_or(false);
-        let status = resolve_triage_status(final_score, rescued, high_th, low_th);
-        let mut seen: HashSet<String> = HashSet::new();
-        let tags: Vec<(String, String)> = item
-            .tags
-            .iter()
-            .filter_map(|t| normalize_tag(t))
-            .filter(|(norm, _)| seen.insert(norm.clone()))
-            .collect();
-        db::upsert_article_triage(
-            conn,
-            article.id,
-            &db::NewArticleTriage {
-                status,
-                base_score: Some(item.base_score),
-                interest_delta,
-                final_score: Some(final_score),
-                ai_tags: item.tags.clone(),
-                reason: &item.reason,
-                model_used,
-            },
-            &tags,
-        )?;
-        stats.done += 1;
-        match status {
-            "high" => stats.high += 1,
-            "low" => stats.low += 1,
-            _ => {}
         }
     }
+    tx.commit()?;
     Ok(stats)
 }
 

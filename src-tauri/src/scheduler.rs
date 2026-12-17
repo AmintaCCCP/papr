@@ -317,25 +317,28 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
             return 0;
         }
     };
-    let mut written = 0usize;
-    {
-        let conn = state.db.lock().await;
-        for ((id, title, feed_title, body), vector) in batch.iter().zip(vectors) {
-            if vector.is_empty() {
-                continue;
-            }
+    let prepared: Vec<(i64, usize, String, Vec<u8>)> = batch
+        .iter()
+        .zip(vectors)
+        .filter(|(_, vector)| !vector.is_empty())
+        .map(|((id, title, feed_title, body), vector)| {
             let hash = embeddings::content_hash_for_embedding(title, feed_title, body);
             let blob = embeddings::encode_f32_le(&vector);
-            // A skipped row (0 rows: article deleted or changed during
-            // inference) is not an error; a real database error must be logged
-            // rather than silently treated as "nothing to do".
-            match db::upsert_article_embedding(&conn, *id, &model_id, vector.len(), &hash, &blob) {
-                Ok(0) => {}
-                Ok(_) => written += 1,
-                Err(e) => log::warn!("embedding write failed for article {id}: {e}"),
+            (*id, vector.len(), hash, blob)
+        })
+        .collect();
+    let written = if prepared.is_empty() {
+        0
+    } else {
+        let conn = state.db.lock().await;
+        match db::upsert_article_embeddings_batch(&conn, &model_id, &prepared) {
+            Ok(n) => n,
+            Err(e) => {
+                log::warn!("embedding batch commit failed: {e}");
+                0
             }
         }
-    }
+    };
     if written > 0 {
         let (indexed, total) = {
             let conn = state.read().await;
