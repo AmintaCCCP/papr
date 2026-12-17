@@ -362,13 +362,12 @@ export default function AIChatPanel({
       });
 
     const flushDelta = () => {
+      // A stale run must not touch the shared frame id or buffer: they belong
+      // to the current run now. cancelPendingDelta() already cleared this run.
+      if (runRef.current !== runId) return;
       if (rafIdRef.current !== null) {
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
-      }
-      if (runRef.current !== runId) {
-        pendingDeltaRef.current = "";
-        return;
       }
       const chunk = pendingDeltaRef.current;
       if (!chunk) return;
@@ -379,11 +378,8 @@ export default function AIChatPanel({
     const scheduleDeltaFlush = () => {
       if (rafIdRef.current !== null) return;
       rafIdRef.current = window.requestAnimationFrame(() => {
+        if (runRef.current !== runId) return;
         rafIdRef.current = null;
-        if (runRef.current !== runId) {
-          pendingDeltaRef.current = "";
-          return;
-        }
         const chunk = pendingDeltaRef.current;
         if (!chunk) return;
         pendingDeltaRef.current = "";

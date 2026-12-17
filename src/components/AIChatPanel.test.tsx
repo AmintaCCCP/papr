@@ -682,4 +682,97 @@ describe("AIChatPanel (Global)", () => {
       cafSpy.mockRestore();
     }
   });
+
+  it("keeps the new run's frame and buffered deltas when a stale frame callback fires", async () => {
+    const frameCallbacks = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextFrameId++;
+        frameCallbacks.set(id, cb);
+        return id;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        frameCallbacks.delete(id);
+      });
+
+    try {
+      let emitA!: (e: { type: string; data?: unknown }) => void;
+      h.aiGlobalChat.mockImplementationOnce(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          emitA = onToken;
+          return new Promise<void>(() => {});
+        },
+      );
+
+      const { container } = renderPanel();
+      await waitFor(() => expect(h.getArticle).toHaveBeenCalledWith(7));
+      await ask("Old run", container);
+      await waitFor(() => expect(emitA).toBeDefined());
+
+      await act(async () => {
+        emitA({ type: "delta", data: "stale text" });
+      });
+      expect(frameCallbacks.size).toBe(1);
+      const staleCb = Array.from(frameCallbacks.values())[0];
+
+      // New chat cancels the old frame and clears the old buffer.
+      const newChatBtn = container.querySelector(
+        `button[aria-label="${i18n.t("ai.newChat")}"]`,
+      ) as HTMLButtonElement;
+      await act(async () => {
+        fireEvent.click(newChatBtn);
+      });
+      expect(frameCallbacks.size).toBe(0);
+
+      let emitB!: (e: { type: string; data?: unknown }) => void;
+      h.aiGlobalChat.mockImplementationOnce(
+        (
+          _runId: string,
+          _sid: string | null,
+          _ctx: unknown,
+          _history: unknown,
+          _q: string,
+          onToken: (e: { type: string; data?: unknown }) => void,
+        ) => {
+          emitB = onToken;
+          return new Promise<void>(() => {});
+        },
+      );
+      await ask("New run", container);
+      await waitFor(() => expect(emitB).toBeDefined());
+
+      await act(async () => {
+        emitB({ type: "delta", data: "fresh" });
+      });
+      expect(frameCallbacks.size).toBe(1);
+      const freshCb = Array.from(frameCallbacks.values())[0];
+
+      // A late old callback must not cancel the new run's frame or drop its buffer.
+      await act(async () => {
+        staleCb(performance.now());
+        emitB({ type: "delta", data: " text" });
+      });
+      expect(frameCallbacks.size).toBe(1);
+
+      await act(async () => {
+        freshCb(performance.now());
+      });
+      expect(container.textContent).toContain("fresh text");
+      expect(container.textContent).not.toContain("stale text");
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
 });

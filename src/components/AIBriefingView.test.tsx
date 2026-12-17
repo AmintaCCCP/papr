@@ -332,4 +332,82 @@ describe("AIBriefingView", () => {
     expect(openSpy).toHaveBeenCalledWith(99);
     openSpy.mockRestore();
   });
+
+  it("keeps the new run's frame and buffered deltas when a stale frame callback fires", async () => {
+    const frameCallbacks = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = nextFrameId++;
+        frameCallbacks.set(id, cb);
+        return id;
+      });
+    const cafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        frameCallbacks.delete(id);
+      });
+
+    try {
+      let emitA!: (e: { type: string; data?: string }) => void;
+      let resolveA!: (v: AiBriefing | null) => void;
+      h.aiGenerateBriefing.mockImplementationOnce((_args, onToken) => {
+        emitA = onToken;
+        return new Promise<AiBriefing | null>((res) => {
+          resolveA = res;
+        });
+      });
+
+      const { container } = renderBriefingView();
+      const genBtn = () =>
+        container.querySelector(
+          ".briefing-controls .s-btn.primary",
+        ) as HTMLButtonElement;
+      fireEvent.click(genBtn());
+      await waitFor(() => expect(emitA).toBeDefined());
+
+      await act(async () => {
+        emitA({ type: "delta", data: "stale text" });
+      });
+      expect(frameCallbacks.size).toBe(1);
+      const staleCb = Array.from(frameCallbacks.values())[0];
+
+      await act(async () => {
+        resolveA(null);
+      });
+      await waitFor(() => expect(genBtn()).not.toBeNull());
+      expect(frameCallbacks.size).toBe(0);
+
+      let emitB!: (e: { type: string; data?: string }) => void;
+      h.aiGenerateBriefing.mockImplementationOnce((_args, onToken) => {
+        emitB = onToken;
+        return new Promise<AiBriefing | null>(() => {});
+      });
+      fireEvent.click(genBtn());
+      await waitFor(() => expect(emitB).toBeDefined());
+
+      await act(async () => {
+        emitB({ type: "delta", data: "fresh" });
+      });
+      expect(frameCallbacks.size).toBe(1);
+      const freshCb = Array.from(frameCallbacks.values())[0];
+
+      // A late old callback must not cancel the new run's frame or drop its buffer.
+      await act(async () => {
+        staleCb(performance.now());
+        emitB({ type: "delta", data: " text" });
+      });
+      expect(frameCallbacks.size).toBe(1);
+
+      await act(async () => {
+        freshCb(performance.now());
+      });
+      expect(container.textContent).toContain("fresh text");
+      expect(container.textContent).not.toContain("stale text");
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
 });
