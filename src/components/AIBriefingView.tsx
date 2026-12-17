@@ -46,6 +46,16 @@ export default function AIBriefingView() {
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState("");
   const runIdRef = useRef<string | null>(null);
+  const pendingDeltaRef = useRef("");
+  const rafIdRef = useRef<number | null>(null);
+
+  const cancelPendingDelta = () => {
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    pendingDeltaRef.current = "";
+  };
 
   const list = briefings.data ?? [];
   const activeBriefing: AiBriefing | null = useMemo(() => {
@@ -55,8 +65,10 @@ export default function AIBriefingView() {
     return list[0] ?? null;
   }, [list, selectedId]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: unmount-only cleanup
   useEffect(() => {
     return () => {
+      cancelPendingDelta();
       if (runIdRef.current) {
         api.aiChatAbort(runIdRef.current).catch(() => {});
         runIdRef.current = null;
@@ -122,12 +134,40 @@ export default function AIBriefingView() {
 
   const generate = async () => {
     if (streaming) return;
+    cancelPendingDelta();
     const scope = resolveScope();
     const runId = `briefing-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     runIdRef.current = runId;
     setStreaming(true);
     setStreamText("");
     let sawError = false;
+
+    const flushDelta = () => {
+      // A stale run must not touch the shared frame id or buffer: they belong
+      // to the current run now. cancelPendingDelta() already cleared this run.
+      if (runIdRef.current !== runId) return;
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+      const chunk = pendingDeltaRef.current;
+      if (!chunk) return;
+      pendingDeltaRef.current = "";
+      setStreamText((prev) => prev + chunk);
+    };
+
+    const scheduleDeltaFlush = () => {
+      if (rafIdRef.current !== null) return;
+      rafIdRef.current = window.requestAnimationFrame(() => {
+        if (runIdRef.current !== runId) return;
+        rafIdRef.current = null;
+        const chunk = pendingDeltaRef.current;
+        if (!chunk) return;
+        pendingDeltaRef.current = "";
+        setStreamText((prev) => prev + chunk);
+      });
+    };
+
     try {
       const saved = await api.aiGenerateBriefing(
         {
@@ -142,8 +182,13 @@ export default function AIBriefingView() {
         (ev) => {
           if (runIdRef.current !== runId) return;
           if (ev.type === "delta") {
-            setStreamText((prev) => prev + ev.data);
+            if (!ev.data) return;
+            pendingDeltaRef.current += ev.data;
+            scheduleDeltaFlush();
+          } else if (ev.type === "done") {
+            flushDelta();
           } else if (ev.type === "error") {
+            flushDelta();
             sawError = true;
             toast.error(ev.data);
           }
@@ -151,14 +196,22 @@ export default function AIBriefingView() {
         // A "Allow Once" from the budget banner bypasses the cap for this run.
         useUi.getState().takeBudgetBypass(),
       );
+      if (runIdRef.current !== runId) return;
+      flushDelta();
       if (saved) {
         await qc.invalidateQueries({ queryKey: ["ai-briefings"] });
-        setSelectedId(saved.id);
+        if (runIdRef.current === runId) {
+          setSelectedId(saved.id);
+        }
       }
     } catch (e) {
-      if (!sawError) reportError(e);
+      if (runIdRef.current === runId) {
+        flushDelta();
+        if (!sawError) reportError(e);
+      }
     } finally {
       if (runIdRef.current === runId) {
+        flushDelta();
         runIdRef.current = null;
         setStreaming(false);
       }
