@@ -205,7 +205,24 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
         return 0.0;
     }
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    let mut acc = [0.0f32; 8];
+    let mut chunks_a = a.chunks_exact(8);
+    let mut chunks_b = b.chunks_exact(8);
+    for (ca, cb) in chunks_a.by_ref().zip(chunks_b.by_ref()) {
+        acc[0] += ca[0] * cb[0];
+        acc[1] += ca[1] * cb[1];
+        acc[2] += ca[2] * cb[2];
+        acc[3] += ca[3] * cb[3];
+        acc[4] += ca[4] * cb[4];
+        acc[5] += ca[5] * cb[5];
+        acc[6] += ca[6] * cb[6];
+        acc[7] += ca[7] * cb[7];
+    }
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
+    for (x, y) in chunks_a.remainder().iter().zip(chunks_b.remainder()) {
+        sum += x * y;
+    }
+    sum
 }
 
 pub fn encode_f32_le(vec: &[f32]) -> Vec<u8> {
@@ -962,6 +979,20 @@ mod tests {
         assert!(decode_f32_le(&[1, 2, 3]).is_none());
         // Different dimensions never produce a bogus dot product.
         assert_eq!(dot_product(&[1.0, 0.0], &[1.0]), 0.0);
+    }
+
+    #[test]
+    fn dot_product_unrolled_matches_scalar_reference() {
+        for len in [0usize, 1, 7, 8, 9, 15, 16, 17, BUILTIN_E5_DIM] {
+            let a: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.13).sin()).collect();
+            let b: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.29).cos()).collect();
+            let expected: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let actual = dot_product(&a, &b);
+            assert!(
+                (actual - expected).abs() < 1e-4,
+                "len={len}: actual={actual} expected={expected}"
+            );
+        }
     }
 
     #[test]
