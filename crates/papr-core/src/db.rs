@@ -3169,17 +3169,18 @@ pub fn upsert_article_embedding_with_matcher(
 }
 
 /// Persist a batch of freshly computed article embeddings in one outer
-/// transaction with a preloaded [`crate::topics::TopicBatchMatcher`].
+/// transaction with a preloaded [`crate::topics::TopicBatchMatcher`], returning
+/// the exact article IDs that were written (skipping deleted or modified rows).
 ///
 /// Each article runs inside its own nested `embedding_and_score` savepoint so a
 /// single failing article never rolls back valid sibling rows in the batch.
-pub fn upsert_article_embeddings_batch(
+pub fn upsert_article_embeddings_batch_ids(
     conn: &Connection,
     model_id: &str,
     items: &[(i64, usize, String, Vec<u8>)],
-) -> AppResult<usize> {
+) -> AppResult<Vec<i64>> {
     if items.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let tx = conn.unchecked_transaction()?;
     let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
@@ -3189,7 +3190,7 @@ pub fn upsert_article_embeddings_batch(
             None
         }
     };
-    let mut written = 0usize;
+    let mut written = Vec::with_capacity(items.len());
     for (id, dim, hash, blob) in items {
         // A skipped row (0 rows: article deleted or changed during inference)
         // is not an error; a real database error must be logged rather than
@@ -3202,12 +3203,25 @@ pub fn upsert_article_embeddings_batch(
         };
         match res {
             Ok(0) => {}
-            Ok(_) => written += 1,
+            Ok(_) => written.push(*id),
             Err(e) => log::warn!("embedding write failed for article {id}: {e}"),
         }
     }
     tx.commit()?;
     Ok(written)
+}
+
+/// Persist a batch of freshly computed article embeddings in one outer
+/// transaction with a preloaded [`crate::topics::TopicBatchMatcher`].
+///
+/// Each article runs inside its own nested `embedding_and_score` savepoint so a
+/// single failing article never rolls back valid sibling rows in the batch.
+pub fn upsert_article_embeddings_batch(
+    conn: &Connection,
+    model_id: &str,
+    items: &[(i64, usize, String, Vec<u8>)],
+) -> AppResult<usize> {
+    Ok(upsert_article_embeddings_batch_ids(conn, model_id, items)?.len())
 }
 
 fn upsert_article_embedding_inner(
@@ -3252,6 +3266,44 @@ fn upsert_article_embedding_inner(
         }
         Ok(n)
     })
+}
+
+/// Current SQLite `PRAGMA data_version` for this connection.
+///
+/// Increments whenever another connection (including an external process such
+/// as `papr-cli`) commits a change to the database file, allowing in-memory
+/// caches to detect external mutations cheaply.
+pub fn data_version(conn: &Connection) -> AppResult<i64> {
+    Ok(conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+}
+
+/// Stream all stored vectors for `model_id` directly into one contiguous
+/// [`crate::embeddings::FlatVectorIndex`] buffer without allocating a per-row
+/// `Vec<f32>` or `Vec<u8>`.
+///
+/// Rows whose byte length is not a multiple of 4, does not match `dim * 4`, or
+/// disagrees with the index dimension are skipped.
+pub fn load_flat_embeddings_for_model(
+    conn: &Connection,
+    model_id: &str,
+) -> AppResult<crate::embeddings::FlatVectorIndex> {
+    let mut stmt = conn.prepare(
+        "SELECT article_id, dim, vector FROM article_embeddings WHERE model_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![model_id])?;
+    let mut index = crate::embeddings::FlatVectorIndex::new(model_id, 0);
+    while let Some(row) = rows.next()? {
+        let article_id: i64 = row.get(0)?;
+        let raw_dim: i64 = row.get(1)?;
+        let Ok(row_dim) = usize::try_from(raw_dim) else {
+            continue;
+        };
+        let Ok(blob) = row.get_ref(2)?.as_blob() else {
+            continue;
+        };
+        index.push_raw_blob(article_id, row_dim, blob);
+    }
+    Ok(index)
 }
 
 /// All stored vectors for one model, decoded and ready for cosine scoring.

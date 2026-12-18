@@ -3,12 +3,14 @@
 //! recommendations. Pure `rusqlite` + Rust — no native SQLite extension.
 
 use crate::db;
-use crate::embeddings::{dot_product, Embedder};
+use crate::embeddings::{dot_product, Embedder, FlatVectorIndex};
 use crate::error::AppResult;
 use crate::models::ArticleSummary;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 /// Related articles below this cosine similarity are not close enough to show.
 pub const RELATED_MIN_SIMILARITY: f32 = 0.62;
@@ -224,22 +226,96 @@ fn porter_query(input: &str) -> String {
     }
 }
 
-/// Score every cached vector against `query_vec` and sort by similarity.
-/// Dimension-mismatched rows are skipped, not scored as zero — switching
-/// engines must never pollute the ranking with incompatible vectors.
-fn scored_candidates(
+thread_local! {
+    static LAST_SORTED_CANDIDATES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Diagnostic hook for tests to assert that bounded top-K selection did not
+/// fall back to sorting more than `K_cap` candidates on clean data.
+#[doc(hidden)]
+pub fn last_sorted_candidates() -> usize {
+    LAST_SORTED_CANDIDATES.with(Cell::get)
+}
+
+/// Candidate ordered so `BinaryHeap` (a max-heap) keeps the **worst** element
+/// at the root for `O(log K)` eviction, while ascending `sort_unstable()`
+/// produces the exact best-first order:
+/// `b.similarity.total_cmp(&a.similarity).then_with(|| a.id.cmp(&b.id))`.
+#[derive(Debug, Clone, Copy)]
+struct HeapCandidate {
+    id: i64,
+    similarity: f32,
+}
+
+impl PartialEq for HeapCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.similarity.total_cmp(&other.similarity).is_eq()
+    }
+}
+
+impl Eq for HeapCandidate {}
+
+impl Ord for HeapCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .similarity
+            .total_cmp(&self.similarity)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+}
+
+impl PartialOrd for HeapCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Maintain a bounded top-K heap over an iterator of `(id, vec)` pairs,
+/// skipping dimension mismatches and candidates below `min_similarity`.
+///
+/// When `after` is `Some(cursor)`, only candidates strictly worse than `cursor`
+/// are considered, allowing callers to widen past an exhausted initial `k_cap`
+/// batch without re-evaluating earlier candidates.
+///
+/// Returns `(sorted_best_first, total_qualifying_seen_in_pass)`.
+fn top_k_from_iter<'a>(
     query_vec: &[f32],
-    all_vecs: &[(i64, Vec<f32>)],
+    iter: impl Iterator<Item = (i64, &'a [f32])>,
     min_similarity: f32,
-) -> Vec<(i64, f32)> {
-    let mut scored: Vec<(i64, f32)> = all_vecs
-        .iter()
-        .filter(|(_, vec)| vec.len() == query_vec.len())
-        .map(|(id, vec)| (*id, dot_product(query_vec, vec)))
-        .filter(|(_, similarity)| *similarity >= min_similarity)
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    scored
+    k_cap: usize,
+    after: Option<HeapCandidate>,
+) -> (Vec<HeapCandidate>, usize) {
+    if k_cap == 0 || query_vec.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut heap: BinaryHeap<HeapCandidate> = BinaryHeap::with_capacity(k_cap.min(1024));
+    let mut qualifying = 0usize;
+    for (id, vec) in iter {
+        if vec.len() != query_vec.len() {
+            continue;
+        }
+        let similarity = dot_product(query_vec, vec);
+        if similarity < min_similarity {
+            continue;
+        }
+        let candidate = HeapCandidate { id, similarity };
+        if let Some(cursor) = after {
+            if candidate <= cursor {
+                continue;
+            }
+        }
+        qualifying += 1;
+        if heap.len() < k_cap {
+            heap.push(candidate);
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if candidate < *worst {
+                *worst = candidate;
+            }
+        }
+    }
+    let mut sorted = heap.into_vec();
+    sorted.sort_unstable();
+    (sorted, qualifying)
 }
 
 fn to_ranks(scored: Vec<(i64, f32)>) -> Vec<(i64, usize, f32)> {
@@ -259,17 +335,78 @@ pub fn vector_ranks_for_query(
     limit: usize,
     min_similarity: f32,
 ) -> Vec<(i64, usize, f32)> {
-    let mut scored = scored_candidates(query_vec, all_vecs, min_similarity);
-    scored.truncate(limit);
-    to_ranks(scored)
+    let (top, _) = top_k_from_iter(
+        query_vec,
+        all_vecs.iter().map(|(id, vec)| (*id, vec.as_slice())),
+        min_similarity,
+        limit,
+        None,
+    );
+    LAST_SORTED_CANDIDATES.with(|c| c.set(top.len()));
+    to_ranks(top.into_iter().map(|c| (c.id, c.similarity)).collect())
+}
+
+/// [`vector_ranks_for_query`] over an in-memory [`FlatVectorIndex`], trusting
+/// only rows that still describe their article in `conn`.
+///
+/// Uses a bounded min-heap of size `K_cap` (`O(N log K_cap)`). If stale rows
+/// exhaust the initial heap before reaching `limit`, `K_cap` widens
+/// automatically over the remaining lower-ranked candidates so results match a
+/// full sort exactly.
+pub fn vector_ranks_from_flat_index(
+    conn: &Connection,
+    model_id: &str,
+    index: &FlatVectorIndex,
+    query_vec: &[f32],
+    limit: usize,
+    min_similarity: f32,
+) -> AppResult<Vec<(i64, usize, f32)>> {
+    LAST_SORTED_CANDIDATES.with(|c| c.set(0));
+    if limit == 0 || query_vec.is_empty() || index.dim() != query_vec.len() || index.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut kept = Vec::with_capacity(limit);
+    let mut k_cap = limit.saturating_mul(2).max(16);
+    let mut cursor: Option<HeapCandidate> = None;
+    let mut total_sorted = 0usize;
+
+    loop {
+        let (batch, qualifying) = top_k_from_iter(
+            query_vec,
+            index.iter(),
+            min_similarity,
+            k_cap,
+            cursor,
+        );
+        total_sorted += batch.len();
+        if batch.is_empty() {
+            break;
+        }
+        let last_in_batch = *batch.last().unwrap();
+        let ids: Vec<i64> = batch.iter().map(|c| c.id).collect();
+        let mut current = CurrentVectors::new(conn, model_id);
+        for (idx, candidate) in batch.into_iter().enumerate() {
+            if kept.len() == limit {
+                break;
+            }
+            if current.is_current(&ids, idx, limit.max(1))? {
+                kept.push((candidate.id, candidate.similarity));
+            }
+        }
+        if kept.len() == limit || qualifying <= k_cap {
+            break;
+        }
+        cursor = Some(last_in_batch);
+        k_cap = k_cap.saturating_mul(2);
+    }
+
+    LAST_SORTED_CANDIDATES.with(|c| c.set(total_sorted));
+    Ok(to_ranks(kept))
 }
 
 /// [`vector_ranks_for_query`] over the whole index for `model_id`, trusting
-/// only rows that still describe their article. Ranking the index is one dot
-/// product per row, while checking a row hashes its article, so candidates are
-/// checked in rank order and only as far as the result reaches: the first
-/// `limit` current candidates win, exactly as if every row had been filtered
-/// before ranking.
+/// only rows that still describe their article. Loads vectors into one
+/// contiguous [`FlatVectorIndex`] buffer and runs bounded top-K selection.
 pub fn vector_ranks_from_index(
     conn: &Connection,
     model_id: &str,
@@ -277,20 +414,8 @@ pub fn vector_ranks_from_index(
     limit: usize,
     min_similarity: f32,
 ) -> AppResult<Vec<(i64, usize, f32)>> {
-    let all_vecs = db::load_all_embeddings_for_model(conn, model_id)?;
-    let scored = scored_candidates(query_vec, &all_vecs, min_similarity);
-    let ids: Vec<i64> = scored.iter().map(|(id, _)| *id).collect();
-    let mut current = CurrentVectors::new(conn, model_id);
-    let mut kept = Vec::new();
-    for (index, (id, similarity)) in scored.into_iter().enumerate() {
-        if kept.len() == limit {
-            break;
-        }
-        if current.is_current(&ids, index, limit.max(1))? {
-            kept.push((id, similarity));
-        }
-    }
-    Ok(to_ranks(kept))
+    let index = db::load_flat_embeddings_for_model(conn, model_id)?;
+    vector_ranks_from_flat_index(conn, model_id, &index, query_vec, limit, min_similarity)
 }
 
 /// Tells which rows of a rank-ordered candidate list still hold a vector for
@@ -419,6 +544,105 @@ pub fn build_hits(
         .collect())
 }
 
+fn find_related_from_source<'a, F, I>(
+    conn: &Connection,
+    model_id: &str,
+    target_id: i64,
+    target_vec: &[f32],
+    limit: usize,
+    make_iter: F,
+) -> AppResult<Vec<RelatedArticle>>
+where
+    F: Fn() -> I,
+    I: Iterator<Item = (i64, &'a [f32])>,
+{
+    LAST_SORTED_CANDIDATES.with(|c| c.set(0));
+    if limit == 0 || target_vec.is_empty() {
+        return Ok(Vec::new());
+    }
+    let siblings = db::dedup_sibling_article_ids(conn, target_id)?;
+    let mut per_feed: HashMap<i64, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(limit);
+    let mut stmt = conn.prepare(
+        "SELECT a.feed_id, f.title, a.title, a.published_at, a.is_read, a.is_starred
+         FROM articles a JOIN feeds f ON f.id = a.feed_id
+         WHERE a.id = ?1",
+    )?;
+
+    let mut k_cap = limit.saturating_mul(4).max(32);
+    let mut cursor: Option<HeapCandidate> = None;
+    let mut total_sorted = 0usize;
+
+    loop {
+        let (batch, qualifying) = top_k_from_iter(
+            target_vec,
+            make_iter().filter(|(id, _)| *id != target_id && !siblings.contains(id)),
+            RELATED_MIN_SIMILARITY,
+            k_cap,
+            cursor,
+        );
+        total_sorted += batch.len();
+        if batch.is_empty() {
+            break;
+        }
+        let last_in_batch = *batch.last().unwrap();
+        let ids: Vec<i64> = batch.iter().map(|c| c.id).collect();
+        let mut current = CurrentVectors::new(conn, model_id);
+
+        for (index, candidate) in batch.into_iter().enumerate() {
+            if out.len() >= limit {
+                break;
+            }
+            let id = candidate.id;
+            let similarity = candidate.similarity;
+            let row = stmt
+                .query_row(params![id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ))
+                })
+                .optional()?;
+            let Some((feed_id, feed_title, title, published_at, is_read, is_starred)) = row else {
+                continue;
+            };
+            let seen = per_feed.entry(feed_id).or_insert(0);
+            if *seen >= RELATED_MAX_PER_FEED {
+                continue;
+            }
+            // Hashing is the expensive check, so it runs last: only a row that is
+            // about to be returned is checked, never the rows a feed cap skips.
+            if !current.is_current(&ids, index, limit.max(1))? {
+                continue;
+            }
+            *seen += 1;
+            out.push(RelatedArticle {
+                id,
+                feed_id,
+                feed_title,
+                title,
+                published_at,
+                is_read,
+                is_starred,
+                similarity_pct: (similarity.clamp(0.0, 1.0) * 100.0).round() as u8,
+            });
+        }
+
+        if out.len() >= limit || qualifying <= k_cap {
+            break;
+        }
+        cursor = Some(last_in_batch);
+        k_cap = k_cap.saturating_mul(2);
+    }
+
+    LAST_SORTED_CANDIDATES.with(|c| c.set(total_sorted));
+    Ok(out)
+}
+
 /// Score cached vectors against one target article's vector, filtering self,
 /// dedup siblings, weak matches, stale rows and same-feed flooding. Stale
 /// rows are checked in rank order, only as far as the result reaches.
@@ -430,69 +654,69 @@ pub fn find_related_from_cache(
     all_vecs: &[(i64, Vec<f32>)],
     limit: usize,
 ) -> AppResult<Vec<RelatedArticle>> {
-    let siblings = db::dedup_sibling_article_ids(conn, target_id)?;
-    let mut candidates: Vec<(i64, f32)> = all_vecs
-        .iter()
-        .filter(|(id, _)| *id != target_id && !siblings.contains(id))
-        .filter(|(_, vec)| vec.len() == target_vec.len())
-        .map(|(id, vec)| (*id, dot_product(target_vec, vec)))
-        .filter(|(_, similarity)| *similarity >= RELATED_MIN_SIMILARITY)
-        .collect();
-    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let ids: Vec<i64> = candidates.iter().map(|(id, _)| *id).collect();
-    let mut current = CurrentVectors::new(conn, model_id);
+    find_related_from_source(conn, model_id, target_id, target_vec, limit, || {
+        all_vecs.iter().map(|(id, vec)| (*id, vec.as_slice()))
+    })
+}
 
-    let mut per_feed: HashMap<i64, usize> = HashMap::new();
-    let mut out = Vec::new();
-    let mut stmt = conn.prepare(
-        "SELECT a.feed_id, f.title, a.title, a.published_at, a.is_read, a.is_starred
-         FROM articles a JOIN feeds f ON f.id = a.feed_id
-         WHERE a.id = ?1",
-    )?;
-    for (index, (id, similarity)) in candidates.into_iter().enumerate() {
-        if out.len() >= limit {
-            break;
-        }
-        let row = stmt
-            .query_row(params![id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, bool>(4)?,
-                    r.get::<_, bool>(5)?,
-                ))
-            })
-            .optional()?;
-        let Some((feed_id, feed_title, title, published_at, is_read, is_starred)) = row else {
-            continue;
-        };
-        let seen = per_feed.entry(feed_id).or_insert(0);
-        if *seen >= RELATED_MAX_PER_FEED {
-            continue;
-        }
-        // Hashing is the expensive check, so it runs last: only a row that is
-        // about to be returned is checked, never the rows a feed cap skips.
-        if !current.is_current(&ids, index, limit.max(1))? {
-            continue;
-        }
-        *seen += 1;
-        out.push(RelatedArticle {
-            id,
-            feed_id,
-            feed_title,
-            title,
-            published_at,
-            is_read,
-            is_starred,
-            similarity_pct: (similarity.clamp(0.0, 1.0) * 100.0).round() as u8,
-        });
+/// Score a contiguous [`FlatVectorIndex`] against one target article's vector,
+/// filtering self, dedup siblings, weak matches, stale rows and same-feed
+/// flooding using a bounded top-K heap with automatic widening.
+pub fn find_related_from_flat_index(
+    conn: &Connection,
+    model_id: &str,
+    target_id: i64,
+    target_vec: &[f32],
+    index: &FlatVectorIndex,
+    limit: usize,
+) -> AppResult<Vec<RelatedArticle>> {
+    if index.dim() != target_vec.len() || index.is_empty() {
+        LAST_SORTED_CANDIDATES.with(|c| c.set(0));
+        return Ok(Vec::new());
     }
-    Ok(out)
+    find_related_from_source(conn, model_id, target_id, target_vec, limit, || index.iter())
 }
 
 use rusqlite::OptionalExtension;
+
+fn related_articles_with_index_in_tx(
+    conn: &Connection,
+    model_id: &str,
+    target_id: i64,
+    index: &FlatVectorIndex,
+    limit: usize,
+) -> AppResult<Vec<RelatedArticle>> {
+    let Some(target_vec) = index.vector_for(target_id) else {
+        LAST_SORTED_CANDIDATES.with(|c| c.set(0));
+        return Ok(Vec::new());
+    };
+    // A vector computed from an older title/body/feed is not a description of
+    // the article the reader is looking at: comparing against it would surface
+    // neighbours of the previous text. Report none until the indexer catches up.
+    if !db::fresh_embedding_ids(conn, model_id, &[target_id])?.contains(&target_id) {
+        LAST_SORTED_CANDIDATES.with(|c| c.set(0));
+        return Ok(Vec::new());
+    }
+    find_related_from_flat_index(conn, model_id, target_id, target_vec, index, limit)
+}
+
+/// Related articles for one article using a warm [`FlatVectorIndex`], avoiding
+/// full-table SQLite BLOB reads while keeping staleness validation and article
+/// hydration inside the same read transaction.
+pub fn related_articles_with_index(
+    conn: &Connection,
+    model_id: &str,
+    target_id: i64,
+    index: &FlatVectorIndex,
+    limit: usize,
+) -> AppResult<Vec<RelatedArticle>> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        related_articles_with_index_in_tx(&tx, model_id, target_id, index, limit)
+    } else {
+        related_articles_with_index_in_tx(conn, model_id, target_id, index, limit)
+    }
+}
 
 /// Related articles for one article, using only vectors already in the DB.
 /// Returns an empty list when the article has not been embedded yet.
@@ -508,39 +732,16 @@ pub fn related_articles(
     // vector row while still ranking similarities computed from the old one.
     let tx = conn.unchecked_transaction()?;
     let conn = &tx;
-    let target: Option<(Vec<u8>, String)> = conn
-        .query_row(
-            "SELECT vector, content_hash FROM article_embeddings
-             WHERE article_id = ?1 AND model_id = ?2",
-            params![target_id, model_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((target_blob, stored_hash)) = target else {
-        return Ok(Vec::new());
-    };
-    // A vector computed from an older title/body/feed is not a description of
-    // the article the reader is looking at: comparing against it would surface
-    // neighbours of the previous text. Report none until the indexer catches up.
-    let current_hash: Option<String> = conn
-        .query_row(
-            "SELECT papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text))
-             FROM articles a
-             JOIN feeds f ON f.id = a.feed_id
-             LEFT JOIN articles_fts fts ON fts.rowid = a.id
-             WHERE a.id = ?1",
-            params![target_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if current_hash.as_deref() != Some(stored_hash.as_str()) {
+    if !db::fresh_embedding_ids(conn, model_id, &[target_id])?.contains(&target_id) {
+        LAST_SORTED_CANDIDATES.with(|c| c.set(0));
         return Ok(Vec::new());
     }
-    let Some(target_vec) = crate::embeddings::decode_f32_le(&target_blob) else {
+    let index = db::load_flat_embeddings_for_model(conn, model_id)?;
+    let Some(target_vec) = index.vector_for(target_id) else {
+        LAST_SORTED_CANDIDATES.with(|c| c.set(0));
         return Ok(Vec::new());
     };
-    let all_vecs = db::load_all_embeddings_for_model(conn, model_id)?;
-    find_related_from_cache(conn, model_id, target_id, &target_vec, &all_vecs, limit)
+    find_related_from_flat_index(conn, model_id, target_id, target_vec, &index, limit)
 }
 
 /// Convenience for callers that hold an embedder: the model id the vectors
@@ -837,5 +1038,203 @@ mod tests {
         db::set_extracted_html(&conn, stale, "<p>a rewritten body</p>", None).unwrap();
         assert_eq!(ranks(2), vec![near, far]);
         assert_eq!(related(near), vec![far]);
+    }
+
+    #[test]
+    fn bounded_top_k_matches_full_sort_across_ties_and_dim_mismatch() {
+        let query = [1.0f32, 0.0];
+        let mut all_vecs = vec![
+            (50, vec![0.9f32, 0.4358899]), // tie at 0.9
+            (10, vec![0.9f32, 0.4358899]), // tie at 0.9 (smaller id wins)
+            (30, vec![0.9f32, 0.4358899]), // tie at 0.9
+            (20, vec![1.0f32, 0.0]),       // best
+            (40, vec![0.5f32, 0.8660254]), // 0.5
+            (5, vec![0.44f32, 0.8979978]), // below 0.45
+            (99, vec![1.0f32, 0.0, 0.0]),  // dimension mismatch -> skipped
+            (15, vec![0.8f32, 0.6]),       // 0.8
+            (12, vec![0.8f32, 0.6]),       // tie at 0.8 (smaller id wins)
+        ];
+        let mut expected: Vec<(i64, f32)> = all_vecs
+            .iter()
+            .filter(|(_, v)| v.len() == query.len())
+            .map(|(id, v)| (*id, dot_product(&query, v)))
+            .filter(|(_, s)| *s >= HYBRID_VECTOR_MIN_SIMILARITY)
+            .collect();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        for limit in [0, 1, 2, 3, 5, 20] {
+            let got = vector_ranks_for_query(&query, &all_vecs, limit, HYBRID_VECTOR_MIN_SIMILARITY);
+            let want: Vec<(i64, usize, f32)> = expected
+                .iter()
+                .take(limit)
+                .enumerate()
+                .map(|(i, &(id, sim))| (id, i + 1, sim))
+                .collect();
+            assert_eq!(got, want, "mismatch for limit={limit}");
+        }
+
+        // Dimension mismatch against entire FlatVectorIndex yields empty.
+        let mut flat = FlatVectorIndex::new("m", 0);
+        for (id, v) in all_vecs.drain(..) {
+            if v.len() == 2 {
+                flat.upsert(id, &v);
+            }
+        }
+        let tmp = TempDb::new("dim-mismatch");
+        let conn = tmp.open();
+        let empty = vector_ranks_from_flat_index(
+            &conn,
+            "m",
+            &flat,
+            &[1.0f32, 0.0, 0.0],
+            10,
+            HYBRID_VECTOR_MIN_SIMILARITY,
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn bounded_top_k_widens_on_stale_hits_and_feed_caps() {
+        let tmp = TempDb::new("widening");
+        let conn = tmp.open();
+        let feed_a = seed(&conn, "feed-a");
+        let feed_b = seed(&conn, "feed-b");
+        let feed_c = seed(&conn, "feed-c");
+        let model = "widen-model";
+
+        let target = add_article(&conn, feed_c, "target", "target body");
+        seed_vector(&conn, target, model, &[1.0, 0.0]);
+
+        // 50 high-similarity articles in feed_a (exceeding initial K_cap=32 for related limit=5).
+        // Mark the top 45 as stale for vector_ranks widening as well.
+        let mut feed_a_ids = Vec::new();
+        for i in 0..50 {
+            let id = add_article(&conn, feed_a, &format!("a-{i}"), &format!("body-a-{i}"));
+            let x = 0.999 - (i as f32) * 0.002;
+            let y = (1.0 - x * x).max(0.0).sqrt();
+            seed_vector(&conn, id, model, &[x, y]);
+            feed_a_ids.push(id);
+        }
+        // 6 lower-ranked articles in feed_b and feed_c (ranks 51..56).
+        let mut other_ids = Vec::new();
+        for i in 0..6 {
+            let feed = if i < 3 { feed_b } else { feed_c };
+            let id = add_article(&conn, feed, &format!("o-{i}"), &format!("body-o-{i}"));
+            let x = 0.80 - (i as f32) * 0.01;
+            let y = (1.0 - x * x).max(0.0).sqrt();
+            seed_vector(&conn, id, model, &[x, y]);
+            other_ids.push(id);
+        }
+
+        // First test related_articles widening purely due to RELATED_MAX_PER_FEED (2 from feed_a,
+        // then 48 more from feed_a skipped, forcing widening to reach feed_b & feed_c).
+        let related = related_articles(&conn, model, target, 5).unwrap();
+        assert_eq!(related.len(), 5);
+        assert_eq!(related[0].id, feed_a_ids[0]);
+        assert_eq!(related[1].id, feed_a_ids[1]);
+        assert_eq!(related[2].id, other_ids[0]);
+        assert_eq!(related[3].id, other_ids[1]);
+        assert_eq!(related[4].id, other_ids[3]); // other_ids[2] capped by feed_b's 2-per-feed limit
+
+        // Now mark the first 45 feed_a articles stale to force vector_ranks_from_index widening
+        // past initial K_cap = max(5*2, 16) = 16.
+        for &id in &feed_a_ids[..45] {
+            db::set_extracted_html(&conn, id, "<p>rewritten</p>", None).unwrap();
+        }
+        let ranks = vector_ranks_from_index(
+            &conn,
+            model,
+            &[1.0, 0.0],
+            8,
+            HYBRID_VECTOR_MIN_SIMILARITY,
+        )
+        .unwrap();
+        let rank_ids: Vec<i64> = ranks.iter().map(|(id, _, _)| *id).collect();
+        // target (1.0), then feed_a_ids[45..50] (5 items), then other_ids[0..2] (2 items) = 8 items.
+        let mut expected_ids = vec![target];
+        expected_ids.extend_from_slice(&feed_a_ids[45..50]);
+        expected_ids.extend_from_slice(&other_ids[..2]);
+        assert_eq!(rank_ids, expected_ids);
+    }
+
+    #[test]
+    fn warm_calls_avoid_full_table_reloads_and_over_sorting() {
+        use crate::embeddings::EmbeddingManager;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let tmp = TempDb::new("warm-regression");
+        let mut conn = tmp.open();
+        let feeds: Vec<i64> = (0..10).map(|i| seed(&conn, &format!("f{i}"))).collect();
+        let model = "reg-model";
+
+        let mut target_id = 0;
+        for i in 0..400 {
+            let feed = feeds[i % feeds.len()];
+            let id = add_article(&conn, feed, &format!("art-{i}"), &format!("body-{i}"));
+            let x = 0.70 + (i as f32) * 0.0007;
+            let y = (1.0 - x * x).max(0.0).sqrt();
+            seed_vector(&conn, id, model, &[x, y]);
+            if i == 399 {
+                target_id = id;
+            }
+        }
+
+        let mgr = EmbeddingManager::new(
+            std::env::temp_dir().join("papr-reg-models"),
+            reqwest::Client::new(),
+        );
+
+        static FULL_BLOBS_READ: AtomicUsize = AtomicUsize::new(0);
+        static LEGACY_LOAD_READ: AtomicUsize = AtomicUsize::new(0);
+        FULL_BLOBS_READ.store(0, AtomicOrdering::SeqCst);
+        LEGACY_LOAD_READ.store(0, AtomicOrdering::SeqCst);
+        conn.trace(Some(|sql| {
+            if sql.contains("SELECT article_id, dim, vector FROM article_embeddings") {
+                FULL_BLOBS_READ.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            if sql.contains("SELECT article_id, vector FROM article_embeddings") {
+                LEGACY_LOAD_READ.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        }));
+
+        // Cold call warms the cache (1 flat load, 0 legacy loads).
+        let _ = mgr
+            .with_vector_index(&conn, model, |idx| {
+                vector_ranks_from_flat_index(&conn, model, idx, &[1.0, 0.0], 20, HYBRID_VECTOR_MIN_SIMILARITY)
+            })
+            .unwrap();
+        assert_eq!(FULL_BLOBS_READ.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(LEGACY_LOAD_READ.load(AtomicOrdering::SeqCst), 0);
+
+        // Warm vector search: 0 full-table BLOB reads, sorted count bounded to K_cap (40 << 400).
+        let hits = mgr
+            .with_vector_index(&conn, model, |idx| {
+                vector_ranks_from_flat_index(&conn, model, idx, &[1.0, 0.0], 20, HYBRID_VECTOR_MIN_SIMILARITY)
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 20);
+        assert_eq!(FULL_BLOBS_READ.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(LEGACY_LOAD_READ.load(AtomicOrdering::SeqCst), 0);
+        assert!(
+            last_sorted_candidates() <= 40,
+            "expected bounded heap sort <= 40, got {}",
+            last_sorted_candidates()
+        );
+
+        // Warm related articles: 0 full-table BLOB reads, sorted count bounded to K_cap (32 << 400).
+        let rel = mgr
+            .with_vector_index(&conn, model, |idx| {
+                related_articles_with_index(&conn, model, target_id, idx, 5)
+            })
+            .unwrap();
+        assert_eq!(rel.len(), 5);
+        assert_eq!(FULL_BLOBS_READ.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(LEGACY_LOAD_READ.load(AtomicOrdering::SeqCst), 0);
+        assert!(
+            last_sorted_candidates() <= 32,
+            "expected bounded heap sort <= 32, got {}",
+            last_sorted_candidates()
+        );
     }
 }

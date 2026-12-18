@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
@@ -226,6 +227,153 @@ pub fn decode_f32_le(blob: &[u8]) -> Option<Vec<f32>> {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect(),
     )
+}
+
+/// Contiguous in-memory store of unit-length article vectors for one `model_id`.
+///
+/// Storing all vectors back-to-back in a single `Vec<f32>` eliminates `N`
+/// separate heap allocations and improves CPU cache locality during cosine
+/// scans. Every slot `i` corresponds to `article_ids[i]` and occupies
+/// `data[i * dim .. (i + 1) * dim]`.
+#[derive(Debug, Clone)]
+pub struct FlatVectorIndex {
+    model_id: String,
+    dim: usize,
+    data: Vec<f32>,
+    article_ids: Vec<i64>,
+    id_to_slot: HashMap<i64, usize>,
+}
+
+impl FlatVectorIndex {
+    pub fn new(model_id: impl Into<String>, dim: usize) -> Self {
+        Self {
+            model_id: model_id.into(),
+            dim,
+            data: Vec::new(),
+            article_ids: Vec::new(),
+            id_to_slot: HashMap::new(),
+        }
+    }
+
+    pub fn with_capacity(model_id: impl Into<String>, dim: usize, capacity: usize) -> Self {
+        Self {
+            model_id: model_id.into(),
+            dim,
+            data: Vec::with_capacity(capacity.saturating_mul(dim)),
+            article_ids: Vec::with_capacity(capacity),
+            id_to_slot: HashMap::with_capacity(capacity),
+        }
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub fn len(&self) -> usize {
+        self.article_ids.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.article_ids.is_empty()
+    }
+
+    pub fn data(&self) -> &[f32] {
+        &self.data
+    }
+
+    pub fn article_ids(&self) -> &[i64] {
+        &self.article_ids
+    }
+
+    pub fn vector_for(&self, article_id: i64) -> Option<&[f32]> {
+        if self.dim == 0 {
+            return None;
+        }
+        let &slot = self.id_to_slot.get(&article_id)?;
+        let start = slot * self.dim;
+        self.data.get(start..start + self.dim)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (i64, &[f32])> {
+        let dim = self.dim;
+        let data = &self.data;
+        self.article_ids
+            .iter()
+            .enumerate()
+            .filter_map(move |(slot, &id)| {
+                if dim == 0 {
+                    return None;
+                }
+                let start = slot * dim;
+                data.get(start..start + dim).map(|slice| (id, slice))
+            })
+    }
+
+    /// Insert a new article vector or overwrite an existing slot in place in
+    /// `O(dim)` time.
+    ///
+    /// Returns `false` if `vec` is empty or its length disagrees with the
+    /// index's non-zero dimension.
+    pub fn upsert(&mut self, article_id: i64, vec: &[f32]) -> bool {
+        if vec.is_empty() {
+            return false;
+        }
+        if self.dim == 0 {
+            self.dim = vec.len();
+        } else if vec.len() != self.dim {
+            return false;
+        }
+        if let Some(&slot) = self.id_to_slot.get(&article_id) {
+            let start = slot * self.dim;
+            self.data[start..start + self.dim].copy_from_slice(vec);
+        } else {
+            let slot = self.article_ids.len();
+            self.article_ids.push(article_id);
+            self.data.extend_from_slice(vec);
+            self.id_to_slot.insert(article_id, slot);
+        }
+        true
+    }
+
+    /// Decode a raw little-endian `f32` BLOB directly into the contiguous
+    /// buffer without allocating an intermediate `Vec<f32>`.
+    ///
+    /// Skips rows whose byte length is not a multiple of 4, does not match
+    /// `row_dim * 4`, or disagrees with the index's established dimension.
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    pub fn push_raw_blob(&mut self, article_id: i64, row_dim: usize, blob: &[u8]) -> bool {
+        if row_dim == 0 || !blob.len().is_multiple_of(4) || blob.len() != row_dim.saturating_mul(4) {
+            return false;
+        }
+        if self.dim == 0 {
+            self.dim = row_dim;
+        } else if row_dim != self.dim {
+            return false;
+        }
+        if let Some(&slot) = self.id_to_slot.get(&article_id) {
+            let start = slot * self.dim;
+            for (dst, chunk) in self.data[start..start + self.dim]
+                .iter_mut()
+                .zip(blob.chunks_exact(4))
+            {
+                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        } else {
+            let slot = self.article_ids.len();
+            self.article_ids.push(article_id);
+            self.data.reserve(self.dim);
+            for chunk in blob.chunks_exact(4) {
+                self.data
+                    .push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            self.id_to_slot.insert(article_id, slot);
+        }
+        true
+    }
 }
 
 pub fn builtin_model_files_ready(dir: &Path) -> bool {
@@ -470,6 +618,14 @@ struct ManagerInner {
     last_error: Option<String>,
 }
 
+struct VectorCacheState {
+    index: Option<FlatVectorIndex>,
+    /// Last observed SQLite `PRAGMA data_version` per `sqlite3*` connection handle.
+    /// Keying by connection prevents `DbPool` reader connections with differing
+    /// local `data_version` counters from ping-ponging cache reloads.
+    seen_versions: HashMap<usize, i64>,
+}
+
 /// Releases the `downloading` flag on drop, so a cancelled download future
 /// cannot leave the manager stuck claiming a download that no longer runs.
 struct DownloadFlagGuard<'a>(&'a AtomicBool);
@@ -496,8 +652,8 @@ impl Drop for PartCleanup {
     }
 }
 
-/// Owns the active embedder, the on-demand model download, and the pause flag
-/// the background indexer observes.
+/// Owns the active embedder, the on-demand model download, the warm in-memory
+/// flat vector cache, and the pause flag the background indexer observes.
 pub struct EmbeddingManager {
     model_dir: PathBuf,
     http: reqwest::Client,
@@ -506,6 +662,7 @@ pub struct EmbeddingManager {
     /// f32 bits, stored as u32 for an atomic.
     download_pct: AtomicU32,
     inner: RwLock<ManagerInner>,
+    vector_cache: RwLock<VectorCacheState>,
     /// Wakes the background indexer after a rebuild / pause toggle.
     pub wake: tokio::sync::Notify,
 }
@@ -522,6 +679,10 @@ impl EmbeddingManager {
                 key: String::new(),
                 embedder: None,
                 last_error: None,
+            }),
+            vector_cache: RwLock::new(VectorCacheState {
+                index: None,
+                seen_versions: HashMap::new(),
             }),
             wake: tokio::sync::Notify::new(),
         }
@@ -608,12 +769,19 @@ impl EmbeddingManager {
             )) as Arc<dyn Embedder>),
             _ => None,
         };
+        let mut switched = false;
         if let Ok(mut inner) = self.inner.write() {
+            if inner.key != key {
+                switched = true;
+            }
             inner.key = key;
             inner.embedder = built.clone();
             if built.is_some() {
                 inner.last_error = None;
             }
+        }
+        if switched {
+            self.clear_vector_cache();
         }
         built
     }
@@ -623,6 +791,101 @@ impl EmbeddingManager {
             inner.key.clear();
             inner.embedder = None;
         }
+        self.clear_vector_cache();
+    }
+
+    /// Clear the cached [`FlatVectorIndex`] and its observed SQLite
+    /// `PRAGMA data_version` entries.
+    pub fn clear_vector_cache(&self) {
+        if let Ok(mut cache) = self.vector_cache.write() {
+            cache.index = None;
+            cache.seen_versions.clear();
+        }
+    }
+
+    /// Write-through update for newly committed article vectors.
+    ///
+    /// If the cache is currently warm for `model_id`, each vector overwrites
+    /// its existing slot in place or appends a new slot in `O(dim)` time. A
+    /// cold cache stays lazy until the first search or related-articles query.
+    pub fn upsert_cached_vectors(&self, model_id: &str, items: &[(i64, Vec<f32>)]) {
+        if items.is_empty() {
+            return;
+        }
+        if let Ok(mut cache) = self.vector_cache.write() {
+            if let Some(index) = cache.index.as_mut() {
+                if index.model_id() == model_id {
+                    for (article_id, vec) in items {
+                        index.upsert(*article_id, vec);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run `f` against the cached [`FlatVectorIndex`] for `model_id`, lazily
+    /// loading from SQLite on the first call and reloading automatically when
+    /// `model_id` switches or `PRAGMA data_version` changes on `conn`.
+    ///
+    /// The write guard is held only while swapping the in-memory `Option` and
+    /// never across SQLite queries or `.await` points.
+    pub fn with_vector_index<R>(
+        &self,
+        conn: &Connection,
+        model_id: &str,
+        f: impl FnOnce(&FlatVectorIndex) -> AppResult<R>,
+    ) -> AppResult<R> {
+        let dv = db::data_version(conn)?;
+        // SAFETY: `Connection::handle()` returns the underlying `sqlite3*` pointer
+        // for the live borrowed `conn`; we only use its address as an opaque key.
+        let conn_id = unsafe { conn.handle() as usize };
+
+        // Fast path: warm cache matching both `model_id` and `conn`'s `data_version`.
+        {
+            let cache = self
+                .vector_cache
+                .read()
+                .map_err(|_| AppError::other("vector cache lock poisoned"))?;
+            if let Some(index) = cache.index.as_ref() {
+                if index.model_id() == model_id && cache.seen_versions.get(&conn_id) == Some(&dv) {
+                    return f(index);
+                }
+            }
+        }
+
+        // Slow path: load from SQLite without holding any cache lock.
+        let loaded = db::load_flat_embeddings_for_model(conn, model_id)?;
+        {
+            let mut cache = self
+                .vector_cache
+                .write()
+                .map_err(|_| AppError::other("vector cache lock poisoned"))?;
+            let model_changed = cache
+                .index
+                .as_ref()
+                .is_none_or(|existing| existing.model_id() != model_id);
+            if model_changed {
+                cache.seen_versions.clear();
+            }
+            cache.index = Some(loaded);
+            cache.seen_versions.insert(conn_id, dv);
+        }
+
+        // Score against the newly installed cache under a read guard. If a
+        // concurrent `invalidate()` cleared it in between, fall back to a
+        // local load so this call still succeeds cleanly.
+        let cache = self
+            .vector_cache
+            .read()
+            .map_err(|_| AppError::other("vector cache lock poisoned"))?;
+        if let Some(index) = cache.index.as_ref() {
+            if index.model_id() == model_id {
+                return f(index);
+            }
+        }
+        drop(cache);
+        let fallback = db::load_flat_embeddings_for_model(conn, model_id)?;
+        f(&fallback)
     }
 
     pub fn status(
@@ -914,5 +1177,202 @@ mod tests {
             build_passage_input("T", "Feed", "body", false),
             "T — Feed\nbody"
         );
+    }
+
+    #[test]
+    fn flat_vector_index_upsert_overwrite_and_dim_guard() {
+        let mut idx = FlatVectorIndex::new("test-model", 0);
+        assert!(idx.is_empty());
+        assert_eq!(idx.dim(), 0);
+        assert!(!idx.upsert(1, &[]));
+
+        assert!(idx.upsert(10, &[1.0, 0.0, 0.0]));
+        assert_eq!(idx.dim(), 3);
+        assert_eq!(idx.len(), 1);
+        assert_eq!(idx.vector_for(10), Some(&[1.0, 0.0, 0.0][..]));
+
+        assert!(idx.upsert(20, &[0.0, 1.0, 0.0]));
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.data().len(), 6);
+
+        // Overwrite existing slot in place without growing buffer.
+        assert!(idx.upsert(10, &[0.0, 0.0, 1.0]));
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.data().len(), 6);
+        assert_eq!(idx.vector_for(10), Some(&[0.0, 0.0, 1.0][..]));
+        assert_eq!(idx.vector_for(20), Some(&[0.0, 1.0, 0.0][..]));
+
+        // Dimension mismatch is rejected without mutating index.
+        assert!(!idx.upsert(30, &[1.0, 0.0]));
+        assert_eq!(idx.len(), 2);
+        assert!(idx.vector_for(30).is_none());
+    }
+
+    #[test]
+    fn load_flat_embeddings_skips_corrupt_and_mismatched_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("flat-load.db");
+        let conn = db::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://a.example/feed', 'a')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        let add = |guid: &str| -> i64 {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, body_text, content_html, published_at, is_read, is_starred)
+                 VALUES (?1, ?2, ?2, 'body', '<p>body</p>', datetime('now'), 0, 0)",
+                rusqlite::params![feed_id, guid],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+        let a1 = add("a1");
+        let a2 = add("a2");
+        let a3 = add("a3");
+        let a4 = add("a4");
+        let a5 = add("a5");
+
+        let model = "m1";
+        let insert_raw = |id: i64, dim: i64, blob: &[u8]| {
+            conn.execute(
+                "INSERT INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
+                 VALUES (?1, ?2, ?3, 'h', ?4)",
+                rusqlite::params![id, model, dim, blob],
+            )
+            .unwrap();
+        };
+        // Valid 2d row establishes index dim = 2.
+        insert_raw(a1, 2, &encode_f32_le(&[1.0, 0.0]));
+        // Non-multiple-of-4 blob -> skipped.
+        insert_raw(a2, 2, &[1, 2, 3, 4, 5]);
+        // Multiple of 4, but byte len != dim * 4 -> skipped.
+        insert_raw(a3, 2, &encode_f32_le(&[1.0, 0.0, 0.0]));
+        // Different dim from established index dim -> skipped.
+        insert_raw(a4, 3, &encode_f32_le(&[1.0, 0.0, 0.0]));
+        // Second valid 2d row -> kept.
+        insert_raw(a5, 2, &encode_f32_le(&[0.0, 1.0]));
+
+        let flat = db::load_flat_embeddings_for_model(&conn, model).unwrap();
+        assert_eq!(flat.dim(), 2);
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat.data().len(), 4);
+        assert_eq!(flat.vector_for(a1), Some(&[1.0, 0.0][..]));
+        assert_eq!(flat.vector_for(a5), Some(&[0.0, 1.0][..]));
+        assert!(flat.vector_for(a2).is_none());
+        assert!(flat.vector_for(a3).is_none());
+        assert!(flat.vector_for(a4).is_none());
+    }
+
+    #[test]
+    fn embedding_manager_cache_upsert_invalidate_and_data_version_reload() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("mgr-cache.db");
+        let mut conn = db::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://a.example/feed', 'a')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        let add = |c: &Connection, guid: &str| -> i64 {
+            c.execute(
+                "INSERT INTO articles(feed_id, guid, title, body_text, content_html, published_at, is_read, is_starred)
+                 VALUES (?1, ?2, ?2, 'body', '<p>body</p>', datetime('now'), 0, 0)",
+                rusqlite::params![feed_id, guid],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        let a1 = add(&conn, "a1");
+        let a2 = add(&conn, "a2");
+        let a3 = add(&conn, "a3");
+
+        let seed = |c: &Connection, id: i64, model: &str, vec: &[f32]| {
+            let hash = content_hash_for_embedding(&format!("a{id}"), "a", "body");
+            c.execute(
+                "INSERT OR REPLACE INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![id, model, vec.len() as i64, hash, encode_f32_le(vec)],
+            )
+            .unwrap();
+        };
+        seed(&conn, a1, "m1", &[1.0, 0.0]);
+        seed(&conn, a1, "m2", &[0.0, 1.0, 0.0]);
+
+        let mgr = EmbeddingManager::new(dir.path().join("models"), reqwest::Client::new());
+
+        static FULL_LOADS: AtomicUsize = AtomicUsize::new(0);
+        FULL_LOADS.store(0, AtomicOrdering::SeqCst);
+        conn.trace(Some(|sql| {
+            if sql.contains("SELECT article_id, dim, vector FROM article_embeddings") {
+                FULL_LOADS.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        }));
+
+        // 1. Cold call loads from SQLite once.
+        mgr.with_vector_index(&conn, "m1", |idx| {
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx.vector_for(a1), Some(&[1.0, 0.0][..]));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(FULL_LOADS.load(AtomicOrdering::SeqCst), 1);
+
+        // 2. Warm call hits cache with zero SQLite BLOB reads.
+        mgr.with_vector_index(&conn, "m1", |idx| {
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx.vector_for(a1), Some(&[1.0, 0.0][..]));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(FULL_LOADS.load(AtomicOrdering::SeqCst), 1);
+
+        // 3. Write-through appends a2 and overwrites a1 in place without reloading.
+        seed(&conn, a1, "m1", &[0.6, 0.8]);
+        seed(&conn, a2, "m1", &[0.0, 1.0]);
+        mgr.upsert_cached_vectors("m1", &[(a1, vec![0.6, 0.8]), (a2, vec![0.0, 1.0])]);
+        mgr.with_vector_index(&conn, "m1", |idx| {
+            assert_eq!(idx.len(), 2);
+            assert_eq!(idx.vector_for(a1), Some(&[0.6, 0.8][..]));
+            assert_eq!(idx.vector_for(a2), Some(&[0.0, 1.0][..]));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(FULL_LOADS.load(AtomicOrdering::SeqCst), 1);
+
+        // 4. External connection (e.g. papr-cli) writes a3 -> PRAGMA data_version bumps -> auto reload.
+        let ext_conn = db::open(&db_path).unwrap();
+        seed(&ext_conn, a3, "m1", &[0.8, 0.6]);
+        drop(ext_conn);
+        mgr.with_vector_index(&conn, "m1", |idx| {
+            assert_eq!(idx.len(), 3);
+            assert_eq!(idx.vector_for(a3), Some(&[0.8, 0.6][..]));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(FULL_LOADS.load(AtomicOrdering::SeqCst), 2);
+
+        // 5. Invalidate clears cache and forces reload on next call.
+        mgr.invalidate();
+        mgr.with_vector_index(&conn, "m1", |idx| {
+            assert_eq!(idx.len(), 3);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(FULL_LOADS.load(AtomicOrdering::SeqCst), 3);
+
+        // 6. Model switch reloads for the new model.
+        mgr.with_vector_index(&conn, "m2", |idx| {
+            assert_eq!(idx.dim(), 3);
+            assert_eq!(idx.len(), 1);
+            assert_eq!(idx.vector_for(a1), Some(&[0.0, 1.0, 0.0][..]));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(FULL_LOADS.load(AtomicOrdering::SeqCst), 4);
     }
 }
