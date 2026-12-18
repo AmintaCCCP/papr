@@ -1,6 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
@@ -12,9 +20,10 @@ import type { ArticleQuery, Feed, Folder, Tag, Topic } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
-import PromptDialog from "./PromptDialog";
-import TopicEditorDialog from "./TopicEditorDialog";
-import TopicHealthDialog from "./TopicHealthDialog";
+
+const PromptDialog = lazy(() => import("./PromptDialog"));
+const TopicEditorDialog = lazy(() => import("./TopicEditorDialog"));
+const TopicHealthDialog = lazy(() => import("./TopicHealthDialog"));
 
 interface Props {
   onAddFeed: () => void;
@@ -32,8 +41,12 @@ interface Props {
   onToast: (msg: string) => void;
 }
 
+const EMPTY_FEEDS: Feed[] = [];
+const EMPTY_FOLDERS: Folder[] = [];
+
 const sameQuery = (a: ArticleQuery, b: ArticleQuery) =>
-  JSON.stringify(a) === JSON.stringify(b);
+  a.kind === b.kind &&
+  ("value" in a && "value" in b ? a.value === b.value : true);
 
 /** Enter / Space activator for a div that behaves as a button — gives the
  *  sidebar's clickable rows keyboard parity with their onClick. */
@@ -98,7 +111,7 @@ function fetchErrorText(code: string, t: (key: string) => string): string {
   return msg && msg !== key ? msg : code;
 }
 
-export default function Sidebar({
+function Sidebar({
   onAddFeed,
   onExplore,
   onOpenSettings,
@@ -246,8 +259,8 @@ export default function Sidebar({
     });
   };
 
-  const allFeeds = feeds.data ?? [];
-  const allFolders = folders.data ?? [];
+  const allFeeds = feeds.data ?? EMPTY_FEEDS;
+  const allFolders = folders.data ?? EMPTY_FOLDERS;
   const allTags = tags.data ?? [];
   const isActive = (q: ArticleQuery) => !briefingOpen && sameQuery(q, query);
 
@@ -282,13 +295,29 @@ export default function Sidebar({
   // sidebars. The currently-selected feed is always kept so it doesn't vanish
   // from under the user the moment its last article is marked read, and the
   // filter is suspended mid-drag so a drag target never disappears.
-  const feedVisible = (f: Feed) =>
-    !unreadOnly ||
-    dragId != null ||
-    f.unreadCount > 0 ||
-    isActive({ kind: "feed", value: f.id });
-  const visibleFeeds = allFeeds.filter(feedVisible);
-  const ungrouped = visibleFeeds.filter((f) => f.folderId == null);
+  const activeFeedId =
+    !briefingOpen && query.kind === "feed" ? query.value : null;
+  const visibleFeeds = useMemo(() => {
+    if (!unreadOnly || dragId != null) return allFeeds;
+    return allFeeds.filter((f) => f.unreadCount > 0 || f.id === activeFeedId);
+  }, [allFeeds, unreadOnly, dragId, activeFeedId]);
+  const { ungrouped, feedsByFolder } = useMemo(() => {
+    const ungroupedList: Feed[] = [];
+    const byFolder = new Map<number, Feed[]>();
+    for (const f of visibleFeeds) {
+      if (f.folderId == null) {
+        ungroupedList.push(f);
+      } else {
+        let list = byFolder.get(f.folderId);
+        if (!list) {
+          list = [];
+          byFolder.set(f.folderId, list);
+        }
+        list.push(f);
+      }
+    }
+    return { ungrouped: ungroupedList, feedsByFolder: byFolder };
+  }, [visibleFeeds]);
 
   // ── drag to move a feed between folders ──
   const handleDrop = (target: number | null) => {
@@ -685,90 +714,96 @@ export default function Sidebar({
     },
   ];
 
-  const topicRow = (topic: Topic) => (
-    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-    <div
-      key={topic.id}
-      className={`sb-item topic-row ${
-        isActive({ kind: "topic", value: topic.id }) ? "active" : ""
-      } ${topicDragId === topic.id ? "dragging" : ""}`}
-      role="button"
-      tabIndex={0}
-      aria-current={isActive({ kind: "topic", value: topic.id }) || undefined}
-      draggable
-      onDragStart={() => setTopicDragId(topic.id)}
-      onDragEnd={() => setTopicDragId(null)}
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={() => {
-        if (topicDragId != null) reorderTopics(topicDragId, topic.id);
-        setTopicDragId(null);
-      }}
-      onClick={() => select({ kind: "topic", value: topic.id }, topic.name)}
-      onKeyDown={onActivate(() =>
-        select({ kind: "topic", value: topic.id }, topic.name),
-      )}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        setMenu({ x: e.clientX, y: e.clientY, kind: "topic", topic });
-      }}
-      title={topic.name}
-    >
-      <span
-        className="topic-dot"
-        style={{ background: tagColor(topic.color) }}
-        aria-hidden
-      />
-      <span className="sb-label">{topic.name}</span>
-      {showCounts && topic.unreadCount > 0 && (
-        <span className="sb-count">{topic.unreadCount}</span>
-      )}
-    </div>
-  );
+  const topicRow = (topic: Topic) => {
+    const active = isActive({ kind: "topic", value: topic.id });
+    return (
+      // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+      <div
+        key={topic.id}
+        className={`sb-item topic-row ${active ? "active" : ""} ${
+          topicDragId === topic.id ? "dragging" : ""
+        }`}
+        role="button"
+        tabIndex={0}
+        aria-current={active || undefined}
+        draggable
+        onDragStart={() => setTopicDragId(topic.id)}
+        onDragEnd={() => setTopicDragId(null)}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={() => {
+          if (topicDragId != null) reorderTopics(topicDragId, topic.id);
+          setTopicDragId(null);
+        }}
+        onClick={() => select({ kind: "topic", value: topic.id }, topic.name)}
+        onKeyDown={onActivate(() =>
+          select({ kind: "topic", value: topic.id }, topic.name),
+        )}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setMenu({ x: e.clientX, y: e.clientY, kind: "topic", topic });
+        }}
+        title={topic.name}
+      >
+        <span
+          className="topic-dot"
+          style={{ background: tagColor(topic.color) }}
+          aria-hidden
+        />
+        <span className="sb-label">{topic.name}</span>
+        {showCounts && topic.unreadCount > 0 && (
+          <span className="sb-count">{topic.unreadCount}</span>
+        )}
+      </div>
+    );
+  };
 
   // ── feed row ──
-  const feedRow = (f: Feed) => (
-    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-    <div
-      key={f.id}
-      ref={isActive({ kind: "feed", value: f.id }) ? activeFeedRef : undefined}
-      className={`sb-item ${
-        isActive({ kind: "feed", value: f.id }) ? "active" : ""
-      } ${dragId === f.id ? "dragging" : ""}`}
-      role="button"
-      tabIndex={0}
-      aria-current={isActive({ kind: "feed", value: f.id }) || undefined}
-      draggable
-      onDragStart={() => setDragId(f.id)}
-      onDragEnd={() => {
-        setDragId(null);
-        setDropFolder(null);
-      }}
-      onClick={() => select({ kind: "feed", value: f.id }, f.title)}
-      onKeyDown={onActivate(() =>
-        select({ kind: "feed", value: f.id }, f.title),
-      )}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        setMenu({ x: e.clientX, y: e.clientY, kind: "feed", feed: f });
-      }}
-      title={f.fetchError ? fetchErrorText(f.fetchError, t) : f.title}
-    >
-      <FeedAvatar title={f.title} faviconUrl={f.faviconUrl} seed={f.id} />
-      <span className="sb-label">{f.title}</span>
-      {f.fetchError && (
-        <span
-          className="sb-warn"
-          role="img"
-          aria-label={t("sidebar.feedError")}
-        >
-          !
-        </span>
-      )}
-      {showCounts && f.unreadCount > 0 && (
-        <span className="sb-count">{f.unreadCount}</span>
-      )}
-    </div>
-  );
+  const feedRow = (f: Feed) => {
+    const active = isActive({ kind: "feed", value: f.id });
+    return (
+      // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+      <div
+        key={f.id}
+        ref={active ? activeFeedRef : undefined}
+        className={`sb-item ${active ? "active" : ""} ${
+          dragId === f.id ? "dragging" : ""
+        }`}
+        role="button"
+        tabIndex={0}
+        aria-current={active || undefined}
+        draggable
+        onDragStart={() => setDragId(f.id)}
+        onDragEnd={() => {
+          setDragId(null);
+          setDropFolder(null);
+        }}
+        onClick={() => select({ kind: "feed", value: f.id }, f.title)}
+        onKeyDown={onActivate(() =>
+          select({ kind: "feed", value: f.id }, f.title),
+        )}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setMenu({ x: e.clientX, y: e.clientY, kind: "feed", feed: f });
+        }}
+        title={f.fetchError ? fetchErrorText(f.fetchError, t) : f.title}
+      >
+        <FeedAvatar title={f.title} faviconUrl={f.faviconUrl} seed={f.id} />
+        <span className="sb-label">{f.title}</span>
+        {f.fetchError && (
+          <span
+            className="sb-warn"
+            role="img"
+            aria-label={t("sidebar.feedError")}
+          >
+            !
+          </span>
+        )}
+        {showCounts && f.unreadCount > 0 && (
+          <span className="sb-count">{f.unreadCount}</span>
+        )}
+      </div>
+    );
+  };
 
   return (
     // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
@@ -962,7 +997,7 @@ export default function Sidebar({
         )}
 
         {allFolders.map((folder) => {
-          const inFolder = visibleFeeds.filter((f) => f.folderId === folder.id);
+          const inFolder = feedsByFolder.get(folder.id) ?? EMPTY_FEEDS;
           // In "unread only" mode an empty folder is hidden — unless a drag is
           // active, when it must stay as a drop target. `unreadCount` counts
           // every feed in the folder *including* the hidden `ai_dedup` virtual
@@ -1199,30 +1234,34 @@ export default function Sidebar({
           onClose={() => setMenu(null)}
         />
       )}
-      {topicEditor && (
-        <TopicEditorDialog
-          topic={topicEditor.topic ?? null}
-          initialSeedTag={topicEditor.seedTag}
-          onSaved={() => refreshTopics()}
-          onClose={() => setTopicEditor(null)}
-        />
-      )}
-      {topicHealth && (
-        <TopicHealthDialog
-          topicId={topicHealth.id}
-          topicName={topicHealth.name}
-          onClose={() => setTopicHealth(null)}
-        />
-      )}
-      {prompt && (
-        <PromptDialog
-          title={prompt.title}
-          initialValue={prompt.initial}
-          placeholder={prompt.placeholder}
-          onSubmit={prompt.onSubmit}
-          onClose={() => setPrompt(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {topicEditor && (
+          <TopicEditorDialog
+            topic={topicEditor.topic ?? null}
+            initialSeedTag={topicEditor.seedTag}
+            onSaved={() => refreshTopics()}
+            onClose={() => setTopicEditor(null)}
+          />
+        )}
+        {topicHealth && (
+          <TopicHealthDialog
+            topicId={topicHealth.id}
+            topicName={topicHealth.name}
+            onClose={() => setTopicHealth(null)}
+          />
+        )}
+        {prompt && (
+          <PromptDialog
+            title={prompt.title}
+            initialValue={prompt.initial}
+            placeholder={prompt.placeholder}
+            onSubmit={prompt.onSubmit}
+            onClose={() => setPrompt(null)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
+
+export default memo(Sidebar);
