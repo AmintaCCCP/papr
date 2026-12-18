@@ -1,6 +1,6 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useRevealSelected } from "../hooks/useRevealSelected";
@@ -88,7 +88,6 @@ export default function TopicDetailList({
     translateSetting.isFetched && translateEngineSetting.isFetched;
   const listTranslateMode =
     listTranslateSetting.data === "auto" ? "auto" : "off";
-  const translationJobs = useListTranslation((s) => s.jobs);
   const enqueueListTranslation = useListTranslation((s) => s.enqueue);
 
   const page = useInfiniteQuery({
@@ -324,16 +323,6 @@ export default function TopicDetailList({
           <div style={{ height: virt.getTotalSize(), position: "relative" }}>
             {virt.getVirtualItems().map((vi) => {
               const row = items[vi.index];
-              const a = row.article;
-              const ev = row.evidenceTags;
-              const rt = resolveRowTranslation(
-                a,
-                translationJobs[
-                  listTranslationKey(a.id, targetLang, translateEngine)
-                ],
-                listTranslateMode,
-                t("error.unknown"),
-              );
               return (
                 <div
                   key={vi.key}
@@ -347,68 +336,15 @@ export default function TopicDetailList({
                     transform: `translateY(${vi.start}px)`,
                   }}
                 >
-                  {/* A real button: Tab reaches each row and Enter/Space opens
-                      it. `role="option"` alone gives neither. */}
-                  <button
-                    type="button"
-                    className={`art ${selectedId === a.id ? "active" : ""} ${
-                      a.isRead ? "read" : ""
-                    }`}
-                    aria-pressed={selectedId === a.id}
-                    onClick={() => openArticle(a.id)}
-                  >
-                    <div className="art-head">
-                      {!a.isRead && <span className="art-dot" />}
-                      <span className="art-feed">{a.feedTitle}</span>
-                      <span className="art-sep">·</span>
-                      <span className="art-time">{relTime(a.publishedAt)}</span>
-                    </div>
-                    <div className="art-title-row">
-                      <h3
-                        className="art-title"
-                        title={rt.hasTranslation ? a.title : undefined}
-                      >
-                        {rt.title}
-                      </h3>
-                    </div>
-                    <div className="topic-evidence-row">
-                      {ev.slice(0, 3).map((tag) => (
-                        <span
-                          key={tag.tagNorm}
-                          className={`tag ${tag.isSeed ? "seed" : ""}`}
-                        >
-                          #{tag.tagDisplay}
-                        </span>
-                      ))}
-                      {ev.length > 3 && (
-                        <span className="topic-evidence-more">
-                          +{ev.length - 3}
-                        </span>
-                      )}
-                      <span
-                        className={`topic-strongest ${
-                          row.matchSource === "vector" && row.matchScore < 0.65
-                            ? "is-weak"
-                            : row.matchSource === "vector"
-                              ? "is-vector"
-                              : row.matchSource === "milestone"
-                                ? "is-milestone"
-                                : "is-tag"
-                        }`}
-                      >
-                        {strongest(row)}
-                      </span>
-                      <span
-                        className={`topic-briefing-badge ${
-                          row.inBriefing ? "in" : ""
-                        }`}
-                      >
-                        {row.inBriefing
-                          ? t("topics.badgeInBriefing")
-                          : t("topics.badgeNotInBriefing")}
-                      </span>
-                    </div>
-                  </button>
+                  <TopicDetailRow
+                    row={row}
+                    selected={selectedId === row.article.id}
+                    targetLang={targetLang}
+                    translateEngine={translateEngine}
+                    listTranslateMode={listTranslateMode}
+                    onOpen={openArticle}
+                    strongestLabel={strongest(row)}
+                  />
                 </div>
               );
             })}
@@ -419,3 +355,90 @@ export default function TopicDetailList({
     </div>
   );
 }
+
+/** Per-row topic detail preview subscribing only to its own
+ *  `listTranslationKey` so single-article translation updates never re-render
+ *  `TopicDetailList` or sibling rows. */
+const TopicDetailRow = memo(function TopicDetailRow({
+  row,
+  selected,
+  targetLang,
+  translateEngine,
+  listTranslateMode,
+  onOpen,
+  strongestLabel,
+}: {
+  row: TopicArticleRow;
+  selected: boolean;
+  targetLang: string;
+  translateEngine: string;
+  listTranslateMode: "auto" | "off";
+  onOpen: (id: number) => void;
+  strongestLabel: string;
+}) {
+  const { t } = useTranslation();
+  const a = row.article;
+  const ev = row.evidenceTags;
+  const translationKey = listTranslationKey(a.id, targetLang, translateEngine);
+  const liveTranslation = useListTranslation((s) => s.jobs[translationKey]);
+  const rt = resolveRowTranslation(
+    a,
+    liveTranslation,
+    listTranslateMode,
+    t("error.unknown"),
+  );
+
+  return (
+    /* A real button: Tab reaches each row and Enter/Space opens it.
+       `role="option"` alone gives neither. */
+    <button
+      type="button"
+      className={`art ${selected ? "active" : ""} ${a.isRead ? "read" : ""}`}
+      aria-pressed={selected}
+      onClick={() => onOpen(a.id)}
+    >
+      <div className="art-head">
+        {!a.isRead && <span className="art-dot" />}
+        <span className="art-feed">{a.feedTitle}</span>
+        <span className="art-sep">·</span>
+        <span className="art-time">{relTime(a.publishedAt)}</span>
+      </div>
+      <div className="art-title-row">
+        <h3
+          className="art-title"
+          title={rt.hasTranslation ? a.title : undefined}
+        >
+          {rt.title}
+        </h3>
+      </div>
+      <div className="topic-evidence-row">
+        {ev.slice(0, 3).map((tag) => (
+          <span key={tag.tagNorm} className={`tag ${tag.isSeed ? "seed" : ""}`}>
+            #{tag.tagDisplay}
+          </span>
+        ))}
+        {ev.length > 3 && (
+          <span className="topic-evidence-more">+{ev.length - 3}</span>
+        )}
+        <span
+          className={`topic-strongest ${
+            row.matchSource === "vector" && row.matchScore < 0.65
+              ? "is-weak"
+              : row.matchSource === "vector"
+                ? "is-vector"
+                : row.matchSource === "milestone"
+                  ? "is-milestone"
+                  : "is-tag"
+          }`}
+        >
+          {strongestLabel}
+        </span>
+        <span className={`topic-briefing-badge ${row.inBriefing ? "in" : ""}`}>
+          {row.inBriefing
+            ? t("topics.badgeInBriefing")
+            : t("topics.badgeNotInBriefing")}
+        </span>
+      </div>
+    </button>
+  );
+});
