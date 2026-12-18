@@ -4,26 +4,23 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "./api";
-import AddFeedDialog from "./components/AddFeedDialog";
-import AIBriefingView from "./components/AIBriefingView";
-import AIChatPanel from "./components/AIChatPanel";
 import ArticleList from "./components/ArticleList";
 import BudgetGuardBanner from "./components/BudgetGuardBanner";
-import CommandPalette, {
-  type CommandAction,
-} from "./components/CommandPalette";
-import EditFeedDialog from "./components/EditFeedDialog";
-import ExploreDialog from "./components/ExploreDialog";
+import type { CommandAction } from "./components/CommandPalette";
 import Icon from "./components/Icon";
 import PlayerBar from "./components/PlayerBar";
-import PromptDialog from "./components/PromptDialog";
 import Reader from "./components/Reader";
 import ResizeHandle from "./components/ResizeHandle";
-import RsshubMarketplaceDialog from "./components/RsshubMarketplaceDialog";
-import SettingsDialog from "./components/SettingsDialog";
 import Sidebar from "./components/Sidebar";
 import { useArticleActions } from "./hooks/articleActions";
 import { readCurrentItems } from "./lib/currentList";
@@ -39,6 +36,18 @@ import {
 } from "./store";
 import { reportError, toast as toastApi, useToasts } from "./toast";
 import type { ArticleQuery, ArticleSummary, Feed } from "./types";
+
+const AddFeedDialog = lazy(() => import("./components/AddFeedDialog"));
+const AIBriefingView = lazy(() => import("./components/AIBriefingView"));
+const AIChatPanel = lazy(() => import("./components/AIChatPanel"));
+const CommandPalette = lazy(() => import("./components/CommandPalette"));
+const EditFeedDialog = lazy(() => import("./components/EditFeedDialog"));
+const ExploreDialog = lazy(() => import("./components/ExploreDialog"));
+const PromptDialog = lazy(() => import("./components/PromptDialog"));
+const RsshubMarketplaceDialog = lazy(
+  () => import("./components/RsshubMarketplaceDialog"),
+);
+const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
 
 // The accent per (palette, mode), fed to --accent / --accent-soft / --accent-ink.
 // `accent` is the mark, `soft` the active-row/selection wash, `ink` text on that
@@ -134,6 +143,12 @@ export default function App() {
   const readerWidth = useUi((s) => s.readerWidth);
   const aiChatOpen = useUi((s) => s.aiChatOpen);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
+  // First-open latch: defer loading the AIChatPanel chunk until first open,
+  // then keep it mounted across subsequent toggles so chat state stays in memory.
+  const [aiChatMounted, setAiChatMounted] = useState(aiChatOpen);
+  if (aiChatOpen && !aiChatMounted) {
+    setAiChatMounted(true);
+  }
   const briefingOpen = useUi((s) => s.briefingOpen);
   const reduceMotion = useUi((s) => s.prefs.reduceMotion);
   const focusMode = useUi((s) => s.focusMode);
@@ -900,14 +915,20 @@ export default function App() {
             onToast={showToast}
           />
           {briefingOpen ? (
-            <AIBriefingView />
+            <Suspense fallback={null}>
+              <AIBriefingView />
+            </Suspense>
           ) : (
             <>
               <ArticleList onToast={showToast} />
               <Reader onToast={showToast} />
             </>
           )}
-          <AIChatPanel open={aiChatOpen} onClose={handleCloseAiChat} />
+          {aiChatMounted && (
+            <Suspense fallback={null}>
+              <AIChatPanel open={aiChatOpen} onClose={handleCloseAiChat} />
+            </Suspense>
+          )}
           {/* Pane resize handles. Hidden in focus mode (the sidebar + list are
               hidden then, collapsing the grid to a single reader column). They
               sit at the column boundaries via the `left` offset below. */}
@@ -949,83 +970,90 @@ export default function App() {
         <PlayerBar />
       </div>
 
-      <CommandPalette
-        open={cpOpen}
-        onClose={() => setCpOpen(false)}
-        onAction={handleCommand}
-        onNavigateFeed={navigateFeed}
-        onNavigateArticle={navigateArticle}
-      />
+      <Suspense fallback={null}>
+        {cpOpen && (
+          <CommandPalette
+            open={cpOpen}
+            onClose={() => setCpOpen(false)}
+            onAction={handleCommand}
+            onNavigateFeed={navigateFeed}
+            onNavigateArticle={navigateArticle}
+          />
+        )}
 
-      {settings.open && (
-        <SettingsDialog
-          onClose={() => setSettings({ open: false })}
-          onToast={showToast}
-          initialSection={settings.section}
-          onAddFeed={() => {
-            setSettings({ open: false });
-            setAddFeed(true);
-          }}
-          onOpenMarketplace={() => {
-            setSettings({ open: false });
-            setRsshubMarket(true);
-          }}
-        />
-      )}
+        {settings.open && (
+          <SettingsDialog
+            onClose={() => setSettings({ open: false })}
+            onToast={showToast}
+            initialSection={settings.section}
+            onAddFeed={() => {
+              setSettings({ open: false });
+              setAddFeed(true);
+            }}
+            onOpenMarketplace={() => {
+              setSettings({ open: false });
+              setRsshubMarket(true);
+            }}
+          />
+        )}
 
-      {addFeed && (
-        <AddFeedDialog
-          onClose={() => {
-            setAddFeed(false);
-            setAddFeedUrl(undefined);
-          }}
-          onToast={showToast}
-          initialUrl={addFeedUrl}
-        />
-      )}
+        {addFeed && (
+          <AddFeedDialog
+            onClose={() => {
+              setAddFeed(false);
+              setAddFeedUrl(undefined);
+            }}
+            onToast={showToast}
+            initialUrl={addFeedUrl}
+          />
+        )}
 
-      {explore && (
-        <ExploreDialog onClose={() => setExplore(false)} onToast={showToast} />
-      )}
+        {explore && (
+          <ExploreDialog
+            onClose={() => setExplore(false)}
+            onToast={showToast}
+          />
+        )}
 
-      {editFeed && (
-        <EditFeedDialog
-          feed={editFeed}
-          onToast={showToast}
-          onClose={() => setEditFeed(null)}
-        />
-      )}
+        {editFeed && (
+          <EditFeedDialog
+            feed={editFeed}
+            onToast={showToast}
+            onClose={() => setEditFeed(null)}
+          />
+        )}
 
-      {rsshubMarket && (
-        <RsshubMarketplaceDialog
-          onClose={() => setRsshubMarket(false)}
-          onToast={showToast}
-          onOpenEngineSettings={() => {
-            // The browser-flavor engine is installed from the settings page's
-            // engine card (subscriptions section) — same place as the
-            // standard engine.
-            setRsshubMarket(false);
-            openSettings("subscriptions");
-          }}
-        />
-      )}
+        {rsshubMarket && (
+          <RsshubMarketplaceDialog
+            onClose={() => setRsshubMarket(false)}
+            onToast={showToast}
+            onOpenEngineSettings={() => {
+              // The browser-flavor engine is installed from the settings page's
+              // engine card (subscriptions section) — same place as the
+              // standard engine.
+              setRsshubMarket(false);
+              openSettings("subscriptions");
+            }}
+          />
+        )}
 
-      {newFolder && (
-        <PromptDialog
-          title={t("app.newFolderTitle")}
-          placeholder={t("app.folderNamePlaceholder")}
-          onSubmit={(v) =>
-            api
-              .createFolder(v)
-              .then(() => {
-                qc.invalidateQueries({ queryKey: ["folders"] });
-                showToast(t("app.folderCreated"));
-              })
-              .catch(reportError)
-          }
-          onClose={() => setNewFolder(false)}
-        />
-      )}
+        {newFolder && (
+          <PromptDialog
+            title={t("app.newFolderTitle")}
+            placeholder={t("app.folderNamePlaceholder")}
+            onSubmit={(v) =>
+              api
+                .createFolder(v)
+                .then(() => {
+                  qc.invalidateQueries({ queryKey: ["folders"] });
+                  showToast(t("app.folderCreated"));
+                })
+                .catch(reportError)
+            }
+            onClose={() => setNewFolder(false)}
+          />
+        )}
+      </Suspense>
 
       <ToastHost />
     </>

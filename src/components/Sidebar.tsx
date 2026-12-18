@@ -1,6 +1,14 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
@@ -12,9 +20,10 @@ import type { ArticleQuery, Feed, Folder, Tag, Topic } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
-import PromptDialog from "./PromptDialog";
-import TopicEditorDialog from "./TopicEditorDialog";
-import TopicHealthDialog from "./TopicHealthDialog";
+
+const PromptDialog = lazy(() => import("./PromptDialog"));
+const TopicEditorDialog = lazy(() => import("./TopicEditorDialog"));
+const TopicHealthDialog = lazy(() => import("./TopicHealthDialog"));
 
 interface Props {
   onAddFeed: () => void;
@@ -1225,30 +1234,32 @@ function Sidebar({
           onClose={() => setMenu(null)}
         />
       )}
-      {topicEditor && (
-        <TopicEditorDialog
-          topic={topicEditor.topic ?? null}
-          initialSeedTag={topicEditor.seedTag}
-          onSaved={() => refreshTopics()}
-          onClose={() => setTopicEditor(null)}
-        />
-      )}
-      {topicHealth && (
-        <TopicHealthDialog
-          topicId={topicHealth.id}
-          topicName={topicHealth.name}
-          onClose={() => setTopicHealth(null)}
-        />
-      )}
-      {prompt && (
-        <PromptDialog
-          title={prompt.title}
-          initialValue={prompt.initial}
-          placeholder={prompt.placeholder}
-          onSubmit={prompt.onSubmit}
-          onClose={() => setPrompt(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {topicEditor && (
+          <TopicEditorDialog
+            topic={topicEditor.topic ?? null}
+            initialSeedTag={topicEditor.seedTag}
+            onSaved={() => refreshTopics()}
+            onClose={() => setTopicEditor(null)}
+          />
+        )}
+        {topicHealth && (
+          <TopicHealthDialog
+            topicId={topicHealth.id}
+            topicName={topicHealth.name}
+            onClose={() => setTopicHealth(null)}
+          />
+        )}
+        {prompt && (
+          <PromptDialog
+            title={prompt.title}
+            initialValue={prompt.initial}
+            placeholder={prompt.placeholder}
+            onSubmit={prompt.onSubmit}
+            onClose={() => setPrompt(null)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

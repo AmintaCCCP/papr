@@ -41,9 +41,9 @@ import type { ArticleDetail } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
+import { IntegrationIcon } from "./IntegrationIcon";
 import Lightbox from "./Lightbox";
 import RelatedArticles from "./RelatedArticles";
-import { IntegrationIcon } from "./SettingsDialog";
 import TagPicker from "./TagPicker";
 import TriageBadge from "./TriageBadge";
 
