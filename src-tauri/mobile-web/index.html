@@ -82,6 +82,12 @@
           <input id="search-input" type="search" class="search-input" placeholder="Search articles..." />
         </div>
 
+        <div id="list-connection-banner" class="connection-banner hidden" role="status" aria-live="polite">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span class="connection-text"></span>
+          <button type="button" class="connection-retry-btn"></button>
+        </div>
+
         <div id="dedup-bar" class="dedup-bar hidden">
           <span id="dedup-status" class="dedup-status"></span>
           <button id="dedup-cancel-btn" class="dedup-cancel" type="button"></button>
@@ -100,6 +106,11 @@
           </button>
           <div id="briefing-head-title" class="reader-feed-name">AI Briefing</div>
         </header>
+        <div id="briefing-connection-banner" class="connection-banner hidden" role="status" aria-live="polite">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span class="connection-text"></span>
+          <button type="button" class="connection-retry-btn"></button>
+        </div>
         <div class="briefing-controls">
           <div id="briefing-days" class="briefing-days" role="group">
             <button type="button" data-days="1" class="active"></button>
@@ -138,6 +149,12 @@
             </button>
           </div>
         </header>
+
+        <div id="reader-connection-banner" class="connection-banner hidden" role="status" aria-live="polite">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span class="connection-text"></span>
+          <button type="button" class="connection-retry-btn"></button>
+        </div>
 
         <main id="reader-scroll" class="reader-scroll">
           <article id="reader-article" class="reader-article"></article>
@@ -212,6 +229,39 @@
         <div class="sheet-title" id="sheet-title">分享到集成</div>
         <div id="sheet-list" class="sheet-list"></div>
         <button id="sheet-cancel" class="sheet-cancel">取消</button>
+      </div>
+
+      <!-- Confirmation Action Sheet -->
+      <div id="confirm-backdrop" class="sheet-backdrop hidden"></div>
+      <div id="confirm-sheet" class="action-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+        <div class="sheet-handle"></div>
+        <div class="sheet-title" id="confirm-title"></div>
+        <p class="sheet-message" id="confirm-message"></p>
+        <button id="confirm-ok" type="button" class="sheet-primary"></button>
+        <button id="confirm-cancel" type="button" class="sheet-cancel"></button>
+      </div>
+
+      <!-- In-app Pairing Sheet -->
+      <div id="pair-backdrop" class="sheet-backdrop pair-backdrop hidden"></div>
+      <div id="pair-sheet" class="action-sheet pair-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="pair-title" aria-describedby="pair-desc">
+        <div class="sheet-handle"></div>
+        <div class="sheet-title" id="pair-title"></div>
+        <p class="sheet-message" id="pair-desc"></p>
+        <form id="pair-form" class="pair-form" novalidate>
+          <label class="pair-label" for="pair-token-input" id="pair-input-label"></label>
+          <input
+            id="pair-token-input"
+            class="pair-input"
+            type="text"
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+          />
+          <div id="pair-error" class="pair-error hidden" role="alert"></div>
+          <button id="pair-submit" type="submit" class="sheet-primary"></button>
+          <button id="pair-cancel" type="button" class="sheet-cancel"></button>
+        </form>
       </div>
 
       <!-- Toast -->

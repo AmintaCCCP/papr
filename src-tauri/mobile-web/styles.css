@@ -1042,3 +1042,247 @@ html.is-standalone .app-shell {
 .briefing-prose a {
   color: var(--accent);
 }
+
+/* ── Connection Status Banner ── */
+.connection-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px calc(14px + var(--safe-right)) 8px calc(14px + var(--safe-left));
+  background: rgba(184, 90, 58, 0.14);
+  border-bottom: 1px solid rgba(184, 90, 58, 0.24);
+  color: var(--text);
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.connection-banner.is-reconnecting {
+  background: var(--bg-elevated);
+  border-bottom-color: var(--border);
+}
+
+.connection-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
+.connection-banner.is-reconnecting .connection-dot {
+  animation: pulse-dot 1.1s ease-in-out infinite;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+.connection-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.connection-retry-btn {
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.connection-retry-btn:active {
+  background: var(--bg-elevated);
+}
+
+.connection-retry-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+/* ── Loading Skeletons ── */
+.skeleton-card {
+  display: flex;
+  gap: 12px;
+  padding: 13px 12px;
+  margin-bottom: 8px;
+  border-radius: 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.skeleton-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.skeleton-line,
+.skeleton-thumb {
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  animation: skeleton-pulse 1.3s ease-in-out infinite;
+}
+
+.skeleton-line.is-meta {
+  width: 42%;
+  height: 12px;
+}
+
+.skeleton-line.is-title {
+  width: 92%;
+  height: 16px;
+}
+
+.skeleton-line.is-excerpt {
+  width: 76%;
+  height: 13px;
+}
+
+.skeleton-thumb {
+  width: 76px;
+  height: 76px;
+  border-radius: 10px;
+  flex-shrink: 0;
+}
+
+@keyframes skeleton-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+/* ── Persistent Error / Reconnect / Pair State Card ── */
+.state-card {
+  margin: 28px auto;
+  max-width: 420px;
+  padding: 22px 18px;
+  border-radius: 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.state-card-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.state-card-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.state-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.state-card-btn {
+  border: none;
+  border-radius: 10px;
+  background: var(--accent);
+  color: #fff;
+  padding: 9px 18px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.state-card-btn.is-secondary {
+  background: var(--bg-elevated);
+  color: var(--text);
+}
+
+.state-card-btn:active {
+  opacity: 0.85;
+}
+
+/* ── Confirmation & Pairing Action Sheets ── */
+.pair-backdrop {
+  z-index: 48;
+}
+
+.pair-sheet {
+  z-index: 49;
+}
+
+.sheet-message {
+  margin: 0 0 14px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.sheet-primary {
+  width: 100%;
+  padding: 13px;
+  border-radius: 12px;
+  border: none;
+  background: var(--accent);
+  color: #fff;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  margin-bottom: 8px;
+}
+
+.sheet-primary:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.pair-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pair-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.pair-input {
+  width: 100%;
+  height: 44px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  padding: 0 12px;
+  font-size: 15px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  outline: none;
+}
+
+.pair-input:focus {
+  border-color: var(--accent);
+}
+
+.pair-error {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--accent);
+  padding: 2px 2px 4px;
+}
+
