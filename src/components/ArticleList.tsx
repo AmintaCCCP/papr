@@ -6,7 +6,17 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDedupJob } from "../dedup";
@@ -31,12 +41,13 @@ import { reportError, toast, useToasts } from "../toast";
 import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import Icon from "./Icon";
-import TopicDetailList from "./TopicDetailList";
-import TopicEditorDialog from "./TopicEditorDialog";
-import TopicHealthDialog from "./TopicHealthDialog";
-import TopicTimelineView from "./TopicTimelineView";
 import TriageBadge from "./TriageBadge";
-import TriageDrawer from "./TriageDrawer";
+
+const TopicDetailList = lazy(() => import("./TopicDetailList"));
+const TopicEditorDialog = lazy(() => import("./TopicEditorDialog"));
+const TopicHealthDialog = lazy(() => import("./TopicHealthDialog"));
+const TopicTimelineView = lazy(() => import("./TopicTimelineView"));
+const TriageDrawer = lazy(() => import("./TriageDrawer"));
 
 const PAGE = 60;
 
@@ -50,7 +61,7 @@ interface Hover {
   left: number;
 }
 
-export default function ArticleList({ onToast }: Props) {
+function ArticleList({ onToast }: Props) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const actions = useArticleActions(toast.error);
@@ -118,8 +129,9 @@ export default function ArticleList({ onToast }: Props) {
   // filters or scroll (see the locate effect below).
   const readerBackStackLen = useUi((s) => s.readerBackStack.length);
   const pendingListRefresh = useUi((s) => s.pendingListRefresh);
-  const dedup = useDedupJob();
-  const dedupRunning = dedup.phase === "scanning" || dedup.phase === "merging";
+  const dedupRunning = useDedupJob(
+    (s) => s.phase === "scanning" || s.phase === "merging",
+  );
 
   const translateSetting = useQuery({
     queryKey: ["setting", "translate_target_lang"],
@@ -139,7 +151,6 @@ export default function ArticleList({ onToast }: Props) {
     translateSetting.isFetched && translateEngineSetting.isFetched;
   const listTranslateMode =
     listTranslateModeSetting.data === "auto" ? "auto" : "off";
-  const listTranslationJobs = useListTranslation((s) => s.jobs);
   const enqueueListTranslation = useListTranslation((s) => s.enqueue);
 
   const feeds = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
@@ -458,16 +469,55 @@ export default function ArticleList({ onToast }: Props) {
     setTopicViewMode,
   ]);
 
-  // The palette can toggle the drawer from any view. When the drawer is not
-  // rendered at all (protected view or a triage pill), TriageDrawer has no
-  // listener, so answer here instead of the palette command doing nothing.
+  const lowCount = triageCounts.data?.lowReview ?? 0;
+
+  // The palette and `Alt+D` can toggle the drawer from any view. When the
+  // drawer is not rendered (protected view, triage pill, or empty low-priority
+  // queue where TriageDrawer is intentionally not mounted/loaded), answer here
+  // instead of silently dropping the command.
   useEffect(() => {
-    if (!triageProtected && triageFilter === "all") return;
-    const onToggle = () => toast.show(t("triage.drawerUnavailable"));
-    window.addEventListener("papr:triage-toggle-drawer", onToggle);
-    return () =>
-      window.removeEventListener("papr:triage-toggle-drawer", onToggle);
-  }, [triageProtected, triageFilter, t]);
+    if (triageProtected || triageFilter !== "all") {
+      const onToggle = () => toast.show(t("triage.drawerUnavailable"));
+      window.addEventListener("papr:triage-toggle-drawer", onToggle);
+      return () =>
+        window.removeEventListener("papr:triage-toggle-drawer", onToggle);
+    }
+    if (timelineMode || lowCount > 0) return;
+    const onEmptyToggle = () => {
+      useToasts.getState().push({
+        text: t("triage.drawerEmpty"),
+        tone: "default",
+        duration: 4000,
+      });
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (isComposingKey(e)) return;
+      if (
+        !e.altKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey ||
+        e.code !== "KeyD"
+      )
+        return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) {
+        return;
+      }
+      e.preventDefault();
+      onEmptyToggle();
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("papr:triage-toggle-drawer", onEmptyToggle);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("papr:triage-toggle-drawer", onEmptyToggle);
+    };
+  }, [triageProtected, triageFilter, timelineMode, lowCount, t]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowEstimate =
@@ -840,31 +890,41 @@ export default function ArticleList({ onToast }: Props) {
     }
   };
 
-  const onHover = (a: ArticleSummary, e: React.MouseEvent) => {
-    if (
-      e.target instanceof Element &&
-      e.target.closest("[data-no-hover-preview]")
-    ) {
-      leaveHover();
-      return;
-    }
-    window.clearTimeout(hoverTimer.current);
-    // Hold the row element, not a rect snapshot: the preview only appears
-    // 650ms later, and the list is scrollable — measuring at hover time would
-    // anchor the preview to where the row *was*, so a scroll during the delay
-    // (a common "scroll, then pause on a row" gesture) leaves it floating over
-    // unrelated rows or off-screen. Re-measure inside the timer instead, when
-    // the preview actually opens, so it tracks the row's live position.
-    const row = e.currentTarget;
-    hoverTimer.current = window.setTimeout(() => {
-      const rect = row.getBoundingClientRect();
-      setHover({ article: a, top: rect.top + 4, left: rect.right + 12 });
-    }, 650);
-  };
-  const leaveHover = () => {
+  const leaveHover = useCallback(() => {
     window.clearTimeout(hoverTimer.current);
     setHover(null);
-  };
+  }, []);
+  const onHover = useCallback(
+    (a: ArticleSummary, e: React.MouseEvent) => {
+      if (
+        e.target instanceof Element &&
+        e.target.closest("[data-no-hover-preview]")
+      ) {
+        leaveHover();
+        return;
+      }
+      window.clearTimeout(hoverTimer.current);
+      // Hold the row element, not a rect snapshot: the preview only appears
+      // 650ms later, and the list is scrollable — measuring at hover time would
+      // anchor the preview to where the row *was*, so a scroll during the delay
+      // (a common "scroll, then pause on a row" gesture) leaves it floating over
+      // unrelated rows or off-screen. Re-measure inside the timer instead, when
+      // the preview actually opens, so it tracks the row's live position.
+      const row = e.currentTarget;
+      hoverTimer.current = window.setTimeout(() => {
+        const rect = row.getBoundingClientRect();
+        setHover({ article: a, top: rect.top + 4, left: rect.right + 12 });
+      }, 650);
+    },
+    [leaveHover],
+  );
+  const onRowContextMenu = useCallback(
+    (a: ArticleSummary, e: React.MouseEvent) => {
+      e.preventDefault();
+      setMenu({ x: e.clientX, y: e.clientY, article: a });
+    },
+    [],
+  );
 
   const articleMenu = (a: ArticleSummary): MenuEntry[] => [
     ...(a.articleKind === "ai_merged"
@@ -1020,13 +1080,6 @@ export default function ArticleList({ onToast }: Props) {
     query.kind !== "starred" &&
     query.kind !== "readLater" &&
     query.kind !== "aiDedup";
-  // Position of the open article within this run's merged digests, so the
-  // banner's prev/next step through them in creation order. -1 = the open
-  // article (if any) isn't one of them; "next" then starts at the first.
-  const mergedIds = dedup.mergedArticleIds;
-  const mergedIdx = selectedId == null ? -1 : mergedIds.indexOf(selectedId);
-  const dedupStart = dedup.start;
-  const [undoingRun, setUndoingRun] = useState(false);
 
   return (
     // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
@@ -1220,7 +1273,7 @@ export default function ArticleList({ onToast }: Props) {
                   query.kind === "topic"
                     ? queryLabel
                     : t(`smart.${query.kind}`);
-                void dedupStart(query, scopeTitle, () => {
+                void useDedupJob.getState().start(query, scopeTitle, () => {
                   actions.refreshAfterBulk();
                 });
               }}
@@ -1364,154 +1417,33 @@ export default function ArticleList({ onToast }: Props) {
           </div>
         )}
 
-        {dedup.phase !== "idle" && (
-          <div className="list-dedup-bar" role="status">
-            <span className="list-dedup-bar-text">
-              {dedup.phase === "scanning" &&
-                t("dedup.scanning", { count: dedup.candidateCount })}
-              {dedup.phase === "merging" &&
-                t("dedup.merging", {
-                  // Failed clusters are finished clusters — count them so the
-                  // index doesn't stall one behind after each failure.
-                  current: Math.min(
-                    dedup.doneClusters + dedup.failedCount + 1,
-                    Math.max(1, dedup.clusterCount),
-                  ),
-                  total: dedup.clusterCount,
-                  topic: dedup.currentTopic,
-                })}
-              {dedup.phase === "done" &&
-                (dedup.cancelled
-                  ? t("dedup.doneCancelled", { clusters: dedup.clusterCount })
-                  : dedup.clusterCount > 0
-                    ? t("dedup.doneSummary", {
-                        sources: dedup.mergedSourceCount,
-                        clusters: dedup.clusterCount,
-                      })
-                    : dedup.failedCount > 0
-                      ? t("dedup.doneAllFailed", { count: dedup.failedCount })
-                      : t("dedup.noDuplicates"))}
-              {dedup.phase === "error" &&
-                (dedup.errorMessage || t("error.unknown"))}
-            </span>
-
-            {(dedup.phase === "scanning" || dedup.phase === "merging") && (
-              <button
-                type="button"
-                className="list-dedup-bar-action"
-                onClick={() => dedup.cancel()}
-              >
-                {t("dedup.cancel")}
-              </button>
-            )}
-
-            {dedup.phase === "done" && dedup.firstMergedArticleId != null && (
-              <button
-                type="button"
-                className="list-dedup-bar-action"
-                onClick={() => openArticle(dedup.firstMergedArticleId!)}
-              >
-                {t("dedup.openFirst")}
-              </button>
-            )}
-
-            {dedup.phase === "done" && mergedIds.length > 0 && (
-              <>
-                <button
-                  type="button"
-                  className="list-dedup-bar-action"
-                  disabled={mergedIdx <= 0}
-                  onClick={() => openArticle(mergedIds[mergedIdx - 1])}
-                >
-                  {t("dedup.prev")}
-                </button>
-                <button
-                  type="button"
-                  className="list-dedup-bar-action"
-                  disabled={mergedIdx >= mergedIds.length - 1}
-                  onClick={() => openArticle(mergedIds[mergedIdx + 1])}
-                >
-                  {t("dedup.next")}
-                </button>
-              </>
-            )}
-
-            {dedup.phase === "done" &&
-              dedup.clusterCount > 0 &&
-              dedup.runId && (
-                <button
-                  type="button"
-                  className="list-dedup-bar-action"
-                  disabled={undoingRun}
-                  onClick={async () => {
-                    if (undoingRun || !dedup.runId) return;
-                    setUndoingRun(true);
-                    // Pin this undo to the run it started from: a newer run may
-                    // begin while the IPC call is in flight, and only the
-                    // matching banner may be dismissed afterwards.
-                    const runIdAtClick = dedup.runId;
-                    const mergedIdsAtClick = dedup.mergedArticleIds;
-                    try {
-                      const res = await api.dedupUndoRun(runIdAtClick);
-                      actions.refreshAfterBulk();
-                      useUi.getState().removeBackStackEntries(mergedIdsAtClick);
-                      const curSelected = useUi.getState().selectedArticleId;
-                      if (
-                        curSelected != null &&
-                        mergedIdsAtClick.includes(curSelected)
-                      ) {
-                        openArticle(res.restoredArticleIds[0] ?? null);
-                      }
-                      if (useDedupJob.getState().runId === runIdAtClick) {
-                        dedup.dismissBanner();
-                      }
-                      onToast(
-                        t("dedup.undoneToast", {
-                          count: res.restoredArticleIds.length,
-                        }),
-                      );
-                    } catch (e) {
-                      reportError(e);
-                    } finally {
-                      setUndoingRun(false);
-                    }
-                  }}
-                >
-                  {t("dedup.undoRun")}
-                </button>
-              )}
-
-            {(dedup.phase === "done" || dedup.phase === "error") && (
-              <button
-                type="button"
-                className="list-dedup-bar-action"
-                aria-label={t("common.close")}
-                onClick={() => dedup.dismissBanner()}
-              >
-                <Icon name="x" size={11} />
-              </button>
-            )}
-          </div>
-        )}
+        <DedupStatusBar
+          onRefreshAfterBulk={actions.refreshAfterBulk}
+          onToast={onToast}
+        />
       </div>
 
       {timelineMode && topicId != null && (
-        <TopicTimelineView
-          key={topicId}
-          topicId={topicId}
-          topicName={currentTopic?.name ?? queryLabel}
-          days={topicDays}
-          onDaysChange={setTopicDays}
-          onOpenArticle={(id) => openArticle(id)}
-          selectedArticleId={selectedId}
-        />
+        <Suspense fallback={null}>
+          <TopicTimelineView
+            key={topicId}
+            topicId={topicId}
+            topicName={currentTopic?.name ?? queryLabel}
+            days={topicDays}
+            onDaysChange={setTopicDays}
+            onOpenArticle={(id) => openArticle(id)}
+            selectedArticleId={selectedId}
+          />
+        </Suspense>
       )}
       {topicDetailMode && topicId != null && (
-        <TopicDetailList
-          topicId={topicId}
-          onOpenHealth={() => setTopicHealthId(topicId)}
-          onRunTriage={() => startTriage()}
-        />
+        <Suspense fallback={null}>
+          <TopicDetailList
+            topicId={topicId}
+            onOpenHealth={() => setTopicHealthId(topicId)}
+            onRunTriage={() => startTriage()}
+          />
+        </Suspense>
       )}
       {!timelineMode && !topicDetailMode && (
         <div className="list-scroll" ref={scrollRef}>
@@ -1600,16 +1532,6 @@ export default function ArticleList({ onToast }: Props) {
               {vItems.map((vi) => {
                 const a = items[vi.index];
                 const feed = feedById[a.feedId];
-                const liveTranslation =
-                  listTranslationJobs[
-                    listTranslationKey(a.id, targetLang, translateEngine)
-                  ];
-                const rt = resolveRowTranslation(
-                  a,
-                  liveTranslation,
-                  listTranslateMode,
-                  t("error.unknown"),
-                );
                 return (
                   // Key by the virtual slot, not the article id. The window of
                   // rendered rows is a fixed band that slides as you scroll, so
@@ -1633,113 +1555,20 @@ export default function ArticleList({ onToast }: Props) {
                       transform: `translateY(${vi.start}px)`,
                     }}
                   >
-                    {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
-                    {/* biome-ignore lint/a11y/useFocusableInteractive: pre-existing accessibility pattern preserved during Biome adoption */}
-                    <div
-                      className={`art ${viewMode === "card" ? "card" : ""} ${
-                        selectedId === a.id ? "active" : ""
-                      } ${a.isRead ? "read" : ""}`}
-                      role="option"
-                      id={`option-article-${a.id}`}
-                      aria-selected={selectedId === a.id}
-                      onClick={() => openArticle(a.id)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        setMenu({ x: e.clientX, y: e.clientY, article: a });
-                      }}
-                      onMouseEnter={(e) => onHover(a, e)}
-                      onMouseLeave={leaveHover}
-                    >
-                      {viewMode === "card" && showCardThumbs && (
-                        <CardThumb article={a} />
-                      )}
-                      <div className="art-head">
-                        {!a.isRead && <span className="art-dot" />}
-                        <span className="art-feed">{a.feedTitle}</span>
-                        {a.articleKind === "ai_merged" ? (
-                          // A merged digest may live inside a non-RSS feed (the
-                          // Feed-scope merge hangs it on the merged feed) — the
-                          // AI badge replaces the platform badge there, never
-                          // stacks with it. Doesn't depend on `feed` resolving:
-                          // global/folder virtual sources aren't in listFeeds.
-                          <span className="src-badge ai-merged-badge">
-                            <Icon name="layers" size={10} />
-                            {t("dedup.mergedBadge", {
-                              count: a.mergedSourceCount,
-                            })}
-                          </span>
-                        ) : (
-                          feed &&
-                          feed.sourceType !== "rss" &&
-                          // An rsshub subscription reads like an ordinary RSS
-                          // feed (it literally is one — served by the local
-                          // engine), so it gets no source badge.
-                          feed.sourceType !== "rsshub" && (
-                            <span className="src-badge">{feed.sourceType}</span>
-                          )
-                        )}
-                        <span className="art-sep">·</span>
-                        <span className="art-time">
-                          {relTime(a.publishedAt)}
-                        </span>
-                        {(rt.isTranslating || rt.error) && (
-                          // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
-                          // biome-ignore lint/a11y/useAriaPropsSupportedByRole: pre-existing accessibility pattern preserved during Biome adoption
-                          <span
-                            className={`art-translate-status ${
-                              rt.error ? "error" : "loading"
-                            }`}
-                            data-no-hover-preview
-                            title={
-                              rt.error ||
-                              t("articleList.translateStatusLoading")
-                            }
-                            aria-label={
-                              rt.error ||
-                              t("articleList.translateStatusLoading")
-                            }
-                            onMouseEnter={leaveHover}
-                          >
-                            <Icon
-                              name={rt.error ? "alert" : "refresh"}
-                              size={11}
-                              className={rt.error ? undefined : "spinning"}
-                            />
-                          </span>
-                        )}
-                        {a.isStarred && (
-                          <span className="art-star">
-                            <Icon name="star-fill" size={12} />
-                          </span>
-                        )}
-                        {a.readLater && !a.isStarred && (
-                          <span className="art-star">
-                            <Icon name="bookmark-fill" size={12} />
-                          </span>
-                        )}
-                      </div>
-                      <div className="art-title-row">
-                        <h3
-                          className="art-title"
-                          title={rt.hasTranslation ? a.title : undefined}
-                        >
-                          {rt.title}
-                        </h3>
-                        <TriageBadge triage={a.triage} variant="row" />
-                      </div>
-                      {rt.snippet && (
-                        <p
-                          className="art-snippet"
-                          title={
-                            rt.hasTranslation
-                              ? (a.snippet ?? undefined)
-                              : undefined
-                          }
-                        >
-                          {rt.snippet}
-                        </p>
-                      )}
-                    </div>
+                    <ArticleListRow
+                      article={a}
+                      feed={feed}
+                      selected={selectedId === a.id}
+                      viewMode={viewMode}
+                      showCardThumbs={showCardThumbs}
+                      targetLang={targetLang}
+                      translateEngine={translateEngine}
+                      listTranslateMode={listTranslateMode}
+                      onOpen={openArticle}
+                      onContextMenu={onRowContextMenu}
+                      onHover={onHover}
+                      onLeaveHover={leaveHover}
+                    />
                   </div>
                 );
               })}
@@ -1762,25 +1591,31 @@ export default function ArticleList({ onToast }: Props) {
         </div>
       )}
 
-      {/* The drawer is a second full list; in timeline mode there is nothing
-          for it to page through, and keeping it mounted only burns layout. */}
-      {!triageProtected && triageFilter === "all" && !timelineMode && (
-        <TriageDrawer
-          query={query}
-          unreadOnly={unreadOnly}
-          lowCount={triageCounts.data?.lowReview ?? 0}
-          onOpenArticle={(id) => {
-            // Switch to the Low pill so the opened row exists in the visible
-            // list (and `article_index` can locate it); `All` folds it away.
-            setTriageFilter("low");
-            openArticle(id);
-          }}
-          onRescued={() => {
-            void qc.invalidateQueries({ queryKey: ["triage-counts"] });
-            void qc.invalidateQueries({ queryKey: ["articles"] });
-          }}
-        />
-      )}
+      {/* The drawer is a second full list; in timeline mode or when there are
+          no low-priority items, keep it unmounted so its chunk is not loaded
+          on startup and it does not burn layout. */}
+      {!triageProtected &&
+        triageFilter === "all" &&
+        !timelineMode &&
+        lowCount > 0 && (
+          <Suspense fallback={null}>
+            <TriageDrawer
+              query={query}
+              unreadOnly={unreadOnly}
+              lowCount={lowCount}
+              onOpenArticle={(id) => {
+                // Switch to the Low pill so the opened row exists in the visible
+                // list (and `article_index` can locate it); `All` folds it away.
+                setTriageFilter("low");
+                openArticle(id);
+              }}
+              onRescued={() => {
+                void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+                void qc.invalidateQueries({ queryKey: ["articles"] });
+              }}
+            />
+          </Suspense>
+        )}
 
       {hover && <HoverPreview {...hover} feedTitle={hover.article.feedTitle} />}
 
@@ -1793,34 +1628,36 @@ export default function ArticleList({ onToast }: Props) {
         />
       )}
 
-      {topicHealthId != null && (
-        <TopicHealthDialog
-          topicId={topicHealthId}
-          topicName={
-            topicsQuery.data?.find((tp) => tp.id === topicHealthId)?.name ??
-            queryLabel
-          }
-          onClose={() => setTopicHealthId(null)}
-        />
-      )}
-      {/* Mount only once the target topic has loaded: mounting with `null` would
-          turn "edit" into "create" and never re-initialise the blank fields. */}
-      {editTopic && (
-        <TopicEditorDialog
-          topic={editTopic}
-          onSaved={() => {
-            void qc.invalidateQueries({ queryKey: ["topics"] });
-            void qc.invalidateQueries({ queryKey: ["articles"] });
-            void qc.invalidateQueries({
-              queryKey: ["topic-timeline", editTopic.id],
-            });
-            void qc.invalidateQueries({
-              queryKey: ["topic-articles", editTopic.id],
-            });
-          }}
-          onClose={() => setTopicEditId(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {topicHealthId != null && (
+          <TopicHealthDialog
+            topicId={topicHealthId}
+            topicName={
+              topicsQuery.data?.find((tp) => tp.id === topicHealthId)?.name ??
+              queryLabel
+            }
+            onClose={() => setTopicHealthId(null)}
+          />
+        )}
+        {/* Mount only once the target topic has loaded: mounting with `null` would
+            turn "edit" into "create" and never re-initialise the blank fields. */}
+        {editTopic && (
+          <TopicEditorDialog
+            topic={editTopic}
+            onSaved={() => {
+              void qc.invalidateQueries({ queryKey: ["topics"] });
+              void qc.invalidateQueries({ queryKey: ["articles"] });
+              void qc.invalidateQueries({
+                queryKey: ["topic-timeline", editTopic.id],
+              });
+              void qc.invalidateQueries({
+                queryKey: ["topic-articles", editTopic.id],
+              });
+            }}
+            onClose={() => setTopicEditId(null)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
@@ -1887,3 +1724,288 @@ function HoverPreview({
     </div>
   );
 }
+
+/** Isolated dedup progress/completion bar so streaming IPC events re-render
+ *  only this strip rather than the entire `ArticleList`. */
+const DedupStatusBar = memo(function DedupStatusBar({
+  onRefreshAfterBulk,
+  onToast,
+}: {
+  onRefreshAfterBulk: () => void;
+  onToast: (msg: string) => void;
+}) {
+  const { t } = useTranslation();
+  const dedup = useDedupJob();
+  const selectedId = useUi((s) => s.selectedArticleId);
+  const openArticle = useUi((s) => s.openArticle);
+  const [undoingRun, setUndoingRun] = useState(false);
+
+  if (dedup.phase === "idle") return null;
+
+  // Position of the open article within this run's merged digests, so the
+  // banner's prev/next step through them in creation order. -1 = the open
+  // article (if any) isn't one of them; "next" then starts at the first.
+  const mergedIds = dedup.mergedArticleIds;
+  const mergedIdx = selectedId == null ? -1 : mergedIds.indexOf(selectedId);
+
+  return (
+    <div className="list-dedup-bar" role="status">
+      <span className="list-dedup-bar-text">
+        {dedup.phase === "scanning" &&
+          t("dedup.scanning", { count: dedup.candidateCount })}
+        {dedup.phase === "merging" &&
+          t("dedup.merging", {
+            // Failed clusters are finished clusters — count them so the
+            // index doesn't stall one behind after each failure.
+            current: Math.min(
+              dedup.doneClusters + dedup.failedCount + 1,
+              Math.max(1, dedup.clusterCount),
+            ),
+            total: dedup.clusterCount,
+            topic: dedup.currentTopic,
+          })}
+        {dedup.phase === "done" &&
+          (dedup.cancelled
+            ? t("dedup.doneCancelled", { clusters: dedup.clusterCount })
+            : dedup.clusterCount > 0
+              ? t("dedup.doneSummary", {
+                  sources: dedup.mergedSourceCount,
+                  clusters: dedup.clusterCount,
+                })
+              : dedup.failedCount > 0
+                ? t("dedup.doneAllFailed", { count: dedup.failedCount })
+                : t("dedup.noDuplicates"))}
+        {dedup.phase === "error" && (dedup.errorMessage || t("error.unknown"))}
+      </span>
+
+      {(dedup.phase === "scanning" || dedup.phase === "merging") && (
+        <button
+          type="button"
+          className="list-dedup-bar-action"
+          onClick={() => dedup.cancel()}
+        >
+          {t("dedup.cancel")}
+        </button>
+      )}
+
+      {dedup.phase === "done" && dedup.firstMergedArticleId != null && (
+        <button
+          type="button"
+          className="list-dedup-bar-action"
+          onClick={() => openArticle(dedup.firstMergedArticleId!)}
+        >
+          {t("dedup.openFirst")}
+        </button>
+      )}
+
+      {dedup.phase === "done" && mergedIds.length > 0 && (
+        <>
+          <button
+            type="button"
+            className="list-dedup-bar-action"
+            disabled={mergedIdx <= 0}
+            onClick={() => openArticle(mergedIds[mergedIdx - 1])}
+          >
+            {t("dedup.prev")}
+          </button>
+          <button
+            type="button"
+            className="list-dedup-bar-action"
+            disabled={mergedIdx >= mergedIds.length - 1}
+            onClick={() => openArticle(mergedIds[mergedIdx + 1])}
+          >
+            {t("dedup.next")}
+          </button>
+        </>
+      )}
+
+      {dedup.phase === "done" && dedup.clusterCount > 0 && dedup.runId && (
+        <button
+          type="button"
+          className="list-dedup-bar-action"
+          disabled={undoingRun}
+          onClick={async () => {
+            if (undoingRun || !dedup.runId) return;
+            setUndoingRun(true);
+            // Pin this undo to the run it started from: a newer run may
+            // begin while the IPC call is in flight, and only the
+            // matching banner may be dismissed afterwards.
+            const runIdAtClick = dedup.runId;
+            const mergedIdsAtClick = dedup.mergedArticleIds;
+            try {
+              const res = await api.dedupUndoRun(runIdAtClick);
+              onRefreshAfterBulk();
+              useUi.getState().removeBackStackEntries(mergedIdsAtClick);
+              const curSelected = useUi.getState().selectedArticleId;
+              if (
+                curSelected != null &&
+                mergedIdsAtClick.includes(curSelected)
+              ) {
+                openArticle(res.restoredArticleIds[0] ?? null);
+              }
+              if (useDedupJob.getState().runId === runIdAtClick) {
+                dedup.dismissBanner();
+              }
+              onToast(
+                t("dedup.undoneToast", {
+                  count: res.restoredArticleIds.length,
+                }),
+              );
+            } catch (e) {
+              reportError(e);
+            } finally {
+              setUndoingRun(false);
+            }
+          }}
+        >
+          {t("dedup.undoRun")}
+        </button>
+      )}
+
+      {(dedup.phase === "done" || dedup.phase === "error") && (
+        <button
+          type="button"
+          className="list-dedup-bar-action"
+          aria-label={t("common.close")}
+          onClick={() => dedup.dismissBanner()}
+        >
+          <Icon name="x" size={11} />
+        </button>
+      )}
+    </div>
+  );
+});
+
+/** Per-row article preview subscribing only to its own `listTranslationKey`
+ *  so single-article translation updates never re-render `ArticleList` or
+ *  sibling rows. */
+const ArticleListRow = memo(function ArticleListRow({
+  article: a,
+  feed,
+  selected,
+  viewMode,
+  showCardThumbs,
+  targetLang,
+  translateEngine,
+  listTranslateMode,
+  onOpen,
+  onContextMenu,
+  onHover,
+  onLeaveHover,
+}: {
+  article: ArticleSummary;
+  feed: Feed | undefined;
+  selected: boolean;
+  viewMode: "list" | "card";
+  showCardThumbs: boolean;
+  targetLang: string;
+  translateEngine: string;
+  listTranslateMode: "auto" | "off";
+  onOpen: (id: number) => void;
+  onContextMenu: (article: ArticleSummary, e: React.MouseEvent) => void;
+  onHover: (article: ArticleSummary, e: React.MouseEvent) => void;
+  onLeaveHover: () => void;
+}) {
+  const { t } = useTranslation();
+  const translationKey = listTranslationKey(a.id, targetLang, translateEngine);
+  const liveTranslation = useListTranslation((s) => s.jobs[translationKey]);
+  const rt = resolveRowTranslation(
+    a,
+    liveTranslation,
+    listTranslateMode,
+    t("error.unknown"),
+  );
+
+  return (
+    /* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */
+    /* biome-ignore lint/a11y/useFocusableInteractive: pre-existing accessibility pattern preserved during Biome adoption */
+    <div
+      className={`art ${viewMode === "card" ? "card" : ""} ${
+        selected ? "active" : ""
+      } ${a.isRead ? "read" : ""}`}
+      role="option"
+      id={`option-article-${a.id}`}
+      aria-selected={selected}
+      onClick={() => onOpen(a.id)}
+      onContextMenu={(e) => onContextMenu(a, e)}
+      onMouseEnter={(e) => onHover(a, e)}
+      onMouseLeave={onLeaveHover}
+    >
+      {viewMode === "card" && showCardThumbs && <CardThumb article={a} />}
+      <div className="art-head">
+        {!a.isRead && <span className="art-dot" />}
+        <span className="art-feed">{a.feedTitle}</span>
+        {a.articleKind === "ai_merged" ? (
+          // A merged digest may live inside a non-RSS feed (the
+          // Feed-scope merge hangs it on the merged feed) — the
+          // AI badge replaces the platform badge there, never
+          // stacks with it. Doesn't depend on `feed` resolving:
+          // global/folder virtual sources aren't in listFeeds.
+          <span className="src-badge ai-merged-badge">
+            <Icon name="layers" size={10} />
+            {t("dedup.mergedBadge", {
+              count: a.mergedSourceCount,
+            })}
+          </span>
+        ) : (
+          feed &&
+          feed.sourceType !== "rss" &&
+          // An rsshub subscription reads like an ordinary RSS
+          // feed (it literally is one — served by the local
+          // engine), so it gets no source badge.
+          feed.sourceType !== "rsshub" && (
+            <span className="src-badge">{feed.sourceType}</span>
+          )
+        )}
+        <span className="art-sep">·</span>
+        <span className="art-time">{relTime(a.publishedAt)}</span>
+        {(rt.isTranslating || rt.error) && (
+          // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
+          // biome-ignore lint/a11y/useAriaPropsSupportedByRole: pre-existing accessibility pattern preserved during Biome adoption
+          <span
+            className={`art-translate-status ${rt.error ? "error" : "loading"}`}
+            data-no-hover-preview
+            title={rt.error || t("articleList.translateStatusLoading")}
+            aria-label={rt.error || t("articleList.translateStatusLoading")}
+            onMouseEnter={onLeaveHover}
+          >
+            <Icon
+              name={rt.error ? "alert" : "refresh"}
+              size={11}
+              className={rt.error ? undefined : "spinning"}
+            />
+          </span>
+        )}
+        {a.isStarred && (
+          <span className="art-star">
+            <Icon name="star-fill" size={12} />
+          </span>
+        )}
+        {a.readLater && !a.isStarred && (
+          <span className="art-star">
+            <Icon name="bookmark-fill" size={12} />
+          </span>
+        )}
+      </div>
+      <div className="art-title-row">
+        <h3
+          className="art-title"
+          title={rt.hasTranslation ? a.title : undefined}
+        >
+          {rt.title}
+        </h3>
+        <TriageBadge triage={a.triage} variant="row" />
+      </div>
+      {rt.snippet && (
+        <p
+          className="art-snippet"
+          title={rt.hasTranslation ? (a.snippet ?? undefined) : undefined}
+        >
+          {rt.snippet}
+        </p>
+      )}
+    </div>
+  );
+});
+
+export default memo(ArticleList);

@@ -5,12 +5,10 @@
 // The active language is also mirrored into the backend settings table so the
 // Rust side (e.g. the "new articles" notification) can localise its own text.
 
-import i18n from "i18next";
+import i18n, { type BackendModule } from "i18next";
 import { initReactI18next } from "react-i18next";
 import * as api from "./api";
 import en from "./locales/en.json";
-import ja from "./locales/ja.json";
-import zh from "./locales/zh.json";
 
 export type Language = "zh" | "en" | "ja";
 
@@ -23,6 +21,35 @@ export const LANGUAGES: { code: Language; label: string }[] = [
 
 const STORAGE_KEY = "language";
 const SUPPORTED: Language[] = LANGUAGES.map((l) => l.code);
+
+const LOCALE_LOADERS: Record<
+  Exclude<Language, "en">,
+  () => Promise<{ default: Record<string, unknown> }>
+> = {
+  zh: () => import("./locales/zh.json"),
+  ja: () => import("./locales/ja.json"),
+};
+
+const localeBackend: BackendModule = {
+  type: "backend",
+  init() {},
+  read(language, _namespace, callback) {
+    if (language === "en") {
+      callback(null, en);
+      return;
+    }
+    const loader = LOCALE_LOADERS[language as Exclude<Language, "en">];
+    if (!loader) {
+      callback(null, en);
+      return;
+    }
+    loader()
+      .then((mod) => callback(null, mod.default))
+      .catch((err) =>
+        callback(err instanceof Error ? err : new Error(String(err)), null),
+      );
+  },
+};
 
 /** Resolve the startup language: saved choice → system locale → English. */
 export function detectLanguage(): Language {
@@ -46,23 +73,25 @@ function persistToBackend(lang: Language): void {
 /** Switch the active language and remember it across launches. */
 export function setLanguage(lang: Language): void {
   localStorage.setItem(STORAGE_KEY, lang);
-  i18n.changeLanguage(lang);
+  void i18n.changeLanguage(lang);
   document.documentElement.lang = lang;
   persistToBackend(lang);
 }
 
-const startupLang = detectLanguage();
+export const startupLang = detectLanguage();
 
-i18n.use(initReactI18next).init({
-  resources: {
-    zh: { translation: zh },
-    en: { translation: en },
-    ja: { translation: ja },
-  },
-  lng: startupLang,
-  fallbackLng: "en",
-  interpolation: { escapeValue: false },
-});
+export const i18nReady = i18n
+  .use(localeBackend)
+  .use(initReactI18next)
+  .init({
+    resources: {
+      en: { translation: en },
+    },
+    partialBundledLanguages: true,
+    lng: startupLang,
+    fallbackLng: "en",
+    interpolation: { escapeValue: false },
+  });
 
 // Reflect the detected language onto <html lang> — index.html hardcodes a
 // default, so without this a non-zh user starts with the wrong lang attr
