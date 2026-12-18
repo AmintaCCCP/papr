@@ -8020,15 +8020,21 @@ pub fn article_tag_map(
     article_ids: &[i64],
 ) -> AppResult<HashMap<i64, HashSet<String>>> {
     let mut out: HashMap<i64, HashSet<String>> = HashMap::new();
-    let mut stmt = conn.prepare(
-        "SELECT article_id, tag_norm FROM article_ai_tags
-         WHERE article_id = ?1",
-    )?;
-    for id in article_ids {
-        let tags = stmt
-            .query_map(params![id], |r| r.get::<_, String>(1))?
-            .collect::<Result<HashSet<_>, _>>()?;
-        out.insert(*id, tags);
+    for chunk in article_ids.chunks(ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT article_id, tag_norm FROM article_ai_tags
+             WHERE article_id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(chunk.iter().map(|id| Value::Integer(*id))),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )?;
+        for row in rows {
+            let (article_id, tag_norm) = row?;
+            out.entry(article_id).or_default().insert(tag_norm);
+        }
     }
     Ok(out)
 }
