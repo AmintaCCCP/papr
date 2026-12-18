@@ -17,6 +17,7 @@ import * as api from "./api";
 import ArticleList from "./components/ArticleList";
 import BudgetGuardBanner from "./components/BudgetGuardBanner";
 import type { CommandAction } from "./components/CommandPalette";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import Icon from "./components/Icon";
 import PlayerBar from "./components/PlayerBar";
 import Reader from "./components/Reader";
@@ -184,6 +185,7 @@ export default function App() {
         settings.open ||
         addFeed ||
         explore ||
+        rsshubMarket ||
         newFolder ||
         !!editFeed ||
         topicModalCount > 0,
@@ -193,6 +195,7 @@ export default function App() {
     settings.open,
     addFeed,
     explore,
+    rsshubMarket,
     newFolder,
     editFeed,
     topicModalCount,
@@ -904,30 +907,40 @@ export default function App() {
         <div
           className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${briefingOpen ? "briefing-mode" : ""}`}
         >
-          <Sidebar
-            onAddFeed={handleAddFeed}
-            onExplore={handleExplore}
-            onOpenSettings={openSettings}
-            onSearchClick={handleSearchClick}
-            onEditFeed={handleEditFeed}
-            onRefresh={doRefresh}
-            refreshing={refreshing}
-            onToast={showToast}
-          />
+          <SidebarBoundary briefingOpen={briefingOpen}>
+            <Sidebar
+              onAddFeed={handleAddFeed}
+              onExplore={handleExplore}
+              onOpenSettings={openSettings}
+              onSearchClick={handleSearchClick}
+              onEditFeed={handleEditFeed}
+              onRefresh={doRefresh}
+              refreshing={refreshing}
+              onToast={showToast}
+            />
+          </SidebarBoundary>
           {briefingOpen ? (
-            <Suspense fallback={null}>
-              <AIBriefingView />
-            </Suspense>
+            <ErrorBoundary variant="pane" resetKeys={[briefingOpen]}>
+              <Suspense fallback={null}>
+                <AIBriefingView />
+              </Suspense>
+            </ErrorBoundary>
           ) : (
             <>
-              <ArticleList onToast={showToast} />
-              <Reader onToast={showToast} />
+              <ArticleListBoundary briefingOpen={briefingOpen}>
+                <ArticleList onToast={showToast} />
+              </ArticleListBoundary>
+              <ReaderBoundary briefingOpen={briefingOpen}>
+                <Reader onToast={showToast} />
+              </ReaderBoundary>
             </>
           )}
           {aiChatMounted && (
-            <Suspense fallback={null}>
-              <AIChatPanel open={aiChatOpen} onClose={handleCloseAiChat} />
-            </Suspense>
+            <AIChatBoundary aiChatOpen={aiChatOpen}>
+              <Suspense fallback={null}>
+                <AIChatPanel open={aiChatOpen} onClose={handleCloseAiChat} />
+              </Suspense>
+            </AIChatBoundary>
           )}
           {/* Pane resize handles. Hidden in focus mode (the sidebar + list are
               hidden then, collapsing the grid to a single reader column). They
@@ -970,93 +983,200 @@ export default function App() {
         <PlayerBar />
       </div>
 
-      <Suspense fallback={null}>
-        {cpOpen && (
-          <CommandPalette
-            open={cpOpen}
-            onClose={() => setCpOpen(false)}
-            onAction={handleCommand}
-            onNavigateFeed={navigateFeed}
-            onNavigateArticle={navigateArticle}
-          />
-        )}
+      <ErrorBoundary
+        variant="pane"
+        className="pane-error--modal"
+        resetKeys={[
+          cpOpen,
+          settings.open,
+          settings.section,
+          addFeed,
+          explore,
+          editFeed?.id ?? null,
+          rsshubMarket,
+          newFolder,
+        ]}
+        onDismiss={() => {
+          setCpOpen(false);
+          setSettings({ open: false });
+          setAddFeed(false);
+          setAddFeedUrl(undefined);
+          setExplore(false);
+          setEditFeed(null);
+          setRsshubMarket(false);
+          setNewFolder(false);
+        }}
+      >
+        <Suspense fallback={null}>
+          {cpOpen && (
+            <CommandPalette
+              open={cpOpen}
+              onClose={() => setCpOpen(false)}
+              onAction={handleCommand}
+              onNavigateFeed={navigateFeed}
+              onNavigateArticle={navigateArticle}
+            />
+          )}
 
-        {settings.open && (
-          <SettingsDialog
-            onClose={() => setSettings({ open: false })}
-            onToast={showToast}
-            initialSection={settings.section}
-            onAddFeed={() => {
-              setSettings({ open: false });
-              setAddFeed(true);
-            }}
-            onOpenMarketplace={() => {
-              setSettings({ open: false });
-              setRsshubMarket(true);
-            }}
-          />
-        )}
+          {settings.open && (
+            <SettingsDialog
+              onClose={() => setSettings({ open: false })}
+              onToast={showToast}
+              initialSection={settings.section}
+              onAddFeed={() => {
+                setSettings({ open: false });
+                setAddFeed(true);
+              }}
+              onOpenMarketplace={() => {
+                setSettings({ open: false });
+                setRsshubMarket(true);
+              }}
+            />
+          )}
 
-        {addFeed && (
-          <AddFeedDialog
-            onClose={() => {
-              setAddFeed(false);
-              setAddFeedUrl(undefined);
-            }}
-            onToast={showToast}
-            initialUrl={addFeedUrl}
-          />
-        )}
+          {addFeed && (
+            <AddFeedDialog
+              onClose={() => {
+                setAddFeed(false);
+                setAddFeedUrl(undefined);
+              }}
+              onToast={showToast}
+              initialUrl={addFeedUrl}
+            />
+          )}
 
-        {explore && (
-          <ExploreDialog
-            onClose={() => setExplore(false)}
-            onToast={showToast}
-          />
-        )}
+          {explore && (
+            <ExploreDialog
+              onClose={() => setExplore(false)}
+              onToast={showToast}
+            />
+          )}
 
-        {editFeed && (
-          <EditFeedDialog
-            feed={editFeed}
-            onToast={showToast}
-            onClose={() => setEditFeed(null)}
-          />
-        )}
+          {editFeed && (
+            <EditFeedDialog
+              feed={editFeed}
+              onToast={showToast}
+              onClose={() => setEditFeed(null)}
+            />
+          )}
 
-        {rsshubMarket && (
-          <RsshubMarketplaceDialog
-            onClose={() => setRsshubMarket(false)}
-            onToast={showToast}
-            onOpenEngineSettings={() => {
-              // The browser-flavor engine is installed from the settings page's
-              // engine card (subscriptions section) — same place as the
-              // standard engine.
-              setRsshubMarket(false);
-              openSettings("subscriptions");
-            }}
-          />
-        )}
+          {rsshubMarket && (
+            <RsshubMarketplaceDialog
+              onClose={() => setRsshubMarket(false)}
+              onToast={showToast}
+              onOpenEngineSettings={() => {
+                // The browser-flavor engine is installed from the settings page's
+                // engine card (subscriptions section) — same place as the
+                // standard engine.
+                setRsshubMarket(false);
+                openSettings("subscriptions");
+              }}
+            />
+          )}
 
-        {newFolder && (
-          <PromptDialog
-            title={t("app.newFolderTitle")}
-            placeholder={t("app.folderNamePlaceholder")}
-            onSubmit={(v) =>
-              api
-                .createFolder(v)
-                .then(() => {
-                  qc.invalidateQueries({ queryKey: ["folders"] });
-                  showToast(t("app.folderCreated"));
-                })
-                .catch(reportError)
-            }
-            onClose={() => setNewFolder(false)}
-          />
-        )}
-      </Suspense>
+          {newFolder && (
+            <PromptDialog
+              title={t("app.newFolderTitle")}
+              placeholder={t("app.folderNamePlaceholder")}
+              onSubmit={(v) =>
+                api
+                  .createFolder(v)
+                  .then(() => {
+                    qc.invalidateQueries({ queryKey: ["folders"] });
+                    showToast(t("app.folderCreated"));
+                  })
+                  .catch(reportError)
+              }
+              onClose={() => setNewFolder(false)}
+            />
+          )}
+        </Suspense>
+      </ErrorBoundary>
 
       <ToastHost />
     </>
+  );
+}
+
+/** Isolated pane error boundaries that subscribe to navigation state locally so
+ *  switching feeds or articles clears a crashed pane without re-rendering App. */
+function SidebarBoundary({
+  briefingOpen,
+  children,
+}: {
+  briefingOpen: boolean;
+  children: React.ReactNode;
+}) {
+  const query = useUi((s) => s.query);
+  const queryValue = "value" in query ? query.value : null;
+  return (
+    <ErrorBoundary
+      variant="pane"
+      resetKeys={[query.kind, queryValue, briefingOpen]}
+    >
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+function ArticleListBoundary({
+  briefingOpen,
+  children,
+}: {
+  briefingOpen: boolean;
+  children: React.ReactNode;
+}) {
+  const query = useUi((s) => s.query);
+  const unreadOnly = useUi((s) => s.unreadOnly);
+  const sortOldest = useUi((s) => s.sortOldest);
+  const triageFilter = useUi((s) => s.triageFilter);
+  const listAnchor = useUi((s) => s.listAnchor);
+  const queryValue = "value" in query ? query.value : null;
+  return (
+    <ErrorBoundary
+      variant="pane"
+      resetKeys={[
+        query.kind,
+        queryValue,
+        unreadOnly,
+        sortOldest,
+        triageFilter,
+        listAnchor,
+        briefingOpen,
+      ]}
+    >
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+function ReaderBoundary({
+  briefingOpen,
+  children,
+}: {
+  briefingOpen: boolean;
+  children: React.ReactNode;
+}) {
+  const selectedArticleId = useUi((s) => s.selectedArticleId);
+  return (
+    <ErrorBoundary variant="pane" resetKeys={[selectedArticleId, briefingOpen]}>
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+function AIChatBoundary({
+  aiChatOpen,
+  children,
+}: {
+  aiChatOpen: boolean;
+  children: React.ReactNode;
+}) {
+  const selectedArticleId = useUi((s) => s.selectedArticleId);
+  return (
+    <ErrorBoundary variant="pane" resetKeys={[aiChatOpen, selectedArticleId]}>
+      {children}
+    </ErrorBoundary>
   );
 }
 

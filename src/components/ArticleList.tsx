@@ -622,13 +622,39 @@ function ArticleList({ onToast }: Props) {
   ]);
 
   // Prepending a newer page shifts loaded rows down, so the viewport would
-  // jump. Before paint, nudge the scroll position down by the height the
-  // content above the viewport grew. Estimate-based (exact for the uniform
-  // list rows; a hair off for cards). Guarded by the list signature so a
-  // *new* list (feed switch, filter, anchor jump) — which also moves
-  // `baseOffset` — isn't mistaken for a prepend.
+  // jump. Before paint, compute the anchor row's new offset from the
+  // virtualizer and adjust scrollTop so the row stays at the exact same
+  // `offsetInViewport` it held before the prepend. Because newly prepended
+  // variable-height cards / bilingual rows initially report `rowEstimate` and
+  // settle to their measured heights on the next frame(s), keep a short-lived
+  // reconciliation handle that re-pins the anchor row whenever `totalSize`
+  // shifts until measurements settle or the user scrolls.
   const prevBaseRef = useRef(baseOffset);
   const listSigRef = useRef("");
+  const pendingPrependAnchorRef = useRef<{
+    id: number;
+    index: number;
+    offsetInViewport: number;
+    lastAppliedScrollTop: number;
+  } | null>(null);
+  const prependSettleTimerRef = useRef<number | null>(null);
+  const clearPendingPrependAnchor = useCallback(() => {
+    pendingPrependAnchorRef.current = null;
+    if (prependSettleTimerRef.current != null) {
+      window.clearTimeout(prependSettleTimerRef.current);
+      prependSettleTimerRef.current = null;
+    }
+  }, []);
+  const schedulePrependSettle = useCallback(() => {
+    if (prependSettleTimerRef.current != null) {
+      window.clearTimeout(prependSettleTimerRef.current);
+    }
+    prependSettleTimerRef.current = window.setTimeout(() => {
+      prependSettleTimerRef.current = null;
+      pendingPrependAnchorRef.current = null;
+    }, 250);
+  }, []);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useLayoutEffect(() => {
     const sig = `${JSON.stringify(query)}|${unreadOnly}|${sortOldest}|${listAnchor}`;
@@ -641,39 +667,60 @@ function ArticleList({ onToast }: Props) {
       // can't consume stale capture.
       prevAnchorRef.current = null;
       prevPageIdsRef.current = null;
+      clearPendingPrependAnchor();
       return; // new list context — not a prepend, don't touch the scroll
     }
     if (baseOffset < prev) {
       const el = scrollRef.current;
       if (el) {
-        // Compensate by where the viewport's top anchor row actually moved in
-        // the recomputed display order (same dedupe + importance ordering the
-        // render uses, so the delta is measured against what the user sees).
-        // The anchor is the last one captured before the page landed —
-        // re-captured on every scroll while the fetch was in flight (see
-        // useViewportAnchor) — so it is the row under the viewport now, not
-        // the row that was there when the fetch triggered. Under the default
-        // ordering every genuinely new row is prepended
-        // above the anchor and the shift is exactly their count; with the
-        // importance ordering active, new unscored rows sort behind already
-        // scored ones, so a scored anchor doesn't move at all — nudging by
-        // the row count would over-scroll and jump the view. The overlap-
-        // aware row count (see dedupeById) stays as the fallback for a
-        // missing anchor.
         const known = prevPageIdsRef.current;
         const fallback = known
           ? countNewRows(known, browse.data?.pages[0] ?? [])
           : prev - baseOffset;
         const anchor = prevAnchorRef.current;
-        const added = scrollCompensation(
-          anchor ? anchor.index : null,
-          anchor ? anchor.id : null,
-          items,
-          fallback,
-        );
         prevPageIdsRef.current = null;
         prevAnchorRef.current = null;
-        el.scrollTop += added * rowEstimate;
+
+        const anchorAfter =
+          anchor != null ? items.findIndex((row) => row.id === anchor.id) : -1;
+        if (anchor != null && anchorAfter >= 0) {
+          // Ensure measurementsCache covers the newly prepended range before
+          // reading the anchor row's start offset.
+          virt.getTotalSize();
+          const measuredStart =
+            virt.measurementsCache[anchorAfter]?.start ??
+            virt.getOffsetForIndex(anchorAfter, "start")?.[0];
+          if (measuredStart != null) {
+            const targetScrollTop = Math.max(
+              0,
+              measuredStart - anchor.offsetInViewport,
+            );
+            el.scrollTop = targetScrollTop;
+            pendingPrependAnchorRef.current = {
+              id: anchor.id,
+              index: anchorAfter,
+              offsetInViewport: anchor.offsetInViewport,
+              lastAppliedScrollTop: el.scrollTop,
+            };
+            schedulePrependSettle();
+          } else {
+            const added = scrollCompensation(
+              anchor.index,
+              anchor.id,
+              items,
+              fallback,
+            );
+            el.scrollTop += added * rowEstimate;
+          }
+        } else {
+          const added = scrollCompensation(
+            anchor ? anchor.index : null,
+            anchor ? anchor.id : null,
+            items,
+            fallback,
+          );
+          el.scrollTop += added * rowEstimate;
+        }
       }
     }
     // `items` is read for the anchor lookup; it changes whenever `browse.data`
@@ -698,6 +745,61 @@ function ArticleList({ onToast }: Props) {
   // row never jolts the list — it just opens.
   const [reveal, setReveal] = useState<number | null>(null);
   const totalSize = virt.getTotalSize();
+
+  // Reconcile prepend anchor position as newly prepended rows (cards,
+  // multi-line bilingual titles) report their real measured heights.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: totalSize drives reconciliation when virtualizer measurements settle
+  useLayoutEffect(() => {
+    const pending = pendingPrependAnchorRef.current;
+    const el = scrollRef.current;
+    if (!pending || !el) return;
+    // If the user scrolled away from the compensated position, stop fighting
+    // their scroll input immediately.
+    if (Math.abs(el.scrollTop - pending.lastAppliedScrollTop) > 1.5) {
+      clearPendingPrependAnchor();
+      return;
+    }
+    const idx =
+      items[pending.index]?.id === pending.id
+        ? pending.index
+        : items.findIndex((row) => row.id === pending.id);
+    if (idx < 0) {
+      clearPendingPrependAnchor();
+      return;
+    }
+    const measuredStart =
+      virt.measurementsCache[idx]?.start ??
+      virt.getOffsetForIndex(idx, "start")?.[0];
+    if (measuredStart == null) return;
+    const targetScrollTop = Math.max(
+      0,
+      measuredStart - pending.offsetInViewport,
+    );
+    if (Math.abs(el.scrollTop - targetScrollTop) > 0.5) {
+      el.scrollTop = targetScrollTop;
+      pending.index = idx;
+      pending.lastAppliedScrollTop = el.scrollTop;
+      schedulePrependSettle();
+    }
+  }, [totalSize, items, clearPendingPrependAnchor, schedulePrependSettle]);
+
+  // Cancel any pending prepend reconciliation on user interaction or unmount.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return () => clearPendingPrependAnchor();
+    const cancel = () => {
+      if (pendingPrependAnchorRef.current) clearPendingPrependAnchor();
+    };
+    el.addEventListener("wheel", cancel, { passive: true });
+    el.addEventListener("pointerdown", cancel, { passive: true });
+    el.addEventListener("touchstart", cancel, { passive: true });
+    return () => {
+      el.removeEventListener("wheel", cancel);
+      el.removeEventListener("pointerdown", cancel);
+      el.removeEventListener("touchstart", cancel);
+      clearPendingPrependAnchor();
+    };
+  }, [clearPendingPrependAnchor]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     if (reveal == null) return;

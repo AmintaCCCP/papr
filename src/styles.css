@@ -1056,12 +1056,112 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   text-decoration: underline;
 }
 .reader-webview-host {
+  position: relative;
   flex: 1;
   min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   /* Themed floor, not hard `#fff`: the native webview paints over this, but
      until it does, a white tile flashes in the dark theme (the very flash the
      recent window fixes chased). `--paper` is dark in dark mode, cream in light. */
   background: var(--paper);
+}
+.reader-webview-error {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  background: var(--reader);
+  color: var(--ink);
+}
+.reader-webview-error-card,
+.pane-error-card {
+  width: 100%;
+  max-width: 360px;
+  padding: 22px 24px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--hair-strong);
+  box-shadow: var(--shadow-raise);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.reader-webview-error-title,
+.pane-error-title {
+  font-family: var(--serif);
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.35;
+}
+.reader-webview-error-body,
+.pane-error-body {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.reader-webview-error-actions,
+.pane-error-actions {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+.reader-webview-error-btn,
+.pane-error-btn {
+  padding: 6px 13px;
+  font-family: var(--ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  border-radius: 7px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel-2);
+  color: var(--ink);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.reader-webview-error-btn:hover,
+.pane-error-btn:hover {
+  background: var(--hover);
+}
+.reader-webview-error-btn--primary,
+.pane-error-btn--primary {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.reader-webview-error-btn--primary:hover,
+.pane-error-btn--primary:hover {
+  filter: brightness(0.97);
+}
+
+/* Scoped pane ErrorBoundary fallback */
+.pane-error {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--reader);
+  color: var(--ink);
+  box-sizing: border-box;
+}
+.pane-error--modal {
+  position: fixed;
+  inset: 0;
+  z-index: 160;
+  background: rgba(20, 18, 16, 0.32);
+  backdrop-filter: blur(8px);
 }
 
 .article {
@@ -3106,12 +3206,34 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 /* Reader hero (the list-thumbnail shown above the body). It lives on
    `.reader-content`, not inside `.article-body`, so the `.article-body img`
    sizing below does not reach it — without its own constraint a large source
-   image renders at natural size and overflows the column (issue #97). */
-.reader-hero {
-  max-width: 100%;
-  height: auto;
+   image renders at natural size and overflows the column (issue #97).
+   Reserve a stable 16/9 frame while loading and on error so article prose
+   below never shifts vertically. */
+.reader-hero-frame {
+  width: 100%;
+  aspect-ratio: 16 / 9;
   border-radius: 8px;
   margin: 0 0 1.2em;
+  overflow: hidden;
+  background: var(--hover);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.reader-hero-frame--broken {
+  border: 1px solid var(--hair);
+}
+.reader-hero-placeholder {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-family: var(--ui);
+  letter-spacing: 0.01em;
+  user-select: none;
+}
+.reader-hero {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
   display: block;
 }
 .article-body img {
@@ -3121,6 +3243,32 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   margin: 1.2em 0;
   display: block;
   cursor: zoom-in;
+}
+/* Images with intrinsic HTML width/height attributes reserve their exact ratio
+   via browser UA aspect-ratio; give them a quiet surface while loading. */
+.article-body img[data-papr-state="loading"] {
+  background: var(--hover);
+}
+/* Unsized body images (missing width or height) reserve a 16/9 frame so prose
+   never jumps while images stream in or settle. `object-fit: contain` keeps
+   full diagrams and tall screenshots uncropped inside the reserved frame. */
+.article-body img:not([width]),
+.article-body img:not([height]) {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background: var(--hover);
+}
+.article-body img[data-papr-state="loaded"]:not([width]),
+.article-body img[data-papr-state="loaded"]:not([height]) {
+  background: transparent;
+}
+/* Quiet non-collapsing placeholder for images that fail direct load and
+   backend proxy recovery. */
+.article-body img[data-papr-state="error"] {
+  background: var(--hover);
+  border: 1px solid var(--hair);
+  cursor: default;
 }
 
 /* Full-screen image viewer (issue #87) */
