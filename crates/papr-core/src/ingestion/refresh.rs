@@ -136,7 +136,7 @@ async fn upsert_articles(
 enum Outcome {
     NotModified,
     Updated {
-        parsed: parse::ParsedFeed,
+        raw_feed: parse::RawParsedFeed,
         /// Where the document actually came from — the challenge/redirect
         /// chain's final URL, which is the base its relative links resolve
         /// against (not necessarily the `feeds.feed_url` it was requested
@@ -161,9 +161,9 @@ async fn fetch_one(
             doc_url,
             etag,
             last_modified,
-        }) => match parse::parse_feed(&bytes, &doc_url) {
-            Ok(parsed) => Outcome::Updated {
-                parsed,
+        }) => match parse::parse_feed_raw(&bytes, &doc_url) {
+            Ok(raw_feed) => Outcome::Updated {
+                raw_feed,
                 doc_url,
                 etag,
                 last_modified,
@@ -172,6 +172,64 @@ async fn fetch_one(
         },
         Err(e) => Outcome::Failed(e.to_string()),
     }
+}
+
+/// Look up known/tombstoned GUIDs under the DB read lock, release the lock,
+/// and materialize only unseen entries from `raw_feed`.
+async fn materialize_unseen_feed(
+    db: &DbPool,
+    feed_id: i64,
+    raw_feed: parse::RawParsedFeed,
+) -> parse::ParsedFeed {
+    let candidates = raw_feed.candidate_guids();
+    let known = if candidates.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        db.read(move |conn| {
+            db::filter_known_or_tombstoned_guids(conn, feed_id, &candidates).unwrap_or_default()
+        })
+        .await
+    };
+    raw_feed.materialize(&known)
+}
+
+/// Pre-filter fetched RFC822 newsletter messages by GUID against SQLite, then
+/// parse/sanitize only unseen messages outside the DB lock and upsert them.
+async fn ingest_newsletter_messages(
+    db: &DbPool,
+    feed_id: i64,
+    messages: &[Vec<u8>],
+    dedup: bool,
+    rules: &Arc<[crate::models::Rule]>,
+) -> usize {
+    if messages.is_empty() {
+        return 0;
+    }
+    let candidates: Vec<(usize, String)> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, raw)| newsletter::extract_email_guid(raw).map(|guid| (idx, guid)))
+        .collect();
+    let candidate_guids: Vec<String> = candidates.iter().map(|(_, g)| g.clone()).collect();
+    let known = if candidate_guids.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        db.read(move |conn| {
+            db::filter_known_or_tombstoned_guids(conn, feed_id, &candidate_guids)
+                .unwrap_or_default()
+        })
+        .await
+    };
+    // Parse only unseen messages *outside* the DB lock — `email_to_article`
+    // sanitizes HTML and is CPU-bound, so running it under the lock would
+    // starve concurrent queries.
+    let articles: Vec<_> = candidates
+        .into_iter()
+        .filter(|(_, guid)| !known.contains(guid))
+        .filter_map(|(idx, _)| newsletter::email_to_article(&messages[idx]))
+        .map(|p| p.article)
+        .collect();
+    upsert_articles(db, feed_id, &articles, dedup, rules, "newsletter").await
 }
 
 /// Refresh the sources selected by `scope`: fetch with bounded concurrency,
@@ -331,11 +389,12 @@ pub async fn refresh_core(
                 error = Some(e);
             }
             Outcome::Updated {
-                parsed,
+                raw_feed,
                 doc_url,
                 etag,
                 last_modified,
             } => {
+                let parsed = materialize_unseen_feed(db, feed_id, raw_feed).await;
                 new_here +=
                     upsert_articles(db, feed_id, &parsed.articles, dedup, &rules, "rss").await;
                 // Promote a still-generic `'rss'` feed to its real kind now that
@@ -481,16 +540,8 @@ async fn poll_newsletters(
         };
         match fetched {
             Ok(messages) => {
-                // Parse the RFC822 bytes into articles *before* taking the DB
-                // lock — `email_to_article` sanitizes HTML and is CPU-bound, so
-                // doing it inside the locked scope would starve concurrent queries.
-                let articles: Vec<_> = messages
-                    .iter()
-                    .filter_map(|raw| newsletter::email_to_article(raw))
-                    .map(|p| p.article)
-                    .collect();
                 total_new +=
-                    upsert_articles(db, feed_id, &articles, dedup, rules, "newsletter").await;
+                    ingest_newsletter_messages(db, feed_id, &messages, dedup, rules).await;
                 db.write(move |conn| {
                     let _ = db::touch_feed(conn, feed_id);
                 })
@@ -1318,9 +1369,9 @@ async fn poll_rsshub(
                     doc_url,
                     etag,
                     last_modified,
-                }) => match parse::parse_feed(&bytes, &doc_url) {
-                    Ok(parsed) => Outcome::Updated {
-                        parsed,
+                }) => match parse::parse_feed_raw(&bytes, &doc_url) {
+                    Ok(raw_feed) => Outcome::Updated {
+                        raw_feed,
                         doc_url,
                         etag,
                         last_modified,
@@ -1354,11 +1405,12 @@ async fn poll_rsshub(
                 .await;
             }
             Outcome::Updated {
-                parsed,
+                raw_feed,
                 doc_url: _,
                 etag,
                 last_modified,
             } => {
+                let parsed = materialize_unseen_feed(db, feed_id, raw_feed).await;
                 total_new +=
                     upsert_articles(db, feed_id, &parsed.articles, dedup, rules, "rsshub").await;
                 db.write(move |conn| {
@@ -1515,5 +1567,270 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains(r#"<a href="https://example.com/page">https://example.com/page</a>"#));
+    }
+
+    #[tokio::test]
+    async fn steady_state_http_refresh_skips_sanitization_and_promotes_podcast() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rss_body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Podcast Show</title>
+    <link>https://pod.example.com</link>
+    <item>
+      <guid>ep-existing</guid>
+      <title>Existing Episode</title>
+      <link>https://pod.example.com/ep1</link>
+      <description><![CDATA[<p>Existing HTML</p><img data-src="https://pod.example.com/1.jpg">]]></description>
+      <enclosure url="https://cdn.example.com/ep1.mp3" type="audio/mpeg" length="1024" />
+    </item>
+    <item>
+      <guid>ep-tombstoned</guid>
+      <title>Purged Episode</title>
+      <link>https://pod.example.com/ep2</link>
+      <description><![CDATA[<p>Purged HTML</p><img src="https://pod.example.com/2.jpg">]]></description>
+      <enclosure url="https://cdn.example.com/ep2.mp3" type="audio/mpeg" length="2048" />
+    </item>
+  </channel>
+</rss>"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_owned = rss_body.to_string();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body_owned.len(),
+                body_owned
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("refresh_test.db")).unwrap();
+        let feed_url = format!("http://{addr}/feed.xml");
+        let feed_id = db
+            .write(move |conn| {
+                let fid = db::insert_feed(
+                    conn,
+                    &feed_url,
+                    None,
+                    "Podcast Show",
+                    None,
+                    SourceType::Rss,
+                    None,
+                )
+                .unwrap();
+                let existing = db::NewArticle {
+                    guid: "ep-existing".into(),
+                    url: Some("https://pod.example.com/ep1".into()),
+                    title: "Existing Episode".into(),
+                    author: None,
+                    summary: Some("Existing HTML".into()),
+                    content_html: Some("<p>Existing HTML</p>".into()),
+                    body_text: "Existing HTML".into(),
+                    image_url: None,
+                    published_at: None,
+                    enclosures: Vec::new(),
+                };
+                db::upsert_article(conn, fid, &existing, false, &[]).unwrap();
+                conn.execute(
+                    "INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, ?2)",
+                    rusqlite::params![fid, "ep-tombstoned"],
+                )
+                .unwrap();
+                fid
+            })
+            .await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        crate::sanitize::test_counters::reset();
+        let summary = refresh_core(&db, &client, None, RefreshScope::Feed(feed_id), |_| {})
+            .await
+            .unwrap();
+        let counts = crate::sanitize::test_counters::snapshot();
+        server.await.unwrap();
+
+        assert_eq!(summary.new_articles, 0);
+        assert_eq!(
+            counts.sanitize, 0,
+            "steady-state HTTP refresh must not sanitize existing or tombstoned entries"
+        );
+        assert_eq!(
+            counts.html_to_text, 0,
+            "steady-state HTTP refresh must not run html_to_text on existing or tombstoned entries"
+        );
+        assert_eq!(
+            counts.first_image, 0,
+            "steady-state HTTP refresh must not run first_image on existing or tombstoned entries"
+        );
+
+        // Tombstoned entry must not be re-inserted, and generic RSS feed must promote to Podcast.
+        let (article_count, source_type) = db
+            .read(move |conn| {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM articles WHERE feed_id = ?1",
+                        rusqlite::params![feed_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let feed = db::feed_by_id(conn, feed_id).unwrap().unwrap();
+                (count, feed.source_type)
+            })
+            .await;
+        assert_eq!(article_count, 1, "tombstoned entry must not be re-inserted");
+        assert_eq!(
+            source_type,
+            SourceType::Podcast.as_str(),
+            "still-generic podcast feed must promote even when all entries are known"
+        );
+    }
+
+    #[tokio::test]
+    async fn newsletter_refresh_skips_existing_and_tombstoned_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("newsletter_test.db")).unwrap();
+        let feed_id = db
+            .write(|conn| {
+                let fid = db::insert_feed(
+                    conn,
+                    "imap://me@example.com:993/Newsletters",
+                    None,
+                    "Newsletters",
+                    None,
+                    SourceType::Newsletter,
+                    None,
+                )
+                .unwrap();
+                let existing = db::NewArticle {
+                    guid: "existing@news.test".into(),
+                    url: None,
+                    title: "Existing".into(),
+                    author: Some("News".into()),
+                    summary: Some("old".into()),
+                    content_html: Some("<p>old</p>".into()),
+                    body_text: "old".into(),
+                    image_url: None,
+                    published_at: None,
+                    enclosures: Vec::new(),
+                };
+                db::upsert_article(conn, fid, &existing, false, &[]).unwrap();
+                conn.execute(
+                    "INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, ?2)",
+                    rusqlite::params![fid, "tombstoned@news.test"],
+                )
+                .unwrap();
+                fid
+            })
+            .await;
+
+        let mk_html_mail = |id: &str, title: &str| -> Vec<u8> {
+            format!(
+                "From: News <news@site.com>\r\n\
+Subject: {title}\r\n\
+Message-ID: <{id}>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<html><body><h1>{title}</h1><p>Body with <img data-src=\"https://ex.com/a.png\"></p></body></html>\r\n"
+            )
+            .into_bytes()
+        };
+
+        let existing_mail = mk_html_mail("existing@news.test", "Existing");
+        let tombstoned_mail = mk_html_mail("tombstoned@news.test", "Tombstoned");
+        let fresh_mail = mk_html_mail("fresh@news.test", "Fresh Issue");
+        let rules: Arc<[crate::models::Rule]> = Arc::from([]);
+
+        // Steady-state: only existing + tombstoned messages -> zero sanitization.
+        crate::sanitize::test_counters::reset();
+        let inserted = ingest_newsletter_messages(
+            &db,
+            feed_id,
+            &[existing_mail.clone(), tombstoned_mail.clone()],
+            false,
+            &rules,
+        )
+        .await;
+        let counts = crate::sanitize::test_counters::snapshot();
+        assert_eq!(inserted, 0);
+        assert_eq!(counts.sanitize, 0);
+        assert_eq!(counts.html_to_text, 0);
+        assert_eq!(counts.first_image, 0);
+
+        // Mixed batch: only the single unseen newsletter is sanitized and inserted.
+        crate::sanitize::test_counters::reset();
+        let inserted = ingest_newsletter_messages(
+            &db,
+            feed_id,
+            &[existing_mail, tombstoned_mail, fresh_mail],
+            false,
+            &rules,
+        )
+        .await;
+        let counts = crate::sanitize::test_counters::snapshot();
+        assert_eq!(inserted, 1);
+        assert_eq!(counts.sanitize, 1);
+        assert_eq!(counts.html_to_text, 1);
+    }
+
+    #[tokio::test]
+    async fn materialize_unseen_feed_skips_existing_and_tombstoned_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("rsshub_test.db")).unwrap();
+        let feed_id = db
+            .write(|conn| {
+                let fid = db::insert_feed(
+                    conn,
+                    "rsshub://test/route",
+                    None,
+                    "Test Route",
+                    None,
+                    SourceType::Rsshub,
+                    None,
+                )
+                .unwrap();
+                let existing = db::NewArticle {
+                    guid: "item-1".into(),
+                    url: Some("https://example.com/1".into()),
+                    title: "Item 1".into(),
+                    author: None,
+                    summary: None,
+                    content_html: Some("<p>one</p>".into()),
+                    body_text: "one".into(),
+                    image_url: None,
+                    published_at: None,
+                    enclosures: Vec::new(),
+                };
+                db::upsert_article(conn, fid, &existing, false, &[]).unwrap();
+                conn.execute(
+                    "INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, ?2)",
+                    rusqlite::params![fid, "item-2"],
+                )
+                .unwrap();
+                fid
+            })
+            .await;
+
+        let rss = br#"<?xml version="1.0"?>
+            <rss version="2.0"><channel><title>Route</title>
+              <item><guid>item-1</guid><title>One</title><description><![CDATA[<p>1</p>]]></description></item>
+              <item><guid>item-2</guid><title>Two</title><description><![CDATA[<p>2</p>]]></description></item>
+              <item><guid>item-3</guid><title>Three</title><description><![CDATA[<p>3</p>]]></description></item>
+            </channel></rss>"#;
+
+        let raw = parse::parse_feed_raw(rss, "http://127.0.0.1:1200/test/route").unwrap();
+        crate::sanitize::test_counters::reset();
+        let parsed = materialize_unseen_feed(&db, feed_id, raw).await;
+        let counts = crate::sanitize::test_counters::snapshot();
+        assert_eq!(parsed.articles.len(), 1);
+        assert_eq!(parsed.articles[0].guid, "item-3");
+        assert_eq!(counts.sanitize, 1);
+        assert_eq!(counts.html_to_text, 1);
     }
 }

@@ -2016,6 +2016,51 @@ pub fn filter_existing_guids(
         .collect())
 }
 
+/// Chunk size for `IN (?2, ?3, ...)` GUID pre-filter queries.
+/// SQLite's default `SQLITE_MAX_VARIABLE_NUMBER` is 999 on older builds; 500
+/// GUIDs + 1 `feed_id` = 501 bound variables stays safely below the limit even
+/// when the same placeholders are referenced in both branches of the `UNION`.
+const GUID_LOOKUP_CHUNK_SIZE: usize = 500;
+
+/// Return the subset of candidate `guids` for `feed_id` that already exist in
+/// `articles` (using `UNIQUE(feed_id, guid)`) or `article_tombstones` (using
+/// `PRIMARY KEY (feed_id, guid)`).
+///
+/// Queries SQLite in bounded chunks so refreshes check only incoming candidate
+/// GUIDs without scanning every stored article for the feed.
+pub fn filter_known_or_tombstoned_guids(
+    conn: &Connection,
+    feed_id: i64,
+    guids: &[String],
+) -> AppResult<std::collections::HashSet<String>> {
+    let mut known = std::collections::HashSet::new();
+    if guids.is_empty() {
+        return Ok(known);
+    }
+    for chunk in guids.chunks(GUID_LOOKUP_CHUNK_SIZE) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT guid FROM articles WHERE feed_id = ?1 AND guid IN ({placeholders})
+             UNION
+             SELECT guid FROM article_tombstones WHERE feed_id = ?1 AND guid IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        bind_params.push(&feed_id);
+        for g in chunk {
+            bind_params.push(g);
+        }
+        let rows = stmt.query_map(bind_params.as_slice(), |r| r.get::<_, String>(0))?;
+        for row in rows {
+            known.insert(row?);
+        }
+    }
+    Ok(known)
+}
+
 /// `(feed_id, source_type, feed_url)` for every parser feed, the shape the
 /// parser leg of `refresh_core` needs — `source_type` names the parser that
 /// owns the feed and the feed_url carries its handle / profile id. No
@@ -14118,5 +14163,103 @@ mod tests {
         )
         .unwrap();
         assert!(article_embedding_for_model(&conn, id, "m").unwrap().is_some());
+    }
+
+    #[test]
+    fn filter_known_or_tombstoned_guids_checks_articles_tombstones_and_chunks() {
+        let conn = test_conn();
+        let feed_a = insert_feed(
+            &conn,
+            "https://a.example.com/rss",
+            None,
+            "Feed A",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let feed_b = insert_feed(
+            &conn,
+            "https://b.example.com/rss",
+            None,
+            "Feed B",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        let mk = |guid: &str| NewArticle {
+            guid: guid.to_string(),
+            url: Some(format!("https://a.example.com/{guid}")),
+            title: format!("Title {guid}"),
+            author: None,
+            summary: None,
+            content_html: Some("<p>body</p>".into()),
+            body_text: "body".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+
+        // Existing articles in feed A (one in chunk 1, one past the 500-item chunk boundary).
+        upsert_article(&conn, feed_a, &mk("guid-0005"), false, &[]).unwrap();
+        upsert_article(&conn, feed_a, &mk("guid-0610"), false, &[]).unwrap();
+        // Same guid in another feed must not leak into feed A's lookup.
+        upsert_article(&conn, feed_b, &mk("guid-0010"), false, &[]).unwrap();
+        // Retention tombstones in feed A (one in chunk 1, one in chunk 2) and feed B.
+        conn.execute(
+            "INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, ?2)",
+            params![feed_a, "guid-0020"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, ?2)",
+            params![feed_a, "guid-0620"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, ?2)",
+            params![feed_b, "guid-0030"],
+        )
+        .unwrap();
+
+        let candidates: Vec<String> = (0..650).map(|i| format!("guid-{i:04}")).collect();
+        let found = filter_known_or_tombstoned_guids(&conn, feed_a, &candidates).unwrap();
+        let expected: std::collections::HashSet<String> = [
+            "guid-0005".to_string(),
+            "guid-0020".to_string(),
+            "guid-0610".to_string(),
+            "guid-0620".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(found, expected);
+
+        // Verify the query plan uses covering indexes on both tables (no full table scans).
+        let mut plan_stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT guid FROM articles WHERE feed_id = ?1 AND guid IN (?2, ?3)
+                 UNION
+                 SELECT guid FROM article_tombstones WHERE feed_id = ?1 AND guid IN (?2, ?3)",
+            )
+            .unwrap();
+        let plans: Vec<String> = plan_stmt
+            .query_map(params![feed_a, "guid-0005", "guid-0020"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let joined = plans.join("\n");
+        assert!(
+            joined.contains("SEARCH articles USING COVERING INDEX"),
+            "expected covering index on articles, got:\n{joined}"
+        );
+        assert!(
+            joined.contains("SEARCH article_tombstones USING COVERING INDEX"),
+            "expected covering index on article_tombstones, got:\n{joined}"
+        );
     }
 }

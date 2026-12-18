@@ -62,6 +62,26 @@ pub struct ParsedEmail {
     pub article: NewArticle,
 }
 
+/// Compute the dedup GUID for a parsed email (or headers-only parse):
+/// `Message-ID` when present and non-empty, otherwise a deterministic hash of
+/// the raw RFC822 bytes.
+fn guid_from_message(msg: &mail_parser::Message<'_>, raw: &[u8]) -> String {
+    msg.message_id()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("papr-newsletter-{}", stable_hash(raw)))
+}
+
+/// Extract the dedup GUID from raw RFC822 bytes without decoding MIME bodies
+/// or running HTML sanitization.
+///
+/// Produces the exact same `guid` as [`email_to_article`] so callers can skip
+/// already-ingested or tombstoned newsletters before doing CPU-heavy HTML work.
+pub fn extract_email_guid(raw: &[u8]) -> Option<String> {
+    let msg = MessageParser::default().parse_headers(raw)?;
+    Some(guid_from_message(&msg, raw))
+}
+
 /// Convert one raw RFC822 message into an article.
 ///
 /// Pure and network-free. Mapping:
@@ -136,11 +156,7 @@ pub fn email_to_article(raw: &[u8]) -> Option<ParsedEmail> {
         });
 
     // ── GUID: Message-ID is globally unique; hash the body if missing. ──
-    let guid = msg
-        .message_id()
-        .map(|s| s.to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("papr-newsletter-{}", stable_hash(raw)));
+    let guid = guid_from_message(&msg, raw);
 
     // ── Attachments → enclosures (so podcast-style audio mails still work). ──
     let enclosures: Vec<Enclosure> = msg
@@ -465,5 +481,40 @@ use <div> & such\r\n";
             synthetic_feed_url(&cfg),
             "imap://me@gmail.com@imap.gmail.com:993/Newsletters"
         );
+    }
+
+    #[test]
+    fn extract_email_guid_matches_email_to_article_without_sanitizing() {
+        let html_mail = b"From: News <news@site.com>\r\n\
+Subject: HTML newsletter\r\n\
+Message-ID: <html-guid@site.com>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<html><body><p>Hello</p><img data-src=\"https://ex.com/a.jpg\"></body></html>\r\n";
+
+        let no_id_mail = b"From: a@b.com\r\n\
+Subject: No id\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<p>some content</p>\r\n";
+
+        let degenerate = b"not really an email";
+
+        for raw in [PLAIN, html_mail.as_slice(), no_id_mail.as_slice(), degenerate.as_slice()] {
+            crate::sanitize::test_counters::reset();
+            let guid = extract_email_guid(raw);
+            let counts = crate::sanitize::test_counters::snapshot();
+            assert_eq!(counts.sanitize, 0, "extract_email_guid must not sanitize");
+            assert_eq!(counts.html_to_text, 0, "extract_email_guid must not extract text");
+            assert_eq!(counts.first_image, 0, "extract_email_guid must not scan images");
+
+            let full = email_to_article(raw).expect("email_to_article should parse");
+            assert_eq!(
+                guid.as_deref(),
+                Some(full.article.guid.as_str()),
+                "extract_email_guid must match email_to_article guid"
+            );
+        }
     }
 }
