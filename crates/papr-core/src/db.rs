@@ -2076,6 +2076,61 @@ pub fn filter_existing_guids(
         .collect())
 }
 
+/// Chunk size for `IN (?2, ?3, ...)` GUID pre-filter queries.
+/// SQLite's default `SQLITE_MAX_VARIABLE_NUMBER` is 999 on older builds; 500
+/// GUIDs + 1 `feed_id` = 501 bound variables stays safely below the limit even
+/// when the same placeholders are referenced in both branches of the `UNION`.
+const GUID_LOOKUP_CHUNK_SIZE: usize = 500;
+
+/// The lookup statement for one chunk of `n` GUIDs: `feed_id` binds at `?1`
+/// and the GUIDs at `?2..=?{n + 1}`. The placeholders are numbered so each
+/// value is bound once and referenced by both halves of the `UNION` — a chunk
+/// of `n` GUIDs therefore binds exactly `n + 1` variables, whatever the shape
+/// of the statement. Both halves are served by the `(feed_id, guid)` indexes
+/// (see `filter_known_or_tombstoned_guids_checks_articles_tombstones_and_chunks`).
+fn known_guid_chunk_sql(n: usize) -> String {
+    let placeholders = (0..n)
+        .map(|i| format!("?{}", i + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "SELECT guid FROM articles WHERE feed_id = ?1 AND guid IN ({placeholders})
+         UNION
+         SELECT guid FROM article_tombstones WHERE feed_id = ?1 AND guid IN ({placeholders})"
+    )
+}
+
+/// Return the subset of candidate `guids` for `feed_id` that already exist in
+/// `articles` (using `UNIQUE(feed_id, guid)`) or `article_tombstones` (using
+/// `PRIMARY KEY (feed_id, guid)`).
+///
+/// Queries SQLite in bounded chunks so refreshes check only incoming candidate
+/// GUIDs without scanning every stored article for the feed.
+pub fn filter_known_or_tombstoned_guids(
+    conn: &Connection,
+    feed_id: i64,
+    guids: &[String],
+) -> AppResult<std::collections::HashSet<String>> {
+    let mut known = std::collections::HashSet::new();
+    if guids.is_empty() {
+        return Ok(known);
+    }
+    for chunk in guids.chunks(GUID_LOOKUP_CHUNK_SIZE) {
+        let sql = known_guid_chunk_sql(chunk.len());
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+        bind_params.push(&feed_id);
+        for g in chunk {
+            bind_params.push(g);
+        }
+        let rows = stmt.query_map(bind_params.as_slice(), |r| r.get::<_, String>(0))?;
+        for row in rows {
+            known.insert(row?);
+        }
+    }
+    Ok(known)
+}
+
 /// `(feed_id, source_type, feed_url)` for every parser feed, the shape the
 /// parser leg of `refresh_core` needs — `source_type` names the parser that
 /// owns the feed and the feed_url carries its handle / profile id. No
@@ -15314,5 +15369,154 @@ mod tests {
             .is_empty());
         assert_eq!(embedding_counts(&conn, model, 0).unwrap(), (1, 1));
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn filter_known_or_tombstoned_guids_checks_articles_tombstones_and_chunks() {
+        let mut conn = test_conn();
+        let add_feed = |conn: &Connection, url: &str| {
+            insert_feed(conn, url, None, url, None, SourceType::Rss, None).unwrap()
+        };
+        let feed_id = add_feed(&conn, "https://example.com/archive.xml");
+        let other_feed = add_feed(&conn, "https://example.com/other.xml");
+
+        // 1_100 stored articles + 1_050 tombstones = 2_150 known GUIDs, so a
+        // single lookup of all of them crosses five chunk boundaries
+        // (4 x 500 + 150). A full-archive feed keeps purged items in its
+        // document, so both kinds arrive as candidates on every refresh.
+        let stored: Vec<String> = (0..1_100).map(|i| format!("stored-{i:04}")).collect();
+        let purged: Vec<String> = (0..1_050).map(|i| format!("purged-{i:04}")).collect();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO articles(feed_id, guid, title) VALUES (?1, ?2, 't')")
+                .unwrap();
+            for g in &stored {
+                ins.execute(params![feed_id, g]).unwrap();
+            }
+        }
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, ?2)")
+                .unwrap();
+            for g in &purged {
+                ins.execute(params![feed_id, g]).unwrap();
+            }
+        }
+        // GUIDs that exist only under the *other* feed must never match.
+        tx.execute(
+            "INSERT INTO articles(feed_id, guid, title) VALUES (?1, 'foreign-stored', 't')",
+            params![other_feed],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, 'foreign-purged')",
+            params![other_feed],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let mut candidates = stored.clone();
+        candidates.extend(purged.iter().cloned());
+        candidates
+            .extend(["foreign-stored", "foreign-purged", "fresh-1", "fresh-2"].map(String::from));
+        // A feed may repeat a GUID; duplicates must be harmless.
+        candidates.push(stored[499].clone());
+
+        let known = filter_known_or_tombstoned_guids(&conn, feed_id, &candidates).unwrap();
+        assert_eq!(known.len(), stored.len() + purged.len());
+        for g in stored.iter().chain(purged.iter()) {
+            assert!(
+                known.contains(g),
+                "known GUID {g} dropped by the chunked lookup"
+            );
+        }
+        for g in ["foreign-stored", "foreign-purged", "fresh-1", "fresh-2"] {
+            assert!(!known.contains(g), "{g} must not be known for this feed");
+        }
+
+        // Feed scoping cuts both ways: the other feed only knows its own rows.
+        let known_other = filter_known_or_tombstoned_guids(
+            &conn,
+            other_feed,
+            &["foreign-stored", "foreign-purged", "stored-0000"].map(String::from),
+        )
+        .unwrap();
+        assert_eq!(
+            known_other,
+            ["foreign-stored", "foreign-purged"]
+                .into_iter()
+                .map(String::from)
+                .collect::<HashSet<_>>()
+        );
+
+        // Exact chunk boundaries: 501 tombstoned GUIDs looked up as inputs of
+        // 499, 500 and 501 (and as the lone second chunk) must all come back
+        // complete — an off-by-one in the chunker would drop index 499 or 500.
+        let edge_feed = add_feed(&conn, "https://example.com/edge.xml");
+        let edge: Vec<String> = (0..501).map(|i| format!("edge-{i:03}")).collect();
+        let tx = conn.transaction().unwrap();
+        {
+            let mut ins = tx
+                .prepare("INSERT INTO article_tombstones(feed_id, guid) VALUES (?1, ?2)")
+                .unwrap();
+            for g in &edge {
+                ins.execute(params![edge_feed, g]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        for len in [499usize, 500, 501] {
+            let known = filter_known_or_tombstoned_guids(&conn, edge_feed, &edge[..len]).unwrap();
+            assert_eq!(
+                known.len(),
+                len,
+                "the first {len} edge GUIDs must all be known"
+            );
+        }
+        let tail = filter_known_or_tombstoned_guids(&conn, edge_feed, &edge[500..]).unwrap();
+        assert_eq!(tail.len(), 1, "the lone second-chunk GUID must be found");
+
+        // Empty and all-unknown inputs answer with an empty set.
+        assert!(filter_known_or_tombstoned_guids(&conn, feed_id, &[])
+            .unwrap()
+            .is_empty());
+        assert!(filter_known_or_tombstoned_guids(
+            &conn,
+            feed_id,
+            &["nope-1".to_string(), "nope-2".to_string()]
+        )
+        .unwrap()
+        .is_empty());
+
+        // Both halves of every chunk must be served by the (feed_id, guid)
+        // indexes rather than a scan of the feed's rows — on a large feed a
+        // per-chunk scan would cost more than the sanitizing the pre-filter
+        // saves. Fresh schema, no ANALYZE: the plan must not depend on stats.
+        let explain = |n: usize| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", known_guid_chunk_sql(n)))
+                .unwrap();
+            let mut bind: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(feed_id)];
+            for _ in 0..n {
+                bind.push(Box::new(String::from("g")));
+            }
+            let refs: Vec<&dyn rusqlite::ToSql> = bind.iter().map(|b| b.as_ref()).collect();
+            stmt.query_map(refs.as_slice(), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        for n in [1usize, 2, GUID_LOOKUP_CHUNK_SIZE] {
+            let plan = explain(n).join("\n");
+            assert!(
+                plan.contains("SEARCH articles USING COVERING INDEX"),
+                "articles half must use its covering index:\n{plan}"
+            );
+            assert!(
+                plan.contains("SEARCH article_tombstones USING COVERING INDEX"),
+                "article_tombstones half must use its covering index:\n{plan}"
+            );
+            assert!(!plan.contains("SCAN"), "no table scan expected:\n{plan}");
+        }
     }
 }

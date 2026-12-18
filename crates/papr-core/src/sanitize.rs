@@ -6,8 +6,109 @@ use ego_tree::iter::Edge;
 use lol_html::{element, rewrite_str, RewriteStrSettings};
 use scraper::node::Node;
 use scraper::{Html, Selector};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 use url::Url;
+
+#[cfg(test)]
+pub(crate) mod test_counters {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SANITIZE_CALLS: Cell<usize> = const { Cell::new(0) };
+        static HTML_TO_TEXT_CALLS: Cell<usize> = const { Cell::new(0) };
+        static FIRST_IMAGE_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        pub sanitize: usize,
+        pub html_to_text: usize,
+        pub first_image: usize,
+    }
+
+    pub(crate) fn reset() {
+        SANITIZE_CALLS.with(|c| c.set(0));
+        HTML_TO_TEXT_CALLS.with(|c| c.set(0));
+        FIRST_IMAGE_CALLS.with(|c| c.set(0));
+    }
+
+    pub(crate) fn snapshot() -> Counts {
+        Counts {
+            sanitize: SANITIZE_CALLS.with(|c| c.get()),
+            html_to_text: HTML_TO_TEXT_CALLS.with(|c| c.get()),
+            first_image: FIRST_IMAGE_CALLS.with(|c| c.get()),
+        }
+    }
+
+    pub(super) fn record_sanitize() {
+        SANITIZE_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn record_html_to_text() {
+        HTML_TO_TEXT_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn record_first_image() {
+        FIRST_IMAGE_CALLS.with(|c| c.set(c.get() + 1));
+    }
+}
+
+static BASE_BUILDER: LazyLock<Builder<'static>> = LazyLock::new(base_builder);
+
+static PARSER_BUILDER: LazyLock<Builder<'static>> = LazyLock::new(|| {
+    let mut builder = base_builder();
+    builder.add_generic_attributes(["class"]);
+    // `data-orig-text` keeps the pre-expansion `t.co` label of an X link so
+    // highlights saved against the short link still anchor after a refresh.
+    builder.add_tag_attributes("a", ["data-orig-text"]);
+    builder
+});
+
+static AI_MERGED_BUILDER: LazyLock<Builder<'static>> = LazyLock::new(|| {
+    let mut builder = base_builder();
+    builder
+        .add_url_schemes(["papr"])
+        .add_generic_attributes(["class"])
+        // The deterministic bottom references section is a `<section>` —
+        // ammonia's default tag whitelist has `article`/`aside`/`div` but not
+        // `section`, so it must be allowed explicitly for the digest layout.
+        .add_tags(["section"])
+        .add_tag_attributes("img", ["data-source-url"])
+        .add_tag_attributes("a", ["data-ai-position"]);
+    builder
+});
+
+/// Reusable HTML sanitizer configured once per feed base URL so multi-entry
+/// refreshes avoid rebuilding `ammonia::Builder` and re-parsing `base` for
+/// every article.
+pub struct FeedSanitizer {
+    builder: Option<Builder<'static>>,
+}
+
+impl FeedSanitizer {
+    /// Create a sanitizer for a feed with an optional base URL for relative
+    /// URL rewriting. When `base` is `None` or unparseable, [`BASE_BUILDER`]
+    /// is borrowed directly with zero allocation.
+    pub fn new(base: Option<&str>) -> Self {
+        let builder = base.and_then(|b| Url::parse(b).ok()).map(|url| {
+            let mut b = base_builder();
+            b.url_relative(UrlRelative::RewriteWithBase(url));
+            b
+        });
+        Self { builder }
+    }
+
+    /// Sanitize untrusted HTML using this sanitizer's preconfigured policy.
+    pub fn sanitize(&self, html: &str) -> String {
+        #[cfg(test)]
+        test_counters::record_sanitize();
+
+        let html = promote_lazy_images(html);
+        let builder = self.builder.as_ref().unwrap_or(&BASE_BUILDER);
+        builder.clean(&html).to_string()
+    }
+}
 
 /// Sanitize untrusted HTML for safe rendering inside the reader webview.
 /// Relative URLs are rewritten against `base` so feed images/links resolve.
@@ -17,8 +118,7 @@ pub fn sanitize(html: &str, base: Option<&str>) -> String {
     // and leave `src` empty or a placeholder, and ammonia's default whitelist
     // drops those attributes — so without this the `<img>` reaches the reader
     // with no usable `src` and silently shows nothing. See `promote_lazy_images`.
-    let html = promote_lazy_images(html);
-    clean_with(base_builder(), &html, base)
+    FeedSanitizer::new(base).sanitize(html)
 }
 
 /// The shared ammonia policy: every tag/attribute allowance and the forced
@@ -72,11 +172,28 @@ fn base_builder() -> Builder<'static> {
 
 /// Apply `builder` to already-promoted HTML, rewriting relative URLs against
 /// `base`.
-fn clean_with(mut builder: Builder<'static>, html: &str, base: Option<&str>) -> String {
+fn clean_with_base(
+    static_builder: &Builder<'static>,
+    make_builder: fn() -> Builder<'static>,
+    html: &str,
+    base: Option<&str>,
+) -> String {
     if let Some(b) = base.and_then(|b| Url::parse(b).ok()) {
+        let mut builder = make_builder();
         builder.url_relative(UrlRelative::RewriteWithBase(b));
+        builder.clean(html).to_string()
+    } else {
+        static_builder.clean(html).to_string()
     }
-    builder.clean(html).to_string()
+}
+
+fn parser_builder() -> Builder<'static> {
+    let mut builder = base_builder();
+    builder.add_generic_attributes(["class"]);
+    // `data-orig-text` keeps the pre-expansion `t.co` label of an X link so
+    // highlights saved against the short link still anchor after a refresh.
+    builder.add_tag_attributes("a", ["data-orig-text"]);
+    builder
 }
 
 /// Sanitize content that papr itself generated (the built-in parsers' tweet
@@ -94,12 +211,7 @@ pub fn sanitize_parser(html: &str, base: Option<&str>) -> String {
     // No `promote_lazy_images`: card images are emitted with a real `src` by
     // construction, and running the feed-image recovery here would only add a
     // pass over content we authored.
-    let mut builder = base_builder();
-    builder.add_generic_attributes(["class"]);
-    // `data-orig-text` keeps the pre-expansion `t.co` label of an X link so
-    // highlights saved against the short link still anchor after a refresh.
-    builder.add_tag_attributes("a", ["data-orig-text"]);
-    let cleaned = clean_with(builder, html, base);
+    let cleaned = clean_with_base(&PARSER_BUILDER, parser_builder, html, base);
     keep_parser_classes(&cleaned)
 }
 
@@ -137,17 +249,7 @@ fn keep_parser_classes(html: &str) -> String {
 /// recovery in the reader, and `a[data-ai-position]` (digits only) so the
 /// reader can resolve a stale citation back to its provenance snapshot.
 pub fn sanitize_ai_merged(html: &str) -> String {
-    let mut builder = base_builder();
-    builder
-        .add_url_schemes(["papr"])
-        .add_generic_attributes(["class"])
-        // The deterministic bottom references section is a `<section>` —
-        // ammonia's default tag whitelist has `article`/`aside`/`div` but not
-        // `section`, so it must be allowed explicitly for the digest layout.
-        .add_tags(["section"])
-        .add_tag_attributes("img", ["data-source-url"])
-        .add_tag_attributes("a", ["data-ai-position"]);
-    let cleaned = clean_with(builder, html, None);
+    let cleaned = AI_MERGED_BUILDER.clean(html).to_string();
     filter_ai_merged_attrs(&cleaned)
 }
 
@@ -236,6 +338,20 @@ fn filter_ai_merged_attrs(html: &str) -> String {
     rewrite.unwrap_or_else(|_| html.to_string())
 }
 
+/// Fast ASCII case-insensitive check for markup that can yield an `<img>`
+/// element, so HTML without images skips `lol_html` in [`promote_lazy_images`]
+/// and `scraper` in [`first_image`].
+///
+/// `<ima` is matched in addition to `<img` because the HTML tokenizer rewrites
+/// the legacy `<image>` start tag to `img`: scraper would still find such an
+/// element, so `first_image` must not short-circuit on it. Any other `<ima…`
+/// tag merely takes the slow path.
+fn contains_img_tag(html: &str) -> bool {
+    html.as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"<img") || w.eq_ignore_ascii_case(b"<ima"))
+}
+
 /// Promote a lazy-loaded image's real URL into `src` so it survives `sanitize`.
 /// Lazy-loading feeds ship `<img src="" data-src="https://…">` (or a tiny
 /// `data:` placeholder in `src`, or only a `srcset`); ammonia's default img
@@ -246,7 +362,10 @@ fn filter_ai_merged_attrs(html: &str) -> String {
 /// fallback that handles hosts like `cdnfile.sspai.com`. Runs before `clean`,
 /// so ammonia still has the final say on safety; a rewrite failure falls back
 /// to the original HTML.
-fn promote_lazy_images(html: &str) -> String {
+fn promote_lazy_images(html: &str) -> Cow<'_, str> {
+    if !contains_img_tag(html) {
+        return Cow::Borrowed(html);
+    }
     let handler = element!("img", |el| {
         let has_real_src = el.get_attribute("src").is_some_and(|s| {
             let s = s.trim();
@@ -280,14 +399,16 @@ fn promote_lazy_images(html: &str) -> String {
         }
         Ok(())
     });
-    rewrite_str(
+    match rewrite_str(
         html,
         RewriteStrSettings {
             element_content_handlers: vec![handler],
             ..Default::default()
         },
-    )
-    .unwrap_or_else(|_| html.to_string())
+    ) {
+        Ok(rewritten) => Cow::Owned(rewritten),
+        Err(_) => Cow::Borrowed(html),
+    }
 }
 
 /// Tags whose text content is dropped wholesale (it isn't human-readable copy).
@@ -341,6 +462,9 @@ const BLOCK_TAGS: &[&str] = &[
 /// (`un<b>der</b>line`) still join seamlessly. The traversal is iterative, so
 /// pathologically deep markup can't overflow the stack.
 pub fn html_to_text(html: &str) -> String {
+    #[cfg(test)]
+    test_counters::record_html_to_text();
+
     let frag = Html::parse_fragment(html);
     let mut out = String::new();
     // Depth of the current script/style/etc. subtree — text is dropped while
@@ -385,6 +509,12 @@ static IMG_SELECTOR: LazyLock<Selector> =
 /// non-absolute `src` left here is unresolvable, and a `data:` blob is an
 /// inline pixel rather than a real thumbnail; both are skipped.
 pub fn first_image(html: &str) -> Option<String> {
+    #[cfg(test)]
+    test_counters::record_first_image();
+
+    if !contains_img_tag(html) {
+        return None;
+    }
     let frag = Html::parse_fragment(html);
     frag.select(&IMG_SELECTOR).find_map(|el| {
         let src = el.value().attr("src")?.trim();
@@ -787,6 +917,87 @@ mod tests {
         assert!(
             !media.contains("2;alert(1)"),
             "non-numeric data-ai-position survived: {media}"
+        );
+    }
+
+    #[test]
+    fn promote_lazy_images_skips_lol_html_when_no_img_tag() {
+        assert!(matches!(
+            promote_lazy_images("<p>Plain paragraph with <b>bold</b> text.</p>"),
+            Cow::Borrowed(_)
+        ));
+        // Uppercase <IMG> must still be detected and promoted.
+        let promoted = promote_lazy_images(r#"<IMG data-src="https://ex.com/upper.jpg">"#);
+        assert!(
+            promoted.contains(r#"src="https://ex.com/upper.jpg""#),
+            "uppercase IMG not promoted: {promoted}"
+        );
+        // Markup without any image still borrows, whatever else it contains.
+        for html in [
+            "",
+            "<im",
+            "<p>pic &lt;img&gt; named in text</p>",
+            "<video src=\"https://ex.com/v.mp4\"></video>",
+            "<svg><path d=\"M0 0\"/></svg>",
+        ] {
+            assert!(
+                matches!(promote_lazy_images(html), Cow::Borrowed(_)),
+                "no-image HTML {html:?} must skip lol_html"
+            );
+        }
+    }
+
+    #[test]
+    fn first_image_finds_legacy_image_tag() {
+        // The HTML tokenizer rewrites `<image>` to an `img` element, so the
+        // `<img` fast path must not hide it (it used to be found).
+        assert_eq!(
+            first_image(r#"<p>Lead</p><image src="https://ex.com/legacy.jpg">"#).as_deref(),
+            Some("https://ex.com/legacy.jpg")
+        );
+        assert_eq!(
+            first_image(
+                r#"<IMAGE data-src="https://ex.com/x.png" SRC="https://ex.com/Upper.PNG">"#
+            )
+            .as_deref(),
+            Some("https://ex.com/Upper.PNG")
+        );
+        // The fast path still answers for HTML with no image at all.
+        assert_eq!(first_image("<p>Plain</p>"), None);
+        assert_eq!(
+            first_image("<video src=\"https://ex.com/v.mp4\"></video>"),
+            None
+        );
+    }
+
+    #[test]
+    fn feed_sanitizer_matches_sanitize_output() {
+        let html = r#"<p>Hello <a href="/rel">link</a><img data-src="/pic.png" src=""></p><script>evil()</script>"#;
+        let base = "https://example.com/blog/post/";
+        // Pinned output of the one-per-feed sanitizer: lazy image promoted,
+        // relative URLs rewritten against the base, forced link/image
+        // attributes, script dropped.
+        assert_eq!(
+            FeedSanitizer::new(Some(base)).sanitize(html),
+            r#"<p>Hello <a href="https://example.com/rel" rel="noopener noreferrer nofollow">link</a><img src="https://example.com/pic.png" referrerpolicy="no-referrer"></p>"#
+        );
+        // Without a usable base the relative URLs are left as shipped.
+        assert_eq!(
+            FeedSanitizer::new(None).sanitize(html),
+            r#"<p>Hello <a href="/rel" rel="noopener noreferrer nofollow">link</a><img src="/pic.png" referrerpolicy="no-referrer"></p>"#
+        );
+        // An unparseable base is the same as none.
+        assert_eq!(
+            FeedSanitizer::new(Some("not a url")).sanitize(html),
+            sanitize(html, None)
+        );
+        assert_eq!(
+            FeedSanitizer::new(Some(base)).sanitize(html),
+            sanitize(html, Some(base))
+        );
+        assert_eq!(
+            FeedSanitizer::new(None).sanitize(html),
+            sanitize(html, None)
         );
     }
 }

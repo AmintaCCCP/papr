@@ -7,6 +7,7 @@ use crate::models::{Enclosure, SourceType};
 use crate::sanitize;
 use feed_rs::model::{Entry, Feed as RawFeed};
 use scraper::{Html, Selector};
+use std::collections::HashSet;
 use std::sync::LazyLock;
 use url::Url;
 
@@ -17,6 +18,73 @@ pub struct ParsedFeed {
     pub description: Option<String>,
     pub icon: Option<String>,
     pub articles: Vec<NewArticle>,
+    /// Whether any valid raw entry carried an audio enclosure — recorded before
+    /// skipping known GUIDs so [`refine_source_type`] still promotes podcast
+    /// feeds even when zero new entries are materialized.
+    pub has_audio_enclosure: bool,
+}
+
+/// Lightweight entry identity extracted during stage 1 of feed parsing, before
+/// any HTML sanitization or text extraction runs.
+struct EntryMeta {
+    guid: String,
+    url: Option<String>,
+    title: Option<String>,
+    published_at: Option<String>,
+}
+
+/// Stage-1 parsed feed: XML/Atom/JSON decoded into raw entries with precomputed
+/// GUIDs and audio enclosure presence, before HTML sanitization.
+pub struct RawParsedFeed {
+    raw: RawFeed,
+    site_url: Option<String>,
+    base_url: String,
+    entry_metas: Vec<Option<EntryMeta>>,
+    has_audio_enclosure: bool,
+}
+
+impl RawParsedFeed {
+    /// Deduplicated candidate entry GUIDs in this feed document for batch
+    /// lookup against SQLite before materializing articles.
+    pub fn candidate_guids(&self) -> Vec<String> {
+        let mut seen = HashSet::with_capacity(self.entry_metas.len());
+        let mut guids = Vec::with_capacity(self.entry_metas.len());
+        for meta in self.entry_metas.iter().flatten() {
+            if seen.insert(meta.guid.as_str()) {
+                guids.push(meta.guid.clone());
+            }
+        }
+        guids
+    }
+
+    /// Stage 2: sanitize and materialize only entries whose GUID is absent from
+    /// `skip_guids`, reusing a single [`sanitize::FeedSanitizer`] across the
+    /// feed.
+    pub fn materialize(self, skip_guids: &HashSet<String>) -> ParsedFeed {
+        let effective_base = self.site_url.as_deref().unwrap_or(&self.base_url);
+        let mut sanitizer: Option<sanitize::FeedSanitizer> = None;
+        let mut articles = Vec::new();
+        for (entry, meta) in self.raw.entries.iter().zip(self.entry_metas) {
+            let Some(meta) = meta else {
+                continue;
+            };
+            if skip_guids.contains(&meta.guid) {
+                continue;
+            }
+            let san =
+                sanitizer.get_or_insert_with(|| sanitize::FeedSanitizer::new(Some(effective_base)));
+            articles.push(map_entry_with_meta(entry, meta, san));
+        }
+
+        ParsedFeed {
+            title: self.raw.title.map(|t| t.content),
+            site_url: self.site_url,
+            description: self.raw.description.map(|t| t.content),
+            icon: self.raw.icon.or(self.raw.logo).map(|i| i.uri),
+            articles,
+            has_audio_enclosure: self.has_audio_enclosure,
+        }
+    }
 }
 
 /// Marker `feed-rs` hands back for any entry that carried no real `<guid>` /
@@ -25,32 +93,43 @@ pub struct ParsedFeed {
 /// carry a per-request token (e.g. CNKI, issue #99): the hash — and thus the
 /// stored guid — changes on every fetch, so each refresh re-ingests the whole
 /// issue as new. We override the generator to emit this sentinel instead, so
-/// `map_entry` can recognise "no stable id" and key off title + publish date.
-/// The control chars can't appear in a real feed id, so there's no collision
-/// with a legitimate guid.
+/// `extract_entry_meta` can recognise "no stable id" and key off title + publish
+/// date. The control chars can't appear in a real feed id, so there's no
+/// collision with a legitimate guid.
 const NO_STABLE_ID: &str = "\u{1}papr:no-stable-id\u{1}";
 
-/// Parse raw feed bytes. `base_url` is the feed URL, used to resolve relatives.
-pub fn parse_feed(bytes: &[u8], base_url: &str) -> AppResult<ParsedFeed> {
+/// Stage-1 feed parse: decode RSS/Atom/JSON bytes and compute entry GUIDs and
+/// audio enclosure presence without sanitizing HTML.
+pub fn parse_feed_raw(bytes: &[u8], base_url: &str) -> AppResult<RawParsedFeed> {
     let raw: RawFeed = feed_rs::parser::Builder::new()
         .id_generator(|_links, _title, _uri| NO_STABLE_ID.to_string())
         .build()
         .parse(bytes)?;
 
     let site_url = pick_site_url(&raw.links).or_else(|| Some(base_url.to_string()));
-    let articles = raw
-        .entries
-        .iter()
-        .filter_map(|e| map_entry(e, site_url.as_deref().unwrap_or(base_url)))
-        .collect();
+    let effective_base = site_url.as_deref().unwrap_or(base_url);
+    let mut entry_metas = Vec::with_capacity(raw.entries.len());
+    let mut has_audio_enclosure = false;
+    for e in &raw.entries {
+        let meta = extract_entry_meta(e, effective_base);
+        if meta.is_some() && !has_audio_enclosure && entry_has_audio_enclosure(e) {
+            has_audio_enclosure = true;
+        }
+        entry_metas.push(meta);
+    }
 
-    Ok(ParsedFeed {
-        title: raw.title.map(|t| t.content),
+    Ok(RawParsedFeed {
+        raw,
         site_url,
-        description: raw.description.map(|t| t.content),
-        icon: raw.icon.or(raw.logo).map(|i| i.uri),
-        articles,
+        base_url: base_url.to_string(),
+        entry_metas,
+        has_audio_enclosure,
     })
+}
+
+/// Parse raw feed bytes. `base_url` is the feed URL, used to resolve relatives.
+pub fn parse_feed(bytes: &[u8], base_url: &str) -> AppResult<ParsedFeed> {
+    Ok(parse_feed_raw(bytes, base_url)?.materialize(&HashSet::new()))
 }
 
 fn pick_site_url(links: &[feed_rs::model::Link]) -> Option<String> {
@@ -119,7 +198,21 @@ pub fn clamp_publish_date(date: chrono::DateTime<chrono::Utc>) -> chrono::DateTi
     }
 }
 
-fn map_entry(e: &Entry, base: &str) -> Option<NewArticle> {
+fn entry_has_audio_enclosure(e: &Entry) -> bool {
+    e.media.iter().flat_map(|m| m.content.iter()).any(|c| {
+        let Some(url) = c.url.as_ref() else {
+            return false;
+        };
+        let declared = c
+            .content_type
+            .as_ref()
+            .map(|t| t.to_string().to_ascii_lowercase());
+        let mime_type = declared.or_else(|| mime_from_url(url.as_str()).map(String::from));
+        mime_type.as_deref().is_some_and(|m| m.starts_with("audio"))
+    })
+}
+
+fn extract_entry_meta(e: &Entry, base: &str) -> Option<EntryMeta> {
     // Resolve a relative entry link against the feed's base URL — see
     // `resolve_url`. Done before `guid` falls back to the URL so the dedup
     // key is the absolute form too.
@@ -153,24 +246,53 @@ fn map_entry(e: &Entry, base: &str) -> Option<NewArticle> {
         url.clone()?
     };
 
-    let raw_html = e
-        .content
-        .as_ref()
-        .and_then(|c| c.body.clone())
-        .or_else(|| e.summary.as_ref().map(|s| s.content.clone()))
-        .unwrap_or_default();
+    Some(EntryMeta {
+        guid,
+        url,
+        title,
+        published_at,
+    })
+}
+
+fn map_entry_with_meta(
+    e: &Entry,
+    meta: EntryMeta,
+    sanitizer: &sanitize::FeedSanitizer,
+) -> NewArticle {
+    let EntryMeta {
+        guid,
+        url,
+        title,
+        published_at,
+    } = meta;
+
+    let content_body = e.content.as_ref().and_then(|c| c.body.as_deref());
+    let summary_raw = e.summary.as_ref().map(|s| s.content.as_str());
+    let (raw_html, raw_html_is_summary) = match content_body {
+        Some(body) => (body, false),
+        None => match summary_raw {
+            Some(s) => (s, true),
+            None => ("", false),
+        },
+    };
     let content_html = if raw_html.is_empty() {
         None
     } else {
-        Some(sanitize::sanitize(&raw_html, Some(base)))
+        Some(sanitizer.sanitize(raw_html))
     };
-    let body_text = sanitize::html_to_text(&raw_html);
+    let body_text = if raw_html.is_empty() {
+        String::new()
+    } else {
+        sanitize::html_to_text(raw_html)
+    };
 
-    let summary = e
-        .summary
-        .as_ref()
-        .map(|s| sanitize::html_to_text(&s.content))
-        .filter(|s| !s.is_empty());
+    let summary = if raw_html_is_summary {
+        (!body_text.is_empty()).then(|| body_text.clone())
+    } else {
+        summary_raw
+            .map(sanitize::html_to_text)
+            .filter(|s| !s.is_empty())
+    };
 
     // Image: prefer a media thumbnail, then any image-typed media content,
     // and finally — for the many feeds that ship no media metadata at all —
@@ -237,7 +359,7 @@ fn map_entry(e: &Entry, base: &str) -> Option<NewArticle> {
         })
         .collect();
 
-    Some(NewArticle {
+    NewArticle {
         guid,
         url,
         title: title.unwrap_or_else(|| "(untitled)".into()),
@@ -248,7 +370,7 @@ fn map_entry(e: &Entry, base: &str) -> Option<NewArticle> {
         image_url,
         published_at,
         enclosures,
-    })
+    }
 }
 
 /// Detect the source type from a feed/site URL — drives differentiated UI.
@@ -311,14 +433,15 @@ pub fn refine_source_type(initial: SourceType, parsed: &ParsedFeed, feed_url: &s
     if initial != SourceType::Rss {
         return initial;
     }
-    let has_audio = parsed.articles.iter().any(|a| {
-        a.enclosures.iter().any(|e| {
-            e.mime_type
-                .as_deref()
-                .map(|m| m.starts_with("audio"))
-                .unwrap_or(false)
-        })
-    });
+    let has_audio = parsed.has_audio_enclosure
+        || parsed.articles.iter().any(|a| {
+            a.enclosures.iter().any(|e| {
+                e.mime_type
+                    .as_deref()
+                    .map(|m| m.starts_with("audio"))
+                    .unwrap_or(false)
+            })
+        });
     if has_audio {
         return SourceType::Podcast;
     }
@@ -557,5 +680,179 @@ mod tests {
             </channel></rss>"#;
         let p = super::parse_feed(rss.as_bytes(), "https://rss.cnki.net/x").unwrap();
         assert_ne!(p.articles[0].guid, p.articles[1].guid);
+    }
+
+    #[test]
+    fn two_stage_parse_skips_known_guids_with_zero_sanitization() {
+        let rss = br#"<?xml version="1.0"?>
+            <rss version="2.0"><channel><title>Blog</title>
+              <item>
+                <guid>g1</guid>
+                <title>One</title>
+                <link>https://example.com/1</link>
+                <description><![CDATA[<p>Body 1</p><img data-src="https://example.com/1.png">]]></description>
+              </item>
+              <item>
+                <guid>g2</guid>
+                <title>Two</title>
+                <link>https://example.com/2</link>
+                <description><![CDATA[<p>Body 2</p><img src="https://example.com/2.png">]]></description>
+              </item>
+            </channel></rss>"#;
+
+        let full = super::parse_feed(rss, "https://example.com/feed").unwrap();
+        assert_eq!(full.articles.len(), 2);
+
+        // Skipping all GUIDs must run zero sanitize / html_to_text / first_image calls.
+        let raw = super::parse_feed_raw(rss, "https://example.com/feed").unwrap();
+        let all_guids: std::collections::HashSet<String> =
+            raw.candidate_guids().into_iter().collect();
+        crate::sanitize::test_counters::reset();
+        let empty = raw.materialize(&all_guids);
+        let counts = crate::sanitize::test_counters::snapshot();
+        assert!(empty.articles.is_empty());
+        assert_eq!(counts.sanitize, 0, "expected zero sanitize calls");
+        assert_eq!(counts.html_to_text, 0, "expected zero html_to_text calls");
+        assert_eq!(counts.first_image, 0, "expected zero first_image calls");
+
+        // Skipping only g1 materializes g2 identically to full `parse_feed`.
+        let raw = super::parse_feed_raw(rss, "https://example.com/feed").unwrap();
+        let skip: std::collections::HashSet<String> = ["g1".to_string()].into_iter().collect();
+        crate::sanitize::test_counters::reset();
+        let partial = raw.materialize(&skip);
+        let counts = crate::sanitize::test_counters::snapshot();
+        assert_eq!(partial.articles.len(), 1);
+        assert_eq!(counts.sanitize, 1);
+        assert_eq!(counts.html_to_text, 1);
+        assert_eq!(partial.articles[0].guid, full.articles[1].guid);
+        assert_eq!(
+            partial.articles[0].content_html,
+            full.articles[1].content_html
+        );
+        assert_eq!(partial.articles[0].body_text, full.articles[1].body_text);
+        assert_eq!(partial.articles[0].summary, full.articles[1].summary);
+        assert_eq!(partial.articles[0].image_url, full.articles[1].image_url);
+    }
+
+    #[test]
+    fn summary_reuses_body_text_when_content_is_none() {
+        let rss = br#"<?xml version="1.0"?>
+            <rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+              <channel><title>Feed</title>
+                <item>
+                  <guid>summary-only</guid>
+                  <title>Summary Only</title>
+                  <description><![CDATA[<p>Hello <b>world</b></p>]]></description>
+                </item>
+                <item>
+                  <guid>both</guid>
+                  <title>Both</title>
+                  <description><![CDATA[<p>Short summary</p>]]></description>
+                  <content:encoded><![CDATA[<p>Full article body</p>]]></content:encoded>
+                </item>
+              </channel>
+            </rss>"#;
+
+        let raw = super::parse_feed_raw(rss, "https://example.com/feed").unwrap();
+        let skip_both: std::collections::HashSet<String> =
+            ["both".to_string()].into_iter().collect();
+        crate::sanitize::test_counters::reset();
+        let parsed = raw.materialize(&skip_both);
+        let counts = crate::sanitize::test_counters::snapshot();
+        // Summary-only entry parses HTML to text once and reuses it for summary.
+        assert_eq!(counts.html_to_text, 1);
+        assert_eq!(parsed.articles[0].body_text, "Hello world");
+        assert_eq!(parsed.articles[0].summary.as_deref(), Some("Hello world"));
+
+        // Entry with both content and summary computes them independently.
+        let full = super::parse_feed(rss, "https://example.com/feed").unwrap();
+        assert_eq!(full.articles[1].body_text, "Full article body");
+        assert_eq!(full.articles[1].summary.as_deref(), Some("Short summary"));
+    }
+
+    #[test]
+    fn refine_source_type_promotes_podcast_even_when_all_entries_skipped() {
+        let rss = br#"<?xml version="1.0"?>
+            <rss version="2.0"><channel><title>Pod</title>
+              <item>
+                <guid>ep-1</guid>
+                <title>Ep 1</title>
+                <enclosure url="https://cdn.example.com/ep1.mp3" type="audio/mpeg" length="123" />
+              </item>
+            </channel></rss>"#;
+        let raw = super::parse_feed_raw(rss, "https://example.com/pod.xml").unwrap();
+        let all_guids: std::collections::HashSet<String> =
+            raw.candidate_guids().into_iter().collect();
+        let parsed = raw.materialize(&all_guids);
+        assert!(parsed.articles.is_empty());
+        assert!(parsed.has_audio_enclosure);
+        assert_eq!(
+            super::refine_source_type(SourceType::Rss, &parsed, "https://example.com/pod.xml"),
+            SourceType::Podcast
+        );
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run with `cargo test --release -p papr-core --lib bench_100_item_feed_95_existing -- --ignored --nocapture`"]
+    fn bench_100_item_feed_95_existing() {
+        use std::collections::HashSet;
+        use std::time::Instant;
+
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Bench Feed</title><link>https://bench.example.com</link>"#,
+        );
+        for i in 0..100 {
+            xml.push_str(&format!(
+                r#"<item><guid>item-{i}</guid><title>Article {i}</title><link>https://bench.example.com/post/{i}</link><description><![CDATA[
+                <article><h1>Heading {i}</h1>
+                <p>First paragraph with <a href="/rel/{i}">relative link</a> and <b>bold</b> &amp; entities.</p>
+                <p>Second paragraph with <img src="" data-src="https://cdn.example.com/img-{i}.jpg" alt="photo"> and some commentary about RSS parsing and HTML sanitization performance.</p>
+                <blockquote><p>Quoted block with <em>emphasis</em> and more text to exercise the HTML parser.</p></blockquote>
+                <script>alert("xss")</script></article>
+                ]]></description></item>"#
+            ));
+        }
+        xml.push_str("</channel></rss>");
+        let bytes = xml.as_bytes();
+        let base_url = "https://bench.example.com/feed.xml";
+        let skip_95: HashSet<String> = (0..95).map(|i| format!("item-{i}")).collect();
+        let skip_100: HashSet<String> = (0..100).map(|i| format!("item-{i}")).collect();
+
+        // Warmup
+        let _ = super::parse_feed(bytes, base_url).unwrap();
+
+        let iters = 50;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let p = super::parse_feed(bytes, base_url).unwrap();
+            assert_eq!(p.articles.len(), 100);
+        }
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let raw = super::parse_feed_raw(bytes, base_url).unwrap();
+            let p = raw.materialize(&skip_95);
+            assert_eq!(p.articles.len(), 5);
+        }
+        let prefiltered_95_ms = t1.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t2 = Instant::now();
+        for _ in 0..iters {
+            let raw = super::parse_feed_raw(bytes, base_url).unwrap();
+            let p = raw.materialize(&skip_100);
+            assert_eq!(p.articles.len(), 0);
+        }
+        let prefiltered_100_ms = t2.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        println!(
+            "100-item feed benchmark ({iters} iters avg): full={full_ms:.2}ms, 95%-known={prefiltered_95_ms:.2}ms ({:.1}x faster), 100%-known={prefiltered_100_ms:.2}ms ({:.1}x faster)",
+            full_ms / prefiltered_95_ms,
+            full_ms / prefiltered_100_ms,
+        );
+        assert!(
+            prefiltered_95_ms < full_ms,
+            "expected 95%-known pre-filtered parse ({prefiltered_95_ms:.2}ms) to be faster than full parse ({full_ms:.2}ms)"
+        );
     }
 }
