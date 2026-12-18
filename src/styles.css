@@ -2468,21 +2468,36 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   padding-left: 80px;
 }
 
-/* Toast — a single transient pill. The dwell time is JS-driven (it varies by
-   kind: a confirmation is brief, an error lingers, an undo holds a window),
-   so there is no CSS exit animation that would fight a non-default duration. */
-.toast {
+/* Toast stack — up to 4 stacked transient pills anchored at bottom-center.
+   The dwell time is JS-driven in src/toast.ts (varying by tier and pausing on
+   hover/focus), so there is no CSS exit animation that would fight timers. */
+.toast-stack {
   position: fixed;
   bottom: 24px;
   left: 50%;
   transform: translateX(-50%);
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+  max-width: calc(100vw - 32px);
+}
+.toast-region {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+}
+.toast {
+  pointer-events: auto;
+  margin-top: 8px;
   background: var(--ink);
   color: var(--paper);
   padding: 9px 10px 9px 16px;
   border-radius: 999px;
   font-size: 12.5px;
   font-weight: 500;
-  z-index: 300;
   animation: toast-in .26s cubic-bezier(.22,.61,.36,1);
   display: inline-flex;
   align-items: center;
@@ -2527,6 +2542,10 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .toast-action:hover {
   background: color-mix(in oklch, var(--paper) 27%, transparent);
 }
+.toast-action:focus-visible {
+  outline: 2px solid color-mix(in oklch, var(--paper) 75%, transparent);
+  outline-offset: 2px;
+}
 .toast-dismiss {
   flex-shrink: 0;
   width: 22px;
@@ -2545,9 +2564,13 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   background: color-mix(in oklch, var(--paper) 14%, transparent);
   color: var(--paper);
 }
+.toast-dismiss:focus-visible {
+  outline: 2px solid color-mix(in oklch, var(--paper) 75%, transparent);
+  outline-offset: 1px;
+}
 @keyframes toast-in {
-  from { opacity: 0; transform: translate(-50%, 10px); }
-  to { opacity: 1; transform: translate(-50%, 0); }
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 /* Article transition — kept subtle; no opacity-zero starting frame
