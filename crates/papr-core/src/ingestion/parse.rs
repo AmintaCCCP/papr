@@ -64,15 +64,15 @@ impl RawParsedFeed {
         let effective_base = self.site_url.as_deref().unwrap_or(&self.base_url);
         let mut sanitizer: Option<sanitize::FeedSanitizer> = None;
         let mut articles = Vec::new();
-        for (entry, meta) in self.raw.entries.iter().zip(self.entry_metas.into_iter()) {
+        for (entry, meta) in self.raw.entries.iter().zip(self.entry_metas) {
             let Some(meta) = meta else {
                 continue;
             };
             if skip_guids.contains(&meta.guid) {
                 continue;
             }
-            let san = sanitizer
-                .get_or_insert_with(|| sanitize::FeedSanitizer::new(Some(effective_base)));
+            let san =
+                sanitizer.get_or_insert_with(|| sanitize::FeedSanitizer::new(Some(effective_base)));
             articles.push(map_entry_with_meta(entry, meta, san));
         }
 
@@ -208,9 +208,7 @@ fn entry_has_audio_enclosure(e: &Entry) -> bool {
             .as_ref()
             .map(|t| t.to_string().to_ascii_lowercase());
         let mime_type = declared.or_else(|| mime_from_url(url.as_str()).map(String::from));
-        mime_type
-            .as_deref()
-            .is_some_and(|m| m.starts_with("audio"))
+        mime_type.as_deref().is_some_and(|m| m.starts_with("audio"))
     })
 }
 
@@ -727,7 +725,10 @@ mod tests {
         assert_eq!(counts.sanitize, 1);
         assert_eq!(counts.html_to_text, 1);
         assert_eq!(partial.articles[0].guid, full.articles[1].guid);
-        assert_eq!(partial.articles[0].content_html, full.articles[1].content_html);
+        assert_eq!(
+            partial.articles[0].content_html,
+            full.articles[1].content_html
+        );
         assert_eq!(partial.articles[0].body_text, full.articles[1].body_text);
         assert_eq!(partial.articles[0].summary, full.articles[1].summary);
         assert_eq!(partial.articles[0].image_url, full.articles[1].image_url);

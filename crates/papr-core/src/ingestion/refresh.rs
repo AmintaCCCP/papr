@@ -136,7 +136,10 @@ async fn upsert_articles(
 enum Outcome {
     NotModified,
     Updated {
-        raw_feed: parse::RawParsedFeed,
+        /// Boxed so the outcome stays small while it travels through the
+        /// join set: the stage-1 feed holds every raw entry until
+        /// `RawParsedFeed::materialize` runs.
+        raw_feed: Box<parse::RawParsedFeed>,
         /// Where the document actually came from — the challenge/redirect
         /// chain's final URL, which is the base its relative links resolve
         /// against (not necessarily the `feeds.feed_url` it was requested
@@ -163,7 +166,7 @@ async fn fetch_one(
             last_modified,
         }) => match parse::parse_feed_raw(&bytes, &doc_url) {
             Ok(raw_feed) => Outcome::Updated {
-                raw_feed,
+                raw_feed: Box::new(raw_feed),
                 doc_url,
                 etag,
                 last_modified,
@@ -394,7 +397,7 @@ pub async fn refresh_core(
                 etag,
                 last_modified,
             } => {
-                let parsed = materialize_unseen_feed(db, feed_id, raw_feed).await;
+                let parsed = materialize_unseen_feed(db, feed_id, *raw_feed).await;
                 new_here +=
                     upsert_articles(db, feed_id, &parsed.articles, dedup, &rules, "rss").await;
                 // Promote a still-generic `'rss'` feed to its real kind now that
@@ -1371,7 +1374,7 @@ async fn poll_rsshub(
                     last_modified,
                 }) => match parse::parse_feed_raw(&bytes, &doc_url) {
                     Ok(raw_feed) => Outcome::Updated {
-                        raw_feed,
+                        raw_feed: Box::new(raw_feed),
                         doc_url,
                         etag,
                         last_modified,
@@ -1410,7 +1413,7 @@ async fn poll_rsshub(
                 etag,
                 last_modified,
             } => {
-                let parsed = materialize_unseen_feed(db, feed_id, raw_feed).await;
+                let parsed = materialize_unseen_feed(db, feed_id, *raw_feed).await;
                 total_new +=
                     upsert_articles(db, feed_id, &parsed.articles, dedup, rules, "rsshub").await;
                 db.write(move |conn| {

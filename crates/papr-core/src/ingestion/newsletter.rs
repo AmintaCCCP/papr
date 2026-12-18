@@ -501,13 +501,24 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         let degenerate = b"not really an email";
 
-        for raw in [PLAIN, html_mail.as_slice(), no_id_mail.as_slice(), degenerate.as_slice()] {
+        for raw in [
+            PLAIN,
+            html_mail.as_slice(),
+            no_id_mail.as_slice(),
+            degenerate.as_slice(),
+        ] {
             crate::sanitize::test_counters::reset();
             let guid = extract_email_guid(raw);
             let counts = crate::sanitize::test_counters::snapshot();
             assert_eq!(counts.sanitize, 0, "extract_email_guid must not sanitize");
-            assert_eq!(counts.html_to_text, 0, "extract_email_guid must not extract text");
-            assert_eq!(counts.first_image, 0, "extract_email_guid must not scan images");
+            assert_eq!(
+                counts.html_to_text, 0,
+                "extract_email_guid must not extract text"
+            );
+            assert_eq!(
+                counts.first_image, 0,
+                "extract_email_guid must not scan images"
+            );
 
             let full = email_to_article(raw).expect("email_to_article should parse");
             assert_eq!(
