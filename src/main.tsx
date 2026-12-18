@@ -1,9 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React from "react";
 import ReactDOM from "react-dom/client";
-import "./i18n";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { i18nReady, startupLang } from "./i18n";
 import { isMac } from "./lib/platform";
 // Bundle the UI / reader fonts so Windows and Linux render with the
 // same letterforms macOS sees, instead of falling through to Arial / DejaVu.
@@ -48,12 +48,23 @@ const queryClient = new QueryClient({
   },
 });
 
-ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-  <React.StrictMode>
-    <ErrorBoundary>
-      <QueryClientProvider client={queryClient}>
-        <App />
-      </QueryClientProvider>
-    </ErrorBoundary>
-  </React.StrictMode>,
+const root = ReactDOM.createRoot(
+  document.getElementById("root") as HTMLElement,
 );
+const renderApp = () => {
+  root.render(
+    <React.StrictMode>
+      <ErrorBoundary>
+        <QueryClientProvider client={queryClient}>
+          <App />
+        </QueryClientProvider>
+      </ErrorBoundary>
+    </React.StrictMode>,
+  );
+};
+
+if (startupLang === "en") {
+  renderApp();
+} else {
+  void i18nReady.finally(renderApp);
+}

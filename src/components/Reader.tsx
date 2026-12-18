@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -40,9 +41,9 @@ import type { ArticleDetail } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
+import { IntegrationIcon } from "./IntegrationIcon";
 import Lightbox from "./Lightbox";
 import RelatedArticles from "./RelatedArticles";
-import { IntegrationIcon } from "./SettingsDialog";
 import TagPicker from "./TagPicker";
 import TriageBadge from "./TriageBadge";
 
@@ -269,7 +270,7 @@ function makeLinkClickHandler(
   };
 }
 
-export default function Reader({ onToast }: Props) {
+function Reader({ onToast }: Props) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const actions = useArticleActions(toast.error);
@@ -3015,3 +3016,5 @@ function AISummary({ article }: { article: ArticleDetail }) {
     </div>
   );
 }
+
+export default memo(Reader);
