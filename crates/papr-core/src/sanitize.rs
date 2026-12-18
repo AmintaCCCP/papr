@@ -338,13 +338,18 @@ fn filter_ai_merged_attrs(html: &str) -> String {
     rewrite.unwrap_or_else(|_| html.to_string())
 }
 
-/// Fast ASCII case-insensitive check for an `<img` start tag so HTML without
-/// images skips `lol_html` in [`promote_lazy_images`] and `scraper` in
-/// [`first_image`].
+/// Fast ASCII case-insensitive check for markup that can yield an `<img>`
+/// element, so HTML without images skips `lol_html` in [`promote_lazy_images`]
+/// and `scraper` in [`first_image`].
+///
+/// `<ima` is matched in addition to `<img` because the HTML tokenizer rewrites
+/// the legacy `<image>` start tag to `img`: scraper would still find such an
+/// element, so `first_image` must not short-circuit on it. Any other `<ima…`
+/// tag merely takes the slow path.
 fn contains_img_tag(html: &str) -> bool {
     html.as_bytes()
         .windows(4)
-        .any(|w| w.eq_ignore_ascii_case(b"<img"))
+        .any(|w| w.eq_ignore_ascii_case(b"<img") || w.eq_ignore_ascii_case(b"<ima"))
 }
 
 /// Promote a lazy-loaded image's real URL into `src` so it survives `sanitize`.
@@ -927,16 +932,72 @@ mod tests {
             promoted.contains(r#"src="https://ex.com/upper.jpg""#),
             "uppercase IMG not promoted: {promoted}"
         );
+        // Markup without any image still borrows, whatever else it contains.
+        for html in [
+            "",
+            "<im",
+            "<p>pic &lt;img&gt; named in text</p>",
+            "<video src=\"https://ex.com/v.mp4\"></video>",
+            "<svg><path d=\"M0 0\"/></svg>",
+        ] {
+            assert!(
+                matches!(promote_lazy_images(html), Cow::Borrowed(_)),
+                "no-image HTML {html:?} must skip lol_html"
+            );
+        }
+    }
+
+    #[test]
+    fn first_image_finds_legacy_image_tag() {
+        // The HTML tokenizer rewrites `<image>` to an `img` element, so the
+        // `<img` fast path must not hide it (it used to be found).
+        assert_eq!(
+            first_image(r#"<p>Lead</p><image src="https://ex.com/legacy.jpg">"#).as_deref(),
+            Some("https://ex.com/legacy.jpg")
+        );
+        assert_eq!(
+            first_image(
+                r#"<IMAGE data-src="https://ex.com/x.png" SRC="https://ex.com/Upper.PNG">"#
+            )
+            .as_deref(),
+            Some("https://ex.com/Upper.PNG")
+        );
+        // The fast path still answers for HTML with no image at all.
+        assert_eq!(first_image("<p>Plain</p>"), None);
+        assert_eq!(
+            first_image("<video src=\"https://ex.com/v.mp4\"></video>"),
+            None
+        );
     }
 
     #[test]
     fn feed_sanitizer_matches_sanitize_output() {
         let html = r#"<p>Hello <a href="/rel">link</a><img data-src="/pic.png" src=""></p><script>evil()</script>"#;
         let base = "https://example.com/blog/post/";
+        // Pinned output of the one-per-feed sanitizer: lazy image promoted,
+        // relative URLs rewritten against the base, forced link/image
+        // attributes, script dropped.
+        assert_eq!(
+            FeedSanitizer::new(Some(base)).sanitize(html),
+            r#"<p>Hello <a href="https://example.com/rel" rel="noopener noreferrer nofollow">link</a><img src="https://example.com/pic.png" referrerpolicy="no-referrer"></p>"#
+        );
+        // Without a usable base the relative URLs are left as shipped.
+        assert_eq!(
+            FeedSanitizer::new(None).sanitize(html),
+            r#"<p>Hello <a href="/rel" rel="noopener noreferrer nofollow">link</a><img src="/pic.png" referrerpolicy="no-referrer"></p>"#
+        );
+        // An unparseable base is the same as none.
+        assert_eq!(
+            FeedSanitizer::new(Some("not a url")).sanitize(html),
+            sanitize(html, None)
+        );
         assert_eq!(
             FeedSanitizer::new(Some(base)).sanitize(html),
             sanitize(html, Some(base))
         );
-        assert_eq!(FeedSanitizer::new(None).sanitize(html), sanitize(html, None));
+        assert_eq!(
+            FeedSanitizer::new(None).sanitize(html),
+            sanitize(html, None)
+        );
     }
 }
