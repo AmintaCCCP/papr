@@ -592,6 +592,42 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
         // `body_text`, so parser downgrade refreshes re-evaluate content-based rules
         // against the original source text instead of the already-rewritten body.
         M::up("ALTER TABLE articles ADD COLUMN raw_body_text TEXT;"),
+        // v32: track stale embeddings with a partial-indexed dirty flag so
+        // selection, idle ticks, and progress counts never hash clean rows.
+        // Triggers stay strictly pure SQL (no `papr_content_hash` UDF calls)
+        // so external SQLite tools can still write to the database.
+        M::up(
+            r#"
+            ALTER TABLE article_embeddings ADD COLUMN is_stale INTEGER NOT NULL DEFAULT 0;
+
+            CREATE INDEX idx_article_embeddings_stale
+                ON article_embeddings(model_id, article_id) WHERE is_stale = 1;
+
+            CREATE INDEX idx_articles_fetched_at
+                ON articles(fetched_at DESC, id DESC);
+
+            CREATE TRIGGER article_embeddings_article_au
+            AFTER UPDATE OF title, body_text, extracted_html ON articles
+            WHEN old.title IS NOT new.title
+              OR old.body_text IS NOT new.body_text
+              OR old.extracted_html IS NOT new.extracted_html
+            BEGIN
+                UPDATE article_embeddings
+                   SET is_stale = 1
+                 WHERE article_id = new.id AND is_stale = 0;
+            END;
+
+            CREATE TRIGGER article_embeddings_feed_au
+            AFTER UPDATE OF title ON feeds
+            WHEN old.title IS NOT new.title
+            BEGIN
+                UPDATE article_embeddings
+                   SET is_stale = 1
+                 WHERE article_id IN (SELECT id FROM articles WHERE feed_id = new.id)
+                   AND is_stale = 0;
+            END;
+            "#,
+        ),
     ])
 });
 
@@ -3115,6 +3151,10 @@ pub fn sync_article_fts(
         "INSERT INTO articles_fts_trigram(rowid, title, body) VALUES (?1, ?2, ?3)",
         params![id, title, body_text],
     )?;
+    conn.execute(
+        "UPDATE article_embeddings SET is_stale = 1 WHERE article_id = ?1 AND is_stale = 0",
+        params![id],
+    )?;
     Ok(())
 }
 
@@ -3227,8 +3267,8 @@ fn upsert_article_embedding_inner(
     // batch retries the whole step.
     savepoint(conn, "embedding_and_score", || {
         let n = conn.execute(
-            "INSERT OR REPLACE INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
-             SELECT a.id, ?2, ?3, ?4, ?5
+            "INSERT OR REPLACE INTO article_embeddings(article_id, model_id, dim, content_hash, vector, is_stale)
+             SELECT a.id, ?2, ?3, ?4, ?5, 0
              FROM articles a
              JOIN feeds f ON f.id = a.feed_id
              LEFT JOIN articles_fts fts ON fts.rowid = a.id
@@ -3286,15 +3326,22 @@ pub fn load_all_embeddings_for_model(
 const ID_CHUNK: usize = 500;
 
 /// The embedding index's staleness rule: a stored vector only counts while it
-/// hashes to its article's content as it is now. `{placeholders}` is the id
-/// list; `?1` is the model id.
+/// is clean (`is_stale = 0`) or, if marked dirty, still hashes to its article's
+/// content as it is now (e.g. an edit past the 1200-character cut).
+/// `{placeholders}` is the id list; `?1` is the model id.
 const CURRENT_VECTORS: &str = "FROM article_embeddings e
-         JOIN articles a ON a.id = e.article_id
-         JOIN feeds f ON f.id = a.feed_id
-         LEFT JOIN articles_fts fts ON fts.rowid = a.id
          WHERE e.model_id = ?1
            AND e.article_id IN ({placeholders})
-           AND e.content_hash = papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text))";
+           AND (e.is_stale = 0
+                OR EXISTS (
+                    SELECT 1
+                      FROM articles a
+                      JOIN feeds f ON f.id = a.feed_id
+                      LEFT JOIN articles_fts fts ON fts.rowid = a.id
+                     WHERE a.id = e.article_id
+                       AND e.content_hash = papr_content_hash(
+                             a.title, f.title, COALESCE(fts.body, a.body_text))
+                ))";
 
 fn current_vectors_sql(chunk_len: usize) -> String {
     CURRENT_VECTORS.replace("{placeholders}", &vec!["?"; chunk_len].join(","))
@@ -3362,9 +3409,117 @@ pub fn fresh_embedding_ids(
     Ok(out)
 }
 
+/// SQL for [`list_articles_needing_embedding`]: combines stale rows (via the
+/// partial index `idx_article_embeddings_stale`, verified against
+/// `papr_content_hash` only on dirty rows, regardless of `scope_days`) with
+/// in-scope missing rows (via `idx_articles_fetched_at`, never touching
+/// `articles_fts` or hashing clean rows), then fetches the payload only for the
+/// top `LIMIT ?4` candidates.
+const LIST_ARTICLES_NEEDING_EMBEDDING_SQL: &str = "WITH candidates AS (
+         SELECT id, fetched_at FROM (
+             SELECT a.id AS id, a.fetched_at AS fetched_at
+             FROM article_embeddings e
+             JOIN articles a ON a.id = e.article_id
+             JOIN feeds f ON f.id = a.feed_id
+             LEFT JOIN articles_fts fts ON fts.rowid = a.id
+             WHERE e.model_id = ?1
+               AND e.is_stale = 1
+               AND e.content_hash <> papr_content_hash(
+                     a.title, f.title, COALESCE(fts.body, a.body_text))
+             ORDER BY a.fetched_at DESC, a.id DESC
+             LIMIT ?4
+         )
+         UNION ALL
+         SELECT id, fetched_at FROM (
+             SELECT a.id AS id, a.fetched_at AS fetched_at
+             FROM articles a
+             LEFT JOIN article_embeddings e
+                    ON e.article_id = a.id AND e.model_id = ?1
+             WHERE a.fetched_at >= CASE WHEN ?2 <= 0 THEN '' ELSE datetime('now', ?3) END
+               AND e.article_id IS NULL
+             ORDER BY a.fetched_at DESC, a.id DESC
+             LIMIT ?4
+         )
+     ),
+     top_candidates AS (
+         SELECT id, fetched_at
+         FROM candidates
+         ORDER BY fetched_at DESC, id DESC
+         LIMIT ?4
+     )
+     SELECT a.id, a.title, f.title, COALESCE(fts.body, a.body_text, '')
+     FROM top_candidates c
+     JOIN articles a ON a.id = c.id
+     JOIN feeds f ON f.id = a.feed_id
+     LEFT JOIN articles_fts fts ON fts.rowid = a.id
+     ORDER BY c.fetched_at DESC, c.id DESC";
+
+/// Fast partial-index probe for whether any embedding for `model_id` is
+/// currently marked `is_stale = 1`.
+pub fn has_stale_embeddings(conn: &Connection, model_id: &str) -> AppResult<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM article_embeddings WHERE model_id = ?1 AND is_stale = 1 LIMIT 1",
+            params![model_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Probe whether any row marked `is_stale = 1` for `model_id` was *not*
+/// included in `returned_ids` (which implies it is a false-dirty row whose
+/// recomputed hash still matches `content_hash`, e.g. an edit past 1200 chars).
+pub fn has_unreturned_stale_embeddings(
+    conn: &Connection,
+    model_id: &str,
+    returned_ids: &[i64],
+) -> AppResult<bool> {
+    if returned_ids.is_empty() {
+        return has_stale_embeddings(conn, model_id);
+    }
+    let placeholders = vec!["?"; returned_ids.len()].join(",");
+    let sql = format!(
+        "SELECT 1 FROM article_embeddings
+          WHERE model_id = ?1
+            AND is_stale = 1
+            AND article_id NOT IN ({placeholders})
+          LIMIT 1"
+    );
+    let found: Option<i64> = conn
+        .query_row(&sql, params_from_iter(id_binds(model_id, returned_ids)), |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Clear `is_stale = 0` on dirty rows for `model_id` whose recomputed
+/// `papr_content_hash` still matches the stored `content_hash` (for example,
+/// edits past the 1200-character embedding truncation limit).
+pub fn clear_false_stale_embeddings(conn: &Connection, model_id: &str) -> AppResult<usize> {
+    Ok(conn.execute(
+        "UPDATE article_embeddings
+            SET is_stale = 0
+          WHERE model_id = ?1
+            AND is_stale = 1
+            AND EXISTS (
+                SELECT 1
+                  FROM articles a
+                  JOIN feeds f ON f.id = a.feed_id
+                  LEFT JOIN articles_fts fts ON fts.rowid = a.id
+                 WHERE a.id = article_embeddings.article_id
+                   AND article_embeddings.content_hash = papr_content_hash(
+                         a.title, f.title, COALESCE(fts.body, a.body_text))
+            )",
+        params![model_id],
+    )?)
+}
+
 /// Articles that still need (or need a refreshed) vector for `model_id`,
-/// newest first. `scope_days <= 0` means the whole library. The content hash
-/// catches full-text extraction updating a body after it was indexed.
+/// newest first. `scope_days <= 0` means the whole library. Dirty rows
+/// (`is_stale = 1`) are verified against `papr_content_hash` regardless of
+/// `scope_days`; clean rows are never hashed.
 pub fn list_articles_needing_embedding(
     conn: &Connection,
     model_id: &str,
@@ -3372,35 +3527,27 @@ pub fn list_articles_needing_embedding(
     limit: i64,
 ) -> AppResult<Vec<(i64, String, String, String)>> {
     let cutoff = format!("-{} days", scope_days.max(0));
-    // The effective body is the one the FTS index holds: extracted full text
-    // where `set_extracted_html` replaced it, otherwise the feed summary. Both
-    // the pending check and the text handed to the model must use it.
-    //
-    // A row whose stored hash no longer matches (`e.article_id IS NOT NULL` in
-    // the second OR branch) is queued regardless of `scope_days`: the passage
-    // input changed under an already-indexed article (a feed rename, an edited
-    // body), and leaving it outside the window would silently drop its vector
-    // from semantic search and topic recall for good. Missing vectors still
-    // honour the scope so a fresh install does not embed the whole archive.
-    let mut stmt = conn.prepare(
-        "SELECT a.id, a.title, f.title, COALESCE(fts.body, a.body_text, '')
-         FROM articles a
-         JOIN feeds f ON f.id = a.feed_id
-         LEFT JOIN articles_fts fts ON fts.rowid = a.id
-         LEFT JOIN article_embeddings e
-                ON e.article_id = a.id AND e.model_id = ?1
-         WHERE (e.article_id IS NOT NULL
-                AND e.content_hash <> papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text)))
-            OR ((?2 <= 0 OR a.fetched_at >= datetime('now', ?3))
-                AND e.article_id IS NULL)
-         ORDER BY a.fetched_at DESC, a.id DESC
-         LIMIT ?4",
-    )?;
+    let mut stmt = conn.prepare(LIST_ARTICLES_NEEDING_EMBEDDING_SQL)?;
     let rows = stmt
         .query_map(params![model_id, scope_days, cutoff, limit], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    // If fewer than `limit` rows needed embedding yet dirty rows remain that
+    // were not returned, their recomputed hashes still match `content_hash`
+    // (edits past 1200 chars). Clear `is_stale = 0` when the connection is
+    // writable so subsequent ticks skip them completely.
+    if limit > 0 && rows.len() < limit as usize {
+        let returned_ids: Vec<i64> = rows.iter().map(|(id, _, _, _)| *id).collect();
+        if has_unreturned_stale_embeddings(conn, model_id, &returned_ids)? {
+            let query_only: bool = conn
+                .pragma_query_value(None, "query_only", |r| r.get(0))
+                .unwrap_or(false);
+            if !query_only {
+                clear_false_stale_embeddings(conn, model_id)?;
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -3413,24 +3560,32 @@ pub fn embedding_counts(
     let cutoff = format!("-{} days", scope_days.max(0));
     // Both counts run in one statement, so they share a snapshot and the same
     // `datetime('now')` evaluation; otherwise an insert between the two queries
-    // could make "indexed" exceed "eligible" for a frame. "Indexed" uses the
-    // same effective-body hash as the pending query: a vector whose article was
-    // edited after indexing is stale and must not count as done.
+    // could make "indexed" exceed "eligible" for a frame. Clean rows
+    // (`e.is_stale = 0`) short-circuit without touching `feeds`, `articles_fts`,
+    // or `papr_content_hash`; dirty rows verify the hash so edits past 1200
+    // characters still count as indexed while true edits do not.
     let (indexed, total) = conn.query_row(
-        "WITH scope AS (SELECT ?2 AS days, datetime('now', ?3) AS cutoff)
+        "WITH scope AS (
+             SELECT CASE WHEN ?2 <= 0 THEN '' ELSE datetime('now', ?3) END AS cutoff
+         )
          SELECT
            (SELECT COUNT(*)
               FROM article_embeddings e
               JOIN articles a ON a.id = e.article_id
-              JOIN feeds f ON f.id = a.feed_id
-              LEFT JOIN articles_fts fts ON fts.rowid = a.id
              WHERE e.model_id = ?1
-               AND (scope.days <= 0 OR a.fetched_at >= scope.cutoff)
-               AND e.content_hash = papr_content_hash(
-                     a.title, f.title, COALESCE(fts.body, a.body_text))),
+               AND a.fetched_at >= scope.cutoff
+               AND (e.is_stale = 0
+                    OR EXISTS (
+                        SELECT 1
+                          FROM feeds f
+                          LEFT JOIN articles_fts fts ON fts.rowid = a.id
+                         WHERE f.id = a.feed_id
+                           AND e.content_hash = papr_content_hash(
+                                 a.title, f.title, COALESCE(fts.body, a.body_text))
+                    ))),
            (SELECT COUNT(*)
               FROM articles a
-             WHERE scope.days <= 0 OR a.fetched_at >= scope.cutoff)
+             WHERE a.fetched_at >= scope.cutoff)
          FROM scope",
         params![model_id, scope_days, cutoff],
         |r| Ok((r.get(0)?, r.get(1)?)),
@@ -4557,6 +4712,13 @@ pub fn apply_rule_to_existing(
                     title = (SELECT title FROM articles WHERE id = articles_fts_trigram.rowid)
                  WHERE rowid IN (SELECT id FROM rule_changed)
                    AND rowid IN (SELECT id FROM articles WHERE extracted_html IS NOT NULL)",
+                [],
+            )?;
+            tx.execute(
+                "UPDATE article_embeddings
+                    SET is_stale = 1
+                  WHERE article_id IN (SELECT id FROM rule_changed)
+                    AND is_stale = 0",
                 [],
             )?;
             // The cached translation and AI summary are derivatives of the
@@ -7653,11 +7815,17 @@ pub fn article_embedding_for_model(
         .query_row(
             "SELECT e.dim, e.vector
              FROM article_embeddings e
-             JOIN articles a ON a.id = e.article_id
-             JOIN feeds f ON f.id = a.feed_id
-             LEFT JOIN articles_fts fts ON fts.rowid = a.id
              WHERE e.article_id = ?1 AND e.model_id = ?2
-               AND e.content_hash = papr_content_hash(a.title, f.title, COALESCE(fts.body, a.body_text))",
+               AND (e.is_stale = 0
+                    OR EXISTS (
+                        SELECT 1
+                          FROM articles a
+                          JOIN feeds f ON f.id = a.feed_id
+                          LEFT JOIN articles_fts fts ON fts.rowid = a.id
+                         WHERE a.id = e.article_id
+                           AND e.content_hash = papr_content_hash(
+                                 a.title, f.title, COALESCE(fts.body, a.body_text))
+                    ))",
             params![article_id, model_id],
             |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, Vec<u8>>(1)?)),
         )
@@ -8093,9 +8261,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v31 (`raw_body_text`); v29's own tables are
-        // asserted below.
-        assert_eq!(version, 31);
+        // `to_latest` now includes v32 (`is_stale` dirty flag); v29's own tables
+        // are asserted below.
+        assert_eq!(version, 32);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -8125,7 +8293,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, 32);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -8215,11 +8383,51 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, 32);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
         assert!(has_col, "v31 adds raw_body_text column to articles");
+    }
+
+    #[test]
+    fn migration_v32_applies_cleanly_from_v31() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 31).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 32);
+        assert!(
+            conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
+                .is_ok(),
+            "v32 adds is_stale column to article_embeddings"
+        );
+        for index in ["idx_article_embeddings_stale", "idx_articles_fetched_at"] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    params![index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "v32 creates {index}");
+        }
+        for trigger in [
+            "article_embeddings_article_au",
+            "article_embeddings_feed_au",
+        ] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name=?1",
+                    params![trigger],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "v32 creates {trigger}");
+        }
     }
 
     /// Insert one article and its AI tags; returns the article id.
@@ -8497,7 +8705,7 @@ mod tests {
 
     #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32] {
+        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -8508,7 +8716,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(31)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(32)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -8520,27 +8728,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 32 {
+            if version == 33 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 32).unwrap();
+                conn.pragma_update(None, "user_version", 33).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 32 {
+            if version == 33 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    32
+                    33
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    31
+                    32
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -14093,8 +14301,8 @@ mod tests {
     fn embedding_lookup_requires_the_current_content_hash() {
         let (conn, id) = test_db();
         conn.execute(
-            "INSERT INTO article_embeddings(article_id,model_id,dim,content_hash,vector)
-             VALUES(?1,'m',1,'stale',X'00000000')",
+            "INSERT INTO article_embeddings(article_id,model_id,dim,content_hash,vector,is_stale)
+             VALUES(?1,'m',1,'stale',X'00000000',1)",
             params![id],
         )
         .unwrap();
@@ -14118,5 +14326,367 @@ mod tests {
         )
         .unwrap();
         assert!(article_embedding_for_model(&conn, id, "m").unwrap().is_some());
+    }
+
+    #[test]
+    fn list_articles_needing_embedding_query_plan_uses_partial_stale_index() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {LIST_ARTICLES_NEEDING_EMBEDDING_SQL}");
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(params!["m", 30i64, "-30 days", 16i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let joined = plan.join("\n");
+        assert!(
+            joined.contains("idx_article_embeddings_stale"),
+            "stale branch must use partial index idx_article_embeddings_stale:\n{joined}"
+        );
+        assert!(
+            joined.contains("idx_articles_fetched_at"),
+            "missing branch must use idx_articles_fetched_at:\n{joined}"
+        );
+        assert!(
+            !plan
+                .iter()
+                .any(|line| line.contains("SCAN") && line.contains("articles_fts")),
+            "query plan must never SCAN articles_fts:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn idle_queries_invoke_zero_content_hashes_on_1000_articles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let conn = open(Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://example.com/feed', 'Feed')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        let model = "m";
+        let blob = crate::embeddings::encode_f32_le(&[1.0, 0.0]);
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut ids = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let guid = format!("g-{i}");
+            let title = format!("Title {i}");
+            let body = format!("Body text for article {i}");
+            tx.execute(
+                "INSERT INTO articles(feed_id, guid, title, body_text) VALUES (?1, ?2, ?3, ?4)",
+                params![feed_id, guid, title, body],
+            )
+            .unwrap();
+            let id = tx.last_insert_rowid();
+            sync_article_fts(&tx, id, &title, &body).unwrap();
+            let hash = crate::embeddings::content_hash_for_embedding(&title, "Feed", &body);
+            upsert_article_embedding(&tx, id, model, 2, &hash, &blob).unwrap();
+            ids.push(id);
+        }
+        tx.commit().unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        conn.create_scalar_function(
+            "papr_content_hash",
+            3,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |ctx| {
+                calls_clone.fetch_add(1, Ordering::Relaxed);
+                let title: Option<String> = ctx.get(0)?;
+                let feed_title: Option<String> = ctx.get(1)?;
+                let body: Option<String> = ctx.get(2)?;
+                Ok(crate::embeddings::content_hash_for_embedding(
+                    &title.unwrap_or_default(),
+                    &feed_title.unwrap_or_default(),
+                    &body.unwrap_or_default(),
+                ))
+            },
+        )
+        .unwrap();
+
+        // Idle pending selection must do zero hashes.
+        let pending = list_articles_needing_embedding(&conn, model, 0, 16).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "idle list_articles_needing_embedding must invoke papr_content_hash 0 times"
+        );
+
+        // Progress counts on clean rows must do zero hashes.
+        assert_eq!(embedding_counts(&conn, model, 0).unwrap(), (1000, 1000));
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "idle embedding_counts must invoke papr_content_hash 0 times"
+        );
+
+        // Freshness lookups on clean rows must also short-circuit with zero hashes.
+        assert_eq!(
+            fresh_embedding_ids(&conn, model, &ids[..50]).unwrap().len(),
+            50
+        );
+        assert_eq!(
+            load_embeddings_for_articles(&conn, model, &ids[..50])
+                .unwrap()
+                .len(),
+            50
+        );
+        assert!(article_embedding_for_model(&conn, ids[0], model)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "clean vector lookups must invoke papr_content_hash 0 times"
+        );
+    }
+
+    #[test]
+    fn write_paths_mark_embeddings_stale_and_requeue_immediately() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/feed",
+            None,
+            "Feed One",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let model = "m";
+        let blob = crate::embeddings::encode_f32_le(&[1.0, 0.0]);
+        let article = NewArticle {
+            guid: "g-1".into(),
+            url: Some("https://example.com/1".into()),
+            title: "Original Title".into(),
+            author: None,
+            summary: Some("Original body".into()),
+            content_html: Some("<p>Original body</p>".into()),
+            body_text: "Original body".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: vec![],
+        };
+        assert!(upsert_article(&conn, feed_id, &article, false, &[]).unwrap());
+        let id: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'g-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        let re_embed = |conn: &Connection| {
+            let pending = list_articles_needing_embedding(conn, model, 0, 10).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].0, id);
+            let (_, title, feed_title, body) = &pending[0];
+            let hash = crate::embeddings::content_hash_for_embedding(title, feed_title, body);
+            assert_eq!(
+                upsert_article_embedding(conn, id, model, 2, &hash, &blob).unwrap(),
+                1
+            );
+            let is_stale: i64 = conn
+                .query_row(
+                    "SELECT is_stale FROM article_embeddings WHERE article_id = ?1 AND model_id = ?2",
+                    params![id, model],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(is_stale, 0);
+            assert!(list_articles_needing_embedding(conn, model, 0, 10)
+                .unwrap()
+                .is_empty());
+        };
+        let assert_stale = |conn: &Connection, label: &str| {
+            let is_stale: i64 = conn
+                .query_row(
+                    "SELECT is_stale FROM article_embeddings WHERE article_id = ?1 AND model_id = ?2",
+                    params![id, model],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(is_stale, 1, "{label} must set is_stale = 1");
+            let pending = list_articles_needing_embedding(conn, model, 0, 10).unwrap();
+            assert_eq!(pending.len(), 1, "{label} must requeue affected article");
+            assert_eq!(pending[0].0, id);
+        };
+
+        // Initial embedding.
+        re_embed(&conn);
+
+        // 1. Extraction (set_extracted_html)
+        set_extracted_html(&conn, id, "<p>Extracted full body</p>", None).unwrap();
+        assert_stale(&conn, "set_extracted_html");
+        re_embed(&conn);
+
+        // 2. update_feed_meta with unchanged title must NOT mark stale.
+        update_feed_meta(&conn, feed_id, Some("Feed One"), None, None, None).unwrap();
+        let is_stale: i64 = conn
+            .query_row(
+                "SELECT is_stale FROM article_embeddings WHERE article_id = ?1 AND model_id = ?2",
+                params![id, model],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_stale, 0, "no-op update_feed_meta must not mark stale");
+
+        // 3. update_feed_meta with new title
+        update_feed_meta(&conn, feed_id, Some("Feed Two"), None, None, None).unwrap();
+        assert_stale(&conn, "update_feed_meta");
+        re_embed(&conn);
+
+        // 4. edit_feed_url with new title
+        edit_feed_url(
+            &conn,
+            feed_id,
+            "https://example.com/feed2",
+            SourceType::Rss,
+            "Feed Three",
+        )
+        .unwrap();
+        assert_stale(&conn, "edit_feed_url");
+        re_embed(&conn);
+
+        // 5. rename_feed
+        rename_feed(&conn, feed_id, "Feed Four").unwrap();
+        assert_stale(&conn, "rename_feed");
+        re_embed(&conn);
+
+        // 6. Direct SQL UPDATE feeds
+        conn.execute(
+            "UPDATE feeds SET title = 'Feed Five' WHERE id = ?1",
+            params![feed_id],
+        )
+        .unwrap();
+        assert_stale(&conn, "direct UPDATE feeds");
+        re_embed(&conn);
+
+        // 7. Rewrite rule (apply_rule_to_existing)
+        let conds = vec![vec![RuleCondition {
+            field: "title".into(),
+            operator: "contains".into(),
+            value: "Original".into(),
+        }]];
+        let rewrites = vec![RuleRewrite {
+            from: "Original".into(),
+            to: "Rewritten".into(),
+        }];
+        let changed =
+            apply_rule_to_existing(&conn, Some(feed_id), &conds, "rewrite", &rewrites).unwrap();
+        assert_eq!(changed, 1);
+        assert_stale(&conn, "apply_rule_to_existing");
+        re_embed(&conn);
+
+        // 8. Parser refresh (refresh_parser_article)
+        let refreshed = NewArticle {
+            guid: "g-1".into(),
+            url: Some("https://example.com/1".into()),
+            title: "Parser Refreshed Title".into(),
+            author: None,
+            summary: Some("Parser refreshed body".into()),
+            content_html: Some("<p>Parser refreshed body</p>".into()),
+            body_text: "Parser refreshed body".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: vec![],
+        };
+        assert!(refresh_parser_article(&conn, feed_id, &refreshed).unwrap());
+        assert_stale(&conn, "refresh_parser_article");
+        re_embed(&conn);
+    }
+
+    #[test]
+    fn edit_past_1200_chars_clears_dirty_flag_without_reembedding_or_miscounting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let conn = open(Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://example.com/feed', 'Feed')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+        let prefix = "A".repeat(1300);
+        let body_v1 = format!("{prefix} tail-one");
+        let body_v2 = format!("{prefix} tail-two-edited-past-1200");
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, body_text) VALUES (?1, 'g', 'Title', ?2)",
+            params![feed_id, body_v1],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        sync_article_fts(&conn, id, "Title", &body_v1).unwrap();
+
+        let model = "m";
+        let hash = crate::embeddings::content_hash_for_embedding("Title", "Feed", &body_v1);
+        let blob = crate::embeddings::encode_f32_le(&[1.0, 0.0]);
+        upsert_article_embedding(&conn, id, model, 2, &hash, &blob).unwrap();
+
+        // Edit body past 1200 chars: trigger marks is_stale = 1, but the
+        // truncated 1200-char content hash is unchanged.
+        conn.execute(
+            "UPDATE articles SET body_text = ?2 WHERE id = ?1",
+            params![id, body_v2],
+        )
+        .unwrap();
+        sync_article_fts(&conn, id, "Title", &body_v2).unwrap();
+        let is_stale_before: i64 = conn
+            .query_row(
+                "SELECT is_stale FROM article_embeddings WHERE article_id = ?1 AND model_id = ?2",
+                params![id, model],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_stale_before, 1);
+
+        // embedding_counts must still count the row as indexed (1, 1).
+        assert_eq!(embedding_counts(&conn, model, 0).unwrap(), (1, 1));
+
+        // list_articles_needing_embedding must return empty (no endless loop)
+        // and clear is_stale = 0 during batch inspection.
+        let pending = list_articles_needing_embedding(&conn, model, 0, 16).unwrap();
+        assert!(pending.is_empty());
+        let is_stale_after: i64 = conn
+            .query_row(
+                "SELECT is_stale FROM article_embeddings WHERE article_id = ?1 AND model_id = ?2",
+                params![id, model],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_stale_after, 0);
+
+        // Subsequent calls must invoke papr_content_hash 0 times.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        conn.create_scalar_function(
+            "papr_content_hash",
+            3,
+            FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+            move |ctx| {
+                calls_clone.fetch_add(1, Ordering::Relaxed);
+                let title: Option<String> = ctx.get(0)?;
+                let feed_title: Option<String> = ctx.get(1)?;
+                let body: Option<String> = ctx.get(2)?;
+                Ok(crate::embeddings::content_hash_for_embedding(
+                    &title.unwrap_or_default(),
+                    &feed_title.unwrap_or_default(),
+                    &body.unwrap_or_default(),
+                ))
+            },
+        )
+        .unwrap();
+        assert!(list_articles_needing_embedding(&conn, model, 0, 16)
+            .unwrap()
+            .is_empty());
+        assert_eq!(embedding_counts(&conn, model, 0).unwrap(), (1, 1));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }
