@@ -675,10 +675,16 @@ impl EmbeddingManager {
                             return None;
                         }
                         Err(join_err) => {
-                            if self.generation.load(Ordering::SeqCst) == generation {
-                                self.set_error(Some(format!(
-                                    "embedding model load task failed: {join_err}"
-                                )));
+                            // Same atomic check-and-write as the `Failed` arm:
+                            // an `invalidate()` that lands between the check
+                            // and the write must not leave this error on the
+                            // freshly reset manager.
+                            if let Ok(mut inner) = self.inner.write() {
+                                if self.generation.load(Ordering::SeqCst) == generation {
+                                    inner.last_error = Some(format!(
+                                        "embedding model load task failed: {join_err}"
+                                    ));
+                                }
                             }
                             return None;
                         }
@@ -1116,42 +1122,107 @@ mod tests {
         assert!(Arc::ptr_eq(&results[0], &cached));
     }
 
+    /// How long a parked test loader waits to be released before giving up. A
+    /// passing test always releases it; the watchdog only fires when a load has
+    /// stalled the test's own worker thread, and turns that deadlock into a
+    /// failure instead of a hung test run.
+    const PARKED_LOAD_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A built-in loader that reports it has started and then parks until
+    /// released, so a test can hold a load open while it drives other callers.
+    struct ParkedLoad {
+        entered: tokio::sync::oneshot::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl ParkedLoad {
+        /// The handle, plus a loader that resolves to a [`FakeEmbedder`] with
+        /// `id` once released.
+        fn new(id: &'static str) -> (Self, Box<dyn FnOnce(PathBuf) -> BuiltinLoadOutcome + Send>) {
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let loader = move |_dir: PathBuf| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(PARKED_LOAD_WATCHDOG);
+                BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder { id: id.to_string() }))
+            };
+            (Self { entered, release }, Box::new(loader))
+        }
+
+        /// Resolves once the loader is running, i.e. parked.
+        async fn wait_until_entered(&mut self) {
+            (&mut self.entered).await.expect("loader entered");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn builtin_load_does_not_block_single_threaded_tokio_worker() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
 
         let manager = test_manager();
         let settings = builtin_settings();
 
+        let (mut parked, loader) = ParkedLoad::new(BUILTIN_E5_MODEL_ID);
         let mgr = Arc::clone(&manager);
         let cfg = settings.clone();
-        let load_task = tokio::spawn(async move {
-            mgr.embedder_with_builtin_loader(
-                &cfg,
-                Some(|_dir: PathBuf| {
-                    std::thread::sleep(Duration::from_millis(150));
-                    BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
-                        id: BUILTIN_E5_MODEL_ID.to_string(),
-                    }))
-                }),
-            )
-            .await
-        });
+        let load_task =
+            tokio::spawn(async move { mgr.embedder_with_builtin_loader(&cfg, Some(loader)).await });
 
-        // Yield once so `load_task` starts its `spawn_blocking` call.
-        tokio::task::yield_now().await;
-
-        let start = Instant::now();
-        tokio::time::sleep(Duration::from_millis(15)).await;
-        let sibling_elapsed = start.elapsed();
-
+        // The load has started and is parked. This runtime has a single worker
+        // thread, so the steps below can only run while that load is still open
+        // if the load itself was moved off the worker.
+        parked.wait_until_entered().await;
         assert!(
-            sibling_elapsed < Duration::from_millis(100),
-            "sibling timer was stalled by blocking load: {sibling_elapsed:?}"
+            !load_task.is_finished(),
+            "load finished although it was never released"
         );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // The loader is still parked, so the sibling timer above completed
+        // while the load was in flight. Had the load blocked the worker thread,
+        // the timer would only have returned after the watchdog ended the load
+        // and dropped this receiver.
+        parked
+            .release
+            .send(())
+            .expect("sibling timer outlived the load: the worker thread was blocked");
 
         let loaded = load_task.await.expect("load task join");
         assert!(loaded.is_some());
+    }
+
+    #[tokio::test]
+    async fn single_flight_waiter_for_another_key_gets_its_own_embedder() {
+        let manager = test_manager();
+        let builtin = builtin_settings();
+        let ollama = EmbeddingSettings {
+            engine: "ollama".to_string(),
+            ollama_model: "nomic-embed-text".to_string(),
+            ollama_url: "http://127.0.0.1:11434".to_string(),
+            scope_days: 90,
+        };
+
+        // Hold the built-in load open so the Ollama caller has to queue on
+        // `load_lock` behind a load for a different key.
+        let (mut parked, loader) = ParkedLoad::new("builtin-parked");
+        let mgr = Arc::clone(&manager);
+        let cfg = builtin.clone();
+        let builtin_load =
+            tokio::spawn(async move { mgr.embedder_with_builtin_loader(&cfg, Some(loader)).await });
+        parked.wait_until_entered().await;
+
+        let mgr = Arc::clone(&manager);
+        let cfg = ollama.clone();
+        let ollama_load = tokio::spawn(async move { mgr.embedder(&cfg).await });
+        // Give the Ollama caller one poll so it is parked on the lock.
+        tokio::task::yield_now().await;
+        let _ = parked.release.send(());
+
+        let builtin_embedder = builtin_load.await.expect("join").expect("builtin loaded");
+        assert_eq!(builtin_embedder.model_id(), "builtin-parked");
+        // The waiter must not be handed the entry the other caller published.
+        let ollama_embedder = ollama_load.await.expect("join").expect("ollama built");
+        assert_eq!(ollama_embedder.model_id(), "ollama:nomic-embed-text");
     }
 
     #[tokio::test]
@@ -1205,9 +1276,7 @@ mod tests {
         let third = manager
             .embedder_with_builtin_loader(
                 &settings,
-                Some(|_dir: PathBuf| -> BuiltinLoadOutcome {
-                    panic!("fresh-v2 should be cached")
-                }),
+                Some(|_dir: PathBuf| -> BuiltinLoadOutcome { panic!("fresh-v2 should be cached") }),
             )
             .await
             .expect("cached fresh-v2");
@@ -1406,119 +1475,5 @@ mod tests {
             .embedder_with_builtin_loader::<fn(PathBuf) -> BuiltinLoadOutcome>(&builtin, None)
             .await;
         assert!(unsupported.is_none());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn benchmark_before_and_after_load_count_and_timer_latency() {
-        use std::sync::atomic::AtomicUsize;
-        use std::time::{Duration, Instant};
-
-        const SIMULATED_LOAD: Duration = Duration::from_millis(120);
-        const SIBLING_TIMER: Duration = Duration::from_millis(15);
-        const CONCURRENT_CALLERS: usize = 8;
-
-        // "Before" simulation: uncoordinated synchronous load directly on the
-        // Tokio worker thread (mirrors previous `embedder()` behavior).
-        let before_loads = Arc::new(AtomicUsize::new(0));
-        let before_cache: Arc<RwLock<Option<Arc<dyn Embedder>>>> = Arc::new(RwLock::new(None));
-        let before_timer_elapsed = {
-            let cache = Arc::clone(&before_cache);
-            let loads = Arc::clone(&before_loads);
-            let worker = tokio::spawn(async move {
-                if cache.read().unwrap().is_none() {
-                    loads.fetch_add(1, Ordering::SeqCst);
-                    std::thread::sleep(SIMULATED_LOAD);
-                    *cache.write().unwrap() = Some(Arc::new(FakeEmbedder {
-                        id: BUILTIN_E5_MODEL_ID.to_string(),
-                    }));
-                }
-            });
-            let timer_start = Instant::now();
-            tokio::time::sleep(SIBLING_TIMER).await;
-            let elapsed = timer_start.elapsed();
-            worker.await.expect("before worker join");
-            elapsed
-        };
-
-        // Concurrent uncoordinated misses on separate threads (multi-worker):
-        let before_concurrent_loads = {
-            let cache: Arc<RwLock<Option<Arc<dyn Embedder>>>> = Arc::new(RwLock::new(None));
-            let loads = Arc::new(AtomicUsize::new(0));
-            let barrier = Arc::new(std::sync::Barrier::new(CONCURRENT_CALLERS));
-            let mut threads = Vec::new();
-            for _ in 0..CONCURRENT_CALLERS {
-                let c = Arc::clone(&cache);
-                let l = Arc::clone(&loads);
-                let b = Arc::clone(&barrier);
-                threads.push(std::thread::spawn(move || {
-                    b.wait();
-                    if c.read().unwrap().is_none() {
-                        l.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(30));
-                        *c.write().unwrap() = Some(Arc::new(FakeEmbedder {
-                            id: BUILTIN_E5_MODEL_ID.to_string(),
-                        }));
-                    }
-                }));
-            }
-            for t in threads {
-                t.join().expect("thread join");
-            }
-            loads.load(Ordering::SeqCst)
-        };
-
-        // "After": async single-flight + `spawn_blocking` offload.
-        let manager = test_manager();
-        let settings = builtin_settings();
-        let after_loads = Arc::new(AtomicUsize::new(0));
-        let barrier = Arc::new(tokio::sync::Barrier::new(CONCURRENT_CALLERS));
-        let mut handles = Vec::new();
-        for _ in 0..CONCURRENT_CALLERS {
-            let mgr = Arc::clone(&manager);
-            let cfg = settings.clone();
-            let loads = Arc::clone(&after_loads);
-            let bar = Arc::clone(&barrier);
-            handles.push(tokio::spawn(async move {
-                bar.wait().await;
-                mgr.embedder_with_builtin_loader(
-                    &cfg,
-                    Some(move |_dir: PathBuf| {
-                        loads.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(SIMULATED_LOAD);
-                        BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
-                            id: BUILTIN_E5_MODEL_ID.to_string(),
-                        }))
-                    }),
-                )
-                .await
-            }));
-        }
-
-        // Let the concurrent callers hit the barrier and enter `spawn_blocking`.
-        tokio::task::yield_now().await;
-        let after_timer_start = Instant::now();
-        tokio::time::sleep(SIBLING_TIMER).await;
-        let after_timer_elapsed = after_timer_start.elapsed();
-
-        for h in handles {
-            assert!(h.await.expect("after task join").is_some());
-        }
-        let after_concurrent_loads = after_loads.load(Ordering::SeqCst);
-
-        println!(
-            "[embeddings benchmark] concurrent_loads: before={before_concurrent_loads} after={after_concurrent_loads}; \
-             sibling_15ms_timer_during_120ms_load: before={before_timer_elapsed:?} after={after_timer_elapsed:?}"
-        );
-
-        assert_eq!(after_concurrent_loads, 1);
-        assert!(before_concurrent_loads > 1);
-        assert!(
-            before_timer_elapsed >= SIMULATED_LOAD,
-            "expected synchronous baseline to stall sibling timer: {before_timer_elapsed:?}"
-        );
-        assert!(
-            after_timer_elapsed < SIMULATED_LOAD,
-            "expected offloaded load not to stall sibling timer: {after_timer_elapsed:?}"
-        );
     }
 }
