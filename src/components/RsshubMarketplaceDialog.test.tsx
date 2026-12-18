@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
+import { useToasts } from "../toast";
 import type { RsshubCatalog, RsshubRouteRow } from "../types";
 import RsshubMarketplaceDialog from "./RsshubMarketplaceDialog";
 
@@ -82,6 +83,7 @@ const h = vi.hoisted(() => ({
     info: { flavor: "standard" },
   })),
   listFeeds: vi.fn(async () => []),
+  rsshubRouteSetEnabled: vi.fn(async () => {}),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -92,6 +94,7 @@ vi.mock("../api", async (importOriginal) => {
     rsshubRoutesInstalled: h.rsshubRoutesInstalled,
     engineStatus: h.engineStatus,
     listFeeds: h.listFeeds,
+    rsshubRouteSetEnabled: h.rsshubRouteSetEnabled,
   };
 });
 
@@ -216,5 +219,68 @@ describe("RsshubMarketplaceDialog", () => {
       );
       expect(row!.querySelector(".rsshub-ns")?.textContent).toBe("哔哩哔哩");
     });
+  });
+
+  it("renders error StateView with Retry on both Market and Installed tabs", async () => {
+    h.rsshubMarketplaceCatalog
+      .mockRejectedValueOnce(new Error("catalog broken"))
+      .mockResolvedValueOnce(SAMPLE_CATALOG);
+    h.rsshubRoutesInstalled.mockRejectedValue(new Error("installed broken"));
+
+    const { container, findByRole, getByRole } = renderDialog();
+
+    // Market tab error -> Retry -> recovers
+    const marketRetry = await findByRole("button", { name: "Retry" });
+    fireEvent.click(marketRetry);
+    await waitFor(() => {
+      expect(container.querySelector(".rsshub-group-header")).toBeTruthy();
+    });
+
+    // Switch to Installed tab (still failing) -> Retry -> recovers
+    fireEvent.click(getByRole("tab", { name: /Installed/ }));
+    const installedRetry = await findByRole("button", { name: "Retry" });
+    h.rsshubRoutesInstalled.mockResolvedValueOnce(INSTALLED_ROWS);
+    fireEvent.click(installedRetry);
+    await waitFor(() => {
+      expect(
+        container.querySelector(".rsshub-installed .rsshub-row"),
+      ).toBeTruthy();
+    });
+  });
+
+  it("routes mutation errors through toast.error instead of short info onToast", async () => {
+    useToasts.setState({ current: null });
+    h.rsshubMarketplaceCatalog.mockResolvedValue(SAMPLE_CATALOG);
+    h.rsshubRoutesInstalled.mockResolvedValue(INSTALLED_ROWS);
+    h.rsshubRouteSetEnabled.mockRejectedValueOnce(new Error("toggle failed"));
+
+    const onToast = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { getByRole, container } = render(
+      <QueryClientProvider client={qc}>
+        <RsshubMarketplaceDialog
+          onClose={() => {}}
+          onToast={onToast}
+          onOpenEngineSettings={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(getByRole("tab", { name: /Installed/ }));
+    const toggle = await waitFor(() => {
+      const el = container.querySelector(".rsshub-toggle") as HTMLInputElement;
+      expect(el).toBeTruthy();
+      return el;
+    });
+    fireEvent.click(toggle);
+
+    await waitFor(() => {
+      expect(useToasts.getState().current?.tone).toBe("error");
+      expect(useToasts.getState().current?.text).toContain("toggle failed");
+    });
+    expect(onToast).not.toHaveBeenCalled();
+    useToasts.setState({ current: null });
   });
 });

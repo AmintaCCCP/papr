@@ -8,8 +8,10 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
 import * as markdown from "../lib/markdown";
 import { useUi } from "../store";
+import { useToasts } from "../toast";
 import type { AiBriefing } from "../types";
 import AIBriefingView from "./AIBriefingView";
 
@@ -59,10 +61,17 @@ vi.mock("../api", async (importOriginal) => {
   };
 });
 
-vi.mock("../toast", () => ({
-  toast: { error: (...args: unknown[]) => h.toastError(...args) },
-  reportError: (...args: unknown[]) => h.reportError(...args),
-}));
+vi.mock("../toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../toast")>();
+  return {
+    ...actual,
+    toast: {
+      ...actual.toast,
+      error: (...args: unknown[]) => h.toastError(...args),
+    },
+    reportError: (...args: unknown[]) => h.reportError(...args),
+  };
+});
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn(async () => {}),
@@ -408,6 +417,97 @@ describe("AIBriefingView", () => {
     } finally {
       rafSpy.mockRestore();
       cafSpy.mockRestore();
+    }
+  });
+
+  it("renders warm skeletons during briefings.isLoading without flashing empty copy", async () => {
+    await i18n.changeLanguage("en");
+    h.aiListBriefings.mockReturnValueOnce(new Promise<AiBriefing[]>(() => {}));
+
+    const { container, queryByText } = renderBriefingView();
+    expect(container.querySelectorAll('[role="status"]').length).toBe(2);
+    expect(container.querySelector(".sk-article")).toBeTruthy();
+    expect(queryByText(i18n.t("briefing.emptyTitle"))).toBeNull();
+    expect(queryByText(i18n.t("briefing.noHistory"))).toBeNull();
+  });
+
+  it("renders error StateView with Retry in both panes on briefings.isError and recovers on Retry", async () => {
+    await i18n.changeLanguage("en");
+    const saved: AiBriefing = {
+      id: 42,
+      title: "Recovered Briefing",
+      scopeLabel: "All",
+      days: 1,
+      content: "Recovered content",
+      articleCount: 3,
+      createdAt: "2026-12-16 09:00:00",
+    };
+    h.aiListBriefings
+      .mockRejectedValueOnce(new Error("cache read failed"))
+      .mockResolvedValueOnce([saved]);
+
+    const { findAllByRole, findByText, queryByText } = renderBriefingView();
+
+    const retryBtns = await findAllByRole("button", { name: "Retry" });
+    expect(retryBtns.length).toBe(2);
+    expect(queryByText(i18n.t("briefing.emptyTitle"))).toBeNull();
+
+    fireEvent.click(retryBtns[1]);
+    await findByText("Recovered content");
+    expect(h.aiListBriefings).toHaveBeenCalledTimes(2);
+  });
+
+  it("guards briefing deletion with withUndo recovery and ignores rapid repeat clicks", async () => {
+    await i18n.changeLanguage("en");
+    useToasts.setState({ current: null });
+    const saved: AiBriefing = {
+      id: 7,
+      title: "Morning Digest",
+      scopeLabel: "All",
+      days: 1,
+      content: "Digest body",
+      articleCount: 4,
+      createdAt: "2026-12-16 08:00:00",
+    };
+    h.aiListBriefings.mockResolvedValue([saved]);
+
+    const { container, findByText } = renderBriefingView();
+    await findByText("Digest body");
+
+    vi.useFakeTimers();
+    try {
+      const delBtn = container.querySelector(
+        ".briefing-history-del",
+      ) as HTMLButtonElement;
+      fireEvent.click(delBtn);
+
+      // Optimistically removed and Undo toast shown; backend not called yet.
+      expect(container.querySelector(".briefing-history-item")).toBeNull();
+      expect(h.aiDeleteBriefing).not.toHaveBeenCalled();
+      const undoAction = useToasts.getState().current?.action;
+      expect(undoAction?.label).toBe("Undo");
+
+      // Undo restores the briefing without calling backend delete.
+      act(() => {
+        undoAction?.run();
+      });
+      expect(container.textContent).toContain("Morning Digest");
+      expect(h.aiDeleteBriefing).not.toHaveBeenCalled();
+
+      // Delete again and let the undo window elapse.
+      const delBtn2 = container.querySelector(
+        ".briefing-history-del",
+      ) as HTMLButtonElement;
+      fireEvent.click(delBtn2);
+      fireEvent.click(delBtn2); // repeat click ignored
+      await act(async () => {
+        vi.advanceTimersByTime(6500);
+      });
+      expect(h.aiDeleteBriefing).toHaveBeenCalledTimes(1);
+      expect(h.aiDeleteBriefing).toHaveBeenCalledWith(7);
+    } finally {
+      vi.useRealTimers();
+      useToasts.setState({ current: null });
     }
   });
 });

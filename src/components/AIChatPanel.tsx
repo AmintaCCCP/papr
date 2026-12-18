@@ -6,8 +6,8 @@ import type { ChatTurn } from "../api";
 import * as api from "../api";
 import { renderMarkdown } from "../lib/markdown";
 import { PANEL_BOUNDS, timelineContextRef, useUi } from "../store";
-import { reportError, toast } from "../toast";
-import type { AiContextRef, AiToolTrace } from "../types";
+import { reportError, toast, withUndo } from "../toast";
+import type { AiChatSession, AiContextRef, AiToolTrace } from "../types";
 import Icon from "./Icon";
 import ResizeHandle from "./ResizeHandle";
 
@@ -167,6 +167,10 @@ function AIChatPanel({
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerFilter, setPickerFilter] = useState("");
   const [dismissedAutoKey, setDismissedAutoKey] = useState<string | null>(null);
+  const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const pendingDeleteRef = useRef<Set<string>>(new Set());
 
   const runRef = useRef(0);
   const sessionLoadRef = useRef(0);
@@ -318,24 +322,53 @@ function AIChatPanel({
     inputRef.current?.focus();
   };
 
-  const deleteSession = async (id: string) => {
-    if (useUi.getState().aiActiveSessionId === id) {
-      abortActiveRun();
-      sessionLoadRef.current += 1;
-      setLoadingSession(false);
-    }
-    try {
-      await api.aiChatDeleteSession(id);
-      // Re-read the live activeSessionId after await so switching to another
-      // session mid-delete never wipes the newly loaded session.
-      if (useUi.getState().aiActiveSessionId === id) {
-        setActiveSessionId(null);
-        setMessages([]);
-      }
-      await qc.invalidateQueries({ queryKey: ["ai-sessions"] });
-    } catch (e) {
-      reportError(e);
-    }
+  const deleteSession = (id: string) => {
+    if (pendingDeleteRef.current.has(id)) return;
+    pendingDeleteRef.current.add(id);
+    setPendingDeleteIds(new Set(pendingDeleteRef.current));
+
+    const prevSessions = qc.getQueryData<AiChatSession[]>(["ai-sessions"]);
+    const wasActive = useUi.getState().aiActiveSessionId === id;
+    const prevMessages = wasActive ? messages : null;
+
+    const clearPending = () => {
+      pendingDeleteRef.current.delete(id);
+      setPendingDeleteIds(new Set(pendingDeleteRef.current));
+    };
+
+    withUndo({
+      text: t("ai.sessionDeletedToast"),
+      apply: () => {
+        if (useUi.getState().aiActiveSessionId === id) {
+          abortActiveRun();
+          sessionLoadRef.current += 1;
+          setLoadingSession(false);
+          setActiveSessionId(null);
+          setMessages([]);
+        }
+        qc.setQueryData<AiChatSession[]>(["ai-sessions"], (old) =>
+          old?.filter((s) => s.id !== id),
+        );
+      },
+      revert: () => {
+        if (prevSessions) qc.setQueryData(["ai-sessions"], prevSessions);
+        if (wasActive && useUi.getState().aiActiveSessionId === null) {
+          setActiveSessionId(id);
+          if (prevMessages) setMessages(prevMessages);
+        }
+        clearPending();
+      },
+      commit: () => {
+        api
+          .aiChatDeleteSession(id)
+          .then(() => qc.invalidateQueries({ queryKey: ["ai-sessions"] }))
+          .catch((e) => {
+            if (prevSessions) qc.setQueryData(["ai-sessions"], prevSessions);
+            reportError(e);
+          })
+          .finally(clearPending);
+      },
+    });
   };
 
   const run = (
@@ -692,9 +725,10 @@ function AIChatPanel({
                     className="ai-history-del"
                     title={t("common.delete")}
                     aria-label={t("common.delete")}
+                    disabled={pendingDeleteIds.has(s.id)}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void deleteSession(s.id);
+                      deleteSession(s.id);
                     }}
                   >
                     <Icon name="trash" size={12} />

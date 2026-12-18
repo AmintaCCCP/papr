@@ -18,7 +18,11 @@
     "relMinutes": "{{count}}m",
     "relHours": "{{count}}h",
     "relDays": "{{count}}d",
-    "loadFailed": "Couldn't load — try again."
+    "loadFailed": "Couldn't load — try again.",
+    "resetFilters": "Reset filters",
+    "clearFilters": "Clear filters",
+    "loadingMore": "Loading more…",
+    "loadMoreError": "Couldn’t load more items."
   },
   "crash": {
     "title": "Something went wrong",
@@ -177,7 +181,11 @@
     "emptyState": "No articles here — enjoy the calm",
     "loadError": "Couldn't load articles",
     "pendingRefreshBanner": "New articles available",
-    "pendingRefreshAction": "Refresh"
+    "pendingRefreshAction": "Refresh",
+    "filteredEmptyDesc": "Active filters are hiding matching articles.",
+    "markAllConfirmTitle": "Mark all as read",
+    "markAllConfirmMessage": "Mark every unread article in this view as read?",
+    "markAllConfirmBtn": "Mark all read"
   },
   "commandPalette": {
     "actionMarkAllRead": "Mark all in current list as read",
@@ -247,7 +255,8 @@
       "read_article": "Read article",
       "list_subscriptions": "Subscriptions",
       "search_highlights": "Search highlights"
-    }
+    },
+    "sessionDeletedToast": "Chat session deleted"
   },
   "briefing": {
     "title": "AI Briefing",
@@ -263,7 +272,12 @@
     "articleCount": "{{count}} articles",
     "emptyTitle": "Your personal AI news briefing",
     "emptyDesc": "Synthesize recent stories across your feeds into themed takeaways with clickable citations.",
-    "askFollowUp": "Ask follow-up"
+    "askFollowUp": "Ask follow-up",
+    "loadError": "Couldn’t load briefings",
+    "loadErrorDesc": "Check your connection or local cache and try again.",
+    "historyLoadError": "Couldn’t load history",
+    "generateNew": "Generate new briefing",
+    "deletedToast": "Briefing deleted"
   },
   "reader": {
     "fullTextExtracted": "Full text extracted",
@@ -482,7 +496,9 @@
       "foloTokenDesc": "Paste an access token from a logged-in Folo session so list imports see every feed (anonymous access only embeds the first few). Stored in plaintext in the local database, like the parser credentials.",
       "foloTokenPlaceholder": "Paste a token (empty = anonymous access)",
       "foloTokenSaved": "Folo token saved",
-      "foloTokenCleared": "Folo token cleared"
+      "foloTokenCleared": "Folo token cleared",
+      "importingOpml": "Importing…",
+      "exportingOpml": "Exporting…"
     },
     "filters": {
       "title": "Filter rules",
@@ -794,7 +810,9 @@
       "browserInstalling": "Installing…",
       "browserInstallingHint": "Installing Patchright and Chromium — this can take 15–60 seconds…",
       "browserRemove": "Remove Chromium",
-      "browserRemoving": "Removing…"
+      "browserRemoving": "Removing…",
+      "loadError": "Couldn’t load the catalog — try again.",
+      "installedLoadError": "Couldn’t load installed routes — try again."
     },
     "shortcuts": {
       "navigation": "Navigation",
@@ -1339,6 +1357,7 @@
     "milestoneNotePlaceholder": "Optional note (100 chars)",
     "milestoneHintBanner": "Tip: press 📌 in the reader to pin key articles as milestones on this timeline.",
     "milestoneSaved": "Milestone pinned",
-    "milestoneRemoved": "Milestone removed"
+    "milestoneRemoved": "Milestone removed",
+    "detailFilteredEmptyHint": "Active filters match zero articles in this topic."
   }
 }

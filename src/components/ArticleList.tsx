@@ -39,8 +39,10 @@ import { listTranslationKey, useListTranslation } from "../listTranslation";
 import { useUi } from "../store";
 import { reportError, toast, useToasts } from "../toast";
 import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
+import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import Icon from "./Icon";
+import { ListSkeleton, PaginationFooter, StateView } from "./StateView";
 import TriageBadge from "./TriageBadge";
 
 const TopicDetailList = lazy(() => import("./TopicDetailList"));
@@ -876,7 +878,14 @@ function ArticleList({ onToast }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [query]);
 
+  const [markingAll, setMarkingAll] = useState(false);
+  const [confirmMarkAll, setConfirmMarkAll] = useState(false);
+  const markingAllRef = useRef(false);
+
   const markAll = async () => {
+    if (markingAllRef.current) return;
+    markingAllRef.current = true;
+    setMarkingAll(true);
     try {
       const n = await api.markAllRead(query);
       actions.refreshAfterBulk();
@@ -887,6 +896,9 @@ function ArticleList({ onToast }: Props) {
       );
     } catch (e) {
       reportError(e);
+    } finally {
+      markingAllRef.current = false;
+      setMarkingAll(false);
     }
   };
 
@@ -1344,7 +1356,10 @@ function ArticleList({ onToast }: Props) {
               <button
                 type="button"
                 className="list-meta-btn"
-                onClick={markAll}
+                disabled={markingAll}
+                onClick={() => {
+                  if (!markingAllRef.current) setConfirmMarkAll(true);
+                }}
                 title={`${t("articleList.markAllRead")} · ${t("articleList.markRead")}`}
                 aria-label={t("articleList.markAllRead")}
               >
@@ -1447,48 +1462,32 @@ function ArticleList({ onToast }: Props) {
       )}
       {!timelineMode && !topicDetailMode && (
         <div className="list-scroll" ref={scrollRef}>
-          {browse.isLoading && (
-            <div>
-              {Array.from({ length: 7 }).map((_, i) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                <div className="sk-art" key={i}>
-                  <div className="sk-line" style={{ width: "40%" }} />
-                  <div
-                    className="sk-line"
-                    style={{ width: "92%", height: 12 }}
-                  />
-                  <div className="sk-line" style={{ width: "70%" }} />
-                </div>
-              ))}
-            </div>
-          )}
+          {browse.isLoading && <ListSkeleton rows={7} />}
 
           {/* A failed fetch must not masquerade as "all caught up". */}
           {!browse.isLoading && browse.isError && items.length === 0 && (
-            <div className="empty" style={{ height: 240 }}>
-              <div className="glyph">
-                <Icon name="alert" size={22} />
-              </div>
-              <div>{t("articleList.loadError")}</div>
-              <button
-                type="button"
-                className="empty-retry"
-                onClick={() => browse.refetch()}
-                disabled={browse.isFetching}
-              >
-                <Icon name="refresh" size={12} />
-                {t("common.retry")}
-              </button>
-            </div>
+            <StateView
+              variant="error"
+              compact
+              title={t("articleList.loadError")}
+              action={{
+                label: t("common.retry"),
+                icon: "refresh",
+                onClick: () => void browse.refetch(),
+                disabled: browse.isFetching,
+              }}
+            />
           )}
 
-          {!browse.isLoading && !browse.isError && items.length === 0 && (
-            <div className="empty" style={{ height: 240 }}>
-              <div className="glyph">
-                <Icon name="check" size={22} />
-              </div>
-              <div>
-                {topicId != null
+          {!browse.isLoading &&
+            !browse.isError &&
+            items.length === 0 &&
+            (() => {
+              const hasActiveFilters =
+                topicId == null &&
+                (unreadOnly || (!triageProtected && triageFilter !== "all"));
+              const emptyTitle =
+                topicId != null
                   ? t("topics.emptyArticles")
                   : !triageProtected && triageFilter === "low"
                     ? t("triage.emptyLow")
@@ -1496,23 +1495,48 @@ function ArticleList({ onToast }: Props) {
                       ? t("triage.emptyPick")
                       : !triageProtected && triageFilter === "untriaged"
                         ? t("triage.emptyUntriaged")
-                        : t("articleList.emptyState")}
-              </div>
-              {topicId != null && (
-                <div className="topic-empty-actions">
-                  <button
-                    type="button"
-                    onClick={() => setTopicHealthId(topicId)}
-                  >
-                    🩺 {t("topics.emptyTryHealth")}
-                  </button>
-                  <button type="button" onClick={() => startTriage()}>
-                    ⚡ {t("topics.emptyRunTriage")}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
+                        : t("articleList.emptyState");
+              return (
+                <StateView
+                  variant="empty"
+                  compact
+                  icon="check"
+                  title={emptyTitle}
+                  description={
+                    hasActiveFilters
+                      ? t("articleList.filteredEmptyDesc")
+                      : undefined
+                  }
+                  action={
+                    hasActiveFilters
+                      ? {
+                          label: t("common.resetFilters"),
+                          onClick: () => {
+                            if (unreadOnly) toggleUnreadOnly();
+                            if (!triageProtected && triageFilter !== "all") {
+                              setTriageFilter("all");
+                            }
+                          },
+                        }
+                      : undefined
+                  }
+                >
+                  {topicId != null && (
+                    <div className="topic-empty-actions">
+                      <button
+                        type="button"
+                        onClick={() => setTopicHealthId(topicId)}
+                      >
+                        🩺 {t("topics.emptyTryHealth")}
+                      </button>
+                      <button type="button" onClick={() => startTriage()}>
+                        ⚡ {t("topics.emptyRunTriage")}
+                      </button>
+                    </div>
+                  )}
+                </StateView>
+              );
+            })()}
 
           {!browse.isLoading && items.length > 0 && (
             <div
@@ -1574,19 +1598,11 @@ function ArticleList({ onToast }: Props) {
               })}
             </div>
           )}
-          {browse.isFetchNextPageError && (
-            <div className="list-load-more-retry">
-              <button
-                type="button"
-                className="empty-retry"
-                onClick={() => browse.fetchNextPage()}
-                disabled={browse.isFetchingNextPage}
-              >
-                <Icon name="refresh" size={12} />
-                {t("common.retry")}
-              </button>
-            </div>
-          )}
+          <PaginationFooter
+            isFetchingNextPage={browse.isFetchingNextPage}
+            isFetchNextPageError={browse.isFetchNextPageError}
+            onRetry={() => void browse.fetchNextPage()}
+          />
           <div style={{ height: 60 }} />
         </div>
       )}
@@ -1625,6 +1641,17 @@ function ArticleList({ onToast }: Props) {
           y={menu.y}
           items={articleMenu(menu.article)}
           onClose={() => setMenu(null)}
+        />
+      )}
+
+      {confirmMarkAll && (
+        <ConfirmDialog
+          title={t("articleList.markAllConfirmTitle")}
+          message={t("articleList.markAllConfirmMessage")}
+          confirmLabel={t("articleList.markAllConfirmBtn")}
+          danger={false}
+          onConfirm={() => void markAll()}
+          onClose={() => setConfirmMarkAll(false)}
         />
       )}
 

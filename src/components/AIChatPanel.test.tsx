@@ -11,7 +11,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import * as markdown from "../lib/markdown";
 import { useUi } from "../store";
-import type { AiContextRef } from "../types";
+import { useToasts } from "../toast";
+import type { AiChatSession, AiContextRef } from "../types";
 import AIChatPanel from "./AIChatPanel";
 
 const h = vi.hoisted(() => {
@@ -62,7 +63,7 @@ const h = vi.hoisted(() => {
     },
     aiGlobalChat: vi.fn(),
     aiChatAbort: vi.fn(async () => {}),
-    aiChatListSessions: vi.fn(async () => []),
+    aiChatListSessions: vi.fn(async (): Promise<AiChatSession[]> => []),
     aiChatGetMessages: vi.fn(async () => []),
     aiChatDeleteSession: vi.fn(async () => {}),
     getArticle: vi.fn(),
@@ -90,10 +91,17 @@ vi.mock("../api", async (importOriginal) => {
   };
 });
 
-vi.mock("../toast", () => ({
-  toast: { error: (...args: unknown[]) => h.toastError(...args) },
-  reportError: (...args: unknown[]) => h.reportError(...args),
-}));
+vi.mock("../toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../toast")>();
+  return {
+    ...actual,
+    toast: {
+      ...actual.toast,
+      error: (...args: unknown[]) => h.toastError(...args),
+    },
+    reportError: (...args: unknown[]) => h.reportError(...args),
+  };
+});
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn(async () => {}),
@@ -773,6 +781,56 @@ describe("AIChatPanel (Global)", () => {
     } finally {
       rafSpy.mockRestore();
       cafSpy.mockRestore();
+    }
+  });
+
+  it("guards deleteSession with withUndo recovery and ignores rapid repeat clicks", async () => {
+    await i18n.changeLanguage("en");
+    useToasts.setState({ current: null });
+    h.aiChatListSessions.mockResolvedValue([
+      {
+        id: "sess-1",
+        title: "Saved Thread",
+        createdAt: "2026-12-16 08:00:00",
+        updatedAt: "2026-12-16 08:00:00",
+      },
+    ]);
+
+    const { container, findByText, getByTitle } = renderPanel(true);
+    fireEvent.click(getByTitle(i18n.t("ai.history")));
+    await findByText("Saved Thread");
+
+    vi.useFakeTimers();
+    try {
+      const delBtn = container.querySelector(
+        ".ai-history-del",
+      ) as HTMLButtonElement;
+      fireEvent.click(delBtn);
+
+      expect(container.querySelector(".ai-history-row")).toBeNull();
+      expect(h.aiChatDeleteSession).not.toHaveBeenCalled();
+      const undoAction = useToasts.getState().current?.action;
+      expect(undoAction?.label).toBe("Undo");
+
+      act(() => {
+        undoAction?.run();
+      });
+      expect(container.textContent).toContain("Saved Thread");
+      expect(h.aiChatDeleteSession).not.toHaveBeenCalled();
+
+      const delBtn2 = container.querySelector(
+        ".ai-history-del",
+      ) as HTMLButtonElement;
+      fireEvent.click(delBtn2);
+      fireEvent.click(delBtn2); // repeat click ignored
+      await act(async () => {
+        vi.advanceTimersByTime(6500);
+      });
+      expect(h.aiChatDeleteSession).toHaveBeenCalledTimes(1);
+      expect(h.aiChatDeleteSession).toHaveBeenCalledWith("sess-1");
+    } finally {
+      vi.useRealTimers();
+      useToasts.setState({ current: null });
     }
   });
 });

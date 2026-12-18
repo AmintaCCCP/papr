@@ -18,7 +18,11 @@
     "relMinutes": "{{count}} 分钟",
     "relHours": "{{count}} 小时",
     "relDays": "{{count}} 天",
-    "loadFailed": "加载失败，请重试。"
+    "loadFailed": "加载失败，请重试。",
+    "resetFilters": "重置筛选",
+    "clearFilters": "清除筛选",
+    "loadingMore": "正在加载更多…",
+    "loadMoreError": "无法加载更多内容。"
   },
   "crash": {
     "title": "出了点问题",
@@ -177,7 +181,11 @@
     "emptyState": "这里没有文章了 — 享受一下空白",
     "loadError": "文章加载失败",
     "pendingRefreshBanner": "有新文章到达",
-    "pendingRefreshAction": "刷新列表"
+    "pendingRefreshAction": "刷新列表",
+    "filteredEmptyDesc": "当前筛选条件隐藏了匹配的文章。",
+    "markAllConfirmTitle": "全部标为已读",
+    "markAllConfirmMessage": "将当前视图中的所有未读文章标记为已读？",
+    "markAllConfirmBtn": "全部已读"
   },
   "commandPalette": {
     "actionMarkAllRead": "将当前列表全部标为已读",
@@ -247,7 +255,8 @@
       "read_article": "阅读全文",
       "list_subscriptions": "查看订阅列表",
       "search_highlights": "检索高亮笔记"
-    }
+    },
+    "sessionDeletedToast": "已删除对话记录"
   },
   "briefing": {
     "title": "AI 简报",
@@ -263,7 +272,12 @@
     "articleCount": "{{count}} 篇文章",
     "emptyTitle": "你的专属 AI 资讯简报",
     "emptyDesc": "按时间与分组提炼订阅源动态，附带可点击直达原文的引用链接。",
-    "askFollowUp": "追问这份简报"
+    "askFollowUp": "追问这份简报",
+    "loadError": "无法加载简报",
+    "loadErrorDesc": "请检查网络连接或本地缓存后重试。",
+    "historyLoadError": "无法加载历史记录",
+    "generateNew": "生成新简报",
+    "deletedToast": "已删除简报"
   },
   "reader": {
     "fullTextExtracted": "已提取全文",
@@ -482,7 +496,9 @@
       "foloTokenDesc": "粘贴 Folo 网页版登录态的 access token，导入 Folo 列表时即可获取全部订阅（匿名只能取前几个）。token 与解析器凭据一样，明文存储在本机数据库中。",
       "foloTokenPlaceholder": "粘贴 token（留空则匿名访问）",
       "foloTokenSaved": "Folo token 已保存",
-      "foloTokenCleared": "Folo token 已清除"
+      "foloTokenCleared": "Folo token 已清除",
+      "importingOpml": "正在导入…",
+      "exportingOpml": "正在导出…"
     },
     "filters": {
       "title": "过滤规则",
@@ -794,7 +810,9 @@
       "browserInstalling": "安装中…",
       "browserInstallingHint": "正在安装 Patchright 与 Chromium 浏览器，可能需要 15–60 秒…",
       "browserRemove": "移除 Chromium",
-      "browserRemoving": "移除中…"
+      "browserRemoving": "移除中…",
+      "loadError": "无法加载路由目录 — 请重试。",
+      "installedLoadError": "无法加载已安装路由 — 请重试。"
     },
     "shortcuts": {
       "navigation": "导航",
@@ -1339,6 +1357,7 @@
     "milestoneNotePlaceholder": "可选备忘（100 字以内）",
     "milestoneHintBanner": "提示：在阅读器中点击 📌「钉选为关键线索」，可把重要节点高亮在时间轴上。",
     "milestoneSaved": "已钉选为关键线索",
-    "milestoneRemoved": "已取消钉选"
+    "milestoneRemoved": "已取消钉选",
+    "detailFilteredEmptyHint": "当前筛选条件下没有匹配的文章。"
   }
 }
