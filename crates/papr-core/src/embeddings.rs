@@ -21,7 +21,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 #[cfg(feature = "builtin-embeddings")]
 use std::sync::Mutex;
@@ -523,8 +523,21 @@ pub struct EmbeddingManager {
     /// f32 bits, stored as u32 for an atomic.
     download_pct: AtomicU32,
     inner: RwLock<ManagerInner>,
+    /// Serializes concurrent cold-start loads so only one blocking ONNX load
+    /// runs at a time (single-flight).
+    load_lock: tokio::sync::Mutex<()>,
+    /// Monotonically incremented on every [`Self::invalidate`] so an in-flight
+    /// load never caches a stale embedder after a concurrent invalidation.
+    generation: AtomicU64,
     /// Wakes the background indexer after a rebuild / pause toggle.
     pub wake: tokio::sync::Notify,
+}
+
+#[cfg_attr(not(feature = "builtin-embeddings"), allow(dead_code))]
+enum BuiltinLoadOutcome {
+    MissingFiles,
+    Loaded(Arc<dyn Embedder>),
+    Failed(String),
 }
 
 impl EmbeddingManager {
@@ -540,6 +553,8 @@ impl EmbeddingManager {
                 embedder: None,
                 last_error: None,
             }),
+            load_lock: tokio::sync::Mutex::new(()),
+            generation: AtomicU64::new(0),
             wake: tokio::sync::Notify::new(),
         }
     }
@@ -583,41 +598,103 @@ impl EmbeddingManager {
     }
 
     /// Resolve (and cache) the embedder for these settings. Loading the model
-    /// is expensive; a switch of engine/model rebuilds exactly once.
-    pub fn embedder(&self, settings: &EmbeddingSettings) -> Option<Arc<dyn Embedder>> {
+    /// is expensive; a switch of engine/model rebuilds exactly once, offloaded
+    /// onto a blocking worker thread with single-flight coordination.
+    pub async fn embedder(&self, settings: &EmbeddingSettings) -> Option<Arc<dyn Embedder>> {
+        #[cfg(feature = "builtin-embeddings")]
+        let loader = Some(|model_dir: PathBuf| {
+            if !builtin_model_files_ready(&model_dir) {
+                BuiltinLoadOutcome::MissingFiles
+            } else {
+                match BuiltinE5Embedder::load(&model_dir) {
+                    Ok(embedder) => {
+                        BuiltinLoadOutcome::Loaded(Arc::new(embedder) as Arc<dyn Embedder>)
+                    }
+                    Err(e) => BuiltinLoadOutcome::Failed(e.to_string()),
+                }
+            }
+        });
+        #[cfg(not(feature = "builtin-embeddings"))]
+        let loader: Option<fn(PathBuf) -> BuiltinLoadOutcome> = None;
+
+        self.embedder_with_builtin_loader(settings, loader).await
+    }
+
+    async fn embedder_with_builtin_loader<F>(
+        &self,
+        settings: &EmbeddingSettings,
+        builtin_loader: Option<F>,
+    ) -> Option<Arc<dyn Embedder>>
+    where
+        F: FnOnce(PathBuf) -> BuiltinLoadOutcome + Send + 'static,
+    {
         let key = settings.model_id();
         if let Ok(inner) = self.inner.read() {
             if inner.key == key {
                 return inner.embedder.clone();
             }
         }
+
+        let _load_guard = self.load_lock.lock().await;
+
+        // Re-check under the single-flight lock and snapshot `generation`
+        // before releasing the read guard so any subsequent `invalidate()`
+        // is guaranteed to bump `generation` above our snapshot.
+        let generation = match self.inner.read() {
+            Ok(inner) => {
+                if inner.key == key {
+                    return inner.embedder.clone();
+                }
+                self.generation.load(Ordering::SeqCst)
+            }
+            Err(_) => self.generation.load(Ordering::SeqCst),
+        };
+
         let built = match settings.engine.as_str() {
-            "builtin" => {
-                #[cfg(feature = "builtin-embeddings")]
-                {
-                    if !builtin_model_files_ready(&self.model_dir) {
-                        // Not an error: the model is downloaded on demand. Do
-                        // NOT cache this `None` — a concurrent download may
-                        // finish right after the check, and a cached miss would
-                        // keep the engine unusable for the rest of the session.
-                        self.invalidate();
-                        return None;
-                    } else {
-                        match BuiltinE5Embedder::load(&self.model_dir) {
-                            Ok(embedder) => Some(Arc::new(embedder) as Arc<dyn Embedder>),
-                            Err(e) => {
-                                self.set_error(Some(e.to_string()));
-                                None
+            "builtin" => match builtin_loader {
+                Some(loader) => {
+                    let model_dir = self.model_dir.clone();
+                    match tokio::task::spawn_blocking(move || loader(model_dir)).await {
+                        Ok(BuiltinLoadOutcome::MissingFiles) => {
+                            // Not an error: the model is downloaded on demand. Do
+                            // NOT cache this `None` — a concurrent download may
+                            // finish right after the check, and a cached miss would
+                            // keep the engine unusable for the rest of the session.
+                            self.invalidate();
+                            return None;
+                        }
+                        Ok(BuiltinLoadOutcome::Loaded(embedder)) => Some(embedder),
+                        Ok(BuiltinLoadOutcome::Failed(err)) => {
+                            if let Ok(mut inner) = self.inner.write() {
+                                if self.generation.load(Ordering::SeqCst) == generation {
+                                    inner.key = key;
+                                    inner.embedder = None;
+                                    inner.last_error = Some(err);
+                                }
                             }
+                            return None;
+                        }
+                        Err(join_err) => {
+                            // Same atomic check-and-write as the `Failed` arm:
+                            // an `invalidate()` that lands between the check
+                            // and the write must not leave this error on the
+                            // freshly reset manager.
+                            if let Ok(mut inner) = self.inner.write() {
+                                if self.generation.load(Ordering::SeqCst) == generation {
+                                    inner.last_error = Some(format!(
+                                        "embedding model load task failed: {join_err}"
+                                    ));
+                                }
+                            }
+                            return None;
                         }
                     }
                 }
-                #[cfg(not(feature = "builtin-embeddings"))]
-                {
+                None => {
                     let _ = &self.model_dir;
                     None
                 }
-            }
+            },
             "ollama" => Some(Arc::new(OllamaEmbedder::new(
                 &settings.ollama_url,
                 &settings.ollama_model,
@@ -625,11 +702,14 @@ impl EmbeddingManager {
             )) as Arc<dyn Embedder>),
             _ => None,
         };
+
         if let Ok(mut inner) = self.inner.write() {
-            inner.key = key;
-            inner.embedder = built.clone();
-            if built.is_some() {
-                inner.last_error = None;
+            if self.generation.load(Ordering::SeqCst) == generation {
+                inner.key = key;
+                inner.embedder = built.clone();
+                if built.is_some() {
+                    inner.last_error = None;
+                }
             }
         }
         built
@@ -637,8 +717,11 @@ impl EmbeddingManager {
 
     pub fn invalidate(&self) {
         if let Ok(mut inner) = self.inner.write() {
+            self.generation.fetch_add(1, Ordering::SeqCst);
             inner.key.clear();
             inner.embedder = None;
+        } else {
+            self.generation.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -818,7 +901,7 @@ impl EmbeddingManager {
     /// Embed one query with the E5 query prefix, if the engine needs one.
     pub async fn embed_query(&self, settings: &EmbeddingSettings, query: &str) -> Option<Vec<f32>> {
         let key = settings.model_id();
-        let embedder = self.embedder(settings)?;
+        let embedder = self.embedder(settings).await?;
         let input = build_query_input(query, embedder.uses_e5_prefix());
         match embedder.embed_batch(&[input]).await {
             Ok(mut vectors) => vectors.pop(),
@@ -841,6 +924,7 @@ impl EmbeddingManager {
         let key = settings.model_id();
         let embedder = self
             .embedder(settings)
+            .await
             .ok_or_else(|| AppError::code("embeddingModelNotReady"))?;
         match embedder.embed_batch(passages).await {
             Ok(vectors) => {
@@ -945,5 +1029,451 @@ mod tests {
             build_passage_input("T", "Feed", "body", false),
             "T — Feed\nbody"
         );
+    }
+
+    struct FakeEmbedder {
+        id: String,
+    }
+
+    #[async_trait]
+    impl Embedder for FakeEmbedder {
+        fn model_id(&self) -> &str {
+            &self.id
+        }
+        fn dim(&self) -> usize {
+            4
+        }
+        fn uses_e5_prefix(&self) -> bool {
+            true
+        }
+        async fn embed_batch(&self, texts: &[String]) -> AppResult<Vec<Vec<f32>>> {
+            Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+        }
+    }
+
+    fn test_manager() -> Arc<EmbeddingManager> {
+        Arc::new(EmbeddingManager::new(
+            std::env::temp_dir().join("papr-embed-test-unused"),
+            reqwest::Client::new(),
+        ))
+    }
+
+    fn builtin_settings() -> EmbeddingSettings {
+        EmbeddingSettings {
+            engine: "builtin".to_string(),
+            ..EmbeddingSettings::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn single_flight_deduplicates_concurrent_builtin_loads() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        let manager = test_manager();
+        let settings = builtin_settings();
+        let load_count = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let mgr = Arc::clone(&manager);
+            let cfg = settings.clone();
+            let count = Arc::clone(&load_count);
+            let bar = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                bar.wait().await;
+                mgr.embedder_with_builtin_loader(
+                    &cfg,
+                    Some(move |_dir: PathBuf| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(40));
+                        BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
+                            id: BUILTIN_E5_MODEL_ID.to_string(),
+                        }))
+                    }),
+                )
+                .await
+            }));
+        }
+
+        let mut results = Vec::new();
+        for handle in handles {
+            let embedder = handle.await.expect("task join").expect("embedder loaded");
+            assert_eq!(embedder.model_id(), BUILTIN_E5_MODEL_ID);
+            results.push(embedder);
+        }
+
+        assert_eq!(load_count.load(Ordering::SeqCst), 1);
+        for emb in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0], emb));
+        }
+
+        // Warm cache hit must not invoke the loader at all.
+        let cached = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(|_dir: PathBuf| -> BuiltinLoadOutcome {
+                    panic!("warm cache hit must not run loader")
+                }),
+            )
+            .await
+            .expect("cached embedder");
+        assert!(Arc::ptr_eq(&results[0], &cached));
+    }
+
+    /// How long a parked test loader waits to be released before giving up. A
+    /// passing test always releases it; the watchdog only fires when a load has
+    /// stalled the test's own worker thread, and turns that deadlock into a
+    /// failure instead of a hung test run.
+    const PARKED_LOAD_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// A built-in loader that reports it has started and then parks until
+    /// released, so a test can hold a load open while it drives other callers.
+    struct ParkedLoad {
+        entered: tokio::sync::oneshot::Receiver<()>,
+        release: std::sync::mpsc::Sender<()>,
+    }
+
+    impl ParkedLoad {
+        /// The handle, plus a loader that resolves to a [`FakeEmbedder`] with
+        /// `id` once released.
+        fn new(id: &'static str) -> (Self, Box<dyn FnOnce(PathBuf) -> BuiltinLoadOutcome + Send>) {
+            let (entered_tx, entered) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            let loader = move |_dir: PathBuf| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(PARKED_LOAD_WATCHDOG);
+                BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder { id: id.to_string() }))
+            };
+            (Self { entered, release }, Box::new(loader))
+        }
+
+        /// Resolves once the loader is running, i.e. parked.
+        async fn wait_until_entered(&mut self) {
+            (&mut self.entered).await.expect("loader entered");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn builtin_load_does_not_block_single_threaded_tokio_worker() {
+        use std::time::Duration;
+
+        let manager = test_manager();
+        let settings = builtin_settings();
+
+        let (mut parked, loader) = ParkedLoad::new(BUILTIN_E5_MODEL_ID);
+        let mgr = Arc::clone(&manager);
+        let cfg = settings.clone();
+        let load_task =
+            tokio::spawn(async move { mgr.embedder_with_builtin_loader(&cfg, Some(loader)).await });
+
+        // The load has started and is parked. This runtime has a single worker
+        // thread, so the steps below can only run while that load is still open
+        // if the load itself was moved off the worker.
+        parked.wait_until_entered().await;
+        assert!(
+            !load_task.is_finished(),
+            "load finished although it was never released"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // The loader is still parked, so the sibling timer above completed
+        // while the load was in flight. Had the load blocked the worker thread,
+        // the timer would only have returned after the watchdog ended the load
+        // and dropped this receiver.
+        parked
+            .release
+            .send(())
+            .expect("sibling timer outlived the load: the worker thread was blocked");
+
+        let loaded = load_task.await.expect("load task join");
+        assert!(loaded.is_some());
+    }
+
+    #[tokio::test]
+    async fn single_flight_waiter_for_another_key_gets_its_own_embedder() {
+        let manager = test_manager();
+        let builtin = builtin_settings();
+        let ollama = EmbeddingSettings {
+            engine: "ollama".to_string(),
+            ollama_model: "nomic-embed-text".to_string(),
+            ollama_url: "http://127.0.0.1:11434".to_string(),
+            scope_days: 90,
+        };
+
+        // Hold the built-in load open so the Ollama caller has to queue on
+        // `load_lock` behind a load for a different key.
+        let (mut parked, loader) = ParkedLoad::new("builtin-parked");
+        let mgr = Arc::clone(&manager);
+        let cfg = builtin.clone();
+        let builtin_load =
+            tokio::spawn(async move { mgr.embedder_with_builtin_loader(&cfg, Some(loader)).await });
+        parked.wait_until_entered().await;
+
+        let mgr = Arc::clone(&manager);
+        let cfg = ollama.clone();
+        let ollama_load = tokio::spawn(async move { mgr.embedder(&cfg).await });
+        // Give the Ollama caller one poll so it is parked on the lock.
+        tokio::task::yield_now().await;
+        let _ = parked.release.send(());
+
+        let builtin_embedder = builtin_load.await.expect("join").expect("builtin loaded");
+        assert_eq!(builtin_embedder.model_id(), "builtin-parked");
+        // The waiter must not be handed the entry the other caller published.
+        let ollama_embedder = ollama_load.await.expect("join").expect("ollama built");
+        assert_eq!(ollama_embedder.model_id(), "ollama:nomic-embed-text");
+    }
+
+    #[tokio::test]
+    async fn mid_load_invalidation_prevents_caching_stale_embedder() {
+        let manager = test_manager();
+        let settings = builtin_settings();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let mgr = Arc::clone(&manager);
+        let cfg = settings.clone();
+        let first_load = tokio::spawn(async move {
+            mgr.embedder_with_builtin_loader(
+                &cfg,
+                Some(move |_dir: PathBuf| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
+                        id: "stale-v1".to_string(),
+                    }))
+                }),
+            )
+            .await
+        });
+
+        // Wait until the first load is in-flight inside `spawn_blocking`,
+        // then invalidate before it finishes.
+        entered_rx.await.expect("loader entered");
+        manager.invalidate();
+        let _ = release_tx.send(());
+
+        let first = first_load.await.expect("join").expect("first returned");
+        assert_eq!(first.model_id(), "stale-v1");
+
+        // Because `invalidate()` ran mid-load, `stale-v1` must NOT be cached.
+        let second = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(|_dir: PathBuf| {
+                    BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
+                        id: "fresh-v2".to_string(),
+                    }))
+                }),
+            )
+            .await
+            .expect("second loaded");
+        assert_eq!(second.model_id(), "fresh-v2");
+
+        // Subsequent warm call must return `fresh-v2`.
+        let third = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(|_dir: PathBuf| -> BuiltinLoadOutcome { panic!("fresh-v2 should be cached") }),
+            )
+            .await
+            .expect("cached fresh-v2");
+        assert_eq!(third.model_id(), "fresh-v2");
+        assert!(Arc::ptr_eq(&second, &third));
+    }
+
+    #[tokio::test]
+    async fn missing_model_files_does_not_cache_none() {
+        let manager = test_manager();
+        let settings = builtin_settings();
+
+        let first = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(|_dir: PathBuf| BuiltinLoadOutcome::MissingFiles),
+            )
+            .await;
+        assert!(first.is_none());
+        assert!(manager.status(&settings, 0, 0).last_error.is_none());
+
+        // Immediately after files appear, the next call must load without
+        // requiring an external `invalidate()`.
+        let second = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(|_dir: PathBuf| {
+                    BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
+                        id: BUILTIN_E5_MODEL_ID.to_string(),
+                    }))
+                }),
+            )
+            .await;
+        assert!(second.is_some());
+    }
+
+    #[tokio::test]
+    async fn load_error_sets_last_error_and_recovers_after_invalidate() {
+        use std::sync::atomic::AtomicUsize;
+
+        let manager = test_manager();
+        let settings = builtin_settings();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let c1 = Arc::clone(&calls);
+        let first = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(move |_dir: PathBuf| {
+                    c1.fetch_add(1, Ordering::SeqCst);
+                    BuiltinLoadOutcome::Failed("corrupt onnx weights".to_string())
+                }),
+            )
+            .await;
+        assert!(first.is_none());
+        assert_eq!(
+            manager.status(&settings, 0, 0).last_error.as_deref(),
+            Some("corrupt onnx weights")
+        );
+
+        // Cached failure does not re-run loader until invalidated.
+        let c2 = Arc::clone(&calls);
+        let second = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(move |_dir: PathBuf| {
+                    c2.fetch_add(1, Ordering::SeqCst);
+                    BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
+                        id: BUILTIN_E5_MODEL_ID.to_string(),
+                    }))
+                }),
+            )
+            .await;
+        assert!(second.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // After invalidation, a healthy load succeeds and clears `last_error`.
+        manager.invalidate();
+        let third = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(|_dir: PathBuf| {
+                    BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
+                        id: BUILTIN_E5_MODEL_ID.to_string(),
+                    }))
+                }),
+            )
+            .await;
+        assert!(third.is_some());
+        assert!(manager.status(&settings, 0, 0).last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn spawn_blocking_join_error_records_error_without_caching_key() {
+        let manager = test_manager();
+        let settings = builtin_settings();
+
+        let first = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(|_dir: PathBuf| -> BuiltinLoadOutcome {
+                    panic!("simulated blocking loader panic");
+                }),
+            )
+            .await;
+        assert!(first.is_none());
+        let err = manager
+            .status(&settings, 0, 0)
+            .last_error
+            .expect("join error recorded");
+        assert!(err.contains("embedding model load task failed"));
+
+        // Because `inner.key` was not cached on `JoinError`, the next caller
+        // retries immediately without needing `invalidate()`.
+        let second = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(|_dir: PathBuf| {
+                    BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
+                        id: BUILTIN_E5_MODEL_ID.to_string(),
+                    }))
+                }),
+            )
+            .await;
+        assert!(second.is_some());
+        assert!(manager.status(&settings, 0, 0).last_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_caller_releases_load_lock_for_next_caller() {
+        let manager = test_manager();
+        let settings = builtin_settings();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let mgr = Arc::clone(&manager);
+        let cfg = settings.clone();
+        let cancelled = tokio::spawn(async move {
+            mgr.embedder_with_builtin_loader(
+                &cfg,
+                Some(move |_dir: PathBuf| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
+                        id: "aborted".to_string(),
+                    }))
+                }),
+            )
+            .await
+        });
+
+        entered_rx.await.expect("loader entered");
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        // Next caller must acquire `load_lock` without deadlocking even while
+        // the detached blocking closure hasn't been released yet.
+        let next = manager
+            .embedder_with_builtin_loader(
+                &settings,
+                Some(|_dir: PathBuf| {
+                    BuiltinLoadOutcome::Loaded(Arc::new(FakeEmbedder {
+                        id: "recovered".to_string(),
+                    }))
+                }),
+            )
+            .await
+            .expect("next caller succeeded");
+        assert_eq!(next.model_id(), "recovered");
+
+        let _ = release_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn disabled_ollama_and_unsupported_builtin_preserve_behavior() {
+        let manager = test_manager();
+
+        let disabled = EmbeddingSettings {
+            engine: "disabled".to_string(),
+            ..EmbeddingSettings::default()
+        };
+        assert!(manager.embedder(&disabled).await.is_none());
+
+        let ollama = EmbeddingSettings {
+            engine: "ollama".to_string(),
+            ollama_model: "nomic-embed-text".to_string(),
+            ollama_url: "http://127.0.0.1:11434".to_string(),
+            scope_days: 90,
+        };
+        let emb = manager.embedder(&ollama).await.expect("ollama embedder");
+        assert_eq!(emb.model_id(), "ollama:nomic-embed-text");
+
+        let builtin = builtin_settings();
+        let unsupported = manager
+            .embedder_with_builtin_loader::<fn(PathBuf) -> BuiltinLoadOutcome>(&builtin, None)
+            .await;
+        assert!(unsupported.is_none());
     }
 }
