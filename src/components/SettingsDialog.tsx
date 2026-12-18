@@ -39,6 +39,7 @@ import {
   schemeStaticallyValid,
   WEBHOOK_METHODS,
 } from "../lib/integrations";
+import { importOpmlFile } from "../lib/opml";
 import {
   PARSER_FIELDS,
   PARSER_KEYS,
@@ -1072,15 +1073,7 @@ function SubscriptionsSection({
     }
   };
 
-  const importOpml = async (file: File) => {
-    try {
-      const n = await api.importOpml(await file.text());
-      await qc.invalidateQueries();
-      onToast(t("settings.subscriptions.opmlImported", { count: n }));
-    } catch (e) {
-      reportError(e);
-    }
-  };
+  const importOpml = (file: File) => importOpmlFile(file, qc, t, onToast);
 
   const unsubscribe = (f: Feed) =>
     api

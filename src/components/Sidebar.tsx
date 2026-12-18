@@ -831,119 +831,130 @@ function Sidebar({
       </div>
 
       <div className="sidebar-scroll">
-        <div className="sb-section-title">
-          <span>{t("sidebar.library")}</span>
-        </div>
-        <SbItem
-          icon="inbox"
-          label={t("smart.all")}
-          active={isActive({ kind: "all" })}
-          onClick={() => select({ kind: "all" }, t("smart.all"))}
-        />
-        <SbItem
-          icon="unread"
-          label={t("smart.unread")}
-          count={showCounts ? counts.data?.unread : undefined}
-          active={isActive({ kind: "unread" })}
-          onClick={() => select({ kind: "unread" }, t("smart.unread"))}
-        />
-        <SbItem
-          icon="star"
-          label={t("smart.starred")}
-          count={showCounts ? counts.data?.starred : undefined}
-          active={isActive({ kind: "starred" })}
-          onClick={() => select({ kind: "starred" }, t("smart.starred"))}
-        />
-        <SbItem
-          icon="bookmark"
-          label={t("smart.readLater")}
-          count={showCounts ? counts.data?.readLater : undefined}
-          active={!briefingOpen && isActive({ kind: "readLater" })}
-          onClick={() => select({ kind: "readLater" }, t("smart.readLater"))}
-        />
-        <SbItem
-          icon="layers"
-          label={t("smart.aiDedup")}
-          count={showCounts ? counts.data?.aiDedup : undefined}
-          active={isActive({ kind: "aiDedup" })}
-          onClick={() => select({ kind: "aiDedup" }, t("smart.aiDedup"))}
-        />
-        <SbItem
-          icon="sparkle"
-          label={t("briefing.title")}
-          active={briefingOpen}
-          onClick={() => setBriefingOpen(true)}
-        />
+        {!(feeds.isSuccess && allFeeds.length === 0) && (
+          <>
+            <div className="sb-section-title">
+              <span>{t("sidebar.library")}</span>
+            </div>
+            <SbItem
+              icon="inbox"
+              label={t("smart.all")}
+              active={isActive({ kind: "all" })}
+              onClick={() => select({ kind: "all" }, t("smart.all"))}
+            />
+            <SbItem
+              icon="unread"
+              label={t("smart.unread")}
+              count={showCounts ? counts.data?.unread : undefined}
+              active={isActive({ kind: "unread" })}
+              onClick={() => select({ kind: "unread" }, t("smart.unread"))}
+            />
+            <SbItem
+              icon="star"
+              label={t("smart.starred")}
+              count={showCounts ? counts.data?.starred : undefined}
+              active={isActive({ kind: "starred" })}
+              onClick={() => select({ kind: "starred" }, t("smart.starred"))}
+            />
+            <SbItem
+              icon="bookmark"
+              label={t("smart.readLater")}
+              count={showCounts ? counts.data?.readLater : undefined}
+              active={!briefingOpen && isActive({ kind: "readLater" })}
+              onClick={() =>
+                select({ kind: "readLater" }, t("smart.readLater"))
+              }
+            />
+            <SbItem
+              icon="layers"
+              label={t("smart.aiDedup")}
+              count={showCounts ? counts.data?.aiDedup : undefined}
+              active={isActive({ kind: "aiDedup" })}
+              onClick={() => select({ kind: "aiDedup" }, t("smart.aiDedup"))}
+            />
+            <SbItem
+              icon="sparkle"
+              label={t("briefing.title")}
+              active={briefingOpen}
+              onClick={() => setBriefingOpen(true)}
+            />
 
-        <div className="sb-section-title">
-          <span>{t("topics.sectionTitle")}</span>
-          <span className="sb-section-actions">
-            <button
-              type="button"
-              onClick={() => setTopicEditor({})}
-              title={t("topics.createNew")}
-              aria-label={t("topics.createNew")}
-            >
-              <Icon name="tag" size={12} />
-            </button>
-          </span>
-        </div>
-        {topicsQuery.data && topicsQuery.data.length > 0 ? (
-          topicsQuery.data.map(topicRow)
-        ) : (
-          <button
-            type="button"
-            className="sb-topic-empty"
-            title={t("topics.emptyCollectHint")}
-            onClick={() => setTopicEditor({})}
-          >
-            + {t("topics.emptyHint")}
-          </button>
+            <div className="sb-section-title">
+              <span>{t("topics.sectionTitle")}</span>
+              <span className="sb-section-actions">
+                <button
+                  type="button"
+                  onClick={() => setTopicEditor({})}
+                  title={t("topics.createNew")}
+                  aria-label={t("topics.createNew")}
+                >
+                  <Icon name="tag" size={12} />
+                </button>
+              </span>
+            </div>
+            {topicsQuery.data && topicsQuery.data.length > 0 ? (
+              topicsQuery.data.map(topicRow)
+            ) : (
+              <button
+                type="button"
+                className="sb-topic-empty"
+                title={t("topics.emptyCollectHint")}
+                onClick={() => setTopicEditor({})}
+              >
+                + {t("topics.emptyHint")}
+              </button>
+            )}
+          </>
         )}
 
         <div className="sb-section-title">
           <span>{t("sidebar.feeds")}</span>
-          <span className="sb-section-actions">
-            <button
-              type="button"
-              className={unreadOnly ? "active" : ""}
-              onClick={() => setPref({ sidebarUnreadOnly: !unreadOnly })}
-              title={t("sidebar.unreadOnly")}
-              aria-label={t("sidebar.unreadOnly")}
-              aria-pressed={unreadOnly}
-            >
-              <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
-            </button>
-            <button
-              type="button"
-              onClick={createFolder}
-              title={t("app.newFolderTitle")}
-              aria-label={t("app.newFolderTitle")}
-            >
-              <Icon name="folder" size={12} />
-            </button>
-            <button
-              type="button"
-              onClick={onAddFeed}
-              title={t("sidebar.addFeed")}
-              aria-label={t("sidebar.addFeed")}
-            >
-              <Icon name="plus" size={12} />
-            </button>
-          </span>
+          {!(feeds.isSuccess && allFeeds.length === 0) && (
+            <span className="sb-section-actions">
+              <button
+                type="button"
+                className={unreadOnly ? "active" : ""}
+                onClick={() => setPref({ sidebarUnreadOnly: !unreadOnly })}
+                title={t("sidebar.unreadOnly")}
+                aria-label={t("sidebar.unreadOnly")}
+                aria-pressed={unreadOnly}
+              >
+                <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
+              </button>
+              <button
+                type="button"
+                onClick={createFolder}
+                title={t("app.newFolderTitle")}
+                aria-label={t("app.newFolderTitle")}
+              >
+                <Icon name="folder" size={12} />
+              </button>
+              <button
+                type="button"
+                onClick={onAddFeed}
+                title={t("sidebar.addFeed")}
+                aria-label={t("sidebar.addFeed")}
+              >
+                <Icon name="plus" size={12} />
+              </button>
+            </span>
+          )}
         </div>
 
-        {allFeeds.length === 0 && (
-          <div
-            style={{
-              padding: "10px 12px",
-              fontSize: 12,
-              color: "var(--muted)",
-              lineHeight: 1.5,
-            }}
-          >
-            {t("sidebar.emptyHint")}
-          </div>
+        {feeds.isSuccess && allFeeds.length === 0 && (
+          <>
+            <button
+              type="button"
+              className="sb-item sb-add-feed-btn"
+              onClick={onAddFeed}
+            >
+              <span className="sb-ico">
+                <Icon name="plus" size={15} />
+              </span>
+              <span className="sb-label">{t("sidebar.addFeed")}</span>
+            </button>
+            <div className="sb-empty-caption">{t("sidebar.emptyCaption")}</div>
+          </>
         )}
 
         {/* The "all read" hint is only true when *nothing* is unread: folders
@@ -1091,28 +1102,36 @@ function Sidebar({
           );
         })}
 
-        <div className="sb-section-title">
-          <span>{t("sidebar.tags")}</span>
-          <button
-            type="button"
-            onClick={createTag}
-            title={t("sidebar.newTagTitle")}
-            aria-label={t("sidebar.newTagTitle")}
-          >
-            <Icon name="plus" size={12} />
-          </button>
-        </div>
-        {allTags.length === 0 && (
-          <div
-            style={{
-              padding: "4px 12px 2px",
-              fontSize: 11.5,
-              color: "var(--muted)",
-              lineHeight: 1.5,
-            }}
-          >
-            {t("sidebar.tagsEmptyHint")}
-          </div>
+        {!(
+          feeds.isSuccess &&
+          allFeeds.length === 0 &&
+          allTags.length === 0
+        ) && (
+          <>
+            <div className="sb-section-title">
+              <span>{t("sidebar.tags")}</span>
+              <button
+                type="button"
+                onClick={createTag}
+                title={t("sidebar.newTagTitle")}
+                aria-label={t("sidebar.newTagTitle")}
+              >
+                <Icon name="plus" size={12} />
+              </button>
+            </div>
+            {allTags.length === 0 && (
+              <div
+                style={{
+                  padding: "4px 12px 2px",
+                  fontSize: 11.5,
+                  color: "var(--muted)",
+                  lineHeight: 1.5,
+                }}
+              >
+                {t("sidebar.tagsEmptyHint")}
+              </div>
+            )}
+          </>
         )}
         {allTags.map((tag) => (
           // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption

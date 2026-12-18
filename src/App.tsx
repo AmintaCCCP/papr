@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -22,6 +22,7 @@ import PlayerBar from "./components/PlayerBar";
 import Reader from "./components/Reader";
 import ResizeHandle from "./components/ResizeHandle";
 import Sidebar from "./components/Sidebar";
+import WelcomeCanvas from "./components/WelcomeCanvas";
 import { useArticleActions } from "./hooks/articleActions";
 import { readCurrentItems } from "./lib/currentList";
 import { isComposingKey } from "./lib/ime";
@@ -150,6 +151,8 @@ export default function App() {
     setAiChatMounted(true);
   }
   const briefingOpen = useUi((s) => s.briefingOpen);
+  const feedsQuery = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
+  const isZeroFeed = feedsQuery.isSuccess && feedsQuery.data.length === 0;
   const reduceMotion = useUi((s) => s.prefs.reduceMotion);
   const focusMode = useUi((s) => s.focusMode);
 
@@ -902,7 +905,7 @@ export default function App() {
       <div className="app-shell">
         <BudgetGuardBanner />
         <div
-          className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${briefingOpen ? "briefing-mode" : ""}`}
+          className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${isZeroFeed ? "welcome-mode" : briefingOpen ? "briefing-mode" : ""}`}
         >
           <Sidebar
             onAddFeed={handleAddFeed}
@@ -914,7 +917,9 @@ export default function App() {
             refreshing={refreshing}
             onToast={showToast}
           />
-          {briefingOpen ? (
+          {isZeroFeed ? (
+            <WelcomeCanvas onOpenExplore={handleExplore} onToast={showToast} />
+          ) : briefingOpen ? (
             <Suspense fallback={null}>
               <AIBriefingView />
             </Suspense>
@@ -948,7 +953,7 @@ export default function App() {
                   label={t("app.resizeSidebar")}
                 />
               </div>
-              {!briefingOpen && (
+              {!briefingOpen && !isZeroFeed && (
                 <div
                   className="resize-handle-slot"
                   style={{ left: "calc(var(--col-sidebar) + var(--col-list))" }}

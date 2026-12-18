@@ -375,6 +375,17 @@ button { font-family: inherit; }
 .window.briefing-mode.with-ai-chat {
   grid-template-columns: var(--col-sidebar) 1fr var(--col-ai-chat, 360px);
 }
+.window.welcome-mode {
+  grid-template-columns: var(--col-sidebar) 1fr;
+  background: linear-gradient(
+    to right,
+    var(--panel) var(--col-sidebar),
+    var(--reader) var(--col-sidebar)
+  );
+}
+.window.welcome-mode.with-ai-chat {
+  grid-template-columns: var(--col-sidebar) 1fr var(--col-ai-chat, 360px);
+}
 
 /* ====== Pane resize handles ====== */
 /* A handle is a thin draggable strip straddling a pane boundary. The two grid
@@ -6251,3 +6262,307 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   color: var(--ink);
   font: inherit;
 }
+
+/* ====== Zero-feed sidebar controls ====== */
+.sb-add-feed-btn {
+  width: 100%;
+  background: none;
+  border: 0;
+  text-align: left;
+  font-family: inherit;
+}
+.sb-add-feed-btn:hover {
+  color: var(--ink);
+}
+.sb-add-feed-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.sb-empty-caption {
+  padding: 6px 10px 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+/* ====== Unified Welcome Canvas (zero-feed state) ====== */
+.welcome-canvas {
+  background: var(--reader);
+  color: var(--ink);
+  height: 100%;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  scrollbar-width: thin;
+  contain: layout paint;
+}
+.welcome-drag-bar {
+  height: 28px;
+  flex-shrink: 0;
+}
+.welcome-inner {
+  width: 100%;
+  max-width: 688px;
+  margin: 0 auto;
+  padding: 52px 32px 64px;
+  display: flex;
+  flex-direction: column;
+}
+.welcome-header {
+  margin-bottom: 28px;
+}
+.welcome-title {
+  margin: 0 0 10px;
+  font-family: var(--serif);
+  font-size: 36px;
+  line-height: 1.22;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+.welcome-subtitle {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 16px;
+  line-height: 1.62;
+  color: var(--muted);
+}
+.welcome-form {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 44px;
+}
+.welcome-input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: 7px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel-2);
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 14px;
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+.welcome-input::placeholder {
+  color: var(--muted-2);
+}
+.welcome-input:focus {
+  outline: none;
+  border-color: var(--ink-2);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.welcome-submit {
+  height: 40px;
+  padding: 0 18px;
+  border-radius: 7px;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #fff;
+  font-family: var(--ui);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: filter .15s ease, opacity .15s ease;
+}
+.welcome-submit:hover:not(:disabled) {
+  filter: brightness(0.94);
+}
+.welcome-submit:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.welcome-submit:focus-visible,
+.welcome-subscribe:focus-visible,
+.welcome-opml-btn:focus-visible,
+.welcome-browse-btn:focus-visible,
+.welcome-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.welcome-error {
+  margin: -34px 0 32px;
+  font-size: 12.5px;
+  color: var(--danger);
+  line-height: 1.45;
+}
+.welcome-section-title {
+  margin: 0 0 10px;
+  font-family: var(--ui);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+.welcome-tabs {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  border-bottom: 1px solid var(--hair-strong);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.welcome-tabs::-webkit-scrollbar {
+  display: none;
+}
+.welcome-tab {
+  background: none;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  padding: 0 0 10px;
+  font-family: var(--ui);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color .15s ease, border-color .15s ease;
+}
+.welcome-tab:hover {
+  color: var(--ink);
+}
+.welcome-tab.active {
+  color: var(--ink);
+  border-bottom-color: var(--accent);
+}
+.welcome-list {
+  display: flex;
+  flex-direction: column;
+}
+.welcome-list-state {
+  padding: 24px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.welcome-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--hair);
+}
+.welcome-row:last-child {
+  border-bottom: 0;
+}
+.welcome-row-info {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  flex: 1;
+}
+.welcome-monogram {
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: 16px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  user-select: none;
+}
+.welcome-row-text {
+  min-width: 0;
+  flex: 1;
+}
+.welcome-row-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+.welcome-row-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.welcome-row-cat {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted-2);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.welcome-row-desc {
+  margin: 2px 0 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.welcome-subscribe,
+.welcome-opml-btn {
+  padding: 6px 13px;
+  border-radius: 7px;
+  border: 1px solid var(--hair-strong);
+  background: var(--reader);
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background .15s ease, border-color .15s ease;
+}
+.welcome-subscribe:hover:not(:disabled),
+.welcome-opml-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--ink-2);
+}
+.welcome-subscribe:disabled,
+.welcome-opml-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.welcome-browse-row {
+  padding: 16px 0 32px;
+  border-top: 1px solid var(--hair);
+}
+.welcome-browse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: none;
+  border: 0;
+  padding: 2px 0;
+  font-family: var(--ui);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .15s ease;
+}
+.welcome-browse-btn:hover {
+  color: var(--ink);
+}
+.welcome-opml-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 20px;
+  border-top: 1px solid var(--hair-strong);
+}
+.welcome-opml-label {
+  font-size: 14px;
+  color: var(--muted);
+}
+

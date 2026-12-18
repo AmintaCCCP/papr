@@ -991,6 +991,7 @@
     "feeds": "フィード",
     "addFeed": "フィードを追加",
     "emptyHint": "フィードがまだありません。+ をクリックして追加してください。",
+    "emptyCaption": "まだフィードが登録されていません。",
     "unreadOnly": "未読のみ表示",
     "allReadHint": "未読のフィードはありません — すべて既読です。",
     "feedError": "更新に失敗しました",
@@ -1340,5 +1341,17 @@
     "milestoneHintBanner": "ヒント：リーダーで 📌 を押すと、重要な記事をタイムラインのマイルストーンとして固定できます。",
     "milestoneSaved": "マイルストーンを固定しました",
     "milestoneRemoved": "マイルストーンを解除しました"
+  },
+  "welcome": {
+    "title": "リーディングデスクを始めましょう",
+    "subtitle": "サイトを追加するか、{{count}} 件の厳選フィードから選ぶか、OPML ファイルをインポートしてください。すべてローカルに保存されます。",
+    "subtitleFallback": "サイトを追加するか、厳選フィードから選ぶか、OPML ファイルをインポートしてください。すべてローカルに保存されます。",
+    "urlPlaceholder": "サイトまたは RSS の URL を貼り付け…",
+    "addFeed": "フィードを追加",
+    "starterPicks": "おすすめのスタート",
+    "subscribe": "購読",
+    "browseAll": "厳選フィード {{count}} 件をすべて見る",
+    "browseAllFallback": "厳選フィードをすべて見る",
+    "movingHint": "他のリーダーから移行しますか？"
   }
 }

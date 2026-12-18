@@ -296,6 +296,30 @@ function Reader({ onToast }: Props) {
   const importanceOrder = useUi((s) => s.importanceOrder);
   const setImportanceOrder = useUi((s) => s.setImportanceOrder);
   const [importanceSorting, setImportanceSorting] = useState(false);
+  const [hasTimelineArticles, setHasTimelineArticles] = useState(
+    () => loadedListRows(qc).length > 0,
+  );
+  useEffect(() => {
+    let active = true;
+    const sync = () => {
+      const next = loadedListRows(qc).length > 0;
+      queueMicrotask(() => {
+        if (active) setHasTimelineArticles(next);
+      });
+    };
+    sync();
+    const unsubCache = qc.getQueryCache().subscribe((event) => {
+      if (event.type === "updated" || event.type === "removed") {
+        sync();
+      }
+    });
+    const unsubUi = useUi.subscribe(sync);
+    return () => {
+      active = false;
+      unsubCache();
+      unsubUi();
+    };
+  }, [qc]);
   // In-app citation hops (a papr://article/… link inside a merged digest):
   // when non-empty the reader shows the sticky back bar and Alt+← returns.
   const readerBackStack = useUi((s) => s.readerBackStack);
@@ -1699,48 +1723,50 @@ function Reader({ onToast }: Props) {
             <Icon name="rss" size={22} />
           </div>
           <div className="empty-title">{t("reader.emptyStartTitle")}</div>
-          {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
-          <div
-            className="empty-actions"
-            role="group"
-            aria-label={t("reader.emptyActionsLabel")}
-          >
-            <button
-              type="button"
-              className="empty-action"
-              onClick={summarizeTimeline}
+          {hasTimelineArticles && (
+            // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+            <div
+              className="empty-actions"
+              role="group"
+              aria-label={t("reader.emptyActionsLabel")}
             >
-              <Icon name="sparkle" size={14} />
-              <span>{t("reader.emptySummarizeTimeline")}</span>
-            </button>
-            {importanceSupported && (
               <button
                 type="button"
-                className={`empty-action${importanceActive ? " on" : ""}`}
-                onClick={() => void toggleImportanceSort()}
-                disabled={importanceSorting}
+                className="empty-action"
+                onClick={summarizeTimeline}
               >
-                <Icon
-                  name={
-                    importanceSorting
-                      ? "refresh"
-                      : importanceActive
-                        ? "check-all"
-                        : "sort"
-                  }
-                  size={14}
-                  className={importanceSorting ? "spinning" : undefined}
-                />
-                <span>
-                  {importanceSorting
-                    ? t("common.loading")
-                    : importanceActive
-                      ? t("reader.emptyRestoreOrder")
-                      : t("reader.emptySortByImportance")}
-                </span>
+                <Icon name="sparkle" size={14} />
+                <span>{t("reader.emptySummarizeTimeline")}</span>
               </button>
-            )}
-          </div>
+              {importanceSupported && (
+                <button
+                  type="button"
+                  className={`empty-action${importanceActive ? " on" : ""}`}
+                  onClick={() => void toggleImportanceSort()}
+                  disabled={importanceSorting}
+                >
+                  <Icon
+                    name={
+                      importanceSorting
+                        ? "refresh"
+                        : importanceActive
+                          ? "check-all"
+                          : "sort"
+                    }
+                    size={14}
+                    className={importanceSorting ? "spinning" : undefined}
+                  />
+                  <span>
+                    {importanceSorting
+                      ? t("common.loading")
+                      : importanceActive
+                        ? t("reader.emptyRestoreOrder")
+                        : t("reader.emptySortByImportance")}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
           <div style={{ fontSize: 11.5, color: "var(--muted-2)" }}>
             {t("reader.emptyHintPrefix")} <kbd style={kbd}>J</kbd> /{" "}
             <kbd style={kbd}>K</kbd> {t("reader.emptyHintSuffix")}
