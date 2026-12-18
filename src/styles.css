@@ -1504,6 +1504,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   overflow: hidden;
 }
 .ai-chat--docked {
+  width: var(--col-ai-chat, 360px);
   z-index: 4;
 }
 .ai-head-actions {
