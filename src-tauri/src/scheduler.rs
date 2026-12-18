@@ -287,18 +287,37 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
     let model_id = settings.model_id();
     let scope_days = settings.scope_days;
     let model_id_for_read = model_id.clone();
-    let batch = state
+    let (batch, needs_false_stale_clear) = state
         .db
         .read(move |conn| {
-            db::list_articles_needing_embedding(
+            let batch = db::list_articles_needing_embedding(
                 conn,
                 &model_id_for_read,
                 scope_days,
                 EMBEDDING_BATCH,
             )
-            .unwrap_or_default()
+            .unwrap_or_default();
+            // Reader connections are `query_only`, so `list_articles_needing_embedding`
+            // cannot clear false-dirty rows (edits past 1200 chars) itself. Probe the
+            // partial index cheaply and let the writer clear them only if an unreturned
+            // dirty row remains.
+            let needs_clear = if batch.len() < EMBEDDING_BATCH as usize {
+                let returned_ids: Vec<i64> = batch.iter().map(|(id, _, _, _)| *id).collect();
+                db::has_unreturned_stale_embeddings(conn, &model_id_for_read, &returned_ids)
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            (batch, needs_clear)
         })
         .await;
+    if needs_false_stale_clear {
+        let model_id_for_clear = model_id.clone();
+        let _ = state
+            .db
+            .write(move |conn| db::clear_false_stale_embeddings(conn, &model_id_for_clear))
+            .await;
+    }
     if batch.is_empty() {
         return 0;
     }
