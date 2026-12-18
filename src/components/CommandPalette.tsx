@@ -22,6 +22,8 @@ export type CommandAction =
   | "open-briefing"
   | "refresh"
   | "add-feed"
+  | "explore-feeds"
+  | "rsshub-marketplace"
   | "new-folder"
   | "opml"
   | "open-settings"
@@ -110,6 +112,18 @@ const ACTIONS: {
     labelKey: "commandPalette.actionAddFeed",
     hint: "A",
     action: "add-feed",
+  },
+  {
+    icon: "globe",
+    labelKey: "commandPalette.actionExploreFeeds",
+    hint: "",
+    action: "explore-feeds",
+  },
+  {
+    icon: "rss",
+    labelKey: "commandPalette.actionRsshubMarketplace",
+    hint: "",
+    action: "rsshub-marketplace",
   },
   {
     icon: "folder",

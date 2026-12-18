@@ -1154,7 +1154,6 @@ function SubscriptionsSection({
           </button>
         </div>
       </div>
-      <RsshubEngineGroup />
       <FoloTokenGroup onToast={onToast} />
       <div className="settings-group">
         <h3 className="settings-group-title">
@@ -2749,6 +2748,7 @@ function ParsersSection({
           </div>
         </div>
       </div>
+      <RsshubEngineGroup />
       {configuring && (
         <ParserSettingsModal
           parserKey={configuring}

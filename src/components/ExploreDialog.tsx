@@ -32,21 +32,24 @@ function faviconFor(siteUrl: string | null | undefined): string | null {
 }
 
 /**
- * The Explore dialog — a marketplace-style gallery of the bundled curated
- * feed directory. The whole directory is fetched once (`search_feed_directory("")`
- * returns every entry) and filtered in-memory, so the category chips and the
- * search box react instantly without round-tripping the backend. Subscribing
- * keeps the dialog open so the user can add several feeds in one session.
+ * Reusable Explore panel — curated feed directory search, category chips, and
+ * card grid. Subscribing keeps the surrounding dialog open so the user can add
+ * several feeds in one session.
  */
-export default function ExploreDialog({ onClose, onToast }: Props) {
+export function ExplorePanel({
+  folderId,
+  onToast,
+  autoFocus = true,
+}: {
+  folderId: number | null;
+  onToast: (msg: string) => void;
+  autoFocus?: boolean;
+}) {
   const { t, i18n } = useTranslation();
   const actions = useArticleActions();
-  const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialogRef);
 
   const [search, setSearch] = useState("");
   const [category, setCategory] = useState<string | null>(null);
-  const [folderId, setFolderId] = useState<number | null>(null);
 
   const directory = useQuery({
     // Keyed by language: switching the UI locale fetches that locale's slice.
@@ -56,7 +59,6 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
     // it never goes stale within a session.
     staleTime: Infinity,
   });
-  const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
   const feeds = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
 
   // Already-subscribed feed URLs — entries the user has added flip to a
@@ -104,6 +106,139 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
     });
   }, [entries, category, search]);
 
+  return (
+    <>
+      <div className="explore-toolbar">
+        <div className="explore-search">
+          <Icon name="search" size={14} />
+          <input
+            type="text"
+            // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+            autoFocus={autoFocus}
+            placeholder={t("explore.searchPlaceholder")}
+            aria-label={t("explore.searchLabel")}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            {...NO_AUTOCORRECT}
+          />
+        </div>
+        <div
+          className="explore-chips"
+          role="tablist"
+          aria-label={t("explore.categories")}
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={category === null}
+            className={`explore-chip${category === null ? " active" : ""}`}
+            onClick={() => setCategory(null)}
+          >
+            {t("explore.all")}
+          </button>
+          {categories.map((c) => (
+            <button
+              type="button"
+              key={c}
+              role="tab"
+              aria-selected={category === c}
+              className={`explore-chip${category === c ? " active" : ""}`}
+              onClick={() => setCategory(c)}
+            >
+              {c}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="explore-grid">
+        {directory.isLoading && (
+          <div className="discover-empty">{t("explore.loading")}</div>
+        )}
+        {directory.isError && (
+          <div className="discover-empty">{t("explore.error")}</div>
+        )}
+        {directory.isSuccess && filtered.length === 0 && (
+          <div className="discover-empty">{t("explore.noResults")}</div>
+        )}
+        {filtered.map((r) => {
+          const subscribed = subscribedUrls.has(r.feedUrl);
+          const pending = pendingUrl === r.feedUrl;
+          return (
+            <div className="explore-card" key={r.feedUrl}>
+              <div className="explore-card-head">
+                <FeedAvatar
+                  title={r.title}
+                  faviconUrl={faviconFor(r.siteUrl)}
+                  seed={r.feedUrl}
+                  style={{
+                    width: 34,
+                    height: 34,
+                    borderRadius: 9,
+                    fontSize: 14,
+                  }}
+                />
+                <div className="explore-card-meta">
+                  <span className="explore-card-title">{r.title}</span>
+                  {r.category && (
+                    <span className="explore-card-cat">{r.category}</span>
+                  )}
+                </div>
+              </div>
+              {r.description && (
+                <p className="explore-card-desc">{r.description}</p>
+              )}
+              <button
+                type="button"
+                className={`s-btn explore-card-add${
+                  subscribed ? "" : " primary"
+                }`}
+                disabled={subscribed || pendingUrl !== null}
+                onClick={() => add.mutate(r.feedUrl)}
+                aria-label={`${t("explore.add")} — ${r.title}`}
+              >
+                {subscribed ? (
+                  <>
+                    <Icon name="check" size={12} />
+                    {t("explore.subscribed")}
+                  </>
+                ) : (
+                  <>
+                    <Icon name="plus" size={12} />
+                    {pending ? t("explore.adding") : t("explore.add")}
+                  </>
+                )}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+/**
+ * The Explore dialog — a marketplace-style gallery of the bundled curated
+ * feed directory. The whole directory is fetched once (`search_feed_directory("")`
+ * returns every entry) and filtered in-memory, so the category chips and the
+ * search box react instantly without round-tripping the backend. Subscribing
+ * keeps the dialog open so the user can add several feeds in one session.
+ */
+export default function ExploreDialog({ onClose, onToast }: Props) {
+  const { t, i18n } = useTranslation();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useFocusTrap(dialogRef);
+
+  const [folderId, setFolderId] = useState<number | null>(null);
+
+  const directory = useQuery({
+    queryKey: ["directory", i18n.language],
+    queryFn: () => api.searchFeedDirectory("", i18n.language),
+    staleTime: Infinity,
+  });
+  const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
+  const entries = directory.data ?? [];
+
   // Escape closes the dialog from anywhere inside it. The `isComposingKey`
   // guard skips the Escape that only cancels an IME candidate window.
   useEffect(() => {
@@ -146,111 +281,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
           </button>
         </div>
 
-        <div className="explore-toolbar">
-          <div className="explore-search">
-            <Icon name="search" size={14} />
-            <input
-              type="text"
-              // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
-              autoFocus
-              placeholder={t("explore.searchPlaceholder")}
-              aria-label={t("explore.searchLabel")}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              {...NO_AUTOCORRECT}
-            />
-          </div>
-          <div
-            className="explore-chips"
-            role="tablist"
-            aria-label={t("explore.categories")}
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={category === null}
-              className={`explore-chip${category === null ? " active" : ""}`}
-              onClick={() => setCategory(null)}
-            >
-              {t("explore.all")}
-            </button>
-            {categories.map((c) => (
-              <button
-                type="button"
-                key={c}
-                role="tab"
-                aria-selected={category === c}
-                className={`explore-chip${category === c ? " active" : ""}`}
-                onClick={() => setCategory(c)}
-              >
-                {c}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="explore-grid">
-          {directory.isLoading && (
-            <div className="discover-empty">{t("explore.loading")}</div>
-          )}
-          {directory.isError && (
-            <div className="discover-empty">{t("explore.error")}</div>
-          )}
-          {directory.isSuccess && filtered.length === 0 && (
-            <div className="discover-empty">{t("explore.noResults")}</div>
-          )}
-          {filtered.map((r) => {
-            const subscribed = subscribedUrls.has(r.feedUrl);
-            const pending = pendingUrl === r.feedUrl;
-            return (
-              <div className="explore-card" key={r.feedUrl}>
-                <div className="explore-card-head">
-                  <FeedAvatar
-                    title={r.title}
-                    faviconUrl={faviconFor(r.siteUrl)}
-                    seed={r.feedUrl}
-                    style={{
-                      width: 34,
-                      height: 34,
-                      borderRadius: 9,
-                      fontSize: 14,
-                    }}
-                  />
-                  <div className="explore-card-meta">
-                    <span className="explore-card-title">{r.title}</span>
-                    {r.category && (
-                      <span className="explore-card-cat">{r.category}</span>
-                    )}
-                  </div>
-                </div>
-                {r.description && (
-                  <p className="explore-card-desc">{r.description}</p>
-                )}
-                <button
-                  type="button"
-                  className={`s-btn explore-card-add${
-                    subscribed ? "" : " primary"
-                  }`}
-                  disabled={subscribed || pendingUrl !== null}
-                  onClick={() => add.mutate(r.feedUrl)}
-                  aria-label={`${t("explore.add")} — ${r.title}`}
-                >
-                  {subscribed ? (
-                    <>
-                      <Icon name="check" size={12} />
-                      {t("explore.subscribed")}
-                    </>
-                  ) : (
-                    <>
-                      <Icon name="plus" size={12} />
-                      {pending ? t("explore.adding") : t("explore.add")}
-                    </>
-                  )}
-                </button>
-              </div>
-            );
-          })}
-        </div>
+        <ExplorePanel folderId={folderId} onToast={onToast} />
 
         <div className="explore-footer">
           {(folders.data?.length ?? 0) > 0 ? (

@@ -38,6 +38,108 @@ interface Props {
 }
 
 /**
+ * Reusable RSSHub marketplace panel (Market + Installed sub-views) embedded in
+ * both the unified Add Source modal and the standalone RsshubMarketplaceDialog.
+ */
+export function RsshubMarketplacePanel({
+  folderId = null,
+  onToast,
+  onOpenEngineSettings,
+  inlineTabs = false,
+}: {
+  folderId?: number | null;
+  onToast: (msg: string) => void;
+  onOpenEngineSettings: () => void;
+  /** When true, render Market / Installed as a compact segmented sub-toggle
+   *  inline inside the toolbar rather than a separate chip strip below the
+   *  dialog header. */
+  inlineTabs?: boolean;
+}) {
+  const { t } = useTranslation();
+  const [tab, setTab] = useState<"market" | "installed">("market");
+  const installed = useQuery({
+    queryKey: ["rsshub-routes"],
+    queryFn: api.rsshubRoutesInstalled,
+  });
+  const installedCount = installed.data?.length ?? 0;
+
+  const subToggle = inlineTabs ? (
+    <div className="seg rsshub-sub-seg" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === "market"}
+        className={`seg-btn${tab === "market" ? " active" : ""}`}
+        onClick={() => setTab("market")}
+      >
+        {t("settings.rsshub.tabMarket")}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === "installed"}
+        className={`seg-btn${tab === "installed" ? " active" : ""}`}
+        onClick={() => setTab("installed")}
+      >
+        {t("settings.rsshub.tabInstalled")}
+        {installedCount > 0 && ` (${installedCount})`}
+      </button>
+    </div>
+  ) : (
+    <div className="rsshub-tabs" role="tablist">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === "market"}
+        className={`explore-chip${tab === "market" ? " active" : ""}`}
+        onClick={() => setTab("market")}
+      >
+        {t("settings.rsshub.tabMarket")}
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === "installed"}
+        className={`explore-chip${tab === "installed" ? " active" : ""}`}
+        onClick={() => setTab("installed")}
+      >
+        {t("settings.rsshub.tabInstalled")}
+        {installedCount > 0 && (
+          <span className="rsshub-tab-count">{installedCount}</span>
+        )}
+      </button>
+    </div>
+  );
+
+  return (
+    <>
+      {!inlineTabs && subToggle}
+      {tab === "market" ? (
+        <MarketTab
+          folderId={folderId}
+          onToast={onToast}
+          onOpenEngineSettings={onOpenEngineSettings}
+          inlineToggle={inlineTabs ? subToggle : undefined}
+        />
+      ) : (
+        <>
+          {inlineTabs && (
+            <div className="explore-toolbar rsshub-toolbar-inline">
+              <span className="rsshub-installed-summary">
+                {t("settings.rsshub.tabInstalled")}
+                {installedCount > 0 ? ` (${installedCount})` : ""}
+              </span>
+              {subToggle}
+            </div>
+          )}
+          <InstalledTab onToast={onToast} />
+        </>
+      )}
+    </>
+  );
+}
+
+/**
  * The RSSHub route marketplace. Two tabs:
  *
  *  - Market: the bundled route catalog, filtered client-side (search box,
@@ -58,13 +160,6 @@ export default function RsshubMarketplaceDialog({
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
   useFocusTrap(dialogRef);
-
-  const [tab, setTab] = useState<"market" | "installed">("market");
-  const installed = useQuery({
-    queryKey: ["rsshub-routes"],
-    queryFn: api.rsshubRoutesInstalled,
-  });
-  const installedCount = installed.data?.length ?? 0;
 
   // Escape closes the dialog from anywhere inside it. `isComposingKey`
   // skips the Escape that only cancels an IME candidate window (CJK input
@@ -108,37 +203,10 @@ export default function RsshubMarketplaceDialog({
             <Icon name="x" size={16} />
           </button>
         </div>
-        <div className="rsshub-tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "market"}
-            className={`explore-chip${tab === "market" ? " active" : ""}`}
-            onClick={() => setTab("market")}
-          >
-            {t("settings.rsshub.tabMarket")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "installed"}
-            className={`explore-chip${tab === "installed" ? " active" : ""}`}
-            onClick={() => setTab("installed")}
-          >
-            {t("settings.rsshub.tabInstalled")}
-            {installedCount > 0 && (
-              <span className="rsshub-tab-count">{installedCount}</span>
-            )}
-          </button>
-        </div>
-        {tab === "market" ? (
-          <MarketTab
-            onToast={onToast}
-            onOpenEngineSettings={onOpenEngineSettings}
-          />
-        ) : (
-          <InstalledTab onToast={onToast} />
-        )}
+        <RsshubMarketplacePanel
+          onToast={onToast}
+          onOpenEngineSettings={onOpenEngineSettings}
+        />
       </div>
     </div>
   );
@@ -160,11 +228,15 @@ function useEngineFlavor() {
 }
 
 function MarketTab({
+  folderId,
   onToast,
   onOpenEngineSettings,
+  inlineToggle,
 }: {
+  folderId: number | null;
   onToast: (msg: string) => void;
   onOpenEngineSettings: () => void;
+  inlineToggle?: React.ReactNode;
 }) {
   const { t } = useTranslation();
   const [search, setSearch] = useState("");
@@ -226,41 +298,46 @@ function MarketTab({
 
   return (
     <>
-      <div className="explore-toolbar">
-        <div className="explore-search">
-          <Icon name="search" size={14} />
-          <input
-            type="text"
-            placeholder={t("settings.rsshub.searchPlaceholder")}
-            aria-label={t("settings.rsshub.searchPlaceholder")}
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            {...NO_AUTOCORRECT}
-          />
-        </div>
-        <div className="rsshub-filters">
-          <select
-            className="s-select"
-            aria-label={t("settings.rsshub.category")}
-            value={category ?? ""}
-            onChange={(e) => setCategory(e.target.value || null)}
-          >
-            <option value="">{t("settings.rsshub.allCategories")}</option>
-            {categories.map(({ tag, count }) => (
-              <option key={tag} value={tag}>
-                {`${tag} (${count})`}
-              </option>
-            ))}
-          </select>
-          <label className="rsshub-nsfw">
+      <div
+        className={`explore-toolbar${inlineToggle ? " rsshub-toolbar-inline" : ""}`}
+      >
+        <div className="rsshub-toolbar-controls">
+          <div className="explore-search">
+            <Icon name="search" size={14} />
             <input
-              type="checkbox"
-              checked={hideNsfw}
-              onChange={(e) => setHideNsfw(e.target.checked)}
+              type="text"
+              placeholder={t("settings.rsshub.searchPlaceholder")}
+              aria-label={t("settings.rsshub.searchPlaceholder")}
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              {...NO_AUTOCORRECT}
             />
-            {t("settings.rsshub.hideNsfw")}
-          </label>
+          </div>
+          <div className="rsshub-filters">
+            <select
+              className="s-select"
+              aria-label={t("settings.rsshub.category")}
+              value={category ?? ""}
+              onChange={(e) => setCategory(e.target.value || null)}
+            >
+              <option value="">{t("settings.rsshub.allCategories")}</option>
+              {categories.map(({ tag, count }) => (
+                <option key={tag} value={tag}>
+                  {`${tag} (${count})`}
+                </option>
+              ))}
+            </select>
+            <label className="rsshub-nsfw">
+              <input
+                type="checkbox"
+                checked={hideNsfw}
+                onChange={(e) => setHideNsfw(e.target.checked)}
+              />
+              {t("settings.rsshub.hideNsfw")}
+            </label>
+          </div>
         </div>
+        {inlineToggle}
       </div>
       <div className="rsshub-body">
         <div className="rsshub-list" ref={scrollRef}>
@@ -376,6 +453,7 @@ function MarketTab({
         {selected && (
           <RouteDetail
             hit={selected}
+            folderId={folderId}
             onToast={onToast}
             browserEngine={browserEngine}
             onOpenEngineSettings={onOpenEngineSettings}
@@ -390,11 +468,13 @@ function MarketTab({
  *  install / install-and-subscribe / test actions. */
 function RouteDetail({
   hit,
+  folderId,
   onToast,
   browserEngine,
   onOpenEngineSettings,
 }: {
   hit: RsshubHit;
+  folderId: number | null;
   onToast: (msg: string) => void;
   browserEngine: boolean;
   onOpenEngineSettings: () => void;
@@ -441,7 +521,7 @@ function RouteDetail({
         await api.rsshubRouteSetEnv(hit.routePath, cleanEnv(envValues));
       }
       if (!alsoSubscribe) return null;
-      return api.addFeed(`rsshub://${concrete}`, null);
+      return api.addFeed(`rsshub://${concrete}`, folderId);
     },
     onSuccess: (feed, alsoSubscribe) => {
       qc.invalidateQueries({ queryKey: ["rsshub-routes"] });

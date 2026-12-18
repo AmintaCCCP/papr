@@ -1,4 +1,4 @@
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
@@ -9,17 +9,24 @@ import { errorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import type { DiscoveryResult, FoloListPreview } from "../types";
+import { ExplorePanel } from "./ExploreDialog";
 import Icon from "./Icon";
+import { RsshubMarketplacePanel } from "./RsshubMarketplaceDialog";
+
+/** Which kind of source the unified Add Source dialog is currently showing. */
+export type AddSourceTab =
+  "feed" | "explore" | "rsshub" | "newsletter" | "import";
 
 interface Props {
   onClose: () => void;
   onToast: (msg: string) => void;
   /** Feed URL to prefill the feed tab with — set by a `papr://` deep link. */
   initialUrl?: string;
+  /** Which tab to open initially (deep links with `initialUrl` always force `"feed"`). */
+  initialTab?: AddSourceTab;
+  /** Jump to Settings → Parsers where the local RSSHub browser engine is managed. */
+  onOpenEngineSettings?: () => void;
 }
-
-/** Which kind of source the dialog is currently configuring. */
-type Tab = "feed" | "newsletter" | "folo";
 
 /** The IMAP port `add_newsletter_source` falls back to (implicit-TLS IMAP). */
 const DEFAULT_IMAP_PORT = 993;
@@ -37,13 +44,22 @@ function parsePort(raw: string): number {
   return n;
 }
 
-/** Subscribe to a new source — feed URL or an IMAP newsletter mailbox. */
-export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
+/** Unified Add Source modal: Feed / URL, Explore, RSSHub, Newsletter, and Import. */
+export default function AddFeedDialog({
+  onClose,
+  onToast,
+  initialUrl,
+  initialTab,
+  onOpenEngineSettings,
+}: Props) {
   const { t, i18n } = useTranslation();
+  const qc = useQueryClient();
   const actions = useArticleActions();
   const dialogRef = useRef<HTMLDivElement>(null);
   useFocusTrap(dialogRef);
-  const [tab, setTab] = useState<Tab>("feed");
+  const [tab, setTab] = useState<AddSourceTab>(
+    initialUrl ? "feed" : (initialTab ?? "feed"),
+  );
 
   // ── feed tab state ──
   const [url, setUrl] = useState(initialUrl ?? "");
@@ -59,8 +75,10 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
     if (initialUrl) {
       setUrl(initialUrl);
       setTab("feed");
+    } else if (initialTab) {
+      setTab(initialTab);
     }
-  }, [initialUrl]);
+  }, [initialUrl, initialTab]);
 
   // ── discovery (feature F6): debounced search of the curated directory
   // plus a live page scrape when the query looks like a URL. ──
@@ -132,7 +150,18 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
     },
   });
 
-  // ── folo tab state ──
+  // ── import tab state (OPML file + Folo shared list) ──
+  const opmlFileRef = useRef<HTMLInputElement>(null);
+  const importOpml = useMutation({
+    mutationFn: async (file: File) => api.importOpml(await file.text()),
+    onSuccess: (count) => {
+      actions.refreshAfterBulk();
+      void qc.invalidateQueries();
+      onToast(t("settings.subscriptions.opmlImported", { count }));
+      onClose();
+    },
+  });
+
   const [foloUrl, setFoloUrl] = useState("");
   // Rewrite `rsshub://twitter/user/*` to the native X parser — on by
   // default, since this fork's X parser only needs its own credentials while
@@ -219,9 +248,9 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
   const submit = () => {
     if (tab === "feed") {
       if (url.trim() && !add.isPending) add.mutate(url.trim());
-    } else if (tab === "folo") {
+    } else if (tab === "import") {
       // Before a preview exists, Enter / the primary button fetches it; once
-      // shown, they run the import itself (the folo tab therefore never
+      // shown, they run the import itself (the folo section therefore never
       // submits a blind import). The pending guard matches the button's
       // disabled condition exactly: while a mapping-toggle refetch is in
       // flight the shown preview is stale, so Enter must not import against
@@ -239,7 +268,7 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
           mapTwitter: foloMapTwitter,
         });
       }
-    } else {
+    } else if (tab === "newsletter") {
       if (nlHost.trim() && nlUser.trim() && nlPass && !addNewsletter.isPending)
         addNewsletter.mutate();
     }
@@ -264,10 +293,14 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
   // Escape closes the dialog from anywhere inside it, not just the input.
   // The `isComposingKey` guard skips the Escape that only cancels an IME
   // candidate window (the URL/host fields are live CJK input targets) —
-  // dismissing a composition must not tear the dialog down.
+  // dismissing a composition must not tear the dialog down. An inner modal
+  // (e.g. RSSHub env editor or uninstall confirm) renders its own
+  // `.modal-backdrop` inside this dialog — while one is up it owns Escape, so
+  // the outer close stands down rather than tearing down both layers at once.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
+      if (dialogRef.current?.querySelector(".modal-backdrop")) return;
       e.preventDefault();
       onClose();
     };
@@ -280,381 +313,473 @@ export default function AddFeedDialog({ onClose, onToast, initialUrl }: Props) {
 
   const showDiscovery = tab === "feed" && debounced.length >= 2;
   const hasResults = grouped.scraped.length > 0 || grouped.byCategory.size > 0;
+  const showFolderSelect =
+    tab !== "newsletter" && (folders.data?.length ?? 0) > 0;
 
   return (
     <div className="modal-backdrop" {...useBackdropClose(onClose)}>
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
-        className="modal"
+        className="modal modal-explore modal-add-source"
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-labelledby="addfeed-dialog-title"
         onClick={(e) => e.stopPropagation()}
       >
-        <h2 id="addfeed-dialog-title">{t("addFeed.title")}</h2>
-
-        {/* Source-type tabs: a plain feed/site URL, or an IMAP mailbox. */}
-        <div className="seg" role="tablist" style={{ marginBottom: 4 }}>
+        <div className="explore-header add-source-header">
+          <div className="explore-header-text">
+            <h2 id="addfeed-dialog-title">{t("addFeed.title")}</h2>
+          </div>
           <button
             type="button"
-            role="tab"
-            aria-selected={tab === "feed"}
-            className={`seg-btn${tab === "feed" ? " active" : ""}`}
-            onClick={() => setTab("feed")}
+            className="explore-close"
+            onClick={onClose}
+            aria-label={t("common.close")}
           >
-            {t("addFeed.tabFeed")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "newsletter"}
-            className={`seg-btn${tab === "newsletter" ? " active" : ""}`}
-            onClick={() => setTab("newsletter")}
-          >
-            {t("addFeed.tabNewsletter")}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "folo"}
-            className={`seg-btn${tab === "folo" ? " active" : ""}`}
-            onClick={() => setTab("folo")}
-          >
-            {t("addFeed.tabFolo")}
+            <Icon name="x" size={16} />
           </button>
         </div>
 
+        {/* Five-tab segmented bar: Feed / URL, Explore, RSSHub, Newsletter, Import */}
+        <div className="add-source-tabs">
+          <div className="seg add-source-seg" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "feed"}
+              className={`seg-btn${tab === "feed" ? " active" : ""}`}
+              onClick={() => setTab("feed")}
+            >
+              {t("addFeed.tabFeed")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "explore"}
+              className={`seg-btn${tab === "explore" ? " active" : ""}`}
+              onClick={() => setTab("explore")}
+            >
+              {t("addFeed.tabExplore")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "rsshub"}
+              className={`seg-btn${tab === "rsshub" ? " active" : ""}`}
+              onClick={() => setTab("rsshub")}
+            >
+              {t("addFeed.tabRsshub")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "newsletter"}
+              className={`seg-btn${tab === "newsletter" ? " active" : ""}`}
+              onClick={() => setTab("newsletter")}
+            >
+              {t("addFeed.tabNewsletter")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "import"}
+              className={`seg-btn${tab === "import" ? " active" : ""}`}
+              onClick={() => setTab("import")}
+            >
+              {t("addFeed.tabImport")}
+            </button>
+          </div>
+        </div>
+
         {tab === "feed" ? (
-          <>
-            <p className="modal-hint">{t("addFeed.hint")}</p>
-            <input
-              className="modal-input"
-              type="text"
-              // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
-              autoFocus
-              placeholder={t("addFeed.discoverPlaceholder")}
-              aria-label={t("addFeed.urlLabel")}
-              {...NO_AUTOCORRECT}
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-              onKeyDown={(e) => {
-                // Ignore the Enter that only confirms an IME candidate.
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) submit();
-              }}
-            />
+          <div className="add-source-form-body">
+            <div className="add-source-form-inner">
+              <p className="modal-hint">{t("addFeed.hint")}</p>
+              <input
+                className="modal-input"
+                type="text"
+                // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+                autoFocus
+                placeholder={t("addFeed.discoverPlaceholder")}
+                aria-label={t("addFeed.urlLabel")}
+                {...NO_AUTOCORRECT}
+                value={url}
+                onChange={(e) => setUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  // Ignore the Enter that only confirms an IME candidate.
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) submit();
+                }}
+              />
 
-            {/* Discovery results — curated directory + live page scrape. */}
-            {showDiscovery && (
-              <div className="discover-results" role="listbox">
-                {discovery.isLoading && (
-                  <div className="discover-empty">
-                    {t("addFeed.discoverSearching")}
-                  </div>
-                )}
-                {/* A failed search must not masquerade as "no feeds found". */}
-                {!discovery.isLoading && discovery.isError && (
-                  <div className="discover-empty">
-                    {t("addFeed.discoverError")}
-                  </div>
-                )}
-                {!discovery.isLoading && !discovery.isError && !hasResults && (
-                  <div className="discover-empty">
-                    {t("addFeed.discoverNoResults")}
-                  </div>
-                )}
-                {grouped.scraped.length > 0 && (
-                  <div className="discover-group">
-                    <div className="discover-group-label">
-                      {t("addFeed.discoverFromPage")}
+              {/* Discovery results — curated directory + live page scrape. */}
+              {showDiscovery && (
+                <div className="discover-results" role="listbox">
+                  {discovery.isLoading && (
+                    <div className="discover-empty">
+                      {t("addFeed.discoverSearching")}
                     </div>
-                    {grouped.scraped.map((r) => (
-                      <DiscoverRow
-                        key={r.feedUrl}
-                        result={r}
-                        disabled={add.isPending}
-                        onSubscribe={() => subscribeResult(r)}
-                        addLabel={t("addFeed.discoverAdd")}
-                      />
-                    ))}
-                  </div>
-                )}
-                {[...grouped.byCategory.entries()].map(([cat, rows]) => (
-                  <div className="discover-group" key={cat}>
-                    <div className="discover-group-label">{cat}</div>
-                    {rows.map((r) => (
-                      <DiscoverRow
-                        key={r.feedUrl}
-                        result={r}
-                        disabled={add.isPending}
-                        onSubscribe={() => subscribeResult(r)}
-                        addLabel={t("addFeed.discoverAdd")}
-                      />
-                    ))}
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {(folders.data?.length ?? 0) > 0 && (
-              <select
-                className="s-select"
-                style={{ width: "100%" }}
-                aria-label={t("addFeed.folderLabel")}
-                value={folderId ?? ""}
-                onChange={(e) =>
-                  setFolderId(e.target.value ? Number(e.target.value) : null)
-                }
-              >
-                <option value="">{t("addFeed.noFolder")}</option>
-                {folders.data!.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.name}
-                  </option>
-                ))}
-              </select>
-            )}
-            {add.isError && (
-              <div className="modal-error">{errorText(add.error)}</div>
-            )}
-          </>
-        ) : tab === "folo" ? (
-          <>
-            <p className="modal-hint">{t("addFeed.foloHint")}</p>
-            <input
-              className="modal-input"
-              type="text"
-              // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
-              autoFocus
-              placeholder={t("addFeed.foloUrlPlaceholder")}
-              aria-label={t("addFeed.foloUrlLabel")}
-              {...NO_AUTOCORRECT}
-              value={foloUrl}
-              onChange={(e) => editFoloUrl(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) submit();
-              }}
-            />
-            {fetchPreview.isError && (
-              <div className="modal-error">{errorText(fetchPreview.error)}</div>
-            )}
-            {foloPreview && (
-              <div className="folo-preview">
-                <div className="folo-head">
-                  <span className="folo-title">{foloPreview.title}</span>
-                  {foloPreview.ownerName && (
-                    <span className="folo-sub">
-                      {t("addFeed.foloBy", {
-                        owner: foloPreview.ownerName,
-                      })}
-                    </span>
                   )}
-                  <span className="folo-sub">
-                    {t("addFeed.foloStats", {
-                      feeds: foloPreview.feedCount,
-                      subscribers: foloPreview.subscriptionCount,
-                    })}
-                  </span>
-                </div>
-                {foloPreview.truncated && (
-                  <div className="folo-warning">
-                    {t("addFeed.foloTruncated", {
-                      visible: foloPreview.feeds.length,
-                      total: foloPreview.feedCount,
-                    })}
-                  </div>
-                )}
-                <div className="folo-feed-list">
-                  {foloPreview.feeds.map((f, i) => (
-                    <div
-                      // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                      key={`${i}-${f.url}`}
-                      className={`discover-row${f.unsupported ? " folo-unsupported" : ""}`}
-                    >
-                      <div className="discover-text">
-                        <span className="discover-title">{f.title}</span>
-                        <span className="discover-desc discover-url">
-                          {f.url}
-                        </span>
+                  {/* A failed search must not masquerade as "no feeds found". */}
+                  {!discovery.isLoading && discovery.isError && (
+                    <div className="discover-empty">
+                      {t("addFeed.discoverError")}
+                    </div>
+                  )}
+                  {!discovery.isLoading &&
+                    !discovery.isError &&
+                    !hasResults && (
+                      <div className="discover-empty">
+                        {t("addFeed.discoverNoResults")}
                       </div>
-                      {f.mapped && (
-                        <span className="folo-badge">
-                          {t("addFeed.foloMappedBadge")}
-                        </span>
-                      )}
-                      {f.unsupported && (
-                        <span className="folo-badge">
-                          {t("addFeed.foloUnsupportedBadge")}
-                        </span>
-                      )}
+                    )}
+                  {grouped.scraped.length > 0 && (
+                    <div className="discover-group">
+                      <div className="discover-group-label">
+                        {t("addFeed.discoverFromPage")}
+                      </div>
+                      {grouped.scraped.map((r) => (
+                        <DiscoverRow
+                          key={r.feedUrl}
+                          result={r}
+                          disabled={add.isPending}
+                          onSubscribe={() => subscribeResult(r)}
+                          addLabel={t("addFeed.discoverAdd")}
+                        />
+                      ))}
+                    </div>
+                  )}
+                  {[...grouped.byCategory.entries()].map(([cat, rows]) => (
+                    <div className="discover-group" key={cat}>
+                      <div className="discover-group-label">{cat}</div>
+                      {rows.map((r) => (
+                        <DiscoverRow
+                          key={r.feedUrl}
+                          result={r}
+                          disabled={add.isPending}
+                          onSubscribe={() => subscribeResult(r)}
+                          addLabel={t("addFeed.discoverAdd")}
+                        />
+                      ))}
                     </div>
                   ))}
                 </div>
-                {foloPreview.unsupported > 0 && (
-                  <div className="folo-warning">
-                    {t("addFeed.foloUnsupported", {
-                      count: foloPreview.unsupported,
-                    })}
+              )}
+
+              {add.isError && (
+                <div className="modal-error">{errorText(add.error)}</div>
+              )}
+            </div>
+          </div>
+        ) : tab === "explore" ? (
+          <ExplorePanel folderId={folderId} onToast={onToast} />
+        ) : tab === "rsshub" ? (
+          <RsshubMarketplacePanel
+            folderId={folderId}
+            onToast={onToast}
+            onOpenEngineSettings={onOpenEngineSettings ?? (() => {})}
+            inlineTabs
+          />
+        ) : tab === "import" ? (
+          <div className="add-source-form-body">
+            <div className="add-source-form-inner">
+              <div className="import-section">
+                <h3 className="import-section-title">
+                  {t("addFeed.importOpmlTitle")}
+                </h3>
+                <p className="modal-hint">{t("addFeed.importOpmlHint")}</p>
+                <input
+                  ref={opmlFileRef}
+                  type="file"
+                  accept=".opml,.xml"
+                  aria-label={t("settings.subscriptions.importOpml")}
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f && !importOpml.isPending) importOpml.mutate(f);
+                    e.target.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  className="s-btn"
+                  disabled={importOpml.isPending}
+                  onClick={() => opmlFileRef.current?.click()}
+                >
+                  <Icon name="arrow-down" size={12} />
+                  {importOpml.isPending
+                    ? t("addFeed.importOpmlImporting")
+                    : t("addFeed.importOpmlChoose")}
+                </button>
+                {importOpml.isError && (
+                  <div className="modal-error" style={{ marginTop: 8 }}>
+                    {errorText(importOpml.error)}
                   </div>
                 )}
               </div>
-            )}
-            {(folders.data?.length ?? 0) > 0 && (
-              <select
-                className="s-select"
-                style={{ width: "100%" }}
-                aria-label={t("addFeed.folderLabel")}
-                value={folderId ?? ""}
-                onChange={(e) =>
-                  setFolderId(e.target.value ? Number(e.target.value) : null)
-                }
-              >
-                <option value="">{t("addFeed.noFolder")}</option>
-                {folders.data!.map((f) => (
-                  <option key={f.id} value={f.id}>
-                    {f.name}
-                  </option>
-                ))}
-              </select>
-            )}
-            <label className="folo-map-row">
-              <input
-                type="checkbox"
-                checked={foloMapTwitter}
-                onChange={(e) => setFoloMapTwitter(e.target.checked)}
-              />
-              {t("addFeed.foloMapTwitter")}
-            </label>
-            {importFolo.isError && (
-              <div className="modal-error">{errorText(importFolo.error)}</div>
-            )}
-          </>
-        ) : (
-          <>
-            <p className="modal-hint">{t("addFeed.newsletterHint")}</p>
-            <input
-              className="modal-input"
-              type="text"
-              // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
-              autoFocus
-              placeholder={t("addFeed.nlTitlePlaceholder")}
-              aria-label={t("addFeed.nlTitleLabel")}
-              {...NO_AUTOCORRECT}
-              value={nlTitle}
-              onChange={(e) => setNlTitle(e.target.value)}
-              onKeyDown={nlKeyDown}
-            />
-            <div style={{ display: "flex", gap: 8 }}>
-              <input
-                className="modal-input"
-                type="text"
-                style={{ flex: 2 }}
-                placeholder={t("addFeed.nlHostPlaceholder")}
-                aria-label={t("addFeed.nlHostLabel")}
-                {...NO_AUTOCORRECT}
-                value={nlHost}
-                onChange={(e) => setNlHost(e.target.value)}
-                onKeyDown={nlKeyDown}
-              />
-              <input
-                className="modal-input"
-                type="text"
-                style={{ flex: 1 }}
-                placeholder="993"
-                aria-label={t("addFeed.nlPortLabel")}
-                {...NO_AUTOCORRECT}
-                value={nlPort}
-                onChange={(e) => setNlPort(e.target.value)}
-                onKeyDown={nlKeyDown}
-              />
-            </div>
-            <input
-              className="modal-input"
-              type="text"
-              placeholder={t("addFeed.nlUserPlaceholder")}
-              aria-label={t("addFeed.nlUserLabel")}
-              {...NO_AUTOCORRECT}
-              value={nlUser}
-              onChange={(e) => setNlUser(e.target.value)}
-              onKeyDown={nlKeyDown}
-            />
-            <input
-              className="modal-input"
-              type="password"
-              placeholder={t("addFeed.nlPassPlaceholder")}
-              aria-label={t("addFeed.nlPassLabel")}
-              {...NO_AUTOCORRECT}
-              value={nlPass}
-              onChange={(e) => setNlPass(e.target.value)}
-              onKeyDown={nlKeyDown}
-            />
-            <input
-              className="modal-input"
-              type="text"
-              placeholder="INBOX"
-              aria-label={t("addFeed.nlFolderLabel")}
-              {...NO_AUTOCORRECT}
-              value={nlFolder}
-              onChange={(e) => setNlFolder(e.target.value)}
-              onKeyDown={nlKeyDown}
-            />
-            {addNewsletter.isError && (
-              <div className="modal-error">
-                {errorText(addNewsletter.error)}
+
+              <div className="import-section import-section-divider">
+                <h3 className="import-section-title">
+                  {t("addFeed.importFoloTitle")}
+                </h3>
+                <p className="modal-hint">{t("addFeed.foloHint")}</p>
+                <input
+                  className="modal-input"
+                  type="text"
+                  placeholder={t("addFeed.foloUrlPlaceholder")}
+                  aria-label={t("addFeed.foloUrlLabel")}
+                  {...NO_AUTOCORRECT}
+                  value={foloUrl}
+                  onChange={(e) => editFoloUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing)
+                      submit();
+                  }}
+                />
+                {fetchPreview.isError && (
+                  <div className="modal-error">
+                    {errorText(fetchPreview.error)}
+                  </div>
+                )}
+                {foloPreview && (
+                  <div className="folo-preview">
+                    <div className="folo-head">
+                      <span className="folo-title">{foloPreview.title}</span>
+                      {foloPreview.ownerName && (
+                        <span className="folo-sub">
+                          {t("addFeed.foloBy", {
+                            owner: foloPreview.ownerName,
+                          })}
+                        </span>
+                      )}
+                      <span className="folo-sub">
+                        {t("addFeed.foloStats", {
+                          feeds: foloPreview.feedCount,
+                          subscribers: foloPreview.subscriptionCount,
+                        })}
+                      </span>
+                    </div>
+                    {foloPreview.truncated && (
+                      <div className="folo-warning">
+                        {t("addFeed.foloTruncated", {
+                          visible: foloPreview.feeds.length,
+                          total: foloPreview.feedCount,
+                        })}
+                      </div>
+                    )}
+                    <div className="folo-feed-list">
+                      {foloPreview.feeds.map((f, i) => (
+                        <div
+                          // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                          key={`${i}-${f.url}`}
+                          className={`discover-row${f.unsupported ? " folo-unsupported" : ""}`}
+                        >
+                          <div className="discover-text">
+                            <span className="discover-title">{f.title}</span>
+                            <span className="discover-desc discover-url">
+                              {f.url}
+                            </span>
+                          </div>
+                          {f.mapped && (
+                            <span className="folo-badge">
+                              {t("addFeed.foloMappedBadge")}
+                            </span>
+                          )}
+                          {f.unsupported && (
+                            <span className="folo-badge">
+                              {t("addFeed.foloUnsupportedBadge")}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    {foloPreview.unsupported > 0 && (
+                      <div className="folo-warning">
+                        {t("addFeed.foloUnsupported", {
+                          count: foloPreview.unsupported,
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <label className="folo-map-row">
+                  <input
+                    type="checkbox"
+                    checked={foloMapTwitter}
+                    onChange={(e) => setFoloMapTwitter(e.target.checked)}
+                  />
+                  {t("addFeed.foloMapTwitter")}
+                </label>
+                {importFolo.isError && (
+                  <div className="modal-error">
+                    {errorText(importFolo.error)}
+                  </div>
+                )}
               </div>
-            )}
-          </>
+            </div>
+          </div>
+        ) : (
+          <div className="add-source-form-body">
+            <div className="add-source-form-inner">
+              <p className="modal-hint">{t("addFeed.newsletterHint")}</p>
+              <input
+                className="modal-input"
+                type="text"
+                // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+                autoFocus
+                placeholder={t("addFeed.nlTitlePlaceholder")}
+                aria-label={t("addFeed.nlTitleLabel")}
+                {...NO_AUTOCORRECT}
+                value={nlTitle}
+                onChange={(e) => setNlTitle(e.target.value)}
+                onKeyDown={nlKeyDown}
+              />
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  className="modal-input"
+                  type="text"
+                  style={{ flex: 2 }}
+                  placeholder={t("addFeed.nlHostPlaceholder")}
+                  aria-label={t("addFeed.nlHostLabel")}
+                  {...NO_AUTOCORRECT}
+                  value={nlHost}
+                  onChange={(e) => setNlHost(e.target.value)}
+                  onKeyDown={nlKeyDown}
+                />
+                <input
+                  className="modal-input"
+                  type="text"
+                  style={{ flex: 1 }}
+                  placeholder="993"
+                  aria-label={t("addFeed.nlPortLabel")}
+                  {...NO_AUTOCORRECT}
+                  value={nlPort}
+                  onChange={(e) => setNlPort(e.target.value)}
+                  onKeyDown={nlKeyDown}
+                />
+              </div>
+              <input
+                className="modal-input"
+                type="text"
+                placeholder={t("addFeed.nlUserPlaceholder")}
+                aria-label={t("addFeed.nlUserLabel")}
+                {...NO_AUTOCORRECT}
+                value={nlUser}
+                onChange={(e) => setNlUser(e.target.value)}
+                onKeyDown={nlKeyDown}
+              />
+              <input
+                className="modal-input"
+                type="password"
+                placeholder={t("addFeed.nlPassPlaceholder")}
+                aria-label={t("addFeed.nlPassLabel")}
+                {...NO_AUTOCORRECT}
+                value={nlPass}
+                onChange={(e) => setNlPass(e.target.value)}
+                onKeyDown={nlKeyDown}
+              />
+              <input
+                className="modal-input"
+                type="text"
+                placeholder="INBOX"
+                aria-label={t("addFeed.nlFolderLabel")}
+                {...NO_AUTOCORRECT}
+                value={nlFolder}
+                onChange={(e) => setNlFolder(e.target.value)}
+                onKeyDown={nlKeyDown}
+              />
+              {addNewsletter.isError && (
+                <div className="modal-error">
+                  {errorText(addNewsletter.error)}
+                </div>
+              )}
+            </div>
+          </div>
         )}
 
-        <div className="modal-actions">
-          <button type="button" className="s-btn" onClick={onClose}>
-            {t("common.cancel")}
-          </button>
-          {tab === "feed" ? (
-            <button
-              type="button"
-              className="s-btn primary"
-              onClick={submit}
-              disabled={!url.trim() || add.isPending}
-            >
-              <Icon name="plus" size={12} />
-              {add.isPending ? t("addFeed.adding") : t("addFeed.subscribe")}
-            </button>
-          ) : tab === "folo" ? (
-            <button
-              type="button"
-              className="s-btn primary"
-              onClick={submit}
-              disabled={
-                foloPreview
-                  ? foloPreview.importable === 0 ||
-                    importFolo.isPending ||
-                    fetchPreview.isPending
-                  : !foloUrl.trim() || fetchPreview.isPending
+        <div className="explore-footer">
+          {showFolderSelect ? (
+            <select
+              className="s-select"
+              aria-label={t("addFeed.folderLabel")}
+              value={folderId ?? ""}
+              onChange={(e) =>
+                setFolderId(e.target.value ? Number(e.target.value) : null)
               }
             >
-              <Icon name="plus" size={12} />
-              {foloPreview
-                ? importFolo.isPending
-                  ? t("addFeed.foloImporting")
-                  : t("addFeed.foloImport", { count: foloPreview.importable })
-                : fetchPreview.isPending
-                  ? t("addFeed.foloFetching")
-                  : t("addFeed.foloFetch")}
-            </button>
+              <option value="">{t("addFeed.noFolder")}</option>
+              {(folders.data ?? []).map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.name}
+                </option>
+              ))}
+            </select>
           ) : (
-            <button
-              type="button"
-              className="s-btn primary"
-              onClick={submit}
-              disabled={!newsletterReady || addNewsletter.isPending}
-            >
-              <Icon name="plus" size={12} />
-              {addNewsletter.isPending
-                ? t("addFeed.connecting")
-                : t("addFeed.connect")}
-            </button>
+            <span />
           )}
+
+          <div className="add-source-footer-actions">
+            {tab === "explore" || tab === "rsshub" ? (
+              <button type="button" className="s-btn" onClick={onClose}>
+                {t("common.done")}
+              </button>
+            ) : (
+              <>
+                <button type="button" className="s-btn" onClick={onClose}>
+                  {t("common.cancel")}
+                </button>
+                {tab === "feed" ? (
+                  <button
+                    type="button"
+                    className="s-btn primary"
+                    onClick={submit}
+                    disabled={!url.trim() || add.isPending}
+                  >
+                    <Icon name="plus" size={12} />
+                    {add.isPending
+                      ? t("addFeed.adding")
+                      : t("addFeed.subscribe")}
+                  </button>
+                ) : tab === "import" ? (
+                  <button
+                    type="button"
+                    className="s-btn primary"
+                    onClick={submit}
+                    disabled={
+                      foloPreview
+                        ? foloPreview.importable === 0 ||
+                          importFolo.isPending ||
+                          fetchPreview.isPending
+                        : !foloUrl.trim() || fetchPreview.isPending
+                    }
+                  >
+                    <Icon name="plus" size={12} />
+                    {foloPreview
+                      ? importFolo.isPending
+                        ? t("addFeed.foloImporting")
+                        : t("addFeed.foloImport", {
+                            count: foloPreview.importable,
+                          })
+                      : fetchPreview.isPending
+                        ? t("addFeed.foloFetching")
+                        : t("addFeed.foloFetch")}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="s-btn primary"
+                    onClick={submit}
+                    disabled={!newsletterReady || addNewsletter.isPending}
+                  >
+                    <Icon name="plus" size={12} />
+                    {addNewsletter.isPending
+                      ? t("addFeed.connecting")
+                      : t("addFeed.connect")}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         </div>
       </div>
     </div>

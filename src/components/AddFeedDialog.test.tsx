@@ -1,0 +1,470 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
+import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
+import type {
+  DiscoveryResult,
+  Feed,
+  Folder,
+  RsshubCatalog,
+  RsshubRouteRow,
+} from "../types";
+import AddFeedDialog, { type AddSourceTab } from "./AddFeedDialog";
+import CommandPalette from "./CommandPalette";
+import Sidebar from "./Sidebar";
+
+vi.hoisted(() => {
+  if (
+    typeof globalThis.localStorage === "undefined" ||
+    typeof globalThis.localStorage?.getItem !== "function"
+  ) {
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => void store.set(k, String(v)),
+        removeItem: (k: string) => void store.delete(k),
+        clear: () => store.clear(),
+      },
+    });
+  }
+});
+
+const SAMPLE_DIRECTORY: DiscoveryResult[] = [
+  {
+    title: "Daring Fireball",
+    feedUrl: "https://daringfireball.net/feeds/main",
+    siteUrl: "https://daringfireball.net",
+    description: "Apple and technology commentary.",
+    category: "Tech",
+    fromDirectory: true,
+  },
+];
+
+const SAMPLE_FOLDERS: Folder[] = [{ id: 7, name: "Tech", position: 0 }];
+
+const SAMPLE_CATALOG: RsshubCatalog = {
+  generatedAt: "2026-01-01T00:00:00Z",
+  namespaces: {
+    github: {
+      name: "GitHub",
+      url: "https://github.com",
+      categories: ["programming"],
+      heat: 900,
+      routes: {
+        "/github/trending/:since/:language?": {
+          path: "trending/:since/:language?",
+          name: "GitHub Trending",
+          example: "/github/trending/daily/typescript",
+          parameters: { since: "daily", language: "language" },
+          features: {
+            requireConfig: false,
+            requirePuppeteer: false,
+            antiCrawler: false,
+            supportBT: false,
+            supportPodcast: false,
+            supportScihub: false,
+          },
+        },
+        "/github/browser-only": {
+          path: "browser-only",
+          name: "Browser Route",
+          example: "/github/browser-only",
+          features: {
+            requireConfig: false,
+            requirePuppeteer: true,
+            antiCrawler: false,
+            supportBT: false,
+            supportPodcast: false,
+            supportScihub: false,
+          },
+        },
+      },
+    },
+  },
+};
+
+const INSTALLED_ROWS: RsshubRouteRow[] = [
+  {
+    routePath: "/github/trending/:since/:language?",
+    enabled: true,
+    envJson: "{}",
+    installedAt: "2026-12-10T00:00:00Z",
+  },
+];
+
+const h = vi.hoisted(() => ({
+  feeds: [] as Feed[],
+  listFeeds: vi.fn(async () => h.feeds),
+  listFolders: vi.fn(async () => SAMPLE_FOLDERS),
+  smartCounts: vi.fn(async () => ({
+    all: 0,
+    unread: 0,
+    starred: 0,
+    readLater: 0,
+    aiDedup: 0,
+  })),
+  listTags: vi.fn(async () => []),
+  listTopics: vi.fn(async () => []),
+  searchFeedDirectory: vi.fn(async () => SAMPLE_DIRECTORY),
+  addFeed: vi.fn(async (url: string, folderId?: number | null) => {
+    const feed: Feed = {
+      id: h.feeds.length + 1,
+      title: url.includes("daringfireball")
+        ? "Daring Fireball"
+        : "GitHub Trending",
+      feedUrl: url,
+      siteUrl: null,
+      description: null,
+      faviconUrl: null,
+      folderId: folderId ?? null,
+      unreadCount: 0,
+      fetchError: null,
+      lastFetchedAt: null,
+      refreshIntervalMin: null,
+      sourceType: "rss",
+      openMode: null,
+      autoTranslate: false,
+    };
+    h.feeds = [...h.feeds, feed];
+    return feed;
+  }),
+  importOpml: vi.fn(async () => 4),
+  rsshubMarketplaceCatalog: vi.fn(async () => SAMPLE_CATALOG),
+  rsshubRoutesInstalled: vi.fn(async () => INSTALLED_ROWS),
+  rsshubRouteInstall: vi.fn(async () => {}),
+  rsshubRouteSetEnv: vi.fn(async () => {}),
+  engineStatus: vi.fn(async () => ({
+    installed: true,
+    info: { flavor: "standard" },
+  })),
+  embeddingGetStatus: vi.fn(async () => null),
+  searchArticlesHybrid: vi.fn(async () => []),
+}));
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    listFeeds: h.listFeeds,
+    listFolders: h.listFolders,
+    smartCounts: h.smartCounts,
+    listTags: h.listTags,
+    listTopics: h.listTopics,
+    searchFeedDirectory: h.searchFeedDirectory,
+    addFeed: h.addFeed,
+    importOpml: h.importOpml,
+    rsshubMarketplaceCatalog: h.rsshubMarketplaceCatalog,
+    rsshubRoutesInstalled: h.rsshubRoutesInstalled,
+    rsshubRouteInstall: h.rsshubRouteInstall,
+    rsshubRouteSetEnv: h.rsshubRouteSetEnv,
+    engineStatus: h.engineStatus,
+    embeddingGetStatus: h.embeddingGetStatus,
+    searchArticlesHybrid: h.searchArticlesHybrid,
+  };
+});
+
+let realGetBoundingClientRect: PropertyDescriptor | undefined;
+let realOffsetHeight: PropertyDescriptor | undefined;
+
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  h.feeds = [];
+  vi.clearAllMocks();
+  realGetBoundingClientRect = Object.getOwnPropertyDescriptor(
+    window.HTMLElement.prototype,
+    "getBoundingClientRect",
+  );
+  realOffsetHeight = Object.getOwnPropertyDescriptor(
+    window.HTMLElement.prototype,
+    "offsetHeight",
+  );
+  Object.defineProperty(window.HTMLElement.prototype, "offsetHeight", {
+    configurable: true,
+    get: () => 58,
+  });
+  Object.defineProperty(window.HTMLElement.prototype, "getBoundingClientRect", {
+    configurable: true,
+    value: () => ({
+      width: 600,
+      height: 500,
+      top: 0,
+      left: 0,
+      bottom: 500,
+      right: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => {},
+    }),
+  });
+});
+
+afterEach(async () => {
+  if (realGetBoundingClientRect) {
+    Object.defineProperty(
+      window.HTMLElement.prototype,
+      "getBoundingClientRect",
+      realGetBoundingClientRect,
+    );
+  }
+  if (realOffsetHeight) {
+    Object.defineProperty(
+      window.HTMLElement.prototype,
+      "offsetHeight",
+      realOffsetHeight,
+    );
+  }
+  cleanup();
+  await flushVirtualizerTimers();
+});
+
+const renderAddSource = (opts?: {
+  initialTab?: AddSourceTab;
+  initialUrl?: string;
+  onClose?: () => void;
+  onToast?: (m: string) => void;
+  onOpenEngineSettings?: () => void;
+}) => {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const onClose = opts?.onClose ?? vi.fn();
+  const onToast = opts?.onToast ?? vi.fn();
+  const onOpenEngineSettings = opts?.onOpenEngineSettings ?? vi.fn();
+  const res = render(
+    <QueryClientProvider client={qc}>
+      <AddFeedDialog
+        onClose={onClose}
+        onToast={onToast}
+        initialTab={opts?.initialTab}
+        initialUrl={opts?.initialUrl}
+        onOpenEngineSettings={onOpenEngineSettings}
+      />
+    </QueryClientProvider>,
+  );
+  return { ...res, onClose, onToast, onOpenEngineSettings };
+};
+
+describe("Unified AddFeedDialog (Add Source modal)", () => {
+  it("renders five source tabs and honors initialTab and initialUrl deep links", () => {
+    const { getAllByRole, rerender } = renderAddSource({
+      initialTab: "explore",
+    });
+
+    const tabs = getAllByRole("tab").slice(0, 5);
+    expect(tabs.map((t) => t.textContent)).toEqual([
+      "Feed / URL",
+      "Explore",
+      "RSSHub",
+      "Newsletter",
+      "Import",
+    ]);
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    rerender(
+      <QueryClientProvider client={qc}>
+        <AddFeedDialog
+          onClose={() => {}}
+          onToast={() => {}}
+          initialTab="rsshub"
+          initialUrl="https://example.com/rss.xml"
+        />
+      </QueryClientProvider>,
+    );
+
+    const updatedTabs = getAllByRole("tab").slice(0, 5);
+    expect(updatedTabs[0].getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("subscribes to a curated feed in Explore tab without closing the modal and marks it Subscribed", async () => {
+    const { getByRole, onClose, onToast } = renderAddSource({
+      initialTab: "explore",
+    });
+
+    const addBtn = await waitFor(() =>
+      getByRole("button", { name: /Add — Daring Fireball/ }),
+    );
+    fireEvent.click(addBtn);
+
+    await waitFor(() => {
+      expect(h.addFeed).toHaveBeenCalledWith(
+        "https://daringfireball.net/feeds/main",
+        null,
+      );
+      expect(onToast).toHaveBeenCalledWith("Subscribed to Daring Fireball");
+      expect(addBtn.textContent).toContain("Subscribed");
+      expect((addBtn as HTMLButtonElement).disabled).toBe(true);
+    });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("installs & subscribes to an RSSHub route, routes engine CTA to Settings Parsers, and scopes Escape to inner modals", async () => {
+    const {
+      container,
+      getByRole,
+      getByTitle,
+      onClose,
+      onToast,
+      onOpenEngineSettings,
+    } = renderAddSource({ initialTab: "rsshub" });
+
+    await waitFor(() => {
+      expect(container.querySelectorAll(".rsshub-row").length).toBe(2);
+    });
+
+    // Click first route (GitHub Trending) and install & subscribe
+    const rows = container.querySelectorAll(".rsshub-row");
+    fireEvent.click(rows[0]);
+    const subBtn = getByRole("button", { name: /Install & subscribe/ });
+    fireEvent.click(subBtn);
+
+    await waitFor(() => {
+      expect(h.rsshubRouteInstall).toHaveBeenCalledWith(
+        "/github/trending/:since/:language?",
+      );
+      expect(h.addFeed).toHaveBeenCalledWith(
+        "rsshub:///github/trending/daily/typescript",
+        null,
+      );
+      expect(onToast).toHaveBeenCalledWith("Subscribed to GitHub Trending");
+    });
+
+    // Click requirePuppeteer route and trigger browser engine CTA
+    fireEvent.click(rows[1]);
+    const engineBtn = getByRole("button", {
+      name: /Install the browser engine/,
+    });
+    fireEvent.click(engineBtn);
+    expect(onOpenEngineSettings).toHaveBeenCalledTimes(1);
+
+    // Switch to Installed sub-view, open EnvEditorModal, and verify Escape closes only inner modal
+    const installedTab = getByRole("tab", { name: /Installed/ });
+    fireEvent.click(installedTab);
+
+    const editEnvBtn = await waitFor(() =>
+      getByTitle("Edit environment variables"),
+    );
+    fireEvent.click(editEnvBtn);
+
+    await waitFor(() => {
+      expect(container.querySelector("#rsshub-env-title")).toBeTruthy();
+    });
+
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    await waitFor(() => {
+      expect(container.querySelector("#rsshub-env-title")).toBeNull();
+    });
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Pressing Escape again now closes the outer Add Source modal
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("imports an OPML file from the Import tab, refreshes feeds, and shows toast", async () => {
+    const { container, onToast, onClose } = renderAddSource({
+      initialTab: "import",
+    });
+
+    const input = container.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    expect(input).toBeTruthy();
+
+    const file = new File(
+      ['<opml version="2.0"><body/></opml>'],
+      "subscriptions.opml",
+      { type: "text/xml" },
+    );
+    // jsdom File may not implement .text() in all environments; ensure it exists
+    if (typeof file.text !== "function") {
+      Object.defineProperty(file, "text", {
+        value: async () => '<opml version="2.0"><body/></opml>',
+      });
+    }
+
+    fireEvent.change(input, { target: { files: [file] } });
+
+    await waitFor(() => {
+      expect(h.importOpml).toHaveBeenCalledWith(
+        '<opml version="2.0"><body/></opml>',
+      );
+      expect(onToast).toHaveBeenCalledWith("Imported 4 feeds from OPML");
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe("Sidebar footer cleanup", () => {
+  it("renders only Refresh and Settings in .sb-footer and keeps the Feeds header Add button", () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onAddFeed = vi.fn();
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <Sidebar
+          onAddFeed={onAddFeed}
+          onOpenSettings={() => {}}
+          onSearchClick={() => {}}
+          onEditFeed={() => {}}
+          onRefresh={() => {}}
+          refreshing={false}
+          onToast={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    const footer = container.querySelector(".sb-footer");
+    expect(footer).toBeTruthy();
+    const footerButtons = Array.from(footer?.querySelectorAll("button") ?? []);
+    expect(footerButtons.map((b) => b.getAttribute("aria-label"))).toEqual([
+      i18n.t("sidebar.refreshAll"),
+      i18n.t("sidebar.settings"),
+    ]);
+
+    const addButtons = container.querySelectorAll(
+      'button[aria-label="Add feed"]',
+    );
+    expect(addButtons.length).toBe(1);
+    fireEvent.click(addButtons[0]);
+    expect(onAddFeed).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("CommandPalette discovery actions", () => {
+  it("lists Add Feed, Explore Feeds, RSSHub Marketplace, and OPML actions", () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onAction = vi.fn();
+    const { getByText } = render(
+      <QueryClientProvider client={qc}>
+        <CommandPalette
+          open
+          onClose={() => {}}
+          onAction={onAction}
+          onNavigateFeed={() => {}}
+          onNavigateArticle={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(getByText("Add feed…"));
+    fireEvent.click(getByText("Explore feeds…"));
+    fireEvent.click(getByText("RSSHub marketplace…"));
+    fireEvent.click(getByText("OPML import / export"));
+
+    expect(onAction.mock.calls.map((c) => c[0])).toEqual([
+      "add-feed",
+      "explore-feeds",
+      "rsshub-marketplace",
+      "opml",
+    ]);
+  });
+});
