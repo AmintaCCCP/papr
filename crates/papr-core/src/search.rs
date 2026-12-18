@@ -60,18 +60,26 @@ pub struct RelatedArticle {
     pub similarity_pct: u8,
 }
 
+/// Whether `c` is a CJK / Japanese kana / Hangul character.
+pub(crate) fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4DBF      // CJK Extension A
+        | 0x4E00..=0x9FFF    // CJK Unified Ideographs
+        | 0xF900..=0xFAFF    // CJK Compatibility Ideographs
+        | 0x3040..=0x30FF    // Hiragana + Katakana
+        | 0xAC00..=0xD7AF    // Hangul syllables
+    )
+}
+
 /// Any CJK / Japanese kana / Hangul character means the porter tokenizer will
 /// treat a whole sentence as one useless token, so route to trigram FTS.
 pub fn contains_cjk(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(c as u32,
-            0x3400..=0x4DBF      // CJK Extension A
-            | 0x4E00..=0x9FFF    // CJK Unified Ideographs
-            | 0xF900..=0xFAFF    // CJK Compatibility Ideographs
-            | 0x3040..=0x30FF    // Hiragana + Katakana
-            | 0xAC00..=0xD7AF    // Hangul syllables
-        )
-    })
+    s.chars().any(is_cjk_char)
+}
+
+fn is_porter_indexable(term: &str) -> bool {
+    !contains_cjk(term) && term.chars().any(|c| c.is_alphabetic() || c.is_ascii_digit())
 }
 
 fn fts_phrase(input: &str) -> String {
@@ -79,16 +87,11 @@ fn fts_phrase(input: &str) -> String {
 }
 
 /// Trigram MATCH takes literal phrases, not Porter prefix terms.
-fn trigram_query(input: &str) -> String {
-    let terms: Vec<String> = input
-        .split_whitespace()
-        .filter(|t| !t.is_empty())
-        .map(fts_phrase)
-        .collect();
+fn trigram_query_terms(terms: &[&str]) -> String {
     if terms.is_empty() {
         "\"\"".into()
     } else {
-        terms.join(" ")
+        terms.iter().map(|t| fts_phrase(t)).collect::<Vec<_>>().join(" ")
     }
 }
 
@@ -98,12 +101,18 @@ fn escape_like(s: &str) -> String {
         .replace('_', "\\_")
 }
 
-/// Bounded substring scan requiring every term. Used when FTS tokenizers cannot
-/// serve the query (1–2 character terms, or a mixed CJK query where a short
-/// term would make the whole trigram `MATCH` empty). It reads the Porter index,
-/// which holds the effective body (extracted full text where present), and is
-/// available on every schema version.
-fn like_terms_ranked(conn: &Connection, terms: &[&str], limit: i64) -> AppResult<Vec<i64>> {
+struct LexicalQueryPlan {
+    sql: String,
+    params: Vec<rusqlite::types::Value>,
+}
+
+/// Bounded substring scan requiring every term. Used strictly when FTS
+/// tokenizers cannot serve any term in the query (pure 1–2 character CJK
+/// queries, or CJK-only queries on a pre-v28 database lacking
+/// `articles_fts_trigram`). It reads the Porter index, which holds the
+/// effective body (extracted full text where present), and is available on
+/// every schema version.
+fn build_like_terms_plan(terms: &[&str], limit: i64) -> LexicalQueryPlan {
     let mut sql = String::from(
         "SELECT fts.rowid
          FROM articles_fts fts
@@ -123,85 +132,168 @@ fn like_terms_ranked(conn: &Connection, terms: &[&str], limit: i64) -> AppResult
         " ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC LIMIT ?{}",
         terms.len() + 1
     ));
-    let mut values: Vec<rusqlite::types::Value> = terms
+    let mut params: Vec<rusqlite::types::Value> = terms
         .iter()
         .map(|term| rusqlite::types::Value::Text(format!("%{}%", escape_like(term))))
         .collect();
-    values.push(rusqlite::types::Value::Integer(limit));
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(rusqlite::params_from_iter(values), |r| r.get(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    params.push(rusqlite::types::Value::Integer(limit));
+    LexicalQueryPlan { sql, params }
+}
+
+/// FTS5 inverted-index lookup with optional `LIKE` post-filters applied only to
+/// the matched candidate `rowid`s (used for mixed queries combining FTS5-indexable
+/// terms with short CJK terms).
+fn build_fts_with_like_plan(
+    fts_table: &str,
+    match_expr: String,
+    like_terms: &[&str],
+    limit: i64,
+) -> LexicalQueryPlan {
+    let mut sql = format!(
+        "SELECT fts.rowid
+         FROM {fts_table} fts
+         WHERE {fts_table} MATCH ?1"
+    );
+    let mut params = vec![rusqlite::types::Value::Text(match_expr)];
+    for (index, term) in like_terms.iter().enumerate() {
+        let p = index + 2;
+        sql.push_str(&format!(
+            " AND (fts.title LIKE ?{p} ESCAPE '\\' OR fts.body LIKE ?{p} ESCAPE '\\')"
+        ));
+        params.push(rusqlite::types::Value::Text(format!(
+            "%{}%",
+            escape_like(term)
+        )));
+    }
+    let limit_p = like_terms.len() + 2;
+    sql.push_str(&format!(" ORDER BY fts.rank LIMIT ?{limit_p}"));
+    params.push(rusqlite::types::Value::Integer(limit));
+    LexicalQueryPlan { sql, params }
+}
+
+fn build_lexical_query_plan(
+    conn: &Connection,
+    query: &str,
+    limit: i64,
+) -> Option<LexicalQueryPlan> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit <= 0 {
+        return None;
+    }
+    // Split like `porter_query_terms` does (on non-alphanumerics, not just
+    // spaces), so "AI, Go" classifies "AI"/"Go" cleanly.
+    let terms: Vec<&str> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return None;
+    }
+
+    let mut non_cjk_terms: Vec<&str> = Vec::new();
+    let mut long_cjk_terms: Vec<&str> = Vec::new();
+    let mut short_or_other_terms: Vec<&str> = Vec::new();
+
+    for &term in &terms {
+        if contains_cjk(term) {
+            if term.chars().count() >= 3 {
+                long_cjk_terms.push(term);
+            } else {
+                short_or_other_terms.push(term);
+            }
+        } else if is_porter_indexable(term) {
+            non_cjk_terms.push(term);
+        } else {
+            short_or_other_terms.push(term);
+        }
+    }
+
+    // Pure non-CJK queries always route through Porter `articles_fts` regardless
+    // of term length (`porter unicode61` natively indexes 1- and 2-char tokens).
+    if long_cjk_terms.is_empty() && short_or_other_terms.is_empty() {
+        return Some(build_fts_with_like_plan(
+            "articles_fts",
+            porter_query_terms(&non_cjk_terms),
+            &[],
+            limit,
+        ));
+    }
+
+    // A read-only handle may point at a pre-v28 database (the CLI opens the
+    // reader without migrating). Without the trigram table, CJK-only queries
+    // fall back to the Porter index's substring scan rather than erroring.
+    let has_trigram = db::has_trigram_fts(conn);
+
+    // Queries with >=3-char CJK terms, no short CJK terms, and all non-CJK terms
+    // >=3 chars run directly on `articles_fts_trigram`.
+    if has_trigram
+        && !long_cjk_terms.is_empty()
+        && short_or_other_terms.is_empty()
+        && non_cjk_terms.iter().all(|t| t.chars().count() >= 3)
+    {
+        return Some(build_fts_with_like_plan(
+            "articles_fts_trigram",
+            trigram_query_terms(&terms),
+            &[],
+            limit,
+        ));
+    }
+
+    // Mixed queries that include indexable non-CJK terms: narrow candidates via
+    // `articles_fts` first, then filter only those candidate rowids with `LIKE`
+    // for the remaining CJK terms (also works on pre-v28 databases).
+    if !non_cjk_terms.is_empty() {
+        let mut remaining = Vec::with_capacity(long_cjk_terms.len() + short_or_other_terms.len());
+        remaining.extend_from_slice(&long_cjk_terms);
+        remaining.extend_from_slice(&short_or_other_terms);
+        return Some(build_fts_with_like_plan(
+            "articles_fts",
+            porter_query_terms(&non_cjk_terms),
+            &remaining,
+            limit,
+        ));
+    }
+
+    // Mixed CJK queries combining >=3-char CJK terms with 1–2 char CJK terms:
+    // narrow candidates via `articles_fts_trigram` first, then filter only those
+    // candidate rowids with `LIKE`.
+    if has_trigram && !long_cjk_terms.is_empty() {
+        return Some(build_fts_with_like_plan(
+            "articles_fts_trigram",
+            trigram_query_terms(&long_cjk_terms),
+            &short_or_other_terms,
+            limit,
+        ));
+    }
+
+    // Fallback: no FTS5-indexable terms exist (pure 1–2 char CJK queries or
+    // CJK-only queries on pre-v28 databases lacking `articles_fts_trigram`).
+    Some(build_like_terms_plan(&terms, limit))
 }
 
 /// Lexical search over both indexes, ranked 1-based.
 ///
-/// * Queries with any term shorter than three characters use a bounded `LIKE`
-///   scan (AND across terms): FTS5's trigram tokenizer cannot match a shorter
-///   string, and a mixed query like `芯片 AI` would otherwise match nothing.
+/// * Pure non-CJK queries always use Porter `articles_fts` (stemming + prefix),
+///   including 1–2 character Latin/numeric terms such as `"AI"` or `"Go"`.
 /// * CJK queries made only of ≥3-character terms use `articles_fts_trigram`
-///   (substring semantics).
-/// * Everything else uses the existing Porter `articles_fts` (stemming).
+///   (substring semantics) when available.
+/// * Mixed queries that combine indexable non-CJK or ≥3-character CJK terms
+///   with short CJK terms pre-filter via FTS5 and apply `LIKE` only to matched
+///   candidate `rowid`s.
+/// * Full-corpus `LIKE` fallback is restricted to queries with no FTS5-indexable
+///   terms (pure 1–2 character CJK queries or pre-v28 read-only databases).
 pub fn lexical_search_ranked(
     conn: &Connection,
     query: &str,
     limit: usize,
 ) -> AppResult<Vec<(i64, usize)>> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() || limit == 0 {
+    let Some(plan) = build_lexical_query_plan(conn, query, limit as i64) else {
         return Ok(Vec::new());
-    }
-    let limit = limit as i64;
-    // Split like `porter_query` does (on non-alphanumerics, not just spaces),
-    // so "AI, Go" checks "AI"/"Go" for length instead of a bogus "AI," term.
-    let terms: Vec<&str> = trimmed
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .collect();
-    let has_short_term = terms.iter().any(|t| t.chars().count() < 3);
-    // A read-only handle may point at a pre-v28 database (the CLI opens the
-    // reader without migrating). Without the trigram table, CJK falls back to
-    // the Porter index's substring scan rather than erroring.
-    let has_trigram = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'articles_fts_trigram')",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(|n| n != 0)
-        .unwrap_or(false);
-    let ids: Vec<i64> = if terms.is_empty() {
-        Vec::new()
-    } else if has_short_term {
-        like_terms_ranked(conn, &terms, limit)?
-    } else if contains_cjk(trimmed) && has_trigram {
-        let mut stmt = conn.prepare(
-            "SELECT fts.rowid
-             FROM articles_fts_trigram fts
-             WHERE articles_fts_trigram MATCH ?1
-             ORDER BY fts.rank
-             LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![trigram_query(trimmed), limit], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
-    } else if contains_cjk(trimmed) {
-        like_terms_ranked(conn, &terms, limit)?
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT fts.rowid
-             FROM articles_fts fts
-             WHERE articles_fts MATCH ?1
-             ORDER BY fts.rank
-             LIMIT ?2",
-        )?;
-        let rows = stmt
-            .query_map(params![porter_query(trimmed), limit], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        rows
     };
+    let mut stmt = conn.prepare(&plan.sql)?;
+    let ids = stmt
+        .query_map(rusqlite::params_from_iter(plan.params), |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(ids
         .into_iter()
         .enumerate()
@@ -211,16 +303,15 @@ pub fn lexical_search_ranked(
 
 /// The same AND-join prefix query `db::list_articles` uses, kept local so this
 /// module has no private-helper dependency.
-fn porter_query(input: &str) -> String {
-    let terms: Vec<String> = input
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("\"{t}\"*"))
-        .collect();
+fn porter_query_terms(terms: &[&str]) -> String {
     if terms.is_empty() {
         "\"\"".into()
     } else {
-        terms.join(" ")
+        terms
+            .iter()
+            .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -837,5 +928,140 @@ mod tests {
         db::set_extracted_html(&conn, stale, "<p>a rewritten body</p>", None).unwrap();
         assert_eq!(ranks(2), vec![near, far]);
         assert_eq!(related(near), vec![far]);
+    }
+
+    fn explain_lexical_plan(conn: &Connection, query: &str, limit: i64) -> Vec<String> {
+        let plan = build_lexical_query_plan(conn, query, limit).expect("expected query plan");
+        let explain_sql = format!("EXPLAIN QUERY PLAN {}", plan.sql);
+        let mut stmt = conn.prepare(&explain_sql).unwrap();
+        stmt.query_map(rusqlite::params_from_iter(plan.params), |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    fn assert_uses_fts_match_index(plan_lines: &[String], query: &str) {
+        assert!(
+            plan_lines
+                .iter()
+                .any(|line| line.contains("VIRTUAL TABLE INDEX ") && line.contains(":M")),
+            "expected FTS5 MATCH index for `{query}`, got plan: {plan_lines:?}"
+        );
+        assert!(
+            !plan_lines.iter().any(|line| line.contains("SCAN articles")),
+            "unexpected full scan of articles for `{query}`, got plan: {plan_lines:?}"
+        );
+        assert!(
+            !plan_lines
+                .iter()
+                .any(|line| line.ends_with("SCAN fts VIRTUAL TABLE INDEX 0:")),
+            "unexpected full FTS scan for `{query}`, got plan: {plan_lines:?}"
+        );
+    }
+
+    #[test]
+    fn short_non_cjk_queries_route_through_porter_fts() {
+        let tmp = TempDb::new("short-non-cjk");
+        let conn = tmp.open();
+        let feed = seed(&conn, "tech");
+        let ai_id = add_article(&conn, feed, "AI agents", "Building autonomous AI agents");
+        let go_id = add_article(&conn, feed, "Go concurrency", "Writing Go services");
+        let rust_id = add_article(&conn, feed, "How to Rust", "Learning how to write Rust");
+        let _noise = add_article(&conn, feed, "Brain research", "Cargo morning everyone");
+
+        for (query, expected_id) in [
+            ("AI", ai_id),
+            ("Go", go_id),
+            ("AI agents", ai_id),
+            ("how to rust", rust_id),
+        ] {
+            let plan = explain_lexical_plan(&conn, query, 20);
+            assert_uses_fts_match_index(&plan, query);
+            let hits = lexical_search_ranked(&conn, query, 10).unwrap();
+            assert_eq!(
+                hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                vec![expected_id],
+                "unexpected hits for `{query}`"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_cjk_and_indexable_terms_prefilter_with_fts5() {
+        let tmp = TempDb::new("mixed-fts5");
+        let conn = tmp.open();
+        let feed = seed(&conn, "tech");
+        let chip_ai = add_article(&conn, feed, "芯片 AI 的未来", "on-device AI");
+        let edge_chip = add_article(&conn, feed, "端侧推理的工程实践", "移动端芯片加速部署");
+        let edge_ai = add_article(&conn, feed, "端侧推理与 AI", "mobile inference");
+        let _only_ai = add_article(&conn, feed, "Cloud AI", "server inference");
+
+        for (query, expected_id) in [
+            ("芯片 AI", chip_ai),
+            ("端侧推理 芯片", edge_chip),
+            ("端侧推理 AI", edge_ai),
+        ] {
+            let plan = explain_lexical_plan(&conn, query, 20);
+            assert_uses_fts_match_index(&plan, query);
+            let hits = lexical_search_ranked(&conn, query, 10).unwrap();
+            assert_eq!(
+                hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                vec![expected_id],
+                "unexpected hits for `{query}`"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_v28_without_trigram_still_works_for_short_mixed_and_cjk() {
+        let tmp = TempDb::new("pre-v28");
+        let conn = tmp.open();
+        let feed = seed(&conn, "tech");
+        let edge_id = add_article(&conn, feed, "端侧推理的工程实践", "本文讨论手机端部署");
+        let chip_ai = add_article(&conn, feed, "芯片 AI 的未来", "on-device AI");
+        let ai_id = add_article(&conn, feed, "AI agents", "autonomous agents");
+
+        // Simulate a pre-v28 read-only database without `articles_fts_trigram`.
+        conn.execute("DROP TABLE articles_fts_trigram", []).unwrap();
+
+        // Non-CJK and mixed CJK+non-CJK still pre-filter through `articles_fts`.
+        assert_uses_fts_match_index(&explain_lexical_plan(&conn, "AI agents", 10), "AI agents");
+        assert_uses_fts_match_index(&explain_lexical_plan(&conn, "芯片 AI", 10), "芯片 AI");
+        assert_eq!(
+            lexical_search_ranked(&conn, "AI agents", 10)
+                .unwrap()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![ai_id]
+        );
+        assert_eq!(
+            lexical_search_ranked(&conn, "芯片 AI", 10)
+                .unwrap()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![chip_ai]
+        );
+
+        // Pure CJK falls back cleanly to LIKE without erroring.
+        assert_eq!(
+            lexical_search_ranked(&conn, "端侧推理", 10)
+                .unwrap()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![edge_id]
+        );
+        assert_eq!(
+            lexical_search_ranked(&conn, "芯片", 10)
+                .unwrap()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![chip_ai]
+        );
     }
 }
