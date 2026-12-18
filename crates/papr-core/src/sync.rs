@@ -271,9 +271,9 @@ async fn persist_session(
     let url = url.trim().to_string();
     let user = user.to_string();
     let auth = auth.to_string();
-    db.write(move |conn| -> AppResult<()> {
+    db.write_mut(move |conn| -> AppResult<()> {
         // Keep the credential fields atomic for readers on the read pool.
-        let tx = conn.unchecked_transaction()?;
+        let tx = conn.transaction()?;
         db::set_setting(&tx, "freshrss_url", &url)?;
         db::set_setting(&tx, "freshrss_user", &user)?;
         db::set_setting(&tx, "freshrss_auth", &auth)?;
@@ -302,8 +302,8 @@ pub async fn connect(
 
 /// Forget the stored GReader credentials.
 pub async fn disconnect(db: &Db) -> AppResult<()> {
-    db.write(|conn| -> AppResult<()> {
-        let tx = conn.unchecked_transaction()?;
+    db.write_mut(|conn| -> AppResult<()> {
+        let tx = conn.transaction()?;
         for key in [
             "freshrss_url",
             "freshrss_user",

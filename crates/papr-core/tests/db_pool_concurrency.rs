@@ -221,21 +221,83 @@ async fn raii_guards_return_connections_on_error_panic_and_cancellation() {
     })
     .await;
 
-    // Commit a new setting, then read through every pooled reader. The LIFO
-    // stack hands back the same connection first; a leaked read transaction
-    // kept its old snapshot and would not see the committed value.
+    // Commit a new setting, then check out every pooled reader concurrently
+    // via a barrier so every distinct connection in the LIFO stack is verified
+    // (a sequential loop would only pop/push the top connection repeatedly).
     pool.write(|conn| db::set_setting(conn, "after_reader_tx", "visible"))
         .await
         .unwrap();
+    let tx_barrier = Arc::new(std::sync::Barrier::new(pool.reader_count()));
+    let mut tx_handles = Vec::new();
     for _ in 0..pool.reader_count() {
-        let seen = pool
-            .read(|conn| db::get_setting(conn, "after_reader_tx"))
+        let p = pool.clone();
+        let b = Arc::clone(&tx_barrier);
+        tx_handles.push(tokio::spawn(async move {
+            p.read(move |conn| {
+                b.wait();
+                let seen = db::get_setting(conn, "after_reader_tx").unwrap();
+                assert_eq!(seen.as_deref(), Some("visible"));
+            })
             .await
-            .unwrap();
-        assert_eq!(seen.as_deref(), Some("visible"));
+        }));
+    }
+    for h in tx_handles {
+        h.await.unwrap();
     }
 
-    // 5. Task cancellation (abort) while a blocking read is in flight
+    // 5. `write_mut` with `conn.transaction()`: error rollback, panic rollback,
+    // and successful commit must all return the writer cleanly.
+    let write_mut_err: Result<(), rusqlite::Error> = pool
+        .write_mut(|conn| {
+            let tx = conn.transaction()?;
+            db::set_setting(&tx, "write_mut_err_key", "should_rollback").unwrap();
+            Err(rusqlite::Error::InvalidQuery)
+        })
+        .await;
+    assert!(write_mut_err.is_err());
+    assert_eq!(
+        pool.read(|conn| db::get_setting(conn, "write_mut_err_key"))
+            .await
+            .unwrap(),
+        None
+    );
+
+    let write_mut_panic_pool = pool.clone();
+    let write_mut_panic = tokio::spawn(async move {
+        write_mut_panic_pool
+            .write_mut(|conn| {
+                let tx = conn.transaction().unwrap();
+                db::set_setting(&tx, "write_mut_panic_key", "should_rollback").unwrap();
+                panic!("simulated write_mut panic mid-transaction");
+            })
+            .await
+    })
+    .await;
+    assert!(write_mut_panic.is_err() && write_mut_panic.unwrap_err().is_panic());
+    assert_eq!(
+        pool.read(|conn| db::get_setting(conn, "write_mut_panic_key"))
+            .await
+            .unwrap(),
+        None
+    );
+
+    pool.write_mut(|conn| -> papr_core::error::AppResult<()> {
+        let tx = conn.transaction()?;
+        db::set_setting(&tx, "write_mut_commit_key", "committed")?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        pool.read(|conn| db::get_setting(conn, "write_mut_commit_key"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("committed")
+    );
+
+    // 6. Task cancellation (abort) while a blocking read is in flight
     let entered = Arc::new(Notify::new());
     let done = Arc::new(Notify::new());
     let entered_clone = Arc::clone(&entered);
@@ -285,6 +347,41 @@ async fn raii_guards_return_connections_on_error_panic_and_cancellation() {
         h.await.unwrap();
     }
     assert_eq!(pool.available_readers(), pool.reader_count());
+
+    // 7. Task cancellation (abort) while a blocking write is in flight
+    let w_entered = Arc::new(Notify::new());
+    let w_done = Arc::new(Notify::new());
+    let w_entered_clone = Arc::clone(&w_entered);
+    let w_done_clone = Arc::clone(&w_done);
+    let cancel_write_pool = pool.clone();
+
+    let cancelled_write = tokio::spawn(async move {
+        cancel_write_pool
+            .write(move |_conn| {
+                w_entered_clone.notify_one();
+                std::thread::sleep(Duration::from_millis(60));
+                w_done_clone.notify_one();
+                42i64
+            })
+            .await
+    });
+
+    w_entered.notified().await;
+    cancelled_write.abort();
+    let w_join_res = cancelled_write.await;
+    assert!(w_join_res.is_err() && w_join_res.unwrap_err().is_cancelled());
+
+    w_done.notified().await;
+    pool.write(|conn| db::set_setting(conn, "after_write_cancel", "ok"))
+        .await
+        .unwrap();
+    assert_eq!(
+        pool.read(|conn| db::get_setting(conn, "after_write_cancel"))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("ok")
+    );
 }
 
 #[test]

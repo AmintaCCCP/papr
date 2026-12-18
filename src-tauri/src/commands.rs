@@ -806,6 +806,8 @@ pub async fn engine_install_or_update(
     let (client, proxy) = state
         .db
         .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
             let proxy_setting = db::get_setting(conn, "net_proxy").ok().flatten();
             (
                 fetch::build_download_client(conn),
@@ -2444,6 +2446,11 @@ fn translation_budget_action(
     if bypass || stamp.is_local {
         return TranslationBudgetAction::Continue;
     }
+    let tx = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction().ok())
+        .flatten();
+    let conn = tx.as_deref().unwrap_or(conn);
     let Some((used, limit)) = monthly_cap_exceeded(conn) else {
         return TranslationBudgetAction::Continue;
     };
@@ -2733,14 +2740,21 @@ pub(crate) fn resolve_for_ui(
     task: AiTaskKind,
     bypass: bool,
 ) -> AppResult<ResolvedAiCall> {
-    // Snapshot the amounts for the block banner before the gate. The gate
-    // re-reads them itself when it makes the decision, so a concurrent write
-    // between these two reads can leave the banner showing a stale percentage
-    // (e.g. under 100%) even though the gate blocked. Snapshotting here at
-    // least avoids reporting $0 after a concurrent clear or month rollover.
-    let limit = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
-    let used = db::current_month_cloud_usd(conn).unwrap_or(0.0);
-    match resolve_ai_for_task(conn, task, bypass) {
+    // Snapshot the amounts and routing/budget config together so a concurrent
+    // write (another worker recording usage or `ai_save_routing_config`) cannot
+    // expose a half-written slot or make the block banner disagree with the gate.
+    let (limit, used, resolved) = {
+        let tx = conn
+            .is_autocommit()
+            .then(|| conn.unchecked_transaction())
+            .transpose()?;
+        let rconn = tx.as_deref().unwrap_or(conn);
+        let limit = db::setting_parsed::<f64>(rconn, "ai_budget_monthly_usd", 0.0);
+        let used = db::current_month_cloud_usd(rconn).unwrap_or(0.0);
+        let resolved = resolve_ai_for_task(rconn, task, bypass);
+        (limit, used, resolved)
+    };
+    match resolved {
         Ok(resolved) => {
             let status = &resolved.budget_status;
             // An `ok` from a bypassed or local call must not clear a cloud
@@ -2813,6 +2827,8 @@ pub async fn ai_get_routing_config(state: State<'_, AppState>) -> AppResult<AiRo
     state
         .db
         .read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
             let task_routes: BTreeMap<String, String> = db::get_setting(conn, "ai_task_routes")
                 .ok()
                 .flatten()
@@ -5776,6 +5792,8 @@ pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult
     let (settings, stale) = state
         .db
         .read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
             let settings = EmbeddingSettings::from_conn(conn);
             if settings.engine == "disabled" {
                 return Ok::<_, AppError>((settings, Vec::new()));
@@ -5793,6 +5811,9 @@ pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult
         return state
             .db
             .write(|conn| {
+                if EmbeddingSettings::from_conn(conn).engine != "disabled" {
+                    return Ok((0, 0));
+                }
                 let topics = db::list_topics(conn)?;
                 let with_centroid: Vec<i64> = topics
                     .iter()

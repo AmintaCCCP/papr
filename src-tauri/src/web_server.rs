@@ -309,8 +309,8 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
     // and saved state still matches what is actually running.
     state
         .db
-        .write(move |conn| -> AppResult<()> {
-            let tx = conn.unchecked_transaction()?;
+        .write_mut(move |conn| -> AppResult<()> {
+            let tx = conn.transaction()?;
             db::set_setting(&tx, "web_server_enabled", "1")?;
             db::set_setting(&tx, "web_server_port", &port.to_string())?;
             tx.commit()?;
@@ -1440,22 +1440,13 @@ async fn api_generate_briefing(
     .await
     {
         Ok(o) => {
-            let usage = o.usage.clone();
             let status = usage_status(o.completed, false);
-            state
-                .db
-                .write(move |conn| {
-                    stamp.record(conn, usage, status);
-                })
-                .await;
+            stamp.record_pool(&state.db, o.usage, status).await;
             o
         }
         Err(e) => {
-            state
-                .db
-                .write(move |conn| {
-                    stamp.record(conn, ai::TokenUsage::default(), "error");
-                })
+            stamp
+                .record_pool(&state.db, ai::TokenUsage::default(), "error")
                 .await;
             return Err(e);
         }

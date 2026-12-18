@@ -718,7 +718,9 @@ impl Drop for ReaderGuard {
             // connection keeps seeing the old snapshot (or fails to start a
             // transaction).
             if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
+                if let Err(e) = conn.execute_batch("ROLLBACK") {
+                    log::warn!("DbPool: failed to roll back uncommitted read transaction: {e}");
+                }
             }
             let mut stack = self
                 .inner
@@ -740,7 +742,9 @@ impl Drop for WriterGuard {
     fn drop(&mut self) {
         if let Some(conn) = self.conn.take() {
             if !conn.is_autocommit() {
-                let _ = conn.execute_batch("ROLLBACK");
+                if let Err(e) = conn.execute_batch("ROLLBACK") {
+                    log::warn!("DbPool: failed to roll back uncommitted write transaction: {e}");
+                }
             }
             let mut slot = self
                 .inner

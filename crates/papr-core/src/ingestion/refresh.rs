@@ -607,17 +607,28 @@ async fn poll_x_feeds(
     // subscriptions AND puts existing feeds to sleep (no more x.com traffic)
     // until it is re-enabled. Checked here rather than filtered in the query
     // so the toggle is one settings read, not a join per scope.
-    let enabled = db
-        .read(|conn| parsers::parser_enabled(conn, parsers::X))
-        .await;
-    if !enabled {
+    //
+    // Read enabled, credentials, and state under one snapshot so a concurrent
+    // settings save cannot expose `enabled == true` with cleared credentials.
+    let Some((credentials, state)) = db
+        .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
+            if !parsers::parser_enabled(conn, parsers::X) {
+                return None;
+            }
+            let credentials = parsers::x_credentials(conn);
+            let state = credentials.as_ref().map(|_| x::XState::load(conn));
+            Some((credentials, state))
+        })
+        .await
+    else {
         return 0;
-    }
+    };
 
     // Credentials and the caches are per-login-session, shared across feeds:
     // read them once, save once.
-    let credentials = db.read(parsers::x_credentials).await;
-    let Some((auth_token, ct0)) = credentials else {
+    let (Some((auth_token, ct0)), Some(mut state)) = (credentials, state) else {
         // Enabled parser feeds without cookies can only error — say so per
         // feed so the sidebar tooltip shows the actionable reason.
         let feed_ids: Vec<i64> = feeds.iter().map(|(id, _, _)| *id).collect();
@@ -629,7 +640,6 @@ async fn poll_x_feeds(
         .await;
         return 0;
     };
-    let mut state = db.read(x::XState::load).await;
 
     let mut total_new = 0usize;
     for (index, (feed_id, _, feed_url)) in feeds.iter().enumerate() {
@@ -818,16 +828,22 @@ async fn poll_xiaohongshu_feeds(
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
 ) -> usize {
-    let enabled = db
-        .read(|conn| parsers::parser_enabled(conn, parsers::XIAOHONGSHU))
-        .await;
-    if !enabled {
+    let Some((cookie, mut state)) = db
+        .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
+            if !parsers::parser_enabled(conn, parsers::XIAOHONGSHU) {
+                return None;
+            }
+            Some((
+                parsers::cookie_credentials(conn, parsers::XIAOHONGSHU),
+                xiaohongshu::XhsState::load(conn),
+            ))
+        })
+        .await
+    else {
         return 0;
-    }
-    let cookie = db
-        .read(|conn| parsers::cookie_credentials(conn, parsers::XIAOHONGSHU))
-        .await;
-    let mut state = db.read(xiaohongshu::XhsState::load).await;
+    };
 
     let mut total_new = 0usize;
     for (index, (feed_id, _, feed_url)) in feeds.iter().enumerate() {
@@ -1057,15 +1073,19 @@ async fn poll_kuaishou_feeds(
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
 ) -> usize {
-    let enabled = db
-        .read(|conn| parsers::parser_enabled(conn, parsers::KUAISHOU))
-        .await;
-    if !enabled {
+    let Some(cookie) = db
+        .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
+            if !parsers::parser_enabled(conn, parsers::KUAISHOU) {
+                return None;
+            }
+            Some(parsers::cookie_credentials(conn, parsers::KUAISHOU))
+        })
+        .await
+    else {
         return 0;
-    }
-    let cookie = db
-        .read(|conn| parsers::cookie_credentials(conn, parsers::KUAISHOU))
-        .await;
+    };
 
     let mut total_new = 0usize;
     for (index, (feed_id, _, feed_url)) in feeds.iter().enumerate() {
@@ -1204,9 +1224,12 @@ async fn poll_rsshub(
         return 0;
     }
 
-    // Enabled templates + their merged environment variables, read once.
+    // Enabled templates + their merged environment variables, read once in one
+    // snapshot so a concurrent toggle/env edit cannot mismatch them.
     let (templates, env) = db
         .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
             (
                 db::rsshub_routes_list(conn).unwrap_or_default(),
                 db::rsshub_enabled_env(conn),
