@@ -132,17 +132,12 @@ export default function App() {
   const readerSize = useUi((s) => s.readerSize);
   const readerLeading = useUi((s) => s.readerLeading);
   const readerWidth = useUi((s) => s.readerWidth);
-  const sidebarWidth = useUi((s) => s.sidebarWidth);
-  const listWidth = useUi((s) => s.listWidth);
-  const aiChatWidth = useUi((s) => s.aiChatWidth);
   const aiChatOpen = useUi((s) => s.aiChatOpen);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
   const briefingOpen = useUi((s) => s.briefingOpen);
   const reduceMotion = useUi((s) => s.prefs.reduceMotion);
   const focusMode = useUi((s) => s.focusMode);
 
-  const activeToast = useToasts((s) => s.current);
-  const dismissToast = useToasts((s) => s.dismiss);
   const [refreshing, setRefreshing] = useState(false);
   const [cpOpen, setCpOpen] = useState(false);
   const [settings, setSettings] = useState<{ open: boolean; section?: string }>(
@@ -294,27 +289,32 @@ export default function App() {
   }, [readerFont, readerSize, readerLeading, readerWidth]);
 
   // ── apply the draggable pane widths as the grid CSS variables ──
-  // These drive `.window`'s grid columns; the resize handles write to the
-  // store, the store persists, and this mirrors the value back onto the
-  // document root.
+  // Applied once on mount and kept synced via `useUi.subscribe` outside React
+  // state so pointer drags and programmatic `setPanel` calls never re-render
+  // `App` or its workspace panes.
   useEffect(() => {
     const root = document.documentElement.style;
-    root.setProperty("--col-sidebar", `${sidebarWidth}px`);
-    root.setProperty("--col-list", `${listWidth}px`);
-    root.setProperty("--col-ai-chat", `${aiChatWidth}px`);
-  }, [sidebarWidth, listWidth, aiChatWidth]);
+    const init = useUi.getState();
+    root.setProperty("--col-sidebar", `${init.sidebarWidth}px`);
+    root.setProperty("--col-list", `${init.listWidth}px`);
+    root.setProperty("--col-ai-chat", `${init.aiChatWidth}px`);
+
+    return useUi.subscribe((state, prev) => {
+      if (state.sidebarWidth !== prev.sidebarWidth) {
+        root.setProperty("--col-sidebar", `${state.sidebarWidth}px`);
+      }
+      if (state.listWidth !== prev.listWidth) {
+        root.setProperty("--col-list", `${state.listWidth}px`);
+      }
+      if (state.aiChatWidth !== prev.aiChatWidth) {
+        root.setProperty("--col-ai-chat", `${state.aiChatWidth}px`);
+      }
+    });
+  }, []);
 
   // ── toast ──
-  // The store owns the queue; App owns only the dwell timer and the render.
+  // The store owns the queue; ToastHost owns the dwell timer and live region.
   const showToast = toastApi.show;
-  useEffect(() => {
-    if (!activeToast) return;
-    const timer = window.setTimeout(
-      () => dismissToast(activeToast.id),
-      activeToast.duration,
-    );
-    return () => window.clearTimeout(timer);
-  }, [activeToast, dismissToast]);
 
   // Article-action failures route to an error toast, not a silent default one.
   const actions = useArticleActions(toastApi.error);
@@ -487,8 +487,28 @@ export default function App() {
     }
   }, [actions, showToast, t]);
 
-  const openSettings = (section?: string) =>
-    setSettings({ open: true, section });
+  const openSettings = useCallback(
+    (section?: string) => setSettings({ open: true, section }),
+    [],
+  );
+  const handleAddFeed = useCallback(() => setAddFeed(true), []);
+  const handleExplore = useCallback(() => setExplore(true), []);
+  const handleSearchClick = useCallback(() => setCpOpen(true), []);
+  const handleEditFeed = useCallback((feed: Feed) => setEditFeed(feed), []);
+  const handleCloseAiChat = useCallback(
+    () => setAiChatOpen(false),
+    [setAiChatOpen],
+  );
+  const getSidebarWidth = useCallback(() => useUi.getState().sidebarWidth, []);
+  const commitSidebarWidth = useCallback(
+    (w: number) => useUi.getState().setPanel({ sidebarWidth: w }),
+    [],
+  );
+  const getListWidth = useCallback(() => useUi.getState().listWidth, []);
+  const commitListWidth = useCallback(
+    (w: number) => useUi.getState().setPanel({ listWidth: w }),
+    [],
+  );
 
   // The rescue toast's "track as topic" CTA asks PR-04 for topic swimlanes.
   // Until that ships, fall back to a plain tag so the button is never dead.
@@ -870,11 +890,11 @@ export default function App() {
           className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${briefingOpen ? "briefing-mode" : ""}`}
         >
           <Sidebar
-            onAddFeed={() => setAddFeed(true)}
-            onExplore={() => setExplore(true)}
+            onAddFeed={handleAddFeed}
+            onExplore={handleExplore}
             onOpenSettings={openSettings}
-            onSearchClick={() => setCpOpen(true)}
-            onEditFeed={(feed) => setEditFeed(feed)}
+            onSearchClick={handleSearchClick}
+            onEditFeed={handleEditFeed}
             onRefresh={doRefresh}
             refreshing={refreshing}
             onToast={showToast}
@@ -887,7 +907,7 @@ export default function App() {
               <Reader onToast={showToast} />
             </>
           )}
-          <AIChatPanel open={aiChatOpen} onClose={() => setAiChatOpen(false)} />
+          <AIChatPanel open={aiChatOpen} onClose={handleCloseAiChat} />
           {/* Pane resize handles. Hidden in focus mode (the sidebar + list are
               hidden then, collapsing the grid to a single reader column). They
               sit at the column boundaries via the `left` offset below. */}
@@ -898,13 +918,12 @@ export default function App() {
                 style={{ left: "var(--col-sidebar)" }}
               >
                 <ResizeHandle
-                  width={sidebarWidth}
+                  cssVar="--col-sidebar"
+                  getWidth={getSidebarWidth}
                   side="right"
                   min={PANEL_BOUNDS.sidebar.min}
                   max={PANEL_BOUNDS.sidebar.max}
-                  onResize={(w) =>
-                    useUi.getState().setPanel({ sidebarWidth: w })
-                  }
+                  onCommit={commitSidebarWidth}
                   label={t("app.resizeSidebar")}
                 />
               </div>
@@ -914,13 +933,12 @@ export default function App() {
                   style={{ left: "calc(var(--col-sidebar) + var(--col-list))" }}
                 >
                   <ResizeHandle
-                    width={listWidth}
+                    cssVar="--col-list"
+                    getWidth={getListWidth}
                     side="right"
                     min={PANEL_BOUNDS.list.min}
                     max={PANEL_BOUNDS.list.max}
-                    onResize={(w) =>
-                      useUi.getState().setPanel({ listWidth: w })
-                    }
+                    onCommit={commitListWidth}
                     label={t("app.resizeList")}
                   />
                 </div>
@@ -1009,49 +1027,70 @@ export default function App() {
         />
       )}
 
-      {/* A live region so screen readers announce each toast; the toast
-          itself is position: fixed, so the wrapper adds no layout. */}
-      <div role="status" aria-live="polite">
-        {activeToast && (
-          <div
-            className={`toast${activeToast.tone === "error" ? " toast-error" : ""}`}
-            key={activeToast.id}
-          >
-            {activeToast.tone === "error" && (
-              <span className="toast-ico" aria-hidden="true">
-                <Icon name="alert" size={14} />
-              </span>
-            )}
-            <span className="toast-text">{activeToast.text}</span>
-            {activeToast.kbd && (
-              // biome-ignore lint/a11y/noAriaHiddenOnFocusable: decorative shortcut hint in toast
-              <kbd aria-hidden="true">{activeToast.kbd}</kbd>
-            )}
-            {activeToast.action && (
-              <button
-                type="button"
-                className="toast-action"
-                onClick={() => {
-                  activeToast.action!.run();
-                  dismissToast(activeToast.id);
-                }}
-              >
-                {activeToast.action.label}
-              </button>
-            )}
-            {(activeToast.tone === "error" || activeToast.action) && (
-              <button
-                type="button"
-                className="toast-dismiss"
-                aria-label={t("common.close")}
-                onClick={() => dismissToast(activeToast.id)}
-              >
-                <Icon name="x" size={13} />
-              </button>
-            )}
-          </div>
-        )}
-      </div>
+      <ToastHost />
     </>
+  );
+}
+
+/** Isolated toast host so showing or dismissing a toast never re-renders App
+ *  or any workspace pane. */
+function ToastHost() {
+  const { t } = useTranslation();
+  const activeToast = useToasts((s) => s.current);
+  const dismissToast = useToasts((s) => s.dismiss);
+
+  useEffect(() => {
+    if (!activeToast) return;
+    const timer = window.setTimeout(
+      () => dismissToast(activeToast.id),
+      activeToast.duration,
+    );
+    return () => window.clearTimeout(timer);
+  }, [activeToast, dismissToast]);
+
+  return (
+    /* A live region so screen readers announce each toast; the toast
+       itself is position: fixed, so the wrapper adds no layout. */
+    <div role="status" aria-live="polite">
+      {activeToast && (
+        <div
+          className={`toast${activeToast.tone === "error" ? " toast-error" : ""}`}
+          key={activeToast.id}
+        >
+          {activeToast.tone === "error" && (
+            <span className="toast-ico" aria-hidden="true">
+              <Icon name="alert" size={14} />
+            </span>
+          )}
+          <span className="toast-text">{activeToast.text}</span>
+          {activeToast.kbd && (
+            // biome-ignore lint/a11y/noAriaHiddenOnFocusable: decorative shortcut hint in toast
+            <kbd aria-hidden="true">{activeToast.kbd}</kbd>
+          )}
+          {activeToast.action && (
+            <button
+              type="button"
+              className="toast-action"
+              onClick={() => {
+                activeToast.action!.run();
+                dismissToast(activeToast.id);
+              }}
+            >
+              {activeToast.action.label}
+            </button>
+          )}
+          {(activeToast.tone === "error" || activeToast.action) && (
+            <button
+              type="button"
+              className="toast-dismiss"
+              aria-label={t("common.close")}
+              onClick={() => dismissToast(activeToast.id)}
+            >
+              <Icon name="x" size={13} />
+            </button>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
