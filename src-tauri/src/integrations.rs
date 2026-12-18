@@ -85,21 +85,24 @@ pub(crate) async fn run_integration_with_state(
     open_scheme_locally: bool,
 ) -> AppResult<RunOutcome> {
     // Load the article (plus its feed's URL for the Obsidian frontmatter)
-    // behind a short-lived read lock; the network work below needs none.
-    let (mut article, feed_url) = {
-        let conn = state.read().await;
-        let article = crate::db::get_article(&conn, article_id)?;
-        let feed_url = match kind == "obsidian" {
-            true => crate::db::list_feeds(&conn).ok().and_then(|feeds| {
-                feeds
-                    .into_iter()
-                    .find(|f| f.id == article.feed_id)
-                    .map(|f| f.feed_url)
-            }),
-            false => None,
-        };
-        (article, feed_url)
-    };
+    // behind a short-lived read; the network work below needs none.
+    let is_obsidian = kind == "obsidian";
+    let (mut article, feed_url) = state
+        .db
+        .read(move |conn| -> AppResult<_> {
+            let article = crate::db::get_article(conn, article_id)?;
+            let feed_url = match is_obsidian {
+                true => crate::db::list_feeds(conn).ok().and_then(|feeds| {
+                    feeds
+                        .into_iter()
+                        .find(|f| f.id == article.feed_id)
+                        .map(|f| f.feed_url)
+                }),
+                false => None,
+            };
+            Ok((article, feed_url))
+        })
+        .await?;
     // "AI summary as description" (Folo's `generateSummary` on-demand flow):
     // with the preference on, an article that has no summary yet gets one
     // generated right here, before the send — so the description the service
@@ -133,34 +136,38 @@ async fn ensure_ai_summary(
     state: &AppState,
     article: &mut ArticleDetail,
 ) -> AppResult<()> {
-    let (cfg, system, user) = {
-        let conn = state.read().await;
-        let (title, body) = crate::db::article_text(&conn, article.id)?;
-        let cfg = crate::commands::load_ai_config(&conn)?;
-        // A title-only item gives the model nothing to summarize and the
-        // reader's summarize bails with the same error — mirror it so the
-        // failure is explicit instead of a fabricated summary from the title.
-        if body.trim().is_empty() {
-            return Err(AppError::code("noArticleBody"));
-        }
-        (
-            cfg,
-            crate::commands::summary_system_prompt(&conn),
-            crate::commands::summary_user_turn(&title, &body),
-        )
-    };
+    let article_id = article.id;
+    let (cfg, system, user) = state
+        .db
+        .read(move |conn| -> AppResult<_> {
+            let (title, body) = crate::db::article_text(conn, article_id)?;
+            let cfg = crate::commands::load_ai_config(conn)?;
+            // A title-only item gives the model nothing to summarize and the
+            // reader's summarize bails with the same error — mirror it so the
+            // failure is explicit instead of a fabricated summary from the title.
+            if body.trim().is_empty() {
+                return Err(AppError::code("noArticleBody"));
+            }
+            Ok((
+                cfg,
+                crate::commands::summary_system_prompt(conn),
+                crate::commands::summary_user_turn(&title, &body),
+            ))
+        })
+        .await?;
     let http = state.http();
     let text = crate::ai::complete_chat(&http, &cfg, &system, &user, crate::ai::MAX_TOKENS).await?;
-    let text = text.trim();
+    let text = text.trim().to_string();
     if text.is_empty() {
         return Err(AppError::code("aiEmptyResponse"));
     }
-    {
-        let conn = state.db.lock().await;
-        crate::db::set_ai_summary(&conn, article.id, text)?;
-    }
+    let text_for_db = text.clone();
+    state
+        .db
+        .write(move |conn| crate::db::set_ai_summary(conn, article_id, &text_for_db))
+        .await?;
     let _ = app.emit("mobile-sync", ());
-    article.ai_summary = Some(text.to_string());
+    article.ai_summary = Some(text);
     Ok(())
 }
 

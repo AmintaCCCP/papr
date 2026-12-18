@@ -11,12 +11,16 @@ use tauri_plugin_notification::NotificationExt;
 pub async fn update_badge(app: &AppHandle) {
     let count = {
         let state = app.state::<AppState>();
-        let conn = state.read().await;
-        if !flag(&conn, "notify_badge", true) {
-            0
-        } else {
-            db::count_unread(&conn).unwrap_or(0)
-        }
+        state
+            .db
+            .read(|conn| {
+                if !flag(conn, "notify_badge", true) {
+                    0
+                } else {
+                    db::count_unread(conn).unwrap_or(0)
+                }
+            })
+            .await
     };
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_badge_count(if count > 0 { Some(count) } else { None });
@@ -49,23 +53,29 @@ pub async fn notify_new_articles(app: &AppHandle, count: usize) {
     if focused {
         return;
     }
-    let (sound, lang) = {
+    let Some((sound, lang)) = ({
         let state = app.state::<AppState>();
-        let conn = state.read().await;
-        if !flag(&conn, "notify_enabled", true) {
-            return;
-        }
-        if flag(&conn, "notify_dnd_night", false) {
-            let hour = Local::now().hour();
-            if !(8..22).contains(&hour) {
-                return;
-            }
-        }
-        let lang = db::get_setting(&conn, "language")
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-        (flag(&conn, "notify_sound", false), lang)
+        state
+            .db
+            .read(|conn| {
+                if !flag(conn, "notify_enabled", true) {
+                    return None;
+                }
+                if flag(conn, "notify_dnd_night", false) {
+                    let hour = Local::now().hour();
+                    if !(8..22).contains(&hour) {
+                        return None;
+                    }
+                }
+                let lang = db::get_setting(conn, "language")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                Some((flag(conn, "notify_sound", false), lang))
+            })
+            .await
+    }) else {
+        return;
     };
 
     let mut builder = app

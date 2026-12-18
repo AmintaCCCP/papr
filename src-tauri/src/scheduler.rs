@@ -208,10 +208,10 @@ pub async fn refresh_all(
     // slow local model never delays the refresh result; the run is budget
     // gated and non-blocking exactly like a manual run.
     if total_new > 0 {
-        let auto = {
-            let conn = state.read().await;
-            db::setting_flag(&conn, "triage_auto_on_refresh", false)
-        };
+        let auto = state
+            .db
+            .read(|conn| db::setting_flag(conn, "triage_auto_on_refresh", false))
+            .await;
         if auto {
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -280,19 +280,25 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
     if state.embeddings.is_paused() {
         return 0;
     }
-    let settings: EmbeddingSettings = {
-        let conn = state.read().await;
-        EmbeddingSettings::from_conn(&conn)
-    };
+    let settings: EmbeddingSettings = state.db.read(EmbeddingSettings::from_conn).await;
     if settings.engine == "disabled" || state.embeddings.embedder(&settings).is_none() {
         return 0;
     }
     let model_id = settings.model_id();
-    let batch = {
-        let conn = state.read().await;
-        db::list_articles_needing_embedding(&conn, &model_id, settings.scope_days, EMBEDDING_BATCH)
+    let scope_days = settings.scope_days;
+    let model_id_for_read = model_id.clone();
+    let batch = state
+        .db
+        .read(move |conn| {
+            db::list_articles_needing_embedding(
+                conn,
+                &model_id_for_read,
+                scope_days,
+                EMBEDDING_BATCH,
+            )
             .unwrap_or_default()
-    };
+        })
+        .await;
     if batch.is_empty() {
         return 0;
     }
@@ -308,10 +314,13 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
             log::warn!("embedding batch failed: {e}");
             // Push the recorded `last_error` to the settings card so a failing
             // engine is visible without waiting for another refresh trigger.
-            let (indexed, total) = {
-                let conn = state.read().await;
-                db::embedding_counts(&conn, &model_id, settings.scope_days).unwrap_or((0, 0))
-            };
+            let model_id_for_count = model_id.clone();
+            let (indexed, total) = state
+                .db
+                .read(move |conn| {
+                    db::embedding_counts(conn, &model_id_for_count, scope_days).unwrap_or((0, 0))
+                })
+                .await;
             let status = state.embeddings.status(&settings, indexed, total);
             let _ = app.emit("embedding:index-progress", status);
             return 0;
@@ -330,20 +339,28 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
     let written = if prepared.is_empty() {
         0
     } else {
-        let conn = state.db.lock().await;
-        match db::upsert_article_embeddings_batch(&conn, &model_id, &prepared) {
-            Ok(n) => n,
-            Err(e) => {
-                log::warn!("embedding batch commit failed: {e}");
-                0
-            }
-        }
+        let model_id_for_write = model_id.clone();
+        state
+            .db
+            .write(move |conn| {
+                match db::upsert_article_embeddings_batch(conn, &model_id_for_write, &prepared) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        log::warn!("embedding batch commit failed: {e}");
+                        0
+                    }
+                }
+            })
+            .await
     };
     if written > 0 {
-        let (indexed, total) = {
-            let conn = state.read().await;
-            db::embedding_counts(&conn, &model_id, settings.scope_days).unwrap_or((0, 0))
-        };
+        let model_id_for_count = model_id.clone();
+        let (indexed, total) = state
+            .db
+            .read(move |conn| {
+                db::embedding_counts(conn, &model_id_for_count, scope_days).unwrap_or((0, 0))
+            })
+            .await;
         let status = state.embeddings.status(&settings, indexed, total);
         let _ = app.emit("embedding:index-progress", status);
     }
@@ -364,14 +381,11 @@ pub fn spawn_embedding_indexer(app: AppHandle) {
             // load a model and embed queries when a centroid is missing or
             // stale. The inference-free cleanup for a disabled engine still
             // runs: nothing else would retire its stale centroids.
-            let (disabled, paused) = {
-                let conn = state.read().await;
-                let settings = EmbeddingSettings::from_conn(&conn);
-                (
-                    settings.engine == "disabled",
-                    state.embeddings.is_paused(),
-                )
-            };
+            let settings = state.db.read(EmbeddingSettings::from_conn).await;
+            let (disabled, paused) = (
+                settings.engine == "disabled",
+                state.embeddings.is_paused(),
+            );
             if paused && !disabled {
                 return;
             }
@@ -422,20 +436,17 @@ pub fn spawn_embedding_indexer(app: AppHandle) {
             // transaction can fail right after the setting is saved, and
             // nothing else would ever retry it while the engine stays off, so
             // it gets this tick too; it returns as soon as no centroid is left.
-            let (disabled, ready) = {
-                let conn = state.read().await;
-                let settings = EmbeddingSettings::from_conn(&conn);
-                if settings.engine == "disabled" {
-                    (true, false)
-                } else {
-                    let status = state.embeddings.status(&settings, 0, 0);
-                    (
-                        false,
-                        status.model_ready
-                            && status.last_error.is_none()
-                            && !state.embeddings.is_paused(),
-                    )
-                }
+            let settings = state.db.read(EmbeddingSettings::from_conn).await;
+            let (disabled, ready) = if settings.engine == "disabled" {
+                (true, false)
+            } else {
+                let status = state.embeddings.status(&settings, 0, 0);
+                (
+                    false,
+                    status.model_ready
+                        && status.last_error.is_none()
+                        && !state.embeddings.is_paused(),
+                )
             };
             if ready || disabled {
                 match crate::commands::refresh_stale_topic_centroids(state.inner()).await {

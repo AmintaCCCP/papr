@@ -48,34 +48,35 @@ pub fn set_native_backing(window: tauri::WebviewWindow, r: u8, g: u8, b: u8) {
 
 #[tauri::command]
 pub async fn list_folders(state: State<'_, AppState>) -> AppResult<Vec<Folder>> {
-    let conn = state.read().await;
-    db::list_folders(&conn)
+    state.db.read(db::list_folders).await
 }
 
 #[tauri::command]
 pub async fn create_folder(state: State<'_, AppState>, name: String) -> AppResult<i64> {
-    let conn = state.db.lock().await;
-    db::create_folder(&conn, &name)
+    state
+        .db
+        .write(move |conn| db::create_folder(conn, &name))
+        .await
 }
 
 #[tauri::command]
 pub async fn rename_folder(state: State<'_, AppState>, id: i64, name: String) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::rename_folder(&conn, id, &name)
+    state
+        .db
+        .write(move |conn| db::rename_folder(conn, id, &name))
+        .await
 }
 
 #[tauri::command]
 pub async fn delete_folder(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::delete_folder(&conn, id)
+    state.db.write(move |conn| db::delete_folder(conn, id)).await
 }
 
 // ─────────────────────────── feeds ───────────────────────────
 
 #[tauri::command]
 pub async fn list_feeds(state: State<'_, AppState>) -> AppResult<Vec<Feed>> {
-    let conn = state.read().await;
-    db::list_feeds(&conn)
+    state.db.read(db::list_feeds).await
 }
 
 /// Subscribe to a feed. Accepts either a feed URL or a website URL (in which
@@ -180,60 +181,63 @@ pub async fn add_feed(
     });
 
     // Step 4: persist.
-    let conn = state.db.lock().await;
-    if db::find_feed_by_url(&conn, &feed_url)?.is_some() {
-        return Err(AppError::code("alreadySubscribed"));
-    }
-    let feed_id = db::insert_feed(
-        &conn,
-        &feed_url,
-        parsed.site_url.as_deref(),
-        &title,
-        parsed.description.as_deref(),
-        source_type,
-        folder_id,
-    )?;
-    if let Some(fav) = &favicon {
-        db::update_feed_meta(&conn, feed_id, None, None, None, Some(fav))?;
-    }
-    let dedup = db::setting_flag(&conn, "dedup_enabled", false);
-    let rules = db::active_rules(&conn).unwrap_or_default();
-    for article in &parsed.articles {
-        db::upsert_article(&conn, feed_id, article, dedup, &rules)?;
-    }
-    // Record that the feed was just fetched. `add_feed` fetches the document
-    // here in step 1/2, so without this `last_fetched_at` would stay NULL —
-    // the feed would wrongly read as "never refreshed" until the next
-    // scheduler tick, and the tick would also re-fetch it in full a moment
-    // after this add. (The conditional-GET revalidators are not captured —
-    // `fetch::get` does not surface ETag / Last-Modified — so the next poll
-    // does one full GET before it can store them; that is a single missed
-    // optimisation, not incorrect behaviour, and many feeds send no ETag at
-    // all.)
-    let _ = db::touch_feed(&conn, feed_id);
-    let last_fetched_at = db::feed_last_fetched(&conn, feed_id).ok().flatten();
-    // Count actual unread rows rather than tallying insertions: keeps the
-    // returned `unread_count` aligned with the sidebar's `list_feeds` count
-    // regardless of how filter rules pre-set article state.
-    let unread = db::count_feed_unread(&conn, feed_id)?;
-    drop(conn);
+    state
+        .db
+        .write(move |conn| {
+            if db::find_feed_by_url(conn, &feed_url)?.is_some() {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+            let feed_id = db::insert_feed(
+                conn,
+                &feed_url,
+                parsed.site_url.as_deref(),
+                &title,
+                parsed.description.as_deref(),
+                source_type,
+                folder_id,
+            )?;
+            if let Some(fav) = &favicon {
+                db::update_feed_meta(conn, feed_id, None, None, None, Some(fav))?;
+            }
+            let dedup = db::setting_flag(conn, "dedup_enabled", false);
+            let rules = db::active_rules(conn).unwrap_or_default();
+            for article in &parsed.articles {
+                db::upsert_article(conn, feed_id, article, dedup, &rules)?;
+            }
+            // Record that the feed was just fetched. `add_feed` fetches the document
+            // here in step 1/2, so without this `last_fetched_at` would stay NULL —
+            // the feed would wrongly read as "never refreshed" until the next
+            // scheduler tick, and the tick would also re-fetch it in full a moment
+            // after this add. (The conditional-GET revalidators are not captured —
+            // `fetch::get` does not surface ETag / Last-Modified — so the next poll
+            // does one full GET before it can store them; that is a single missed
+            // optimisation, not incorrect behaviour, and many feeds send no ETag at
+            // all.)
+            let _ = db::touch_feed(conn, feed_id);
+            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
+            // Count actual unread rows rather than tallying insertions: keeps the
+            // returned `unread_count` aligned with the sidebar's `list_feeds` count
+            // regardless of how filter rules pre-set article state.
+            let unread = db::count_feed_unread(conn, feed_id)?;
 
-    Ok(Feed {
-        id: feed_id,
-        feed_url,
-        site_url: parsed.site_url,
-        title,
-        description: parsed.description,
-        favicon_url: favicon,
-        folder_id,
-        source_type: source_type.as_str().to_string(),
-        last_fetched_at,
-        fetch_error: None,
-        unread_count: unread,
-        refresh_interval_min: None,
-        auto_translate: false,
-        open_mode: None,
-    })
+            Ok(Feed {
+                id: feed_id,
+                feed_url,
+                site_url: parsed.site_url,
+                title,
+                description: parsed.description,
+                favicon_url: favicon,
+                folder_id,
+                source_type: source_type.as_str().to_string(),
+                last_fetched_at,
+                fetch_error: None,
+                unread_count: unread,
+                refresh_interval_min: None,
+                auto_translate: false,
+                open_mode: None,
+            })
+        })
+        .await
 }
 
 /// The X-parser add flow: `https://x.com/<handle>` → the built-in parser's
@@ -250,28 +254,29 @@ async fn add_x_feed(
 ) -> AppResult<Feed> {
     // Enabled + duplicate checks come from the read pool; only the persist
     // step below takes the writer.
-    {
-        let conn = state.read().await;
-        if !parsers::parser_enabled(&conn, parsers::X) {
-            return Err(AppError::code("parserDisabled"));
-        }
-        if db::find_feed_by_url(&conn, feed_url)?.is_some() {
-            return Err(AppError::code("alreadySubscribed"));
-        }
-    }
-    let (auth_token, ct0) = {
-        let conn = state.read().await;
-        parsers::x_credentials(&conn)
-    }
-    .ok_or_else(|| AppError::code(parsers::x::CODE_AUTH_REQUIRED))?;
+    let feed_url_check = feed_url.to_string();
+    state
+        .db
+        .read(move |conn| {
+            if !parsers::parser_enabled(conn, parsers::X) {
+                return Err(AppError::code("parserDisabled"));
+            }
+            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+            Ok(())
+        })
+        .await?;
+    let (auth_token, ct0) = state
+        .db
+        .read(parsers::x_credentials)
+        .await
+        .ok_or_else(|| AppError::code(parsers::x::CODE_AUTH_REQUIRED))?;
     let handle = parsers::x::handle_from_feed_url(feed_url)
         .ok_or_else(|| AppError::code(parsers::x::CODE_HANDLE_INVALID))?;
 
     let client = state.http();
-    let mut parser_state = {
-        let conn = state.read().await;
-        parsers::x::XState::load(&conn)
-    };
+    let mut parser_state = state.db.read(parsers::x::XState::load).await;
     // Subscribing anew to `handle`: clear any stale enrichment marks left over
     // from a previously deleted subscription so newly ingested articles are
     // enriched to their full text rather than skipped as already done.
@@ -281,79 +286,84 @@ async fn add_x_feed(
             .await
             .map_err(parsers::x::XError::into_app_error)?;
 
-    let conn = state.db.lock().await;
-    // The whole ingest is one transaction: the feed row, the article rows and
-    // the parser state (with its enriched-article marks) land together or not
-    // at all. An article-row failure mid-way with only the feed row committed
-    // would leave a half-subscribed feed — re-subscribing it hits
-    // `alreadySubscribed` with zero articles. The state rides in the same
-    // transaction so the marks can never outlive the rows they were made
-    // for; queryId / rest_id caches are pure accelerators but cost nothing to
-    // keep honest here.
-    let tx = conn.unchecked_transaction()?;
-    // 作者显示名（为空时回退到 handle）作为 feed 标题；avatar 作为 favicon
-    //（请求 x.com 同样需要登录 Cookie）。
-    let feed_title = match page.profile.display_name.trim() {
-        "" => handle.clone(),
-        name => name.to_string(),
-    };
-    let feed_id = db::insert_feed(
-        &tx,
-        feed_url,
-        Some(feed_url),
-        &feed_title,
-        page.profile.bio.as_deref(),
-        SourceType::X,
-        folder_id,
-    )?;
-    if let Some(avatar) = &page.profile.avatar {
-        db::update_feed_meta(&tx, feed_id, None, None, None, Some(avatar))?;
-    }
-    let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-    let rules = db::active_rules(&tx).unwrap_or_default();
-    let mut landed = Vec::new();
-    for tweet in &page.tweets {
-        let article = parsers::x::tweet_to_article(tweet);
-        let Some(effects) = db::article_precheck(&tx, feed_id, &article, dedup, &rules)? else {
-            continue;
-        };
-        let new_id = db::insert_article_with_effects(&tx, feed_id, &article, &effects)?;
-        landed.extend(new_id);
-    }
-    parser_state.save(&tx);
-    tx.commit()?;
-    // Zero-LLM topic attribution for the rows that just landed, as ingest
-    // does. Best effort: a matching failure must never fail the import.
-    for article_id in &landed {
-        let _ = topics::match_single_article_all_topics(&conn, *article_id);
-    }
-    // Count actual unread rows rather than tallying insertions — a filter
-    // rule may pre-mark fetched tweets read, and the returned `unread_count`
-    // must agree with the sidebar's `list_feeds` count (same reasoning as
-    // `add_feed`).
-    let unread = db::count_feed_unread(&conn, feed_id)?;
-    // The timeline fetch above is a genuine refresh — record it so the
-    // scheduler does not immediately re-fetch (mirrors `add_feed`).
-    let _ = db::touch_feed(&conn, feed_id);
-    let last_fetched_at = db::feed_last_fetched(&conn, feed_id).ok().flatten();
-    drop(conn);
+    let feed_url_owned = feed_url.to_string();
+    state
+        .db
+        .write(move |conn| {
+            // The whole ingest is one transaction: the feed row, the article rows and
+            // the parser state (with its enriched-article marks) land together or not
+            // at all. An article-row failure mid-way with only the feed row committed
+            // would leave a half-subscribed feed — re-subscribing it hits
+            // `alreadySubscribed` with zero articles. The state rides in the same
+            // transaction so the marks can never outlive the rows they were made
+            // for; queryId / rest_id caches are pure accelerators but cost nothing to
+            // keep honest here.
+            let tx = conn.unchecked_transaction()?;
+            // 作者显示名（为空时回退到 handle）作为 feed 标题；avatar 作为 favicon
+            //（请求 x.com 同样需要登录 Cookie）。
+            let feed_title = match page.profile.display_name.trim() {
+                "" => handle.clone(),
+                name => name.to_string(),
+            };
+            let feed_id = db::insert_feed(
+                &tx,
+                &feed_url_owned,
+                Some(&feed_url_owned),
+                &feed_title,
+                page.profile.bio.as_deref(),
+                SourceType::X,
+                folder_id,
+            )?;
+            if let Some(avatar) = &page.profile.avatar {
+                db::update_feed_meta(&tx, feed_id, None, None, None, Some(avatar))?;
+            }
+            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+            let rules = db::active_rules(&tx).unwrap_or_default();
+            let mut landed = Vec::new();
+            for tweet in &page.tweets {
+                let article = parsers::x::tweet_to_article(tweet);
+                let Some(effects) = db::article_precheck(&tx, feed_id, &article, dedup, &rules)?
+                else {
+                    continue;
+                };
+                let new_id = db::insert_article_with_effects(&tx, feed_id, &article, &effects)?;
+                landed.extend(new_id);
+            }
+            parser_state.save(&tx);
+            tx.commit()?;
+            // Zero-LLM topic attribution for the rows that just landed, as ingest
+            // does. Best effort: a matching failure must never fail the import.
+            for article_id in &landed {
+                let _ = topics::match_single_article_all_topics(conn, *article_id);
+            }
+            // Count actual unread rows rather than tallying insertions — a filter
+            // rule may pre-mark fetched tweets read, and the returned `unread_count`
+            // must agree with the sidebar's `list_feeds` count (same reasoning as
+            // `add_feed`).
+            let unread = db::count_feed_unread(conn, feed_id)?;
+            // The timeline fetch above is a genuine refresh — record it so the
+            // scheduler does not immediately re-fetch (mirrors `add_feed`).
+            let _ = db::touch_feed(conn, feed_id);
+            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
 
-    Ok(Feed {
-        id: feed_id,
-        feed_url: feed_url.to_string(),
-        site_url: Some(feed_url.to_string()),
-        title: feed_title,
-        description: page.profile.bio,
-        favicon_url: page.profile.avatar,
-        folder_id,
-        source_type: SourceType::X.as_str().to_string(),
-        last_fetched_at,
-        fetch_error: None,
-        unread_count: unread,
-        refresh_interval_min: None,
-        auto_translate: false,
-        open_mode: None,
-    })
+            Ok(Feed {
+                id: feed_id,
+                feed_url: feed_url_owned.clone(),
+                site_url: Some(feed_url_owned),
+                title: feed_title,
+                description: page.profile.bio,
+                favicon_url: page.profile.avatar,
+                folder_id,
+                source_type: SourceType::X.as_str().to_string(),
+                last_fetched_at,
+                fetch_error: None,
+                unread_count: unread,
+                refresh_interval_min: None,
+                auto_translate: false,
+                open_mode: None,
+            })
+        })
+        .await
 }
 
 /// Result of the settings "test connection" probe for one parser.
@@ -374,10 +384,7 @@ async fn resolve_kuaishou_short_url(
     state: &State<'_, AppState>,
     short_url: &str,
 ) -> AppResult<String> {
-    let client = {
-        let conn = state.read().await;
-        fetch::build_parser_client(&conn)
-    };
+    let client = state.db.read(fetch::build_parser_client).await;
     let mut url = short_url.to_string();
     for _ in 0..3 {
         // The next hop must be a kuaishou.com URL before anything is sent.
@@ -420,26 +427,27 @@ async fn add_xiaohongshu_feed(
     feed_url: &str,
     folder_id: Option<i64>,
 ) -> AppResult<Feed> {
-    {
-        let conn = state.read().await;
-        if !parsers::parser_enabled(&conn, parsers::XIAOHONGSHU) {
-            return Err(AppError::code("parserDisabled"));
-        }
-        if db::find_feed_by_url(&conn, feed_url)?.is_some() {
-            return Err(AppError::code("alreadySubscribed"));
-        }
-    }
-    let cookie = {
-        let conn = state.read().await;
-        parsers::cookie_credentials(&conn, parsers::XIAOHONGSHU)
-    };
+    let feed_url_check = feed_url.to_string();
+    state
+        .db
+        .read(move |conn| {
+            if !parsers::parser_enabled(conn, parsers::XIAOHONGSHU) {
+                return Err(AppError::code("parserDisabled"));
+            }
+            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+            Ok(())
+        })
+        .await?;
+    let cookie = state
+        .db
+        .read(|conn| parsers::cookie_credentials(conn, parsers::XIAOHONGSHU))
+        .await;
     let profile_id = parsers::xiaohongshu::profile_id_from_feed_url(feed_url)
         .ok_or_else(|| AppError::code(parsers::xiaohongshu::CODE_HANDLE_INVALID))?;
 
-    let client = {
-        let conn = state.read().await;
-        fetch::build_parser_client(&conn)
-    };
+    let client = state.db.read(fetch::build_parser_client).await;
     let page = parsers::xiaohongshu::fetch_user_notes(&client, &profile_id, cookie.as_deref())
         .await
         .map_err(parsers::xiaohongshu::XhsError::into_app_error)?;
@@ -489,57 +497,61 @@ async fn add_xiaohongshu_feed(
         ));
     }
 
-    let conn = state.db.lock().await;
-    // 昵称 as feed title, bio as description, avatar as favicon — the same
-    // contract the X parser uses.
-    let feed_id = db::insert_feed(
-        &conn,
-        feed_url,
-        Some(feed_url),
-        &page.profile.nickname,
-        page.profile.desc.as_deref(),
-        SourceType::Xiaohongshu,
-        folder_id,
-    )?;
-    if let Some(avatar) = &page.profile.avatar {
-        db::update_feed_meta(&conn, feed_id, None, None, None, Some(avatar))?;
-    }
-    let dedup = db::setting_flag(&conn, "dedup_enabled", false);
-    let rules = db::active_rules(&conn).unwrap_or_default();
-    for article in &articles {
-        db::upsert_article(&conn, feed_id, article, dedup, &rules)?;
-    }
-    // Notes beyond the add-time detail cap wait in the parser state's pending
-    // queue under their real feed id; the refresh leg retries them (also
-    // covering any detail fetch that failed above).
-    if !deferred.is_empty() {
-        let mut st = parsers::xiaohongshu::XhsState::load(&conn);
-        for note in deferred {
-            st.enqueue(feed_id, note);
-        }
-        st.save(&conn);
-    }
-    let unread = db::count_feed_unread(&conn, feed_id)?;
-    let _ = db::touch_feed(&conn, feed_id);
-    let last_fetched_at = db::feed_last_fetched(&conn, feed_id).ok().flatten();
-    drop(conn);
+    let feed_url_owned = feed_url.to_string();
+    state
+        .db
+        .write(move |conn| {
+            // 昵称 as feed title, bio as description, avatar as favicon — the same
+            // contract the X parser uses.
+            let feed_id = db::insert_feed(
+                conn,
+                &feed_url_owned,
+                Some(&feed_url_owned),
+                &page.profile.nickname,
+                page.profile.desc.as_deref(),
+                SourceType::Xiaohongshu,
+                folder_id,
+            )?;
+            if let Some(avatar) = &page.profile.avatar {
+                db::update_feed_meta(conn, feed_id, None, None, None, Some(avatar))?;
+            }
+            let dedup = db::setting_flag(conn, "dedup_enabled", false);
+            let rules = db::active_rules(conn).unwrap_or_default();
+            for article in &articles {
+                db::upsert_article(conn, feed_id, article, dedup, &rules)?;
+            }
+            // Notes beyond the add-time detail cap wait in the parser state's pending
+            // queue under their real feed id; the refresh leg retries them (also
+            // covering any detail fetch that failed above).
+            if !deferred.is_empty() {
+                let mut st = parsers::xiaohongshu::XhsState::load(conn);
+                for note in deferred {
+                    st.enqueue(feed_id, note);
+                }
+                st.save(conn);
+            }
+            let unread = db::count_feed_unread(conn, feed_id)?;
+            let _ = db::touch_feed(conn, feed_id);
+            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
 
-    Ok(Feed {
-        id: feed_id,
-        feed_url: feed_url.to_string(),
-        site_url: Some(feed_url.to_string()),
-        title: page.profile.nickname.clone(),
-        description: page.profile.desc.clone(),
-        favicon_url: page.profile.avatar,
-        folder_id,
-        source_type: SourceType::Xiaohongshu.as_str().to_string(),
-        last_fetched_at,
-        fetch_error: None,
-        unread_count: unread,
-        refresh_interval_min: None,
-        auto_translate: false,
-        open_mode: None,
-    })
+            Ok(Feed {
+                id: feed_id,
+                feed_url: feed_url_owned.clone(),
+                site_url: Some(feed_url_owned),
+                title: page.profile.nickname,
+                description: page.profile.desc,
+                favicon_url: page.profile.avatar,
+                folder_id,
+                source_type: SourceType::Xiaohongshu.as_str().to_string(),
+                last_fetched_at,
+                fetch_error: None,
+                unread_count: unread,
+                refresh_interval_min: None,
+                auto_translate: false,
+                open_mode: None,
+            })
+        })
+        .await
 }
 
 /// The Kuaishou-parser add flow: the canonical profile URL → the GraphQL web
@@ -551,73 +563,78 @@ async fn add_kuaishou_feed(
     feed_url: &str,
     folder_id: Option<i64>,
 ) -> AppResult<Feed> {
-    {
-        let conn = state.read().await;
-        if !parsers::parser_enabled(&conn, parsers::KUAISHOU) {
-            return Err(AppError::code("parserDisabled"));
-        }
-        if db::find_feed_by_url(&conn, feed_url)?.is_some() {
-            return Err(AppError::code("alreadySubscribed"));
-        }
-    }
-    let cookie = {
-        let conn = state.read().await;
-        parsers::cookie_credentials(&conn, parsers::KUAISHOU)
-    };
+    let feed_url_check = feed_url.to_string();
+    state
+        .db
+        .read(move |conn| {
+            if !parsers::parser_enabled(conn, parsers::KUAISHOU) {
+                return Err(AppError::code("parserDisabled"));
+            }
+            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+            Ok(())
+        })
+        .await?;
+    let cookie = state
+        .db
+        .read(|conn| parsers::cookie_credentials(conn, parsers::KUAISHOU))
+        .await;
     let user_id = parsers::kuaishou::profile_id_from_feed_url(feed_url)
         .ok_or_else(|| AppError::code(parsers::kuaishou::CODE_HANDLE_INVALID))?;
 
-    let client = {
-        let conn = state.read().await;
-        fetch::build_parser_client(&conn)
-    };
+    let client = state.db.read(fetch::build_parser_client).await;
     let page = parsers::kuaishou::fetch_creator_page(&client, &user_id, cookie.as_deref())
         .await
         .map_err(parsers::kuaishou::KsError::into_app_error)?;
 
-    let conn = state.db.lock().await;
-    // 昵称 as feed title, bio as description, avatar as favicon.
-    let feed_id = db::insert_feed(
-        &conn,
-        feed_url,
-        Some(feed_url),
-        &page.profile.name,
-        page.profile.bio.as_deref(),
-        SourceType::Kuaishou,
-        folder_id,
-    )?;
-    if let Some(avatar) = &page.profile.avatar {
-        db::update_feed_meta(&conn, feed_id, None, None, None, Some(avatar))?;
-    }
-    let dedup = db::setting_flag(&conn, "dedup_enabled", false);
-    let rules = db::active_rules(&conn).unwrap_or_default();
-    // Newest-first page, no publish times: write oldest-first so the newest
-    // work lands last (highest rowid) and stays on top of the list.
-    for photo in page.photos.iter().rev() {
-        let article = parsers::kuaishou::photo_to_article(photo, feed_url);
-        db::upsert_article(&conn, feed_id, &article, dedup, &rules)?;
-    }
-    let unread = db::count_feed_unread(&conn, feed_id)?;
-    let _ = db::touch_feed(&conn, feed_id);
-    let last_fetched_at = db::feed_last_fetched(&conn, feed_id).ok().flatten();
-    drop(conn);
+    let feed_url_owned = feed_url.to_string();
+    state
+        .db
+        .write(move |conn| {
+            // 昵称 as feed title, bio as description, avatar as favicon.
+            let feed_id = db::insert_feed(
+                conn,
+                &feed_url_owned,
+                Some(&feed_url_owned),
+                &page.profile.name,
+                page.profile.bio.as_deref(),
+                SourceType::Kuaishou,
+                folder_id,
+            )?;
+            if let Some(avatar) = &page.profile.avatar {
+                db::update_feed_meta(conn, feed_id, None, None, None, Some(avatar))?;
+            }
+            let dedup = db::setting_flag(conn, "dedup_enabled", false);
+            let rules = db::active_rules(conn).unwrap_or_default();
+            // Newest-first page, no publish times: write oldest-first so the newest
+            // work lands last (highest rowid) and stays on top of the list.
+            for photo in page.photos.iter().rev() {
+                let article = parsers::kuaishou::photo_to_article(photo, &feed_url_owned);
+                db::upsert_article(conn, feed_id, &article, dedup, &rules)?;
+            }
+            let unread = db::count_feed_unread(conn, feed_id)?;
+            let _ = db::touch_feed(conn, feed_id);
+            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
 
-    Ok(Feed {
-        id: feed_id,
-        feed_url: feed_url.to_string(),
-        site_url: Some(feed_url.to_string()),
-        title: page.profile.name.clone(),
-        description: page.profile.bio.clone(),
-        favicon_url: page.profile.avatar,
-        folder_id,
-        source_type: SourceType::Kuaishou.as_str().to_string(),
-        last_fetched_at,
-        fetch_error: None,
-        unread_count: unread,
-        refresh_interval_min: None,
-        auto_translate: false,
-        open_mode: None,
-    })
+            Ok(Feed {
+                id: feed_id,
+                feed_url: feed_url_owned.clone(),
+                site_url: Some(feed_url_owned),
+                title: page.profile.name,
+                description: page.profile.bio,
+                favicon_url: page.profile.avatar,
+                folder_id,
+                source_type: SourceType::Kuaishou.as_str().to_string(),
+                last_fetched_at,
+                fetch_error: None,
+                unread_count: unread,
+                refresh_interval_min: None,
+                auto_translate: false,
+                open_mode: None,
+            })
+        })
+        .await
 }
 
 // ─────────────────────────── RSSHub route marketplace ───────────────────────────
@@ -641,8 +658,7 @@ pub async fn rsshub_marketplace_catalog() -> AppResult<rsshub::catalog::Catalog>
 pub async fn rsshub_routes_installed(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<db::RsshubRouteRow>> {
-    let conn = state.read().await;
-    db::rsshub_routes_list(&conn)
+    state.db.read(db::rsshub_routes_list).await
 }
 
 /// Install a route template from the bundled catalog. Re-installing an
@@ -656,9 +672,10 @@ pub async fn rsshub_route_install(state: State<'_, AppState>, path: String) -> A
     if rsshub::catalog::route_lookup(&path).is_none() {
         return Err(AppError::code("rsshubRouteUnknown"));
     }
-    let conn = state.db.lock().await;
-    db::rsshub_route_upsert(&conn, &path)?;
-    drop(conn);
+    state
+        .db
+        .write(move |conn| db::rsshub_route_upsert(conn, &path))
+        .await?;
     // The engine only reads the registry at spawn: stop it so the next
     // ensure() picks up a newly installed route's environment variables.
     state.engine.shutdown().await;
@@ -669,9 +686,11 @@ pub async fn rsshub_route_install(state: State<'_, AppState>, path: String) -> A
 /// refreshing (the UI confirms before calling this).
 #[tauri::command]
 pub async fn rsshub_route_uninstall(state: State<'_, AppState>, path: String) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::rsshub_route_delete(&conn, &normalize_route_path(&path))?;
-    drop(conn);
+    let path = normalize_route_path(&path);
+    state
+        .db
+        .write(move |conn| db::rsshub_route_delete(conn, &path))
+        .await?;
     state.engine.shutdown().await;
     Ok(())
 }
@@ -685,12 +704,15 @@ pub async fn rsshub_route_set_enabled(
     enabled: bool,
 ) -> AppResult<()> {
     let path = normalize_route_path(&path);
-    let conn = state.db.lock().await;
-    if db::rsshub_route_get(&conn, &path)?.is_none() {
-        return Err(AppError::code("rsshubRouteUnknown"));
-    }
-    db::rsshub_route_set_enabled(&conn, &path, enabled)?;
-    drop(conn);
+    state
+        .db
+        .write(move |conn| {
+            if db::rsshub_route_get(conn, &path)?.is_none() {
+                return Err(AppError::code("rsshubRouteUnknown"));
+            }
+            db::rsshub_route_set_enabled(conn, &path, enabled)
+        })
+        .await?;
     // The merged environment (`db::rsshub_enabled_env`) is a spawn-time
     // snapshot — dropping the process makes the toggle effective immediately.
     state.engine.shutdown().await;
@@ -717,12 +739,15 @@ pub async fn rsshub_route_set_env(
     }
     let json =
         serde_json::to_string(&env).map_err(|e| AppError::other(format!("rsshub env: {e}")))?;
-    let conn = state.db.lock().await;
-    if db::rsshub_route_get(&conn, &path)?.is_none() {
-        return Err(AppError::code("rsshubRouteUnknown"));
-    }
-    db::rsshub_route_set_env(&conn, &path, &json)?;
-    drop(conn);
+    state
+        .db
+        .write(move |conn| {
+            if db::rsshub_route_get(conn, &path)?.is_none() {
+                return Err(AppError::code("rsshubRouteUnknown"));
+            }
+            db::rsshub_route_set_env(conn, &path, &json)
+        })
+        .await?;
     // The engine spawns with the merged env read once — restart it so the
     // new variables are actually in its process environment.
     state.engine.shutdown().await;
@@ -762,10 +787,7 @@ pub async fn engine_check_update(
     state: State<'_, AppState>,
     use_cn_mirror: bool,
 ) -> AppResult<rsshub::engine::EngineUpdateInfo> {
-    let client = {
-        let conn = state.db.lock().await;
-        fetch::build_client_from_settings(&conn)
-    };
+    let client = state.db.read(fetch::build_client_from_settings).await;
     state.engine.check_update(&client, use_cn_mirror).await
 }
 
@@ -781,14 +803,18 @@ pub async fn engine_install_or_update(
     use_cn_mirror: bool,
     target_version: Option<String>,
 ) -> AppResult<rsshub::engine::EngineInfo> {
-    let (client, proxy) = {
-        let conn = state.db.lock().await;
-        let proxy_setting = db::get_setting(&conn, "net_proxy").ok().flatten();
-        (
-            fetch::build_download_client(&conn),
-            rsshub::engine::EngineProxyMode::from_setting(proxy_setting.as_deref()),
-        )
-    };
+    let (client, proxy) = state
+        .db
+        .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
+            let proxy_setting = db::get_setting(conn, "net_proxy").ok().flatten();
+            (
+                fetch::build_download_client(conn),
+                rsshub::engine::EngineProxyMode::from_setting(proxy_setting.as_deref()),
+            )
+        })
+        .await;
     state
         .engine
         .install_or_update(&client, use_cn_mirror, &proxy, target_version.as_deref())
@@ -801,11 +827,13 @@ pub async fn engine_install_or_update(
 pub async fn engine_install_browser(
     state: State<'_, AppState>,
 ) -> AppResult<rsshub::engine::EngineInfo> {
-    let proxy = {
-        let conn = state.db.lock().await;
-        let proxy_setting = db::get_setting(&conn, "net_proxy").ok().flatten();
-        rsshub::engine::EngineProxyMode::from_setting(proxy_setting.as_deref())
-    };
+    let proxy = state
+        .db
+        .read(|conn| {
+            let proxy_setting = db::get_setting(conn, "net_proxy").ok().flatten();
+            rsshub::engine::EngineProxyMode::from_setting(proxy_setting.as_deref())
+        })
+        .await;
     state.engine.install_browser(&proxy).await
 }
 
@@ -842,10 +870,7 @@ pub async fn rsshub_test_route(
         .filter(|r| !r.is_empty())
         .ok_or_else(|| AppError::code("rsshubRouteInvalid"))?;
 
-    let env = {
-        let conn = state.read().await;
-        db::rsshub_enabled_env(&conn)
-    };
+    let env = state.db.read(db::rsshub_enabled_env).await;
     let engine = state.engine.clone();
     let port = engine.ensure(&env).await?;
     let url = format!("http://127.0.0.1:{port}/{}", route.trim_start_matches('/'));
@@ -877,15 +902,19 @@ async fn add_rsshub_feed(
 ) -> AppResult<Feed> {
     // Engine + duplicate checks come from the read pool; only the persist
     // step takes the writer.
-    {
-        let conn = state.read().await;
-        if !state.engine.installed() {
-            return Err(AppError::code(rsshub::engine::CODE_ENGINE_MISSING));
-        }
-        if db::find_feed_by_url(&conn, feed_url)?.is_some() {
-            return Err(AppError::code("alreadySubscribed"));
-        }
+    if !state.engine.installed() {
+        return Err(AppError::code(rsshub::engine::CODE_ENGINE_MISSING));
     }
+    let feed_url_check = feed_url.to_string();
+    state
+        .db
+        .read(move |conn| {
+            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+            Ok(())
+        })
+        .await?;
     let route = rsshub::route_from_url(feed_url)
         .filter(|r| !r.is_empty())
         .ok_or_else(|| AppError::code("rsshubRouteInvalid"))?;
@@ -897,20 +926,21 @@ async fn add_rsshub_feed(
     // into an actionable error at add time (the marketplace installs the
     // template before subscribing, so its flow is unaffected). The DB read
     // propagates: a read failure is not "route not installed".
-    {
-        let conn = state.read().await;
-        let covered = db::rsshub_routes_list(&conn)?
-            .iter()
-            .any(|t| t.enabled && rsshub::template_matches(&route, &t.route_path));
-        if !covered {
-            return Err(AppError::code("rsshubRouteNotInstalled"));
-        }
-    }
+    let route_check = route.clone();
+    state
+        .db
+        .read(move |conn| {
+            let covered = db::rsshub_routes_list(conn)?
+                .iter()
+                .any(|t| t.enabled && rsshub::template_matches(&route_check, &t.route_path));
+            if !covered {
+                return Err(AppError::code("rsshubRouteNotInstalled"));
+            }
+            Ok(())
+        })
+        .await?;
 
-    let env = {
-        let conn = state.read().await;
-        db::rsshub_enabled_env(&conn)
-    };
+    let env = state.db.read(db::rsshub_enabled_env).await;
     let engine = state.engine.clone();
     let port = engine.ensure(&env).await?;
     let fetch_url = format!("http://127.0.0.1:{port}/{}", route.trim_start_matches('/'));
@@ -931,44 +961,48 @@ async fn add_rsshub_feed(
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| route.clone());
 
-    let conn = state.db.lock().await;
-    let feed_id = db::insert_feed(
-        &conn,
-        feed_url,
-        None,
-        &title,
-        parsed.description.as_deref(),
-        SourceType::Rsshub,
-        folder_id,
-    )?;
-    let dedup = db::setting_flag(&conn, "dedup_enabled", false);
-    let rules = db::active_rules(&conn).unwrap_or_default();
-    for article in &parsed.articles {
-        db::upsert_article(&conn, feed_id, article, dedup, &rules)?;
-    }
-    let unread = db::count_feed_unread(&conn, feed_id)?;
-    // The route fetch above is a genuine refresh — record it so the
-    // scheduler does not immediately re-fetch (mirrors `add_feed`).
-    let _ = db::touch_feed(&conn, feed_id);
-    let last_fetched_at = db::feed_last_fetched(&conn, feed_id).ok().flatten();
-    drop(conn);
+    let feed_url_owned = feed_url.to_string();
+    state
+        .db
+        .write(move |conn| {
+            let feed_id = db::insert_feed(
+                conn,
+                &feed_url_owned,
+                None,
+                &title,
+                parsed.description.as_deref(),
+                SourceType::Rsshub,
+                folder_id,
+            )?;
+            let dedup = db::setting_flag(conn, "dedup_enabled", false);
+            let rules = db::active_rules(conn).unwrap_or_default();
+            for article in &parsed.articles {
+                db::upsert_article(conn, feed_id, article, dedup, &rules)?;
+            }
+            let unread = db::count_feed_unread(conn, feed_id)?;
+            // The route fetch above is a genuine refresh — record it so the
+            // scheduler does not immediately re-fetch (mirrors `add_feed`).
+            let _ = db::touch_feed(conn, feed_id);
+            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
 
-    Ok(Feed {
-        id: feed_id,
-        feed_url: feed_url.to_string(),
-        site_url: None,
-        title,
-        description: parsed.description,
-        favicon_url: None,
-        folder_id,
-        source_type: SourceType::Rsshub.as_str().to_string(),
-        last_fetched_at,
-        fetch_error: None,
-        unread_count: unread,
-        refresh_interval_min: None,
-        auto_translate: false,
-        open_mode: None,
-    })
+            Ok(Feed {
+                id: feed_id,
+                feed_url: feed_url_owned,
+                site_url: None,
+                title,
+                description: parsed.description,
+                favicon_url: None,
+                folder_id,
+                source_type: SourceType::Rsshub.as_str().to_string(),
+                last_fetched_at,
+                fetch_error: None,
+                unread_count: unread,
+                refresh_interval_min: None,
+                auto_translate: false,
+                open_mode: None,
+            })
+        })
+        .await
 }
 /// Validate a parser's configuration with a real upstream round-trip. For the
 /// X parser this fetches `handle`'s latest timeline page; success means the
@@ -988,17 +1022,14 @@ pub async fn test_parser(
         parsers::X => {
             let handle = parsers::x::sanitize_handle_input(&handle)
                 .ok_or_else(|| AppError::code(parsers::x::CODE_HANDLE_INVALID))?;
-            let (auth_token, ct0) = {
-                let conn = state.read().await;
-                parsers::x_credentials(&conn)
-            }
-            .ok_or_else(|| AppError::code(parsers::x::CODE_AUTH_REQUIRED))?;
+            let (auth_token, ct0) = state
+                .db
+                .read(parsers::x_credentials)
+                .await
+                .ok_or_else(|| AppError::code(parsers::x::CODE_AUTH_REQUIRED))?;
 
             let client = state.http();
-            let mut parser_state = {
-                let conn = state.read().await;
-                parsers::x::XState::load(&conn)
-            };
+            let mut parser_state = state.db.read(parsers::x::XState::load).await;
             // The test fetch enriches article tweets like any other — but the
             // test flow ingests nothing. Persisting the marks would make the
             // natural follow-up (subscribe the handle just tested) skip
@@ -1017,10 +1048,10 @@ pub async fn test_parser(
             .await
             .map_err(parsers::x::XError::into_app_error)?;
             parser_state.enriched_articles = enriched_before;
-            {
-                let conn = state.db.lock().await;
-                parser_state.save(&conn);
-            }
+            state
+                .db
+                .write(move |conn| parser_state.save(conn))
+                .await;
             Ok(ParserTestResult {
                 article_count: page.tweets.len(),
             })
@@ -1028,14 +1059,15 @@ pub async fn test_parser(
         parsers::XIAOHONGSHU => {
             let profile_id = parsers::xiaohongshu::sanitize_profile_input(&handle)
                 .ok_or_else(|| AppError::code(parsers::xiaohongshu::CODE_HANDLE_INVALID))?;
-            let cookie = {
-                let conn = state.read().await;
-                parsers::cookie_credentials(&conn, parsers::XIAOHONGSHU)
-            };
-            let client = {
-                let conn = state.read().await;
-                fetch::build_parser_client(&conn)
-            };
+            let (cookie, client) = state
+                .db
+                .read(|conn| {
+                    (
+                        parsers::cookie_credentials(conn, parsers::XIAOHONGSHU),
+                        fetch::build_parser_client(conn),
+                    )
+                })
+                .await;
             let page =
                 parsers::xiaohongshu::fetch_user_notes(&client, &profile_id, cookie.as_deref())
                     .await
@@ -1047,14 +1079,15 @@ pub async fn test_parser(
         parsers::KUAISHOU => {
             let user_id = parsers::kuaishou::sanitize_profile_input(&handle)
                 .ok_or_else(|| AppError::code(parsers::kuaishou::CODE_HANDLE_INVALID))?;
-            let cookie = {
-                let conn = state.read().await;
-                parsers::cookie_credentials(&conn, parsers::KUAISHOU)
-            };
-            let client = {
-                let conn = state.read().await;
-                fetch::build_parser_client(&conn)
-            };
+            let (cookie, client) = state
+                .db
+                .read(|conn| {
+                    (
+                        parsers::cookie_credentials(conn, parsers::KUAISHOU),
+                        fetch::build_parser_client(conn),
+                    )
+                })
+                .await;
             let page = parsers::kuaishou::fetch_creator_page(&client, &user_id, cookie.as_deref())
                 .await
                 .map_err(parsers::kuaishou::KsError::into_app_error)?;
@@ -1116,22 +1149,23 @@ pub async fn search_feed_directory(
 
 #[tauri::command]
 pub async fn delete_feed(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    let feed_opt = {
-        let conn = state.read().await;
-        db::feed_by_id(&conn, id)?
-    };
-    let conn = state.db.lock().await;
-    db::delete_feed(&conn, id)?;
-    if let Some(feed) = feed_opt {
-        if feed.source_type == SourceType::X.as_str() {
-            if let Some(handle) = parsers::x::handle_from_feed_url(&feed.feed_url) {
-                let mut parser_state = parsers::x::XState::load(&conn);
-                parser_state.clear_enrichment(&handle);
-                parser_state.save(&conn);
+    let feed_opt = state.db.read(move |conn| db::feed_by_id(conn, id)).await?;
+    state
+        .db
+        .write(move |conn| {
+            db::delete_feed(conn, id)?;
+            if let Some(feed) = feed_opt {
+                if feed.source_type == SourceType::X.as_str() {
+                    if let Some(handle) = parsers::x::handle_from_feed_url(&feed.feed_url) {
+                        let mut parser_state = parsers::x::XState::load(conn);
+                        parser_state.clear_enrichment(&handle);
+                        parser_state.save(conn);
+                    }
+                }
             }
-        }
-    }
-    Ok(())
+            Ok(())
+        })
+        .await
 }
 
 #[tauri::command]
@@ -1140,8 +1174,10 @@ pub async fn move_feed(
     id: i64,
     folder_id: Option<i64>,
 ) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::move_feed(&conn, id, folder_id)
+    state
+        .db
+        .write(move |conn| db::move_feed(conn, id, folder_id))
+        .await
 }
 
 /// Set a feed's per-feed refresh interval. `None` reverts it to the global
@@ -1153,8 +1189,10 @@ pub async fn set_feed_refresh_interval(
     id: i64,
     minutes: Option<i64>,
 ) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::set_feed_refresh_interval(&conn, id, minutes)
+    state
+        .db
+        .write(move |conn| db::set_feed_refresh_interval(conn, id, minutes))
+        .await
 }
 
 /// Toggle a feed's auto-translate flag. When on, opening any article from this
@@ -1165,8 +1203,10 @@ pub async fn set_feed_auto_translate(
     id: i64,
     enabled: bool,
 ) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::set_feed_auto_translate(&conn, id, enabled)
+    state
+        .db
+        .write(move |conn| db::set_feed_auto_translate(conn, id, enabled))
+        .await
 }
 
 /// Set a feed's per-feed open mode — how its articles open in the reader pane.
@@ -1183,15 +1223,19 @@ pub async fn set_feed_open_mode(
             return Err(AppError::other(format!("unknown open mode: {m}")));
         }
     }
-    let conn = state.db.lock().await;
-    db::set_feed_open_mode(&conn, id, mode.as_deref())
+    state
+        .db
+        .write(move |conn| db::set_feed_open_mode(conn, id, mode.as_deref()))
+        .await
 }
 
 #[tauri::command]
 pub async fn rename_feed(state: State<'_, AppState>, id: i64, title: String) -> AppResult<()> {
     // `db::rename_feed` trims and rejects an empty title — the one chokepoint.
-    let conn = state.db.lock().await;
-    db::rename_feed(&conn, id, &title)
+    state
+        .db
+        .write(move |conn| db::rename_feed(conn, id, &title))
+        .await
 }
 
 /// Re-point a subscription at a new feed URL (the "edit feed" dialog). The
@@ -1211,10 +1255,11 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
         return Err(AppError::code("noFeedFound"));
     }
 
-    let current = {
-        let conn = state.read().await;
-        db::feed_by_id(&conn, id)?.ok_or_else(|| AppError::code("noFeedFound"))?
-    };
+    let current = state
+        .db
+        .read(move |conn| db::feed_by_id(conn, id))
+        .await?
+        .ok_or_else(|| AppError::code("noFeedFound"))?;
     if current.source_type != "rss" {
         return Err(AppError::code("editUrlUnsupported"));
     }
@@ -1224,12 +1269,16 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
 
     // A different feed already on that URL would silently merge two
     // subscriptions into one row — refuse like `add_feed` does.
-    {
-        let conn = state.read().await;
-        if db::find_feed_by_url(&conn, &url)?.is_some_and(|other| other != id) {
-            return Err(AppError::code("alreadySubscribed"));
-        }
-    }
+    let url_check = url.clone();
+    state
+        .db
+        .read(move |conn| {
+            if db::find_feed_by_url(conn, &url_check)?.is_some_and(|other| other != id) {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+            Ok(())
+        })
+        .await?;
 
     // Validate the new address before writing: fetch, auto-discover on an
     // HTML page, parse. Any failure leaves the feed untouched on the old URL.
@@ -1257,77 +1306,80 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
 
     // Adopt the new document's articles at once, so the sidebar's unread
     // counts are correct before the next scheduled refresh.
-    {
-        let conn = state.db.lock().await;
-        if db::find_feed_by_url(&conn, &feed_url)?.is_some_and(|other| other != id) {
-            return Err(AppError::code("alreadySubscribed"));
-        }
-        // Two edits can race through the network validation above (edit to A,
-        // save, edit to B, save — A's slow fetch lands after B's commit). The
-        // duplicate check can't catch that, so compare the address under the
-        // write lock against the one this command saw when it started, and
-        // refuse to let a stale edit overwrite a newer one. Same lock held
-        // through the transaction below, so nothing can slip in between.
-        let now_url =
-            db::feed_url_by_id(&conn, id)?.ok_or_else(|| AppError::code("noFeedFound"))?;
-        if now_url != current.feed_url {
-            return Err(AppError::code("feedUrlChanged"));
-        }
-        // One transaction: the URL swap, metadata adoption and article import
-        // land together or not at all — a mid-import failure must not leave
-        // the feed pointing at the new document with only some of its
-        // articles. The write half runs via `insert_article_row` because
-        // `upsert_article` opens its own transaction and rusqlite has no
-        // nested BEGIN. Scoped so the non-Send connection guard never crosses
-        // the await below.
-        let tx = conn.unchecked_transaction()?;
-        db::edit_feed_url(&tx, id, &feed_url, source_type, &title)?;
-        let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-        let rules = db::active_rules(&tx).unwrap_or_default();
-        let mut landed = Vec::new();
-        for article in &parsed.articles {
-            if let Some(effects) = db::article_precheck(&tx, id, article, dedup, &rules)? {
-                landed.extend(db::insert_article_with_effects(
-                    &tx,
-                    id,
-                    article,
-                    &effects,
-                )?);
+    let current_feed_url = current.feed_url;
+    state
+        .db
+        .write(move |conn| {
+            if db::find_feed_by_url(conn, &feed_url)?.is_some_and(|other| other != id) {
+                return Err(AppError::code("alreadySubscribed"));
             }
-        }
-        // The document was fetched here, so record it — otherwise the feed
-        // reads as "never refreshed" and the scheduler polls it again right
-        // away.
-        let _ = db::touch_feed(&tx, id);
-        // Adopt the new document's metadata (site URL, description, favicon)
-        // now instead of waiting for the next refresh to fill them in.
-        // `custom_title` already guarded the title inside `edit_feed_url`.
-        let favicon = parsed.icon.clone().or_else(|| {
-            parsed
-                .site_url
-                .as_deref()
-                .and_then(|s| Url::parse(s).ok())
-                .and_then(|u| u.host_str().map(String::from))
-                .map(|h| format!("https://www.google.com/s2/favicons?domain={h}&sz=64"))
-        });
-        db::update_feed_meta(
-            &tx,
-            id,
-            None,
-            parsed.site_url.as_deref(),
-            parsed.description.as_deref(),
-            favicon.as_deref(),
-        )?;
-        tx.commit()?;
-        // Zero-LLM topic attribution for the rows that just landed, as ingest
-        // does. Best effort: a matching failure must never fail the import.
-        for article_id in &landed {
-            let _ = topics::match_single_article_all_topics(&conn, *article_id);
-        }
-    }
+            // Two edits can race through the network validation above (edit to A,
+            // save, edit to B, save — A's slow fetch lands after B's commit). The
+            // duplicate check can't catch that, so compare the address under the
+            // write lock against the one this command saw when it started, and
+            // refuse to let a stale edit overwrite a newer one. Same lock held
+            // through the transaction below, so nothing can slip in between.
+            let now_url =
+                db::feed_url_by_id(conn, id)?.ok_or_else(|| AppError::code("noFeedFound"))?;
+            if now_url != current_feed_url {
+                return Err(AppError::code("feedUrlChanged"));
+            }
+            // One transaction: the URL swap, metadata adoption and article import
+            // land together or not at all — a mid-import failure must not leave
+            // the feed pointing at the new document with only some of its
+            // articles. The write half runs via `insert_article_row` because
+            // `upsert_article` opens its own transaction and rusqlite has no
+            // nested BEGIN.
+            let tx = conn.unchecked_transaction()?;
+            db::edit_feed_url(&tx, id, &feed_url, source_type, &title)?;
+            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+            let rules = db::active_rules(&tx).unwrap_or_default();
+            let mut landed = Vec::new();
+            for article in &parsed.articles {
+                if let Some(effects) = db::article_precheck(&tx, id, article, dedup, &rules)? {
+                    landed.extend(db::insert_article_with_effects(
+                        &tx, id, article, &effects,
+                    )?);
+                }
+            }
+            // The document was fetched here, so record it — otherwise the feed
+            // reads as "never refreshed" and the scheduler polls it again right
+            // away.
+            let _ = db::touch_feed(&tx, id);
+            // Adopt the new document's metadata (site URL, description, favicon)
+            // now instead of waiting for the next refresh to fill them in.
+            // `custom_title` already guarded the title inside `edit_feed_url`.
+            let favicon = parsed.icon.clone().or_else(|| {
+                parsed
+                    .site_url
+                    .as_deref()
+                    .and_then(|s| Url::parse(s).ok())
+                    .and_then(|u| u.host_str().map(String::from))
+                    .map(|h| format!("https://www.google.com/s2/favicons?domain={h}&sz=64"))
+            });
+            db::update_feed_meta(
+                &tx,
+                id,
+                None,
+                parsed.site_url.as_deref(),
+                parsed.description.as_deref(),
+                favicon.as_deref(),
+            )?;
+            tx.commit()?;
+            // Zero-LLM topic attribution for the rows that just landed, as ingest
+            // does. Best effort: a matching failure must never fail the import.
+            for article_id in &landed {
+                let _ = topics::match_single_article_all_topics(conn, *article_id);
+            }
+            Ok(())
+        })
+        .await?;
 
-    let conn = state.read().await;
-    db::feed_by_id(&conn, id)?.ok_or_else(|| AppError::code("noFeedFound"))
+    state
+        .db
+        .read(move |conn| db::feed_by_id(conn, id))
+        .await?
+        .ok_or_else(|| AppError::code("noFeedFound"))
 }
 
 /// Refresh every feed, streaming progress to the frontend over `on_progress`.
@@ -1361,17 +1413,21 @@ pub async fn list_articles(
     offset: i64,
     triage_filter: Option<TriageFilter>,
 ) -> AppResult<Vec<ArticleSummary>> {
-    let conn = state.read().await;
-    db::list_articles_with_triage(
-        &conn,
-        &query,
-        unread_only,
-        search.as_deref(),
-        oldest_first,
-        limit,
-        offset,
-        triage_filter.unwrap_or_default(),
-    )
+    state
+        .db
+        .read(move |conn| {
+            db::list_articles_with_triage(
+                conn,
+                &query,
+                unread_only,
+                search.as_deref(),
+                oldest_first,
+                limit,
+                offset,
+                triage_filter.unwrap_or_default(),
+            )
+        })
+        .await
 }
 
 /// 0-based position of `article_id` in the list `query` would produce (same
@@ -1387,21 +1443,24 @@ pub async fn article_index(
     article_id: i64,
     triage_filter: Option<TriageFilter>,
 ) -> AppResult<Option<i64>> {
-    let conn = state.read().await;
-    db::article_index(
-        &conn,
-        &query,
-        unread_only,
-        oldest_first,
-        article_id,
-        triage_filter,
-    )
+    state
+        .db
+        .read(move |conn| {
+            db::article_index(
+                conn,
+                &query,
+                unread_only,
+                oldest_first,
+                article_id,
+                triage_filter,
+            )
+        })
+        .await
 }
 
 #[tauri::command]
 pub async fn get_article(state: State<'_, AppState>, id: i64) -> AppResult<ArticleDetail> {
-    let conn = state.read().await;
-    db::get_article(&conn, id)
+    state.db.read(move |conn| db::get_article(conn, id)).await
 }
 
 /// Queue a read/starred change for FreshRSS, but only when a server is linked.
@@ -1422,9 +1481,14 @@ async fn refresh_unread_surfaces(app: &AppHandle) {
 pub async fn mark_read(app: AppHandle, id: i64, read: bool) -> AppResult<()> {
     {
         let state = app.state::<AppState>();
-        let conn = state.db.lock().await;
-        db::set_read(&conn, id, read)?;
-        enqueue_if_connected(&conn, id, "read", read);
+        state
+            .db
+            .write(move |conn| {
+                db::set_read(conn, id, read)?;
+                enqueue_if_connected(conn, id, "read", read);
+                Ok::<(), AppError>(())
+            })
+            .await?;
     }
     refresh_unread_surfaces(&app).await;
     Ok(())
@@ -1432,31 +1496,37 @@ pub async fn mark_read(app: AppHandle, id: i64, read: bool) -> AppResult<()> {
 
 #[tauri::command]
 pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<()> {
-    let state = app.state::<AppState>();
-    let conn = state.db.lock().await;
-    let was_starred: bool = conn
-        .query_row(
-            "SELECT is_starred FROM articles WHERE id = ?1",
-            rusqlite::params![id],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(|v| v != 0)
-        .unwrap_or(false);
-    db::set_starred(&conn, id, starred)?;
-    enqueue_if_connected(&conn, id, "starred", starred);
-    // Only a transition into starred is a new interest signal: repeated
-    // `starred=true` writes must not keep inflating the same tag weights.
-    let newly_starred = starred && !was_starred;
-    if newly_starred {
-        bump_article_tags(&conn, id, 0.9);
-        // Other unread articles sharing these tags may now deserve a higher
-        // score. Recompute with zero LLM calls; a failure here must not undo
-        // the star, so it is logged rather than propagated.
-        if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
-            log::warn!("triage recompute after star failed: {e}");
-        }
-    }
-    drop(conn);
+    let newly_starred = {
+        let state = app.state::<AppState>();
+        state
+            .db
+            .write(move |conn| {
+                let was_starred: bool = conn
+                    .query_row(
+                        "SELECT is_starred FROM articles WHERE id = ?1",
+                        rusqlite::params![id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|v| v != 0)
+                    .unwrap_or(false);
+                db::set_starred(conn, id, starred)?;
+                enqueue_if_connected(conn, id, "starred", starred);
+                // Only a transition into starred is a new interest signal: repeated
+                // `starred=true` writes must not keep inflating the same tag weights.
+                let newly_starred = starred && !was_starred;
+                if newly_starred {
+                    bump_article_tags(conn, id, 0.9);
+                    // Other unread articles sharing these tags may now deserve a higher
+                    // score. Recompute with zero LLM calls; a failure here must not undo
+                    // the star, so it is logged rather than propagated.
+                    if let Err(e) = triage::recompute_unread_triage_scores(conn) {
+                        log::warn!("triage recompute after star failed: {e}");
+                    }
+                }
+                Ok::<bool, AppError>(newly_starred)
+            })
+            .await?
+    };
     if newly_starred {
         let _ = app.emit("triage-updated", ());
     }
@@ -1465,16 +1535,20 @@ pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<(
 
 #[tauri::command]
 pub async fn mark_read_later(state: State<'_, AppState>, id: i64, value: bool) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::set_read_later(&conn, id, value)
+    state
+        .db
+        .write(move |conn| db::set_read_later(conn, id, value))
+        .await
 }
 
 #[tauri::command]
 pub async fn mark_all_read(app: AppHandle, query: ArticleQuery) -> AppResult<usize> {
     let n = {
         let state = app.state::<AppState>();
-        let conn = state.db.lock().await;
-        db::mark_all_read(&conn, &query, db::is_freshrss_connected(&conn))?
+        state
+            .db
+            .write(move |conn| db::mark_all_read(conn, &query, db::is_freshrss_connected(conn)))
+            .await?
     };
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
@@ -1492,8 +1566,7 @@ pub struct SmartCounts {
 
 #[tauri::command]
 pub async fn smart_counts(state: State<'_, AppState>) -> AppResult<SmartCounts> {
-    let conn = state.read().await;
-    let (unread, starred, read_later, ai_dedup) = db::smart_counts(&conn)?;
+    let (unread, starred, read_later, ai_dedup) = state.db.read(db::smart_counts).await?;
     Ok(SmartCounts {
         unread,
         starred,
@@ -1521,30 +1594,27 @@ pub(crate) async fn extract_fulltext_with_state(
     // logged-out landing page: "Log in or sign up", "Relevant people",
     // "What's happening", the footer — which then replaces the real post.
     // Refused here so the desktop app *and* the agent CLI are both protected.
-    {
-        let conn = state.read().await;
-        let source_type = db::article_feed_source_type(&conn, article_id)?;
-        if source_type
-            .as_deref()
-            .is_some_and(crate::ingestion::parsers::is_parser_source_type)
-        {
-            return Err(AppError::code("parserNoExtract"));
-        }
-    }
-    let url = {
-        let conn = state.read().await;
-        let detail = db::get_article(&conn, article_id)?;
-        // An AI-merged digest has no source page: its `url` is NULL by
-        // construction and its body is already the complete merged text.
-        // Refuse extraction like any url-less article — the `noArticleUrl`
-        // code is localised in all three UI languages.
-        if detail.article_kind == "ai_merged" || detail.source_type == "ai_dedup" {
-            return Err(AppError::code("noArticleUrl"));
-        }
-        detail
-            .url
-            .ok_or_else(|| AppError::code("noArticleUrl"))?
-    };
+    let url = state
+        .db
+        .read(move |conn| {
+            let source_type = db::article_feed_source_type(conn, article_id)?;
+            if source_type
+                .as_deref()
+                .is_some_and(crate::ingestion::parsers::is_parser_source_type)
+            {
+                return Err(AppError::code("parserNoExtract"));
+            }
+            let detail = db::get_article(conn, article_id)?;
+            // An AI-merged digest has no source page: its `url` is NULL by
+            // construction and its body is already the complete merged text.
+            // Refuse extraction like any url-less article — the `noArticleUrl`
+            // code is localised in all three UI languages.
+            if detail.article_kind == "ai_merged" || detail.source_type == "ai_dedup" {
+                return Err(AppError::code("noArticleUrl"));
+            }
+            detail.url.ok_or_else(|| AppError::code("noArticleUrl"))
+        })
+        .await?;
 
     let http = state.http();
     let (bytes, ct, final_url) = fetch::get(&http, &url).await?;
@@ -1561,8 +1631,13 @@ pub(crate) async fn extract_fulltext_with_state(
             .map_err(|e| AppError::other(format!("extraction task: {e}")))??;
     let image_url = sanitize::first_image(&extracted).or(lead_image);
 
-    let conn = state.db.lock().await;
-    db::set_extracted_html(&conn, article_id, &extracted, image_url.as_deref())?;
+    let extracted_for_db = extracted.clone();
+    state
+        .db
+        .write(move |conn| {
+            db::set_extracted_html(conn, article_id, &extracted_for_db, image_url.as_deref())
+        })
+        .await?;
     Ok(extracted)
 }
 
@@ -1714,34 +1789,38 @@ pub async fn import_opml(app: AppHandle, content: String) -> AppResult<usize> {
     let imported = opml::parse(&content)?;
     let count = {
         let state = app.state::<AppState>();
-        let conn = state.db.lock().await;
-        // One transaction for the whole import — a mid-list failure rolls
-        // back rather than leaving feeds (and auto-created folders) partly
-        // imported.
-        let tx = conn.unchecked_transaction()?;
-        let mut added = 0;
-        for feed in imported {
-            if db::find_feed_by_url(&tx, &feed.feed_url)?.is_some() {
-                continue;
-            }
-            let folder_id = match &feed.folder {
-                Some(name) => Some(db::folder_id_by_name(&tx, name)?),
-                None => None,
-            };
-            let source_type = parse::detect_source_type(&feed.feed_url);
-            db::insert_feed(
-                &tx,
-                &feed.feed_url,
-                None,
-                &feed.title,
-                None,
-                source_type,
-                folder_id,
-            )?;
-            added += 1;
-        }
-        tx.commit()?;
-        added
+        state
+            .db
+            .write(move |conn| {
+                // One transaction for the whole import — a mid-list failure rolls
+                // back rather than leaving feeds (and auto-created folders) partly
+                // imported.
+                let tx = conn.unchecked_transaction()?;
+                let mut added = 0;
+                for feed in imported {
+                    if db::find_feed_by_url(&tx, &feed.feed_url)?.is_some() {
+                        continue;
+                    }
+                    let folder_id = match &feed.folder {
+                        Some(name) => Some(db::folder_id_by_name(&tx, name)?),
+                        None => None,
+                    };
+                    let source_type = parse::detect_source_type(&feed.feed_url);
+                    db::insert_feed(
+                        &tx,
+                        &feed.feed_url,
+                        None,
+                        &feed.title,
+                        None,
+                        source_type,
+                        folder_id,
+                    )?;
+                    added += 1;
+                }
+                tx.commit()?;
+                Ok::<usize, AppError>(added)
+            })
+            .await?
     };
     // Newly imported feeds have no articles yet — kick off a refresh. Pass
     // wait_if_busy so it queues behind any in-flight refresh instead of
@@ -1755,8 +1834,7 @@ pub async fn import_opml(app: AppHandle, content: String) -> AppResult<usize> {
 
 #[tauri::command]
 pub async fn export_opml(state: State<'_, AppState>) -> AppResult<String> {
-    let conn = state.read().await;
-    let feeds = db::feeds_for_export(&conn)?;
+    let feeds = state.db.read(db::feeds_for_export).await?;
     opml::build(&feeds)
 }
 
@@ -1819,10 +1897,10 @@ async fn folo_request_context(
     token: Option<String>,
 ) -> (reqwest::Client, Option<String>) {
     let client = state.http.read().unwrap().clone();
-    let stored = {
-        let conn = state.db.lock().await;
-        db::get_setting(&conn, "folo_token").ok().flatten()
-    };
+    let stored = state
+        .db
+        .read(|conn| db::get_setting(conn, "folo_token").ok().flatten())
+        .await;
     let token = token
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
@@ -1904,10 +1982,10 @@ pub async fn import_folo_list(
         let (rows, unsupported) = folo::to_imported(&list, map_twitter, None);
         // The whole import runs in one transaction inside papr-core; the
         // writer lock is held only for its duration, never across the fetch.
-        let (imported, skipped) = {
-            let conn = state.db.lock().await;
-            folo::import_feeds(&conn, &rows, folder_id)?
-        };
+        let (imported, skipped) = state
+            .db
+            .write(move |conn| folo::import_feeds(conn, &rows, folder_id))
+            .await?;
         let truncated_total = list.truncated().then_some(list.feed_count);
         FoloImportReport {
             list_title: list.title,
@@ -1970,8 +2048,10 @@ pub async fn save_text_file(
 
 #[tauri::command]
 pub async fn get_setting(state: State<'_, AppState>, key: String) -> AppResult<Option<String>> {
-    let conn = state.read().await;
-    db::get_setting(&conn, &key)
+    state
+        .db
+        .read(move |conn| db::get_setting(conn, &key))
+        .await
 }
 
 #[tauri::command]
@@ -1992,18 +2072,22 @@ pub async fn set_setting(
         // Write and re-score in one transaction: if the recompute fails, the
         // setting must roll back too, or later batches would read a new
         // threshold that the existing rows never saw.
-        let conn = state.db.lock().await;
-        let tx = conn.unchecked_transaction()?;
-        db::set_setting(&tx, &key, &value)?;
-        triage::recompute_unread_triage_scores(&tx)?;
-        tx.commit()?;
-        drop(conn);
+        state
+            .db
+            .write(move |conn| {
+                let tx = conn.unchecked_transaction()?;
+                db::set_setting(&tx, &key, &value)?;
+                triage::recompute_unread_triage_scores(&tx)?;
+                tx.commit()?;
+                Ok::<(), AppError>(())
+            })
+            .await?;
         let _ = app.emit("triage-updated", ());
     } else {
-        {
-            let conn = state.db.lock().await;
-            db::set_setting(&conn, &key, &value)?;
-        }
+        state
+            .db
+            .write(move |conn| db::set_setting(conn, &key, &value))
+            .await?;
         if embedding_changed {
             // The saved config may now name a different embedding model.
             // Recompute drifted topic centroids with it and rematch in this
@@ -2027,8 +2111,12 @@ pub async fn configure_ai_provider(
     model: Option<String>,
     base_url: Option<String>,
 ) -> AppResult<(String, String)> {
-    let conn = state.db.lock().await;
-    db::configure_ai_provider(&conn, &provider, model.as_deref(), base_url.as_deref())
+    state
+        .db
+        .write(move |conn| {
+            db::configure_ai_provider(conn, &provider, model.as_deref(), base_url.as_deref())
+        })
+        .await
 }
 
 // ─────────────────────────── AI ───────────────────────────
@@ -2123,10 +2211,7 @@ pub async fn search_articles_hybrid(
     }
     let want_lexical = mode != SearchMode::Semantic;
     let want_vector = mode != SearchMode::Exact;
-    let settings = {
-        let conn = state.read().await;
-        EmbeddingSettings::from_conn(&conn)
-    };
+    let settings = state.db.read(EmbeddingSettings::from_conn).await;
     // Do the (potentially slow) inference before taking the read snapshot, so
     // the DB lock is never held across an await.
     let query_vec = if want_vector {
@@ -2137,34 +2222,38 @@ pub async fn search_articles_hybrid(
     // One read transaction so candidate ids, cached vectors, and the hydrated
     // summaries all come from the same snapshot: an id deleted and reused
     // mid-search cannot pair a stale vector with a different article.
-    let conn = state.read().await;
-    let tx = conn.unchecked_transaction()?;
-    let lexical = if want_lexical {
-        search::lexical_search_ranked(&tx, &query, limit * 2)?
-    } else {
-        Vec::new()
-    };
-    let min_similarity = if mode == SearchMode::Semantic {
-        search::SEMANTIC_VECTOR_MIN_SIMILARITY
-    } else {
-        search::HYBRID_VECTOR_MIN_SIMILARITY
-    };
-    let vector_ranks = match query_vec {
-        Some(query_vec) => search::vector_ranks_from_index(
-            &tx,
-            &settings.model_id(),
-            &query_vec,
-            limit * 2,
-            min_similarity,
-        )?,
-        None => Vec::new(),
-    };
-    let exact = if want_lexical {
-        db::exact_title_article_ids(&tx, &query)?
-    } else {
-        HashSet::new()
-    };
-    search::build_hits(&tx, &lexical, &vector_ranks, &exact, want_lexical, limit)
+    state
+        .db
+        .read(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let lexical = if want_lexical {
+                search::lexical_search_ranked(&tx, &query, limit * 2)?
+            } else {
+                Vec::new()
+            };
+            let min_similarity = if mode == SearchMode::Semantic {
+                search::SEMANTIC_VECTOR_MIN_SIMILARITY
+            } else {
+                search::HYBRID_VECTOR_MIN_SIMILARITY
+            };
+            let vector_ranks = match query_vec {
+                Some(query_vec) => search::vector_ranks_from_index(
+                    &tx,
+                    &settings.model_id(),
+                    &query_vec,
+                    limit * 2,
+                    min_similarity,
+                )?,
+                None => Vec::new(),
+            };
+            let exact = if want_lexical {
+                db::exact_title_article_ids(&tx, &query)?
+            } else {
+                HashSet::new()
+            };
+            search::build_hits(&tx, &lexical, &vector_ranks, &exact, want_lexical, limit)
+        })
+        .await
 }
 
 #[tauri::command]
@@ -2174,25 +2263,31 @@ pub async fn get_related_articles(
     limit: Option<usize>,
 ) -> AppResult<Vec<RelatedArticle>> {
     let limit = limit.unwrap_or(5).clamp(1, 10);
-    let conn = state.read().await;
-    let settings = EmbeddingSettings::from_conn(&conn);
-    if settings.engine == "disabled" {
-        return Ok(Vec::new());
-    }
-    search::related_articles(&conn, &settings.model_id(), article_id, limit)
+    state
+        .db
+        .read(move |conn| {
+            let settings = EmbeddingSettings::from_conn(conn);
+            if settings.engine == "disabled" {
+                return Ok(Vec::new());
+            }
+            search::related_articles(conn, &settings.model_id(), article_id, limit)
+        })
+        .await
 }
 
 #[tauri::command]
 pub async fn embedding_get_status(
     state: State<'_, AppState>,
 ) -> AppResult<crate::embeddings::EmbeddingIndexStatus> {
-    let (settings, indexed, total) = {
-        let conn = state.read().await;
-        let settings = EmbeddingSettings::from_conn(&conn);
-        let (indexed, total) =
-            db::embedding_counts(&conn, &settings.model_id(), settings.scope_days)?;
-        (settings, indexed, total)
-    };
+    let (settings, indexed, total) = state
+        .db
+        .read(|conn| {
+            let settings = EmbeddingSettings::from_conn(conn);
+            let (indexed, total) =
+                db::embedding_counts(conn, &settings.model_id(), settings.scope_days)?;
+            Ok::<_, AppError>((settings, indexed, total))
+        })
+        .await?;
     Ok(state.embeddings.status(&settings, indexed, total))
 }
 
@@ -2215,15 +2310,19 @@ pub async fn embedding_download_model(
         // Final status so the settings card can flip to ready/error without a
         // second poll round-trip.
         if let Some(state) = app.try_state::<AppState>() {
-            let conn = state.read().await;
-            let settings = EmbeddingSettings::from_conn(&conn);
-            if let Ok((indexed, total)) =
-                db::embedding_counts(&conn, &settings.model_id(), settings.scope_days)
-            {
+            let counts = state
+                .db
+                .read(|conn| {
+                    let settings = EmbeddingSettings::from_conn(conn);
+                    let counts =
+                        db::embedding_counts(conn, &settings.model_id(), settings.scope_days).ok();
+                    (settings, counts)
+                })
+                .await;
+            if let (settings, Some((indexed, total))) = counts {
                 let status = state.embeddings.status(&settings, indexed, total);
                 let _ = app.emit("embedding:index-progress", status);
             }
-            drop(conn);
             // Startup healing can only run once, and it fails (leaving the
             // centroids stale) while the built-in model is still missing. A
             // successful download is the moment to retry it.
@@ -2252,12 +2351,14 @@ pub async fn embedding_set_paused(state: State<'_, AppState>, paused: bool) -> A
 
 #[tauri::command]
 pub async fn embedding_rebuild_index(state: State<'_, AppState>) -> AppResult<()> {
-    let model_id = {
-        let conn = state.db.lock().await;
-        let settings = EmbeddingSettings::from_conn(&conn);
-        db::delete_embeddings_for_model(&conn, &settings.model_id())?;
-        settings.model_id()
-    };
+    let model_id = state
+        .db
+        .write(|conn| {
+            let settings = EmbeddingSettings::from_conn(conn);
+            db::delete_embeddings_for_model(conn, &settings.model_id())?;
+            Ok::<_, AppError>(settings.model_id())
+        })
+        .await?;
     state.embeddings.invalidate();
     state.embeddings.set_paused(false);
     state.embeddings.wake.notify_waiters();
@@ -2345,6 +2446,11 @@ fn translation_budget_action(
     if bypass || stamp.is_local {
         return TranslationBudgetAction::Continue;
     }
+    let tx = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction().ok())
+        .flatten();
+    let conn = tx.as_deref().unwrap_or(conn);
     let Some((used, limit)) = monthly_cap_exceeded(conn) else {
         return TranslationBudgetAction::Continue;
     };
@@ -2360,18 +2466,20 @@ fn translation_budget_action(
     TranslationBudgetAction::Block { used, limit }
 }
 
-/// Apply the per-batch budget action to an in-flight translation. On
-/// `fallback_local` this swaps the backend and the stamp to the local slot so
-/// the remaining batches run free; on `block` it returns the amounts for the
-/// error banner. `None` means keep translating.
-fn apply_translation_budget<R: Runtime>(
-    conn: &rusqlite::Connection,
+/// Apply a budget verdict to an in-flight translation. On `fallback_local`
+/// this swaps the backend and the stamp to the local slot so the remaining
+/// batches run free; on `block` it returns the amounts for the error banner.
+/// `None` means keep translating.
+///
+/// Both the production pool path and the sync unit-test wrapper share this
+/// logic so the verdict handling cannot drift between them.
+fn apply_translation_budget_action<R: Runtime>(
+    action: TranslationBudgetAction,
     backend: &mut translate::Backend,
     stamp: &mut Option<UsageStamp>,
-    bypass: bool,
     app: Option<&AppHandle<R>>,
 ) -> Option<(f64, f64)> {
-    match translation_budget_action(conn, stamp.as_ref(), bypass) {
+    match action {
         TranslationBudgetAction::Continue => None,
         TranslationBudgetAction::SwitchLocal { cfg, used, limit } => {
             // Rebuild the backend around the local config and re-point the
@@ -2394,6 +2502,24 @@ fn apply_translation_budget<R: Runtime>(
         }
         TranslationBudgetAction::Block { used, limit } => Some((used, limit)),
     }
+}
+
+/// Sync helper retained for the unit tests that exercise the budget policy
+/// against an already-open connection.
+#[cfg(test)]
+fn apply_translation_budget<R: Runtime>(
+    conn: &rusqlite::Connection,
+    backend: &mut translate::Backend,
+    stamp: &mut Option<UsageStamp>,
+    bypass: bool,
+    app: Option<&AppHandle<R>>,
+) -> Option<(f64, f64)> {
+    apply_translation_budget_action(
+        translation_budget_action(conn, stamp.as_ref(), bypass),
+        backend,
+        stamp,
+        app,
+    )
 }
 
 /// A usable local Ollama slot (Strong preferred), for `fallback_local`.
@@ -2585,6 +2711,16 @@ impl UsageStamp {
             log::warn!("could not record AI usage: {e}");
         }
     }
+
+    pub(crate) async fn record_pool(
+        &self,
+        db: &db::DbPool,
+        usage: ai::TokenUsage,
+        status: &'static str,
+    ) {
+        let stamp = self.clone();
+        db.write(move |conn| stamp.record(conn, usage, status)).await;
+    }
 }
 
 /// Surface the budget verdict to the frontend banner. An `ok` verdict is
@@ -2604,14 +2740,21 @@ pub(crate) fn resolve_for_ui(
     task: AiTaskKind,
     bypass: bool,
 ) -> AppResult<ResolvedAiCall> {
-    // Snapshot the amounts for the block banner before the gate. The gate
-    // re-reads them itself when it makes the decision, so a concurrent write
-    // between these two reads can leave the banner showing a stale percentage
-    // (e.g. under 100%) even though the gate blocked. Snapshotting here at
-    // least avoids reporting $0 after a concurrent clear or month rollover.
-    let limit = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
-    let used = db::current_month_cloud_usd(conn).unwrap_or(0.0);
-    match resolve_ai_for_task(conn, task, bypass) {
+    // Snapshot the amounts and routing/budget config together so a concurrent
+    // write (another worker recording usage or `ai_save_routing_config`) cannot
+    // expose a half-written slot or make the block banner disagree with the gate.
+    let (limit, used, resolved) = {
+        let tx = conn
+            .is_autocommit()
+            .then(|| conn.unchecked_transaction())
+            .transpose()?;
+        let rconn = tx.as_deref().unwrap_or(conn);
+        let limit = db::setting_parsed::<f64>(rconn, "ai_budget_monthly_usd", 0.0);
+        let used = db::current_month_cloud_usd(rconn).unwrap_or(0.0);
+        let resolved = resolve_ai_for_task(rconn, task, bypass);
+        (limit, used, resolved)
+    };
+    match resolved {
         Ok(resolved) => {
             let status = &resolved.budget_status;
             // An `ok` from a bypassed or local call must not clear a cloud
@@ -2681,24 +2824,30 @@ fn slot_from_settings(conn: &rusqlite::Connection, prefix: &str) -> AiSlotConfig
 /// local frontend.
 #[tauri::command]
 pub async fn ai_get_routing_config(state: State<'_, AppState>) -> AppResult<AiRoutingConfigDto> {
-    let conn = state.read().await;
-    let task_routes: BTreeMap<String, String> = db::get_setting(&conn, "ai_task_routes")
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    Ok(AiRoutingConfigDto {
-        strong: slot_from_settings(&conn, ""),
-        fast_enabled: db::setting_flag(&conn, "ai_fast_enabled", false),
-        fast: slot_from_settings(&conn, "ai_fast_"),
-        task_routes,
-        monthly_limit_usd: db::setting_parsed::<f64>(&conn, "ai_budget_monthly_usd", 0.0),
-        warn_pct: db::setting_parsed::<u32>(&conn, "ai_budget_warn_pct", 80).clamp(50, 99),
-        exceeded_policy: db::get_setting(&conn, "ai_budget_exceeded_policy")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "block".to_string()),
-    })
+    state
+        .db
+        .read(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
+            let task_routes: BTreeMap<String, String> = db::get_setting(conn, "ai_task_routes")
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            Ok(AiRoutingConfigDto {
+                strong: slot_from_settings(conn, ""),
+                fast_enabled: db::setting_flag(conn, "ai_fast_enabled", false),
+                fast: slot_from_settings(conn, "ai_fast_"),
+                task_routes,
+                monthly_limit_usd: db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0),
+                warn_pct: db::setting_parsed::<u32>(conn, "ai_budget_warn_pct", 80).clamp(50, 99),
+                exceeded_policy: db::get_setting(conn, "ai_budget_exceeded_policy")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "block".to_string()),
+            })
+        })
+        .await
 }
 
 /// Reject a routing/budget config before any of it is persisted.
@@ -2732,41 +2881,45 @@ pub async fn ai_save_routing_config(
     config: AiRoutingConfigDto,
 ) -> AppResult<()> {
     validate_routing_config(&config)?;
-    let conn = state.db.lock().await;
-    let tx = conn.unchecked_transaction()?;
-    for (prefix, slot) in [("", &config.strong), ("ai_fast_", &config.fast)] {
-        for (name, value) in [
-            ("ai_provider", slot.provider.as_str()),
-            ("ai_api_key", slot.api_key.as_str()),
-            ("ai_model", slot.model.as_str()),
-            ("ai_base_url", slot.base_url.as_str()),
-        ] {
-            db::set_setting(&tx, &format!("{prefix}{name}"), value)?;
-        }
-    }
-    db::set_setting(
-        &tx,
-        "ai_fast_enabled",
-        if config.fast_enabled { "true" } else { "false" },
-    )?;
-    db::set_setting(
-        &tx,
-        "ai_task_routes",
-        &serde_json::to_string(&config.task_routes).unwrap_or_else(|_| "{}".to_string()),
-    )?;
-    db::set_setting(
-        &tx,
-        "ai_budget_monthly_usd",
-        &format!("{:.2}", config.monthly_limit_usd.max(0.0)),
-    )?;
-    db::set_setting(
-        &tx,
-        "ai_budget_warn_pct",
-        &config.warn_pct.clamp(50, 99).to_string(),
-    )?;
-    db::set_setting(&tx, "ai_budget_exceeded_policy", &config.exceeded_policy)?;
-    tx.commit()?;
-    Ok(())
+    state
+        .db
+        .write(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            for (prefix, slot) in [("", &config.strong), ("ai_fast_", &config.fast)] {
+                for (name, value) in [
+                    ("ai_provider", slot.provider.as_str()),
+                    ("ai_api_key", slot.api_key.as_str()),
+                    ("ai_model", slot.model.as_str()),
+                    ("ai_base_url", slot.base_url.as_str()),
+                ] {
+                    db::set_setting(&tx, &format!("{prefix}{name}"), value)?;
+                }
+            }
+            db::set_setting(
+                &tx,
+                "ai_fast_enabled",
+                if config.fast_enabled { "true" } else { "false" },
+            )?;
+            db::set_setting(
+                &tx,
+                "ai_task_routes",
+                &serde_json::to_string(&config.task_routes).unwrap_or_else(|_| "{}".to_string()),
+            )?;
+            db::set_setting(
+                &tx,
+                "ai_budget_monthly_usd",
+                &format!("{:.2}", config.monthly_limit_usd.max(0.0)),
+            )?;
+            db::set_setting(
+                &tx,
+                "ai_budget_warn_pct",
+                &config.warn_pct.clamp(50, 99).to_string(),
+            )?;
+            db::set_setting(&tx, "ai_budget_exceeded_policy", &config.exceeded_policy)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
 }
 
 /// Usage summary for the settings ledger card and `papr ai usage`.
@@ -2775,15 +2928,16 @@ pub async fn ai_get_usage_summary(
     state: State<'_, AppState>,
     days: Option<i64>,
 ) -> AppResult<AiUsageSummary> {
-    let conn = state.read().await;
-    db::get_ai_usage_summary(&conn, days.unwrap_or(0))
+    state
+        .db
+        .read(move |conn| db::get_ai_usage_summary(conn, days.unwrap_or(0)))
+        .await
 }
 
 /// Delete every ledger row.
 #[tauri::command]
 pub async fn ai_clear_usage_logs(state: State<'_, AppState>) -> AppResult<usize> {
-    let conn = state.db.lock().await;
-    db::clear_ai_usage_logs(&conn)
+    state.db.write(db::clear_ai_usage_logs).await
 }
 
 /// CSV export of the ledger window.
@@ -2792,8 +2946,10 @@ pub async fn ai_export_usage_csv(
     state: State<'_, AppState>,
     days: Option<i64>,
 ) -> AppResult<String> {
-    let conn = state.read().await;
-    db::export_ai_usage_csv(&conn, days.unwrap_or(0))
+    state
+        .db
+        .read(move |conn| db::export_ai_usage_csv(conn, days.unwrap_or(0)))
+        .await
 }
 
 /// Resolve a translation engine chosen by the caller (the reader's translate
@@ -2886,25 +3042,31 @@ pub async fn ai_test(
     base_url: Option<String>,
     slot: Option<String>,
 ) -> AppResult<ai::TestOutcome> {
-    let cfg = {
-        let conn = state.read().await;
-        // `slot: "fast"` reads the Fast slot's stored values as the fallback;
-        // omitted or anything else uses the Strong (legacy `ai_*`) slot.
-        let prefix = if slot.as_deref() == Some("fast") { "ai_fast_" } else { "" };
-        let stored = |key: &str| db::get_setting(&conn, &format!("{prefix}{key}")).ok().flatten();
-        let tier = if prefix == "ai_fast_" {
-            AiTier::Fast
-        } else {
-            AiTier::Strong
-        };
-        AiConfig::new_for_tier(
-            provider.or_else(|| stored("ai_provider")),
-            api_key.or_else(|| stored("ai_api_key")),
-            model.or_else(|| stored("ai_model")),
-            base_url.or_else(|| stored("ai_base_url")),
-            tier,
-        )?
-    };
+    let cfg = state
+        .db
+        .read(move |conn| {
+            // `slot: "fast"` reads the Fast slot's stored values as the fallback;
+            // omitted or anything else uses the Strong (legacy `ai_*`) slot.
+            let prefix = if slot.as_deref() == Some("fast") {
+                "ai_fast_"
+            } else {
+                ""
+            };
+            let stored = |key: &str| db::get_setting(conn, &format!("{prefix}{key}")).ok().flatten();
+            let tier = if prefix == "ai_fast_" {
+                AiTier::Fast
+            } else {
+                AiTier::Strong
+            };
+            AiConfig::new_for_tier(
+                provider.or_else(|| stored("ai_provider")),
+                api_key.or_else(|| stored("ai_api_key")),
+                model.or_else(|| stored("ai_model")),
+                base_url.or_else(|| stored("ai_base_url")),
+                tier,
+            )
+        })
+        .await?;
     let http = state.http();
     ai::test_connection(&http, &cfg).await
 }
@@ -2920,21 +3082,20 @@ pub async fn ai_summarize(
     bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
-    let (title, body, resolved, system) = {
-        let conn = state.read().await;
-        let (title, body) = db::article_text(&conn, article_id)?;
-        (
-            title,
-            body,
-            resolve_for_ui(
-                &app,
-                &conn,
-                AiTaskKind::Summary,
-                bypass_budget_once.unwrap_or(false),
-            )?,
-            summary_system_prompt(&conn),
-        )
-    };
+    let app_db = app.clone();
+    let bypass = bypass_budget_once.unwrap_or(false);
+    let (title, body, resolved, system) = state
+        .db
+        .read(move |conn| {
+            let (title, body) = db::article_text(conn, article_id)?;
+            Ok::<_, AppError>((
+                title,
+                body,
+                resolve_for_ui(&app_db, conn, AiTaskKind::Summary, bypass)?,
+                summary_system_prompt(conn),
+            ))
+        })
+        .await?;
     // A title-only item (link-aggregator posts, some podcast/video feeds carry
     // no body text) gives the model nothing to summarize. Without this guard it
     // would invent a "summary" from the bare title alone — and that fabricated
@@ -2955,11 +3116,13 @@ pub async fn ai_summarize(
     let outcome = match result {
         Ok(outcome) => {
             let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record(&*state.db.lock().await, outcome.usage, status);
+            stamp.record_pool(&state.db, outcome.usage, status).await;
             outcome
         }
         Err(e) => {
-            stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+            stamp
+                .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                .await;
             return Err(e);
         }
     };
@@ -2968,8 +3131,11 @@ pub async fn ai_summarize(
     // just a truncated fragment — caching that would make the next open show a
     // broken half-summary with no way to regenerate it.
     if outcome.completed && !outcome.text.trim().is_empty() {
-        let conn = state.db.lock().await;
-        db::set_ai_summary(&conn, article_id, outcome.text.trim())?;
+        let text = outcome.text.trim().to_string();
+        state
+            .db
+            .write(move |conn| db::set_ai_summary(conn, article_id, &text))
+            .await?;
     }
     Ok(())
 }
@@ -2991,30 +3157,30 @@ pub async fn ai_ask(
     bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
-    let (resolved, context, lang) = {
-        let conn = state.read().await;
-        let resolved = resolve_for_ui(
-            &app,
-            &conn,
-            AiTaskKind::Chat,
-            bypass_budget_once.unwrap_or(false),
-        )?;
-        // RAG retrieval is recall-oriented: match articles that share *any* of
-        // the question's keywords. `list_articles` AND-joins every search word,
-        // which for a natural-language question matches nothing.
-        let hits = db::search_articles_for_rag(&conn, &question, 6)?;
-        let mut context = String::new();
-        for (id, _title, feed_title) in hits {
-            let (title, body) = db::article_text(&conn, id)?;
-            context.push_str(&format!(
-                "## {} — {}\n{}\n\n",
-                title,
-                feed_title,
-                truncate(&body, 1200)
-            ));
-        }
-        (resolved, context, response_language(&conn))
-    };
+    let app_db = app.clone();
+    let question_db = question.clone();
+    let bypass = bypass_budget_once.unwrap_or(false);
+    let (resolved, context, lang) = state
+        .db
+        .read(move |conn| {
+            let resolved = resolve_for_ui(&app_db, conn, AiTaskKind::Chat, bypass)?;
+            // RAG retrieval is recall-oriented: match articles that share *any* of
+            // the question's keywords. `list_articles` AND-joins every search word,
+            // which for a natural-language question matches nothing.
+            let hits = db::search_articles_for_rag(conn, &question_db, 6)?;
+            let mut context = String::new();
+            for (id, _title, feed_title) in hits {
+                let (title, body) = db::article_text(conn, id)?;
+                context.push_str(&format!(
+                    "## {} — {}\n{}\n\n",
+                    title,
+                    feed_title,
+                    truncate(&body, 1200)
+                ));
+            }
+            Ok::<_, AppError>((resolved, context, response_language(conn)))
+        })
+        .await?;
 
     let system = format!(
         "You answer the user's question using only the provided \
@@ -3035,9 +3201,13 @@ pub async fn ai_ask(
     match &result {
         Ok(outcome) => {
             let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record(&*state.db.lock().await, outcome.usage, status);
+            stamp.record_pool(&state.db, outcome.usage, status).await;
         }
-        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+        Err(_) => {
+            stamp
+                .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                .await;
+        }
     }
     result?;
     Ok(())
@@ -3079,18 +3249,17 @@ pub async fn ai_rate_articles(
     if articles.is_empty() {
         return Ok(vec![]);
     }
-    let (resolved, lang) = {
-        let conn = state.read().await;
-        (
-            resolve_for_ui(
-                &app,
-                &conn,
-                AiTaskKind::Triage,
-                bypass_budget_once.unwrap_or(false),
-            )?,
-            response_language(&conn),
-        )
-    };
+    let app_db = app.clone();
+    let bypass = bypass_budget_once.unwrap_or(false);
+    let (resolved, lang) = state
+        .db
+        .read(move |conn| {
+            Ok::<_, AppError>((
+                resolve_for_ui(&app_db, conn, AiTaskKind::Triage, bypass)?,
+                response_language(conn),
+            ))
+        })
+        .await?;
     // Feed titles / article titles / snippets are attacker-controlled strings,
     // so they ride as one JSON array — pure data, never interleaved with the
     // instructions as prompt-shaped prose (a crafted `id=… | …` line could
@@ -3136,9 +3305,13 @@ pub async fn ai_rate_articles(
     match &outcome {
         Ok(o) => {
             let status = if o.completed { "ok" } else { "cancelled" };
-            stamp.record(&*state.db.lock().await, o.usage, status);
+            stamp.record_pool(&state.db, o.usage, status).await;
         }
-        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+        Err(_) => {
+            stamp
+                .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                .await;
+        }
     }
     let text = outcome?.text;
     let ratings = parse_ai_ratings(&text).ok_or_else(|| AppError::code("aiRateUnparseable"))?;
@@ -3236,19 +3409,18 @@ pub async fn ai_article_chat(
     bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
-    let ((title, body), resolved, lang) = {
-        let conn = state.read().await;
-        (
-            db::article_text(&conn, article_id)?,
-            resolve_for_ui(
-                &app,
-                &conn,
-                AiTaskKind::Chat,
-                bypass_budget_once.unwrap_or(false),
-            )?,
-            response_language(&conn),
-        )
-    };
+    let app_db = app.clone();
+    let bypass = bypass_budget_once.unwrap_or(false);
+    let ((title, body), resolved, lang) = state
+        .db
+        .read(move |conn| {
+            Ok::<_, AppError>((
+                db::article_text(conn, article_id)?,
+                resolve_for_ui(&app_db, conn, AiTaskKind::Chat, bypass)?,
+                response_language(conn),
+            ))
+        })
+        .await?;
     if body.trim().is_empty() {
         return Err(AppError::code("noArticleBody"));
     }
@@ -3295,9 +3467,13 @@ pub async fn ai_article_chat(
     match &result {
         Ok(outcome) => {
             let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record(&*state.db.lock().await, outcome.usage, status);
+            stamp.record_pool(&state.db, outcome.usage, status).await;
         }
-        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+        Err(_) => {
+            stamp
+                .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                .await;
+        }
     }
     result?;
     Ok(())
@@ -3321,19 +3497,18 @@ pub async fn ai_digest(
     bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<()> {
-    let (resolved, articles, lang) = {
-        let conn = state.read().await;
-        (
-            resolve_for_ui(
-                &app,
-                &conn,
-                AiTaskKind::Briefing,
-                bypass_budget_once.unwrap_or(false),
-            )?,
-            db::digest_source(&conn, 30)?,
-            response_language(&conn),
-        )
-    };
+    let app_db = app.clone();
+    let bypass = bypass_budget_once.unwrap_or(false);
+    let (resolved, articles, lang) = state
+        .db
+        .read(move |conn| {
+            Ok::<_, AppError>((
+                resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
+                db::digest_source(conn, 30)?,
+                response_language(conn),
+            ))
+        })
+        .await?;
     if articles.is_empty() {
         return Err(AppError::code("noArticles"));
     }
@@ -3358,9 +3533,13 @@ pub async fn ai_digest(
     match &result {
         Ok(outcome) => {
             let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record(&*state.db.lock().await, outcome.usage, status);
+            stamp.record_pool(&state.db, outcome.usage, status).await;
         }
-        Err(_) => stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error"),
+        Err(_) => {
+            stamp
+                .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                .await;
+        }
     }
     result?;
     Ok(())
@@ -3842,8 +4021,7 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
 
 #[tauri::command]
 pub async fn ai_chat_list_sessions(state: State<'_, AppState>) -> AppResult<Vec<AiChatSession>> {
-    let conn = state.read().await;
-    db::list_ai_sessions(&conn, 50)
+    state.db.read(|conn| db::list_ai_sessions(conn, 50)).await
 }
 
 #[tauri::command]
@@ -3852,8 +4030,10 @@ pub async fn ai_chat_create_session(
     id: String,
     title: Option<String>,
 ) -> AppResult<AiChatSession> {
-    let conn = state.db.lock().await;
-    db::create_ai_session(&conn, &id, title.as_deref().unwrap_or(""))
+    state
+        .db
+        .write(move |conn| db::create_ai_session(conn, &id, title.as_deref().unwrap_or("")))
+        .await
 }
 
 #[tauri::command]
@@ -3862,8 +4042,10 @@ pub async fn ai_chat_rename_session(
     id: String,
     title: String,
 ) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::rename_ai_session(&conn, &id, &title)
+    state
+        .db
+        .write(move |conn| db::rename_ai_session(conn, &id, &title))
+        .await
 }
 
 #[tauri::command]
@@ -3871,8 +4053,10 @@ pub async fn ai_chat_delete_session(state: State<'_, AppState>, id: String) -> A
     // Cancel any in-flight stream for this session before acquiring the DB
     // write lock so a finishing run cannot resurrect the deleted session.
     state.cancel_ai_session_runs(&id);
-    let conn = state.db.lock().await;
-    db::delete_ai_session(&conn, &id)
+    state
+        .db
+        .write(move |conn| db::delete_ai_session(conn, &id))
+        .await
 }
 
 #[tauri::command]
@@ -3880,8 +4064,10 @@ pub async fn ai_chat_get_messages(
     state: State<'_, AppState>,
     session_id: String,
 ) -> AppResult<Vec<AiChatMessageRow>> {
-    let conn = state.read().await;
-    db::list_ai_messages(&conn, &session_id)
+    state
+        .db
+        .read(move |conn| db::list_ai_messages(conn, &session_id))
+        .await
 }
 
 #[tauri::command]
@@ -3943,14 +4129,18 @@ async fn ai_global_chat_inner(
     bypass_budget_once: bool,
     on_token: &Channel<AiEvent>,
 ) -> AppResult<()> {
-    let (resolved, lang, context_text) = {
-        let conn = state.read().await;
-        (
-            resolve_for_ui(app, &conn, AiTaskKind::Chat, bypass_budget_once)?,
-            response_language(&conn),
-            build_context_block(&conn, contexts),
-        )
-    };
+    let app_db = app.clone();
+    let contexts_db = contexts.to_vec();
+    let (resolved, lang, context_text) = state
+        .db
+        .read(move |conn| {
+            Ok::<_, AppError>((
+                resolve_for_ui(&app_db, conn, AiTaskKind::Chat, bypass_budget_once)?,
+                response_language(conn),
+                build_context_block(conn, &contexts_db),
+            ))
+        })
+        .await?;
     let cfg = resolved.cfg.clone();
 
     let attached_section = if context_text.trim().is_empty() {
@@ -4060,23 +4250,27 @@ async fn ai_global_chat_inner(
                     && ai::is_tool_unsupported_error(&e) =>
             {
                 use_tools = false;
-                let fallback_ctx = {
-                    let conn = state.read().await;
-                    let hits = db::search_articles_for_rag(&conn, question, 6).unwrap_or_default();
-                    let mut s = String::new();
-                    for (id, title, feed_title) in hits {
-                        if let Ok((_, body)) = db::article_text(&conn, id) {
-                            s.push_str(&format!(
-                                "\n- [id={}] [{}] {}: {}\n",
-                                id,
-                                feed_title,
-                                title,
-                                truncate(&body, 800)
-                            ));
+                let question_db = question.to_string();
+                let fallback_ctx = state
+                    .db
+                    .read(move |conn| {
+                        let hits =
+                            db::search_articles_for_rag(conn, &question_db, 6).unwrap_or_default();
+                        let mut s = String::new();
+                        for (id, title, feed_title) in hits {
+                            if let Ok((_, body)) = db::article_text(conn, id) {
+                                s.push_str(&format!(
+                                    "\n- [id={}] [{}] {}: {}\n",
+                                    id,
+                                    feed_title,
+                                    title,
+                                    truncate(&body, 800)
+                                ));
+                            }
                         }
-                    }
-                    s
-                };
+                        s
+                    })
+                    .await;
                 if !fallback_ctx.is_empty() {
                     if let Some(ai::ConversationMessage::User(last)) = conv.last_mut() {
                         last.push_str(&format!("\n\nRelevant local articles:{fallback_ctx}"));
@@ -4124,7 +4318,7 @@ async fn ai_global_chat_inner(
         } else {
             "error"
         };
-        stamp.record(&*state.db.lock().await, outcome.usage, round_status);
+        stamp.record_pool(&state.db, outcome.usage, round_status).await;
 
         if !outcome.text.is_empty() {
             if !all_text.is_empty() && !all_text.ends_with('\n') {
@@ -4155,7 +4349,7 @@ async fn ai_global_chat_inner(
         // before any spend, so each further tool round must re-check it or one
         // long agent loop can blow past the limit.
         if !cfg.is_local() && !bypass_budget_once {
-            if let Some((used, limit)) = monthly_cap_exceeded(&*state.read().await) {
+            if let Some((used, limit)) = state.db.read(monthly_cap_exceeded).await {
                 emit_budget_status(app, &blocked_budget_status(used, limit));
                 let err = AppError::code("aiBudgetExceeded");
                 let _ = on_token.send(AiEvent::Error(err.to_string()));
@@ -4182,8 +4376,12 @@ async fn ai_global_chat_inner(
             let (tool_output, summary) = if let Some(err_msg) = &tc.args_error {
                 (format!("Error: {err_msg}"), "invalid args".into())
             } else {
-                let conn = state.read().await;
-                execute_readonly_tool(&conn, &tc.name, &tc.arguments)
+                let tc_name = tc.name.clone();
+                let tc_args = tc.arguments.clone();
+                state
+                    .db
+                    .read(move |conn| execute_readonly_tool(conn, &tc_name, &tc_args))
+                    .await
             };
 
             let _ = on_token.send(AiEvent::ToolResult {
@@ -4219,20 +4417,30 @@ async fn ai_global_chat_inner(
                 } else {
                     serde_json::to_string(&tool_traces).ok()
                 };
-                let mut conn = state.db.lock().await;
-                if !cancel.is_cancelled() {
-                    if let Err(err) = db::save_ai_chat_turn(
-                        &mut conn,
-                        sid,
-                        &default_title,
-                        question,
-                        ctx_json.as_deref(),
-                        all_text.trim(),
-                        tools_json.as_deref(),
-                    ) {
-                        let _ = on_token.send(AiEvent::Error(err.to_string()));
-                        return Err(err);
-                    }
+                let sid = sid.to_string();
+                let question_db = question.to_string();
+                let answer_db = all_text.trim().to_string();
+                let cancel_db = Arc::clone(cancel);
+                if let Err(err) = state
+                    .db
+                    .write_mut(move |conn| {
+                        if cancel_db.is_cancelled() {
+                            return Ok(());
+                        }
+                        db::save_ai_chat_turn(
+                            conn,
+                            &sid,
+                            &default_title,
+                            &question_db,
+                            ctx_json.as_deref(),
+                            &answer_db,
+                            tools_json.as_deref(),
+                        )
+                    })
+                    .await
+                {
+                    let _ = on_token.send(AiEvent::Error(err.to_string()));
+                    return Err(err);
                 }
             }
         }
@@ -4244,14 +4452,15 @@ async fn ai_global_chat_inner(
 
 #[tauri::command]
 pub async fn ai_list_briefings(state: State<'_, AppState>) -> AppResult<Vec<AiBriefing>> {
-    let conn = state.read().await;
-    db::list_ai_briefings(&conn, 40)
+    state.db.read(|conn| db::list_ai_briefings(conn, 40)).await
 }
 
 #[tauri::command]
 pub async fn ai_delete_briefing(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::delete_ai_briefing(&conn, id)
+    state
+        .db
+        .write(move |conn| db::delete_ai_briefing(conn, id))
+        .await
 }
 
 /// Generate a scoped, time-windowed AI briefing with clickable `papr://article/<id>`
@@ -4274,29 +4483,28 @@ pub async fn ai_generate_briefing(
     let days = days.clamp(1, 30);
     let cancel = state.register_ai_run(&run_id, None);
     let res = async {
-        let (resolved, articles, lang) = {
-            let conn = state.read().await;
-            (
-                resolve_for_ui(
-                    &app,
-                    &conn,
-                    AiTaskKind::Briefing,
-                    bypass_budget_once.unwrap_or(false),
-                )?,
-                db::tool_list_recent_articles(
-                    &conn,
-                    feed_id,
-                    folder_id,
-                    None,
-                    unread_only,
-                    starred_only,
-                    false,
-                    Some(days),
-                    40,
-                )?,
-                response_language(&conn),
-            )
-        };
+        let app_db = app.clone();
+        let bypass = bypass_budget_once.unwrap_or(false);
+        let (resolved, articles, lang) = state
+            .db
+            .read(move |conn| {
+                Ok::<_, AppError>((
+                    resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
+                    db::tool_list_recent_articles(
+                        conn,
+                        feed_id,
+                        folder_id,
+                        None,
+                        unread_only,
+                        starred_only,
+                        false,
+                        Some(days),
+                        40,
+                    )?,
+                    response_language(conn),
+                ))
+            })
+            .await?;
         if articles.is_empty() {
             return Err(AppError::code("noArticles"));
         }
@@ -4347,31 +4555,41 @@ pub async fn ai_generate_briefing(
         {
             Ok(o) => {
                 let status = usage_status(o.completed, cancel.is_cancelled());
-                stamp.record(&*state.db.lock().await, o.usage, status);
+                stamp.record_pool(&state.db, o.usage, status).await;
                 o
             }
             Err(e) => {
-                stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+                stamp
+                    .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                    .await;
                 let _ = on_token.send(AiEvent::Error(e.to_string()));
                 return Err(e);
             }
         };
 
-        let saved = if outcome.completed && !cancel.is_cancelled() && !outcome.text.trim().is_empty() {
+        let saved = if outcome.completed && !cancel.is_cancelled() && !outcome.text.trim().is_empty()
+        {
             let title = format!("{scope_label} · {days}d");
-            let conn = state.db.lock().await;
-            if cancel.is_cancelled() {
-                None
-            } else {
-                Some(db::save_ai_briefing(
-                    &conn,
-                    &title,
-                    &scope_label,
-                    days,
-                    article_count,
-                    outcome.text.trim(),
-                )?)
-            }
+            let scope_label_db = scope_label.clone();
+            let text_db = outcome.text.trim().to_string();
+            let cancel_db = Arc::clone(&cancel);
+            state
+                .db
+                .write(move |conn| {
+                    if cancel_db.is_cancelled() {
+                        Ok(None)
+                    } else {
+                        Ok::<_, AppError>(Some(db::save_ai_briefing(
+                            conn,
+                            &title,
+                            &scope_label_db,
+                            days,
+                            article_count,
+                            &text_db,
+                        )?))
+                    }
+                })
+                .await?
         } else {
             None
         };
@@ -4392,10 +4610,10 @@ pub async fn dedup_undo_merge(
     state: State<'_, AppState>,
     merged_article_id: i64,
 ) -> AppResult<UndoDedupResult> {
-    let result = {
-        let conn = state.db.lock().await;
-        db::undo_dedup_merge(&conn, merged_article_id)?
-    };
+    let result = state
+        .db
+        .write(move |conn| db::undo_dedup_merge(conn, merged_article_id))
+        .await?;
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
     Ok(result)
@@ -4409,10 +4627,10 @@ pub async fn dedup_undo_run(
     state: State<'_, AppState>,
     run_id: String,
 ) -> AppResult<UndoDedupResult> {
-    let result = {
-        let conn = state.db.lock().await;
-        db::undo_dedup_run(&conn, &run_id)?
-    };
+    let result = state
+        .db
+        .write(move |conn| db::undo_dedup_run(conn, &run_id))
+        .await?;
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
     Ok(result)
@@ -4515,41 +4733,44 @@ pub async fn ai_dedup_articles(
             .clamp(12, 168);
 
         // One read-lock block for config, language labels and the candidates.
-        let (target_lang, references_heading, virtual_feed_title, candidates) = {
-            let conn = state.read().await;
-            let ui_language = db::get_setting(&conn, "language")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
-            let target_lang = dedup::resolve_target_language(
-                db::get_setting(&conn, "list_translate_mode")
+        let query_db = query.clone();
+        let (target_lang, references_heading, virtual_feed_title, candidates) = state
+            .db
+            .read(move |conn| {
+                let ui_language = db::get_setting(conn, "language")
                     .ok()
                     .flatten()
-                    .as_deref(),
-                db::get_setting(&conn, "translate_target_lang")
-                    .ok()
-                    .flatten()
-                    .as_deref(),
-                ui_language.as_deref(),
-            );
-            let (references_heading, virtual_feed_title) = match ui_language.as_deref() {
-                Some("zh") => ("引用原文", "AI 合并"),
-                Some("ja") => ("引用元の記事", "AI 統合"),
-                _ => ("Sources", "AI Merged"),
-            };
-            let candidates = db::list_dedup_candidates(
-                &conn,
-                &query,
-                window_hours,
-                dedup::candidate_cap(
-                    db::get_setting(&conn, "dedup_max_candidates")
+                    .filter(|s| !s.trim().is_empty());
+                let target_lang = dedup::resolve_target_language(
+                    db::get_setting(conn, "list_translate_mode")
                         .ok()
                         .flatten()
                         .as_deref(),
-                ),
-            )?;
-            (target_lang, references_heading, virtual_feed_title, candidates)
-        };
+                    db::get_setting(conn, "translate_target_lang")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                    ui_language.as_deref(),
+                );
+                let (references_heading, virtual_feed_title) = match ui_language.as_deref() {
+                    Some("zh") => ("引用原文", "AI 合并"),
+                    Some("ja") => ("引用元の記事", "AI 統合"),
+                    _ => ("Sources", "AI Merged"),
+                };
+                let candidates = db::list_dedup_candidates(
+                    conn,
+                    &query_db,
+                    window_hours,
+                    dedup::candidate_cap(
+                        db::get_setting(conn, "dedup_max_candidates")
+                            .ok()
+                            .flatten()
+                            .as_deref(),
+                    ),
+                )?;
+                Ok::<_, AppError>((target_lang, references_heading, virtual_feed_title, candidates))
+            })
+            .await?;
         let candidate_count = candidates.len();
         let _ = on_event.send(DedupEvent::Scanning {
             run_id: run_id.clone(),
@@ -4559,9 +4780,13 @@ pub async fn ai_dedup_articles(
         // would let a hard budget cap fail a zero/one-candidate run that makes
         // no LLM call at all. `resolve_for_ui` pushes the red "paused" banner
         // when the gate hard-blocks, so the UI can explain the refusal.
-        let stage1_resolved = resolve_stage1_for_candidates(candidate_count, || async {
-            let conn = state.read().await;
-            resolve_for_ui(&app, &conn, AiTaskKind::DedupCluster, bypass)
+        let stage1_resolved = resolve_stage1_for_candidates(candidate_count, || {
+            let app_db = app.clone();
+            let db = state.db.clone();
+            async move {
+                db.read(move |conn| resolve_for_ui(&app_db, conn, AiTaskKind::DedupCluster, bypass))
+                    .await
+            }
         })
         .await?;
         let Some(stage1_resolved) = stage1_resolved else {
@@ -4578,7 +4803,7 @@ pub async fn ai_dedup_articles(
             return Ok(());
         };
 
-        let (scope_kind, scope_id): (&str, Option<i64>) = match &query {
+        let (scope_kind, scope_id): (&'static str, Option<i64>) = match &query {
             ArticleQuery::All => ("all", None),
             ArticleQuery::Unread => ("unread", None),
             ArticleQuery::Feed(id) => ("feed", Some(*id)),
@@ -4590,17 +4815,20 @@ pub async fn ai_dedup_articles(
                 ("starred", None)
             }
         };
-        {
-            let conn = state.db.lock().await;
-            db::create_dedup_run(
-                &conn,
-                &run_id,
-                scope_kind,
-                scope_id,
-                window_hours,
-                candidate_count,
-            )?;
-        }
+        let run_id_create = run_id.clone();
+        state
+            .db
+            .write(move |conn| {
+                db::create_dedup_run(
+                    conn,
+                    &run_id_create,
+                    scope_kind,
+                    scope_id,
+                    window_hours,
+                    candidate_count,
+                )
+            })
+            .await?;
 
         // Stage 1: compact same-event clustering. A request failure must
         // leave a terminal run status (`failed`) behind — nothing else would
@@ -4619,19 +4847,20 @@ pub async fn ai_dedup_articles(
         {
             Ok(outcome) => {
                 let status = usage_status(outcome.completed, cancel.is_cancelled());
-                stage1_stamp.record(&*state.db.lock().await, outcome.usage, status);
+                stage1_stamp
+                    .record_pool(&state.db, outcome.usage, status)
+                    .await;
                 outcome
             }
             Err(e) => {
-                {
-                    stage1_stamp.record(
-                        &*state.db.lock().await,
-                        ai::TokenUsage::default(),
-                        "error",
-                    );
-                    let conn = state.db.lock().await;
-                    let _ = db::finish_dedup_run(&conn, &run_id, "failed", 0, 0);
-                }
+                let run_id_fail = run_id.clone();
+                state
+                    .db
+                    .write(move |conn| {
+                        stage1_stamp.record(conn, ai::TokenUsage::default(), "error");
+                        let _ = db::finish_dedup_run(conn, &run_id_fail, "failed", 0, 0);
+                    })
+                    .await;
                 return Err(e);
             }
         };
@@ -4642,10 +4871,13 @@ pub async fn ai_dedup_articles(
         let stage1_cancelled = cancel.is_cancelled();
         if stage1_cancelled || !stage1_outcome.completed {
             let status = if stage1_cancelled { "cancelled" } else { "failed" };
-            {
-                let conn = state.db.lock().await;
-                let _ = db::finish_dedup_run(&conn, &run_id, status, 0, 0);
-            }
+            let run_id_fail = run_id.clone();
+            state
+                .db
+                .write(move |conn| {
+                    let _ = db::finish_dedup_run(conn, &run_id_fail, status, 0, 0);
+                })
+                .await;
             let _ = on_event.send(DedupEvent::Done {
                 run_id: run_id.clone(),
                 candidate_count,
@@ -4662,10 +4894,13 @@ pub async fn ai_dedup_articles(
         {
             Ok(clusters) => clusters,
             Err(e) => {
-                {
-                    let conn = state.db.lock().await;
-                    let _ = db::finish_dedup_run(&conn, &run_id, "failed", 0, 0);
-                }
+                let run_id_fail = run_id.clone();
+                state
+                    .db
+                    .write(move |conn| {
+                        let _ = db::finish_dedup_run(conn, &run_id_fail, "failed", 0, 0);
+                    })
+                    .await;
                 return Err(e);
             }
         };
@@ -4677,10 +4912,11 @@ pub async fn ai_dedup_articles(
             total_sources,
         });
         if total == 0 {
-            {
-                let conn = state.db.lock().await;
-                db::finish_dedup_run(&conn, &run_id, "completed", 0, 0)?;
-            }
+            let run_id_done = run_id.clone();
+            state
+                .db
+                .write(move |conn| db::finish_dedup_run(conn, &run_id_done, "completed", 0, 0))
+                .await?;
             let _ = on_event.send(DedupEvent::Done {
                 run_id: run_id.clone(),
                 candidate_count,
@@ -4734,8 +4970,14 @@ pub async fn ai_dedup_articles(
                     // it, never a silent overshoot.
                     let resolved = {
                         let state_task = app_task.state::<AppState>();
-                        let conn = state_task.db.lock().await;
-                        match resolve_for_ui(&app_task, &conn, AiTaskKind::DedupMerge, bypass_task) {
+                        let app_db = app_task.clone();
+                        match state_task
+                            .db
+                            .read(move |conn| {
+                                resolve_for_ui(&app_db, conn, AiTaskKind::DedupMerge, bypass_task)
+                            })
+                            .await
+                        {
                             Ok(r) => r,
                             // The cap was reached mid-run: the banner is up,
                             // so skip this cluster rather than overspend or
@@ -4763,18 +5005,23 @@ pub async fn ai_dedup_articles(
                     .await;
                     {
                         let state_task = app_task.state::<AppState>();
-                        let conn = state_task.db.lock().await;
                         match &outcome {
                             Ok(o) => {
                                 let status =
                                     usage_status(o.completed, cancel_task.is_cancelled());
-                                stamp_task.record(&conn, o.usage, status);
+                                stamp_task
+                                    .record_pool(&state_task.db, o.usage, status)
+                                    .await;
                             }
-                            Err(_) => stamp_task.record(
-                                &conn,
-                                ai::TokenUsage::default(),
-                                "error",
-                            ),
+                            Err(_) => {
+                                stamp_task
+                                    .record_pool(
+                                        &state_task.db,
+                                        ai::TokenUsage::default(),
+                                        "error",
+                                    )
+                                    .await;
+                            }
                         }
                     }
                     let outcome = outcome?;
@@ -4803,33 +5050,40 @@ pub async fn ai_dedup_articles(
                     // re-check it under the lock: a digest committed after
                     // Cancel was pressed would surprise the user.
                     let state_task = app_task.state::<AppState>();
-                    let conn = state_task.db.lock().await;
-                    if cancel_task.is_cancelled() {
-                        return Ok(None);
-                    }
-                    let merged_article_id = db::commit_dedup_cluster(
-                        &conn,
-                        &db::CommitDedupCluster {
-                            run_id: run_id_task.clone(),
-                            cluster_index: index,
-                            query: query_task,
-                            title: merged.title.clone(),
-                            reason: cluster.reason.clone(),
-                            published_at: merged.published_at.clone(),
-                            content_html: merged.html.clone(),
-                            summary: None,
-                            body_text: merged.body_text.clone(),
-                            image_url: merged.cover_image_url.clone(),
-                            virtual_feed_title: feed_title_task.to_string(),
-                            sources: sources_task.clone(),
-                        },
-                    )?;
-                    drop(conn);
-                    Ok(Some(MergedClusterOutcome {
-                        merged_article_id,
-                        title: merged.title,
-                        source_article_ids: cluster.article_ids.clone(),
-                    }))
+                    let run_id_commit = run_id_task.clone();
+                    let cancel_commit = Arc::clone(&cancel_task);
+                    let reason_commit = cluster.reason.clone();
+                    let article_ids_commit = cluster.article_ids.clone();
+                    state_task
+                        .db
+                        .write(move |conn| {
+                            if cancel_commit.is_cancelled() {
+                                return Ok(None);
+                            }
+                            let merged_article_id = db::commit_dedup_cluster(
+                                conn,
+                                &db::CommitDedupCluster {
+                                    run_id: run_id_commit,
+                                    cluster_index: index,
+                                    query: query_task,
+                                    title: merged.title.clone(),
+                                    reason: reason_commit,
+                                    published_at: merged.published_at.clone(),
+                                    content_html: merged.html.clone(),
+                                    summary: None,
+                                    body_text: merged.body_text.clone(),
+                                    image_url: merged.cover_image_url.clone(),
+                                    virtual_feed_title: feed_title_task.to_string(),
+                                    sources: sources_task,
+                                },
+                            )?;
+                            Ok(Some(MergedClusterOutcome {
+                                merged_article_id,
+                                title: merged.title,
+                                source_article_ids: article_ids_commit,
+                            }))
+                        })
+                        .await
                 }
                 .await;
                 match result {
@@ -4905,15 +5159,19 @@ pub async fn ai_dedup_articles(
 
         let finished = cancel.is_cancelled();
         let status = if finished { "cancelled" } else { "completed" };
-        {
-            let conn = state.db.lock().await;
-            // Best-effort: if this terminal write fails, the Done event below
-            // must still go out — the frontend's whole-run undo entry depends
-            // on it, and the committed digests exist either way. (An undo
-            // still works on a run stuck in `running`; `commit_dedup_cluster`'s
-            // status guard keeps any straggler from writing afterwards.)
-            let _ = db::finish_dedup_run(&conn, &run_id, status, merged_count, source_count);
-        }
+        let run_id_finish = run_id.clone();
+        state
+            .db
+            .write(move |conn| {
+                // Best-effort: if this terminal write fails, the Done event below
+                // must still go out — the frontend's whole-run undo entry depends
+                // on it, and the committed digests exist either way. (An undo
+                // still works on a run stuck in `running`; `commit_dedup_cluster`'s
+                // status guard keeps any straggler from writing afterwards.)
+                let _ =
+                    db::finish_dedup_run(conn, &run_id_finish, status, merged_count, source_count);
+            })
+            .await;
         let _ = on_event.send(DedupEvent::Done {
             run_id: run_id.clone(),
             candidate_count,
@@ -5007,38 +5265,49 @@ pub async fn translate_article_preview(
     } else {
         engine
     };
-    let (title, snippet, sel, stamp, target) = {
-        let conn = state.read().await;
-        let target = if lang.trim().is_empty() {
-            translate_target_lang(&conn)
-        } else {
-            lang
-        };
-        if let Some((title, snippet)) =
-            db::get_preview_translation(&conn, article_id, &target, &engine)?
-        {
-            return Ok(ArticlePreviewTranslation {
-                article_id,
+    enum PreviewLookup {
+        Cached(ArticlePreviewTranslation),
+        Translate(String, String, translate::Selection, Option<UsageStamp>, String),
+    }
+    let app_db = app.clone();
+    let engine_db = engine.clone();
+    let bypass = bypass_budget_once.unwrap_or(false);
+    let (title, snippet, sel, stamp, target) = match state
+        .db
+        .read(move |conn| {
+            let target = if lang.trim().is_empty() {
+                translate_target_lang(conn)
+            } else {
+                lang
+            };
+            if let Some((title, snippet)) =
+                db::get_preview_translation(conn, article_id, &target, &engine_db)?
+            {
+                return Ok::<_, AppError>(PreviewLookup::Cached(ArticlePreviewTranslation {
+                    article_id,
+                    title,
+                    snippet,
+                    lang: target,
+                    engine: engine_db,
+                }));
+            }
+            let (title, body) = db::article_preview_text(conn, article_id)?;
+            let (sel, stamp) =
+                build_translate_selection_for_ui(&app_db, conn, &engine_db, bypass)?;
+            Ok(PreviewLookup::Translate(
                 title,
-                snippet,
-                lang: target,
-                engine,
-            });
+                truncate(body.trim(), db::PREVIEW_SNIPPET_CHARS),
+                sel,
+                stamp,
+                target,
+            ))
+        })
+        .await?
+    {
+        PreviewLookup::Cached(cached) => return Ok(cached),
+        PreviewLookup::Translate(title, snippet, sel, stamp, target) => {
+            (title, snippet, sel, stamp, target)
         }
-        let (title, body) = db::article_preview_text(&conn, article_id)?;
-        let (sel, stamp) = build_translate_selection_for_ui(
-            &app,
-            &conn,
-            &engine,
-            bypass_budget_once.unwrap_or(false),
-        )?;
-        (
-            title,
-            truncate(body.trim(), db::PREVIEW_SNIPPET_CHARS),
-            sel,
-            stamp,
-            target,
-        )
     };
     if title.trim().is_empty() && snippet.trim().is_empty() {
         return Err(AppError::code("noArticleBody"));
@@ -5060,13 +5329,14 @@ pub async fn translate_article_preview(
             // A failed cloud request is still a ledger entry (status error),
             // so the run and its failure are visible in the usage history.
             if let Some(s) = &stamp {
-                s.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+                s.record_pool(&state.db, ai::TokenUsage::default(), "error")
+                    .await;
             }
             return Err(e);
         }
     };
     if let (Some(stamp), Some(usage)) = (&stamp, usage) {
-        stamp.record(&*state.db.lock().await, usage, "ok");
+        stamp.record_pool(&state.db, usage, "ok").await;
     }
     let clean = sanitize::sanitize(raw.trim(), None);
     let translated_title = text_for_selector(&clean, "h1");
@@ -5075,22 +5345,28 @@ pub async fn translate_article_preview(
         return Err(AppError::code("emptyPreviewTranslation"));
     }
 
-    {
-        let conn = state.db.lock().await;
-        let (current_title, current_body) = db::article_preview_text(&conn, article_id)?;
-        let current_snippet = truncate(current_body.trim(), db::PREVIEW_SNIPPET_CHARS);
-        if current_title != title || current_snippet != snippet {
-            return Err(AppError::code("articlePreviewChanged"));
-        }
-        db::set_preview_translation(
-            &conn,
-            article_id,
-            &translated_title,
-            &translated_snippet,
-            &target,
-            &engine,
-        )?;
-    }
+    let translated_title_db = translated_title.clone();
+    let translated_snippet_db = translated_snippet.clone();
+    let target_db = target.clone();
+    let engine_save = engine.clone();
+    state
+        .db
+        .write(move |conn| {
+            let (current_title, current_body) = db::article_preview_text(conn, article_id)?;
+            let current_snippet = truncate(current_body.trim(), db::PREVIEW_SNIPPET_CHARS);
+            if current_title != title || current_snippet != snippet {
+                return Err(AppError::code("articlePreviewChanged"));
+            }
+            db::set_preview_translation(
+                conn,
+                article_id,
+                &translated_title_db,
+                &translated_snippet_db,
+                &target_db,
+                &engine_save,
+            )
+        })
+        .await?;
 
     Ok(ArticlePreviewTranslation {
         article_id,
@@ -5121,26 +5397,31 @@ pub async fn ai_translate(
     on_event: Channel<TranslateEvent>,
 ) -> AppResult<()> {
     let bypass = bypass_budget_once.unwrap_or(false);
-    let (source_html, article_title, sel, stamp, target) = {
-        let conn = state.read().await;
-        let detail = db::get_article(&conn, article_id)?;
-        // Translate the richest body available: the extracted full text when the
-        // user has run extraction, otherwise the feed's own HTML.
-        let source = detail
-            .extracted_html
-            .filter(|s| !s.trim().is_empty())
-            .or(detail.content_html)
-            .unwrap_or_default();
-        // The reader picks the target language and engine per translation; fall
-        // back to the stored default only if the caller sent none.
-        let target = if lang.trim().is_empty() {
-            translate_target_lang(&conn)
-        } else {
-            lang
-        };
-        let (sel, stamp) = build_translate_selection_for_ui(&app, &conn, &engine, bypass)?;
-        (source, detail.title, sel, stamp, target)
-    };
+    let app_db = app.clone();
+    let engine_db = engine.clone();
+    let (source_html, article_title, sel, stamp, target) = state
+        .db
+        .read(move |conn| {
+            let detail = db::get_article(conn, article_id)?;
+            // Translate the richest body available: the extracted full text when the
+            // user has run extraction, otherwise the feed's own HTML.
+            let source = detail
+                .extracted_html
+                .filter(|s| !s.trim().is_empty())
+                .or(detail.content_html)
+                .unwrap_or_default();
+            // The reader picks the target language and engine per translation; fall
+            // back to the stored default only if the caller sent none.
+            let target = if lang.trim().is_empty() {
+                translate_target_lang(conn)
+            } else {
+                lang
+            };
+            let (sel, stamp) =
+                build_translate_selection_for_ui(&app_db, conn, &engine_db, bypass)?;
+            Ok::<_, AppError>((source, detail.title, sel, stamp, target))
+        })
+        .await?;
     if source_html.trim().is_empty() {
         return Err(AppError::code("noArticleBody"));
     }
@@ -5182,8 +5463,12 @@ pub async fn ai_translate(
     // title request must not sink the body translation either: the reader
     // keeps the original title and the body still translates.
     let title_budget = {
-        let conn = state.read().await;
-        apply_translation_budget(&conn, &mut backend, &mut stamp, bypass, Some(&app))
+        let stamp_check = stamp.clone();
+        let action = state
+            .db
+            .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass))
+            .await;
+        apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
     };
     let translated_title = if is_card || article_title.trim().is_empty() {
         None
@@ -5199,7 +5484,7 @@ pub async fn ai_translate(
         {
             Ok((raw, usage)) => {
                 if let (Some(s), Some(u)) = (&title_stamp, usage) {
-                    s.record(&*state.db.lock().await, u, "ok");
+                    s.record_pool(&state.db, u, "ok").await;
                 }
                 let clean = sanitize::sanitize(raw.trim(), None);
                 let text = text_for_selector(&clean, "h1");
@@ -5207,7 +5492,8 @@ pub async fn ai_translate(
             }
             Err(e) => {
                 if let Some(s) = &title_stamp {
-                    s.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+                    s.record_pool(&state.db, ai::TokenUsage::default(), "error")
+                        .await;
                 }
                 log::warn!("article title translation skipped: {e}");
                 None
@@ -5227,8 +5513,12 @@ pub async fn ai_translate(
         // batch: a long article is many cloud calls and must not run past the
         // limit just because the first one fit.
         let exceeded = {
-            let conn = state.read().await;
-            apply_translation_budget(&conn, &mut backend, &mut stamp, bypass, Some(&app))
+            let stamp_check = stamp.clone();
+            let action = state
+                .db
+                .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass))
+                .await;
+            apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
         };
         if let Some((used, limit)) = exceeded {
             emit_budget_status(&app, &blocked_budget_status(used, limit));
@@ -5242,13 +5532,14 @@ pub async fn ai_translate(
             Ok(v) => v,
             Err(e) => {
                 if let Some(s) = &batch_stamp {
-                    s.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+                    s.record_pool(&state.db, ai::TokenUsage::default(), "error")
+                        .await;
                 }
                 return Err(e);
             }
         };
         if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-            s.record(&*state.db.lock().await, u, "ok");
+            s.record_pool(&state.db, u, "ok").await;
         }
         // Engine output (LLM or machine translation) is untrusted, so each batch
         // passes through a sanitizer before it reaches the webview or the
@@ -5287,28 +5578,38 @@ pub async fn ai_translate(
         full.trim().to_string()
     };
     if !final_html.is_empty() {
-        let conn = state.db.lock().await;
-        // Verify neither the original source text nor the title changed (e.g.
-        // upgraded from a title card to full text or edited by a background
-        // refresh) while translation was in flight.
-        let (current_source, current_title) = match db::get_article(&conn, article_id) {
-            Ok(d) => (
-                d.extracted_html
-                    .filter(|s| !s.trim().is_empty())
-                    .or(d.content_html)
-                    .unwrap_or_default(),
-                d.title,
-            ),
-            Err(_) => (String::new(), String::new()),
-        };
-        if current_source == source_html && current_title == article_title {
-            db::set_translation(
-                &conn,
-                article_id,
-                &final_html,
-                &target,
-                translated_title.as_deref(),
-            )?;
+        let final_html_db = final_html.clone();
+        let saved = state
+            .db
+            .write(move |conn| {
+                // Verify neither the original source text nor the title changed (e.g.
+                // upgraded from a title card to full text or edited by a background
+                // refresh) while translation was in flight.
+                let (current_source, current_title) = match db::get_article(conn, article_id) {
+                    Ok(d) => (
+                        d.extracted_html
+                            .filter(|s| !s.trim().is_empty())
+                            .or(d.content_html)
+                            .unwrap_or_default(),
+                        d.title,
+                    ),
+                    Err(_) => (String::new(), String::new()),
+                };
+                if current_source == source_html && current_title == article_title {
+                    db::set_translation(
+                        conn,
+                        article_id,
+                        &final_html_db,
+                        &target,
+                        translated_title.as_deref(),
+                    )?;
+                    Ok::<bool, AppError>(true)
+                } else {
+                    Ok(false)
+                }
+            })
+            .await?;
+        if saved {
             let _ = on_event.send(TranslateEvent::Done { html: final_html });
         } else {
             log::info!(
@@ -5334,8 +5635,7 @@ pub struct StorageStats {
 
 #[tauri::command]
 pub async fn storage_stats(state: State<'_, AppState>) -> AppResult<StorageStats> {
-    let conn = state.read().await;
-    let (db_bytes, article_count, feed_count) = db::storage_stats(&conn)?;
+    let (db_bytes, article_count, feed_count) = state.db.read(db::storage_stats).await?;
     Ok(StorageStats {
         db_bytes,
         article_count,
@@ -5348,8 +5648,10 @@ pub async fn storage_stats(state: State<'_, AppState>) -> AppResult<StorageStats
 pub async fn cleanup_articles(app: AppHandle, days: i64) -> AppResult<usize> {
     let n = {
         let state = app.state::<AppState>();
-        let conn = state.db.lock().await;
-        db::cleanup_old_articles(&conn, days)?
+        state
+            .db
+            .write(move |conn| db::cleanup_old_articles(conn, days))
+            .await?
     };
     let _ = app.emit("feeds-updated", 0);
     Ok(n)
@@ -5358,15 +5660,13 @@ pub async fn cleanup_articles(app: AppHandle, days: i64) -> AppResult<usize> {
 /// Reclaim free database pages.
 #[tauri::command]
 pub async fn vacuum_db(state: State<'_, AppState>) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::vacuum(&conn)
+    state.db.write(db::vacuum).await
 }
 
 /// Clear every stored setting (AI keys, sync credentials, preferences).
 #[tauri::command]
 pub async fn reset_settings(state: State<'_, AppState>) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::reset_settings(&conn)
+    state.db.write(db::reset_settings).await
 }
 
 /// Delete all feeds, folders and articles. Irreversible.
@@ -5374,8 +5674,7 @@ pub async fn reset_settings(state: State<'_, AppState>) -> AppResult<()> {
 pub async fn clear_all_data(app: AppHandle) -> AppResult<()> {
     {
         let state = app.state::<AppState>();
-        let conn = state.db.lock().await;
-        db::clear_all_data(&conn)?;
+        state.db.write(db::clear_all_data).await?;
     }
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
@@ -5388,11 +5687,8 @@ pub async fn clear_all_data(app: AppHandle) -> AppResult<()> {
 /// change takes effect without an app restart.
 #[tauri::command]
 pub async fn apply_network_settings(state: State<'_, AppState>) -> AppResult<()> {
-    let client = {
-        // Pure settings read — use the read pool, not the writer lock.
-        let conn = state.read().await;
-        fetch::build_client_from_settings(&conn)
-    };
+    // Pure settings read — use the read pool, not the writer lock.
+    let client = state.db.read(fetch::build_client_from_settings).await;
     state.set_http(client);
     Ok(())
 }
@@ -5493,42 +5789,55 @@ pub(crate) fn emit_topics_changed(app: &AppHandle) {
 ///
 /// Returns `(centroids applied, matches rebuilt)`.
 pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult<(usize, usize)> {
-    let (settings, stale) = {
-        let conn = state.read().await;
-        let settings = EmbeddingSettings::from_conn(&conn);
-        if settings.engine == "disabled" {
-            drop(conn);
-            // Vector recall is off for good: drop the cached centroids so no
-            // later rematch can resurrect vector-only members, then rebuild
-            // every topic from tags/titles only. Skip the whole pass when no
-            // centroid survives (a previous run already cleaned up).
-            let conn = state.db.lock().await;
-            let topics = db::list_topics(&conn)?;
-            let with_centroid: Vec<i64> = topics
-                .iter()
-                .filter_map(|topic| {
-                    db::topic_centroid(&conn, topic.id)
-                        .ok()
-                        .flatten()
-                        .map(|_| topic.id)
-                })
-                .collect();
-            if with_centroid.is_empty() {
-                return Ok((0, 0));
-            }
+    let (settings, stale) = state
+        .db
+        .read(|conn| {
             let tx = conn.unchecked_transaction()?;
-            for id in &with_centroid {
-                db::set_topic_centroid(&tx, *id, None, None, None)?;
+            let conn = &tx;
+            let settings = EmbeddingSettings::from_conn(conn);
+            if settings.engine == "disabled" {
+                return Ok::<_, AppError>((settings, Vec::new()));
             }
-            let rebuilt = topics::rematch_all(&tx)?;
-            triage::recompute_unread_triage_scores(&tx)?;
-            tx.commit()?;
-            return Ok((with_centroid.len(), rebuilt));
-        }
-        let model = settings.model_id();
-        let stale = topics::stale_centroid_topics(&conn, &model)?;
-        (settings, stale)
-    };
+            let model = settings.model_id();
+            let stale = topics::stale_centroid_topics(conn, &model)?;
+            Ok((settings, stale))
+        })
+        .await?;
+    if settings.engine == "disabled" {
+        // Vector recall is off for good: drop the cached centroids so no
+        // later rematch can resurrect vector-only members, then rebuild
+        // every topic from tags/titles only. Skip the whole pass when no
+        // centroid survives (a previous run already cleaned up).
+        return state
+            .db
+            .write(|conn| {
+                if EmbeddingSettings::from_conn(conn).engine != "disabled" {
+                    return Ok((0, 0));
+                }
+                let topics = db::list_topics(conn)?;
+                let with_centroid: Vec<i64> = topics
+                    .iter()
+                    .filter_map(|topic| {
+                        db::topic_centroid(conn, topic.id)
+                            .ok()
+                            .flatten()
+                            .map(|_| topic.id)
+                    })
+                    .collect();
+                if with_centroid.is_empty() {
+                    return Ok((0, 0));
+                }
+                let tx = conn.unchecked_transaction()?;
+                for id in &with_centroid {
+                    db::set_topic_centroid(&tx, *id, None, None, None)?;
+                }
+                let rebuilt = topics::rematch_all(&tx)?;
+                triage::recompute_unread_triage_scores(&tx)?;
+                tx.commit()?;
+                Ok((with_centroid.len(), rebuilt))
+            })
+            .await;
+    }
     if stale.is_empty() {
         return Ok((0, 0));
     }
@@ -5568,29 +5877,36 @@ pub(crate) async fn refresh_stale_topic_centroids(state: &AppState) -> AppResult
     if items.is_empty() && unusable.is_empty() {
         return Ok((0, 0));
     }
-    let conn = state.db.lock().await;
-    // The user may have switched engines while inference ran; a result for a
-    // model that is no longer live must not overwrite the newer centroid.
-    let current = EmbeddingSettings::from_conn(&conn);
-    let current_model = (current.engine != "disabled").then(|| current.model_id());
-    items.retain(|item| current_model.as_deref() == Some(item.model.as_str()));
-    // One transaction for centroids, matches and scores: a failure halfway
-    // through must not leave a centroid the drift check trusts next to stale
-    // matches and an unrevised score. Inference already finished above, so
-    // nothing here waits on the engine.
-    let tx = conn.unchecked_transaction()?;
-    let (mut applied, mut rebuilt) =
-        topics::apply_recomputed_centroids(&tx, &items, topics::REMATCH_WINDOW_DAYS)?;
-    // A model that is not downloaded (or an engine that cannot embed) still has
-    // to retire the previous model's centroid and rebuild tag/title matches, so
-    // stale memberships do not keep their triage bonus after the switch.
-    let (cleared, rematched) =
-        topics::drop_unusable_centroids_and_rematch(&tx, &unusable, current_model.as_deref())?;
-    applied += cleared;
-    rebuilt += rematched;
-    triage::recompute_unread_triage_scores(&tx)?;
-    tx.commit()?;
-    drop(conn);
+    let (applied, rebuilt, current_model) = state
+        .db
+        .write(move |conn| {
+            // The user may have switched engines while inference ran; a result for a
+            // model that is no longer live must not overwrite the newer centroid.
+            let current = EmbeddingSettings::from_conn(conn);
+            let current_model = (current.engine != "disabled").then(|| current.model_id());
+            items.retain(|item| current_model.as_deref() == Some(item.model.as_str()));
+            // One transaction for centroids, matches and scores: a failure halfway
+            // through must not leave a centroid the drift check trusts next to stale
+            // matches and an unrevised score. Inference already finished above, so
+            // nothing here waits on the engine.
+            let tx = conn.unchecked_transaction()?;
+            let (mut applied, mut rebuilt) =
+                topics::apply_recomputed_centroids(&tx, &items, topics::REMATCH_WINDOW_DAYS)?;
+            // A model that is not downloaded (or an engine that cannot embed) still has
+            // to retire the previous model's centroid and rebuild tag/title matches, so
+            // stale memberships do not keep their triage bonus after the switch.
+            let (cleared, rematched) = topics::drop_unusable_centroids_and_rematch(
+                &tx,
+                &unusable,
+                current_model.as_deref(),
+            )?;
+            applied += cleared;
+            rebuilt += rematched;
+            triage::recompute_unread_triage_scores(&tx)?;
+            tx.commit()?;
+            Ok::<_, AppError>((applied, rebuilt, current_model))
+        })
+        .await?;
     log::info!(
         "recomputed {applied} topic centroid(s) for {} after model drift; {rebuilt} matches rebuilt",
         current_model.as_deref().unwrap_or(""),
@@ -5604,10 +5920,7 @@ async fn compute_centroid_for(
     state: &AppState,
     topic: &topics::NormalizedTopic,
 ) -> Option<(Vec<u8>, String, i64)> {
-    let settings = {
-        let conn = state.read().await;
-        EmbeddingSettings::from_conn(&conn)
-    };
+    let settings = state.db.read(EmbeddingSettings::from_conn).await;
     if settings.engine == "disabled" {
         return None;
     }
@@ -5635,16 +5948,14 @@ fn topic_write<'a>(topic: &'a topics::NormalizedTopic) -> db::TopicWrite<'a> {
 
 #[tauri::command]
 pub async fn list_topics(state: State<'_, AppState>) -> AppResult<Vec<Topic>> {
-    let conn = state.read().await;
-    db::list_topics(&conn)
+    state.db.read(db::list_topics).await
 }
 
 #[tauri::command]
 pub async fn list_topic_overviews(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<TopicOverview>> {
-    let conn = state.read().await;
-    db::list_topic_overviews(&conn)
+    state.db.read(db::list_topic_overviews).await
 }
 
 #[tauri::command]
@@ -5655,31 +5966,33 @@ pub async fn create_topic(
 ) -> AppResult<Topic> {
     let normalized = topics::normalize_input(&input)?;
     let centroid = compute_centroid_for(state.inner(), &normalized).await;
-    let topic = {
-        let conn = state.db.lock().await;
-        // One transaction: a failure in the rematch or the triage rescore must
-        // roll the topic back too, or the command reports an error for a topic
-        // that already exists (a retry would create a duplicate).
-        let tx = conn.unchecked_transaction()?;
-        let id = db::create_topic(&tx, &topic_write(&normalized))?;
-        // Inference ran before the lock: only a vector for the engine that is
-        // live now may be stored. A switch mid-flight leaves the topic with no
-        // centroid, which the drift refresh rebuilds for the new model.
-        let live_model = {
-            let settings = EmbeddingSettings::from_conn(&tx);
-            (settings.engine != "disabled").then(|| settings.model_id())
-        };
-        if let Some((blob, model, dim)) = centroid.as_ref() {
-            if live_model.as_deref() == Some(model.as_str()) {
-                db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
+    let topic = state
+        .db
+        .write(move |conn| {
+            // One transaction: a failure in the rematch or the triage rescore must
+            // roll the topic back too, or the command reports an error for a topic
+            // that already exists (a retry would create a duplicate).
+            let tx = conn.unchecked_transaction()?;
+            let id = db::create_topic(&tx, &topic_write(&normalized))?;
+            // Inference ran before the lock: only a vector for the engine that is
+            // live now may be stored. A switch mid-flight leaves the topic with no
+            // centroid, which the drift refresh rebuilds for the new model.
+            let live_model = {
+                let settings = EmbeddingSettings::from_conn(&tx);
+                (settings.engine != "disabled").then(|| settings.model_id())
+            };
+            if let Some((blob, model, dim)) = centroid.as_ref() {
+                if live_model.as_deref() == Some(model.as_str()) {
+                    db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
+                }
             }
-        }
-        topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS)?;
-        triage::recompute_unread_triage_scores(&tx)?;
-        let topic = db::get_topic(&tx, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
-        tx.commit()?;
-        topic
-    };
+            topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS)?;
+            triage::recompute_unread_triage_scores(&tx)?;
+            let topic = db::get_topic(&tx, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
+            tx.commit()?;
+            Ok::<_, AppError>(topic)
+        })
+        .await?;
     emit_topics_changed(&app);
     Ok(topic)
 }
@@ -5693,69 +6006,76 @@ pub async fn update_topic(
 ) -> AppResult<Topic> {
     let normalized = topics::normalize_input(&input)?;
     let centroid = compute_centroid_for(state.inner(), &normalized).await;
-    let topic = {
-        let conn = state.db.lock().await;
-        let before =
-            db::get_topic(&conn, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
-        let old_text = topics::build_topic_embed_text(
-            &before.name,
-            &before.description,
-            &before.seed_tags,
-        );
-        let new_text = topics::build_topic_embed_text(
-            &normalized.name,
-            &normalized.description,
-            &normalized.seed_tags,
-        );
-        let tx = conn.unchecked_transaction()?;
-        db::update_topic(&tx, id, &topic_write(&normalized))?;
-        // A ready engine refreshes the centroid; a disabled engine clears it so
-        // a stale vector from another model is never scored. An enabled engine
-        // that failed transiently keeps the previous centroid — but only while
-        // it still describes the same text; a changed name/description/seeds
-        // make it meaningless, so it is dropped for a later refresh to rebuild.
-        //
-        // Inference ran before the lock: if the engine switched mid-flight the
-        // vector belongs to a model that is no longer live, so discard it rather
-        // than overwriting a centroid the new engine already has.
-        let settings = EmbeddingSettings::from_conn(&tx);
-        let live_model = (settings.engine != "disabled").then(|| settings.model_id());
-        let accepted = match centroid.as_ref() {
-            Some((_, model, _)) => live_model.as_deref() == Some(model.as_str()),
-            None => false,
-        };
-        if let (true, Some((blob, model, dim))) = (accepted, centroid.as_ref()) {
-            db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
-        } else if settings.engine == "disabled" || old_text != new_text {
-            db::set_topic_centroid(&tx, id, None, None, None)?;
-        }
-        topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS)?;
-        triage::recompute_unread_triage_scores(&tx)?;
-        let topic = db::get_topic(&tx, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
-        tx.commit()?;
-        topic
-    };
+    let topic = state
+        .db
+        .write(move |conn| {
+            let before =
+                db::get_topic(conn, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
+            let old_text = topics::build_topic_embed_text(
+                &before.name,
+                &before.description,
+                &before.seed_tags,
+            );
+            let new_text = topics::build_topic_embed_text(
+                &normalized.name,
+                &normalized.description,
+                &normalized.seed_tags,
+            );
+            let tx = conn.unchecked_transaction()?;
+            db::update_topic(&tx, id, &topic_write(&normalized))?;
+            // A ready engine refreshes the centroid; a disabled engine clears it so
+            // a stale vector from another model is never scored. An enabled engine
+            // that failed transiently keeps the previous centroid — but only while
+            // it still describes the same text; a changed name/description/seeds
+            // make it meaningless, so it is dropped for a later refresh to rebuild.
+            //
+            // Inference ran before the lock: if the engine switched mid-flight the
+            // vector belongs to a model that is no longer live, so discard it rather
+            // than overwriting a centroid the new engine already has.
+            let settings = EmbeddingSettings::from_conn(&tx);
+            let live_model = (settings.engine != "disabled").then(|| settings.model_id());
+            let accepted = match centroid.as_ref() {
+                Some((_, model, _)) => live_model.as_deref() == Some(model.as_str()),
+                None => false,
+            };
+            if let (true, Some((blob, model, dim))) = (accepted, centroid.as_ref()) {
+                db::set_topic_centroid(&tx, id, Some(blob), Some(model), Some(*dim))?;
+            } else if settings.engine == "disabled" || old_text != new_text {
+                db::set_topic_centroid(&tx, id, None, None, None)?;
+            }
+            topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS)?;
+            triage::recompute_unread_triage_scores(&tx)?;
+            let topic = db::get_topic(&tx, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
+            tx.commit()?;
+            Ok::<_, AppError>(topic)
+        })
+        .await?;
     emit_topics_changed(&app);
     Ok(topic)
 }
 
 #[tauri::command]
 pub async fn delete_topic(app: AppHandle, state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    {
-        let conn = state.db.lock().await;
-        let tx = conn.unchecked_transaction()?;
-        db::delete_topic(&tx, id)?;
-        triage::recompute_unread_triage_scores(&tx)?;
-        tx.commit()?;
-    }
+    state
+        .db
+        .write(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            db::delete_topic(&tx, id)?;
+            triage::recompute_unread_triage_scores(&tx)?;
+            tx.commit()?;
+            Ok::<(), AppError>(())
+        })
+        .await?;
     emit_topics_changed(&app);
     Ok(())
 }
 
 #[tauri::command]
 pub async fn reorder_topics(state: State<'_, AppState>, ids: Vec<i64>) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::reorder_topics(&conn, &ids)
+    state
+        .db
+        .write(move |conn| db::reorder_topics(conn, &ids))
+        .await
 }
 
 #[tauri::command]
@@ -5765,19 +6085,19 @@ pub async fn topic_rematch_all(app: AppHandle, state: State<'_, AppState>) -> Ap
     // Committed on its own, before the rematch below: it stays saved even if
     // that rematch fails, so its change must still be announced.
     let (refreshed, _) = refresh_stale_topic_centroids(state.inner()).await?;
-    let outcome = {
-        let conn = state.db.lock().await;
-        // One transaction: a topic failing half-way must not leave the others
-        // rebuilt and the triage scores stale while the command reports an
-        // error and the "topics changed" event is never emitted.
-        (|| -> AppResult<usize> {
+    let outcome = state
+        .db
+        .write(|conn| {
+            // One transaction: a topic failing half-way must not leave the others
+            // rebuilt and the triage scores stale while the command reports an
+            // error and the "topics changed" event is never emitted.
             let tx = conn.unchecked_transaction()?;
             let count = topics::rematch_all(&tx)?;
             triage::recompute_unread_triage_scores(&tx)?;
             tx.commit()?;
-            Ok(count)
-        })()
-    };
+            Ok::<usize, AppError>(count)
+        })
+        .await;
     let count = match outcome {
         Ok(count) => count,
         Err(e) => {
@@ -5801,20 +6121,24 @@ pub async fn topic_preview_matches(
     let centroid = centroid.and_then(|(blob, model, dim)| {
         crate::embeddings::decode_f32_le(&blob).map(|vec| (vec, model, dim))
     });
-    let conn = state.read().await;
-    // Inference ran before the read lock: if the engine switched meanwhile the
-    // vector belongs to the old model, and previewing with it would mix models
-    // (the saving path never would). Drop it and preview tag/title only.
-    let active = topics::active_embedding_model(&conn);
-    let centroid =
-        centroid.filter(|(_, model, _)| active.as_deref() == Some(model.as_str()));
-    topics::preview_matches(
-        &conn,
-        &normalized,
-        centroid
-            .as_ref()
-            .map(|(vec, model, dim)| (vec.as_slice(), model.as_str(), *dim)),
-    )
+    state
+        .db
+        .read(move |conn| {
+            // Inference ran before the read lock: if the engine switched meanwhile the
+            // vector belongs to the old model, and previewing with it would mix models
+            // (the saving path never would). Drop it and preview tag/title only.
+            let active = topics::active_embedding_model(conn);
+            let centroid =
+                centroid.filter(|(_, model, _)| active.as_deref() == Some(model.as_str()));
+            topics::preview_matches(
+                conn,
+                &normalized,
+                centroid
+                    .as_ref()
+                    .map(|(vec, model, dim)| (vec.as_slice(), model.as_str(), *dim)),
+            )
+        })
+        .await
 }
 
 #[tauri::command]
@@ -5831,8 +6155,12 @@ pub async fn topic_suggest_tags(
         .iter()
         .filter_map(|raw| triage::normalize_tag(raw).map(|(norm, _)| norm))
         .collect::<Vec<_>>();
-    let conn = state.read().await;
-    db::suggest_tags(&conn, query.as_deref(), &selected, limit.unwrap_or(40))
+    state
+        .db
+        .read(move |conn| {
+            db::suggest_tags(conn, query.as_deref(), &selected, limit.unwrap_or(40))
+        })
+        .await
 }
 
 #[tauri::command]
@@ -5841,12 +6169,16 @@ pub async fn topic_get_health(
     topic_id: i64,
     window_days: Option<i64>,
 ) -> AppResult<TopicHealthReport> {
-    let conn = state.read().await;
-    topics::compute_health(
-        &conn,
-        topic_id,
-        window_days.unwrap_or(topics::HEALTH_WINDOW_DAYS),
-    )
+    state
+        .db
+        .read(move |conn| {
+            topics::compute_health(
+                conn,
+                topic_id,
+                window_days.unwrap_or(topics::HEALTH_WINDOW_DAYS),
+            )
+        })
+        .await
 }
 
 #[tauri::command]
@@ -5860,12 +6192,18 @@ pub async fn topic_toggle_tag_rule(
     // Read the base definition and the centroid it currently carries. Nothing
     // is written yet: a failed later step must not leave a committed tag rule
     // with stale matches and scores behind.
-    let (before, before_centroid) = {
-        let conn = state.db.lock().await;
-        let before = db::get_topic(&conn, topic_id)?
-            .ok_or_else(|| AppError::code("topicNotFound"))?;
-        (before, db::topic_centroid(&conn, topic_id)?)
-    };
+    let (before, before_centroid) = state
+        .db
+        .read(move |conn| {
+            // One snapshot for both reads: the write half compares against
+            // `before_centroid` to detect a concurrent centroid refresh.
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
+            let before = db::get_topic(conn, topic_id)?
+                .ok_or_else(|| AppError::code("topicNotFound"))?;
+            Ok::<_, AppError>((before, db::topic_centroid(conn, topic_id)?))
+        })
+        .await?;
     let old_text =
         topics::build_topic_embed_text(&before.name, &before.description, &before.seed_tags);
     let planned = topics::planned_tag_rule(&before, &tag, &action)?;
@@ -5873,59 +6211,63 @@ pub async fn topic_toggle_tag_rule(
     let new_text =
         topics::build_topic_embed_text(&planned.name, &planned.description, &planned.seed_tags);
     let computed = compute_centroid_for(state.inner(), &planned).await;
-    {
-        let conn = state.db.lock().await;
-        // Inference ran outside the lock: re-read the definition and apply the
-        // rule to *that* row, so a concurrent non-embedding edit is not
-        // reverted. The lists are identical when nothing changed meanwhile.
-        let current = db::get_topic(&conn, topic_id)?
-            .ok_or_else(|| AppError::code("topicNotFound"))?;
-        let live = topics::planned_tag_rule(&current, &tag, &action)?;
-        let live_text =
-            topics::build_topic_embed_text(&live.name, &live.description, &live.seed_tags);
-        let settings = EmbeddingSettings::from_conn(&conn);
-        let live_model = (settings.engine != "disabled").then(|| settings.model_id());
-        // Only a vector for the live model and the definition being saved now
-        // may be written.
-        let accepted = match &computed {
-            Some((_, model, _)) => {
-                live_model.as_deref() == Some(model.as_str()) && live_text == new_text
+    state
+        .db
+        .write(move |conn| {
+            // Inference ran outside the lock: re-read the definition and apply the
+            // rule to *that* row, so a concurrent non-embedding edit is not
+            // reverted. The lists are identical when nothing changed meanwhile.
+            let current = db::get_topic(conn, topic_id)?
+                .ok_or_else(|| AppError::code("topicNotFound"))?;
+            let live = topics::planned_tag_rule(&current, &tag, &action)?;
+            let live_text =
+                topics::build_topic_embed_text(&live.name, &live.description, &live.seed_tags);
+            let settings = EmbeddingSettings::from_conn(conn);
+            let live_model = (settings.engine != "disabled").then(|| settings.model_id());
+            // Only a vector for the live model and the definition being saved now
+            // may be written.
+            let accepted = match &computed {
+                Some((_, model, _)) => {
+                    live_model.as_deref() == Some(model.as_str()) && live_text == new_text
+                }
+                None => false,
+            };
+            if computed.is_some() && !accepted {
+                log::info!(
+                    "discarding topic {topic_id} centroid: definition or embedding model changed during inference"
+                );
             }
-            None => false,
-        };
-        if computed.is_some() && !accepted {
-            log::info!(
-                "discarding topic {topic_id} centroid: definition or embedding model changed during inference"
-            );
-        }
-        // One transaction: rule, centroid, final matches and triage scores
-        // commit together, and nothing is observable until it does.
-        let tx = conn.unchecked_transaction()?;
-        topics::write_tag_rule(&tx, topic_id, &live)?;
-        if let (true, Some((blob, model, dim))) = (accepted, &computed) {
-            db::set_topic_centroid(&tx, topic_id, Some(blob), Some(model), Some(*dim))?;
-        } else {
-            // Seed edits feed the centroid text: without a fresh vector the old
-            // one no longer describes the live definition. A mute-only change
-            // keeps it. Only the centroid this call started from may be
-            // cleared — a concurrent refresh may already have saved one for the
-            // live model, and that one must survive.
-            let replaced = db::topic_centroid(&tx, topic_id)? != before_centroid;
-            if !replaced && (settings.engine == "disabled" || old_text != new_text) {
-                db::set_topic_centroid(&tx, topic_id, None, None, None)?;
+            // One transaction: rule, centroid, final matches and triage scores
+            // commit together, and nothing is observable until it does.
+            let tx = conn.unchecked_transaction()?;
+            topics::write_tag_rule(&tx, topic_id, &live)?;
+            if let (true, Some((blob, model, dim))) = (accepted, &computed) {
+                db::set_topic_centroid(&tx, topic_id, Some(blob), Some(model), Some(*dim))?;
+            } else {
+                // Seed edits feed the centroid text: without a fresh vector the old
+                // one no longer describes the live definition. A mute-only change
+                // keeps it. Only the centroid this call started from may be
+                // cleared — a concurrent refresh may already have saved one for the
+                // live model, and that one must survive.
+                let replaced = db::topic_centroid(&tx, topic_id)? != before_centroid;
+                if !replaced && (settings.engine == "disabled" || old_text != new_text) {
+                    db::set_topic_centroid(&tx, topic_id, None, None, None)?;
+                }
             }
-        }
-        topics::rematch_topic(&tx, topic_id, topics::REMATCH_WINDOW_DAYS)?;
-        // Tag rules change pinned membership even when no centroid could be
-        // recomputed, so the triage bonus is rebuilt in every path.
-        triage::recompute_unread_triage_scores(&tx)?;
-        tx.commit()?;
-    }
+            topics::rematch_topic(&tx, topic_id, topics::REMATCH_WINDOW_DAYS)?;
+            // Tag rules change pinned membership even when no centroid could be
+            // recomputed, so the triage bonus is rebuilt in every path.
+            triage::recompute_unread_triage_scores(&tx)?;
+            tx.commit()?;
+            Ok::<(), AppError>(())
+        })
+        .await?;
     // Emitted before the health read: the rule is saved whatever happens next.
     emit_topics_changed(&app);
-    let conn = state.read().await;
-    let report =
-        topics::compute_health(&conn, topic_id, topics::HEALTH_WINDOW_DAYS);
+    let report = state
+        .db
+        .read(move |conn| topics::compute_health(conn, topic_id, topics::HEALTH_WINDOW_DAYS))
+        .await;
     // Distinct from a rule failure: by now the rule is saved and announced.
     report.map_err(|e| AppError::other(format!("tag rule saved, but its health report failed: {e}")))
 }
@@ -5936,8 +6278,10 @@ pub async fn topic_list_timeline(
     topic_id: i64,
     days: i64,
 ) -> AppResult<Vec<TopicTimelineDay>> {
-    let conn = state.read().await;
-    topics::timeline(&conn, topic_id, days)
+    state
+        .db
+        .read(move |conn| topics::timeline(conn, topic_id, days))
+        .await
 }
 
 #[tauri::command]
@@ -5950,16 +6294,20 @@ pub async fn topic_list_articles(
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> AppResult<TopicArticlePage> {
-    let conn = state.read().await;
-    topics::list_articles(
-        &conn,
-        topic_id,
-        evidence_filter.as_deref().unwrap_or("all"),
-        briefing_filter.as_deref().unwrap_or("all"),
-        sort_by.as_deref().unwrap_or("score"),
-        limit.unwrap_or(60),
-        offset.unwrap_or(0),
-    )
+    state
+        .db
+        .read(move |conn| {
+            topics::list_articles(
+                conn,
+                topic_id,
+                evidence_filter.as_deref().unwrap_or("all"),
+                briefing_filter.as_deref().unwrap_or("all"),
+                sort_by.as_deref().unwrap_or("score"),
+                limit.unwrap_or(60),
+                offset.unwrap_or(0),
+            )
+        })
+        .await
 }
 
 #[tauri::command]
@@ -5967,8 +6315,10 @@ pub async fn topic_list_for_article(
     state: State<'_, AppState>,
     article_id: i64,
 ) -> AppResult<Vec<TopicMatch>> {
-    let conn = state.read().await;
-    db::topics_for_article(&conn, article_id)
+    state
+        .db
+        .read(move |conn| db::topics_for_article(conn, article_id))
+        .await
 }
 
 #[tauri::command]
@@ -5980,10 +6330,10 @@ pub async fn topic_pin_milestone(
     note: String,
 ) -> AppResult<TopicMilestone> {
     let note: String = note.trim().chars().take(100).collect();
-    let milestone = {
-        let conn = state.db.lock().await;
-        db::upsert_topic_milestone(&conn, topic_id, article_id, &note)?
-    };
+    let milestone = state
+        .db
+        .write(move |conn| db::upsert_topic_milestone(conn, topic_id, article_id, &note))
+        .await?;
     let _ = app.emit("topics-updated", ());
     Ok(milestone)
 }
@@ -5995,10 +6345,10 @@ pub async fn topic_unpin_milestone(
     topic_id: i64,
     article_id: i64,
 ) -> AppResult<()> {
-    {
-        let conn = state.db.lock().await;
-        db::delete_topic_milestone(&conn, topic_id, article_id)?;
-    }
+    state
+        .db
+        .write(move |conn| db::delete_topic_milestone(conn, topic_id, article_id))
+        .await?;
     let _ = app.emit("topics-updated", ());
     Ok(())
 }
@@ -6009,48 +6359,57 @@ pub async fn topic_build_timeline_prompt(
     topic_id: i64,
     days: i64,
 ) -> AppResult<String> {
-    let conn = state.read().await;
-    topics::build_timeline_summary_prompt(&conn, topic_id, days)
+    state
+        .db
+        .read(move |conn| topics::build_timeline_summary_prompt(conn, topic_id, days))
+        .await
 }
 
 // ─────────────────────────── tags ───────────────────────────
 
 #[tauri::command]
 pub async fn list_tags(state: State<'_, AppState>) -> AppResult<Vec<Tag>> {
-    let conn = state.read().await;
-    db::list_tags(&conn)
+    state.db.read(db::list_tags).await
 }
 
 #[tauri::command]
 pub async fn create_tag(state: State<'_, AppState>, name: String) -> AppResult<i64> {
-    let name = name.trim();
+    let name = name.trim().to_string();
     if name.is_empty() {
         return Err(AppError::code("emptyTagName"));
     }
-    let conn = state.db.lock().await;
-    db::create_tag(&conn, name)
+    state
+        .db
+        .write(move |conn| db::create_tag(conn, &name))
+        .await
 }
 
 #[tauri::command]
 pub async fn rename_tag(state: State<'_, AppState>, id: i64, name: String) -> AppResult<()> {
-    let name = name.trim();
+    let name = name.trim().to_string();
     if name.is_empty() {
         return Err(AppError::code("emptyTagName"));
     }
-    let conn = state.db.lock().await;
-    db::rename_tag(&conn, id, name)
+    state
+        .db
+        .write(move |conn| db::rename_tag(conn, id, &name))
+        .await
 }
 
 #[tauri::command]
 pub async fn set_tag_color(state: State<'_, AppState>, id: i64, color: String) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::set_tag_color(&conn, id, &color)
+    state
+        .db
+        .write(move |conn| db::set_tag_color(conn, id, &color))
+        .await
 }
 
 #[tauri::command]
 pub async fn delete_tag(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::delete_tag(&conn, id)
+    state
+        .db
+        .write(move |conn| db::delete_tag(conn, id))
+        .await
 }
 
 /// Attach or detach a tag from one article.
@@ -6061,8 +6420,10 @@ pub async fn set_article_tag(
     tag_id: i64,
     on: bool,
 ) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::set_article_tag(&conn, article_id, tag_id, on)
+    state
+        .db
+        .write(move |conn| db::set_article_tag(conn, article_id, tag_id, on))
+        .await
 }
 
 // ─────────────────────────── filter rules ───────────────────────────
@@ -6077,8 +6438,7 @@ fn validate_rule_conditions(conditions: &[Vec<RuleCondition>]) -> AppResult<()> 
 
 #[tauri::command]
 pub async fn list_rules(state: State<'_, AppState>) -> AppResult<Vec<Rule>> {
-    let conn = state.read().await;
-    db::list_rules(&conn)
+    state.db.read(db::list_rules).await
 }
 
 #[tauri::command]
@@ -6091,8 +6451,12 @@ pub async fn create_rule(
     rewrites: Vec<RuleRewrite>,
 ) -> AppResult<i64> {
     validate_rule_parts(&conditions, &action, &rewrites).map_err(AppError::code)?;
-    let conn = state.db.lock().await;
-    db::create_rule(&conn, name.trim(), feed_id, &conditions, &action, &rewrites)
+    state
+        .db
+        .write(move |conn| {
+            db::create_rule(conn, name.trim(), feed_id, &conditions, &action, &rewrites)
+        })
+        .await
 }
 
 #[tauri::command]
@@ -6108,23 +6472,29 @@ pub async fn update_rule(
     rewrites: Vec<RuleRewrite>,
 ) -> AppResult<()> {
     validate_rule_parts(&conditions, &action, &rewrites).map_err(AppError::code)?;
-    let conn = state.db.lock().await;
-    db::update_rule(
-        &conn,
-        id,
-        name.trim(),
-        enabled,
-        feed_id,
-        &conditions,
-        &action,
-        &rewrites,
-    )
+    state
+        .db
+        .write(move |conn| {
+            db::update_rule(
+                conn,
+                id,
+                name.trim(),
+                enabled,
+                feed_id,
+                &conditions,
+                &action,
+                &rewrites,
+            )
+        })
+        .await
 }
 
 #[tauri::command]
 pub async fn delete_rule(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::delete_rule(&conn, id)
+    state
+        .db
+        .write(move |conn| db::delete_rule(conn, id))
+        .await
 }
 
 /// Apply a rule's action to the already-stored articles it matches and return
@@ -6140,15 +6510,21 @@ pub async fn apply_rule_to_existing(
     rewrites: Vec<RuleRewrite>,
 ) -> AppResult<usize> {
     validate_rule_parts(&conditions, &action, &rewrites).map_err(AppError::code)?;
-    let conn = state.db.lock().await;
-    db::apply_rule_to_existing(&conn, feed_id, &conditions, &action, &rewrites)
+    state
+        .db
+        .write(move |conn| {
+            db::apply_rule_to_existing(conn, feed_id, &conditions, &action, &rewrites)
+        })
+        .await
 }
 
 /// Persist a reordered tag list (ids in the new display order).
 #[tauri::command]
 pub async fn reorder_tags(state: State<'_, AppState>, ids: Vec<i64>) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::reorder_tags(&conn, &ids)
+    state
+        .db
+        .write(move |conn| db::reorder_tags(conn, &ids))
+        .await
 }
 
 #[derive(Serialize)]
@@ -6166,8 +6542,10 @@ pub async fn preview_rule(
     conditions: Vec<Vec<RuleCondition>>,
 ) -> AppResult<RulePreview> {
     validate_rule_conditions(&conditions)?;
-    let conn = state.read().await;
-    let (count, samples) = db::preview_rule(&conn, feed_id, &conditions)?;
+    let (count, samples) = state
+        .db
+        .read(move |conn| db::preview_rule(conn, feed_id, &conditions))
+        .await?;
     Ok(RulePreview { count, samples })
 }
 
@@ -6179,8 +6557,10 @@ pub async fn rule_actions_for_article(
     state: State<'_, AppState>,
     id: i64,
 ) -> AppResult<Vec<String>> {
-    let conn = state.read().await;
-    db::rule_actions_for_article(&conn, id)
+    state
+        .db
+        .read(move |conn| db::rule_actions_for_article(conn, id))
+        .await
 }
 
 // ─────────────────────────── newsletter sources ───────────────────────────
@@ -6249,8 +6629,13 @@ pub async fn add_newsletter_source(
 
     // Reject a duplicate mailbox before doing the (slow) IMAP round-trip.
     {
-        let conn = state.read().await;
-        if db::find_feed_by_url(&conn, &feed_url)?.is_some() {
+        let feed_url_db = feed_url.clone();
+        if state
+            .db
+            .read(move |conn| db::find_feed_by_url(conn, &feed_url_db))
+            .await?
+            .is_some()
+        {
             return Err(AppError::code("alreadySubscribed"));
         }
     }
@@ -6276,29 +6661,35 @@ pub async fn add_newsletter_source(
     };
 
     // Persist the source, then ingest the messages just fetched.
-    let conn = state.db.lock().await;
-    let feed_id = db::insert_newsletter_source(&conn, &feed_url, &title, &cfg)?;
-    let rules = db::active_rules(&conn).unwrap_or_default();
-    // `upsert_article` returns `true` only for genuinely new *unread* rows, so
-    // articles a `read` rule pre-marked read are correctly excluded from the
-    // returned `unread_count` (matching the sidebar's `list_feeds` count).
-    let mut unread = 0i64;
-    for raw in &messages {
-        if let Some(parsed) = newsletter::email_to_article(raw) {
-            if db::upsert_article(&conn, feed_id, &parsed.article, false, &rules)? {
-                unread += 1;
+    let feed_url_db = feed_url.clone();
+    let title_db = title.clone();
+    let (feed_id, unread, last_fetched_at) = state
+        .db
+        .write(move |conn| -> AppResult<(i64, i64, Option<String>)> {
+            let feed_id = db::insert_newsletter_source(conn, &feed_url_db, &title_db, &cfg)?;
+            let rules = db::active_rules(conn).unwrap_or_default();
+            // `upsert_article` returns `true` only for genuinely new *unread* rows, so
+            // articles a `read` rule pre-marked read are correctly excluded from the
+            // returned `unread_count` (matching the sidebar's `list_feeds` count).
+            let mut unread = 0i64;
+            for raw in &messages {
+                if let Some(parsed) = newsletter::email_to_article(raw) {
+                    if db::upsert_article(conn, feed_id, &parsed.article, false, &rules)? {
+                        unread += 1;
+                    }
+                }
             }
-        }
-    }
-    // Record that the mailbox was just polled. The IMAP fetch above is a
-    // genuine, successful refresh of this source — without this the feed's
-    // `last_fetched_at` stays NULL and the sidebar reads it as "never
-    // refreshed" until the next scheduler tick (up to the refresh interval
-    // away). Mirrors `touch_feed` in `scheduler::poll_newsletters` for the
-    // background poll, and the same handling `add_feed` applies.
-    let _ = db::touch_feed(&conn, feed_id);
-    let last_fetched_at = db::feed_last_fetched(&conn, feed_id).ok().flatten();
-    drop(conn);
+            // Record that the mailbox was just polled. The IMAP fetch above is a
+            // genuine, successful refresh of this source — without this the feed's
+            // `last_fetched_at` stays NULL and the sidebar reads it as "never
+            // refreshed" until the next scheduler tick (up to the refresh interval
+            // away). Mirrors `touch_feed` in `scheduler::poll_newsletters` for the
+            // background poll, and the same handling `add_feed` applies.
+            let _ = db::touch_feed(conn, feed_id);
+            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
+            Ok((feed_id, unread, last_fetched_at))
+        })
+        .await?;
 
     Ok(Feed {
         id: feed_id,
@@ -6323,8 +6714,8 @@ pub async fn add_newsletter_source(
 pub async fn list_newsletter_sources(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<NewsletterSource>> {
-    let conn = state.read().await;
-    Ok(db::list_newsletter_sources(&conn)?
+    let rows = state.db.read(db::list_newsletter_sources).await?;
+    Ok(rows
         .into_iter()
         .map(|r| NewsletterSource {
             feed_id: r.feed_id,
@@ -6340,8 +6731,10 @@ pub async fn list_newsletter_sources(
 /// Remove a newsletter source and all of its ingested articles.
 #[tauri::command]
 pub async fn remove_newsletter_source(state: State<'_, AppState>, feed_id: i64) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::delete_newsletter_source(&conn, feed_id)
+    state
+        .db
+        .write(move |conn| db::delete_newsletter_source(conn, feed_id))
+        .await
 }
 
 // ─────────────────────────── highlights (F7) ───────────────────────────
@@ -6364,27 +6757,31 @@ pub async fn create_highlight(
     if quote.trim().is_empty() {
         return Err(AppError::code("emptyHighlight"));
     }
-    let conn = state.db.lock().await;
-    let id = db::insert_highlight(
-        &conn,
-        &db::NewHighlight {
-            article_id,
-            quote: &quote,
-            prefix: &prefix,
-            suffix: &suffix,
-            text_offset,
-            color: &color,
-            note: &note,
-        },
-    )?;
-    // Highlighting is a deep-reading signal on the article's extracted tags.
-    bump_article_tags(&conn, article_id, 0.6);
-    // Re-score other unread articles sharing those tags, then refresh the list.
-    // A recompute failure must not lose the highlight, so log it.
-    if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
-        log::warn!("triage recompute after highlight failed: {e}");
-    }
-    drop(conn);
+    let id = state
+        .db
+        .write(move |conn| -> AppResult<i64> {
+            let id = db::insert_highlight(
+                conn,
+                &db::NewHighlight {
+                    article_id,
+                    quote: &quote,
+                    prefix: &prefix,
+                    suffix: &suffix,
+                    text_offset,
+                    color: &color,
+                    note: &note,
+                },
+            )?;
+            // Highlighting is a deep-reading signal on the article's extracted tags.
+            bump_article_tags(conn, article_id, 0.6);
+            // Re-score other unread articles sharing those tags, then refresh the list.
+            // A recompute failure must not lose the highlight, so log it.
+            if let Err(e) = triage::recompute_unread_triage_scores(conn) {
+                log::warn!("triage recompute after highlight failed: {e}");
+            }
+            Ok(id)
+        })
+        .await?;
     let _ = app.emit("triage-updated", ());
     Ok(id)
 }
@@ -6395,15 +6792,16 @@ pub async fn list_highlights(
     state: State<'_, AppState>,
     article_id: i64,
 ) -> AppResult<Vec<Highlight>> {
-    let conn = state.read().await;
-    db::list_highlights(&conn, article_id)
+    state
+        .db
+        .read(move |conn| db::list_highlights(conn, article_id))
+        .await
 }
 
 /// Every highlight across all articles — for the Highlights browser.
 #[tauri::command]
 pub async fn list_all_highlights(state: State<'_, AppState>) -> AppResult<Vec<Highlight>> {
-    let conn = state.read().await;
-    db::list_all_highlights(&conn)
+    state.db.read(db::list_all_highlights).await
 }
 
 /// Replace a highlight's note (an empty string clears it).
@@ -6413,8 +6811,10 @@ pub async fn update_highlight_note(
     id: i64,
     note: String,
 ) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::update_highlight_note(&conn, id, &note)
+    state
+        .db
+        .write(move |conn| db::update_highlight_note(conn, id, &note))
+        .await
 }
 
 /// Change a highlight's colour (a palette key).
@@ -6424,14 +6824,18 @@ pub async fn set_highlight_color(
     id: i64,
     color: String,
 ) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::set_highlight_color(&conn, id, &color)
+    state
+        .db
+        .write(move |conn| db::set_highlight_color(conn, id, &color))
+        .await
 }
 
 #[tauri::command]
 pub async fn delete_highlight(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::delete_highlight(&conn, id)
+    state
+        .db
+        .write(move |conn| db::delete_highlight(conn, id))
+        .await
 }
 
 // ─────────────────────────── AI triage (PR-03) ───────────────────────────
@@ -6523,10 +6927,12 @@ pub(crate) async fn run_triage_batch_inner(
     if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
         set.remove(&run_id);
     }
-    let items = {
-        let conn = state.read().await;
-        db::pending_triage_articles(&conn, &query, unread_only, include_failed, limit)?
-    };
+    let items = state
+        .db
+        .read(move |conn| {
+            db::pending_triage_articles(conn, &query, unread_only, include_failed, limit)
+        })
+        .await?;
     let total = items.len();
     triage_emit(
         &on_event,
@@ -6559,25 +6965,29 @@ pub(crate) async fn run_triage_batch_inner(
             cancelled = true;
             break;
         }
-        let resolved = {
-            let conn = state.read().await;
-            match resolve_for_ui(app, &conn, AiTaskKind::Triage, bypass_budget_once) {
-                Ok(r) => r,
-                Err(e) if e.code_str() == "aiBudgetExceeded" => {
-                    triage_emit(
-                        &on_event,
-                        TriageProgressEvent::BudgetPaused {
-                            run_id: run_id.clone(),
-                            done,
-                            remaining: total - done,
-                        },
-                    );
-                    // Fall through to the shared tail: it emits Done and the
-                    // `triage-updated` refresh for the batches already applied.
-                    break;
-                }
-                Err(e) => return Err(e),
+        let app_db = app.clone();
+        let resolved = match state
+            .db
+            .read(move |conn| {
+                resolve_for_ui(&app_db, conn, AiTaskKind::Triage, bypass_budget_once)
+            })
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if e.code_str() == "aiBudgetExceeded" => {
+                triage_emit(
+                    &on_event,
+                    TriageProgressEvent::BudgetPaused {
+                        run_id: run_id.clone(),
+                        done,
+                        remaining: total - done,
+                    },
+                );
+                // Fall through to the shared tail: it emits Done and the
+                // `triage-updated` refresh for the batches already applied.
+                break;
             }
+            Err(e) => return Err(e),
         };
         let (system, user) = triage::build_triage_messages(batch);
         let stamp = UsageStamp::new(&resolved);
@@ -6593,7 +7003,9 @@ pub(crate) async fn run_triage_batch_inner(
         .await;
         let parsed = match outcome {
             Ok(o) => {
-                stamp.record(&*state.db.lock().await, o.usage, if o.completed { "ok" } else { "error" });
+                stamp
+                    .record_pool(&state.db, o.usage, if o.completed { "ok" } else { "error" })
+                    .await;
                 // A half-streamed reply is not a result: stop the run and keep
                 // this slice pending rather than marking it `failed`.
                 if !o.completed {
@@ -6605,17 +7017,22 @@ pub(crate) async fn run_triage_batch_inner(
             }
             Err(e) => {
                 log::debug!("triage batch failed: {e}");
-                stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+                stamp
+                    .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                    .await;
                 HashMap::new()
             }
         };
-        let stats = {
-            let conn = state.db.lock().await;
-            // Read the thresholds at apply time: the user may have moved them
-            // in Settings while this batch was in flight.
-            let (high_th, low_th) = triage::triage_thresholds(&conn);
-            triage::apply_triage_results(&conn, batch, &parsed, &model, high_th, low_th)?
-        };
+        let batch_db = batch.to_vec();
+        let stats = state
+            .db
+            .write(move |conn| {
+                // Read the thresholds at apply time: the user may have moved them
+                // in Settings while this batch was in flight.
+                let (high_th, low_th) = triage::triage_thresholds(conn);
+                triage::apply_triage_results(conn, &batch_db, &parsed, &model, high_th, low_th)
+            })
+            .await?;
         done += batch.len();
         high += stats.high;
         low += stats.low;
@@ -6702,8 +7119,10 @@ pub async fn triage_get_counts(
     query: ArticleQuery,
     unread_only: bool,
 ) -> AppResult<TriageCounts> {
-    let conn = state.read().await;
-    db::get_triage_counts(&conn, &query, unread_only)
+    state
+        .db
+        .read(move |conn| db::get_triage_counts(conn, &query, unread_only))
+        .await
 }
 
 #[tauri::command]
@@ -6720,17 +7139,22 @@ pub async fn triage_list_low_review(
     ) {
         return Ok(Vec::new());
     }
-    let conn = state.read().await;
-    db::list_articles_with_triage(
-        &conn,
-        &query,
-        unread_only,
-        None,
-        false,
-        limit.unwrap_or(100).clamp(1, 500),
-        0,
-        TriageFilter::Low,
-    )
+    let limit = limit.unwrap_or(100).clamp(1, 500);
+    state
+        .db
+        .read(move |conn| {
+            db::list_articles_with_triage(
+                conn,
+                &query,
+                unread_only,
+                None,
+                false,
+                limit,
+                0,
+                TriageFilter::Low,
+            )
+        })
+        .await
 }
 
 /// Rescue one low-score article and return its display tags for the toast CTA.
@@ -6740,17 +7164,19 @@ pub async fn triage_rescue_article(
     state: State<'_, AppState>,
     article_id: i64,
 ) -> AppResult<Vec<String>> {
-    let tags = {
-        let conn = state.db.lock().await;
-        let (high_th, _) = triage::triage_thresholds(&conn);
-        let tags = db::rescue_article_triage(&conn, article_id, high_th)?;
-        // The rescue itself is committed; a re-score failure must not make the
-        // command look as though the rescue failed.
-        if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
-            log::warn!("triage recompute after rescue failed: {e}");
-        }
-        tags
-    };
+    let tags = state
+        .db
+        .write(move |conn| -> AppResult<Vec<String>> {
+            let (high_th, _) = triage::triage_thresholds(conn);
+            let tags = db::rescue_article_triage(conn, article_id, high_th)?;
+            // The rescue itself is committed; a re-score failure must not make the
+            // command look as though the rescue failed.
+            if let Err(e) = triage::recompute_unread_triage_scores(conn) {
+                log::warn!("triage recompute after rescue failed: {e}");
+            }
+            Ok(tags)
+        })
+        .await?;
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
     Ok(tags)
@@ -6764,18 +7190,20 @@ pub async fn triage_dismiss_low_batch(
     state: State<'_, AppState>,
     article_ids: Vec<i64>,
 ) -> AppResult<usize> {
-    let changed = {
-        let conn = state.db.lock().await;
-        let connected = db::is_freshrss_connected(&conn);
-        let changed = db::dismiss_low_triage_articles(&conn, &article_ids, connected)?;
-        // Dismissing lowers the ignored tags, which can re-rank other unread
-        // articles. The read state is already committed, so a recompute failure
-        // is reported rather than rejecting the call and hiding `changed`.
-        if let Err(e) = triage::recompute_unread_triage_scores(&conn) {
-            log::warn!("triage recompute after dismiss failed: {e}");
-        }
-        changed
-    };
+    let changed = state
+        .db
+        .write(move |conn| -> AppResult<usize> {
+            let connected = db::is_freshrss_connected(conn);
+            let changed = db::dismiss_low_triage_articles(conn, &article_ids, connected)?;
+            // Dismissing lowers the ignored tags, which can re-rank other unread
+            // articles. The read state is already committed, so a recompute failure
+            // is reported rather than rejecting the call and hiding `changed`.
+            if let Err(e) = triage::recompute_unread_triage_scores(conn) {
+                log::warn!("triage recompute after dismiss failed: {e}");
+            }
+            Ok(changed)
+        })
+        .await?;
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
     Ok(changed)
@@ -6785,8 +7213,10 @@ pub async fn triage_dismiss_low_batch(
 pub async fn triage_list_interest_signals(
     state: State<'_, AppState>,
 ) -> AppResult<Vec<InterestSignal>> {
-    let conn = state.read().await;
-    db::list_interest_signals(&conn, 100)
+    state
+        .db
+        .read(|conn| db::list_interest_signals(conn, 100))
+        .await
 }
 
 /// Add or edit a manual interest tag. Manual signals never decay.
@@ -6799,10 +7229,14 @@ pub async fn triage_upsert_interest_signal(
     let Some((norm, display)) = triage::normalize_tag(&tag) else {
         return Err(AppError::code("emptyTag"));
     };
-    let conn = state.db.lock().await;
-    db::upsert_manual_interest_signal(&conn, &norm, &display, weight)?;
-    triage::recompute_unread_triage_scores(&conn)?;
-    Ok(())
+    state
+        .db
+        .write(move |conn| -> AppResult<()> {
+            db::upsert_manual_interest_signal(conn, &norm, &display, weight)?;
+            triage::recompute_unread_triage_scores(conn)?;
+            Ok(())
+        })
+        .await
 }
 
 #[tauri::command]
@@ -6810,18 +7244,26 @@ pub async fn triage_delete_interest_signal(
     state: State<'_, AppState>,
     tag_norm: String,
 ) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::delete_interest_signal(&conn, &tag_norm)?;
-    triage::recompute_unread_triage_scores(&conn)?;
-    Ok(())
+    state
+        .db
+        .write(move |conn| -> AppResult<()> {
+            db::delete_interest_signal(conn, &tag_norm)?;
+            triage::recompute_unread_triage_scores(conn)?;
+            Ok(())
+        })
+        .await
 }
 
 #[tauri::command]
 pub async fn triage_clear_interest_signals(state: State<'_, AppState>) -> AppResult<()> {
-    let conn = state.db.lock().await;
-    db::clear_interest_signals(&conn)?;
-    triage::recompute_unread_triage_scores(&conn)?;
-    Ok(())
+    state
+        .db
+        .write(|conn| -> AppResult<()> {
+            db::clear_interest_signals(conn)?;
+            triage::recompute_unread_triage_scores(conn)?;
+            Ok(())
+        })
+        .await
 }
 
 /// Bump every extracted tag of an article by `delta` (star / highlight

@@ -301,22 +301,22 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
         .await
         .map_err(|e| AppError::other(format!("Failed to bind port {port}: {e}")))?;
 
-    let token = {
-        let conn = state.db.lock().await;
-        ensure_web_token(&conn)?
-    };
+    let token = state.db.write(ensure_web_token).await?;
     let pair_code = random_code(12);
 
     // Commit the "started" intent BEFORE switching listeners: if the write
     // fails, the new socket is dropped, the old server (if any) keeps serving
     // and saved state still matches what is actually running.
-    {
-        let mut conn = state.db.lock().await;
-        let tx = conn.transaction()?;
-        db::set_setting(&tx, "web_server_enabled", "1")?;
-        db::set_setting(&tx, "web_server_port", &port.to_string())?;
-        tx.commit()?;
-    }
+    state
+        .db
+        .write_mut(move |conn| -> AppResult<()> {
+            let tx = conn.transaction()?;
+            db::set_setting(&tx, "web_server_enabled", "1")?;
+            db::set_setting(&tx, "web_server_port", &port.to_string())?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await?;
 
     stop_server_await(app).await;
 
@@ -452,8 +452,8 @@ pub async fn web_server_status(state: State<'_, AppState>) -> AppResult<WebServe
     if let Some((port, token, code)) = running {
         return Ok(build_status(true, port, Some(token), code));
     }
-    let conn = state.read().await;
-    Ok(build_status(false, read_saved_port(&conn), None, None))
+    let port = state.db.read(read_saved_port).await;
+    Ok(build_status(false, port, None, None))
 }
 
 #[tauri::command]
@@ -473,15 +473,12 @@ pub async fn web_server_stop(app: AppHandle, state: State<'_, AppState>) -> AppR
     // Persist the disabled flag first: if that write fails we return an error
     // and leave the server running, so runtime and saved state still agree —
     // the next launch will not silently reopen a server the user stopped.
-    {
-        let conn = state.db.lock().await;
-        db::set_setting(&conn, "web_server_enabled", "0")?;
-    }
+    state
+        .db
+        .write(|conn| db::set_setting(conn, "web_server_enabled", "0"))
+        .await?;
     stop_server_await(&app).await;
-    let port = {
-        let conn = state.db.lock().await;
-        read_saved_port(&conn)
-    };
+    let port = state.db.read(read_saved_port).await;
     Ok(build_status(false, port, None, None))
 }
 
@@ -887,15 +884,17 @@ async fn dedup_start(
     // shared token must not be enough to export article text: the desktop owner
     // has to switch this on first (Settings → Mobile Web → "Allow AI dedup").
     // Off by default — the safe default is no export.
-    {
-        let conn = state.read().await;
-        let allowed = db::get_setting(&conn, "lan_dedup_enabled")
-            .ok()
-            .flatten()
-            .is_some_and(|v| v == "1");
-        if !allowed {
-            return Err(AppError::code("dedupDisabledOnLan"));
-        }
+    let allowed = state
+        .db
+        .read(|conn| {
+            db::get_setting(conn, "lan_dedup_enabled")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v == "1")
+        })
+        .await;
+    if !allowed {
+        return Err(AppError::code("dedupDisabledOnLan"));
     }
     // Saved / read-later / AI-digest views are user curation, never dedup
     // fodder (same rule as the desktop command).
@@ -993,49 +992,52 @@ async fn dedup_run_web(
     let state = app.state::<AppState>();
     let window_hours = dedup::DEFAULT_WINDOW_HOURS;
 
-    let (cfg, target_lang, references_heading, virtual_feed_title, candidates) = {
-        let conn = state.read().await;
-        let cfg = Arc::new(load_ai_config(&conn)?);
-        let ui_language = db::get_setting(&conn, "language")
-            .ok()
-            .flatten()
-            .filter(|s| !s.trim().is_empty());
-        let target_lang = dedup::resolve_target_language(
-            db::get_setting(&conn, "list_translate_mode")
+    let query_for_read = query.clone();
+    let (cfg, target_lang, references_heading, virtual_feed_title, candidates) = state
+        .db
+        .read(move |conn| -> AppResult<_> {
+            let cfg = Arc::new(load_ai_config(conn)?);
+            let ui_language = db::get_setting(conn, "language")
                 .ok()
                 .flatten()
-                .as_deref(),
-            db::get_setting(&conn, "translate_target_lang")
-                .ok()
-                .flatten()
-                .as_deref(),
-            ui_language.as_deref(),
-        );
-        let (references_heading, virtual_feed_title) = match ui_language.as_deref() {
-            Some("zh") => ("引用原文", "AI 合并"),
-            Some("ja") => ("引用元の記事", "AI 統合"),
-            _ => ("Sources", "AI Merged"),
-        };
-        // Same cap setting the desktop path reads, so both agree.
-        let candidates = db::list_dedup_candidates(
-            &conn,
-            &query,
-            window_hours,
-            dedup::candidate_cap(
-                db::get_setting(&conn, "dedup_max_candidates")
+                .filter(|s| !s.trim().is_empty());
+            let target_lang = dedup::resolve_target_language(
+                db::get_setting(conn, "list_translate_mode")
                     .ok()
                     .flatten()
                     .as_deref(),
-            ),
-        )?;
-        (
-            cfg,
-            target_lang,
-            references_heading,
-            virtual_feed_title,
-            candidates,
-        )
-    };
+                db::get_setting(conn, "translate_target_lang")
+                    .ok()
+                    .flatten()
+                    .as_deref(),
+                ui_language.as_deref(),
+            );
+            let (references_heading, virtual_feed_title) = match ui_language.as_deref() {
+                Some("zh") => ("引用原文", "AI 合并"),
+                Some("ja") => ("引用元の記事", "AI 統合"),
+                _ => ("Sources", "AI Merged"),
+            };
+            // Same cap setting the desktop path reads, so both agree.
+            let candidates = db::list_dedup_candidates(
+                conn,
+                &query_for_read,
+                window_hours,
+                dedup::candidate_cap(
+                    db::get_setting(conn, "dedup_max_candidates")
+                        .ok()
+                        .flatten()
+                        .as_deref(),
+                ),
+            )?;
+            Ok((
+                cfg,
+                target_lang,
+                references_heading,
+                virtual_feed_title,
+                candidates,
+            ))
+        })
+        .await?;
     let candidate_count = candidates.len();
     dedup_patch_job(&state, &run_id, |job| job.candidate_count = candidate_count);
     if candidate_count < 2 {
@@ -1046,15 +1048,20 @@ async fn dedup_run_web(
 
     let (scope_kind, scope_id) = dedup_scope_kind(&query);
     {
-        let conn = state.db.lock().await;
-        db::create_dedup_run(
-            &conn,
-            &run_id,
-            scope_kind,
-            scope_id,
-            window_hours,
-            candidate_count,
-        )?;
+        let run_id_w = run_id.clone();
+        state
+            .db
+            .write(move |conn| {
+                db::create_dedup_run(
+                    conn,
+                    &run_id_w,
+                    scope_kind,
+                    scope_id,
+                    window_hours,
+                    candidate_count,
+                )
+            })
+            .await?;
     }
 
     // Stage 1: clustering. A request failure must leave a terminal run status
@@ -1078,20 +1085,26 @@ async fn dedup_run_web(
     {
         Ok(outcome) => outcome,
         Err(e) => {
-            {
-                let conn = state.db.lock().await;
-                let _ = db::finish_dedup_run(&conn, &run_id, "failed", 0, 0);
-            }
+            let run_id_w = run_id.clone();
+            state
+                .db
+                .write(move |conn| {
+                    let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
+                })
+                .await;
             return Err(e);
         }
     };
     let stage1_cancelled = cancel.is_cancelled();
     if stage1_cancelled || !stage1.completed {
         let status = if stage1_cancelled { "cancelled" } else { "failed" };
-        {
-            let conn = state.db.lock().await;
-            let _ = db::finish_dedup_run(&conn, &run_id, status, 0, 0);
-        }
+        let run_id_w = run_id.clone();
+        state
+            .db
+            .write(move |conn| {
+                let _ = db::finish_dedup_run(conn, &run_id_w, status, 0, 0);
+            })
+            .await;
         dedup_patch_job(&state, &run_id, |job| {
             job.phase = if stage1_cancelled {
                 DedupWebPhase::Cancelled
@@ -1109,10 +1122,13 @@ async fn dedup_run_web(
     let clusters = match dedup::parse_and_validate_clusters(&stage1.text, &valid_ids) {
         Ok(clusters) => clusters,
         Err(e) => {
-            {
-                let conn = state.db.lock().await;
-                let _ = db::finish_dedup_run(&conn, &run_id, "failed", 0, 0);
-            }
+            let run_id_w = run_id.clone();
+            state
+                .db
+                .write(move |conn| {
+                    let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
+                })
+                .await;
             return Err(e);
         }
     };
@@ -1122,10 +1138,11 @@ async fn dedup_run_web(
         job.phase = DedupWebPhase::Merging;
     });
     if total == 0 {
-        {
-            let conn = state.db.lock().await;
-            db::finish_dedup_run(&conn, &run_id, "completed", 0, 0)?;
-        }
+        let run_id_w = run_id.clone();
+        state
+            .db
+            .write(move |conn| db::finish_dedup_run(conn, &run_id_w, "completed", 0, 0))
+            .await?;
         dedup_patch_job(&state, &run_id, |job| job.phase = DedupWebPhase::Done);
         return Ok(());
     }
@@ -1189,33 +1206,35 @@ async fn dedup_run_web(
                 ) else {
                     return Ok(None);
                 };
-                // Commit atomically; the writer lock is held only for this.
+                // Commit atomically; the writer is held only for this.
                 // The queue wait above can outlast the user's cancel, so
-                // re-check it under the lock.
+                // re-check it inside the write closure.
                 let state_task = app_task.state::<AppState>();
-                let conn = state_task.db.lock().await;
-                if cancel_task.is_cancelled() {
-                    return Ok(None);
-                }
-                let merged_article_id = db::commit_dedup_cluster(
-                    &conn,
-                    &db::CommitDedupCluster {
-                        run_id: run_id_task.clone(),
-                        cluster_index: index,
-                        query: query_task,
-                        title: merged.title.clone(),
-                        reason: cluster.reason.clone(),
-                        published_at: merged.published_at.clone(),
-                        content_html: merged.html.clone(),
-                        summary: None,
-                        body_text: merged.body_text.clone(),
-                        image_url: merged.cover_image_url.clone(),
-                        virtual_feed_title: feed_title_task.to_string(),
-                        sources: sources_task.clone(),
-                    },
-                )?;
-                drop(conn);
-                Ok(Some(merged_article_id))
+                let cancel_for_write = Arc::clone(&cancel_task);
+                let commit_payload = db::CommitDedupCluster {
+                    run_id: run_id_task.clone(),
+                    cluster_index: index,
+                    query: query_task,
+                    title: merged.title.clone(),
+                    reason: cluster.reason.clone(),
+                    published_at: merged.published_at.clone(),
+                    content_html: merged.html.clone(),
+                    summary: None,
+                    body_text: merged.body_text.clone(),
+                    image_url: merged.cover_image_url.clone(),
+                    virtual_feed_title: feed_title_task.to_string(),
+                    sources: sources_task.clone(),
+                };
+                state_task
+                    .db
+                    .write(move |conn| -> AppResult<Option<i64>> {
+                        if cancel_for_write.is_cancelled() {
+                            return Ok(None);
+                        }
+                        let merged_article_id = db::commit_dedup_cluster(conn, &commit_payload)?;
+                        Ok(Some(merged_article_id))
+                    })
+                    .await
             }
             .await;
             let state_task = app_task.state::<AppState>();
@@ -1278,16 +1297,21 @@ async fn dedup_run_web(
             .unwrap_or((0, 0))
     };
     {
-        let conn = state.db.lock().await;
-        // Best-effort: the job phase below must still land even if this write
-        // fails, and an undo still works on a run stuck in `running`.
-        let _ = db::finish_dedup_run(
-            &conn,
-            &run_id,
-            if cancelled { "cancelled" } else { "completed" },
-            done,
-            sources,
-        );
+        let run_id_w = run_id.clone();
+        state
+            .db
+            .write(move |conn| {
+                // Best-effort: the job phase below must still land even if this write
+                // fails, and an undo still works on a run stuck in `running`.
+                let _ = db::finish_dedup_run(
+                    conn,
+                    &run_id_w,
+                    if cancelled { "cancelled" } else { "completed" },
+                    done,
+                    sources,
+                );
+            })
+            .await;
     }
     dedup_patch_job(&state, &run_id, |job| {
         job.phase = if cancelled {
@@ -1325,8 +1349,7 @@ fn clamp_scope_label(raw: Option<&str>) -> String {
 
 async fn api_list_briefings(app: &AppHandle) -> AppResult<Vec<AiBriefing>> {
     let state = app.state::<AppState>();
-    let conn = state.read().await;
-    db::list_ai_briefings(&conn, 40)
+    state.db.read(|conn| db::list_ai_briefings(conn, 40)).await
 }
 
 /// Generate and persist one briefing without streaming to the client. The LAN
@@ -1345,29 +1368,32 @@ async fn api_generate_briefing(
         briefing_scope(&build_article_query(kind, value));
     let label = clamp_scope_label(scope_label);
 
-    let (resolved, articles, lang) = {
-        let conn = state.read().await;
-        // Honour the briefing task route (Fast/Strong) and the monthly cloud
-        // budget, exactly like the desktop command.
-        let resolved = resolve_for_ui(app, &conn, AiTaskKind::Briefing, false)?;
-        let articles = db::tool_list_recent_articles(
-            &conn,
-            feed_id,
-            folder_id,
-            None,
-            unread_only,
-            starred_only,
-            false,
-            Some(days),
-            40,
-        )?;
-        let lang = match db::get_setting(&conn, "language").ok().flatten().as_deref() {
-            Some("zh") => "\n\nAlways write your response in Simplified Chinese.",
-            Some("ja") => "\n\nAlways write your response in Japanese.",
-            _ => "\n\nAlways write your response in English.",
-        };
-        (resolved, articles, lang)
-    };
+    let app_for_read = app.clone();
+    let (resolved, articles, lang) = state
+        .db
+        .read(move |conn| -> AppResult<_> {
+            // Honour the briefing task route (Fast/Strong) and the monthly cloud
+            // budget, exactly like the desktop command.
+            let resolved = resolve_for_ui(&app_for_read, conn, AiTaskKind::Briefing, false)?;
+            let articles = db::tool_list_recent_articles(
+                conn,
+                feed_id,
+                folder_id,
+                None,
+                unread_only,
+                starred_only,
+                false,
+                Some(days),
+                40,
+            )?;
+            let lang = match db::get_setting(conn, "language").ok().flatten().as_deref() {
+                Some("zh") => "\n\nAlways write your response in Simplified Chinese.",
+                Some("ja") => "\n\nAlways write your response in Japanese.",
+                _ => "\n\nAlways write your response in English.",
+            };
+            Ok((resolved, articles, lang))
+        })
+        .await?;
     if articles.is_empty() {
         return Err(AppError::code("noArticles"));
     }
@@ -1414,15 +1440,14 @@ async fn api_generate_briefing(
     .await
     {
         Ok(o) => {
-            stamp.record(
-                &*state.db.lock().await,
-                o.usage,
-                usage_status(o.completed, false),
-            );
+            let status = usage_status(o.completed, false);
+            stamp.record_pool(&state.db, o.usage, status).await;
             o
         }
         Err(e) => {
-            stamp.record(&*state.db.lock().await, ai::TokenUsage::default(), "error");
+            stamp
+                .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                .await;
             return Err(e);
         }
     };
@@ -1435,8 +1460,12 @@ async fn api_generate_briefing(
     }
 
     let title = format!("{label} · {days}d");
-    let conn = state.db.lock().await;
-    let saved = db::save_ai_briefing(&conn, &title, &label, days, article_count, text.trim())?;
+    let saved = state
+        .db
+        .write(move |conn| {
+            db::save_ai_briefing(conn, &title, &label, days, article_count, text.trim())
+        })
+        .await?;
     Ok(saved)
 }
 
@@ -1559,16 +1588,21 @@ async fn handle_request(
                 .max(0);
             let query = build_article_query(kind, value);
             let state = app.state::<AppState>();
-            let conn = state.read().await;
-            match db::list_articles(
-                &conn,
-                &query,
-                unread_only,
-                search.as_deref(),
-                false,
-                limit,
-                offset,
-            ) {
+            match state
+                .db
+                .read(move |conn| {
+                    db::list_articles(
+                        conn,
+                        &query,
+                        unread_only,
+                        search.as_deref(),
+                        false,
+                        limit,
+                        offset,
+                    )
+                })
+                .await
+            {
                 Ok(list) => json_resp(StatusCode::OK, &list),
                 Err(e) => err_resp(e),
             }
@@ -1745,13 +1779,21 @@ async fn handle_article_route(
     match (method, action) {
         (Method::GET, None) => {
             let state = app.state::<AppState>();
-            let conn = state.read().await;
-            match db::get_article(&conn, id) {
-                Ok(detail) => {
+            match state
+                .db
+                .read(move |conn| -> AppResult<_> {
+                    let detail = db::get_article(conn, id)?;
                     let summary: Option<String> = conn
-                        .query_row("SELECT summary FROM articles WHERE id = ?1", [id], |r| r.get(0))
+                        .query_row("SELECT summary FROM articles WHERE id = ?1", [id], |r| {
+                            r.get(0)
+                        })
                         .ok()
                         .flatten();
+                    Ok((detail, summary))
+                })
+                .await
+            {
+                Ok((detail, summary)) => {
                     let mut val = serde_json::to_value(&detail).unwrap_or_else(|_| json!({}));
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("summary".to_string(), json!(summary));
@@ -1801,8 +1843,12 @@ async fn handle_article_route(
             match read_json_body::<Body>(req).await {
                 Ok(b) => {
                     let state = app.state::<AppState>();
-                    let conn = state.db.lock().await;
-                    match db::set_read_later(&conn, id, b.value) {
+                    let value = b.value;
+                    match state
+                        .db
+                        .write(move |conn| db::set_read_later(conn, id, value))
+                        .await
+                    {
                         Ok(()) => {
                             let _ = app.emit("mobile-sync", ());
                             json_resp(StatusCode::OK, &json!({ "ok": true }))
@@ -1958,48 +2004,51 @@ fn safe_integration_list(raw: Option<&str>) -> Value {
 
 async fn api_run_integration(app: &AppHandle, article_id: i64, target_id: &str) -> AppResult<Value> {
     let state = app.state::<AppState>();
-    let (kind, use_ai_summary, config) = {
-        let conn = state.read().await;
-        let raw = db::get_setting(&conn, "integrations")?
-            .ok_or_else(|| AppError::code("integrationUnknown"))?;
-        let parsed: Value =
-            serde_json::from_str(&raw).map_err(|_| AppError::code("integrationUnknown"))?;
-        let use_ai_summary = parsed
-            .get("useAiSummary")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+    let target_id = target_id.to_string();
+    let (kind, use_ai_summary, config) = state
+        .db
+        .read(move |conn| -> AppResult<_> {
+            let raw = db::get_setting(conn, "integrations")?
+                .ok_or_else(|| AppError::code("integrationUnknown"))?;
+            let parsed: Value =
+                serde_json::from_str(&raw).map_err(|_| AppError::code("integrationUnknown"))?;
+            let use_ai_summary = parsed
+                .get("useAiSummary")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
-        if BUILTIN_KEYS.contains(&target_id) {
-            let cfg_val = parsed
-                .get("builtins")
-                .and_then(|b| b.get(target_id))
-                .ok_or_else(|| AppError::code("integrationUnknown"))?;
-            if !builtin_ready(target_id, cfg_val) {
-                return Err(AppError::code("integrationUnknown"));
-            }
-            let cfg: IntegrationConfig = serde_json::from_value(cfg_val.clone())
-                .map_err(|_| AppError::code("integrationUnknown"))?;
-            (target_id.to_string(), use_ai_summary, cfg)
-        } else {
-            let custom = parsed
-                .get("customs")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| {
-                    arr.iter().find(|c| {
-                        c.get("id").and_then(|x| x.as_str()) == Some(target_id)
-                            && c.get("enabled").and_then(|x| x.as_bool()) == Some(true)
+            if BUILTIN_KEYS.contains(&target_id.as_str()) {
+                let cfg_val = parsed
+                    .get("builtins")
+                    .and_then(|b| b.get(target_id.as_str()))
+                    .ok_or_else(|| AppError::code("integrationUnknown"))?;
+                if !builtin_ready(&target_id, cfg_val) {
+                    return Err(AppError::code("integrationUnknown"));
+                }
+                let cfg: IntegrationConfig = serde_json::from_value(cfg_val.clone())
+                    .map_err(|_| AppError::code("integrationUnknown"))?;
+                Ok((target_id, use_ai_summary, cfg))
+            } else {
+                let custom = parsed
+                    .get("customs")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter().find(|c| {
+                            c.get("id").and_then(|x| x.as_str()) == Some(target_id.as_str())
+                                && c.get("enabled").and_then(|x| x.as_bool()) == Some(true)
+                        })
                     })
-                })
-                .ok_or_else(|| AppError::code("integrationUnknown"))?;
-            let kind = match custom.get("kind").and_then(|v| v.as_str()) {
-                Some("urlScheme") => "urlScheme",
-                _ => "webhook",
-            };
-            let cfg: IntegrationConfig = serde_json::from_value(custom.clone())
-                .map_err(|_| AppError::code("integrationUnknown"))?;
-            (kind.to_string(), use_ai_summary, cfg)
-        }
-    };
+                    .ok_or_else(|| AppError::code("integrationUnknown"))?;
+                let kind = match custom.get("kind").and_then(|v| v.as_str()) {
+                    Some("urlScheme") => "urlScheme",
+                    _ => "webhook",
+                };
+                let cfg: IntegrationConfig = serde_json::from_value(custom.clone())
+                    .map_err(|_| AppError::code("integrationUnknown"))?;
+                Ok((kind.to_string(), use_ai_summary, cfg))
+            }
+        })
+        .await?;
 
     let outcome = run_integration_with_state(
         app,
@@ -2020,59 +2069,69 @@ async fn api_run_integration(app: &AppHandle, article_id: i64, target_id: &str) 
 
 async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
     let state = app.state::<AppState>();
-    let conn = state.read().await;
-    let folders = db::list_folders(&conn)?;
-    let feeds = db::list_feeds(&conn)?;
-    let (unread, starred, read_later, ai_dedup) = db::smart_counts(&conn)?;
-    let language = db::get_setting(&conn, "language")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "zh".to_string());
-    let translate_engine = db::get_setting(&conn, "translate_engine")
-        .ok()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "llm".to_string());
-    let translate_target_lang = translate_target_lang(&conn);
-    let integrations_raw = db::get_setting(&conn, "integrations").ok().flatten();
-    let integrations = safe_integration_list(integrations_raw.as_deref());
+    state
+        .db
+        .read(|conn| -> AppResult<Value> {
+            let folders = db::list_folders(conn)?;
+            let feeds = db::list_feeds(conn)?;
+            let (unread, starred, read_later, ai_dedup) = db::smart_counts(conn)?;
+            let language = db::get_setting(conn, "language")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "zh".to_string());
+            let translate_engine = db::get_setting(conn, "translate_engine")
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "llm".to_string());
+            let translate_target_lang = translate_target_lang(conn);
+            let integrations_raw = db::get_setting(conn, "integrations").ok().flatten();
+            let integrations = safe_integration_list(integrations_raw.as_deref());
 
-    Ok(json!({
-        "folders": folders,
-        "feeds": feeds,
-        "counts": {
-            "unread": unread,
-            "starred": starred,
-            "readLater": read_later,
-            "aiDedup": ai_dedup,
-        },
-        "language": language,
-        "translateEngine": translate_engine,
-        "translateTargetLang": translate_target_lang,
-        "integrations": integrations,
-        // The SPA hides the dedup button unless the desktop owner opted in.
-        "dedupEnabled": db::get_setting(&conn, "lan_dedup_enabled")
-            .ok()
-            .flatten()
-            .is_some_and(|v| v == "1"),
-    }))
+            Ok(json!({
+                "folders": folders,
+                "feeds": feeds,
+                "counts": {
+                    "unread": unread,
+                    "starred": starred,
+                    "readLater": read_later,
+                    "aiDedup": ai_dedup,
+                },
+                "language": language,
+                "translateEngine": translate_engine,
+                "translateTargetLang": translate_target_lang,
+                "integrations": integrations,
+                // The SPA hides the dedup button unless the desktop owner opted in.
+                "dedupEnabled": db::get_setting(conn, "lan_dedup_enabled")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v == "1"),
+            }))
+        })
+        .await
 }
 
 async fn api_summarize(app: &AppHandle, article_id: i64) -> AppResult<String> {
     let state = app.state::<AppState>();
-    let (title, body, cfg, system) = {
-        let conn = state.read().await;
-        let detail = db::get_article(&conn, article_id)?;
-        if let Some(s) = detail.ai_summary.filter(|s| !s.trim().is_empty()) {
-            return Ok(s);
-        }
-        let (title, body) = db::article_text(&conn, article_id)?;
-        (
-            title,
-            body,
-            load_ai_config(&conn)?,
-            summary_system_prompt(&conn),
-        )
+    let prep = state
+        .db
+        .read(move |conn| -> AppResult<_> {
+            let detail = db::get_article(conn, article_id)?;
+            if let Some(s) = detail.ai_summary.filter(|s| !s.trim().is_empty()) {
+                return Ok(Err(s));
+            }
+            let (title, body) = db::article_text(conn, article_id)?;
+            Ok(Ok((
+                title,
+                body,
+                load_ai_config(conn)?,
+                summary_system_prompt(conn),
+            )))
+        })
+        .await?;
+    let (title, body, cfg, system) = match prep {
+        Err(cached) => return Ok(cached),
+        Ok(data) => data,
     };
     if body.trim().is_empty() {
         return Err(AppError::code("noArticleBody"));
@@ -2084,8 +2143,11 @@ async fn api_summarize(app: &AppHandle, article_id: i64) -> AppResult<String> {
     if text.is_empty() {
         return Err(AppError::code("aiEmptyResponse"));
     }
-    let conn = state.db.lock().await;
-    db::set_ai_summary(&conn, article_id, &text)?;
+    let text_for_db = text.clone();
+    state
+        .db
+        .write(move |conn| db::set_ai_summary(conn, article_id, &text_for_db))
+        .await?;
     Ok(text)
 }
 
@@ -2096,40 +2158,46 @@ async fn api_translate(
     engine: Option<String>,
 ) -> AppResult<Value> {
     let state = app.state::<AppState>();
-    let (source_html, article_title, sel, target) = {
-        let conn = state.read().await;
-        let detail = db::get_article(&conn, article_id)?;
-        let target = lang
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| translate_target_lang(&conn));
-        if let (Some(th), Some(tl)) = (
-            detail.translated_html.as_ref().filter(|s| !s.trim().is_empty()),
-            detail.translated_lang.as_deref(),
-        ) {
-            if tl == target {
-                return Ok(json!({
-                    "translatedHtml": th,
-                    "translatedTitle": detail.translated_title,
-                    "translatedLang": tl,
-                }));
+    let prep = state
+        .db
+        .read(move |conn| -> AppResult<_> {
+            let detail = db::get_article(conn, article_id)?;
+            let target = lang
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| translate_target_lang(conn));
+            if let (Some(th), Some(tl)) = (
+                detail.translated_html.as_ref().filter(|s| !s.trim().is_empty()),
+                detail.translated_lang.as_deref(),
+            ) {
+                if tl == target {
+                    return Ok(Err(json!({
+                        "translatedHtml": th,
+                        "translatedTitle": detail.translated_title,
+                        "translatedLang": tl,
+                    })));
+                }
             }
-        }
-        let source = detail
-            .extracted_html
-            .filter(|s| !s.trim().is_empty())
-            .or(detail.content_html)
-            .unwrap_or_default();
-        let engine_str = engine
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| db::get_setting(&conn, "translate_engine").ok().flatten())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "llm".to_string());
-        (
-            source,
-            detail.title,
-            build_translate_selection(&conn, &engine_str)?,
-            target,
-        )
+            let source = detail
+                .extracted_html
+                .filter(|s| !s.trim().is_empty())
+                .or(detail.content_html)
+                .unwrap_or_default();
+            let engine_str = engine
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| db::get_setting(conn, "translate_engine").ok().flatten())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "llm".to_string());
+            Ok(Ok((
+                source,
+                detail.title,
+                build_translate_selection(conn, &engine_str)?,
+                target,
+            )))
+        })
+        .await?;
+    let (source_html, article_title, sel, target) = match prep {
+        Err(cached) => return Ok(cached),
+        Ok(data) => data,
     };
     if source_html.trim().is_empty() {
         return Err(AppError::code("noArticleBody"));
@@ -2193,27 +2261,34 @@ async fn api_translate(
     };
 
     if !final_html.is_empty() {
-        let conn = state.db.lock().await;
-        let (current_source, current_title) = match db::get_article(&conn, article_id) {
-            Ok(d) => (
-                d.extracted_html
-                    .filter(|s| !s.trim().is_empty())
-                    .or(d.content_html)
-                    .unwrap_or_default(),
-                d.title,
-            ),
-            Err(_) => (String::new(), String::new()),
-        };
-        if current_source != source_html || current_title != article_title {
-            return Err(AppError::code("articleChanged"));
-        }
-        db::set_translation(
-            &conn,
-            article_id,
-            &final_html,
-            &target,
-            translated_title.as_deref(),
-        )?;
+        let final_html_w = final_html.clone();
+        let target_w = target.clone();
+        let translated_title_w = translated_title.clone();
+        state
+            .db
+            .write(move |conn| -> AppResult<()> {
+                let (current_source, current_title) = match db::get_article(conn, article_id) {
+                    Ok(d) => (
+                        d.extracted_html
+                            .filter(|s| !s.trim().is_empty())
+                            .or(d.content_html)
+                            .unwrap_or_default(),
+                        d.title,
+                    ),
+                    Err(_) => (String::new(), String::new()),
+                };
+                if current_source != source_html || current_title != article_title {
+                    return Err(AppError::code("articleChanged"));
+                }
+                db::set_translation(
+                    conn,
+                    article_id,
+                    &final_html_w,
+                    &target_w,
+                    translated_title_w.as_deref(),
+                )
+            })
+            .await?;
     }
 
     Ok(json!({

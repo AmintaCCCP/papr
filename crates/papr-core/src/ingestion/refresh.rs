@@ -9,7 +9,7 @@
 //! notifications, FreshRSS sync and tray updates (see `papr_lib::scheduler`);
 //! the agent CLI drives it directly, forwarding events to stderr.
 
-use crate::db;
+use crate::db::{self, DbPool};
 use crate::error::AppResult;
 use crate::ingestion::newsletter;
 use crate::ingestion::parsers::transport::jittered_delay_ms;
@@ -20,7 +20,7 @@ use crate::models::{RefreshProgress, SourceType};
 use rusqlite::Connection;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 /// Wall-clock cap for polling one newsletter mailbox over IMAP. Generous enough
@@ -110,21 +110,24 @@ pub fn upsert_articles_chunk(
 }
 
 /// Insert a batch of articles for one feed in bounded chunks, releasing the
-/// shared DB lock between each so concurrent queries aren't starved while a
+/// shared DB writer between each so concurrent queries aren't starved while a
 /// large feed (hundreds of items) is being ingested. Returns the count newly
 /// inserted; `label` only distinguishes the warning text (`rss`/`newsletter`).
 async fn upsert_articles(
-    db: &Mutex<Connection>,
+    db: &DbPool,
     feed_id: i64,
     articles: &[db::NewArticle],
     dedup: bool,
-    rules: &[crate::models::Rule],
-    label: &str,
+    rules: &Arc<[crate::models::Rule]>,
+    label: &'static str,
 ) -> usize {
     let mut new_count = 0usize;
     for chunk in articles.chunks(64) {
-        let conn = db.lock().await;
-        new_count += upsert_articles_chunk(&conn, feed_id, chunk, dedup, rules, label);
+        let chunk = chunk.to_vec();
+        let rules = Arc::clone(rules);
+        new_count += db
+            .write(move |conn| upsert_articles_chunk(conn, feed_id, &chunk, dedup, &rules, label))
+            .await;
     }
     new_count
 }
@@ -177,71 +180,77 @@ async fn fetch_one(
 ///
 /// UI-free and side-effect-light: it performs no cross-process locking (callers
 /// serialize), no desktop notifications and no FreshRSS sync. `db` is the
-/// writer connection behind an async mutex; `client` is a shared HTTP client
-/// (cheap to clone per feed).
+/// shared async SQLite pool; `client` is a shared HTTP client (cheap to clone
+/// per feed).
 pub async fn refresh_core(
-    db: &Mutex<Connection>,
+    db: &DbPool,
     client: &reqwest::Client,
     engine: Option<&EngineManager>,
     scope: RefreshScope,
     mut on_event: impl FnMut(RefreshProgress),
 ) -> AppResult<RefreshSummary> {
-    let (feeds, newsletters, parser_feeds, rsshub_feeds, concurrency, dedup, rules) = {
-        let conn = db.lock().await;
-        // The global default interval for feeds without a per-feed override.
-        let global_min = db::get_setting(&conn, "refresh_interval_min")
-            .ok()
-            .flatten()
-            .and_then(|v| v.parse::<i64>().ok())
-            .filter(|m| *m >= 5)
-            .map(|m| m.min(db::REFRESH_OFF_MINUTES))
-            .unwrap_or(30);
-        let (feeds, newsletters, parser_feeds, rsshub_feeds) = match scope {
-            RefreshScope::All => (
-                db::feeds_to_refresh(&conn)?,
-                db::newsletter_sources_to_poll(&conn).unwrap_or_default(),
-                db::parser_feeds_to_refresh(&conn).unwrap_or_default(),
-                db::rsshub_feeds_to_refresh(&conn).unwrap_or_default(),
-            ),
-            RefreshScope::Due => (
-                db::feeds_due_for_refresh(&conn, global_min)?,
-                db::newsletter_sources_due_to_poll(&conn, global_min).unwrap_or_default(),
-                db::parser_feeds_due_for_refresh(&conn, global_min).unwrap_or_default(),
-                db::rsshub_feeds_due_for_refresh(&conn, global_min).unwrap_or_default(),
-            ),
-            // The HTTP fetch set excludes newsletter / parser / rsshub sources
-            // (`NOT IN ('newsletter','x','rsshub')` in the queries), so a newsletter's
-            // synthetic `newsletter://` URL is never handed to `fetch_one`, an X
-            // feed is never fetched as a feed document, and an `rsshub://`
-            // short link never reaches a plain HTTP GET; each is polled by its
-            // own leg below instead.
-            RefreshScope::Feed(id) => (
-                db::feeds_to_refresh_for_feed(&conn, id)?,
-                db::newsletter_sources_for_feed(&conn, id).unwrap_or_default(),
-                db::parser_feeds_for_feed(&conn, id).unwrap_or_default(),
-                db::rsshub_feeds_for_feed(&conn, id).unwrap_or_default(),
-            ),
-            RefreshScope::Folder(id) => (
-                db::feeds_to_refresh_in_folder(&conn, id)?,
-                db::newsletter_sources_in_folder(&conn, id).unwrap_or_default(),
-                db::parser_feeds_in_folder(&conn, id).unwrap_or_default(),
-                db::rsshub_feeds_in_folder(&conn, id).unwrap_or_default(),
-            ),
-        };
-        let concurrency =
-            db::setting_parsed::<i64>(&conn, "net_concurrency", 6).clamp(1, 16) as usize;
-        let dedup = db::setting_flag(&conn, "dedup_enabled", false);
-        let rules = db::active_rules(&conn).unwrap_or_default();
-        (
-            feeds,
-            newsletters,
-            parser_feeds,
-            rsshub_feeds,
-            concurrency,
-            dedup,
-            rules,
-        )
-    };
+    let (feeds, newsletters, parser_feeds, rsshub_feeds, concurrency, dedup, rules) = db
+        .read(move |conn| -> AppResult<_> {
+            // One read snapshot for the feed sets, settings and rules: readers
+            // run on separate connections, so without a transaction a
+            // concurrent write could commit between these SELECTs.
+            let tx = conn.unchecked_transaction()?;
+            let conn = &tx;
+            // The global default interval for feeds without a per-feed override.
+            let global_min = db::get_setting(conn, "refresh_interval_min")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|m| *m >= 5)
+                .map(|m| m.min(db::REFRESH_OFF_MINUTES))
+                .unwrap_or(30);
+            let (feeds, newsletters, parser_feeds, rsshub_feeds) = match scope {
+                RefreshScope::All => (
+                    db::feeds_to_refresh(conn)?,
+                    db::newsletter_sources_to_poll(conn).unwrap_or_default(),
+                    db::parser_feeds_to_refresh(conn).unwrap_or_default(),
+                    db::rsshub_feeds_to_refresh(conn).unwrap_or_default(),
+                ),
+                RefreshScope::Due => (
+                    db::feeds_due_for_refresh(conn, global_min)?,
+                    db::newsletter_sources_due_to_poll(conn, global_min).unwrap_or_default(),
+                    db::parser_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
+                    db::rsshub_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
+                ),
+                // The HTTP fetch set excludes newsletter / parser / rsshub sources
+                // (`NOT IN ('newsletter','x','rsshub')` in the queries), so a newsletter's
+                // synthetic `newsletter://` URL is never handed to `fetch_one`, an X
+                // feed is never fetched as a feed document, and an `rsshub://`
+                // short link never reaches a plain HTTP GET; each is polled by its
+                // own leg below instead.
+                RefreshScope::Feed(id) => (
+                    db::feeds_to_refresh_for_feed(conn, id)?,
+                    db::newsletter_sources_for_feed(conn, id).unwrap_or_default(),
+                    db::parser_feeds_for_feed(conn, id).unwrap_or_default(),
+                    db::rsshub_feeds_for_feed(conn, id).unwrap_or_default(),
+                ),
+                RefreshScope::Folder(id) => (
+                    db::feeds_to_refresh_in_folder(conn, id)?,
+                    db::newsletter_sources_in_folder(conn, id).unwrap_or_default(),
+                    db::parser_feeds_in_folder(conn, id).unwrap_or_default(),
+                    db::rsshub_feeds_in_folder(conn, id).unwrap_or_default(),
+                ),
+            };
+            let concurrency =
+                db::setting_parsed::<i64>(conn, "net_concurrency", 6).clamp(1, 16) as usize;
+            let dedup = db::setting_flag(conn, "dedup_enabled", false);
+            let rules: Arc<[crate::models::Rule]> = db::active_rules(conn).unwrap_or_default().into();
+            Ok((
+                feeds,
+                newsletters,
+                parser_feeds,
+                rsshub_feeds,
+                concurrency,
+                dedup,
+                rules,
+            ))
+        })
+        .await?;
 
     // Nothing due this cycle: emit a no-op Started/Finished and bow out before
     // the heavier tail. The manual refresh (scope All) always runs the pipeline.
@@ -287,13 +296,14 @@ pub async fn refresh_core(
         // with the old document's. Re-read the address under the same write
         // lock the outcome is applied through; a mismatch (or a row that has
         // since been deleted) drops the result as if the feed never answered.
-        let stale = {
-            let conn = db.lock().await;
-            db::feed_url_by_id(&conn, feed_id)
-                .ok()
-                .flatten()
-                .is_none_or(|current| current != feed_url)
-        };
+        let stale = db
+            .write(move |conn| {
+                db::feed_url_by_id(conn, feed_id)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|current| current != feed_url)
+            })
+            .await;
         if stale {
             on_event(RefreshProgress::FeedDone {
                 feed_id,
@@ -307,12 +317,17 @@ pub async fn refresh_core(
 
         match outcome {
             Outcome::NotModified => {
-                let conn = db.lock().await;
-                let _ = db::touch_feed(&conn, feed_id);
+                db.write(move |conn| {
+                    let _ = db::touch_feed(conn, feed_id);
+                })
+                .await;
             }
             Outcome::Failed(e) => {
-                let conn = db.lock().await;
-                let _ = db::set_feed_error(&conn, feed_id, &e);
+                let err_msg = e.clone();
+                db.write(move |conn| {
+                    let _ = db::set_feed_error(conn, feed_id, &err_msg);
+                })
+                .await;
                 error = Some(e);
             }
             Outcome::Updated {
@@ -323,22 +338,6 @@ pub async fn refresh_core(
             } => {
                 new_here +=
                     upsert_articles(db, feed_id, &parsed.articles, dedup, &rules, "rss").await;
-                let conn = db.lock().await;
-                let _ = db::update_feed_meta(
-                    &conn,
-                    feed_id,
-                    parsed.title.as_deref(),
-                    parsed.site_url.as_deref(),
-                    parsed.description.as_deref(),
-                    parsed.icon.as_deref(),
-                );
-                let _ = db::set_feed_fetch_state(
-                    &conn,
-                    feed_id,
-                    etag.as_deref(),
-                    last_modified.as_deref(),
-                    None,
-                );
                 // Promote a still-generic `'rss'` feed to its real kind now that
                 // the parsed document reveals it (audio enclosures → podcast,
                 // `/@user.rss` → mastodon). Classified against the document's
@@ -346,7 +345,25 @@ pub async fn refresh_core(
                 // at — not the address the fetch was launched from. A no-op for
                 // an already classified feed.
                 let refined = parse::refine_source_type(SourceType::Rss, &parsed, &doc_url);
-                let _ = db::refine_feed_source_type(&conn, feed_id, refined);
+                db.write(move |conn| {
+                    let _ = db::update_feed_meta(
+                        conn,
+                        feed_id,
+                        parsed.title.as_deref(),
+                        parsed.site_url.as_deref(),
+                        parsed.description.as_deref(),
+                        parsed.icon.as_deref(),
+                    );
+                    let _ = db::set_feed_fetch_state(
+                        conn,
+                        feed_id,
+                        etag.as_deref(),
+                        last_modified.as_deref(),
+                        None,
+                    );
+                    let _ = db::refine_feed_source_type(conn, feed_id, refined);
+                })
+                .await;
             }
         }
 
@@ -373,25 +390,25 @@ pub async fn refresh_core(
     // Retention: drop old read articles when a finite window is configured. The
     // DELETE scans the whole table, so throttle it to once per day rather than
     // running on every refresh cycle.
-    {
-        let conn = db.lock().await;
-        let retention = db::get_setting(&conn, "retention_days").ok().flatten();
+    db.write(|conn| {
+        let retention = db::get_setting(conn, "retention_days").ok().flatten();
         if let Some(days) = retention.and_then(|v| v.parse::<i64>().ok()) {
             let now = chrono::Utc::now().timestamp();
-            let last_run = db::setting_parsed::<i64>(&conn, "retention_last_run", 0);
+            let last_run = db::setting_parsed::<i64>(conn, "retention_last_run", 0);
             if now - last_run >= 86_400 {
-                match db::cleanup_old_articles(&conn, days) {
+                match db::cleanup_old_articles(conn, days) {
                     Ok(removed) => {
                         if removed > 0 {
                             log::info!("retention: removed {removed} old articles");
                         }
-                        let _ = db::set_setting(&conn, "retention_last_run", &now.to_string());
+                        let _ = db::set_setting(conn, "retention_last_run", &now.to_string());
                     }
                     Err(e) => log::warn!("retention cleanup failed: {e}"),
                 }
             }
         }
-    }
+    })
+    .await;
 
     on_event(RefreshProgress::Finished {
         new_articles: total_new,
@@ -409,10 +426,10 @@ pub async fn refresh_core(
 /// A failure for one mailbox (bad credentials, server down) is recorded as the
 /// feed's `fetch_error` and does not abort the others.
 async fn poll_newsletters(
-    db: &Mutex<Connection>,
+    db: &DbPool,
     sources: Vec<(i64, newsletter::NewsletterConfig)>,
     dedup: bool,
-    rules: &[crate::models::Rule],
+    rules: &Arc<[crate::models::Rule]>,
 ) -> usize {
     if sources.is_empty() {
         return 0;
@@ -474,13 +491,17 @@ async fn poll_newsletters(
                     .collect();
                 total_new +=
                     upsert_articles(db, feed_id, &articles, dedup, rules, "newsletter").await;
-                let conn = db.lock().await;
-                let _ = db::touch_feed(&conn, feed_id);
+                db.write(move |conn| {
+                    let _ = db::touch_feed(conn, feed_id);
+                })
+                .await;
             }
             Err(e) => {
                 log::warn!("newsletter poll failed (feed {feed_id}): {e}");
-                let conn = db.lock().await;
-                let _ = db::set_feed_error(&conn, feed_id, &e);
+                db.write(move |conn| {
+                    let _ = db::set_feed_error(conn, feed_id, &e);
+                })
+                .await;
             }
         }
     }
@@ -499,11 +520,11 @@ async fn poll_newsletters(
 /// cookie, one account gone) is recorded as that feed's `fetch_error` and
 /// does not abort the others.
 async fn poll_parsers(
-    db: &Mutex<Connection>,
+    db: &DbPool,
     client: &reqwest::Client,
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
-    rules: &[crate::models::Rule],
+    rules: &Arc<[crate::models::Rule]>,
 ) -> usize {
     if feeds.is_empty() {
         return 0;
@@ -535,10 +556,7 @@ async fn poll_parsers(
     // explicitly-built Cookie headers, and follows redirects their flows must
     // inspect instead.
     if !by_xiaohongshu.is_empty() || !by_kuaishou.is_empty() {
-        let parser_client = {
-            let conn = db.lock().await;
-            fetch::build_parser_client(&conn)
-        };
+        let parser_client = db.read(fetch::build_parser_client).await;
         if !by_xiaohongshu.is_empty() {
             total_new +=
                 poll_xiaohongshu_feeds(db, &parser_client, by_xiaohongshu, dedup, rules).await;
@@ -579,46 +597,53 @@ fn migrate_x_feed_title_if_needed(
 /// and ingest the tweets. Credentials are per-login-session and shared
 /// across feeds; the enabled toggle gates the whole leg.
 async fn poll_x_feeds(
-    db: &Mutex<Connection>,
+    db: &DbPool,
     client: &reqwest::Client,
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
-    rules: &[crate::models::Rule],
+    rules: &Arc<[crate::models::Rule]>,
 ) -> usize {
     // The enabled toggle gates the whole leg: disabling the parser stops new
     // subscriptions AND puts existing feeds to sleep (no more x.com traffic)
     // until it is re-enabled. Checked here rather than filtered in the query
     // so the toggle is one settings read, not a join per scope.
-    let enabled = {
-        let conn = db.lock().await;
-        parsers::parser_enabled(&conn, parsers::X)
-    };
-    if !enabled {
+    //
+    // Read enabled, credentials, and state under one snapshot so a concurrent
+    // settings save cannot expose `enabled == true` with cleared credentials.
+    let Some((credentials, state)) = db
+        .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
+            if !parsers::parser_enabled(conn, parsers::X) {
+                return None;
+            }
+            let credentials = parsers::x_credentials(conn);
+            let state = credentials.as_ref().map(|_| x::XState::load(conn));
+            Some((credentials, state))
+        })
+        .await
+    else {
         return 0;
-    }
+    };
 
     // Credentials and the caches are per-login-session, shared across feeds:
     // read them once, save once.
-    let credentials = {
-        let conn = db.lock().await;
-        parsers::x_credentials(&conn)
-    };
-    let Some((auth_token, ct0)) = credentials else {
+    let (Some((auth_token, ct0)), Some(mut state)) = (credentials, state) else {
         // Enabled parser feeds without cookies can only error — say so per
         // feed so the sidebar tooltip shows the actionable reason.
-        let conn = db.lock().await;
-        for (feed_id, _, _) in &feeds {
-            let _ = db::set_feed_error(&conn, *feed_id, parsers::x::CODE_AUTH_REQUIRED);
-        }
+        let feed_ids: Vec<i64> = feeds.iter().map(|(id, _, _)| *id).collect();
+        db.write(move |conn| {
+            for feed_id in feed_ids {
+                let _ = db::set_feed_error(conn, feed_id, parsers::x::CODE_AUTH_REQUIRED);
+            }
+        })
+        .await;
         return 0;
-    };
-    let mut state = {
-        let conn = db.lock().await;
-        x::XState::load(&conn)
     };
 
     let mut total_new = 0usize;
     for (index, (feed_id, _, feed_url)) in feeds.iter().enumerate() {
+        let feed_id = *feed_id;
         if index > 0 {
             tokio::time::sleep(Duration::from_millis(x::HANDLE_THROTTLE_MS)).await;
         }
@@ -626,130 +651,164 @@ async fn poll_x_feeds(
             Some(h) => h,
             None => {
                 log::warn!("x parser: feed {feed_id} has a malformed URL: {feed_url}");
-                let conn = db.lock().await;
-                let _ = db::set_feed_error(&conn, *feed_id, "malformed X feed URL");
+                db.write(move |conn| {
+                    let _ = db::set_feed_error(conn, feed_id, "malformed X feed URL");
+                })
+                .await;
                 continue;
             }
         };
         match x::fetch_user_tweets(client, &auth_token, &ct0, &handle, &mut state).await {
             Ok(page) => {
-                let conn = db.lock().await;
-                match conn.unchecked_transaction() {
-                    Ok(tx) => {
-                        migrate_x_feed_title_if_needed(
-                            &tx,
-                            *feed_id,
-                            &handle,
-                            &page.profile.display_name,
-                        );
-                        let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
-                            Ok(m) => Some(m),
-                            Err(e) => {
-                                log::warn!(
-                                    "x parser: topic matcher load failed (feed {feed_id}): {e}"
+                let handle_for_tx = handle.clone();
+                let rules_for_tx = Arc::clone(rules);
+                let (feed_new, to_unmark) = db
+                    .write(move |conn| -> (usize, Vec<String>) {
+                        match conn.unchecked_transaction() {
+                            Ok(tx) => {
+                                migrate_x_feed_title_if_needed(
+                                    &tx,
+                                    feed_id,
+                                    &handle_for_tx,
+                                    &page.profile.display_name,
                                 );
-                                None
-                            }
-                        };
-                        let mut feed_new = 0usize;
-                        let mut failed_enriched: Vec<String> = Vec::new();
-                        for tweet in &page.tweets {
-                            let article = x::tweet_to_article(tweet);
-                            let mut write_ok = false;
-                            let upsert_res = match matcher.as_ref() {
-                                Some(m) => db::upsert_article_with_matcher(
-                                    &tx, *feed_id, &article, dedup, rules, m,
-                                ),
-                                None => db::upsert_article(&tx, *feed_id, &article, dedup, rules),
-                            };
-                            match upsert_res {
-                                Ok(true) => {
-                                    feed_new += 1;
-                                    write_ok = true;
-                                }
-                                Ok(false) => {
-                                    // Re-render rows that already existed: without this a
-                                    // tweet stored before a renderer change or before its
-                                    // full article was fetched keeps the old markup.
-                                    let refresh_res = match matcher.as_ref() {
-                                        Some(m) => db::refresh_parser_article_with_status_and_matcher(
-                                            &tx, *feed_id, &article, rules, m,
+                                let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
+                                    Ok(m) => Some(m),
+                                    Err(e) => {
+                                        log::warn!(
+                                            "x parser: topic matcher load failed (feed {feed_id}): {e}"
+                                        );
+                                        None
+                                    }
+                                };
+                                let mut feed_new = 0usize;
+                                let mut failed_enriched: Vec<String> = Vec::new();
+                                for tweet in &page.tweets {
+                                    let article = x::tweet_to_article(tweet);
+                                    let mut write_ok = false;
+                                    let upsert_res = match matcher.as_ref() {
+                                        Some(m) => db::upsert_article_with_matcher(
+                                            &tx,
+                                            feed_id,
+                                            &article,
+                                            dedup,
+                                            &rules_for_tx,
+                                            m,
                                         ),
-                                        None => db::refresh_parser_article_with_status(
-                                            &tx, *feed_id, &article, rules,
+                                        None => db::upsert_article(
+                                            &tx,
+                                            feed_id,
+                                            &article,
+                                            dedup,
+                                            &rules_for_tx,
                                         ),
                                     };
-                                    match refresh_res {
-                                        Ok(
-                                            db::ParserRefreshOutcome::Updated
-                                            | db::ParserRefreshOutcome::Unchanged,
-                                        ) => write_ok = true,
-                                        Ok(db::ParserRefreshOutcome::NotFound) => {}
+                                    match upsert_res {
+                                        Ok(true) => {
+                                            feed_new += 1;
+                                            write_ok = true;
+                                        }
+                                        Ok(false) => {
+                                            // Re-render rows that already existed: without this a
+                                            // tweet stored before a renderer change or before its
+                                            // full article was fetched keeps the old markup.
+                                            let refresh_res = match matcher.as_ref() {
+                                                Some(m) => {
+                                                    db::refresh_parser_article_with_status_and_matcher(
+                                                        &tx,
+                                                        feed_id,
+                                                        &article,
+                                                        &rules_for_tx,
+                                                        m,
+                                                    )
+                                                }
+                                                None => db::refresh_parser_article_with_status(
+                                                    &tx,
+                                                    feed_id,
+                                                    &article,
+                                                    &rules_for_tx,
+                                                ),
+                                            };
+                                            match refresh_res {
+                                                Ok(
+                                                    db::ParserRefreshOutcome::Updated
+                                                    | db::ParserRefreshOutcome::Unchanged,
+                                                ) => write_ok = true,
+                                                Ok(db::ParserRefreshOutcome::NotFound) => {}
+                                                Err(e) => {
+                                                    log::warn!(
+                                                        "x parser: refresh_parser_article failed (feed {feed_id}, guid {}): {e}",
+                                                        article.guid
+                                                    );
+                                                }
+                                            }
+                                        }
                                         Err(e) => {
                                             log::warn!(
-                                                "x parser: refresh_parser_article failed (feed {feed_id}, guid {}): {e}",
+                                                "x parser: upsert failed (feed {feed_id}, guid {}): {e}",
                                                 article.guid
                                             );
                                         }
                                     }
+                                    // If inserting or updating an enriched article failed, drop
+                                    // its mark before `state.save` so the next cycle can retry.
+                                    if !write_ok && tweet.is_article {
+                                        failed_enriched.push(tweet.id.clone());
+                                    }
                                 }
-                                Err(e) => {
-                                    log::warn!(
-                                        "x parser: upsert failed (feed {feed_id}, guid {}): {e}",
-                                        article.guid
-                                    );
-                                }
-                            }
-                            // If inserting or updating an enriched article failed, drop
-                            // its mark before `state.save` so the next cycle can retry.
-                            if !write_ok && tweet.is_article {
-                                failed_enriched.push(tweet.id.clone());
-                            }
-                        }
-                        let _ = db::touch_feed(&tx, *feed_id);
-                        match tx.commit() {
-                            Ok(()) => {
-                                total_new += feed_new;
-                                for tweet_id in failed_enriched {
-                                    state.unmark_enriched(&handle, &tweet_id);
-                                }
-                            }
-                            Err(e) => {
-                                log::warn!("x parser: batch commit failed (feed {feed_id}): {e}");
-                                for tweet in &page.tweets {
-                                    if tweet.is_article {
-                                        state.unmark_enriched(&handle, &tweet.id);
+                                let _ = db::touch_feed(&tx, feed_id);
+                                match tx.commit() {
+                                    Ok(()) => (feed_new, failed_enriched),
+                                    Err(e) => {
+                                        log::warn!(
+                                            "x parser: batch commit failed (feed {feed_id}): {e}"
+                                        );
+                                        let all_enriched = page
+                                            .tweets
+                                            .iter()
+                                            .filter(|t| t.is_article)
+                                            .map(|t| t.id.clone())
+                                            .collect();
+                                        (0, all_enriched)
                                     }
                                 }
                             }
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            "x parser: batch transaction start failed (feed {feed_id}): {e}"
-                        );
-                        for tweet in &page.tweets {
-                            if tweet.is_article {
-                                state.unmark_enriched(&handle, &tweet.id);
+                            Err(e) => {
+                                log::warn!(
+                                    "x parser: batch transaction start failed (feed {feed_id}): {e}"
+                                );
+                                let all_enriched = page
+                                    .tweets
+                                    .iter()
+                                    .filter(|t| t.is_article)
+                                    .map(|t| t.id.clone())
+                                    .collect();
+                                (0, all_enriched)
                             }
                         }
-                    }
-                };
+                    })
+                    .await;
+                total_new += feed_new;
+                for tweet_id in to_unmark {
+                    state.unmark_enriched(&handle, &tweet_id);
+                }
             }
             Err(e) => {
                 log::warn!("x parser: timeline fetch failed for @{handle}: {e}");
                 // Store the coded key when the failure has one so the sidebar
                 // tooltip can localize; fall back to the raw text otherwise.
                 let message = e.code().map(String::from).unwrap_or_else(|| e.to_string());
-                let conn = db.lock().await;
-                let _ = db::set_feed_error(&conn, *feed_id, &message);
+                db.write(move |conn| {
+                    let _ = db::set_feed_error(conn, feed_id, &message);
+                })
+                .await;
             }
         }
     }
-    {
-        let conn = db.lock().await;
-        state.save(&conn);
-    }
+    db.write(move |conn| {
+        state.save(conn);
+    })
+    .await;
     total_new
 }
 
@@ -763,30 +822,32 @@ async fn poll_x_feeds(
 /// detail failed this cycle must not be re-attempted seconds later by the
 /// retry phase of the same cycle.
 async fn poll_xiaohongshu_feeds(
-    db: &Mutex<Connection>,
+    db: &DbPool,
     client: &reqwest::Client,
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
-    rules: &[crate::models::Rule],
+    rules: &Arc<[crate::models::Rule]>,
 ) -> usize {
-    let enabled = {
-        let conn = db.lock().await;
-        parsers::parser_enabled(&conn, parsers::XIAOHONGSHU)
-    };
-    if !enabled {
+    let Some((cookie, mut state)) = db
+        .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
+            if !parsers::parser_enabled(conn, parsers::XIAOHONGSHU) {
+                return None;
+            }
+            Some((
+                parsers::cookie_credentials(conn, parsers::XIAOHONGSHU),
+                xiaohongshu::XhsState::load(conn),
+            ))
+        })
+        .await
+    else {
         return 0;
-    }
-    let cookie = {
-        let conn = db.lock().await;
-        parsers::cookie_credentials(&conn, parsers::XIAOHONGSHU)
-    };
-    let mut state = {
-        let conn = db.lock().await;
-        xiaohongshu::XhsState::load(&conn)
     };
 
     let mut total_new = 0usize;
     for (index, (feed_id, _, feed_url)) in feeds.iter().enumerate() {
+        let feed_id = *feed_id;
         if index > 0 {
             tokio::time::sleep(Duration::from_millis(jittered_delay_ms(
                 xiaohongshu::FEED_THROTTLE_MS,
@@ -795,8 +856,10 @@ async fn poll_xiaohongshu_feeds(
         }
         let Some(profile_id) = xiaohongshu::profile_id_from_feed_url(feed_url) else {
             log::warn!("xiaohongshu parser: feed {feed_id} has a malformed URL: {feed_url}");
-            let conn = db.lock().await;
-            let _ = db::set_feed_error(&conn, *feed_id, "malformed xiaohongshu feed URL");
+            db.write(move |conn| {
+                let _ = db::set_feed_error(conn, feed_id, "malformed xiaohongshu feed URL");
+            })
+            .await;
             continue;
         };
 
@@ -812,7 +875,7 @@ async fn poll_xiaohongshu_feeds(
         let mut retried: Vec<db::NewArticle> = Vec::new();
         let mut detail_attempts = 0usize;
         if cookie.is_some() {
-            for pending in state.take(*feed_id, xiaohongshu::MAX_DETAILS_PER_REFRESH) {
+            for pending in state.take(feed_id, xiaohongshu::MAX_DETAILS_PER_REFRESH) {
                 let Some(token) = pending.xsec_token.as_deref() else {
                     continue;
                 };
@@ -855,7 +918,7 @@ async fn poll_xiaohongshu_feeds(
                         );
                         // Re-queue for the next cycle.
                         state.enqueue(
-                            *feed_id,
+                            feed_id,
                             xiaohongshu::XhsPendingNote {
                                 note_id: pending.note_id.clone(),
                                 xsec_token: pending.xsec_token.clone(),
@@ -867,21 +930,28 @@ async fn poll_xiaohongshu_feeds(
             }
         }
         if !retried.is_empty() {
-            upsert_articles(db, *feed_id, &retried, dedup, rules, "xiaohongshu").await;
+            upsert_articles(db, feed_id, &retried, dedup, rules, "xiaohongshu").await;
             // Upgraded rows carry the full text the card row lacked — push
             // the refreshed markup (and enclosures) into them.
-            let conn = db.lock().await;
-            for article in &retried {
-                let _ =
-                    db::refresh_parser_article_with_status(&conn, *feed_id, article, rules);
-            }
+            let rules_for_tx = Arc::clone(rules);
+            db.write(move |conn| {
+                for article in &retried {
+                    let _ = db::refresh_parser_article_with_status(
+                        conn,
+                        feed_id,
+                        article,
+                        &rules_for_tx,
+                    );
+                }
+            })
+            .await;
         }
 
         // ── fresh profile page phase ─────────────────────────────────────
         match xiaohongshu::fetch_user_notes(client, &profile_id, cookie.as_deref()).await {
             Ok(page) => {
                 let profile_url = feed_url.clone();
-                let known = existing_guids(db, *feed_id, &profile_id, &page.notes).await;
+                let known = existing_guids(db, feed_id, &profile_id, &page.notes).await;
                 let mut articles: Vec<db::NewArticle> = Vec::with_capacity(page.notes.len());
                 // Rows ingested as genuinely new this cycle — the only ones
                 // whose markup `refresh_parser_article` may rewrite. Re-running
@@ -930,7 +1000,7 @@ async fn poll_xiaohongshu_feeds(
                         && is_new
                     {
                         state.enqueue(
-                            *feed_id,
+                            feed_id,
                             xiaohongshu::XhsPendingNote {
                                 note_id: note.note_id.clone().unwrap_or_default(),
                                 xsec_token: note.xsec_token.clone(),
@@ -951,20 +1021,29 @@ async fn poll_xiaohongshu_feeds(
                     articles.push(article);
                 }
                 let inserted =
-                    upsert_articles(db, *feed_id, &articles, dedup, rules, "xiaohongshu").await;
+                    upsert_articles(db, feed_id, &articles, dedup, rules, "xiaohongshu").await;
                 total_new += inserted;
-                let conn = db.lock().await;
-                for article in &fresh {
-                    let _ =
-                        db::refresh_parser_article_with_status(&conn, *feed_id, article, rules);
-                }
-                let _ = db::touch_feed(&conn, *feed_id);
+                let rules_for_tx = Arc::clone(rules);
+                db.write(move |conn| {
+                    for article in &fresh {
+                        let _ = db::refresh_parser_article_with_status(
+                            conn,
+                            feed_id,
+                            article,
+                            &rules_for_tx,
+                        );
+                    }
+                    let _ = db::touch_feed(conn, feed_id);
+                })
+                .await;
             }
             Err(e) => {
                 log::warn!("xiaohongshu parser: profile fetch failed for {profile_id}: {e}");
                 let message = e.code().map(String::from).unwrap_or_else(|| e.to_string());
-                let conn = db.lock().await;
-                let _ = db::set_feed_error(&conn, *feed_id, &message);
+                db.write(move |conn| {
+                    let _ = db::set_feed_error(conn, feed_id, &message);
+                })
+                .await;
             }
         }
     }
@@ -972,14 +1051,14 @@ async fn poll_xiaohongshu_feeds(
     // which `add_xiaohongshu_feed` may have persisted entries for other
     // feeds. Overwrite only the queues this leg actually processed and keep
     // the rest of the latest blob.
-    {
-        let conn = db.lock().await;
-        let mut latest = xiaohongshu::XhsState::load(&conn);
+    db.write(move |conn| {
+        let mut latest = xiaohongshu::XhsState::load(conn);
         for (feed_id, queue) in &state.pending {
             latest.pending.insert(*feed_id, queue.clone());
         }
-        latest.save(&conn);
-    }
+        latest.save(conn);
+    })
+    .await;
     total_new
 }
 
@@ -988,26 +1067,29 @@ async fn poll_xiaohongshu_feeds(
 /// configured cookie is the supported path; the captcha surfaces as a coded,
 /// localisable per-feed error.
 async fn poll_kuaishou_feeds(
-    db: &Mutex<Connection>,
+    db: &DbPool,
     client: &reqwest::Client,
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
-    rules: &[crate::models::Rule],
+    rules: &Arc<[crate::models::Rule]>,
 ) -> usize {
-    let enabled = {
-        let conn = db.lock().await;
-        parsers::parser_enabled(&conn, parsers::KUAISHOU)
-    };
-    if !enabled {
+    let Some(cookie) = db
+        .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
+            if !parsers::parser_enabled(conn, parsers::KUAISHOU) {
+                return None;
+            }
+            Some(parsers::cookie_credentials(conn, parsers::KUAISHOU))
+        })
+        .await
+    else {
         return 0;
-    }
-    let cookie = {
-        let conn = db.lock().await;
-        parsers::cookie_credentials(&conn, parsers::KUAISHOU)
     };
 
     let mut total_new = 0usize;
     for (index, (feed_id, _, feed_url)) in feeds.iter().enumerate() {
+        let feed_id = *feed_id;
         if index > 0 {
             tokio::time::sleep(Duration::from_millis(jittered_delay_ms(
                 kuaishou::FEED_THROTTLE_MS,
@@ -1018,8 +1100,10 @@ async fn poll_kuaishou_feeds(
             Some(id) => id,
             None => {
                 log::warn!("kuaishou parser: feed {feed_id} has a malformed URL: {feed_url}");
-                let conn = db.lock().await;
-                let _ = db::set_feed_error(&conn, *feed_id, "malformed kuaishou feed URL");
+                db.write(move |conn| {
+                    let _ = db::set_feed_error(conn, feed_id, "malformed kuaishou feed URL");
+                })
+                .await;
                 continue;
             }
         };
@@ -1036,20 +1120,29 @@ async fn poll_kuaishou_feeds(
                     .map(|photo| kuaishou::photo_to_article(photo, feed_url))
                     .collect();
                 let inserted =
-                    upsert_articles(db, *feed_id, &articles, dedup, rules, "kuaishou").await;
+                    upsert_articles(db, feed_id, &articles, dedup, rules, "kuaishou").await;
                 total_new += inserted;
-                let conn = db.lock().await;
-                for article in &articles {
-                    let _ =
-                        db::refresh_parser_article_with_status(&conn, *feed_id, article, rules);
-                }
-                let _ = db::touch_feed(&conn, *feed_id);
+                let rules_for_tx = Arc::clone(rules);
+                db.write(move |conn| {
+                    for article in &articles {
+                        let _ = db::refresh_parser_article_with_status(
+                            conn,
+                            feed_id,
+                            article,
+                            &rules_for_tx,
+                        );
+                    }
+                    let _ = db::touch_feed(conn, feed_id);
+                })
+                .await;
             }
             Err(e) => {
                 log::warn!("kuaishou parser: fetch failed for {user_id}: {e}");
                 let message = e.code().map(String::from).unwrap_or_else(|| e.to_string());
-                let conn = db.lock().await;
-                let _ = db::set_feed_error(&conn, *feed_id, &message);
+                db.write(move |conn| {
+                    let _ = db::set_feed_error(conn, feed_id, &message);
+                })
+                .await;
             }
         }
     }
@@ -1060,7 +1153,7 @@ async fn poll_kuaishou_feeds(
 /// the incoming page carries — the "is this note new" check that decides
 /// whether a note detail fetch (cookie mode) is worth a request.
 async fn existing_guids(
-    db: &Mutex<Connection>,
+    db: &DbPool,
     feed_id: i64,
     profile_id: &str,
     notes: &[xiaohongshu::XhsNote],
@@ -1069,11 +1162,13 @@ async fn existing_guids(
         .iter()
         .map(|n| xiaohongshu::note_guid(profile_id, n))
         .collect();
-    let conn = db.lock().await;
-    db::filter_existing_guids(&conn, feed_id, &guids)
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
+    db.read(move |conn| {
+        db::filter_existing_guids(conn, feed_id, &guids)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    })
+    .await
 }
 
 /// Concurrency cap for engine route fetches. The engine is a local process —
@@ -1095,12 +1190,12 @@ const RSSHUB_ENGINE_CONCURRENCY: usize = 4;
 /// recorded as that feed's `fetch_error` — with the coded key where one
 /// exists, so the sidebar tooltip localizes — and does not abort the others.
 async fn poll_rsshub(
-    db: &Mutex<Connection>,
+    db: &DbPool,
     engine: Option<&EngineManager>,
     feeds: Vec<db::FeedToRefresh>,
     concurrency: usize,
     dedup: bool,
-    rules: &[crate::models::Rule],
+    rules: &Arc<[crate::models::Rule]>,
 ) -> usize {
     if feeds.is_empty() {
         return 0;
@@ -1109,52 +1204,68 @@ async fn poll_rsshub(
     // The engine registry gates the leg: nothing installed (or no engine
     // handle — the agent CLI) can only error, with the actionable coded key.
     let Some(engine) = engine else {
-        let conn = db.lock().await;
-        for (feed_id, _, _, _) in &feeds {
-            let _ = db::set_feed_error(&conn, *feed_id, rsshub::engine::CODE_ENGINE_MISSING);
-        }
+        let feed_ids: Vec<i64> = feeds.iter().map(|(id, _, _, _)| *id).collect();
+        db.write(move |conn| {
+            for feed_id in feed_ids {
+                let _ = db::set_feed_error(conn, feed_id, rsshub::engine::CODE_ENGINE_MISSING);
+            }
+        })
+        .await;
         return 0;
     };
     if !engine.installed() {
-        let conn = db.lock().await;
-        for (feed_id, _, _, _) in &feeds {
-            let _ = db::set_feed_error(&conn, *feed_id, rsshub::engine::CODE_ENGINE_MISSING);
-        }
+        let feed_ids: Vec<i64> = feeds.iter().map(|(id, _, _, _)| *id).collect();
+        db.write(move |conn| {
+            for feed_id in feed_ids {
+                let _ = db::set_feed_error(conn, feed_id, rsshub::engine::CODE_ENGINE_MISSING);
+            }
+        })
+        .await;
         return 0;
     }
 
-    // Enabled templates + their merged environment variables, read once.
-    let (templates, env) = {
-        let conn = db.lock().await;
-        (
-            db::rsshub_routes_list(&conn).unwrap_or_default(),
-            db::rsshub_enabled_env(&conn),
-        )
-    };
+    // Enabled templates + their merged environment variables, read once in one
+    // snapshot so a concurrent toggle/env edit cannot mismatch them.
+    let (templates, env) = db
+        .read(|conn| {
+            let tx = conn.unchecked_transaction().ok();
+            let conn = tx.as_deref().unwrap_or(conn);
+            (
+                db::rsshub_routes_list(conn).unwrap_or_default(),
+                db::rsshub_enabled_env(conn),
+            )
+        })
+        .await;
     // A feed with a malformed rsshub:// URL (empty route) can never resolve —
     // mark it once instead of silently skipping.
     let mut runnable: Vec<db::FeedToRefresh> = Vec::new();
-    {
-        let conn = db.lock().await;
-        for (feed_id, url, etag, last_modified) in feeds {
-            let Some(route) = rsshub::route_from_url(&url) else {
-                let _ = db::set_feed_error(&conn, feed_id, "malformed rsshub:// feed URL");
-                continue;
-            };
-            // Gating: the feed refreshes when *any* installed template it
-            // instantiates is enabled. Overlapping templates exist (a route
-            // and a longer sibling can both match one concrete path), and a
-            // disabled sibling must not silence a feed an enabled template
-            // serves; "no matching template at all" (uninstalled route) is
-            // covered by the same condition — quiet skip either way.
-            let gated_on = templates
-                .iter()
-                .any(|t| rsshub::template_matches(&route, &t.route_path) && t.enabled);
-            if !gated_on {
-                continue;
-            }
-            runnable.push((feed_id, url, etag, last_modified));
+    let mut malformed_ids: Vec<i64> = Vec::new();
+    for (feed_id, url, etag, last_modified) in feeds {
+        let Some(route) = rsshub::route_from_url(&url) else {
+            malformed_ids.push(feed_id);
+            continue;
+        };
+        // Gating: the feed refreshes when *any* installed template it
+        // instantiates is enabled. Overlapping templates exist (a route
+        // and a longer sibling can both match one concrete path), and a
+        // disabled sibling must not silence a feed an enabled template
+        // serves; "no matching template at all" (uninstalled route) is
+        // covered by the same condition — quiet skip either way.
+        let gated_on = templates
+            .iter()
+            .any(|t| rsshub::template_matches(&route, &t.route_path) && t.enabled);
+        if !gated_on {
+            continue;
         }
+        runnable.push((feed_id, url, etag, last_modified));
+    }
+    if !malformed_ids.is_empty() {
+        db.write(move |conn| {
+            for feed_id in malformed_ids {
+                let _ = db::set_feed_error(conn, feed_id, "malformed rsshub:// feed URL");
+            }
+        })
+        .await;
     }
     if runnable.is_empty() {
         return 0;
@@ -1167,10 +1278,13 @@ async fn poll_rsshub(
         Err(e) => {
             // Every AppError carries a stable code the sidebar can localize.
             let message = e.code_str().to_string();
-            let conn = db.lock().await;
-            for (feed_id, _, _, _) in &runnable {
-                let _ = db::set_feed_error(&conn, *feed_id, &message);
-            }
+            let feed_ids: Vec<i64> = runnable.iter().map(|(id, _, _, _)| *id).collect();
+            db.write(move |conn| {
+                for feed_id in feed_ids {
+                    let _ = db::set_feed_error(conn, feed_id, &message);
+                }
+            })
+            .await;
             return 0;
         }
     };
@@ -1228,12 +1342,16 @@ async fn poll_rsshub(
         engine.touch().await;
         match outcome {
             Outcome::NotModified => {
-                let conn = db.lock().await;
-                let _ = db::touch_feed(&conn, feed_id);
+                db.write(move |conn| {
+                    let _ = db::touch_feed(conn, feed_id);
+                })
+                .await;
             }
             Outcome::Failed(e) => {
-                let conn = db.lock().await;
-                let _ = db::set_feed_error(&conn, feed_id, &e);
+                db.write(move |conn| {
+                    let _ = db::set_feed_error(conn, feed_id, &e);
+                })
+                .await;
             }
             Outcome::Updated {
                 parsed,
@@ -1243,22 +1361,24 @@ async fn poll_rsshub(
             } => {
                 total_new +=
                     upsert_articles(db, feed_id, &parsed.articles, dedup, rules, "rsshub").await;
-                let conn = db.lock().await;
-                let _ = db::update_feed_meta(
-                    &conn,
-                    feed_id,
-                    parsed.title.as_deref(),
-                    parsed.site_url.as_deref(),
-                    parsed.description.as_deref(),
-                    parsed.icon.as_deref(),
-                );
-                let _ = db::set_feed_fetch_state(
-                    &conn,
-                    feed_id,
-                    etag.as_deref(),
-                    last_modified.as_deref(),
-                    None,
-                );
+                db.write(move |conn| {
+                    let _ = db::update_feed_meta(
+                        conn,
+                        feed_id,
+                        parsed.title.as_deref(),
+                        parsed.site_url.as_deref(),
+                        parsed.description.as_deref(),
+                        parsed.icon.as_deref(),
+                    );
+                    let _ = db::set_feed_fetch_state(
+                        conn,
+                        feed_id,
+                        etag.as_deref(),
+                        last_modified.as_deref(),
+                        None,
+                    );
+                })
+                .await;
             }
         }
     }
