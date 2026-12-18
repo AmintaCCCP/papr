@@ -104,6 +104,7 @@ export default function RsshubMarketplaceDialog({
             className="explore-close"
             onClick={onClose}
             aria-label={t("common.close")}
+            title={t("common.close")}
           >
             <Icon name="x" size={16} />
           </button>

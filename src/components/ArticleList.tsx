@@ -1389,6 +1389,7 @@ function ArticleList({ onToast }: Props) {
               type="button"
               className="triage-notice-close"
               aria-label={t("common.close")}
+              title={t("common.close")}
               onClick={() => setTriageNotice(null)}
             >
               ×
@@ -1867,6 +1868,7 @@ const DedupStatusBar = memo(function DedupStatusBar({
           type="button"
           className="list-dedup-bar-action"
           aria-label={t("common.close")}
+          title={t("common.close")}
           onClick={() => dedup.dismissBanner()}
         >
           <Icon name="x" size={11} />
