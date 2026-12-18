@@ -592,6 +592,30 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
         // `body_text`, so parser downgrade refreshes re-evaluate content-based rules
         // against the original source text instead of the already-rewritten body.
         M::up("ALTER TABLE articles ADD COLUMN raw_body_text TEXT;"),
+        // v32: covering partial indexes for sidebar count queries (`list_feeds`,
+        // `feed_by_id`, `list_folders`, `count_feed_unread`, `smart_counts`).
+        // Replaces `idx_articles_unread` (which omitted `feed_id` and caused
+        // quadratic unread scans per feed) with `idx_articles_unread_feed`,
+        // adds `idx_articles_ai_merged` so `smart_counts` avoids scanning all
+        // `standard` articles, and adds `idx_feeds_folder` so `list_folders`
+        // probes only feeds in each folder.
+        M::up(
+            r#"
+            DROP INDEX IF EXISTS idx_articles_unread;
+            CREATE INDEX IF NOT EXISTS idx_articles_unread_feed
+                ON articles(feed_id) WHERE is_read = 0;
+            CREATE INDEX IF NOT EXISTS idx_articles_ai_merged
+                ON articles(article_kind) WHERE article_kind = 'ai_merged';
+            CREATE INDEX IF NOT EXISTS idx_feeds_folder
+                ON feeds(folder_id);
+            "#,
+        ),
+        // v33: covering index for 30-day feed star-rate aggregation in
+        // `feed_star_bonus` / `feed_star_bonuses_for_unread`.
+        M::up(
+            "CREATE INDEX IF NOT EXISTS idx_articles_feed_fetched_starred
+                ON articles(feed_id, fetched_at, is_starred);",
+        ),
     ])
 });
 
@@ -6651,6 +6675,40 @@ pub fn feed_star_bonus(conn: &Connection, feed_id: i64) -> AppResult<f64> {
     }
 }
 
+/// 30-day feed star bonus (+0.5 when star rate >= 20% over >= 5 articles) for
+/// every distinct feed that currently has at least one unread non-failed
+/// triaged article, computed in one grouped SQL query.
+pub fn feed_star_bonuses_for_unread(conn: &Connection) -> AppResult<HashMap<i64, f64>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.feed_id, COUNT(*), COALESCE(SUM(a.is_starred), 0)
+         FROM articles a
+         WHERE a.feed_id IN (
+             SELECT DISTINCT a2.feed_id
+             FROM article_triage t
+             JOIN articles a2 ON a2.id = t.article_id
+             WHERE a2.is_read = 0 AND t.status != 'failed'
+         )
+         AND a.fetched_at >= datetime('now', '-30 days')
+         GROUP BY a.feed_id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut map = HashMap::with_capacity(rows.len());
+    for (feed_id, total, starred) in rows {
+        if total >= 5 && (starred as f64) / (total as f64) >= 0.2 {
+            map.insert(feed_id, 0.5);
+        }
+    }
+    Ok(map)
+}
+
 /// [`feed_star_bonus`] resolved through an article id.
 pub fn feed_star_bonus_for_article(conn: &Connection, article_id: i64) -> AppResult<f64> {
     let feed_id: Option<i64> = conn
@@ -6928,17 +6986,29 @@ pub fn pending_triage_articles(
     Ok(rows)
 }
 
-/// `(article_id, base_score, ai_tags, user_rescued, feed_id)` — the shape both
-/// triage rescores read.
-pub type TriagedUnreadRow = (i64, f64, Vec<(String, String)>, bool, i64);
+/// Stored triage + article metadata read by both bulk and single-article
+/// triage rescores, including current `interest_delta`, `final_score`, and
+/// `status` so unchanged rows can be skipped during writes.
+pub struct TriagedUnreadRow {
+    pub article_id: i64,
+    pub base_score: f64,
+    pub ai_tags: Vec<(String, String)>,
+    pub user_rescued: bool,
+    pub feed_id: i64,
+    pub interest_delta: f64,
+    pub final_score: Option<f64>,
+    pub status: String,
+}
 
 /// Every triaged-unread row's [`TriagedUnreadRow`] for the zero-LLM score
-/// recompute.
+/// recompute. Batch-loads all unread AI tags in a single query instead of
+/// running per-article `article_ai_tags` queries.
 pub fn triaged_unread_rows(
     conn: &Connection,
 ) -> AppResult<Vec<TriagedUnreadRow>> {
     let mut stmt = conn.prepare(
-        "SELECT t.article_id, COALESCE(t.base_score, 0.0), t.user_rescued, a.feed_id
+        "SELECT t.article_id, COALESCE(t.base_score, 0.0), t.user_rescued, a.feed_id,
+                t.interest_delta, t.final_score, t.status
          FROM article_triage t
          JOIN articles a ON a.id = t.article_id
          WHERE a.is_read = 0 AND t.status != 'failed'",
@@ -6950,12 +7020,49 @@ pub fn triaged_unread_rows(
                 r.get::<_, f64>(1)?,
                 r.get::<_, i64>(2)? != 0,
                 r.get::<_, i64>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, Option<f64>>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    if base_rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tag_stmt = conn.prepare(
+        "SELECT tg.article_id, tg.tag_norm, tg.tag_display
+         FROM article_ai_tags tg
+         JOIN article_triage t ON t.article_id = tg.article_id
+         JOIN articles a ON a.id = t.article_id
+         WHERE a.is_read = 0 AND t.status != 'failed'
+         ORDER BY tg.article_id, tg.rowid",
+    )?;
+    let mut tags_by_article: HashMap<i64, Vec<(String, String)>> =
+        HashMap::with_capacity(base_rows.len());
+    let mut tag_rows = tag_stmt.query([])?;
+    while let Some(r) = tag_rows.next()? {
+        let article_id: i64 = r.get(0)?;
+        let tag_norm: String = r.get(1)?;
+        let tag_display: String = r.get(2)?;
+        tags_by_article
+            .entry(article_id)
+            .or_default()
+            .push((tag_norm, tag_display));
+    }
     let mut out = Vec::with_capacity(base_rows.len());
-    for (id, base, rescued, feed_id) in base_rows {
-        out.push((id, base, article_ai_tags(conn, id)?, rescued, feed_id));
+    for (article_id, base_score, user_rescued, feed_id, interest_delta, final_score, status) in
+        base_rows
+    {
+        out.push(TriagedUnreadRow {
+            article_id,
+            base_score,
+            ai_tags: tags_by_article.remove(&article_id).unwrap_or_default(),
+            user_rescued,
+            feed_id,
+            interest_delta,
+            final_score,
+            status,
+        });
     }
     Ok(out)
 }
@@ -6968,7 +7075,8 @@ pub fn triaged_unread_row(
 ) -> AppResult<Option<TriagedUnreadRow>> {
     let row = conn
         .query_row(
-            "SELECT t.article_id, COALESCE(t.base_score, 0.0), t.user_rescued, a.feed_id
+            "SELECT t.article_id, COALESCE(t.base_score, 0.0), t.user_rescued, a.feed_id,
+                    t.interest_delta, t.final_score, t.status
              FROM article_triage t
              JOIN articles a ON a.id = t.article_id
              WHERE t.article_id = ?1 AND a.is_read = 0 AND t.status != 'failed'",
@@ -6979,14 +7087,32 @@ pub fn triaged_unread_row(
                     r.get::<_, f64>(1)?,
                     r.get::<_, i64>(2)? != 0,
                     r.get::<_, i64>(3)?,
+                    r.get::<_, f64>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             },
         )
         .optional()?;
     Ok(match row {
-        Some((id, base, rescued, feed_id)) => {
-            Some((id, base, article_ai_tags(conn, id)?, rescued, feed_id))
-        }
+        Some((
+            article_id,
+            base_score,
+            user_rescued,
+            feed_id,
+            interest_delta,
+            final_score,
+            status,
+        )) => Some(TriagedUnreadRow {
+            article_id,
+            base_score,
+            ai_tags: article_ai_tags(conn, article_id)?,
+            user_rescued,
+            feed_id,
+            interest_delta,
+            final_score,
+            status,
+        }),
         None => None,
     })
 }
@@ -7001,16 +7127,19 @@ pub fn update_triage_scores_batch(
     conn: &Connection,
     rows: &[(i64, f64, f64, String)],
 ) -> AppResult<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
     conn.execute_batch("SAVEPOINT triage_rescore")?;
     let result = (|| -> AppResult<()> {
+        let mut stmt = conn.prepare(
+            "UPDATE article_triage
+             SET interest_delta = ?2, final_score = ?3, status = ?4,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE article_id = ?1",
+        )?;
         for (article_id, interest_delta, final_score, status) in rows {
-            conn.execute(
-                "UPDATE article_triage
-                 SET interest_delta = ?2, final_score = ?3, status = ?4,
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                 WHERE article_id = ?1",
-                params![article_id, interest_delta, final_score, status],
-            )?;
+            stmt.execute(params![article_id, interest_delta, final_score, status])?;
         }
         Ok(())
     })();
@@ -8099,9 +8228,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v31 (`raw_body_text`); v29's own tables are
-        // asserted below.
-        assert_eq!(version, 31);
+        // `to_latest` now includes v33 (`idx_articles_feed_fetched_starred`);
+        // v29's own tables are asserted below.
+        assert_eq!(version, 33);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -8131,7 +8260,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, 33);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -8221,11 +8350,254 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, 33);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
         assert!(has_col, "v31 adds raw_body_text column to articles");
+    }
+
+    #[test]
+    fn migration_v32_applies_cleanly_from_v31() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 31).unwrap();
+        register_functions(&conn).unwrap();
+
+        // Populate folders (including an empty folder), standard feeds, and a
+        // hidden `ai_dedup` virtual feed before upgrading to v32 so we can
+        // confirm counts and payloads remain byte-for-byte identical.
+        conn.execute("INSERT INTO folders(id, name, position) VALUES(1, 'News', 0)", [])
+            .unwrap();
+        conn.execute("INSERT INTO folders(id, name, position) VALUES(2, 'Empty', 1)", [])
+            .unwrap();
+
+        let feed_a = insert_feed(
+            &conn,
+            "https://example.com/a.xml",
+            None,
+            "Alpha Feed",
+            None,
+            SourceType::Rss,
+            Some(1),
+        )
+        .unwrap();
+        let feed_b = insert_feed(
+            &conn,
+            "https://example.com/b.xml",
+            None,
+            "Beta Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let dedup_feed = insert_feed(
+            &conn,
+            "papr-internal://ai-dedup/folder-1",
+            None,
+            "AI Dedup Folder 1",
+            None,
+            SourceType::AiDedup,
+            Some(1),
+        )
+        .unwrap();
+
+        // Standard articles: mix of unread, read, starred, read_later.
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title, is_read, is_starred, read_later, article_kind)
+             VALUES (?1, 'a1', 'A1', 0, 1, 0, 'standard'),
+                    (?1, 'a2', 'A2', 1, 0, 1, 'standard'),
+                    (?2, 'b1', 'B1', 0, 0, 1, 'standard'),
+                    (?3, 'm1', 'Merged 1', 0, 1, 0, 'ai_merged'),
+                    (?3, 'm2', 'Merged 2', 1, 0, 0, 'ai_merged')",
+            params![feed_a, feed_b, dedup_feed],
+        )
+        .unwrap();
+
+        let v31_feeds = serde_json::to_string(&list_feeds(&conn).unwrap()).unwrap();
+        let v31_feed_a = serde_json::to_string(&feed_by_id(&conn, feed_a).unwrap()).unwrap();
+        let v31_folders = serde_json::to_string(&list_folders(&conn).unwrap()).unwrap();
+        let v31_unread_a = count_feed_unread(&conn, feed_a).unwrap();
+        let v31_smart = smart_counts(&conn).unwrap();
+
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 33);
+
+        let old_index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_articles_unread'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_index, 0, "v32 drops idx_articles_unread");
+
+        for index in [
+            "idx_articles_unread_feed",
+            "idx_articles_ai_merged",
+            "idx_feeds_folder",
+        ] {
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    params![index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "v32 creates {index}");
+        }
+
+        // Exact byte-for-byte parity across all sidebar count queries,
+        // including hidden `ai_dedup` feed handling and empty folders.
+        assert_eq!(
+            serde_json::to_string(&list_feeds(&conn).unwrap()).unwrap(),
+            v31_feeds
+        );
+        assert_eq!(
+            serde_json::to_string(&feed_by_id(&conn, feed_a).unwrap()).unwrap(),
+            v31_feed_a
+        );
+        assert_eq!(
+            serde_json::to_string(&list_folders(&conn).unwrap()).unwrap(),
+            v31_folders
+        );
+        assert_eq!(count_feed_unread(&conn, feed_a).unwrap(), v31_unread_a);
+        assert_eq!(smart_counts(&conn).unwrap(), v31_smart);
+        // Sanity-check the actual counts (folder 1 includes 1 standard unread +
+        // 1 hidden ai_dedup unread = 2; empty folder = 0; smart counts =
+        // (3 unread, 2 starred, 2 read_later, 2 ai_merged)).
+        let folders = list_folders(&conn).unwrap();
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].unread_count, 2);
+        assert_eq!(folders[1].unread_count, 0);
+        assert_eq!(v31_smart, (3, 2, 2, 2));
+    }
+
+    #[test]
+    fn sidebar_count_queries_use_v32_covering_indexes() {
+        // Fresh v32 database without ANALYZE: the new covering partial indexes
+        // must produce optimal plans without relying on `sqlite_stat1`.
+        let conn = test_conn();
+
+        let explain = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        let has_articles_table_scan = |plan: &[String]| -> bool {
+            plan.iter().any(|line| {
+                (line == "SCAN articles" || line.starts_with("SCAN articles "))
+                    && !line.contains("USING COVERING INDEX")
+            })
+        };
+
+        let list_feeds_plan = explain(&format!(
+            "{FEED_COLUMNS} WHERE f.source_type != 'ai_dedup' ORDER BY f.title COLLATE NOCASE"
+        ));
+        assert!(
+            list_feeds_plan
+                .iter()
+                .any(|line| line.contains("COVERING INDEX idx_articles_unread_feed (feed_id=?)")),
+            "list_feeds should use covering idx_articles_unread_feed, got: {list_feeds_plan:?}"
+        );
+        assert!(
+            !has_articles_table_scan(&list_feeds_plan),
+            "list_feeds must not full-scan articles, got: {list_feeds_plan:?}"
+        );
+
+        let feed_by_id_plan = explain(&format!("{FEED_COLUMNS} WHERE f.id = 1"));
+        assert!(
+            feed_by_id_plan
+                .iter()
+                .any(|line| line.contains("COVERING INDEX idx_articles_unread_feed (feed_id=?)")),
+            "feed_by_id should use covering idx_articles_unread_feed, got: {feed_by_id_plan:?}"
+        );
+
+        let count_feed_unread_plan =
+            explain("SELECT COUNT(*) FROM articles WHERE feed_id = 1 AND is_read = 0");
+        assert!(
+            count_feed_unread_plan
+                .iter()
+                .any(|line| line.contains("COVERING INDEX idx_articles_unread_feed (feed_id=?)")),
+            "count_feed_unread should use covering idx_articles_unread_feed, got: {count_feed_unread_plan:?}"
+        );
+
+        let list_folders_plan = explain(
+            "SELECT fl.id, fl.name, fl.position,
+                    (SELECT COUNT(*) FROM articles a
+                     JOIN feeds f ON f.id = a.feed_id
+                     WHERE f.folder_id = fl.id AND a.is_read = 0) AS unread_count
+             FROM folders fl
+             ORDER BY fl.position, fl.name",
+        );
+        assert!(
+            list_folders_plan
+                .iter()
+                .any(|line| line.contains("COVERING INDEX idx_feeds_folder (folder_id=?)")),
+            "list_folders should use covering idx_feeds_folder, got: {list_folders_plan:?}"
+        );
+        assert!(
+            list_folders_plan
+                .iter()
+                .any(|line| line.contains("COVERING INDEX idx_articles_unread_feed (feed_id=?)")),
+            "list_folders should use covering idx_articles_unread_feed, got: {list_folders_plan:?}"
+        );
+        assert!(
+            !has_articles_table_scan(&list_folders_plan),
+            "list_folders must not full-scan articles, got: {list_folders_plan:?}"
+        );
+
+        let smart_counts_plan = explain(
+            "SELECT
+                (SELECT COUNT(*) FROM articles WHERE is_read = 0),
+                (SELECT COUNT(*) FROM articles WHERE is_starred = 1),
+                (SELECT COUNT(*) FROM articles WHERE read_later = 1),
+                (SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged')",
+        );
+        assert!(
+            smart_counts_plan
+                .iter()
+                .any(|line| line.contains("COVERING INDEX idx_articles_unread_feed")),
+            "smart_counts should use covering idx_articles_unread_feed, got: {smart_counts_plan:?}"
+        );
+        assert!(
+            smart_counts_plan
+                .iter()
+                .any(|line| line.contains("COVERING INDEX idx_articles_ai_merged (article_kind=?)")),
+            "smart_counts should use covering idx_articles_ai_merged, got: {smart_counts_plan:?}"
+        );
+        assert!(
+            !has_articles_table_scan(&smart_counts_plan),
+            "smart_counts must have zero full table scans of articles, got: {smart_counts_plan:?}"
+        );
+    }
+
+    #[test]
+    fn migration_v33_applies_cleanly_from_v32() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 32).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 33);
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_articles_feed_fetched_starred'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1, "v33 creates idx_articles_feed_fetched_starred");
     }
 
     /// Insert one article and its AI tags; returns the article id.
@@ -8503,7 +8875,7 @@ mod tests {
 
     #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32] {
+        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -8514,7 +8886,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(31)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(33)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -8526,27 +8898,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 32 {
+            if version == 34 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 32).unwrap();
+                conn.pragma_update(None, "user_version", 34).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 32 {
+            if version == 34 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    32
+                    34
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    31
+                    33
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn

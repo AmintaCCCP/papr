@@ -4,6 +4,8 @@ import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import {
   cloneElement,
   isValidElement,
+  lazy,
+  Suspense,
   useEffect,
   useMemo,
   useRef,
@@ -71,10 +73,12 @@ import {
   RULE_OPEN_ACTIONS,
   RULE_OPERATORS,
 } from "../types";
-import AiSettingsSection from "./AiSettingsSection";
 import ConfirmDialog from "./ConfirmDialog";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
+import { IntegrationIcon } from "./IntegrationIcon";
+
+const AiSettingsSection = lazy(() => import("./AiSettingsSection"));
 
 interface Props {
   onClose: () => void;
@@ -231,7 +235,11 @@ export default function SettingsDialog({
             {section === "general" && <GeneralSection />}
             {section === "appearance" && <AppearanceSection />}
             {section === "reading" && <ReadingSection />}
-            {section === "ai" && <AiSettingsSection onToast={onToast} />}
+            {section === "ai" && (
+              <Suspense fallback={null}>
+                <AiSettingsSection onToast={onToast} />
+              </Suspense>
+            )}
             {section === "subscriptions" && (
               <SubscriptionsSection
                 feeds={feeds.data ?? []}
@@ -2147,32 +2155,6 @@ const BUILTIN_FIELDS: Record<
   zotero: [{ key: "userId" }, { key: "token", password: true }],
   obsidian: [{ key: "vaultPath" }],
 };
-
-/** The one place an integration icon is drawn: an uploaded image renders as
- *  `<img>`, a library name as `<Icon>`. Shared with the reader toolbar. */
-export function IntegrationIcon({
-  icon,
-  fallback,
-  size = 17,
-}: {
-  icon: string | undefined;
-  fallback: IconName;
-  size?: number;
-}) {
-  const resolved = resolveIntegrationIcon(icon, fallback);
-  if (resolved.kind === "image") {
-    return (
-      <img
-        className="integ-icon-img"
-        src={resolved.src}
-        alt=""
-        width={size}
-        height={size}
-      />
-    );
-  }
-  return <Icon name={resolved.name} size={size} />;
-}
 
 /** The icons offered in the picker grid. */
 const PICKER_ICONS: IconName[] = [

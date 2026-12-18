@@ -464,6 +464,9 @@ fn rescore_rows(
     rows: Vec<db::TriagedUnreadRow>,
     bulk: bool,
 ) -> AppResult<usize> {
+    if rows.is_empty() {
+        return Ok(0);
+    }
     let (high_th, low_th) = triage_thresholds(conn);
     let signals = db::interest_signal_map(conn)?;
     let pinned_topic_articles = if bulk {
@@ -474,21 +477,29 @@ fn rescore_rows(
     } else {
         None
     };
-    let mut feed_bonus: HashMap<i64, f64> = HashMap::new();
-    let mut updates: Vec<(i64, f64, f64, String)> = Vec::with_capacity(rows.len());
-    for (article_id, base_score, tags, rescued, feed_id) in rows {
-        // Only query the (potentially expensive) star-rate on a cache miss;
-        // `or_insert(expr)` would evaluate `expr` on every hit too.
-        let bonus = match feed_bonus.entry(feed_id) {
-            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                *e.insert(db::feed_star_bonus(conn, feed_id)?)
+    let mut feed_bonus: HashMap<i64, f64> = if bulk {
+        db::feed_star_bonuses_for_unread(conn)?
+    } else {
+        HashMap::new()
+    };
+    let mut updates: Vec<(i64, f64, f64, String)> = Vec::new();
+    for row in rows {
+        let bonus = if bulk {
+            feed_bonus.get(&row.feed_id).copied().unwrap_or(0.0)
+        } else {
+            // Only query the (potentially expensive) star-rate on a cache miss;
+            // `or_insert(expr)` would evaluate `expr` on every hit too.
+            match feed_bonus.entry(row.feed_id) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    *e.insert(db::feed_star_bonus(conn, row.feed_id)?)
+                }
             }
         };
-        let tags_display: Vec<String> = tags.into_iter().map(|(_, d)| d).collect();
+        let tags_display: Vec<String> = row.ai_tags.into_iter().map(|(_, d)| d).collect();
         let topic_bonus = match &pinned_topic_articles {
             Some(set) => {
-                if set.contains(&article_id) {
+                if set.contains(&row.article_id) {
                     1.0
                 } else {
                     0.0
@@ -497,7 +508,7 @@ fn rescore_rows(
             None => {
                 if db::article_has_pinned_topic(
                     conn,
-                    article_id,
+                    row.article_id,
                     crate::topics::REMATCH_WINDOW_DAYS,
                 )? {
                     1.0
@@ -507,16 +518,28 @@ fn rescore_rows(
             }
         };
         let (interest_delta, final_score) =
-            compute_final_score(base_score, &tags_display, &signals, bonus, topic_bonus);
+            compute_final_score(row.base_score, &tags_display, &signals, bonus, topic_bonus);
         // A rescue lifted this row to the high threshold; recomputing must not
         // undo that floor just because the learned weight is small.
-        let final_score = if rescued {
+        let final_score = if row.user_rescued {
             final_score.max(high_th)
         } else {
             final_score
         };
-        let status = resolve_triage_status(final_score, rescued, high_th, low_th);
-        updates.push((article_id, interest_delta, final_score, status.to_string()));
+        let status = resolve_triage_status(final_score, row.user_rescued, high_th, low_th);
+        let unchanged = row.status == status
+            && (row.interest_delta - interest_delta).abs() < 1e-9
+            && row
+                .final_score
+                .is_some_and(|prev| (prev - final_score).abs() < 1e-9);
+        if !unchanged {
+            updates.push((
+                row.article_id,
+                interest_delta,
+                final_score,
+                status.to_string(),
+            ));
+        }
     }
     db::update_triage_scores_batch(conn, &updates)
 }
@@ -1057,5 +1080,92 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
+    }
+
+    #[test]
+    fn recompute_skips_unchanged_rows_and_preserves_updated_at() {
+        let conn = test_conn();
+        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
+            .unwrap();
+        let a = add_article(&conn, feed, "a", "Rust systems");
+        let b = add_article(&conn, feed, "b", "Gardening");
+        let mut map = HashMap::new();
+        map.insert(a, parsed(6.0, "rust"));
+        map.insert(b, parsed(6.0, "garden"));
+        apply_triage_results(
+            &conn,
+            &[input(a, "Rust systems"), input(b, "Gardening")],
+            &map,
+            "m",
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+        )
+        .unwrap();
+
+        let sentinel = "2020-01-01T00:00:00Z";
+        conn.execute(
+            "UPDATE article_triage SET updated_at = ?1",
+            rusqlite::params![sentinel],
+        )
+        .unwrap();
+
+        // No inputs changed: zero rows written and `updated_at` stays untouched.
+        let written = recompute_unread_triage_scores(&conn).unwrap();
+        assert_eq!(written, 0);
+        let ts = |id: i64| -> String {
+            conn.query_row(
+                "SELECT updated_at FROM article_triage WHERE article_id = ?1",
+                rusqlite::params![id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(ts(a), sentinel);
+        assert_eq!(ts(b), sentinel);
+
+        // Boost only "rust" via a manual signal: only article `a` should update.
+        db::upsert_manual_interest_signal(&conn, "rust", "Rust", 2.0).unwrap();
+        let written = recompute_unread_triage_scores(&conn).unwrap();
+        assert_eq!(written, 1);
+        assert_ne!(ts(a), sentinel);
+        assert_eq!(ts(b), sentinel);
+        assert_eq!(triage_meta(&conn, a).status, "high");
+        assert_eq!(triage_meta(&conn, b).status, "normal");
+
+        // Running again with no further changes writes zero rows.
+        let written_again = recompute_unread_triage_scores(&conn).unwrap();
+        assert_eq!(written_again, 0);
+    }
+
+    #[test]
+    fn recompute_rollback_inside_outer_transaction_reverts_changes() {
+        let conn = test_conn();
+        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
+            .unwrap();
+        let a = add_article(&conn, feed, "a", "Rust systems");
+        let mut map = HashMap::new();
+        map.insert(a, parsed(6.0, "rust"));
+        apply_triage_results(
+            &conn,
+            &[input(a, "Rust systems")],
+            &map,
+            "m",
+            DEFAULT_HIGH_THRESHOLD,
+            DEFAULT_LOW_THRESHOLD,
+        )
+        .unwrap();
+        assert_eq!(triage_meta(&conn, a).status, "normal");
+
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            db::upsert_manual_interest_signal(&tx, "rust", "Rust", 2.0).unwrap();
+            let written = recompute_unread_triage_scores(&tx).unwrap();
+            assert_eq!(written, 1);
+            assert_eq!(triage_meta(&tx, a).status, "high");
+            // Drop `tx` without committing to roll back both signal and rescore.
+        }
+
+        assert_eq!(triage_meta(&conn, a).status, "normal");
+        assert_eq!(triage_meta(&conn, a).final_score, Some(6.0));
     }
 }
