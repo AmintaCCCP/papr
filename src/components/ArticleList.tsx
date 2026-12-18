@@ -6,7 +6,15 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useDedupJob } from "../dedup";
@@ -31,12 +39,13 @@ import { reportError, toast, useToasts } from "../toast";
 import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import Icon from "./Icon";
-import TopicDetailList from "./TopicDetailList";
-import TopicEditorDialog from "./TopicEditorDialog";
-import TopicHealthDialog from "./TopicHealthDialog";
-import TopicTimelineView from "./TopicTimelineView";
 import TriageBadge from "./TriageBadge";
-import TriageDrawer from "./TriageDrawer";
+
+const TopicDetailList = lazy(() => import("./TopicDetailList"));
+const TopicEditorDialog = lazy(() => import("./TopicEditorDialog"));
+const TopicHealthDialog = lazy(() => import("./TopicHealthDialog"));
+const TopicTimelineView = lazy(() => import("./TopicTimelineView"));
+const TriageDrawer = lazy(() => import("./TriageDrawer"));
 
 const PAGE = 60;
 
@@ -458,16 +467,55 @@ export default function ArticleList({ onToast }: Props) {
     setTopicViewMode,
   ]);
 
-  // The palette can toggle the drawer from any view. When the drawer is not
-  // rendered at all (protected view or a triage pill), TriageDrawer has no
-  // listener, so answer here instead of the palette command doing nothing.
+  const lowCount = triageCounts.data?.lowReview ?? 0;
+
+  // The palette and `Alt+D` can toggle the drawer from any view. When the
+  // drawer is not rendered (protected view, triage pill, or empty low-priority
+  // queue where TriageDrawer is intentionally not mounted/loaded), answer here
+  // instead of silently dropping the command.
   useEffect(() => {
-    if (!triageProtected && triageFilter === "all") return;
-    const onToggle = () => toast.show(t("triage.drawerUnavailable"));
-    window.addEventListener("papr:triage-toggle-drawer", onToggle);
-    return () =>
-      window.removeEventListener("papr:triage-toggle-drawer", onToggle);
-  }, [triageProtected, triageFilter, t]);
+    if (triageProtected || triageFilter !== "all") {
+      const onToggle = () => toast.show(t("triage.drawerUnavailable"));
+      window.addEventListener("papr:triage-toggle-drawer", onToggle);
+      return () =>
+        window.removeEventListener("papr:triage-toggle-drawer", onToggle);
+    }
+    if (timelineMode || lowCount > 0) return;
+    const onEmptyToggle = () => {
+      useToasts.getState().push({
+        text: t("triage.drawerEmpty"),
+        tone: "default",
+        duration: 4000,
+      });
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (isComposingKey(e)) return;
+      if (
+        !e.altKey ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.shiftKey ||
+        e.code !== "KeyD"
+      )
+        return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.isContentEditable ||
+          ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))
+      ) {
+        return;
+      }
+      e.preventDefault();
+      onEmptyToggle();
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("papr:triage-toggle-drawer", onEmptyToggle);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("papr:triage-toggle-drawer", onEmptyToggle);
+    };
+  }, [triageProtected, triageFilter, timelineMode, lowCount, t]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const rowEstimate =
@@ -1496,22 +1544,26 @@ export default function ArticleList({ onToast }: Props) {
       </div>
 
       {timelineMode && topicId != null && (
-        <TopicTimelineView
-          key={topicId}
-          topicId={topicId}
-          topicName={currentTopic?.name ?? queryLabel}
-          days={topicDays}
-          onDaysChange={setTopicDays}
-          onOpenArticle={(id) => openArticle(id)}
-          selectedArticleId={selectedId}
-        />
+        <Suspense fallback={null}>
+          <TopicTimelineView
+            key={topicId}
+            topicId={topicId}
+            topicName={currentTopic?.name ?? queryLabel}
+            days={topicDays}
+            onDaysChange={setTopicDays}
+            onOpenArticle={(id) => openArticle(id)}
+            selectedArticleId={selectedId}
+          />
+        </Suspense>
       )}
       {topicDetailMode && topicId != null && (
-        <TopicDetailList
-          topicId={topicId}
-          onOpenHealth={() => setTopicHealthId(topicId)}
-          onRunTriage={() => startTriage()}
-        />
+        <Suspense fallback={null}>
+          <TopicDetailList
+            topicId={topicId}
+            onOpenHealth={() => setTopicHealthId(topicId)}
+            onRunTriage={() => startTriage()}
+          />
+        </Suspense>
       )}
       {!timelineMode && !topicDetailMode && (
         <div className="list-scroll" ref={scrollRef}>
@@ -1762,25 +1814,31 @@ export default function ArticleList({ onToast }: Props) {
         </div>
       )}
 
-      {/* The drawer is a second full list; in timeline mode there is nothing
-          for it to page through, and keeping it mounted only burns layout. */}
-      {!triageProtected && triageFilter === "all" && !timelineMode && (
-        <TriageDrawer
-          query={query}
-          unreadOnly={unreadOnly}
-          lowCount={triageCounts.data?.lowReview ?? 0}
-          onOpenArticle={(id) => {
-            // Switch to the Low pill so the opened row exists in the visible
-            // list (and `article_index` can locate it); `All` folds it away.
-            setTriageFilter("low");
-            openArticle(id);
-          }}
-          onRescued={() => {
-            void qc.invalidateQueries({ queryKey: ["triage-counts"] });
-            void qc.invalidateQueries({ queryKey: ["articles"] });
-          }}
-        />
-      )}
+      {/* The drawer is a second full list; in timeline mode or when there are
+          no low-priority items, keep it unmounted so its chunk is not loaded
+          on startup and it does not burn layout. */}
+      {!triageProtected &&
+        triageFilter === "all" &&
+        !timelineMode &&
+        lowCount > 0 && (
+          <Suspense fallback={null}>
+            <TriageDrawer
+              query={query}
+              unreadOnly={unreadOnly}
+              lowCount={lowCount}
+              onOpenArticle={(id) => {
+                // Switch to the Low pill so the opened row exists in the visible
+                // list (and `article_index` can locate it); `All` folds it away.
+                setTriageFilter("low");
+                openArticle(id);
+              }}
+              onRescued={() => {
+                void qc.invalidateQueries({ queryKey: ["triage-counts"] });
+                void qc.invalidateQueries({ queryKey: ["articles"] });
+              }}
+            />
+          </Suspense>
+        )}
 
       {hover && <HoverPreview {...hover} feedTitle={hover.article.feedTitle} />}
 
@@ -1793,34 +1851,36 @@ export default function ArticleList({ onToast }: Props) {
         />
       )}
 
-      {topicHealthId != null && (
-        <TopicHealthDialog
-          topicId={topicHealthId}
-          topicName={
-            topicsQuery.data?.find((tp) => tp.id === topicHealthId)?.name ??
-            queryLabel
-          }
-          onClose={() => setTopicHealthId(null)}
-        />
-      )}
-      {/* Mount only once the target topic has loaded: mounting with `null` would
-          turn "edit" into "create" and never re-initialise the blank fields. */}
-      {editTopic && (
-        <TopicEditorDialog
-          topic={editTopic}
-          onSaved={() => {
-            void qc.invalidateQueries({ queryKey: ["topics"] });
-            void qc.invalidateQueries({ queryKey: ["articles"] });
-            void qc.invalidateQueries({
-              queryKey: ["topic-timeline", editTopic.id],
-            });
-            void qc.invalidateQueries({
-              queryKey: ["topic-articles", editTopic.id],
-            });
-          }}
-          onClose={() => setTopicEditId(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {topicHealthId != null && (
+          <TopicHealthDialog
+            topicId={topicHealthId}
+            topicName={
+              topicsQuery.data?.find((tp) => tp.id === topicHealthId)?.name ??
+              queryLabel
+            }
+            onClose={() => setTopicHealthId(null)}
+          />
+        )}
+        {/* Mount only once the target topic has loaded: mounting with `null` would
+            turn "edit" into "create" and never re-initialise the blank fields. */}
+        {editTopic && (
+          <TopicEditorDialog
+            topic={editTopic}
+            onSaved={() => {
+              void qc.invalidateQueries({ queryKey: ["topics"] });
+              void qc.invalidateQueries({ queryKey: ["articles"] });
+              void qc.invalidateQueries({
+                queryKey: ["topic-timeline", editTopic.id],
+              });
+              void qc.invalidateQueries({
+                queryKey: ["topic-articles", editTopic.id],
+              });
+            }}
+            onClose={() => setTopicEditId(null)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
