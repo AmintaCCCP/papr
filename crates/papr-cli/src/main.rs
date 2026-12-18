@@ -1293,7 +1293,7 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
             // Resolve the embedder BEFORE clearing the index: if the model is
             // missing we must not destroy vectors that still power `related`.
             let manager = EmbeddingManager::new(models_dir(), http_client()?);
-            manager.embedder(&settings).ok_or_else(|| {
+            manager.embedder(&settings).await.ok_or_else(|| {
                 AxiError::runtime("embedding model is not ready (download it in Settings → AI)")
             })?;
             // Ollama's client is created without a round trip, so embed the

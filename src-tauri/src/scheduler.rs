@@ -281,7 +281,7 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
         return 0;
     }
     let settings: EmbeddingSettings = state.db.read(EmbeddingSettings::from_conn).await;
-    if settings.engine == "disabled" || state.embeddings.embedder(&settings).is_none() {
+    if settings.engine == "disabled" || state.embeddings.embedder(&settings).await.is_none() {
         return 0;
     }
     let model_id = settings.model_id();
