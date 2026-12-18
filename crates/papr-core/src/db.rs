@@ -5440,6 +5440,36 @@ pub fn set_remote_id(conn: &Connection, article_id: i64, remote_id: &str) -> App
     Ok(())
 }
 
+/// Assign `remote_id` for each `(url, remote_id)` pair whose URL matches a
+/// local article, inside a single transaction using prepared statements.
+/// Returns the number of matched articles updated.
+pub fn set_remote_ids_by_url<'a, I>(conn: &Connection, items: I) -> AppResult<usize>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut iter = items.into_iter().peekable();
+    if iter.peek().is_none() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut updated = 0usize;
+    {
+        let mut sel = tx.prepare("SELECT id FROM articles WHERE url = ?1 LIMIT 1")?;
+        let mut upd = tx.prepare("UPDATE articles SET remote_id = ?2 WHERE id = ?1")?;
+        for (url, remote_id) in iter {
+            if let Some(aid) = sel
+                .query_row(params![url], |r| r.get::<_, i64>(0))
+                .optional()?
+            {
+                upd.execute(params![aid, remote_id])?;
+                updated += 1;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
 /// Apply remote read/starred state to a local article.
 pub fn set_sync_state(
     conn: &Connection,

@@ -26,6 +26,12 @@ type Db = DbPool;
 const READ_TAG: &str = "user/-/state/com.google/read";
 const STARRED_TAG: &str = "user/-/state/com.google/starred";
 const READING_LIST: &str = "user/-/state/com.google/reading-list";
+/// Maximum `i=` item IDs per `POST edit-tag` request. Kept well below
+/// FreshRSS's default PHP `max_input_vars` limit (1000).
+const EDIT_TAG_BATCH_SIZE: usize = 100;
+/// Maximum concurrent `POST subscription/edit` requests when mirroring local
+/// feeds onto the GReader server.
+const SUBSCRIPTION_PUSH_CONCURRENCY: usize = 4;
 
 /// Which GReader-compatible backend the user is connected to. The wire
 /// protocol is identical; only where the API root sits under the server URL
@@ -80,6 +86,7 @@ fn greader_base(url: &str, provider: Provider) -> String {
 }
 
 /// An authenticated FreshRSS session.
+#[derive(Clone)]
 struct Session {
     base: String,
     auth: String,
@@ -424,8 +431,11 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
     // 1 ── push: flush queued local read/starred changes. `take_sync_queue`
     // removes the rows up front, so any push that fails must be re-queued —
     // otherwise a network blip silently drops the user's change forever.
+    // Group by `(action, tag)` and send up to `EDIT_TAG_BATCH_SIZE` repeated
+    // `i=` parameters per `POST edit-tag`.
     let queue = db.write(db::take_sync_queue).await?;
-    let mut failed: Vec<db::SyncEntry> = Vec::new();
+    let mut groups: std::collections::BTreeMap<(&'static str, &'static str), Vec<db::SyncEntry>> =
+        std::collections::BTreeMap::new();
     for entry in queue {
         let tag = if entry.field == "starred" {
             STARRED_TAG
@@ -433,29 +443,42 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
             READ_TAG
         };
         let action = if entry.value { "a" } else { "r" };
-        let pushed = session
-            .post(http, "edit-tag")
-            .form(&[
-                ("i", entry.remote_id.as_str()),
-                (action, tag),
-                ("T", session.token.as_str()),
-            ])
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .is_ok();
-        if !pushed {
-            failed.push(entry);
+        groups.entry((action, tag)).or_default().push(entry);
+    }
+    let mut failed: Vec<db::SyncEntry> = Vec::new();
+    for ((action, tag), mut entries) in groups {
+        while !entries.is_empty() {
+            let chunk_len = entries.len().min(EDIT_TAG_BATCH_SIZE);
+            let chunk: Vec<db::SyncEntry> = entries.drain(..chunk_len).collect();
+            let mut form: Vec<(&str, &str)> = Vec::with_capacity(chunk.len() + 2);
+            for entry in &chunk {
+                form.push(("i", entry.remote_id.as_str()));
+            }
+            form.push((action, tag));
+            form.push(("T", session.token.as_str()));
+            let pushed = session
+                .post(http, "edit-tag")
+                .form(&form)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .is_ok();
+            if !pushed {
+                failed.extend(chunk);
+            }
         }
     }
     if !failed.is_empty() {
         log::warn!("sync: {} change(s) failed to push, re-queued", failed.len());
-        db.write(move |conn| {
+        db.write(move |conn| -> AppResult<()> {
+            let tx = conn.unchecked_transaction()?;
             for entry in &failed {
-                let _ = db::requeue_sync(conn, entry.article_id, &entry.field, entry.value);
+                let _ = db::requeue_sync(&tx, entry.article_id, &entry.field, entry.value);
             }
+            tx.commit()?;
+            Ok(())
         })
-        .await;
+        .await?;
     }
 
     // 2 ── pull subscriptions: subscribe locally to any feed we don't have.
@@ -473,6 +496,7 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
         .filter(|u| !u.is_empty())
         .collect();
     db.write(move |conn| -> AppResult<()> {
+        let tx = conn.unchecked_transaction()?;
         for sub in subs.subscriptions {
             // Resolve the server-side folder (GReader "label") before moving
             // `url` out of `sub`, mapping it onto a local folder by name.
@@ -480,29 +504,30 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
                 .categories
                 .iter()
                 .find_map(SubCat::folder_name)
-                .map(|name| db::folder_id_by_name(conn, &name))
+                .map(|name| db::folder_id_by_name(&tx, &name))
                 .transpose()?;
             let Some(feed_url) = sub.url.filter(|u| !u.is_empty()) else {
                 continue;
             };
-            match db::find_feed_by_url(conn, &feed_url)? {
+            match db::find_feed_by_url(&tx, &feed_url)? {
                 None => {
                     let title = sub.title.unwrap_or_else(|| feed_url.clone());
                     let st = parse::detect_source_type(&feed_url);
-                    let _ = db::insert_feed(conn, &feed_url, None, &title, None, st, folder_id);
+                    let _ = db::insert_feed(&tx, &feed_url, None, &title, None, st, folder_id);
                 }
                 // Reconcile the folder for a feed we already track, but only
                 // when it isn't filed locally yet — don't yank a feed the user
                 // has organised by hand back into the server's folder.
                 Some(id) => {
                     if let Some(folder_id) = folder_id {
-                        if db::feed_folder_id(conn, id)?.is_none() {
-                            db::move_feed(conn, id, Some(folder_id))?;
+                        if db::feed_folder_id(&tx, id)?.is_none() {
+                            db::move_feed(&tx, id, Some(folder_id))?;
                         }
                     }
                 }
             }
         }
+        tx.commit()?;
         Ok(())
     })
     .await?;
@@ -512,21 +537,42 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
     // instead of leaving the two sides to drift. Best-effort and idempotent —
     // re-subscribing a feed the server already has is a no-op there.
     let local_feeds = db.read(db::feed_urls_for_sync).await?;
-    for url in feeds_to_push(&local_feeds, &server_urls) {
-        let stream = format!("feed/{url}");
-        let pushed = session
-            .post(http, "subscription/edit")
-            .form(&[
-                ("ac", "subscribe"),
-                ("s", stream.as_str()),
-                ("T", session.token.as_str()),
-            ])
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .is_ok();
-        if !pushed {
-            log::warn!("sync: failed to subscribe server to {url}");
+    let to_push: Vec<String> = feeds_to_push(&local_feeds, &server_urls)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if !to_push.is_empty() {
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(SUBSCRIPTION_PUSH_CONCURRENCY));
+        let mut set = tokio::task::JoinSet::new();
+        for url in to_push {
+            let sem = std::sync::Arc::clone(&sem);
+            let http = http.clone();
+            let session = session.clone();
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire().await else {
+                    return;
+                };
+                let stream = format!("feed/{url}");
+                let pushed = session
+                    .post(&http, "subscription/edit")
+                    .form(&[
+                        ("ac", "subscribe"),
+                        ("s", stream.as_str()),
+                        ("T", session.token.as_str()),
+                    ])
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                    .is_ok();
+                if !pushed {
+                    log::warn!("sync: failed to subscribe server to {url}");
+                }
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Err(err) = joined {
+                log::warn!("sync: subscription push task failed: {err}");
+            }
         }
     }
 
@@ -538,8 +584,10 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
     // synced article read. This is what a pure GReader client effectively does,
     // and it fixes the runaway unread counts of issue #96 where the old
     // "reconcile the most recent 1000 items" pass never reached the long tail.
-    let unread = fetch_stream_items(&session, http, READING_LIST, Some(READ_TAG)).await?;
-    let starred = fetch_stream_items(&session, http, STARRED_TAG, None).await?;
+    let (unread, starred) = tokio::try_join!(
+        fetch_stream_items(&session, http, READING_LIST, Some(READ_TAG)),
+        fetch_stream_items(&session, http, STARRED_TAG, None),
+    )?;
 
     let unread_urls: std::collections::HashSet<String> =
         unread.iter().map(|i| i.url.clone()).collect();
@@ -552,11 +600,13 @@ pub async fn sync_now(db: &Db, http: &Client) -> AppResult<usize> {
             // one of them has an id to push. (Read articles in the long tail carry
             // no id until they next appear in an unread/starred response — pushing a
             // change on those waits, exactly as before this change.)
-            for item in unread.iter().chain(starred.iter()) {
-                if let Some(aid) = db::article_id_by_url(conn, &item.url)? {
-                    db::set_remote_id(conn, aid, &item.id)?;
-                }
-            }
+            db::set_remote_ids_by_url(
+                conn,
+                unread
+                    .iter()
+                    .chain(starred.iter())
+                    .map(|item| (item.url.as_str(), item.id.as_str())),
+            )?;
             // Scope the read/starred sweep to feeds the server actually knows about,
             // so a local-only feed not yet mirrored server-side isn't wrongly marked
             // all-read. Articles with an un-pushed local edit are left untouched.
@@ -639,5 +689,726 @@ mod tests {
         let server: std::collections::HashSet<String> =
             ["https://a.example/feed".to_string()].into_iter().collect();
         assert!(feeds_to_push(&local, &server).is_empty());
+    }
+
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    type EditTagHook = Arc<dyn Fn(usize, &[(String, String)]) + Send + Sync>;
+
+    struct MockGReaderState {
+        token: String,
+        subscriptions_json: String,
+        unread_items_json: String,
+        starred_items_json: String,
+        request_delay: Duration,
+        sub_edit_delay: Duration,
+        stream_delay: Duration,
+        fail_edit_tag_call: Option<usize>,
+        on_edit_tag: Option<EditTagHook>,
+        fail_sub_edit_streams: HashSet<String>,
+        total_requests: AtomicUsize,
+        edit_tag_requests: Mutex<Vec<Vec<(String, String)>>>,
+        sub_edit_count: AtomicUsize,
+        sub_edit_in_flight: AtomicUsize,
+        sub_edit_peak: AtomicUsize,
+        stream_in_flight: AtomicUsize,
+        stream_peak: AtomicUsize,
+    }
+
+    impl MockGReaderState {
+        fn new() -> Self {
+            Self {
+                token: "mock-write-token".to_string(),
+                subscriptions_json: r#"{"subscriptions":[]}"#.to_string(),
+                unread_items_json: r#"{"items":[]}"#.to_string(),
+                starred_items_json: r#"{"items":[]}"#.to_string(),
+                request_delay: Duration::ZERO,
+                sub_edit_delay: Duration::ZERO,
+                stream_delay: Duration::ZERO,
+                fail_edit_tag_call: None,
+                on_edit_tag: None,
+                fail_sub_edit_streams: HashSet::new(),
+                total_requests: AtomicUsize::new(0),
+                edit_tag_requests: Mutex::new(Vec::new()),
+                sub_edit_count: AtomicUsize::new(0),
+                sub_edit_in_flight: AtomicUsize::new(0),
+                sub_edit_peak: AtomicUsize::new(0),
+                stream_in_flight: AtomicUsize::new(0),
+                stream_peak: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    fn bump_peak(in_flight: &AtomicUsize, peak: &AtomicUsize) {
+        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut prev = peak.load(Ordering::SeqCst);
+        while cur > prev {
+            match peak.compare_exchange_weak(prev, cur, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    async fn read_http_request(
+        stream: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, Vec<u8>)> {
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = header_str.lines();
+        let req_line = lines.next()?;
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let target = parts.next()?.to_string();
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_length {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(content_length);
+        Some((method, target, body))
+    }
+
+    async fn start_mock_greader(state: Arc<MockGReaderState>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    while let Some((_method, target, body)) = read_http_request(&mut stream).await {
+                        state.total_requests.fetch_add(1, Ordering::SeqCst);
+                        let (status, content_type, resp_body) =
+                            if target.contains("/reader/api/0/token") {
+                                if !state.request_delay.is_zero() {
+                                    tokio::time::sleep(state.request_delay).await;
+                                }
+                                ("200 OK", "text/plain", state.token.clone())
+                            } else if target.contains("/reader/api/0/edit-tag") {
+                                if !state.request_delay.is_zero() {
+                                    tokio::time::sleep(state.request_delay).await;
+                                }
+                                let pairs: Vec<(String, String)> =
+                                    url::form_urlencoded::parse(&body)
+                                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                                        .collect();
+                                let call_idx = {
+                                    let mut guard = state.edit_tag_requests.lock().unwrap();
+                                    guard.push(pairs.clone());
+                                    guard.len()
+                                };
+                                if let Some(hook) = &state.on_edit_tag {
+                                    hook(call_idx, &pairs);
+                                }
+                                if state.fail_edit_tag_call == Some(call_idx) {
+                                    ("500 Internal Server Error", "text/plain", "fail".to_string())
+                                } else {
+                                    ("200 OK", "text/plain", "OK".to_string())
+                                }
+                            } else if target.contains("/reader/api/0/subscription/list") {
+                                if !state.request_delay.is_zero() {
+                                    tokio::time::sleep(state.request_delay).await;
+                                }
+                                (
+                                    "200 OK",
+                                    "application/json",
+                                    state.subscriptions_json.clone(),
+                                )
+                            } else if target.contains("/reader/api/0/subscription/edit") {
+                                bump_peak(&state.sub_edit_in_flight, &state.sub_edit_peak);
+                                state.sub_edit_count.fetch_add(1, Ordering::SeqCst);
+                                let delay = state.request_delay + state.sub_edit_delay;
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                let pairs: HashMap<String, String> =
+                                    url::form_urlencoded::parse(&body)
+                                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                                        .collect();
+                                let failed = pairs
+                                    .get("s")
+                                    .is_some_and(|s| state.fail_sub_edit_streams.contains(s));
+                                state.sub_edit_in_flight.fetch_sub(1, Ordering::SeqCst);
+                                if failed {
+                                    ("500 Internal Server Error", "text/plain", "fail".to_string())
+                                } else {
+                                    ("200 OK", "text/plain", "OK".to_string())
+                                }
+                            } else if target.contains("/reader/api/0/stream/contents/") {
+                                bump_peak(&state.stream_in_flight, &state.stream_peak);
+                                let delay = state.request_delay + state.stream_delay;
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                let resp = if target.contains("starred") {
+                                    state.starred_items_json.clone()
+                                } else {
+                                    state.unread_items_json.clone()
+                                };
+                                state.stream_in_flight.fetch_sub(1, Ordering::SeqCst);
+                                ("200 OK", "application/json", resp)
+                            } else {
+                                ("404 Not Found", "text/plain", "not found".to_string())
+                            };
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        if stream.write_all(response.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[derive(Default)]
+    struct RemoteIdTxTracer {
+        in_tx: bool,
+        tx_wrote_remote_id: bool,
+        tx_count: usize,
+    }
+
+    static REMOTE_ID_TRACER: std::sync::OnceLock<Mutex<RemoteIdTxTracer>> =
+        std::sync::OnceLock::new();
+
+    fn remote_id_tracer() -> &'static Mutex<RemoteIdTxTracer> {
+        REMOTE_ID_TRACER.get_or_init(|| Mutex::new(RemoteIdTxTracer::default()))
+    }
+
+    fn reset_remote_id_tracer() {
+        let mut st = remote_id_tracer().lock().unwrap();
+        *st = RemoteIdTxTracer::default();
+    }
+
+    fn take_remote_id_tx_count() -> usize {
+        remote_id_tracer().lock().unwrap().tx_count
+    }
+
+    fn trace_remote_id_sql(sql: &str) {
+        let trimmed = sql.trim_start();
+        let mut st = remote_id_tracer().lock().unwrap();
+        if trimmed.starts_with("BEGIN") || trimmed.starts_with("begin") {
+            st.in_tx = true;
+            st.tx_wrote_remote_id = false;
+        } else if trimmed.starts_with("COMMIT") || trimmed.starts_with("commit") {
+            if st.tx_wrote_remote_id {
+                st.tx_count += 1;
+            }
+            st.in_tx = false;
+            st.tx_wrote_remote_id = false;
+        } else if trimmed.starts_with("ROLLBACK") || trimmed.starts_with("rollback") {
+            st.in_tx = false;
+            st.tx_wrote_remote_id = false;
+        } else if trimmed.contains("UPDATE articles SET remote_id") {
+            if st.in_tx {
+                st.tx_wrote_remote_id = true;
+            } else {
+                st.tx_count += 1;
+            }
+        }
+    }
+
+    fn open_test_pool(trace_remote_ids: bool) -> (tempfile::TempDir, DbPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sync_test.db");
+        let mut writer = db::open(&db_path).unwrap();
+        let reader = db::open_reader(&db_path).unwrap();
+        if trace_remote_ids {
+            reset_remote_id_tracer();
+            writer.trace(Some(trace_remote_id_sql));
+        }
+        let pool = DbPool::from_connections(writer, vec![reader]);
+        (dir, pool)
+    }
+
+    fn test_http_client() -> Client {
+        Client::builder().no_proxy().build().unwrap()
+    }
+
+    async fn configure_sync_creds(db: &DbPool, base_url: &str) {
+        let base_url = base_url.to_string();
+        db.write_mut(move |conn| -> AppResult<()> {
+            let tx = conn.transaction()?;
+            db::set_setting(&tx, "freshrss_url", &base_url)?;
+            db::set_setting(&tx, "freshrss_user", "tester")?;
+            db::set_setting(&tx, "freshrss_auth", "mock-auth-token")?;
+            db::set_setting(&tx, "freshrss_provider", "miniflux")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    fn seed_articles_with_queue(
+        conn: &rusqlite::Connection,
+        feed_url: &str,
+        count: usize,
+        enqueue_read: bool,
+    ) -> Vec<i64> {
+        let tx = conn.unchecked_transaction().unwrap();
+        let fid = db::insert_feed(
+            &tx,
+            feed_url,
+            None,
+            "Test Feed",
+            None,
+            crate::models::SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let mut ids = Vec::with_capacity(count);
+        for i in 0..count {
+            let url = format!("https://example.test/article/{i}");
+            let remote_id = format!("tag:google.com,2005:reader/item/{i:08x}");
+            tx.execute(
+                "INSERT INTO articles(feed_id, guid, url, title, is_read, is_starred, remote_id)
+                 VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
+                rusqlite::params![fid, format!("guid-{i}"), url, format!("Article {i}"), remote_id],
+            )
+            .unwrap();
+            let aid = tx.last_insert_rowid();
+            if enqueue_read {
+                db::enqueue_sync(&tx, aid, "read", true).unwrap();
+            }
+            ids.push(aid);
+        }
+        tx.commit().unwrap();
+        ids
+    }
+
+    fn build_stream_items_json(start: usize, count: usize) -> String {
+        let items: Vec<serde_json::Value> = (start..start + count)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("tag:google.com,2005:reader/item/{i:08x}"),
+                    "canonical": [{ "href": format!("https://example.test/remote/{i}") }],
+                    "alternate": []
+                })
+            })
+            .collect();
+        serde_json::json!({ "items": items }).to_string()
+    }
+
+    #[tokio::test]
+    async fn edit_tag_batches_250_queued_reads_into_3_requests() {
+        let (_dir, db) = open_test_pool(false);
+        let state = Arc::new(MockGReaderState::new());
+        let base_url = start_mock_greader(Arc::clone(&state)).await;
+        configure_sync_creds(&db, &base_url).await;
+
+        db.write(|conn| {
+            seed_articles_with_queue(conn, "https://example.test/feed.xml", 250, true);
+        })
+        .await;
+
+        let http = test_http_client();
+        sync_now(&db, &http).await.unwrap();
+
+        let reqs = state.edit_tag_requests.lock().unwrap();
+        // Regression guard: must batch into ceil(250 / 100) = 3 requests, never 250.
+        assert_eq!(
+            reqs.len(),
+            3,
+            "expected 3 batched edit-tag requests for 250 queued reads, got {}",
+            reqs.len()
+        );
+        let chunk_sizes: Vec<usize> = reqs
+            .iter()
+            .map(|pairs| pairs.iter().filter(|(k, _)| k == "i").count())
+            .collect();
+        assert_eq!(chunk_sizes, vec![100, 100, 50]);
+
+        let mut seen_ids = HashSet::new();
+        for pairs in reqs.iter() {
+            assert!(pairs.contains(&("a".to_string(), READ_TAG.to_string())));
+            assert!(pairs.contains(&("T".to_string(), "mock-write-token".to_string())));
+            for (k, v) in pairs {
+                if k == "i" {
+                    assert!(seen_ids.insert(v.clone()), "duplicate remote_id {v}");
+                }
+            }
+        }
+        assert_eq!(seen_ids.len(), 250);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn edit_tag_failed_chunk_requeues_without_overwriting_newer_edits() {
+        let (_dir, db) = open_test_pool(false);
+        let article_ids = db
+            .write(|conn| seed_articles_with_queue(conn, "https://example.test/feed.xml", 150, true))
+            .await;
+        // Chunk 1 gets indices 0..100, chunk 2 gets indices 100..150.
+        let edited_during_sync = article_ids[100];
+        let db_for_hook = db.clone();
+
+        let mut mock = MockGReaderState::new();
+        mock.fail_edit_tag_call = Some(2);
+        mock.on_edit_tag = Some(Arc::new(move |call_idx, _pairs| {
+            if call_idx == 2 {
+                // Simulate the user toggling read=false locally while chunk 2 is in flight.
+                let db_clone = db_for_hook.clone();
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async move {
+                        db_clone
+                            .write(move |conn| {
+                                db::enqueue_sync(conn, edited_during_sync, "read", false).unwrap();
+                            })
+                            .await;
+                    });
+                });
+            }
+        }));
+        let state = Arc::new(mock);
+        let base_url = start_mock_greader(Arc::clone(&state)).await;
+        configure_sync_creds(&db, &base_url).await;
+
+        let http = test_http_client();
+        sync_now(&db, &http).await.unwrap();
+
+        let remaining: HashMap<i64, bool> = db
+            .read(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT article_id, value FROM sync_queue WHERE field = 'read'")
+                    .unwrap();
+                stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)? != 0)))
+                    .unwrap()
+                    .collect::<Result<HashMap<_, _>, _>>()
+                    .unwrap()
+            })
+            .await;
+
+        // Chunk 1 (100 items) succeeded; chunk 2 (50 items) failed and was requeued.
+        assert_eq!(remaining.len(), 50);
+        for &aid in &article_ids[..100] {
+            assert!(!remaining.contains_key(&aid));
+        }
+        // The concurrently edited article must keep its newer `false` value.
+        assert_eq!(remaining.get(&edited_during_sync), Some(&false));
+        for &aid in &article_ids[101..150] {
+            assert_eq!(remaining.get(&aid), Some(&true));
+        }
+    }
+
+    #[tokio::test]
+    async fn subscription_edit_bounded_concurrency_and_partial_failure() {
+        let (_dir, db) = open_test_pool(false);
+        let mut mock = MockGReaderState::new();
+        mock.sub_edit_delay = Duration::from_millis(30);
+        mock.fail_sub_edit_streams
+            .insert("feed/https://local.test/feed-3.xml".to_string());
+        mock.fail_sub_edit_streams
+            .insert("feed/https://local.test/feed-9.xml".to_string());
+        let state = Arc::new(mock);
+        let base_url = start_mock_greader(Arc::clone(&state)).await;
+        configure_sync_creds(&db, &base_url).await;
+
+        db.write(|conn| {
+            let tx = conn.unchecked_transaction().unwrap();
+            for i in 0..12 {
+                db::insert_feed(
+                    &tx,
+                    &format!("https://local.test/feed-{i}.xml"),
+                    None,
+                    &format!("Local {i}"),
+                    None,
+                    crate::models::SourceType::Rss,
+                    None,
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        })
+        .await;
+
+        let http = test_http_client();
+        // Partial subscription/edit failures must log warnings without aborting sync.
+        sync_now(&db, &http).await.unwrap();
+
+        assert_eq!(state.sub_edit_count.load(Ordering::SeqCst), 12);
+        let peak = state.sub_edit_peak.load(Ordering::SeqCst);
+        assert!(
+            peak > 1 && peak <= SUBSCRIPTION_PUSH_CONCURRENCY,
+            "expected subscription/edit peak concurrency in 2..={SUBSCRIPTION_PUSH_CONCURRENCY}, got {peak}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_fetches_overlap_concurrently() {
+        let (_dir, db) = open_test_pool(false);
+        let mut mock = MockGReaderState::new();
+        mock.stream_delay = Duration::from_millis(60);
+        let state = Arc::new(mock);
+        let base_url = start_mock_greader(Arc::clone(&state)).await;
+        configure_sync_creds(&db, &base_url).await;
+
+        let http = test_http_client();
+        sync_now(&db, &http).await.unwrap();
+
+        let peak = state.stream_peak.load(Ordering::SeqCst);
+        // Regression guard: unread and starred streams must overlap under tokio::try_join!.
+        assert_eq!(
+            peak, 2,
+            "expected unread and starred fetch_stream_items to overlap (peak=2), got {peak}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_now_benchmark_batched_vs_sequential_baseline() {
+        let server_feed_url = "https://server.test/main.xml";
+        let subs_json = serde_json::json!({
+            "subscriptions": [{
+                "url": server_feed_url,
+                "title": "Main Feed",
+                "categories": []
+            }]
+        })
+        .to_string();
+        let unread_json = build_stream_items_json(0, 800);
+        let starred_json = build_stream_items_json(800, 200);
+
+        // Helper to seed an identical workload: 250 queued read edits, 20 local-only
+        // feeds, and 1000 local articles matching the 1000 remote items.
+        let seed_workload = |db: &DbPool| {
+            let db = db.clone();
+            async move {
+                db.write(move |conn| {
+                    let tx = conn.unchecked_transaction().unwrap();
+                    let main_fid = db::insert_feed(
+                        &tx,
+                        server_feed_url,
+                        None,
+                        "Main Feed",
+                        None,
+                        crate::models::SourceType::Rss,
+                        None,
+                    )
+                    .unwrap();
+                    for i in 0..250 {
+                        tx.execute(
+                            "INSERT INTO articles(feed_id, guid, url, title, is_read, is_starred, remote_id)
+                             VALUES (?1, ?2, ?3, ?4, 1, 0, ?5)",
+                            rusqlite::params![
+                                main_fid,
+                                format!("queued-guid-{i}"),
+                                format!("https://example.test/queued/{i}"),
+                                format!("Queued {i}"),
+                                format!("tag:google.com,2005:reader/item/q{i:06x}"),
+                            ],
+                        )
+                        .unwrap();
+                        let aid = tx.last_insert_rowid();
+                        db::enqueue_sync(&tx, aid, "read", true).unwrap();
+                    }
+                    for i in 0..1000 {
+                        tx.execute(
+                            "INSERT INTO articles(feed_id, guid, url, title, is_read, is_starred, remote_id)
+                             VALUES (?1, ?2, ?3, ?4, 0, 0, NULL)",
+                            rusqlite::params![
+                                main_fid,
+                                format!("remote-guid-{i}"),
+                                format!("https://example.test/remote/{i}"),
+                                format!("Remote {i}"),
+                            ],
+                        )
+                        .unwrap();
+                    }
+                    for i in 0..20 {
+                        db::insert_feed(
+                            &tx,
+                            &format!("https://newlocal.test/feed-{i}.xml"),
+                            None,
+                            &format!("New Local {i}"),
+                            None,
+                            crate::models::SourceType::Rss,
+                            None,
+                        )
+                        .unwrap();
+                    }
+                    tx.commit().unwrap();
+                })
+                .await;
+            }
+        };
+
+        // ── 1. Measure batched sync_now ─────────────────────────────────────
+        let (_dir_batched, db_batched) = open_test_pool(true);
+        let mut mock_batched = MockGReaderState::new();
+        mock_batched.request_delay = Duration::from_millis(20);
+        mock_batched.subscriptions_json = subs_json.clone();
+        mock_batched.unread_items_json = unread_json.clone();
+        mock_batched.starred_items_json = starred_json.clone();
+        let state_batched = Arc::new(mock_batched);
+        let url_batched = start_mock_greader(Arc::clone(&state_batched)).await;
+        configure_sync_creds(&db_batched, &url_batched).await;
+        seed_workload(&db_batched).await;
+
+        let http = test_http_client();
+        reset_remote_id_tracer();
+        let t0 = Instant::now();
+        sync_now(&db_batched, &http).await.unwrap();
+        let batched_elapsed = t0.elapsed();
+
+        let batched_http_reqs = state_batched.total_requests.load(Ordering::SeqCst);
+        let batched_edit_tag_reqs = state_batched.edit_tag_requests.lock().unwrap().len();
+        let batched_tx_count = take_remote_id_tx_count();
+        let batched_stream_peak = state_batched.stream_peak.load(Ordering::SeqCst);
+
+        // Verify all 1000 remote items had their remote_id assigned.
+        let assigned_count: i64 = db_batched
+            .read(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM articles WHERE url LIKE 'https://example.test/remote/%' AND remote_id IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            })
+            .await;
+        assert_eq!(assigned_count, 1000);
+
+        // ── 2. Measure sequential pre-optimization baseline ─────────────────
+        let (_dir_base, db_base) = open_test_pool(true);
+        let mut mock_base = MockGReaderState::new();
+        mock_base.request_delay = Duration::from_millis(20);
+        mock_base.subscriptions_json = subs_json;
+        mock_base.unread_items_json = unread_json;
+        mock_base.starred_items_json = starred_json;
+        let state_base = Arc::new(mock_base);
+        let url_base = start_mock_greader(Arc::clone(&state_base)).await;
+        configure_sync_creds(&db_base, &url_base).await;
+        seed_workload(&db_base).await;
+
+        reset_remote_id_tracer();
+        let t1 = Instant::now();
+        {
+            let c = creds(&db_base).await.unwrap().unwrap();
+            let base = greader_base(&c.url, c.provider);
+            let session = session_with_token(&http, &base, c.auth.unwrap()).await.unwrap();
+            let queue = db_base.write(db::take_sync_queue).await.unwrap();
+            for entry in queue {
+                let tag = if entry.field == "starred" {
+                    STARRED_TAG
+                } else {
+                    READ_TAG
+                };
+                let action = if entry.value { "a" } else { "r" };
+                let _ = session
+                    .post(&http, "edit-tag")
+                    .form(&[
+                        ("i", entry.remote_id.as_str()),
+                        (action, tag),
+                        ("T", session.token.as_str()),
+                    ])
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status());
+            }
+            let subs: SubList = session
+                .get(&http, "subscription/list?output=json")
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let server_urls: HashSet<String> = subs
+                .subscriptions
+                .iter()
+                .filter_map(|s| s.url.clone())
+                .filter(|u| !u.is_empty())
+                .collect();
+            let local_feeds = db_base.read(db::feed_urls_for_sync).await.unwrap();
+            for url in feeds_to_push(&local_feeds, &server_urls) {
+                let stream = format!("feed/{url}");
+                let _ = session
+                    .post(&http, "subscription/edit")
+                    .form(&[
+                        ("ac", "subscribe"),
+                        ("s", stream.as_str()),
+                        ("T", session.token.as_str()),
+                    ])
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status());
+            }
+            let unread = fetch_stream_items(&session, &http, READING_LIST, Some(READ_TAG))
+                .await
+                .unwrap();
+            let starred = fetch_stream_items(&session, &http, STARRED_TAG, None)
+                .await
+                .unwrap();
+            db_base
+                .write(move |conn| -> AppResult<()> {
+                    for item in unread.iter().chain(starred.iter()) {
+                        if let Some(aid) = db::article_id_by_url(conn, &item.url)? {
+                            db::set_remote_id(conn, aid, &item.id)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        let baseline_elapsed = t1.elapsed();
+        let baseline_http_reqs = state_base.total_requests.load(Ordering::SeqCst);
+        let baseline_edit_tag_reqs = state_base.edit_tag_requests.lock().unwrap().len();
+        let baseline_tx_count = take_remote_id_tx_count();
+
+        eprintln!(
+            "sync_now benchmark (250 edits, 20 new feeds, 1000 remote items, 20ms/req):\n\
+             - baseline: elapsed={baseline_elapsed:?}, http_reqs={baseline_http_reqs}, edit_tag_reqs={baseline_edit_tag_reqs}, remote_id_txs={baseline_tx_count}\n\
+             - batched:  elapsed={batched_elapsed:?}, http_reqs={batched_http_reqs}, edit_tag_reqs={batched_edit_tag_reqs}, remote_id_txs={batched_tx_count}, stream_peak={batched_stream_peak}"
+        );
+
+        // Regression assertions:
+        assert_eq!(batched_edit_tag_reqs, 3);
+        assert_eq!(baseline_edit_tag_reqs, 250);
+        assert!(batched_http_reqs < baseline_http_reqs);
+        assert_eq!(
+            batched_tx_count, 1,
+            "remote-ID assignment must commit in exactly 1 WAL transaction, got {batched_tx_count}"
+        );
+        assert_eq!(baseline_tx_count, 1000);
+        assert_eq!(
+            batched_stream_peak, 2,
+            "unread and starred streams must overlap in flight, got peak={batched_stream_peak}"
+        );
+        assert!(
+            batched_elapsed < baseline_elapsed,
+            "expected batched runtime ({batched_elapsed:?}) < baseline ({baseline_elapsed:?})"
+        );
     }
 }
