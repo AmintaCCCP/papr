@@ -3753,6 +3753,121 @@ pub fn article_summaries_by_ids(
     Ok(out)
 }
 
+/// Whether the v28 `articles_fts_trigram` virtual table exists on `conn`.
+/// Read-only CLI handles may open pre-v28 databases without migrating.
+pub(crate) fn has_trigram_fts(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'articles_fts_trigram')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n != 0)
+    .unwrap_or(false)
+}
+
+struct ExactTitleQueryPlan {
+    sql: &'static str,
+    params: Vec<Value>,
+}
+
+/// Extract maximal contiguous runs of CJK or ASCII alphanumeric characters of
+/// length >= 3 from a CJK-containing term. Restricting trigram pre-filter runs
+/// to CJK + ASCII avoids false negatives from non-ASCII case folding (SQLite's
+/// `trigram` tokenizer only case-folds ASCII).
+fn exact_title_trigram_runs(term: &str) -> Vec<&str> {
+    let mut runs = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in term.char_indices() {
+        if crate::search::is_cjk_char(ch) || ch.is_ascii_alphanumeric() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            let run = &term[s..idx];
+            if run.chars().count() >= 3 {
+                runs.push(run);
+            }
+        }
+    }
+    if let Some(s) = start {
+        let run = &term[s..];
+        if run.chars().count() >= 3 {
+            runs.push(run);
+        }
+    }
+    runs
+}
+
+fn build_exact_title_query_plan(conn: &Connection, query: &str) -> Option<ExactTitleQueryPlan> {
+    let trimmed = query.trim();
+    let needle = trimmed.to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+
+    let terms: Vec<&str> = trimmed
+        .split(|c: char| !c.is_alphanumeric() && !('\u{0300}'..='\u{036F}').contains(&c))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let non_cjk_terms: Vec<&str> = terms
+        .iter()
+        .copied()
+        .filter(|t| {
+            !crate::search::contains_cjk(t)
+                && t.chars().any(|c| c.is_alphabetic() || c.is_ascii_digit())
+        })
+        .collect();
+
+    if !non_cjk_terms.is_empty() {
+        let match_expr = non_cjk_terms
+            .iter()
+            .map(|t| format!("title : \"{}\"", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(ExactTitleQueryPlan {
+            sql: "SELECT a.id
+                  FROM articles_fts fts
+                  JOIN articles a ON a.id = fts.rowid
+                  WHERE articles_fts MATCH ?1
+                    AND unicode_lower(trim(a.title, ' ' || char(9) || char(10) || char(13))) = ?2",
+            params: vec![Value::Text(match_expr), Value::Text(needle)],
+        });
+    }
+
+    let trigram_runs: Vec<&str> = terms
+        .iter()
+        .copied()
+        .filter(|t| crate::search::contains_cjk(t))
+        .flat_map(exact_title_trigram_runs)
+        .collect();
+
+    if !trigram_runs.is_empty() && has_trigram_fts(conn) {
+        let match_expr = trigram_runs
+            .iter()
+            .map(|t| format!("title : \"{}\"", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(ExactTitleQueryPlan {
+            sql: "SELECT a.id
+                  FROM articles_fts_trigram fts
+                  JOIN articles a ON a.id = fts.rowid
+                  WHERE articles_fts_trigram MATCH ?1
+                    AND unicode_lower(trim(a.title, ' ' || char(9) || char(10) || char(13))) = ?2",
+            params: vec![Value::Text(match_expr), Value::Text(needle)],
+        });
+    }
+
+    Some(ExactTitleQueryPlan {
+        // Same whitespace set as Rust's `str::trim` for the common cases: a
+        // plain `trim()` only strips spaces, so a stored "\tCAFÉ" would never
+        // match a query of "café".
+        sql: "SELECT id FROM articles
+              WHERE unicode_lower(trim(title, ' ' || char(9) || char(10) || char(13))) = ?1",
+        params: vec![Value::Text(needle)],
+    })
+}
+
 /// Candidates whose title exactly equals the query (case-insensitive), used
 /// to give an exact title match a deterministic boost in RRF.
 /// Articles whose title equals the query exactly. This is looked up over the
@@ -3763,19 +3878,12 @@ pub fn exact_title_article_ids(
     conn: &Connection,
     query: &str,
 ) -> AppResult<std::collections::HashSet<i64>> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
+    let Some(plan) = build_exact_title_query_plan(conn, query) else {
         return Ok(std::collections::HashSet::new());
-    }
-    let mut stmt = conn.prepare(
-        // Same whitespace set as Rust's `str::trim` for the common cases: a
-        // plain `trim()` only strips spaces, so a stored "\tCAFÉ" would never
-        // match a query of "café".
-        "SELECT id FROM articles
-         WHERE unicode_lower(trim(title, ' ' || char(9) || char(10) || char(13))) = ?1",
-    )?;
+    };
+    let mut stmt = conn.prepare(plan.sql)?;
     let rows = stmt
-        .query_map(params![needle], |r| r.get::<_, i64>(0))?
+        .query_map(params_from_iter(plan.params), |r| r.get::<_, i64>(0))?
         .collect::<Result<std::collections::HashSet<_>, _>>()?;
     Ok(rows)
 }
@@ -14509,12 +14617,122 @@ mod tests {
         )
         .unwrap();
         let id = conn.last_insert_rowid();
+        sync_article_fts(&conn, id, "\tCAFÉ", "body").unwrap();
         // Stored title has a leading tab; the query has surrounding spaces. Both
         // sides must normalise the same whitespace set (a plain SQL `trim()`
         // only removes spaces and would miss this row).
         assert_eq!(
             exact_title_article_ids(&conn, "  café  ").unwrap(),
             std::collections::HashSet::from([id])
+        );
+    }
+
+    #[test]
+    fn exact_title_article_ids_uses_fts5_and_matches_baseline() {
+        let conn = open(Path::new(":memory:")).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(feed_url, title) VALUES ('https://example.com/feed', 'Feed')",
+            [],
+        )
+        .unwrap();
+        let feed_id = conn.last_insert_rowid();
+
+        let insert = |guid: &str, title: &str| -> i64 {
+            conn.execute(
+                "INSERT INTO articles(feed_id, guid, title, body_text)
+                 VALUES (?1, ?2, ?3, 'body')",
+                params![feed_id, guid, title],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            sync_article_fts(&conn, id, title, "body").unwrap();
+            id
+        };
+
+        let ai_agents = insert("g1", "AI agents");
+        let _ai_agents_longer = insert("g2", "AI agents in production");
+        let go = insert("g3", "Go");
+        let cafe = insert("g4", "\tCAFÉ\n");
+        let ops = insert("g5", "AND OR NOT");
+        let punct = insert("g6", "---");
+        let short_cjk = insert("g7", "芯片");
+        let long_cjk = insert("g8", "端侧推理");
+        let mixed_spaced = insert("g9", "芯片 AI 的未来");
+        let mixed_unspaced = insert("g10", "芯片AI的未来");
+        let mixed_accent = insert("g11", "端侧CAFÉ");
+
+        let explain = |query: &str| -> Vec<String> {
+            let plan = build_exact_title_query_plan(&conn, query).expect("expected plan");
+            let explain_sql = format!("EXPLAIN QUERY PLAN {}", plan.sql);
+            let mut stmt = conn.prepare(&explain_sql).unwrap();
+            stmt.query_map(params_from_iter(plan.params), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        let assert_fts_plan = |query: &str| {
+            let lines = explain(query);
+            assert!(
+                lines.iter().any(|l| l.contains("VIRTUAL TABLE INDEX 0:M")),
+                "expected FTS5 MATCH index for `{query}`, got: {lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|l| l.contains("SCAN articles")),
+                "unexpected SCAN articles for `{query}`, got: {lines:?}"
+            );
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.ends_with("SCAN fts VIRTUAL TABLE INDEX 0:")),
+                "unexpected full FTS scan for `{query}`, got: {lines:?}"
+            );
+        };
+
+        for (query, expected) in [
+            ("AI agents", ai_agents),
+            ("  ai agents  ", ai_agents),
+            ("Go", go),
+            ("  café  ", cafe),
+            ("and or not", ops),
+            ("端侧推理", long_cjk),
+            ("芯片 AI 的未来", mixed_spaced),
+            ("芯片AI的未来", mixed_unspaced),
+            ("端侧café", mixed_accent),
+        ] {
+            assert_fts_plan(query);
+            assert_eq!(
+                exact_title_article_ids(&conn, query).unwrap(),
+                std::collections::HashSet::from([expected]),
+                "exact title mismatch for `{query}`"
+            );
+        }
+
+        // Non-indexable titles (punctuation-only and 1-2 char CJK) still match via fallback.
+        assert_eq!(
+            exact_title_article_ids(&conn, "---").unwrap(),
+            std::collections::HashSet::from([punct])
+        );
+        assert_eq!(
+            exact_title_article_ids(&conn, "芯片").unwrap(),
+            std::collections::HashSet::from([short_cjk])
+        );
+
+        // Pre-v28 database compatibility: drop trigram table and verify everything still works.
+        conn.execute("DROP TABLE articles_fts_trigram", []).unwrap();
+        assert_fts_plan("AI agents");
+        assert_fts_plan("芯片 AI 的未来");
+        assert_eq!(
+            exact_title_article_ids(&conn, "AI agents").unwrap(),
+            std::collections::HashSet::from([ai_agents])
+        );
+        assert_eq!(
+            exact_title_article_ids(&conn, "端侧推理").unwrap(),
+            std::collections::HashSet::from([long_cjk])
+        );
+        assert_eq!(
+            exact_title_article_ids(&conn, "芯片AI的未来").unwrap(),
+            std::collections::HashSet::from([mixed_unspaced])
         );
     }
 
