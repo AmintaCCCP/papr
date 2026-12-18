@@ -1,15 +1,26 @@
 :root {
+  color-scheme: light;
   --bg: #fbf9f3;
+  --bg-paper: #f6f3ec;
   --bg-elevated: #f3efe6;
-  --bg-card: #ffffff;
-  --text: #1f1d1a;
+  --bg-surface: #f7f3eb;
+  --text: #1a1816;
   --text-muted: #6f6a61;
   --text-faint: #9b958b;
-  --border: rgba(31, 29, 26, 0.1);
-  --accent: #b85a3a;
-  --accent-soft: rgba(184, 90, 58, 0.12);
+  --border: rgba(20, 18, 16, 0.09);
+  --border-strong: rgba(20, 18, 16, 0.14);
+  --hover: rgba(20, 18, 16, 0.04);
+  --selected: rgba(20, 18, 16, 0.06);
+  --accent: #a84e32;
+  --accent-soft: rgba(168, 78, 50, 0.11);
+  --on-accent: #fbf9f3;
   --star: #d99124;
-  --shadow: 0 8px 28px rgba(0, 0, 0, 0.12);
+  --shadow: 0 12px 32px rgba(26, 24, 22, 0.14);
+  --toast-bg: rgba(26, 24, 22, 0.92);
+  --toast-text: #fbf9f3;
+  --toast-link: #ffd2bd;
+  --ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans", sans-serif;
+  --serif: Georgia, "Iowan Old Style", "Songti SC", "Hiragino Mincho ProN", serif;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --safe-left: env(safe-area-inset-left, 0px);
@@ -18,17 +29,26 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
+    color-scheme: dark;
     --bg: #1d1e1f;
-    --bg-elevated: #262729;
-    --bg-card: #242527;
-    --text: #ece9e1;
-    --text-muted: #a4a097;
-    --text-faint: #75726b;
-    --border: rgba(255, 255, 255, 0.1);
-    --accent: #df7d5c;
-    --accent-soft: rgba(223, 125, 92, 0.18);
+    --bg-paper: #131415;
+    --bg-elevated: #242527;
+    --bg-surface: #252628;
+    --text: #ebe7e4;
+    --text-muted: #9c9892;
+    --text-faint: #6f6c67;
+    --border: rgba(246, 240, 238, 0.09);
+    --border-strong: rgba(246, 240, 238, 0.15);
+    --hover: rgba(246, 240, 238, 0.05);
+    --selected: rgba(246, 240, 238, 0.09);
+    --accent: #da8564;
+    --accent-soft: rgba(218, 133, 100, 0.16);
+    --on-accent: #1a1816;
     --star: #f0ad43;
-    --shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
+    --shadow: 0 14px 38px rgba(0, 0, 0, 0.55);
+    --toast-bg: #ebe7e4;
+    --toast-text: #1a1816;
+    --toast-link: #96432b;
   }
 }
 
@@ -47,7 +67,7 @@ body {
   overflow: hidden;
   background: var(--bg);
   color: var(--text);
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans", sans-serif;
+  font-family: var(--ui);
   -webkit-font-smoothing: antialiased;
   overscroll-behavior-y: none;
 }
@@ -241,8 +261,8 @@ html.is-standalone .app-shell {
 
 .dedup-cancel {
   flex-shrink: 0;
-  border: 1px solid var(--border);
-  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
   color: var(--text);
   font-size: 13px;
   padding: 4px 10px;
@@ -260,23 +280,24 @@ html.is-standalone .app-shell {
   min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  padding: 8px calc(12px + var(--safe-right)) calc(20px + var(--safe-bottom)) calc(12px + var(--safe-left));
+  padding: 0 0 calc(20px + var(--safe-bottom));
 }
 
 .article-card {
   display: flex;
   gap: 12px;
-  padding: 13px 12px;
-  margin-bottom: 8px;
-  border-radius: 14px;
-  background: var(--bg-card);
-  border: 1px solid var(--border);
+  padding: 14px calc(16px + var(--safe-right)) 14px calc(16px + var(--safe-left));
+  margin-bottom: 0;
+  border-radius: 0;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border);
   cursor: pointer;
-  transition: opacity 0.15s ease, transform 0.1s ease;
+  transition: opacity 0.15s ease, background-color 0.12s ease;
 }
 
 .article-card:active {
-  transform: scale(0.99);
+  background: var(--hover);
 }
 
 .article-card.is-read {
@@ -327,6 +348,13 @@ html.is-standalone .app-shell {
   flex-shrink: 0;
 }
 
+.article-bookmark-badge {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
 .article-title {
   margin: 0 0 5px;
   font-size: 16px;
@@ -365,8 +393,8 @@ html.is-standalone .app-shell {
 }
 
 .load-more-btn {
-  border: 1px solid var(--border);
-  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
   color: var(--text);
   border-radius: 999px;
   padding: 9px 22px;
@@ -398,7 +426,7 @@ html.is-standalone .app-shell {
   left: 0;
   z-index: 21;
   width: min(82vw, 310px);
-  background: var(--bg);
+  background: var(--bg-paper);
   border-right: 1px solid var(--border);
   box-shadow: var(--shadow);
   display: flex;
@@ -585,10 +613,11 @@ html.is-standalone .app-shell {
 
 .reader-title {
   margin: 0 0 10px;
-  font-size: 24px;
-  font-weight: 720;
-  line-height: 1.3;
-  letter-spacing: -0.01em;
+  font-family: var(--serif);
+  font-size: 26px;
+  font-weight: 600;
+  line-height: 1.26;
+  letter-spacing: -0.015em;
 }
 
 .reader-byline {
@@ -615,9 +644,9 @@ html.is-standalone .app-shell {
 }
 
 .ai-summary-card {
-  margin: 0 0 18px;
+  margin: 0 0 20px;
   padding: 14px 16px;
-  border-radius: 14px;
+  border-radius: 10px;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
 }
@@ -625,9 +654,10 @@ html.is-standalone .app-shell {
 .ai-summary-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  font-size: 13px;
+  gap: 6px;
+  font-size: 12.5px;
   font-weight: 650;
+  letter-spacing: 0.02em;
   color: var(--accent);
   margin-bottom: 8px;
 }
@@ -661,7 +691,8 @@ html.is-standalone .app-shell {
 }
 
 .reader-content {
-  font-size: 17px;
+  font-family: var(--serif);
+  font-size: 17.5px;
   line-height: 1.72;
   color: var(--text);
   word-wrap: break-word;
@@ -717,9 +748,9 @@ html.is-standalone .app-shell {
 
 /* ── Reader prev / next ──
    The two shortcuts are the outer columns of the bottom bar: `auto` tracks at
-   each end and six even `1fr` tracks for the action buttons in the middle, so
-   the nav buttons sit at the far left / far right edges and the actions stay
-   evenly spaced. Each button keeps its 44px touch target. */
+   each end and four even `1fr` tracks for the primary actions in the middle,
+   so the nav buttons sit at the far left / far right edges and every action
+   keeps a comfortable >= 44px touch target without label wrapping. */
 .reader-nav-btn {
   width: 44px;
   height: 44px;
@@ -743,12 +774,12 @@ html.is-standalone .app-shell {
 /* ── Reader Bottom Action Bar ── */
 .reader-bottom-bar {
   display: grid;
-  grid-template-columns: auto repeat(6, 1fr) auto;
+  grid-template-columns: auto repeat(4, 1fr) auto;
   align-items: stretch;
-  gap: 2px;
+  gap: 4px;
   /* safe-area inset lives *inside* the bar so its background reaches the
      screen edge while the buttons stay above the home indicator. */
-  padding: 6px calc(6px + var(--safe-right)) max(8px, var(--safe-bottom)) calc(6px + var(--safe-left));
+  padding: 6px calc(8px + var(--safe-right)) max(8px, var(--safe-bottom)) calc(8px + var(--safe-left));
   background: var(--bg);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
@@ -760,14 +791,26 @@ html.is-standalone .app-shell {
   align-items: center;
   justify-content: center;
   gap: 3px;
-  padding: 6px 2px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 4px;
   border: none;
   border-radius: 10px;
   background: transparent;
   color: var(--text-muted);
-  font-size: 10.5px;
+  font-family: var(--ui);
+  font-size: 11px;
   font-weight: 500;
+  line-height: 1.2;
   cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.bar-btn span {
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .bar-btn:active {
@@ -776,6 +819,7 @@ html.is-standalone .app-shell {
 
 .bar-btn.is-active {
   color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .bar-btn.is-starred {
@@ -839,18 +883,53 @@ html.is-standalone .app-shell {
 
 .sheet-item {
   width: 100%;
+  min-height: 48px;
   padding: 13px 16px;
   border-radius: 12px;
   border: 1px solid var(--border);
-  background: var(--bg-card);
+  background: var(--bg-surface);
   color: var(--text);
+  font-family: var(--ui);
   font-size: 15px;
   font-weight: 550;
   text-align: left;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   cursor: pointer;
+}
+
+.sheet-item-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.sheet-item-main svg {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.sheet-item.is-active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.sheet-item.is-active .sheet-item-main svg {
+  color: var(--accent);
+}
+
+.sheet-item-trailing {
+  color: var(--text-faint);
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
+.sheet-item.is-active .sheet-item-trailing {
+  color: var(--accent);
+  font-weight: 600;
 }
 
 .sheet-item:active {
@@ -859,11 +938,13 @@ html.is-standalone .app-shell {
 
 .sheet-cancel {
   width: 100%;
+  min-height: 46px;
   padding: 13px;
   border-radius: 12px;
   border: none;
   background: var(--bg-elevated);
   color: var(--text);
+  font-family: var(--ui);
   font-size: 15px;
   font-weight: 600;
   cursor: pointer;
@@ -876,8 +957,8 @@ html.is-standalone .app-shell {
   bottom: calc(84px + var(--safe-bottom));
   transform: translateX(-50%);
   z-index: 60;
-  background: rgba(28, 28, 30, 0.92);
-  color: #fff;
+  background: var(--toast-bg);
+  color: var(--toast-text);
   padding: 10px 16px;
   border-radius: 999px;
   font-size: 13.5px;
@@ -885,6 +966,12 @@ html.is-standalone .app-shell {
   max-width: calc(100vw - 32px);
   text-align: center;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+}
+
+.toast-action {
+  color: var(--toast-link);
+  text-decoration: underline;
+  margin-left: 6px;
 }
 
 /* ── AI Briefing ── */
@@ -900,25 +987,30 @@ html.is-standalone .app-shell {
 
 .briefing-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 8px calc(12px + var(--safe-right)) 8px calc(12px + var(--safe-left));
+  padding: 10px calc(12px + var(--safe-right)) 10px calc(12px + var(--safe-left));
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 
 .briefing-days {
   display: flex;
-  gap: 4px;
-  flex-shrink: 0;
+  flex: 1 0 100%;
+  gap: 6px;
+  min-width: 0;
 }
 
 .briefing-days button {
+  flex: 1;
+  min-height: 34px;
   padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: 999px;
   background: transparent;
   color: var(--text-muted);
+  font-family: var(--ui);
   font-size: 12px;
   font-weight: 550;
   cursor: pointer;
@@ -932,26 +1024,41 @@ html.is-standalone .app-shell {
 }
 
 .briefing-scope {
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
-  padding: 7px 8px;
-  border: 1px solid var(--border);
+  min-height: 36px;
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
-  background: var(--bg);
+  background: var(--bg-surface);
   color: var(--text);
-  font-size: 12.5px;
+  font-family: var(--ui);
+  font-size: 13px;
 }
 
 .briefing-generate {
   flex-shrink: 0;
-  padding: 7px 12px;
+  min-height: 36px;
+  padding: 7px 14px;
   border: none;
   border-radius: 8px;
   background: var(--accent);
-  color: #fff;
-  font-size: 12.5px;
+  color: var(--on-accent);
+  font-family: var(--ui);
+  font-size: 13px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+@media (min-width: 600px) {
+  .briefing-days {
+    flex: 0 0 auto;
+  }
+
+  .briefing-days button {
+    flex: 0 0 auto;
+  }
 }
 
 .briefing-generate:disabled {
@@ -963,7 +1070,7 @@ html.is-standalone .app-shell {
   gap: 8px;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  padding: 10px calc(12px + var(--safe-left)) 10px calc(12px + var(--safe-left));
+  padding: 10px calc(12px + var(--safe-right)) 10px calc(12px + var(--safe-left));
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -977,7 +1084,7 @@ html.is-standalone .app-shell {
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--bg-card);
+  background: var(--bg-surface);
   color: var(--text);
   text-align: left;
   cursor: pointer;
@@ -1007,18 +1114,22 @@ html.is-standalone .app-shell {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   padding: 16px calc(20px + var(--safe-right)) calc(28px + var(--safe-bottom)) calc(20px + var(--safe-left));
-  line-height: 1.7;
-  font-size: 16px;
+  font-family: var(--serif);
+  line-height: 1.72;
+  font-size: 16.5px;
 }
 
 .briefing-title {
   margin: 0 0 4px;
-  font-size: 20px;
+  font-family: var(--serif);
+  font-size: 22px;
+  font-weight: 600;
   line-height: 1.3;
 }
 
 .briefing-meta {
   margin-bottom: 18px;
+  font-family: var(--ui);
   font-size: 12px;
   color: var(--text-faint);
 }
@@ -1026,7 +1137,7 @@ html.is-standalone .app-shell {
 .briefing-prose h2,
 .briefing-prose h3 {
   margin: 1.3em 0 0.4em;
-  font-size: 16px;
+  font-size: 17px;
   line-height: 1.35;
 }
 
@@ -1041,4 +1152,31 @@ html.is-standalone .app-shell {
 
 .briefing-prose a {
   color: var(--accent);
+}
+
+/* ── Dark Mode Selection Restraint ──
+   Avoid muddy full-row terracotta washes on dark graphite surfaces; use a
+   subtle neutral selection tint paired with terracotta ink instead. */
+@media (prefers-color-scheme: dark) {
+  .nav-item.active,
+  .nav-folder-row.active,
+  .briefing-chip.active,
+  .briefing-days button.active,
+  .bar-btn.is-active,
+  .icon-btn.is-active {
+    background: var(--selected);
+    color: var(--accent);
+  }
+
+  .briefing-days button.active {
+    border-color: var(--border-strong);
+  }
+
+  .briefing-chip.active {
+    border-color: var(--accent);
+  }
+
+  .nav-folder-btn.active {
+    background: transparent;
+  }
 }
