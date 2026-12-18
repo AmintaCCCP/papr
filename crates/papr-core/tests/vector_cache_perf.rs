@@ -1,3 +1,8 @@
+//! Exact-ranking parity between the cached bounded top-K paths and the
+//! uncached full-sort reference they replaced, at a scale where the heap is
+//! much smaller than the candidate set. The small run is a regression test;
+//! the 15k/30k runs are a timing harness and are ignored by default.
+
 use papr_core::embeddings::{self, EmbeddingManager};
 use papr_core::{db, search};
 use rusqlite::{params, Connection};
@@ -9,23 +14,25 @@ use tempfile::tempdir;
 const DIM: usize = 384;
 const MODEL_ID: &str = "bench:e5-384";
 
-static FULL_TABLE_BLOB_READS: AtomicUsize = AtomicUsize::new(0);
-static LEGACY_LOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// Full-table `article_embeddings` reads seen by the **caller's** connection.
+/// A cached lookup streams the rows through the manager's own loader
+/// connection, so this must stay at 0 from the warm-up on. (SQLite hands the
+/// trace hook the statement with its bound parameters expanded, so the
+/// patterns stop before the bound model id.)
+static CALLER_TABLE_READS: AtomicUsize = AtomicUsize::new(0);
 
 fn attach_sql_counter(conn: &mut Connection) {
     conn.trace(Some(|sql| {
-        if sql.contains("SELECT article_id, vector FROM article_embeddings") {
-            LEGACY_LOAD_CALLS.fetch_add(1, Ordering::SeqCst);
-            FULL_TABLE_BLOB_READS.fetch_add(1, Ordering::SeqCst);
-        } else if sql.contains("SELECT article_id, dim, vector FROM article_embeddings") {
-            FULL_TABLE_BLOB_READS.fetch_add(1, Ordering::SeqCst);
+        let streams_table = sql.starts_with("SELECT article_id, vector FROM article_embeddings")
+            || sql.starts_with("SELECT article_id, dim, vector FROM article_embeddings");
+        if streams_table {
+            CALLER_TABLE_READS.fetch_add(1, Ordering::SeqCst);
         }
     }));
 }
 
 fn reset_counters() {
-    FULL_TABLE_BLOB_READS.store(0, Ordering::SeqCst);
-    LEGACY_LOAD_CALLS.store(0, Ordering::SeqCst);
+    CALLER_TABLE_READS.store(0, Ordering::SeqCst);
 }
 
 /// Deterministic pseudo-random unit vector of length `DIM` with controllable
@@ -33,7 +40,9 @@ fn reset_counters() {
 /// search/related similarity thresholds.
 fn synth_unit_vec(seed: usize, axis0_bias: f32) -> Vec<f32> {
     let mut v = vec![0.0f32; DIM];
-    let mut state = (seed as u64).wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut state = (seed as u64)
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     for slot in v.iter_mut() {
         state = state
             .wrapping_mul(6364136223846793005)
@@ -183,13 +192,14 @@ fn seed_synthetic_db(conn: &Connection, count: usize) -> (i64, Vec<f32>) {
 
         // Give ~25% of articles strong alignment along axis 0 so M is large
         // enough to exercise top-K heap eviction vs full O(M log M) sort.
-        let bias = if i % 4 == 0 {
+        let bias = if i.is_multiple_of(4) {
             10.0 + (i % 100) as f32 * 0.05
         } else {
             0.5
         };
         let vec = synth_unit_vec(i + 1, bias);
-        let hash = embeddings::content_hash_for_embedding(&title, &format!("Feed {feed_idx}"), &body);
+        let hash =
+            embeddings::content_hash_for_embedding(&title, &format!("Feed {feed_idx}"), &body);
         let blob = embeddings::encode_f32_le(&vec);
         emb_stmt
             .execute(params![article_id, MODEL_ID, DIM as i64, hash, blob])
@@ -224,27 +234,28 @@ fn run_scale_benchmark(count: usize) {
         search::HYBRID_VECTOR_MIN_SIMILARITY,
     );
     let base_search_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let base_search_reads = FULL_TABLE_BLOB_READS.load(Ordering::SeqCst);
+    let base_search_reads = CALLER_TABLE_READS.load(Ordering::SeqCst);
 
     // Baseline related_articles (limit = 5)
     reset_counters();
     let t1 = Instant::now();
     let base_related = baseline_related_articles(&conn, MODEL_ID, target_id, 5);
     let base_related_ms = t1.elapsed().as_secs_f64() * 1000.0;
-    let base_related_reads = FULL_TABLE_BLOB_READS.load(Ordering::SeqCst);
+    let base_related_reads = CALLER_TABLE_READS.load(Ordering::SeqCst);
 
-    // Warm up EmbeddingManager cache once
+    // Warm up the EmbeddingManager cache once.
     let mgr = EmbeddingManager::new(dir.path().join("models"), reqwest::Client::new());
-    let _ = mgr
-        .with_vector_index(&conn, MODEL_ID, |idx| {
-            assert_eq!(idx.len(), count);
-            assert_eq!(idx.dim(), DIM);
-            Ok(())
-        })
-        .unwrap();
+    reset_counters();
+    mgr.with_vector_index(&conn, MODEL_ID, |idx| {
+        assert_eq!(idx.len(), count);
+        assert_eq!(idx.dim(), DIM);
+        Ok(())
+    })
+    .unwrap();
+    let warm_loads = mgr.vector_cache_loads();
+    assert_eq!(warm_loads, 1, "exactly one load for the warm-up");
 
     // Optimized warm vector_ranks_from_flat_index (limit = 20)
-    reset_counters();
     let t2 = Instant::now();
     let opt_ranks = mgr
         .with_vector_index(&conn, MODEL_ID, |idx| {
@@ -259,11 +270,9 @@ fn run_scale_benchmark(count: usize) {
         })
         .unwrap();
     let opt_search_ms = t2.elapsed().as_secs_f64() * 1000.0;
-    let opt_search_reads = FULL_TABLE_BLOB_READS.load(Ordering::SeqCst);
     let opt_search_sorted = search::last_sorted_candidates();
 
     // Optimized warm related_articles_with_index (limit = 5)
-    reset_counters();
     let t3 = Instant::now();
     let opt_related: Vec<i64> = mgr
         .with_vector_index(&conn, MODEL_ID, |idx| {
@@ -274,29 +283,44 @@ fn run_scale_benchmark(count: usize) {
         .map(|r| r.id)
         .collect();
     let opt_related_ms = t3.elapsed().as_secs_f64() * 1000.0;
-    let opt_related_reads = FULL_TABLE_BLOB_READS.load(Ordering::SeqCst);
     let opt_related_sorted = search::last_sorted_candidates();
+    let opt_reads = CALLER_TABLE_READS.load(Ordering::SeqCst);
+
+    // Each baseline streamed the whole table once on the caller's connection.
+    assert_eq!(
+        base_search_reads, 1,
+        "baseline search must stream the table"
+    );
+    assert_eq!(
+        base_related_reads, 1,
+        "baseline related must stream the table"
+    );
 
     eprintln!(
         "\n[vector_cache_perf N={count} dim={DIM}]\n  \
-         vector_ranks(20): baseline={base_search_ms:.2}ms (reads={base_search_reads}) | \
-         warm={opt_search_ms:.2}ms (reads={opt_search_reads}, sorted={opt_search_sorted}) | \
-         speedup={:.2}x\n  \
-         related(5):       baseline={base_related_ms:.2}ms (reads={base_related_reads}) | \
-         warm={opt_related_ms:.2}ms (reads={opt_related_reads}, sorted={opt_related_sorted}) | \
-         speedup={:.2}x",
+         vector_ranks(20): baseline={base_search_ms:.2}ms | warm={opt_search_ms:.2}ms (sorted={opt_search_sorted}) | speedup={:.2}x\n  \
+         related(5):       baseline={base_related_ms:.2}ms | warm={opt_related_ms:.2}ms (sorted={opt_related_sorted}) | speedup={:.2}x",
         base_search_ms / opt_search_ms.max(0.001),
         base_related_ms / opt_related_ms.max(0.001),
     );
 
-    // Exact ranking parity
+    // Exact ranking parity with the uncached full-sort reference.
     assert_eq!(opt_ranks, base_ranks, "vector_ranks mismatch at N={count}");
-    assert_eq!(opt_related, base_related, "related_articles mismatch at N={count}");
+    assert_eq!(
+        opt_related, base_related,
+        "related_articles mismatch at N={count}"
+    );
 
-    // Zero full-table SQLite BLOB reads and zero legacy loads on warm calls
-    assert_eq!(opt_search_reads, 0, "warm search must not reload SQLite BLOBs");
-    assert_eq!(opt_related_reads, 0, "warm related must not reload SQLite BLOBs");
-    assert_eq!(LEGACY_LOAD_CALLS.load(Ordering::SeqCst), 0);
+    // Warm calls reload nothing, on either connection.
+    assert_eq!(
+        opt_reads, 0,
+        "warm calls must not stream the table on the caller's connection"
+    );
+    assert_eq!(
+        mgr.vector_cache_loads(),
+        warm_loads,
+        "warm calls must not reload the index"
+    );
 
     // Bounded top-K heap sort size on clean data
     assert!(
@@ -309,7 +333,15 @@ fn run_scale_benchmark(count: usize) {
     );
 }
 
+/// Regression: the cached bounded top-K paths rank exactly as the uncached
+/// full sort did, with a candidate set far larger than the heap.
 #[test]
+fn flat_vector_cache_matches_uncached_ranking_at_scale() {
+    run_scale_benchmark(2_000);
+}
+
+#[test]
+#[ignore = "benchmark harness; run explicitly with --release --ignored --nocapture"]
 fn benchmark_flat_vector_cache_15k_and_30k() {
     run_scale_benchmark(15_000);
     run_scale_benchmark(30_000);

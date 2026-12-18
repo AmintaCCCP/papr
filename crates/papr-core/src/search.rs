@@ -386,7 +386,11 @@ fn top_k_from_iter<'a>(
             continue;
         }
         let similarity = dot_product(query_vec, vec);
-        if similarity < min_similarity {
+        // Not plain `<`: a NaN (a corrupt vector) compares false against the
+        // threshold and `total_cmp` then orders it above every real score, so
+        // it would head the ranking instead of being dropped as the full sort
+        // dropped it.
+        if similarity.is_nan() || similarity < min_similarity {
             continue;
         }
         let candidate = HeapCandidate { id, similarity };
@@ -462,13 +466,8 @@ pub fn vector_ranks_from_flat_index(
     let mut total_sorted = 0usize;
 
     loop {
-        let (batch, qualifying) = top_k_from_iter(
-            query_vec,
-            index.iter(),
-            min_similarity,
-            k_cap,
-            cursor,
-        );
+        let (batch, qualifying) =
+            top_k_from_iter(query_vec, index.iter(), min_similarity, k_cap, cursor);
         total_sorted += batch.len();
         if batch.is_empty() {
             break;
@@ -765,7 +764,9 @@ pub fn find_related_from_flat_index(
         LAST_SORTED_CANDIDATES.with(|c| c.set(0));
         return Ok(Vec::new());
     }
-    find_related_from_source(conn, model_id, target_id, target_vec, limit, || index.iter())
+    find_related_from_source(conn, model_id, target_id, target_vec, limit, || {
+        index.iter()
+    })
 }
 
 use rusqlite::OptionalExtension;
@@ -1144,6 +1145,7 @@ mod tests {
             (99, vec![1.0f32, 0.0, 0.0]),  // dimension mismatch -> skipped
             (15, vec![0.8f32, 0.6]),       // 0.8
             (12, vec![0.8f32, 0.6]),       // tie at 0.8 (smaller id wins)
+            (7, vec![f32::NAN, 0.0]),      // corrupt vector: never ranks
         ];
         let mut expected: Vec<(i64, f32)> = all_vecs
             .iter()
@@ -1154,7 +1156,8 @@ mod tests {
         expected.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         for limit in [0, 1, 2, 3, 5, 20] {
-            let got = vector_ranks_for_query(&query, &all_vecs, limit, HYBRID_VECTOR_MIN_SIMILARITY);
+            let got =
+                vector_ranks_for_query(&query, &all_vecs, limit, HYBRID_VECTOR_MIN_SIMILARITY);
             let want: Vec<(i64, usize, f32)> = expected
                 .iter()
                 .take(limit)
@@ -1233,14 +1236,9 @@ mod tests {
         for &id in &feed_a_ids[..45] {
             db::set_extracted_html(&conn, id, "<p>rewritten</p>", None).unwrap();
         }
-        let ranks = vector_ranks_from_index(
-            &conn,
-            model,
-            &[1.0, 0.0],
-            8,
-            HYBRID_VECTOR_MIN_SIMILARITY,
-        )
-        .unwrap();
+        let ranks =
+            vector_ranks_from_index(&conn, model, &[1.0, 0.0], 8, HYBRID_VECTOR_MIN_SIMILARITY)
+                .unwrap();
         let rank_ids: Vec<i64> = ranks.iter().map(|(id, _, _)| *id).collect();
         // target (1.0), then feed_a_ids[45..50] (5 items), then other_ids[0..2] (2 items) = 8 items.
         let mut expected_ids = vec![target];
@@ -1289,23 +1287,41 @@ mod tests {
             }
         }));
 
-        // Cold call warms the cache (1 flat load, 0 legacy loads).
+        // Cold call warms the cache: one load, through the manager's own
+        // loader connection, so the caller's connection streams no BLOBs and
+        // makes no legacy loads.
         let _ = mgr
             .with_vector_index(&conn, model, |idx| {
-                vector_ranks_from_flat_index(&conn, model, idx, &[1.0, 0.0], 20, HYBRID_VECTOR_MIN_SIMILARITY)
+                vector_ranks_from_flat_index(
+                    &conn,
+                    model,
+                    idx,
+                    &[1.0, 0.0],
+                    20,
+                    HYBRID_VECTOR_MIN_SIMILARITY,
+                )
             })
             .unwrap();
-        assert_eq!(FULL_BLOBS_READ.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(mgr.vector_cache_loads(), 1);
+        assert_eq!(FULL_BLOBS_READ.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(LEGACY_LOAD_READ.load(AtomicOrdering::SeqCst), 0);
 
-        // Warm vector search: 0 full-table BLOB reads, sorted count bounded to K_cap (40 << 400).
+        // Warm vector search: no reload, sorted count bounded to K_cap (40 << 400).
         let hits = mgr
             .with_vector_index(&conn, model, |idx| {
-                vector_ranks_from_flat_index(&conn, model, idx, &[1.0, 0.0], 20, HYBRID_VECTOR_MIN_SIMILARITY)
+                vector_ranks_from_flat_index(
+                    &conn,
+                    model,
+                    idx,
+                    &[1.0, 0.0],
+                    20,
+                    HYBRID_VECTOR_MIN_SIMILARITY,
+                )
             })
             .unwrap();
         assert_eq!(hits.len(), 20);
-        assert_eq!(FULL_BLOBS_READ.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(mgr.vector_cache_loads(), 1);
+        assert_eq!(FULL_BLOBS_READ.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(LEGACY_LOAD_READ.load(AtomicOrdering::SeqCst), 0);
         assert!(
             last_sorted_candidates() <= 40,
@@ -1313,14 +1329,15 @@ mod tests {
             last_sorted_candidates()
         );
 
-        // Warm related articles: 0 full-table BLOB reads, sorted count bounded to K_cap (32 << 400).
+        // Warm related articles: no reload, sorted count bounded to K_cap (32 << 400).
         let rel = mgr
             .with_vector_index(&conn, model, |idx| {
                 related_articles_with_index(&conn, model, target_id, idx, 5)
             })
             .unwrap();
         assert_eq!(rel.len(), 5);
-        assert_eq!(FULL_BLOBS_READ.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(mgr.vector_cache_loads(), 1);
+        assert_eq!(FULL_BLOBS_READ.load(AtomicOrdering::SeqCst), 0);
         assert_eq!(LEGACY_LOAD_READ.load(AtomicOrdering::SeqCst), 0);
         assert!(
             last_sorted_candidates() <= 32,

@@ -359,16 +359,31 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
     let committed_ids = if prepared.is_empty() {
         Vec::new()
     } else {
+        let embeddings = state.embeddings.clone();
         let model_id_for_write = model_id.clone();
         state
             .db
             .write(move |conn| {
-                match db::upsert_article_embeddings_batch_ids(
-                    conn,
-                    &model_id_for_write,
-                    &prepared,
-                ) {
-                    Ok(ids) => ids,
+                match db::upsert_article_embeddings_batch_ids(conn, &model_id_for_write, &prepared)
+                {
+                    Ok(write) => {
+                        // Keep a warm vector index warm across this commit:
+                        // extend it in place when it still describes the rows
+                        // the batch started from (see `upsert_cached_vectors`).
+                        let committed: std::collections::HashSet<i64> =
+                            write.ids.iter().copied().collect();
+                        let committed_vectors: Vec<(i64, Vec<f32>)> = write_through
+                            .into_iter()
+                            .filter(|(id, _)| committed.contains(id))
+                            .collect();
+                        embeddings.upsert_cached_vectors(
+                            &model_id_for_write,
+                            &committed_vectors,
+                            &write.before,
+                            &write.after,
+                        );
+                        write.ids
+                    }
                     Err(e) => {
                         log::warn!("embedding batch commit failed: {e}");
                         Vec::new()
@@ -379,14 +394,6 @@ pub async fn run_embedding_batch(app: &AppHandle) -> usize {
     };
     let written = committed_ids.len();
     if written > 0 {
-        let committed_set: std::collections::HashSet<i64> = committed_ids.into_iter().collect();
-        let committed_vectors: Vec<(i64, Vec<f32>)> = write_through
-            .into_iter()
-            .filter(|(id, _)| committed_set.contains(id))
-            .collect();
-        state
-            .embeddings
-            .upsert_cached_vectors(&model_id, &committed_vectors);
         let model_id_for_count = model_id.clone();
         let (indexed, total) = state
             .db
