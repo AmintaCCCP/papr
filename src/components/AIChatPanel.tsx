@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ChatTurn } from "../api";
 import * as api from "../api";
@@ -107,7 +107,7 @@ function newSessionId(): string {
  *  Supports both single-article Q&A (auto-tracking the currently open article)
  *  and Folo-style cross-feed timeline Q&A via read-only retrieval tools,
  *  explicit `@` context chips, selection quotes, and persisted chat sessions. */
-export default function AIChatPanel({
+function AIChatPanel({
   open,
   onClose,
 }: {
@@ -117,7 +117,6 @@ export default function AIChatPanel({
   const { t } = useTranslation();
   const qc = useQueryClient();
 
-  const aiChatWidth = useUi((s) => s.aiChatWidth);
   const selectedArticleId = useUi((s) => s.selectedArticleId);
   const query = useUi((s) => s.query);
   const queryLabel = useUi((s) => s.queryLabel);
@@ -587,6 +586,12 @@ export default function AIChatPanel({
     return out.slice(0, 24);
   }, [pickerFilter, folders.data, feeds.data, tags.data]);
 
+  const getAiChatWidth = useCallback(() => useUi.getState().aiChatWidth, []);
+  const commitAiChatWidth = useCallback(
+    (w: number) => useUi.getState().setPanel({ aiChatWidth: w }),
+    [],
+  );
+
   const empty = messages.length === 0;
 
   if (!open) return null;
@@ -597,15 +602,15 @@ export default function AIChatPanel({
       // biome-ignore lint/a11y/noRedundantRoles: pre-existing accessibility pattern preserved during Biome adoption
       role="complementary"
       aria-label={t("ai.title")}
-      style={{ width: aiChatWidth }}
     >
       <div className="resize-handle-slot resize-handle-slot--inline">
         <ResizeHandle
-          width={aiChatWidth}
+          cssVar="--col-ai-chat"
+          getWidth={getAiChatWidth}
           side="left"
           min={PANEL_BOUNDS.aiChat.min}
           max={PANEL_BOUNDS.aiChat.max}
-          onResize={(w) => useUi.getState().setPanel({ aiChatWidth: w })}
+          onCommit={commitAiChatWidth}
           label={t("reader.resizeAiChat")}
         />
       </div>
@@ -932,3 +937,5 @@ export default function AIChatPanel({
     </aside>
   );
 }
+
+export default memo(AIChatPanel);
