@@ -25,6 +25,11 @@ import Sidebar from "./components/Sidebar";
 import { useArticleActions } from "./hooks/articleActions";
 import { readCurrentItems } from "./lib/currentList";
 import { isComposingKey } from "./lib/ime";
+import {
+  resolveSettingsSection,
+  SETTINGS_OPEN_EVENT,
+  type SettingsSectionId,
+} from "./lib/settingsNav";
 import { checkForUpdates } from "./lib/updater";
 import type { Palette, ResolvedMode } from "./store";
 import {
@@ -155,11 +160,12 @@ export default function App() {
 
   const [refreshing, setRefreshing] = useState(false);
   const [cpOpen, setCpOpen] = useState(false);
-  const [settings, setSettings] = useState<{ open: boolean; section?: string }>(
-    {
-      open: false,
-    },
-  );
+  const [settings, setSettings] = useState<{
+    open: boolean;
+    section?: SettingsSectionId;
+  }>({
+    open: false,
+  });
   const [addFeed, setAddFeed] = useState(false);
   // Feed URL handed over by a `papr://subscribe` deep link (browser extension).
   const [addFeedUrl, setAddFeedUrl] = useState<string | undefined>(undefined);
@@ -503,7 +509,12 @@ export default function App() {
   }, [actions, showToast, t]);
 
   const openSettings = useCallback(
-    (section?: string) => setSettings({ open: true, section }),
+    (section?: string) =>
+      setSettings({
+        open: true,
+        section:
+          section !== undefined ? resolveSettingsSection(section) : undefined,
+      }),
     [],
   );
   const handleAddFeed = useCallback(() => setAddFeed(true), []);
@@ -566,11 +577,11 @@ export default function App() {
   // must be opened by its host, never on top of a topic dialog.
   useEffect(() => {
     const onOpen = (e: Event) => {
-      const section = (e as CustomEvent<string>).detail;
-      setSettings({ open: true, section });
+      const detail = (e as CustomEvent<unknown>).detail;
+      setSettings({ open: true, section: resolveSettingsSection(detail) });
     };
-    window.addEventListener("papr:open-settings", onOpen);
-    return () => window.removeEventListener("papr:open-settings", onOpen);
+    window.addEventListener(SETTINGS_OPEN_EVENT, onOpen);
+    return () => window.removeEventListener(SETTINGS_OPEN_EVENT, onOpen);
   }, []);
 
   // Toggle the AI summary card. The card renders inline in the reading view,

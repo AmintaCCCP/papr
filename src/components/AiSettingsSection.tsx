@@ -1,5 +1,4 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { listen } from "@tauri-apps/api/event";
 import {
   cloneElement,
   isValidElement,
@@ -9,9 +8,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
-import { LANGUAGES, type Language } from "../i18n";
 import { errorText } from "../lib/errors";
-import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { saveTextFile } from "../lib/save";
 import { useUi } from "../store";
@@ -22,7 +19,6 @@ import type {
   AiSlotConfig,
   AiTaskKind,
   AiTier,
-  EmbeddingIndexStatus,
   OllamaModelInfo,
 } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
@@ -111,7 +107,7 @@ export default function AiSettingsSection({
 }: {
   onToast: (m: string) => void;
 }) {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const qc = useQueryClient();
 
   const routing = useQuery({
@@ -296,7 +292,7 @@ export default function AiSettingsSection({
     }
   };
 
-  // ── summary / translation / dedup preferences (migrated from Advanced) ──
+  // ── summary preferences ──
   const autoSummarize = useUi((s) => s.prefs.autoSummarize);
   const setPref = useUi((s) => s.setPref);
   const [prompt, setPrompt] = useState("");
@@ -315,25 +311,13 @@ export default function AiSettingsSection({
   // and an older save can never complete after (and clobber) a newer one.
   const promptSaveChain = useRef<Promise<void>>(Promise.resolve());
   const [defaultPrompt, setDefaultPrompt] = useState("");
-  const [engine, setEngine] = useState("llm");
-  const [translateLang, setTranslateLang] = useState("");
-  const [dedupCap, setDedupCap] = useState("100");
-  const [dedupCapLoaded, setDedupCapLoaded] = useState(false);
-  const savedDedupCap = useRef("");
-  const dedupCapEdited = useRef(false);
-  // Serialises cap writes so two quick blurs compare against the value the
-  // previous save actually persisted, not the pre-save one.
-  const dedupSaveChain = useRef<Promise<void>>(Promise.resolve());
 
   useEffect(() => {
     Promise.all([
       api.getSetting("ai_summary_prompt"),
-      api.getSetting("translate_engine"),
-      api.getSetting("translate_target_lang"),
-      api.getSetting("dedup_max_candidates"),
       api.defaultSummaryPrompt().catch(() => ""),
     ])
-      .then(([sp, eng, tl, cap, dp]) => {
+      .then(([sp, dp]) => {
         if (sp && !promptEdited.current) {
           setPrompt(sp);
           setSavedPrompt(sp);
@@ -343,21 +327,8 @@ export default function AiSettingsSection({
         // known: a later blur may safely treat an equal value as "no change".
         promptLoaded.current = true;
         if (typeof dp === "string") setDefaultPrompt(dp);
-        if (
-          eng === "google" ||
-          eng === "deepl" ||
-          eng === "bing" ||
-          eng === "llm"
-        )
-          setEngine(eng);
-        if (tl) setTranslateLang(tl);
-        if (cap) {
-          setDedupCap(cap);
-          savedDedupCap.current = cap;
-        }
       })
-      .catch(reportError)
-      .finally(() => setDedupCapLoaded(true));
+      .catch(reportError);
   }, []);
 
   const saveSetting = (key: string, value: string, label: string) =>
@@ -398,21 +369,16 @@ export default function AiSettingsSection({
     // visible error and a retry instead of a silently blank section.
     if (routing.isError) {
       return (
-        <>
-          <div className="settings-group">
-            <p className="settings-group-desc">{errorText(routing.error)}</p>
-            <button
-              className="s-btn"
-              type="button"
-              onClick={() => routing.refetch()}
-            >
-              {t("common.retry")}
-            </button>
-          </div>
-          {/* The semantic index does not depend on the routing table, so a
-              routing load failure must not take its controls away. */}
-          <SemanticIndexSection onToast={onToast} />
-        </>
+        <div className="settings-group">
+          <p className="settings-group-desc">{errorText(routing.error)}</p>
+          <button
+            className="s-btn"
+            type="button"
+            onClick={() => routing.refetch()}
+          >
+            {t("common.retry")}
+          </button>
+        </div>
       );
     }
     return null;
@@ -772,98 +738,7 @@ export default function AiSettingsSection({
             rows={6}
           />
         </div>
-        <Row
-          label={t("settings.advanced.translateEngine")}
-          desc={t("settings.advanced.translateEngineDesc")}
-        >
-          <Select
-            value={engine}
-            options={[
-              {
-                value: "llm",
-                label: t("settings.advanced.translateEngineLlm"),
-              },
-              { value: "google", label: "Google" },
-              { value: "deepl", label: "DeepL" },
-              { value: "bing", label: "Bing" },
-            ]}
-            onChange={(v) => {
-              setEngine(v);
-              saveSetting(
-                "translate_engine",
-                v,
-                t("settings.advanced.translateEngineLabel"),
-              ).then(() =>
-                qc.invalidateQueries({
-                  queryKey: ["setting", "translate_engine"],
-                }),
-              );
-            }}
-          />
-        </Row>
-        <Row
-          label={t("settings.advanced.translateLang")}
-          desc={t("settings.advanced.translateLangDesc")}
-        >
-          <Select
-            value={translateLang || i18n.language}
-            options={LANGUAGES.map((l) => ({ value: l.code, label: l.label }))}
-            onChange={(v) => {
-              setTranslateLang(v as Language);
-              saveSetting(
-                "translate_target_lang",
-                v,
-                t("settings.advanced.translateLangLabel"),
-              ).then(() =>
-                qc.invalidateQueries({
-                  queryKey: ["setting", "translate_target_lang"],
-                }),
-              );
-            }}
-          />
-        </Row>
-        <Row
-          label={t("settings.advanced.dedupMaxCandidates")}
-          desc={t("settings.advanced.dedupMaxCandidatesDesc")}
-        >
-          <input
-            className="s-text-input"
-            type="number"
-            min={10}
-            max={1000}
-            step={1}
-            disabled={!dedupCapLoaded}
-            value={dedupCap}
-            onChange={(e) => {
-              dedupCapEdited.current = true;
-              setDedupCap(e.target.value);
-            }}
-            onBlur={(e) => {
-              if (!dedupCapLoaded || !dedupCapEdited.current) return;
-              const raw = e.currentTarget.valueAsNumber;
-              const n = Number.isFinite(raw)
-                ? Math.min(1000, Math.max(10, Math.round(raw)))
-                : 100;
-              const next = String(n);
-              setDedupCap(next);
-              dedupSaveChain.current = dedupSaveChain.current.then(async () => {
-                if (next === savedDedupCap.current) return;
-                const ok = await saveSetting(
-                  "dedup_max_candidates",
-                  next,
-                  t("settings.advanced.dedupMaxCandidates"),
-                );
-                // Only a persisted value becomes the new baseline.
-                if (ok) savedDedupCap.current = next;
-              });
-            }}
-          />
-        </Row>
       </div>
-
-      <TriageSettingsSection onToast={onToast} />
-
-      <SemanticIndexSection onToast={onToast} />
 
       {confirmClear && (
         <ConfirmDialog
@@ -875,202 +750,6 @@ export default function AiSettingsSection({
         />
       )}
     </>
-  );
-}
-
-/** Local semantic index management: engine choice, on-demand model download,
- *  pause/resume and rebuild. Model weights are never bundled with the app. */
-function SemanticIndexSection({ onToast }: { onToast: (m: string) => void }) {
-  const { t } = useTranslation();
-  const qc = useQueryClient();
-  const status = useQuery({
-    queryKey: ["embedding-status"],
-    queryFn: api.embeddingGetStatus,
-    refetchInterval: (q) => (q.state.data?.downloading ? 1500 : false),
-  });
-  const scope = useQuery({
-    queryKey: ["setting", "embedding_scope_days"],
-    queryFn: () => api.getSetting("embedding_scope_days"),
-  });
-
-  // Live progress events push straight into the cached status query.
-  useEffect(() => {
-    // Unit tests and browser previews have no Tauri IPC bridge; the query's
-    // own polling still keeps the card usable there.
-    if (!("__TAURI_INTERNALS__" in window)) return;
-    const download = listen<number>("embedding:download-progress", (event) => {
-      qc.setQueryData<EmbeddingIndexStatus>(["embedding-status"], (old) =>
-        old ? { ...old, downloading: true, downloadPct: event.payload } : old,
-      );
-    });
-    const indexed = listen<EmbeddingIndexStatus>(
-      "embedding:index-progress",
-      (event) => {
-        // A batch that was already running for the previous engine can land after
-        // the user switched engines; keep the newer status instead of regressing it.
-        qc.setQueryData<EmbeddingIndexStatus>(["embedding-status"], (old) =>
-          old && old.modelId !== event.payload.modelId ? old : event.payload,
-        );
-      },
-    );
-    return () => {
-      download.then((f) => f());
-      indexed.then((f) => f());
-    };
-  }, [qc]);
-
-  const refresh = () =>
-    qc.invalidateQueries({ queryKey: ["embedding-status"] });
-  const run = async (action: () => Promise<unknown>) => {
-    try {
-      await action();
-      refresh();
-    } catch (e) {
-      onToast(errorText(e));
-    }
-  };
-
-  const data = status.data;
-  const engine = data?.engine ?? "builtin";
-  const builtinSupported = data?.builtinSupported ?? true;
-  const scopeValue = scope.data ?? "90";
-  const pct = Math.round(
-    data?.indexedCount && data.totalEligible
-      ? (data.indexedCount / data.totalEligible) * 100
-      : 0,
-  );
-
-  return (
-    <div className="settings-group">
-      <h3 className="settings-group-title">{t("settings.ai.semanticTitle")}</h3>
-      <p className="settings-group-desc">{t("settings.ai.semanticDesc")}</p>
-      {status.isError && (
-        <p className="settings-group-desc">
-          {errorText(status.error)}{" "}
-          <button
-            type="button"
-            className="s-btn"
-            onClick={() => status.refetch()}
-          >
-            {t("common.retry")}
-          </button>
-        </p>
-      )}
-      <Row label={t("settings.ai.semanticEngine")}>
-        <Select
-          value={engine}
-          options={[
-            { value: "builtin", label: t("settings.ai.semanticEngineBuiltin") },
-            { value: "ollama", label: t("settings.ai.semanticEngineOllama") },
-            {
-              value: "disabled",
-              label: t("settings.ai.semanticEngineDisabled"),
-            },
-          ]}
-          onChange={(value) =>
-            run(() =>
-              api
-                .setSetting("embedding_engine", value)
-                .then(() =>
-                  qc.invalidateQueries({ queryKey: ["embedding-status"] }),
-                ),
-            )
-          }
-        />
-      </Row>
-      <Row label={t("settings.ai.semanticScope")}>
-        <Select
-          value={scopeValue}
-          options={[
-            { value: "90", label: t("settings.ai.semanticScope90d") },
-            { value: "365", label: t("settings.ai.semanticScope365d") },
-            { value: "0", label: t("settings.ai.semanticScopeAll") },
-          ]}
-          onChange={(value) =>
-            run(() =>
-              api.setSetting("embedding_scope_days", value).then(() =>
-                qc.invalidateQueries({
-                  queryKey: ["setting", "embedding_scope_days"],
-                }),
-              ),
-            )
-          }
-        />
-      </Row>
-
-      {!builtinSupported && (
-        <div className="settings-group-desc">
-          {t("settings.ai.semanticUnsupported")}
-        </div>
-      )}
-      <div className="settings-group-desc" role="status">
-        {data?.lastError
-          ? data.lastError
-          : t("settings.ai.semanticIndexProgress", {
-              indexed: data?.indexedCount ?? 0,
-              total: data?.totalEligible ?? 0,
-              pct,
-            })}
-      </div>
-      {data && data.totalEligible > 0 && (
-        <div className="semantic-progress" aria-hidden="true">
-          <span style={{ width: `${pct}%` }} />
-        </div>
-      )}
-
-      <div className="semantic-actions">
-        {engine === "builtin" && builtinSupported && !data?.modelReady && (
-          <button
-            type="button"
-            className="s-btn"
-            disabled={data?.downloading}
-            onClick={() => run(api.embeddingDownloadModel)}
-          >
-            {data?.downloading
-              ? `${t("settings.ai.semanticDownloading")} ${Math.round(data.downloadPct)}%`
-              : t("settings.ai.semanticDownload")}
-          </button>
-        )}
-        {engine === "builtin" && data?.modelReady && (
-          <>
-            <span className="settings-group-desc">
-              {t("settings.ai.semanticModelReady")}
-            </span>
-            <button
-              type="button"
-              className="s-btn"
-              onClick={() => run(api.embeddingDeleteModel)}
-            >
-              {t("settings.ai.semanticDeleteModel")}
-            </button>
-          </>
-        )}
-        {engine !== "disabled" && (
-          <>
-            <button
-              type="button"
-              className="s-btn"
-              // Without loaded status we cannot know the current pause state,
-              // so toggling would guess (and always "pause").
-              disabled={!data}
-              onClick={() => run(() => api.embeddingSetPaused(!data?.paused))}
-            >
-              {data?.paused
-                ? t("settings.ai.semanticResume")
-                : t("settings.ai.semanticPause")}
-            </button>
-            <button
-              type="button"
-              className="s-btn"
-              disabled={!data}
-              onClick={() => run(api.embeddingRebuildIndex)}
-            >
-              {t("settings.ai.semanticRebuild")}
-            </button>
-          </>
-        )}
-      </div>
-    </div>
   );
 }
 
@@ -1391,275 +1070,5 @@ function Select<T extends string>({
         </option>
       ))}
     </select>
-  );
-}
-
-/** "AI triage & interest profile" settings group. Kept beside the routing
- *  controls because triage consumes the Fast/local slot configured above. */
-function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
-  const { t } = useTranslation();
-  const qc = useQueryClient();
-  const autoQ = useQuery({
-    queryKey: ["setting", "triage_auto_on_refresh"],
-    queryFn: () => api.getSetting("triage_auto_on_refresh"),
-  });
-  const highQ = useQuery({
-    queryKey: ["setting", "triage_high_threshold"],
-    queryFn: () => api.getSetting("triage_high_threshold"),
-  });
-  const lowQ = useQuery({
-    queryKey: ["setting", "triage_low_threshold"],
-    queryFn: () => api.getSetting("triage_low_threshold"),
-  });
-  const signalsQ = useQuery({
-    queryKey: ["triage-interest-signals"],
-    queryFn: api.triageListInterestSignals,
-  });
-
-  const [auto, setAuto] = useState(false);
-  const [high, setHigh] = useState(7.5);
-  const [low, setLow] = useState(4.0);
-  const [seeded, setSeeded] = useState(false);
-  const [newTag, setNewTag] = useState("");
-  const [confirmReset, setConfirmReset] = useState(false);
-
-  const settingsError = autoQ.isError || highQ.isError || lowQ.isError;
-  // Seed only after every query succeeds: `isFetched` is also true on error,
-  // which would lock the defaults in until the component remounts.
-  if (!seeded && autoQ.isSuccess && highQ.isSuccess && lowQ.isSuccess) {
-    setAuto(autoQ.data === "1");
-    // An absent setting is `null`; `Number(null)` is 0, which would override
-    // the defaults with an out-of-range slider value.
-    const num = (v: string | null | undefined) =>
-      v == null || v === "" ? Number.NaN : Number(v);
-    const h = num(highQ.data);
-    const l = num(lowQ.data);
-    if (Number.isFinite(h)) setHigh(h);
-    if (Number.isFinite(l)) setLow(l);
-    setSeeded(true);
-  }
-
-  const persist = async (key: string, value: string) => {
-    try {
-      await api.setSetting(key, value);
-      await qc.invalidateQueries({ queryKey: ["setting", key] });
-      onToast(
-        t("settings.advanced.aiSaved", { label: t("triage.settingsHeading") }),
-      );
-    } catch (e) {
-      reportError(e);
-    }
-  };
-
-  const refreshAfterProfile = () => {
-    void qc.invalidateQueries({ queryKey: ["triage-interest-signals"] });
-    void qc.invalidateQueries({ queryKey: ["triage-counts"] });
-    void qc.invalidateQueries({ queryKey: ["articles"] });
-    void qc.invalidateQueries({ queryKey: ["triage-low"] });
-  };
-
-  // Commit the high threshold on mouse/touch release or a keyboard change;
-  // when the clamp moved the low bound, save that alongside it.
-  const commitHigh = () => {
-    // Always persist the low bound too: onChange may already have lowered the
-    // local value while the stored setting still holds the old, higher one.
-    const safeLow = Math.min(low, Math.max(2, high - 1));
-    if (safeLow !== low) setLow(safeLow);
-    void persist("triage_high_threshold", String(high));
-    void persist("triage_low_threshold", String(safeLow));
-  };
-  const commitLow = () => {
-    void persist("triage_low_threshold", String(low));
-  };
-
-  const addSignal = async (weight: number) => {
-    const tag = newTag.trim();
-    if (!tag) return;
-    try {
-      await api.triageUpsertInterestSignal(tag, weight);
-      // Only clear the field if the user has not typed a new tag meanwhile;
-      // a late response must not discard an unsubmitted draft.
-      setNewTag((cur) => (cur.trim() === tag ? "" : cur));
-      refreshAfterProfile();
-    } catch (e) {
-      reportError(e);
-    }
-  };
-
-  return (
-    <div className="settings-group triage-settings">
-      <h3 className="settings-group-title">{t("triage.settingsHeading")}</h3>
-      {settingsError && (
-        <div className="settings-group-desc">
-          {t("common.loadFailed")}{" "}
-          <button
-            type="button"
-            onClick={() => {
-              if (autoQ.isError) void autoQ.refetch();
-              if (highQ.isError) void highQ.refetch();
-              if (lowQ.isError) void lowQ.refetch();
-            }}
-          >
-            {t("common.retry")}
-          </button>
-        </div>
-      )}
-      <Row
-        label={t("triage.autoOnRefresh")}
-        desc={t("triage.autoOnRefreshDesc")}
-      >
-        <Toggle
-          checked={auto}
-          disabled={!seeded}
-          onChange={(v) => {
-            setAuto(v);
-            void persist("triage_auto_on_refresh", v ? "1" : "0");
-          }}
-        />
-      </Row>
-      <Row
-        label={t("triage.highThreshold")}
-        desc={t("triage.highThresholdDesc")}
-      >
-        <input
-          type="range"
-          min={6}
-          max={9}
-          step={0.5}
-          value={high}
-          disabled={!seeded}
-          onChange={(e) => {
-            const next = Math.min(9, Math.max(6, Number(e.target.value)));
-            setHigh(next);
-            if (next - 1 < low) setLow(Math.max(2, next - 1));
-          }}
-          onMouseUp={commitHigh}
-          onTouchEnd={commitHigh}
-          onKeyUp={(e) => {
-            if (
-              e.key.startsWith("Arrow") ||
-              e.key === "Home" ||
-              e.key === "End"
-            ) {
-              commitHigh();
-            }
-          }}
-        />
-      </Row>
-      <Row label={t("triage.lowThreshold")} desc={t("triage.lowThresholdDesc")}>
-        <input
-          type="range"
-          min={2}
-          max={5.5}
-          step={0.5}
-          value={low}
-          disabled={!seeded}
-          onChange={(e) => {
-            const next = Math.min(
-              high - 1,
-              Math.max(2, Number(e.target.value)),
-            );
-            setLow(next);
-          }}
-          onMouseUp={commitLow}
-          onTouchEnd={commitLow}
-          onKeyUp={(e) => {
-            if (
-              e.key.startsWith("Arrow") ||
-              e.key === "Home" ||
-              e.key === "End"
-            ) {
-              commitLow();
-            }
-          }}
-        />
-      </Row>
-
-      <h4 className="settings-subtitle">
-        {t("triage.interestProfileHeading")}
-      </h4>
-      <div className="triage-signal-list">
-        {(signalsQ.data ?? []).map((s) => (
-          <span
-            key={s.tagNorm}
-            className={`triage-signal-chip ${s.weight < 0 ? "negative" : "positive"}`}
-          >
-            #{s.tagDisplay} {s.weight >= 0 ? "+" : ""}
-            {s.weight.toFixed(1)}
-            <button
-              type="button"
-              aria-label={t("triage.removeSignal")}
-              onClick={() => {
-                void api
-                  .triageDeleteInterestSignal(s.tagNorm)
-                  .then(refreshAfterProfile)
-                  .catch(reportError);
-              }}
-            >
-              ×
-            </button>
-          </span>
-        ))}
-        {(signalsQ.data ?? []).length === 0 && (
-          <span className="settings-group-desc">
-            {t("triage.profileEmpty")}
-          </span>
-        )}
-      </div>
-      <div className="triage-signal-add">
-        <input
-          className="s-text-input"
-          type="text"
-          value={newTag}
-          placeholder={t("triage.addSignalPlaceholder")}
-          onChange={(e) => setNewTag(e.target.value)}
-          onKeyDown={(e) => {
-            // Enter that confirms an IME candidate must not submit the tag.
-            if (e.key === "Enter" && !isComposingKey(e.nativeEvent)) {
-              void addSignal(1.5);
-            }
-          }}
-          autoCorrect="off"
-          autoCapitalize="off"
-          spellCheck={false}
-        />
-        <button
-          type="button"
-          className="s-btn"
-          onClick={() => void addSignal(1.5)}
-        >
-          {t("triage.addSignal")}
-        </button>
-        <button
-          type="button"
-          className="s-btn"
-          onClick={() => void addSignal(-2.0)}
-        >
-          {t("triage.blockSignal")}
-        </button>
-        <button
-          type="button"
-          className="s-btn ghost"
-          onClick={() => setConfirmReset(true)}
-        >
-          {t("triage.resetProfile")}
-        </button>
-      </div>
-      {confirmReset && (
-        <ConfirmDialog
-          title={t("triage.resetProfile")}
-          message={t("triage.resetConfirm")}
-          confirmLabel={t("triage.resetProfile")}
-          onClose={() => setConfirmReset(false)}
-          onConfirm={() => {
-            setConfirmReset(false);
-            void api
-              .triageClearInterestSignals()
-              .then(refreshAfterProfile)
-              .catch(reportError);
-          }}
-        />
-      )}
-    </div>
   );
 }

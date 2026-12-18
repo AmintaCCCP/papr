@@ -222,4 +222,35 @@ describe("TopicEditorDialog", () => {
     );
     expect(container.textContent).toContain("Up to 20 seed tags");
   });
+
+  it("closes itself and opens Semantic Search settings when clicking Turn on", async () => {
+    vi.useFakeTimers();
+    h.preview.mockResolvedValue({
+      ...noMatches,
+      hasVectorEngine: false,
+    });
+    const onClose = vi.fn();
+    const received: unknown[] = [];
+    const onOpen = (e: Event) => received.push((e as CustomEvent).detail);
+    window.addEventListener("papr:open-settings", onOpen);
+    try {
+      const { container } = render(
+        <TopicEditorDialog onSaved={() => {}} onClose={onClose} />,
+      );
+      const nameInput = container.querySelector<HTMLInputElement>(
+        ".topic-dialog-body input",
+      )!;
+      fireEvent.change(nameInput, { target: { value: "AI Agents" } });
+      await act(() => vi.advanceTimersByTimeAsync(450));
+
+      const cta = container.querySelector<HTMLButtonElement>(".link-btn")!;
+      expect(cta).not.toBeNull();
+      fireEvent.click(cta);
+
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(received).toEqual(["semantic"]);
+    } finally {
+      window.removeEventListener("papr:open-settings", onOpen);
+    }
+  });
 });

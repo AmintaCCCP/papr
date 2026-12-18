@@ -34,6 +34,7 @@ import { relTime } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
 import { isMac, modCombo } from "../lib/platform";
 import { resolveRowTranslation } from "../lib/rowTranslation";
+import { dispatchOpenSettings } from "../lib/settingsNav";
 import { clampToViewport } from "../lib/viewport";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
 import { useUi } from "../store";
@@ -299,10 +300,7 @@ function ArticleList({ onToast }: Props) {
             duration: 8000,
             action: {
               label: t("triage.openAiSettings"),
-              run: () =>
-                window.dispatchEvent(
-                  new CustomEvent("papr:open-settings", { detail: "ai" }),
-                ),
+              run: () => dispatchOpenSettings("ai"),
             },
           });
         } else {

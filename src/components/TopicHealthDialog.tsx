@@ -5,6 +5,7 @@ import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isComposingKey } from "../lib/ime";
+import { dispatchOpenSettings } from "../lib/settingsNav";
 import { useUi } from "../store";
 import { reportError } from "../toast";
 import type { TopicHealthReport } from "../types";
@@ -358,11 +359,7 @@ export default function TopicHealthDialog({
                         // Settings may only open once this dialog has closed: two
                         // stacked focus traps and Escape listeners fight.
                         onClose();
-                        window.dispatchEvent(
-                          new CustomEvent("papr:open-settings", {
-                            detail: "search",
-                          }),
-                        );
+                        dispatchOpenSettings("semantic");
                       }}
                     >
                       {t("topics.enableVectorCta")}

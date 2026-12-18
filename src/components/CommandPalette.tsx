@@ -8,6 +8,7 @@ import { feedHost, relTime } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { modCombo } from "../lib/platform";
+import { dispatchOpenSettings } from "../lib/settingsNav";
 import { useUi } from "../store";
 import type { ArticleSummary, Feed, SearchMode } from "../types";
 import FeedAvatar from "./FeedAvatar";
@@ -254,9 +255,7 @@ export default function CommandPalette({
 
   const openSemanticSettings = () => {
     onClose();
-    window.dispatchEvent(
-      new CustomEvent("papr:open-settings", { detail: "ai" }),
-    );
+    dispatchOpenSettings("semantic");
   };
 
   const items: Item[] = useMemo(() => {

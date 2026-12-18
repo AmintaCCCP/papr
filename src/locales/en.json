@@ -342,12 +342,21 @@
   "settings": {
     "title": "Settings",
     "closeTitle": "Close (Esc)",
+    "filterPlaceholder": "Filter settings…",
+    "filterEmpty": "No matching settings",
+    "group": {
+      "reading": "Reading",
+      "content": "Content & Triage",
+      "ai": "AI & Search",
+      "system": "System"
+    },
     "nav": {
       "general": "General",
       "appearance": "Appearance",
       "reading": "Reading",
       "subscriptions": "Subscriptions",
       "filters": "Filters",
+      "triage": "Triage & Dedup",
       "sync": "Sync",
       "integrations": "Integrations",
       "shortcuts": "Shortcuts",
@@ -355,22 +364,25 @@
       "advanced": "Advanced",
       "about": "About",
       "parsers": "Parsers",
-      "ai": "AI & Models"
+      "ai": "AI Models & Budget",
+      "semantic": "Semantic Search"
     },
     "sub": {
       "general": "Feed refresh, default behavior, startup",
       "appearance": "Theme, accent color, density",
-      "reading": "Body font, font size, layout",
+      "reading": "Body font, layout, translation",
       "subscriptions": "{{count}} feeds",
       "filters": "Keyword rules for incoming articles",
+      "triage": "Triage thresholds, interest profile, smart deduplication",
       "sync": "Cloud sync and third-party services",
       "integrations": "Save articles to connected services",
       "shortcuts": "Keyboard shortcuts",
       "notifications": "New article alerts and badges",
-      "advanced": "Cache, network, experimental features",
+      "advanced": "Cache, network, storage",
       "about": "Version info and credits",
       "parsers": "Built-in parsers and credentials",
-      "ai": "Cloud or local models, task routing, monthly budget"
+      "ai": "Cloud or local models, task routing, monthly budget",
+      "semantic": "Offline vector search and related articles"
     },
     "general": {
       "refresh": "Refresh",
@@ -449,7 +461,11 @@
       "readingTimeDesc": "Show estimated reading time in the article info bar",
       "openModeTitle": "Open mode",
       "defaultOpenMode": "Open articles as",
-      "defaultOpenModeDesc": "How articles open by default — individual feeds can override this in Subscriptions"
+      "defaultOpenModeDesc": "How articles open by default — individual feeds can override this in Subscriptions",
+      "translation": "Translation"
+    },
+    "triage": {
+      "dedupTitle": "Smart deduplication"
     },
     "subscriptions": {
       "searchPlaceholder": "Search feeds…",
@@ -904,7 +920,7 @@
       "aiPromptDesc": "The instruction the AI follows when summarizing. Leave empty to use the default shown as the placeholder; changes apply to newly generated summaries",
       "aiPromptReset": "Reset to default",
       "translateEngine": "Translation engine",
-      "translateEngineDesc": "Default engine for translating articles. LLM uses the AI provider above; Google, DeepL and Bing are standalone services. You can switch it per article from the reader",
+      "translateEngineDesc": "Default engine for translating articles. LLM uses your provider in AI Models & Budget; Google, DeepL and Bing are standalone services. You can switch it per article from the reader",
       "translateEngineLabel": "Translation engine",
       "translateEngineLlm": "LLM (AI provider above)",
       "translateLang": "Translation language",
@@ -974,7 +990,9 @@
       "semanticDownload": "Download offline model (~118MB)",
       "semanticDownloading": "Downloading",
       "semanticDeleteModel": "Delete model",
+      "semanticModelStatus": "Model status",
       "semanticModelReady": "Model ready",
+      "semanticProgressLabel": "Index progress",
       "semanticIndexProgress": "Indexed {{indexed}} / {{total}} · {{pct}}%",
       "semanticPause": "Pause indexing",
       "semanticResume": "Resume indexing",

@@ -158,4 +158,31 @@ describe("TopicHealthDialog", () => {
       expect(h.toggle).toHaveBeenCalledWith(7, "spam", "unmute"),
     );
   });
+
+  it("closes itself and opens Semantic Search settings when clicking Turn on", async () => {
+    h.health.mockResolvedValue(report({ hasVectorEngine: false }));
+    const onClose = vi.fn();
+    const received: unknown[] = [];
+    const onOpen = (e: Event) => received.push((e as CustomEvent).detail);
+    window.addEventListener("papr:open-settings", onOpen);
+    try {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const { container, findByText } = render(
+        <QueryClientProvider client={qc}>
+          <TopicHealthDialog topicId={7} topicName="Agents" onClose={onClose} />
+        </QueryClientProvider>,
+      );
+      await findByText("#AI");
+      const cta = container.querySelector<HTMLButtonElement>(".link-btn")!;
+      expect(cta).not.toBeNull();
+      fireEvent.click(cta);
+
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(received).toEqual(["semantic"]);
+    } finally {
+      window.removeEventListener("papr:open-settings", onOpen);
+    }
+  });
 });
