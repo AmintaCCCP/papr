@@ -211,6 +211,7 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
         type="button"
         className="lightbox-btn lightbox-close"
         aria-label={t("reader.lightboxClose")}
+        title={t("reader.lightboxClose")}
         onClick={onClose}
       >
         <Icon name="x" size={20} />
@@ -221,6 +222,7 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
           type="button"
           className="lightbox-btn lightbox-prev"
           aria-label={t("reader.lightboxPrev")}
+          title={t("reader.lightboxPrev")}
           onClick={(e) => {
             stop(e);
             prev();
@@ -255,6 +257,7 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
           type="button"
           className="lightbox-btn lightbox-next"
           aria-label={t("reader.lightboxNext")}
+          title={t("reader.lightboxNext")}
           onClick={(e) => {
             stop(e);
             next();

@@ -18,7 +18,11 @@
     "relMinutes": "{{count}}m",
     "relHours": "{{count}}h",
     "relDays": "{{count}}d",
-    "loadFailed": "Couldn't load — try again."
+    "loadFailed": "Couldn't load — try again.",
+    "resetFilters": "Reset filters",
+    "clearFilters": "Clear filters",
+    "loadingMore": "Loading more…",
+    "loadMoreError": "Couldn’t load more items."
   },
   "crash": {
     "title": "Something went wrong",
@@ -31,7 +35,8 @@
   "tagPicker": {
     "title": "Tag this article",
     "empty": "No tags yet — create one below.",
-    "createPlaceholder": "New tag…"
+    "createPlaceholder": "New tag…",
+    "createButton": "Create tag"
   },
   "player": {
     "play": "Play",
@@ -188,7 +193,11 @@
     "emptyState": "No articles here — enjoy the calm",
     "loadError": "Couldn't load articles",
     "pendingRefreshBanner": "New articles available",
-    "pendingRefreshAction": "Refresh"
+    "pendingRefreshAction": "Refresh",
+    "filteredEmptyDesc": "Active filters are hiding matching articles.",
+    "markAllConfirmTitle": "Mark all as read",
+    "markAllConfirmMessage": "Mark every unread article in this view as read?",
+    "markAllConfirmBtn": "Mark all read"
   },
   "commandPalette": {
     "actionMarkAllRead": "Mark all in current list as read",
@@ -260,7 +269,8 @@
       "read_article": "Read article",
       "list_subscriptions": "Subscriptions",
       "search_highlights": "Search highlights"
-    }
+    },
+    "sessionDeletedToast": "Chat session deleted"
   },
   "briefing": {
     "title": "AI Briefing",
@@ -276,7 +286,12 @@
     "articleCount": "{{count}} articles",
     "emptyTitle": "Your personal AI news briefing",
     "emptyDesc": "Synthesize recent stories across your feeds into themed takeaways with clickable citations.",
-    "askFollowUp": "Ask follow-up"
+    "askFollowUp": "Ask follow-up",
+    "loadError": "Couldn’t load briefings",
+    "loadErrorDesc": "Check your connection or local cache and try again.",
+    "historyLoadError": "Couldn’t load history",
+    "generateNew": "Generate new briefing",
+    "deletedToast": "Briefing deleted"
   },
   "reader": {
     "fullTextExtracted": "Full text extracted",
@@ -499,7 +514,9 @@
       "foloTokenDesc": "Paste an access token from a logged-in Folo session so list imports see every feed (anonymous access only embeds the first few). Stored in plaintext in the local database, like the parser credentials.",
       "foloTokenPlaceholder": "Paste a token (empty = anonymous access)",
       "foloTokenSaved": "Folo token saved",
-      "foloTokenCleared": "Folo token cleared"
+      "foloTokenCleared": "Folo token cleared",
+      "importingOpml": "Importing…",
+      "exportingOpml": "Exporting…"
     },
     "filters": {
       "title": "Filter rules",
@@ -817,7 +834,9 @@
       "browserInstalling": "Installing…",
       "browserInstallingHint": "Installing Patchright and Chromium — this can take 15–60 seconds…",
       "browserRemove": "Remove Chromium",
-      "browserRemoving": "Removing…"
+      "browserRemoving": "Removing…",
+      "loadError": "Couldn’t load the catalog — try again.",
+      "installedLoadError": "Couldn’t load installed routes — try again."
     },
     "shortcuts": {
       "navigation": "Navigation",
@@ -825,6 +844,7 @@
       "prevArticle": "Previous article",
       "openInBrowser": "Open in browser",
       "toggleRead": "Mark as read / unread",
+      "citationBack": "Return to previous article",
       "exitFocus": "Exit focus / close drawer",
       "actions": "Actions",
       "star": "Star",
@@ -835,11 +855,21 @@
       "focusReading": "Focus reading",
       "hideRead": "Hide read",
       "toggleTheme": "Toggle dark / light",
+      "triage": "Triage",
+      "triageFilter": "Switch triage filter (All / Pick / Untriaged / Low)",
+      "triageRescue": "Rescue low-priority article",
+      "triageDrawer": "Toggle low-priority review drawer",
+      "topics": "Topics",
+      "topicViewMode": "Switch topic list / timeline view",
+      "topicPinMilestone": "Pin article as topic milestone",
       "global": "Global",
       "commandPalette": "Command palette",
+      "aiChat": "Toggle AI chat",
       "refreshAll": "Refresh all feeds",
       "addFeed": "Add feed",
-      "openSettings": "Settings"
+      "openSettings": "Settings",
+      "overlayTitle": "Keyboard shortcuts",
+      "overlayHint": "Press ? or Esc to close"
     },
     "notifications": {
       "system": "System notifications",
@@ -989,8 +1019,8 @@
       "budgetClearConfirm": "Delete every recorded AI usage entry? This cannot be undone.",
       "semanticTitle": "Local semantic index",
       "semanticDesc": "Runs entirely offline. The multilingual model is downloaded on first use (~118MB); no API key, no article leaves this Mac.",
-      "semanticUnsupported": "The built-in model is unavailable in this build (Intel macOS). Ollama embeddings, Chinese keyword search and related articles still work.",
-      "semanticEngine": "Embedding engine",
+      "semanticUnsupported": "The built-in model is unavailable in this build (Intel macOS). Local Ollama search, Chinese keyword search, and related articles still work.",
+      "semanticEngine": "Local search engine",
       "semanticEngineBuiltin": "Built-in offline model (E5 Small)",
       "semanticEngineOllama": "Ollama local model",
       "semanticEngineDisabled": "Disabled",
@@ -1270,9 +1300,9 @@
     "editorIntro": "A topic is a set of filters: matching articles are collected into it automatically — no manual picking.",
     "nameHint": "Display and ordering only; it does not affect matching. E.g. Apple Intelligence",
     "colorHint": "Changes the colour only, not matching.",
-    "seedTagsHint": "Use concrete product, technology or event names. Broad words like ai, news or app pull in the whole library — measured here, ai alone once admitted 1,668 articles.",
+    "seedTagsHint": "Use specific product, technology, or event names. Broad words like ai, news, or app will pull in most of your library.",
     "muteHint": "Muted tags win over everything: a hit is excluded. Mute a tag from the health check.",
-    "descriptionHint": "Not used for word matching; it only feeds the vector fallback when no usable seeds exist. One line of scope is enough.",
+    "descriptionHint": "A short one-line summary of what belongs here. Used to match related articles when no seed tags apply.",
     "sensitivityHint": "Higher is stricter. Balanced is the default.",
     "pinnedHint": "Affects ordering and the briefing only, not matching.",
     "namePlaceholder": "e.g. AI agents",
@@ -1303,7 +1333,7 @@
     "sortScore": "Best match",
     "sortNewest": "Newest",
     "matchTag": "Tag match {{pct}}%",
-    "matchVector": "Semantic {{pct}}%",
+    "matchVector": "Related {{pct}}%",
     "matchWeak": "Weak {{pct}}%",
     "matchMilestone": "Milestone",
     "badgeInBriefing": "In briefing",
@@ -1321,9 +1351,9 @@
     "saveCreate": "Create",
     "saveUpdate": "Save",
     "previewHint": "Live preview of what this topic matches",
-    "previewCount": "{{count}} recent matches · {{tag}} by tag · {{vector}} by vector",
+    "previewCount": "{{count}} recent matches · {{tag}} by tag · {{vector}} by meaning",
     "previewEmpty": "No recent articles match yet",
-    "noVectorFallbackHint": "Tag and keyword matching only — enable local vectors for cross-language semantic recall.",
+    "noVectorFallbackHint": "Matching by tags and keywords only — turn on offline search to also match related articles across languages.",
     "enableVectorCta": "Turn on",
     "viewList": "List",
     "viewTimeline": "Timeline",
@@ -1340,7 +1370,7 @@
     "emptyRunTriage": "Run AI triage to extract tags",
     "healthTitle": "Topic health",
     "healthBtn": "Health check",
-    "healthSubtitle": "The tags that contribute most to this topic in the last 30 days. Muting a tag rematches locally, with zero LLM calls.",
+    "healthSubtitle": "Tags that matched this topic most often in the last 30 days. Muting a tag updates matches right away on your device without using AI credits.",
     "roleSeed": "seed",
     "roleOrganic": "organic",
     "roleNoise": "noise?",
@@ -1362,6 +1392,7 @@
     "milestoneNotePlaceholder": "Optional note (100 chars)",
     "milestoneHintBanner": "Tip: press 📌 in the reader to pin key articles as milestones on this timeline.",
     "milestoneSaved": "Milestone pinned",
-    "milestoneRemoved": "Milestone removed"
+    "milestoneRemoved": "Milestone removed",
+    "detailFilteredEmptyHint": "Active filters match zero articles in this topic."
   }
 }

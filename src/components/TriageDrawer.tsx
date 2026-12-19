@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { isComposingKey } from "../lib/ime";
-import { useToasts, withUndo } from "../toast";
+import { reportError, useToasts, withUndo } from "../toast";
 import type { ArticleQuery, ArticleSummary, TriageCounts } from "../types";
 
 interface Props {
@@ -120,11 +120,7 @@ export default function TriageDrawer({
           .catch((e) => {
             // The optimistic removal is already on screen; restore server
             // truth instead of leaving the drawer empty on a failed commit.
-            useToasts.getState().push({
-              text: String(e),
-              tone: "error",
-              duration: 7000,
-            });
+            reportError(e);
             void qc.invalidateQueries({ queryKey: ["triage-low"] });
             void qc.invalidateQueries({ queryKey: ["triage-counts"] });
             void qc.invalidateQueries({ queryKey: ["articles"] });
@@ -155,11 +151,7 @@ export default function TriageDrawer({
       );
       runDismiss(list.map((r) => r.id));
     } catch (e) {
-      useToasts.getState().push({
-        text: String(e),
-        tone: "error",
-        duration: 7000,
-      });
+      reportError(e);
     } finally {
       setDismissing(false);
     }
@@ -201,11 +193,7 @@ export default function TriageDrawer({
           : undefined,
       });
     } catch (e) {
-      useToasts.getState().push({
-        text: String(e),
-        tone: "error",
-        duration: 7000,
-      });
+      reportError(e);
     } finally {
       rescuingRef.current.delete(article.id);
       setRescuingIds(new Set(rescuingRef.current));

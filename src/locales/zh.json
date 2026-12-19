@@ -18,7 +18,11 @@
     "relMinutes": "{{count}} 分钟",
     "relHours": "{{count}} 小时",
     "relDays": "{{count}} 天",
-    "loadFailed": "加载失败，请重试。"
+    "loadFailed": "加载失败，请重试。",
+    "resetFilters": "重置筛选",
+    "clearFilters": "清除筛选",
+    "loadingMore": "正在加载更多…",
+    "loadMoreError": "无法加载更多内容。"
   },
   "crash": {
     "title": "出了点问题",
@@ -31,7 +35,8 @@
   "tagPicker": {
     "title": "为这篇文章打标签",
     "empty": "还没有标签——在下方新建一个。",
-    "createPlaceholder": "新标签…"
+    "createPlaceholder": "新标签…",
+    "createButton": "创建标签"
   },
   "player": {
     "play": "播放",
@@ -188,7 +193,11 @@
     "emptyState": "这里没有文章了 — 享受一下空白",
     "loadError": "文章加载失败",
     "pendingRefreshBanner": "有新文章到达",
-    "pendingRefreshAction": "刷新列表"
+    "pendingRefreshAction": "刷新列表",
+    "filteredEmptyDesc": "当前筛选条件隐藏了匹配的文章。",
+    "markAllConfirmTitle": "全部标为已读",
+    "markAllConfirmMessage": "将当前视图中的所有未读文章标记为已读？",
+    "markAllConfirmBtn": "全部已读"
   },
   "commandPalette": {
     "actionMarkAllRead": "将当前列表全部标为已读",
@@ -260,7 +269,8 @@
       "read_article": "阅读全文",
       "list_subscriptions": "查看订阅列表",
       "search_highlights": "检索高亮笔记"
-    }
+    },
+    "sessionDeletedToast": "已删除对话记录"
   },
   "briefing": {
     "title": "AI 简报",
@@ -276,7 +286,12 @@
     "articleCount": "{{count}} 篇文章",
     "emptyTitle": "你的专属 AI 资讯简报",
     "emptyDesc": "按时间与分组提炼订阅源动态，附带可点击直达原文的引用链接。",
-    "askFollowUp": "追问这份简报"
+    "askFollowUp": "追问这份简报",
+    "loadError": "无法加载简报",
+    "loadErrorDesc": "请检查网络连接或本地缓存后重试。",
+    "historyLoadError": "无法加载历史记录",
+    "generateNew": "生成新简报",
+    "deletedToast": "已删除简报"
   },
   "reader": {
     "fullTextExtracted": "已提取全文",
@@ -499,7 +514,9 @@
       "foloTokenDesc": "粘贴 Folo 网页版登录态的 access token，导入 Folo 列表时即可获取全部订阅（匿名只能取前几个）。token 与解析器凭据一样，明文存储在本机数据库中。",
       "foloTokenPlaceholder": "粘贴 token（留空则匿名访问）",
       "foloTokenSaved": "Folo token 已保存",
-      "foloTokenCleared": "Folo token 已清除"
+      "foloTokenCleared": "Folo token 已清除",
+      "importingOpml": "正在导入…",
+      "exportingOpml": "正在导出…"
     },
     "filters": {
       "title": "过滤规则",
@@ -817,7 +834,9 @@
       "browserInstalling": "安装中…",
       "browserInstallingHint": "正在安装 Patchright 与 Chromium 浏览器，可能需要 15–60 秒…",
       "browserRemove": "移除 Chromium",
-      "browserRemoving": "移除中…"
+      "browserRemoving": "移除中…",
+      "loadError": "无法加载路由目录 — 请重试。",
+      "installedLoadError": "无法加载已安装路由 — 请重试。"
     },
     "shortcuts": {
       "navigation": "导航",
@@ -825,6 +844,7 @@
       "prevArticle": "上一篇",
       "openInBrowser": "在浏览器中打开",
       "toggleRead": "标为已读 / 未读",
+      "citationBack": "返回上一篇引用文章",
       "exitFocus": "退出焦点 / 关闭抽屉",
       "actions": "操作",
       "star": "星标",
@@ -835,11 +855,21 @@
       "focusReading": "焦点阅读",
       "hideRead": "隐藏已读",
       "toggleTheme": "切换深 / 浅色",
+      "triage": "分诊",
+      "triageFilter": "切换分诊筛选（全部 / 精选 / 未分诊 / 低相关）",
+      "triageRescue": "捞回低相关文章",
+      "triageDrawer": "展开 / 收起低相关抽屉",
+      "topics": "话题",
+      "topicViewMode": "切换话题列表 / 时间线视图",
+      "topicPinMilestone": "钉选文章为话题里程碑",
       "global": "全局",
       "commandPalette": "命令面板",
+      "aiChat": "打开 / 关闭 AI 对话",
       "refreshAll": "刷新所有订阅源",
       "addFeed": "添加订阅源",
-      "openSettings": "设置"
+      "openSettings": "设置",
+      "overlayTitle": "键盘快捷键",
+      "overlayHint": "按 ? 或 Esc 关闭"
     },
     "notifications": {
       "system": "系统通知",
@@ -989,8 +1019,8 @@
       "budgetClearConfirm": "删除全部 AI 用量记录？此操作无法撤销。",
       "semanticTitle": "本地语义索引",
       "semanticDesc": "完全离线运行，首次使用时下载多语种模型（约 118MB）；无需 API Key，文章不会离开本机。",
-      "semanticUnsupported": "此构建（Intel macOS）不支持内置模型。Ollama 向量、中文关键词检索与相关文章仍可正常使用。",
-      "semanticEngine": "向量引擎",
+      "semanticUnsupported": "此构建（Intel macOS）不支持内置模型。Ollama 本地搜索、中文关键词检索与相关文章仍可正常使用。",
+      "semanticEngine": "本地搜索模式",
       "semanticEngineBuiltin": "内置离线模型（E5 Small）",
       "semanticEngineOllama": "Ollama 本地模型",
       "semanticEngineDisabled": "关闭",
@@ -1270,9 +1300,9 @@
     "editorIntro": "话题是一组筛选条件：命中的文章会自动归到一起来，不需要手动挑选。",
     "nameHint": "只用于显示和排序，不参与匹配。例：Apple Intelligence",
     "colorHint": "只影响显示颜色，不改变匹配。",
-    "seedTagsHint": "写具体的产品、技术或事件名。ai、news、app 这类宽泛词会把整库拉进来——实测 ai 单独曾带进 1668 篇。",
+    "seedTagsHint": "建议使用具体的产品、技术或事件名。像 ai、news、app 这类宽泛词会把大量无关文章拉进来。",
     "muteHint": "屏蔽标签优先级最高：命中即排除。在「体检」里点标签旁的屏蔽即可。",
-    "descriptionHint": "不参与词面匹配；只在没有可用种子时作为向量回退的文本。写一句话范围即可。",
+    "descriptionHint": "用一句话说明这个话题的范围；没有可用种子标签时，会参考它来匹配相关文章。",
     "sensitivityHint": "越高越严格，默认「均衡」。",
     "pinnedHint": "只影响排序和简报，不改变匹配。",
     "namePlaceholder": "例如：AI Agent",
@@ -1303,7 +1333,7 @@
     "sortScore": "强匹配优先",
     "sortNewest": "最新优先",
     "matchTag": "标签直中 {{pct}}%",
-    "matchVector": "语义召回 {{pct}}%",
+    "matchVector": "相关匹配 {{pct}}%",
     "matchWeak": "弱证据 {{pct}}%",
     "matchMilestone": "线索",
     "badgeInBriefing": "已进日报",
@@ -1321,9 +1351,9 @@
     "saveCreate": "创建",
     "saveUpdate": "保存",
     "previewHint": "实时预览：这个话题会命中哪些文章",
-    "previewCount": "近 30 天命中 {{count}} 篇 · 标签 {{tag}} · 向量 {{vector}}",
+    "previewCount": "近 30 天命中 {{count}} 篇 · 标签 {{tag}} · 相关内容 {{vector}}",
     "previewEmpty": "暂未命中近期文章",
-    "noVectorFallbackHint": "当前仅启用标签与关键词匹配；开启本地向量后可解锁跨语言语义召回。",
+    "noVectorFallbackHint": "当前仅按标签和关键词匹配；开启离线搜索后，还可跨语言匹配相关文章。",
     "enableVectorCta": "去开启",
     "viewList": "列表",
     "viewTimeline": "脉络时间线",
@@ -1340,7 +1370,7 @@
     "emptyRunTriage": "运行 AI 分诊以提取标签",
     "healthTitle": "话题体检",
     "healthBtn": "话题体检",
-    "healthSubtitle": "近 30 天对该话题贡献最多的标签。屏蔽标签会立即本地重算，零 LLM 调用。",
+    "healthSubtitle": "近 30 天内对该话题贡献最多的标签。屏蔽标签会立即在本地重新匹配，不消耗 AI 额度。",
     "roleSeed": "种子",
     "roleOrganic": "有机",
     "roleNoise": "疑似噪声",
@@ -1362,6 +1392,7 @@
     "milestoneNotePlaceholder": "可选备忘（100 字以内）",
     "milestoneHintBanner": "提示：在阅读器中点击 📌「钉选为关键线索」，可把重要节点高亮在时间轴上。",
     "milestoneSaved": "已钉选为关键线索",
-    "milestoneRemoved": "已取消钉选"
+    "milestoneRemoved": "已取消钉选",
+    "detailFilteredEmptyHint": "当前筛选条件下没有匹配的文章。"
   }
 }

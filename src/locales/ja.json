@@ -18,7 +18,11 @@
     "relMinutes": "{{count}}分",
     "relHours": "{{count}}時間",
     "relDays": "{{count}}日",
-    "loadFailed": "読み込めませんでした。再試行してください。"
+    "loadFailed": "読み込めませんでした。再試行してください。",
+    "resetFilters": "フィルターをリセット",
+    "clearFilters": "フィルターをクリア",
+    "loadingMore": "さらに読み込み中…",
+    "loadMoreError": "続きを読み込めませんでした。"
   },
   "crash": {
     "title": "問題が発生しました",
@@ -31,7 +35,8 @@
   "tagPicker": {
     "title": "この記事にタグを付ける",
     "empty": "タグがありません — 下で作成してください。",
-    "createPlaceholder": "新しいタグ…"
+    "createPlaceholder": "新しいタグ…",
+    "createButton": "タグを作成"
   },
   "player": {
     "play": "再生",
@@ -188,7 +193,11 @@
     "emptyState": "記事はありません — ひと息どうぞ",
     "loadError": "記事を読み込めませんでした",
     "pendingRefreshBanner": "新しい記事があります",
-    "pendingRefreshAction": "更新"
+    "pendingRefreshAction": "更新",
+    "filteredEmptyDesc": "現在のフィルターにより該当する記事が非表示になっています。",
+    "markAllConfirmTitle": "すべて既読にする",
+    "markAllConfirmMessage": "このビューの未読記事をすべて既読にしますか？",
+    "markAllConfirmBtn": "すべて既読"
   },
   "commandPalette": {
     "actionMarkAllRead": "現在のリストをすべて既読にする",
@@ -260,7 +269,8 @@
       "read_article": "記事を読む",
       "list_subscriptions": "購読一覧",
       "search_highlights": "ハイライト検索"
-    }
+    },
+    "sessionDeletedToast": "チャット履歴を削除しました"
   },
   "briefing": {
     "title": "AIブリーフィング",
@@ -276,7 +286,12 @@
     "articleCount": "{{count}}件の記事",
     "emptyTitle": "あなた専用のAIニュースブリーフィング",
     "emptyDesc": "購読フィードの最新動向をテーマ別にまとめ、クリック可能な引用リンク付きで届けます。",
-    "askFollowUp": "このブリーフィングについて質問"
+    "askFollowUp": "このブリーフィングについて質問",
+    "loadError": "ブリーフィングを読み込めませんでした",
+    "loadErrorDesc": "接続またはローカルキャッシュを確認して再試行してください。",
+    "historyLoadError": "履歴を読み込めませんでした",
+    "generateNew": "新しいブリーフィングを作成",
+    "deletedToast": "ブリーフィングを削除しました"
   },
   "reader": {
     "fullTextExtracted": "全文を抽出しました",
@@ -499,7 +514,9 @@
       "foloTokenDesc": "ログイン済み Folo セッションのアクセストークンを貼り付けると、リストのインポート時にすべてのフィードを取得できます（匿名では最初の数件のみ）。トークンはパーサー資格情報と同様、ローカルデータベースに平文で保存されます。",
       "foloTokenPlaceholder": "トークンを貼り付け（空欄 = 匿名アクセス）",
       "foloTokenSaved": "Folo トークンを保存しました",
-      "foloTokenCleared": "Folo トークンを消去しました"
+      "foloTokenCleared": "Folo トークンを消去しました",
+      "importingOpml": "インポート中…",
+      "exportingOpml": "エクスポート中…"
     },
     "filters": {
       "title": "フィルタールール",
@@ -817,7 +834,9 @@
       "browserInstalling": "インストール中…",
       "browserInstallingHint": "Patchright と Chromium をインストール中（15〜60 秒ほどかかる場合があります）…",
       "browserRemove": "Chromium を削除",
-      "browserRemoving": "削除中…"
+      "browserRemoving": "削除中…",
+      "loadError": "カタログを読み込めませんでした — 再試行してください。",
+      "installedLoadError": "インストール済みルートを読み込めませんでした — 再試行してください。"
     },
     "shortcuts": {
       "navigation": "ナビゲーション",
@@ -825,6 +844,7 @@
       "prevArticle": "前の記事",
       "openInBrowser": "ブラウザで開く",
       "toggleRead": "既読 / 未読を切り替え",
+      "citationBack": "前の引用記事に戻る",
       "exitFocus": "フォーカス解除 / ドロワーを閉じる",
       "actions": "操作",
       "star": "スター",
@@ -835,11 +855,21 @@
       "focusReading": "集中して読む",
       "hideRead": "既読を非表示",
       "toggleTheme": "ダーク / ライトを切り替え",
+      "triage": "トリアージ",
+      "triageFilter": "トリアージ絞り込みを切替（すべて / 注目 / 未分類 / 低関連）",
+      "triageRescue": "低関連の記事を救出",
+      "triageDrawer": "低関連ドロワーを開閉",
+      "topics": "トピック",
+      "topicViewMode": "トピックのリスト / タイムライン表示を切替",
+      "topicPinMilestone": "記事をトピックのマイルストーンに固定",
       "global": "全体",
       "commandPalette": "コマンドパレット",
+      "aiChat": "AI チャットを開閉",
       "refreshAll": "すべてのフィードを更新",
       "addFeed": "フィードを追加",
-      "openSettings": "設定"
+      "openSettings": "設定",
+      "overlayTitle": "キーボードショートカット",
+      "overlayHint": "? または Esc で閉じる"
     },
     "notifications": {
       "system": "システム通知",
@@ -989,8 +1019,8 @@
       "budgetClearConfirm": "記録された AI 使用量をすべて削除しますか？元に戻せません。",
       "semanticTitle": "ローカル意味インデックス",
       "semanticDesc": "完全オフラインで動作します。多言語モデルは初回利用時にダウンロードされ（約 118MB）、API キーは不要です。記事がこの Mac の外に出ることはありません。",
-      "semanticUnsupported": "このビルド（Intel macOS）では内蔵モデルを利用できません。Ollama の埋め込み、中国語キーワード検索、関連記事は引き続き利用できます。",
-      "semanticEngine": "埋め込みエンジン",
+      "semanticUnsupported": "このビルド（Intel macOS）では内蔵モデルを利用できません。Ollama のローカル検索、中国語キーワード検索、関連記事は引き続き利用できます。",
+      "semanticEngine": "ローカル検索エンジン",
       "semanticEngineBuiltin": "内蔵オフラインモデル（E5 Small）",
       "semanticEngineOllama": "Ollama ローカルモデル",
       "semanticEngineDisabled": "無効",
@@ -1270,9 +1300,9 @@
     "editorIntro": "トピックは条件のまとまりです。一致した記事は自動的に集められ、手動で選ぶ必要はありません。",
     "nameHint": "表示と並び順だけに使われ、一致判定には関与しません。例：Apple Intelligence",
     "colorHint": "表示色だけを変え、一致判定には影響しません。",
-    "seedTagsHint": "具体的な製品名・技術名・出来事を書いてください。ai、news、app のような広い語はライブラリ全体を引き込みます（実測で ai だけで 1,668 件）。",
+    "seedTagsHint": "具体的な製品名・技術名・出来事を使うのがおすすめです。ai、news、app のような広すぎる語は多くの記事を引き込んでしまいます。",
     "muteHint": "ミュートタグが最優先です。一致した記事は除外されます。「ヘルスチェック」でタグ横のミュートを押してください。",
-    "descriptionHint": "語句の一致には使われません。有効なシードがないときのベクトル代替テキストにだけ使われます。範囲を一行で書けば十分です。",
+    "descriptionHint": "このトピックの範囲を一行で書いてください。シードタグが当てはまらないときに関連記事を見つける手がかりになります。",
     "sensitivityHint": "高いほど厳しくなります。既定は「バランス」です。",
     "pinnedHint": "並び順とブリーフィングだけに影響し、一致判定は変わりません。",
     "namePlaceholder": "例：AI エージェント",
@@ -1303,7 +1333,7 @@
     "sortScore": "一致度順",
     "sortNewest": "新着順",
     "matchTag": "タグ一致 {{pct}}%",
-    "matchVector": "意味検索 {{pct}}%",
+    "matchVector": "関連一致 {{pct}}%",
     "matchWeak": "弱い根拠 {{pct}}%",
     "matchMilestone": "マイルストーン",
     "badgeInBriefing": "ダイジェスト済み",
@@ -1321,9 +1351,9 @@
     "saveCreate": "作成",
     "saveUpdate": "保存",
     "previewHint": "このトピックが一致する記事のプレビュー",
-    "previewCount": "直近の一致 {{count}} 件 · タグ {{tag}} · ベクトル {{vector}}",
+    "previewCount": "直近の一致 {{count}} 件 · タグ {{tag}} · 関連内容 {{vector}}",
     "previewEmpty": "最近の記事はまだ一致していません",
-    "noVectorFallbackHint": "現在はタグとキーワードの一致のみです。ローカルベクトルを有効にすると言語をまたぐ意味検索が使えます。",
+    "noVectorFallbackHint": "現在はタグとキーワードのみで一致させています。オフライン検索を有効にすると、言語をまたいだ関連記事も見つけられます。",
     "enableVectorCta": "有効にする",
     "viewList": "リスト",
     "viewTimeline": "タイムライン",
@@ -1340,7 +1370,7 @@
     "emptyRunTriage": "AI トリアージでタグを抽出",
     "healthTitle": "トピック診断",
     "healthBtn": "トピック診断",
-    "healthSubtitle": "直近30日でこのトピックに最も寄与したタグです。ミュートするとローカルで即座に再計算され、LLM は呼びません。",
+    "healthSubtitle": "直近30日でこのトピックに最も多く一致したタグです。タグをミュートすると端末上で即座に再集計され、AI クレジットは消費しません。",
     "roleSeed": "シード",
     "roleOrganic": "オーガニック",
     "roleNoise": "ノイズ候補",
@@ -1362,6 +1392,7 @@
     "milestoneNotePlaceholder": "任意のメモ（100文字以内）",
     "milestoneHintBanner": "ヒント：リーダーで 📌 を押すと、重要な記事をタイムラインのマイルストーンとして固定できます。",
     "milestoneSaved": "マイルストーンを固定しました",
-    "milestoneRemoved": "マイルストーンを解除しました"
+    "milestoneRemoved": "マイルストーンを解除しました",
+    "detailFilteredEmptyHint": "現在のフィルターに一致する記事がありません。"
   }
 }

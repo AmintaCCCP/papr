@@ -140,6 +140,8 @@ export default function TagPicker({
           type="button"
           onClick={createAndAttach}
           disabled={!draft.trim()}
+          aria-label={t("tagPicker.createButton")}
+          title={t("tagPicker.createButton")}
         >
           <Icon name="plus" size={13} />
         </button>

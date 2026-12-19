@@ -6,9 +6,10 @@ import * as api from "../api";
 import { renderMarkdown } from "../lib/markdown";
 import { isMac } from "../lib/platform";
 import { useUi } from "../store";
-import { reportError, toast } from "../toast";
+import { reportError, toast, withUndo } from "../toast";
 import type { AiBriefing } from "../types";
 import Icon from "./Icon";
+import { ListSkeleton, StateView } from "./StateView";
 
 const DAY_OPTIONS = [1, 3, 7] as const;
 
@@ -45,6 +46,10 @@ export default function AIBriefingView() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState("");
+  const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<number>>(
+    () => new Set(),
+  );
+  const pendingDeleteRef = useRef<Set<number>>(new Set());
   const runIdRef = useRef<string | null>(null);
   const pendingDeltaRef = useRef("");
   const rafIdRef = useRef<number | null>(null);
@@ -224,14 +229,42 @@ export default function AIBriefingView() {
     }
   };
 
-  const remove = async (id: number) => {
-    try {
-      await api.aiDeleteBriefing(id);
-      setSelectedId((cur) => (cur === id ? null : cur));
-      await qc.invalidateQueries({ queryKey: ["ai-briefings"] });
-    } catch (e) {
-      reportError(e);
-    }
+  const remove = (id: number) => {
+    if (pendingDeleteRef.current.has(id)) return;
+    pendingDeleteRef.current.add(id);
+    setPendingDeleteIds(new Set(pendingDeleteRef.current));
+
+    const prev = qc.getQueryData<AiBriefing[]>(["ai-briefings"]);
+    const prevSelected = selectedId;
+    const clearPending = () => {
+      pendingDeleteRef.current.delete(id);
+      setPendingDeleteIds(new Set(pendingDeleteRef.current));
+    };
+
+    withUndo({
+      text: t("briefing.deletedToast"),
+      apply: () => {
+        qc.setQueryData<AiBriefing[]>(["ai-briefings"], (old) =>
+          old?.filter((b) => b.id !== id),
+        );
+        setSelectedId((cur) => (cur === id ? null : cur));
+      },
+      revert: () => {
+        if (prev) qc.setQueryData(["ai-briefings"], prev);
+        if (prevSelected === id) setSelectedId(id);
+        clearPending();
+      },
+      commit: () => {
+        api
+          .aiDeleteBriefing(id)
+          .then(() => qc.invalidateQueries({ queryKey: ["ai-briefings"] }))
+          .catch((e) => {
+            if (prev) qc.setQueryData(["ai-briefings"], prev);
+            reportError(e);
+          })
+          .finally(clearPending);
+      },
+    });
   };
 
   const displayMarkdown = streaming
@@ -315,7 +348,21 @@ export default function AIBriefingView() {
       <div className="briefing-body">
         <aside className="briefing-history" aria-label={t("briefing.history")}>
           <div className="briefing-history-head">{t("briefing.history")}</div>
-          {list.length === 0 ? (
+          {briefings.isLoading ? (
+            <ListSkeleton rows={5} variant="compact" />
+          ) : briefings.isError ? (
+            <StateView
+              variant="error"
+              compact
+              icon="alert"
+              title={t("briefing.historyLoadError")}
+              action={{
+                label: t("common.retry"),
+                onClick: () => void briefings.refetch(),
+                disabled: briefings.isFetching,
+              }}
+            />
+          ) : list.length === 0 ? (
             <div className="briefing-history-empty">
               {t("briefing.noHistory")}
             </div>
@@ -352,9 +399,10 @@ export default function AIBriefingView() {
                       className="briefing-history-del"
                       title={t("common.delete")}
                       aria-label={t("common.delete")}
+                      disabled={pendingDeleteIds.has(b.id)}
                       onClick={(e) => {
                         e.stopPropagation();
-                        void remove(b.id);
+                        remove(b.id);
                       }}
                     >
                       <Icon name="trash" size={12} />
@@ -367,22 +415,41 @@ export default function AIBriefingView() {
         </aside>
 
         <div className="briefing-content-scroll">
-          {!displayMarkdown && !streaming ? (
-            <div className="briefing-empty">
-              <div className="glyph">
-                <Icon name="sparkle" size={24} />
-              </div>
-              <h3>{t("briefing.emptyTitle")}</h3>
-              <p>{t("briefing.emptyDesc")}</p>
-              <button
-                type="button"
-                className="s-btn primary"
-                onClick={generate}
-              >
-                <Icon name="sparkle" size={13} />
-                {t("briefing.generateNow")}
-              </button>
-            </div>
+          {!streaming && briefings.isLoading ? (
+            <ListSkeleton variant="article" />
+          ) : !streaming && briefings.isError ? (
+            <StateView
+              variant="error"
+              framed
+              icon="alert"
+              title={t("briefing.loadError")}
+              description={t("briefing.loadErrorDesc")}
+              action={{
+                label: t("common.retry"),
+                icon: "refresh",
+                primary: true,
+                onClick: () => void briefings.refetch(),
+                disabled: briefings.isFetching,
+              }}
+              secondaryAction={{
+                label: t("briefing.generateNew"),
+                onClick: generate,
+              }}
+            />
+          ) : !displayMarkdown && !streaming ? (
+            <StateView
+              variant="empty"
+              icon="sparkle"
+              title={t("briefing.emptyTitle")}
+              description={t("briefing.emptyDesc")}
+              action={{
+                label: t("briefing.generateNow"),
+                icon: "sparkle",
+                primary: true,
+                onClick: generate,
+              }}
+              style={{ marginTop: 48 }}
+            />
           ) : (
             <article className="article reader-content briefing-article">
               {!streaming && activeBriefing && (
