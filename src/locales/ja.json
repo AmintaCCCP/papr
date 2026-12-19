@@ -18,7 +18,11 @@
     "relMinutes": "{{count}}分",
     "relHours": "{{count}}時間",
     "relDays": "{{count}}日",
-    "loadFailed": "読み込めませんでした。再試行してください。"
+    "loadFailed": "読み込めませんでした。再試行してください。",
+    "resetFilters": "フィルターをリセット",
+    "clearFilters": "フィルターをクリア",
+    "loadingMore": "さらに読み込み中…",
+    "loadMoreError": "続きを読み込めませんでした。"
   },
   "crash": {
     "title": "問題が発生しました",
@@ -181,7 +185,11 @@
     "emptyState": "記事はありません — ひと息どうぞ",
     "loadError": "記事を読み込めませんでした",
     "pendingRefreshBanner": "新しい記事があります",
-    "pendingRefreshAction": "更新"
+    "pendingRefreshAction": "更新",
+    "filteredEmptyDesc": "現在のフィルターにより該当する記事が非表示になっています。",
+    "markAllConfirmTitle": "すべて既読にする",
+    "markAllConfirmMessage": "このビューの未読記事をすべて既読にしますか？",
+    "markAllConfirmBtn": "すべて既読"
   },
   "commandPalette": {
     "actionMarkAllRead": "現在のリストをすべて既読にする",
@@ -251,7 +259,8 @@
       "read_article": "記事を読む",
       "list_subscriptions": "購読一覧",
       "search_highlights": "ハイライト検索"
-    }
+    },
+    "sessionDeletedToast": "チャット履歴を削除しました"
   },
   "briefing": {
     "title": "AIブリーフィング",
@@ -267,7 +276,12 @@
     "articleCount": "{{count}}件の記事",
     "emptyTitle": "あなた専用のAIニュースブリーフィング",
     "emptyDesc": "購読フィードの最新動向をテーマ別にまとめ、クリック可能な引用リンク付きで届けます。",
-    "askFollowUp": "このブリーフィングについて質問"
+    "askFollowUp": "このブリーフィングについて質問",
+    "loadError": "ブリーフィングを読み込めませんでした",
+    "loadErrorDesc": "接続またはローカルキャッシュを確認して再試行してください。",
+    "historyLoadError": "履歴を読み込めませんでした",
+    "generateNew": "新しいブリーフィングを作成",
+    "deletedToast": "ブリーフィングを削除しました"
   },
   "reader": {
     "fullTextExtracted": "全文を抽出しました",
@@ -506,7 +520,9 @@
       "foloTokenDesc": "ログイン済み Folo セッションのアクセストークンを貼り付けると、リストのインポート時にすべてのフィードを取得できます（匿名では最初の数件のみ）。トークンはパーサー資格情報と同様、ローカルデータベースに平文で保存されます。",
       "foloTokenPlaceholder": "トークンを貼り付け（空欄 = 匿名アクセス）",
       "foloTokenSaved": "Folo トークンを保存しました",
-      "foloTokenCleared": "Folo トークンを消去しました"
+      "foloTokenCleared": "Folo トークンを消去しました",
+      "importingOpml": "インポート中…",
+      "exportingOpml": "エクスポート中…"
     },
     "filters": {
       "title": "フィルタールール",
@@ -824,7 +840,9 @@
       "browserInstalling": "インストール中…",
       "browserInstallingHint": "Patchright と Chromium をインストール中（15〜60 秒ほどかかる場合があります）…",
       "browserRemove": "Chromium を削除",
-      "browserRemoving": "削除中…"
+      "browserRemoving": "削除中…",
+      "loadError": "カタログを読み込めませんでした — 再試行してください。",
+      "installedLoadError": "インストール済みルートを読み込めませんでした — 再試行してください。"
     },
     "shortcuts": {
       "navigation": "ナビゲーション",
@@ -1382,6 +1400,7 @@
     "milestoneNotePlaceholder": "任意のメモ（100文字以内）",
     "milestoneHintBanner": "ヒント：リーダーで 📌 を押すと、重要な記事をタイムラインのマイルストーンとして固定できます。",
     "milestoneSaved": "マイルストーンを固定しました",
-    "milestoneRemoved": "マイルストーンを解除しました"
+    "milestoneRemoved": "マイルストーンを解除しました",
+    "detailFilteredEmptyHint": "現在のフィルターに一致する記事がありません。"
   }
 }

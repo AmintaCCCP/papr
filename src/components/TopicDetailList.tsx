@@ -15,6 +15,7 @@ import type {
   TopicEvidenceFilter,
 } from "../types";
 import Icon from "./Icon";
+import { ListSkeleton, PaginationFooter, StateView } from "./StateView";
 
 const PAGE = 60;
 
@@ -153,7 +154,8 @@ export default function TopicDetailList({
     if (
       lastItem.index >= items.length - 5 &&
       page.hasNextPage &&
-      !page.isFetchingNextPage
+      !page.isFetchingNextPage &&
+      !page.isFetchNextPageError
     ) {
       void page.fetchNextPage();
     }
@@ -162,6 +164,7 @@ export default function TopicDetailList({
     items.length,
     page.hasNextPage,
     page.isFetchingNextPage,
+    page.isFetchNextPageError,
   ]);
 
   useRevealSelected(
@@ -250,48 +253,54 @@ export default function TopicDetailList({
       </div>
 
       <div className="list-scroll" ref={scrollRef}>
-        {page.isLoading && (
-          <div>
-            {Array.from({ length: 6 }).map((_, i) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-              <div className="sk-art" key={i}>
-                <div className="sk-line" style={{ width: "40%" }} />
-                <div className="sk-line" style={{ width: "92%", height: 12 }} />
-              </div>
-            ))}
-          </div>
-        )}
+        {page.isLoading && <ListSkeleton rows={6} />}
 
-        {!page.isLoading && page.isError && (
-          <div className="empty" style={{ height: 200 }}>
-            <div className="glyph">
-              <Icon name="alert" size={22} />
-            </div>
-            <div>{t("articleList.loadError")}</div>
-            <button
-              type="button"
-              className="empty-retry"
-              onClick={() => page.refetch()}
-              disabled={page.isFetching}
-            >
-              <Icon name="refresh" size={12} />
-              {t("common.retry")}
-            </button>
-          </div>
+        {!page.isLoading && page.isError && items.length === 0 && (
+          <StateView
+            variant="error"
+            compact
+            title={t("articleList.loadError")}
+            action={{
+              label: t("common.retry"),
+              icon: "refresh",
+              onClick: () => void page.refetch(),
+              disabled: page.isFetching,
+            }}
+          />
         )}
 
         {!page.isLoading && !page.isError && items.length === 0 && (
-          <div className="empty" style={{ height: 200 }}>
-            <div className="glyph">
-              <Icon name="list" size={22} />
-            </div>
-            <div>{t("topics.detailEmpty")}</div>
-            {stats && stats.total === 0 && (
-              <>
-                <p className="empty-hint">{t("topics.detailEmptyHint")}</p>
-                {/* Both next steps live outside this list (the slider is in the
+          <StateView
+            variant="empty"
+            compact
+            icon="list"
+            title={t("topics.detailEmpty")}
+            description={
+              evidence !== "all" || briefing !== "all"
+                ? t("topics.detailFilteredEmptyHint")
+                : stats && stats.total === 0
+                  ? t("topics.detailEmptyHint")
+                  : undefined
+            }
+            action={
+              evidence !== "all" || briefing !== "all"
+                ? {
+                    label: t("common.resetFilters"),
+                    onClick: () => {
+                      setEvidence("all");
+                      setBriefing("all");
+                    },
+                  }
+                : undefined
+            }
+          >
+            {evidence === "all" &&
+              briefing === "all" &&
+              stats &&
+              stats.total === 0 && (
+                /* Both next steps live outside this list (the slider is in the
                     health dialog, the triage run belongs to ArticleList's
-                    query), so they arrive as callbacks rather than a re-query. */}
+                    query), so they arrive as callbacks rather than a re-query. */
                 <div className="topic-empty-actions">
                   {onOpenHealth && (
                     <button
@@ -314,9 +323,8 @@ export default function TopicDetailList({
                     </button>
                   )}
                 </div>
-              </>
-            )}
-          </div>
+              )}
+          </StateView>
         )}
 
         {items.length > 0 && (
@@ -350,6 +358,11 @@ export default function TopicDetailList({
             })}
           </div>
         )}
+        <PaginationFooter
+          isFetchingNextPage={page.isFetchingNextPage}
+          isFetchNextPageError={page.isFetchNextPageError}
+          onRetry={() => void page.fetchNextPage()}
+        />
         <div style={{ height: 40 }} />
       </div>
     </div>
