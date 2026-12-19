@@ -3287,20 +3287,39 @@ pub fn upsert_article_embedding_with_matcher(
     )
 }
 
+/// What [`upsert_article_embeddings_batch_ids`] wrote, with the
+/// [`EmbeddingTableToken`] of the model's rows just before and just after, so
+/// the caller can decide whether a warm vector cache can be extended in place
+/// instead of reloaded.
+#[derive(Debug, Clone)]
+pub struct EmbeddingBatchWrite {
+    /// Article ids whose row was written (skipped: deleted or modified rows).
+    pub ids: Vec<i64>,
+    pub before: EmbeddingTableToken,
+    pub after: EmbeddingTableToken,
+}
+
 /// Persist a batch of freshly computed article embeddings in one outer
-/// transaction with a preloaded [`crate::topics::TopicBatchMatcher`].
+/// transaction with a preloaded [`crate::topics::TopicBatchMatcher`], reporting
+/// the exact article IDs that were written (skipping deleted or modified rows).
 ///
 /// Each article runs inside its own nested `embedding_and_score` savepoint so a
 /// single failing article never rolls back valid sibling rows in the batch.
-pub fn upsert_article_embeddings_batch(
+pub fn upsert_article_embeddings_batch_ids(
     conn: &Connection,
     model_id: &str,
     items: &[(i64, usize, String, Vec<u8>)],
-) -> AppResult<usize> {
+) -> AppResult<EmbeddingBatchWrite> {
     if items.is_empty() {
-        return Ok(0);
+        let token = embedding_table_token(conn, model_id)?;
+        return Ok(EmbeddingBatchWrite {
+            ids: Vec::new(),
+            before: token.clone(),
+            after: token,
+        });
     }
     let tx = conn.unchecked_transaction()?;
+    let before = embedding_table_token(&tx, model_id)?;
     let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
         Ok(m) => Some(m),
         Err(e) => {
@@ -3308,7 +3327,7 @@ pub fn upsert_article_embeddings_batch(
             None
         }
     };
-    let mut written = 0usize;
+    let mut written = Vec::with_capacity(items.len());
     for (id, dim, hash, blob) in items {
         // A skipped row (0 rows: article deleted or changed during inference)
         // is not an error; a real database error must be logged rather than
@@ -3321,12 +3340,32 @@ pub fn upsert_article_embeddings_batch(
         };
         match res {
             Ok(0) => {}
-            Ok(_) => written += 1,
+            Ok(_) => written.push(*id),
             Err(e) => log::warn!("embedding write failed for article {id}: {e}"),
         }
     }
+    let after = embedding_table_token(&tx, model_id)?;
     tx.commit()?;
-    Ok(written)
+    Ok(EmbeddingBatchWrite {
+        ids: written,
+        before,
+        after,
+    })
+}
+
+/// Persist a batch of freshly computed article embeddings in one outer
+/// transaction with a preloaded [`crate::topics::TopicBatchMatcher`].
+///
+/// Each article runs inside its own nested `embedding_and_score` savepoint so a
+/// single failing article never rolls back valid sibling rows in the batch.
+pub fn upsert_article_embeddings_batch(
+    conn: &Connection,
+    model_id: &str,
+    items: &[(i64, usize, String, Vec<u8>)],
+) -> AppResult<usize> {
+    Ok(upsert_article_embeddings_batch_ids(conn, model_id, items)?
+        .ids
+        .len())
 }
 
 fn upsert_article_embedding_inner(
@@ -3371,6 +3410,143 @@ fn upsert_article_embedding_inner(
         }
         Ok(n)
     })
+}
+
+/// Current SQLite `PRAGMA data_version` for this connection.
+///
+/// It moves whenever any *other* connection (including another process such as
+/// `papr-cli`) commits, whatever table was written, and never for commits made
+/// on this connection itself. Inside a transaction it reports the version of
+/// the transaction's snapshot.
+pub fn data_version(conn: &Connection) -> AppResult<i64> {
+    Ok(conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
+}
+
+/// Cheap fingerprint of one model's rows in `article_embeddings`, answered from
+/// the covering index without reading the table: how many rows there are, and
+/// the newest row id and `updated_at` among them.
+///
+/// Every insert, delete or replace of the model's rows moves it, so equal
+/// tokens mean the table holds the same rows, with one blind spot that needs
+/// all three parts to stay equal between two reads: the row count, the newest
+/// row id and a timestamp of the same second. That takes rows to be deleted and
+/// others written in their place within one second — re-embedding the most
+/// recently written row within a second of its previous write, for instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddingTableToken {
+    rows: i64,
+    newest_rowid: i64,
+    newest_updated_at: String,
+}
+
+impl EmbeddingTableToken {
+    /// How many rows the model has.
+    pub fn rows(&self) -> i64 {
+        self.rows
+    }
+}
+
+pub fn embedding_table_token(conn: &Connection, model_id: &str) -> AppResult<EmbeddingTableToken> {
+    let (rows, newest_rowid, newest_updated_at) = conn.query_row(
+        "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(updated_at), '')
+         FROM article_embeddings WHERE model_id = ?1",
+        params![model_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(EmbeddingTableToken {
+        rows,
+        newest_rowid,
+        newest_updated_at,
+    })
+}
+
+/// [`data_version`] and [`embedding_table_token`] as of one read snapshot of
+/// `conn`, opening a transaction of its own when the caller has none.
+pub fn embedding_stamps(
+    conn: &Connection,
+    model_id: &str,
+) -> AppResult<(i64, EmbeddingTableToken)> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let stamps = embedding_stamps(&tx, model_id)?;
+        tx.commit()?;
+        return Ok(stamps);
+    }
+    // The pragma is the transaction's first read, so it fixes the snapshot the
+    // token is read from.
+    Ok((data_version(conn)?, embedding_table_token(conn, model_id)?))
+}
+
+/// One model's stored vectors together with the [`data_version`] and
+/// [`EmbeddingTableToken`] of exactly those rows, from a single read snapshot.
+#[derive(Debug)]
+pub struct EmbeddingIndexSnapshot {
+    pub index: crate::embeddings::FlatVectorIndex,
+    pub data_version: i64,
+    pub token: EmbeddingTableToken,
+}
+
+/// Free slots a loaded index keeps beyond its rows, so a few indexer batches
+/// can be written through without the contiguous buffer having to grow (which
+/// would copy every vector).
+const EMBEDDING_INDEX_APPEND_HEADROOM: i64 = 64;
+
+pub fn load_embedding_index_snapshot(
+    conn: &Connection,
+    model_id: &str,
+) -> AppResult<EmbeddingIndexSnapshot> {
+    if conn.is_autocommit() {
+        let tx = conn.unchecked_transaction()?;
+        let snapshot = load_embedding_index_snapshot(&tx, model_id)?;
+        tx.commit()?;
+        return Ok(snapshot);
+    }
+    let (data_version, token) = embedding_stamps(conn, model_id)?;
+    let capacity =
+        usize::try_from(token.rows.saturating_add(EMBEDDING_INDEX_APPEND_HEADROOM)).unwrap_or(0);
+    let index = stream_flat_embeddings(conn, model_id, capacity)?;
+    Ok(EmbeddingIndexSnapshot {
+        index,
+        data_version,
+        token,
+    })
+}
+
+/// Stream all stored vectors for `model_id` directly into one contiguous
+/// [`crate::embeddings::FlatVectorIndex`] buffer without allocating a per-row
+/// `Vec<f32>` or `Vec<u8>`.
+///
+/// Rows whose byte length is not a multiple of 4, does not match `dim * 4`, or
+/// disagrees with the index dimension are skipped. Version and rows come from
+/// one read snapshot.
+pub fn load_flat_embeddings_for_model(
+    conn: &Connection,
+    model_id: &str,
+) -> AppResult<crate::embeddings::FlatVectorIndex> {
+    Ok(load_embedding_index_snapshot(conn, model_id)?.index)
+}
+
+fn stream_flat_embeddings(
+    conn: &Connection,
+    model_id: &str,
+    capacity: usize,
+) -> AppResult<crate::embeddings::FlatVectorIndex> {
+    let mut stmt =
+        conn.prepare("SELECT article_id, dim, vector FROM article_embeddings WHERE model_id = ?1")?;
+    let mut rows = stmt.query(params![model_id])?;
+    let mut index = crate::embeddings::FlatVectorIndex::with_capacity(model_id, 0, capacity);
+    while let Some(row) = rows.next()? {
+        let article_id: i64 = row.get(0)?;
+        let raw_dim: i64 = row.get(1)?;
+        let Ok(row_dim) = usize::try_from(raw_dim) else {
+            continue;
+        };
+        let Ok(blob) = row.get_ref(2)?.as_blob() else {
+            continue;
+        };
+        index.push_raw_blob(article_id, row_dim, blob);
+    }
+    Ok(index)
 }
 
 /// All stored vectors for one model, decoded and ready for cosine scoring.
@@ -8579,6 +8755,170 @@ mod tests {
     use super::*;
     use crate::dedup::MAX_CANDIDATES;
 
+
+    #[test]
+    fn embedding_table_token_moves_with_every_write_and_reads_only_the_index() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/token.xml",
+            None,
+            "Token Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        add_article(&conn, feed_id, "t1", "One", "body one");
+        add_article(&conn, feed_id, "t2", "Two", "body two");
+        let id_of = |guid: &str| -> i64 {
+            conn.query_row(
+                "SELECT id FROM articles WHERE guid = ?1",
+                params![guid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let hash_of = |title: &str, body: &str| {
+            crate::embeddings::content_hash_for_embedding(title, "Token Feed", body)
+        };
+        let (t1, t2) = (id_of("t1"), id_of("t2"));
+        let (hash1, hash2) = (hash_of("One", "body one"), hash_of("Two", "body two"));
+        let blob = crate::embeddings::encode_f32_le(&[1.0, 0.0]);
+        let token = |model: &str| embedding_table_token(&conn, model).unwrap();
+
+        let empty = EmbeddingTableToken {
+            rows: 0,
+            newest_rowid: 0,
+            newest_updated_at: String::new(),
+        };
+        assert_eq!(token("m"), empty);
+
+        // Another model's rows are not this model's.
+        upsert_article_embedding(&conn, t1, "other", 2, &hash1, &blob).unwrap();
+        assert_eq!(token("m"), empty);
+
+        upsert_article_embedding(&conn, t1, "m", 2, &hash1, &blob).unwrap();
+        upsert_article_embedding(&conn, t2, "m", 2, &hash2, &blob).unwrap();
+        let two_rows = token("m");
+        assert_eq!(two_rows.rows(), 2);
+
+        // Re-embedding an older row: the count stays, the replace takes a new
+        // row id.
+        conn.execute(
+            "UPDATE article_embeddings SET updated_at = '2000-01-01 00:00:00' WHERE model_id = 'm'",
+            [],
+        )
+        .unwrap();
+        let pinned = token("m");
+        assert_eq!(pinned.newest_updated_at, "2000-01-01 00:00:00");
+        upsert_article_embedding(&conn, t1, "m", 2, &hash1, &blob).unwrap();
+        let replaced = token("m");
+        assert_eq!(replaced.rows(), 2);
+        assert!(replaced.newest_rowid > pinned.newest_rowid);
+
+        // Deleting a row through the article cascade moves it again.
+        conn.execute("DELETE FROM articles WHERE id = ?1", params![t2])
+            .unwrap();
+        let one_left = token("m");
+        assert_eq!(one_left.rows(), 1);
+        assert_ne!(one_left, replaced);
+
+        // Both reads stay off the table: rows and token come from the
+        // `(model_id, updated_at)` index and the primary key alone.
+        let token_plan = plan(&conn, "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(updated_at), '') FROM article_embeddings WHERE model_id = ?1");
+        assert!(
+            token_plan.contains("USING COVERING INDEX idx_article_embeddings_model_updated"),
+            "token read must be a covering-index search: {token_plan}"
+        );
+        let stream_plan = plan(
+            &conn,
+            "SELECT article_id, dim, vector FROM article_embeddings WHERE model_id = ?1",
+        );
+        assert!(
+            stream_plan.contains("USING INDEX idx_article_embeddings_model_updated"),
+            "vector stream must seek the model's rows through the index: {stream_plan}"
+        );
+    }
+
+    /// `EXPLAIN QUERY PLAN` detail lines of `sql`, joined for assertions.
+    fn plan(conn: &Connection, sql: &str) -> String {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params!["m"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join(" | ")
+    }
+
+    #[test]
+    fn embedding_batch_reports_written_ids_and_the_tokens_around_the_write() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/batch.xml",
+            None,
+            "Batch Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        add_article(&conn, feed_id, "b1", "One", "body one");
+        add_article(&conn, feed_id, "b2", "Two", "body two");
+        add_article(&conn, feed_id, "b3", "Three", "body three");
+        let id_of = |guid: &str| -> i64 {
+            conn.query_row(
+                "SELECT id FROM articles WHERE guid = ?1",
+                params![guid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let hash_of = |title: &str, body: &str| {
+            crate::embeddings::content_hash_for_embedding(title, "Batch Feed", body)
+        };
+        let (b1, b2, b3) = (id_of("b1"), id_of("b2"), id_of("b3"));
+        let (hash1, hash2, hash3) = (
+            hash_of("One", "body one"),
+            hash_of("Two", "body two"),
+            hash_of("Three", "body three"),
+        );
+        let blob = crate::embeddings::encode_f32_le(&[1.0, 0.0]);
+        // Deleted before inference finished: its row must be skipped.
+        conn.execute("DELETE FROM articles WHERE id = ?1", params![b3])
+            .unwrap();
+
+        let write = upsert_article_embeddings_batch_ids(
+            &conn,
+            "m",
+            &[
+                (b1, 2, hash1.clone(), blob.clone()),
+                (b2, 2, hash2.clone(), blob.clone()),
+                (b3, 2, hash3.clone(), blob.clone()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(write.ids, vec![b1, b2]);
+        assert_eq!(write.before.rows(), 0);
+        assert_eq!(write.after.rows(), 2);
+        assert_eq!(write.after, embedding_table_token(&conn, "m").unwrap());
+
+        // An empty batch writes nothing and reports a stable token pair.
+        let none = upsert_article_embeddings_batch_ids(&conn, "m", &[]).unwrap();
+        assert!(none.ids.is_empty());
+        assert_eq!(none.before, none.after);
+        assert_eq!(none.before, write.after);
+
+        // The count-returning wrapper counts written rows only.
+        let skipped =
+            upsert_article_embeddings_batch(&conn, "m", &[(b3, 2, hash3, blob.clone())]).unwrap();
+        assert_eq!(skipped, 0);
+        let rewritten =
+            upsert_article_embeddings_batch(&conn, "m", &[(b2, 2, hash2, blob)]).unwrap();
+        assert_eq!(rewritten, 1);
+    }
 
     #[test]
     fn migration_v29_applies_cleanly_from_v28() {
