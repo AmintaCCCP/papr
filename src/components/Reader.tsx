@@ -45,6 +45,8 @@ import {
   extractSentencesFromElement,
   extractSentencesFromHtml,
   findSentenceAtPoint,
+  hasReadableTextInElement,
+  hasReadableTextInHtml,
 } from "../lib/tts";
 import { usePlayer } from "../player";
 import { useUi } from "../store";
@@ -93,11 +95,13 @@ function needsImageProxy(src: string): boolean {
 interface ParsedBodyMeta {
   plainText: string;
   leadsWithMedia: boolean;
+  hasReadableText: boolean;
 }
 
 const EMPTY_BODY_META: ParsedBodyMeta = {
   plainText: "",
   leadsWithMedia: false,
+  hasReadableText: false,
 };
 
 /** Parse an HTML body once into an inert document to extract both:
@@ -128,7 +132,11 @@ function parseBodyMeta(html: string): ParsedBodyMeta {
       }
     }
   }
-  return { plainText, leadsWithMedia };
+  return {
+    plainText,
+    leadsWithMedia,
+    hasReadableText: hasReadableTextInElement(doc.body),
+  };
 }
 
 /** Safeguard for already-stored X/Twitter posts: if an `<a href="https://...">`
@@ -1418,10 +1426,22 @@ function Reader({ onToast }: Props) {
   );
   const ttsLangHint = showTranslation ? targetLang : undefined;
   const ttsBodyKey = preparedBody;
-  const hasReadableText = useMemo(
-    () => extractSentencesFromHtml(preparedBody, ttsLangHint).length > 0,
-    [preparedBody, ttsLangHint],
-  );
+  const hasReadableText = useMemo(() => {
+    if (!preparedBody) return false;
+    if (preparedBody === (a?.contentHtml || "")) {
+      return contentMeta.hasReadableText;
+    }
+    if (preparedBody === (a?.extractedHtml || "")) {
+      return extractedMeta.hasReadableText;
+    }
+    return hasReadableTextInHtml(preparedBody);
+  }, [
+    preparedBody,
+    a?.contentHtml,
+    a?.extractedHtml,
+    contentMeta.hasReadableText,
+    extractedMeta.hasReadableText,
+  ]);
   const isTtsForArticle =
     playerTrack?.kind === "tts" &&
     a != null &&

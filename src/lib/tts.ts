@@ -272,6 +272,47 @@ export function extractSentencesFromElement(
   return out;
 }
 
+const SKIPPED_HTML_BLOCKS_RE =
+  /<(script|style|noscript|svg|iframe|video|audio|canvas|object|template|button|select|textarea|nav)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const NON_SPOKEN_ENTITY_RE =
+  /&(?:nbsp|ensp|emsp|thinsp|zwnj|zwj|amp|lt|gt|quot|apos|mdash|ndash|hellip|lsquo|rsquo|ldquo|rdquo|bull|middot|#(?:160|xa0|39|x27));/gi;
+
+/**
+ * Fast check for whether a parsed DOM subtree contains at least one speakable
+ * character outside skipped/hidden elements. Short-circuits on the first match
+ * without running sentence segmentation.
+ */
+export function hasReadableTextInElement(root: HTMLElement): boolean {
+  const walk = (node: Node): boolean => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return HAS_SPOKEN_CHARS.test((node as Text).data);
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    const el = node as Element;
+    if (el !== root && isSkippedElement(el)) return false;
+    for (let child = el.firstChild; child; child = child.nextSibling) {
+      if (walk(child)) return true;
+    }
+    return false;
+  };
+  return walk(root);
+}
+
+/**
+ * Zero-DOMParser check for whether an HTML string contains speakable text
+ * outside skipped blocks and tags. Used for transient HTML (e.g. streaming
+ * translation batches) where invoking DOMParser per update would stall renders.
+ */
+export function hasReadableTextInHtml(html: string): boolean {
+  if (!html) return false;
+  const stripped = html
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(SKIPPED_HTML_BLOCKS_RE, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(NON_SPOKEN_ENTITY_RE, " ");
+  return HAS_SPOKEN_CHARS.test(stripped);
+}
+
 /**
  * Extract ordered spoken sentences from an HTML string (used when the reader
  * body element is not currently mounted, e.g. while in web view).
