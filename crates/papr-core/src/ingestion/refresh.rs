@@ -655,9 +655,12 @@ pub async fn refresh_core(
                     post_commit_effects.extend(chunk_effects);
                 }
                 if aborted_stale {
+                    // The chunks before the edit are already committed; report
+                    // them rather than claiming the feed produced nothing.
+                    total_new += new_here;
                     on_event(RefreshProgress::FeedDone {
                         feed_id,
-                        new_articles: 0,
+                        new_articles: new_here,
                         error: None,
                     });
                     continue;
@@ -719,9 +722,10 @@ pub async fn refresh_core(
                     })
                     .await;
                 if stale {
+                    total_new += new_here;
                     on_event(RefreshProgress::FeedDone {
                         feed_id,
-                        new_articles: 0,
+                        new_articles: new_here,
                         error: None,
                     });
                     continue;
@@ -3310,5 +3314,107 @@ Content-Type: text/html; charset=utf-8\r\n\
         assert_eq!(feed.title, "Big Feed");
         assert_eq!(feed.unread_count, 70);
         assert_eq!(feed.fetch_error, None);
+    }
+
+    #[tokio::test]
+    async fn refresh_core_reports_committed_chunks_when_feed_is_edited_mid_chunking() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut items = String::new();
+        for i in 0..70 {
+            items.push_str(&format!(
+                "<item><guid>mid-{i}</guid><title>Item {i}</title>\
+                 <link>https://mid.example.com/{i}</link>\
+                 <description>Body {i}</description></item>\n"
+            ));
+        }
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <rss version=\"2.0\"><channel><title>Mid Feed</title>\
+             <link>https://mid.example.com</link>{items}</channel></rss>"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nETag: \"mid-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("mid_edit.db")).unwrap();
+        let url = format!("http://{addr}/mid.xml");
+        let feed_id = db
+            .write(move |conn| {
+                db::insert_feed(conn, &url, None, "Init", None, SourceType::Rss, None).unwrap()
+            })
+            .await;
+
+        // Simulate an edit-feed dialog repointing the feed right after the
+        // first (>64-article) chunk commits: the 64th insert in the leading
+        // chunk flips `feeds.feed_url`, so the next chunk's stale check aborts.
+        // Those 64 rows are already durable and must still be counted.
+        db.write(move |conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER flip_url_mid_chunk AFTER INSERT ON articles
+                 FOR EACH ROW
+                 WHEN (SELECT COUNT(*) FROM articles WHERE feed_id = NEW.feed_id) = 64
+                 BEGIN
+                   UPDATE feeds SET feed_url = 'http://127.0.0.1:1/renamed.xml'
+                   WHERE id = NEW.feed_id;
+                 END;",
+            )
+            .unwrap();
+        })
+        .await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut feed_done_events: Vec<(i64, usize, Option<String>)> = Vec::new();
+        let summary = refresh_core(&db, &client, None, RefreshScope::Feed(feed_id), |ev| {
+            if let RefreshProgress::FeedDone {
+                feed_id,
+                new_articles,
+                error,
+            } = ev
+            {
+                feed_done_events.push((feed_id, new_articles, error));
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(summary.new_articles, 64);
+        assert_eq!(feed_done_events, vec![(feed_id, 64, None)]);
+        let (row_count, feed_title): (i64, Option<String>) = db
+            .read(move |conn| {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM articles WHERE feed_id = ?1",
+                        rusqlite::params![feed_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let title: Option<String> = conn
+                    .query_row(
+                        "SELECT title FROM feeds WHERE id = ?1",
+                        rusqlite::params![feed_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                (count, title)
+            })
+            .await;
+        assert_eq!(row_count, 64);
+        // The stale outcome must not overwrite the edited feed's metadata.
+        assert_eq!(feed_title.as_deref(), Some("Init"));
     }
 }
