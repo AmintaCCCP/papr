@@ -28,6 +28,11 @@ pub enum AppError {
     #[error("{0}")]
     Coded(&'static str),
 
+    /// A known failure with a stable localisation code plus an actionable detail
+    /// string interpolated via `{{detail}}` on the frontend.
+    #[error("{0}: {1}")]
+    CodedDetail(&'static str, String),
+
     /// A free-form failure; its text is shown to the user verbatim.
     #[error("{0}")]
     Other(String),
@@ -43,6 +48,11 @@ impl AppError {
         AppError::Coded(code)
     }
 
+    /// A localisable error with an actionable detail string (`{{detail}}`).
+    pub fn coded_detail(code: &'static str, detail: impl Into<String>) -> Self {
+        AppError::CodedDetail(code, detail.into())
+    }
+
     /// Stable error code consumed by the frontend i18n layer.
     pub fn code_str(&self) -> &str {
         match self {
@@ -51,7 +61,7 @@ impl AppError {
             AppError::Http(_) => "network",
             AppError::FeedParse(_) => "feedParse",
             AppError::Opml(_) => "opml",
-            AppError::Coded(c) => c,
+            AppError::Coded(c) | AppError::CodedDetail(c, _) => c,
             AppError::Other(_) => "other",
         }
     }
@@ -64,6 +74,7 @@ impl AppError {
             AppError::Http(e) => Some(e.to_string()),
             AppError::FeedParse(e) => Some(e.to_string()),
             AppError::Opml(s) => Some(s.clone()),
+            AppError::CodedDetail(_, s) => Some(s.clone()),
             AppError::Other(s) => Some(s.clone()),
             AppError::Coded(_) => None,
         }

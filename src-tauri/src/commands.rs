@@ -11,7 +11,7 @@ use crate::ingestion::newsletter::{self, NewsletterConfig};
 use crate::ingestion::parsers;
 use crate::ingestion::rsshub;
 use crate::ingestion::sources::{self, Normalized};
-use crate::ingestion::{fetch, parse};
+use crate::ingestion::{fetch, html_selector, parse};
 
 use crate::folo;
 use crate::embeddings::EmbeddingSettings;
@@ -236,6 +236,197 @@ pub async fn add_feed(
                 auto_translate: false,
                 open_mode: None,
             })
+        })
+        .await
+}
+
+/// Preview an HTML page with auto-suggested repeating containers or a
+/// user-supplied CSS selector recipe. Returns up to 5 sample articles along
+/// with the effective recipe and candidate container suggestions.
+#[tauri::command]
+pub async fn preview_html_selector_feed(
+    state: State<'_, AppState>,
+    url: String,
+    recipe: Option<HtmlSelectorRecipe>,
+) -> AppResult<HtmlPreviewResponse> {
+    let target = html_selector::validate_http_url(&url)?;
+    let normalized_recipe = match recipe {
+        Some(mut r) => {
+            if r.target_url.trim().is_empty() {
+                r.target_url = target.to_string();
+            }
+            // Validate selectors before issuing any network request so syntax
+            // errors surface instantaneously.
+            Some(html_selector::validate_recipe(&r)?.normalized)
+        }
+        None => None,
+    };
+
+    let client = state.http();
+    let fetch_url = normalized_recipe
+        .as_ref()
+        .map(|r| r.target_url.as_str())
+        .unwrap_or(target.as_str());
+    let (bytes, ct, final_url) = fetch::get(&client, fetch_url).await?;
+    let html = fetch::decode_html(&bytes, ct.as_deref());
+
+    html_selector::preview_html(&html, &final_url, normalized_recipe.as_ref())
+}
+
+/// Create an `html_selector` feed from a validated CSS selector recipe,
+/// persist its recipe, ingest the initial batch of articles, and record
+/// conditional-GET revalidators + `last_fetched_at`.
+#[tauri::command]
+pub async fn add_html_selector_feed(
+    state: State<'_, AppState>,
+    title: Option<String>,
+    recipe: HtmlSelectorRecipe,
+    folder_id: Option<i64>,
+) -> AppResult<Feed> {
+    let compiled = html_selector::validate_recipe(&recipe)?;
+    let normalized = compiled.normalized;
+
+    let check_url = normalized.target_url.clone();
+    state
+        .db
+        .read(move |conn| {
+            if db::find_feed_by_url(conn, &check_url)?.is_some() {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+            Ok(())
+        })
+        .await?;
+
+    let client = state.http();
+    let (bytes, doc_url, etag, last_modified) = match fetch::conditional_get(
+        &client,
+        &normalized.target_url,
+        None,
+        None,
+    )
+    .await?
+    {
+        fetch::Fetched::Body {
+            bytes,
+            doc_url,
+            etag,
+            last_modified,
+        } => (bytes, doc_url, etag, last_modified),
+        fetch::Fetched::NotModified => return Err(AppError::code("htmlNoItemsMatched")),
+    };
+
+    let html = fetch::decode_html(&bytes, None);
+    let extracted = html_selector::extract_articles(&html, &doc_url, &normalized)?;
+    if extracted.articles.is_empty() {
+        return Err(AppError::code("htmlNoItemsMatched"));
+    }
+
+    let feed_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| extracted.page_title.clone());
+    let favicon = extracted.favicon_url.clone();
+    let feed_url = normalized.target_url.clone();
+    let site_url = Some(doc_url);
+
+    state
+        .db
+        .write(move |conn| {
+            if db::find_feed_by_url(conn, &feed_url)?.is_some() {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+            let feed_id = db::insert_feed(
+                conn,
+                &feed_url,
+                site_url.as_deref(),
+                &feed_title,
+                None,
+                SourceType::HtmlSelector,
+                folder_id,
+            )?;
+            db::upsert_html_selector_recipe(conn, feed_id, &normalized)?;
+            if let Some(fav) = &favicon {
+                db::update_feed_meta(conn, feed_id, None, None, None, Some(fav))?;
+            }
+            let dedup = db::setting_flag(conn, "dedup_enabled", false);
+            let rules = db::active_rules(conn).unwrap_or_default();
+            for article in &extracted.articles {
+                db::upsert_article(conn, feed_id, article, dedup, &rules)?;
+            }
+            db::set_feed_fetch_state(
+                conn,
+                feed_id,
+                etag.as_deref(),
+                last_modified.as_deref(),
+                None,
+            )?;
+            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
+            let unread = db::count_feed_unread(conn, feed_id)?;
+
+            Ok(Feed {
+                id: feed_id,
+                feed_url,
+                site_url,
+                title: feed_title,
+                description: None,
+                favicon_url: favicon,
+                folder_id,
+                source_type: SourceType::HtmlSelector.as_str().to_string(),
+                last_fetched_at,
+                fetch_error: None,
+                unread_count: unread,
+                refresh_interval_min: None,
+                auto_translate: false,
+                open_mode: None,
+            })
+        })
+        .await
+}
+
+/// Fetch the saved CSS selector recipe for an `html_selector` feed so the
+/// Edit Feed dialog can display and repair it.
+#[tauri::command]
+pub async fn get_html_selector_recipe(
+    state: State<'_, AppState>,
+    feed_id: i64,
+) -> AppResult<HtmlSelectorRecipe> {
+    state
+        .db
+        .read(move |conn| {
+            db::get_html_selector_recipe(conn, feed_id)?
+                .ok_or_else(|| AppError::code("htmlRecipeNotFound"))
+        })
+        .await
+}
+
+/// Validate and update an existing `html_selector` feed's CSS selector recipe.
+/// Verifies that the updated selectors compile and match at least one item,
+/// then saves the recipe and clears ETag/Last-Modified so the next refresh
+/// re-runs extraction.
+#[tauri::command]
+pub async fn update_html_selector_recipe(
+    state: State<'_, AppState>,
+    feed_id: i64,
+    recipe: HtmlSelectorRecipe,
+) -> AppResult<Feed> {
+    let compiled = html_selector::validate_recipe(&recipe)?;
+    let normalized = compiled.normalized;
+
+    let client = state.http();
+    let (bytes, ct, final_url) = fetch::get(&client, &normalized.target_url).await?;
+    let html = fetch::decode_html(&bytes, ct.as_deref());
+    let extracted = html_selector::extract_articles(&html, &final_url, &normalized)?;
+    if extracted.articles.is_empty() {
+        return Err(AppError::code("htmlNoItemsMatched"));
+    }
+
+    state
+        .db
+        .write(move |conn| {
+            db::update_html_selector_feed_recipe(conn, feed_id, &normalized)?;
+            db::feed_by_id(conn, feed_id)?.ok_or_else(|| AppError::code("htmlRecipeNotFound"))
         })
         .await
 }

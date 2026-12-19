@@ -22,6 +22,8 @@ import type {
   FoloImportReport,
   FoloListPreview,
   Highlight,
+  HtmlPreviewResponse,
+  HtmlSelectorRecipe,
   HybridSearchHit,
   InterestSignal,
   NewsletterInput,
@@ -94,6 +96,21 @@ export const saveImage = (url: string, pageUrl?: string | null) =>
 export const listFeeds = () => invoke<Feed[]>("list_feeds");
 export const addFeed = (url: string, folderId: number | null) =>
   invoke<Feed>("add_feed", { url, folderId });
+export const previewHtmlSelectorFeed = (
+  url: string,
+  recipe: HtmlSelectorRecipe | null = null,
+) => invoke<HtmlPreviewResponse>("preview_html_selector_feed", { url, recipe });
+export const addHtmlSelectorFeed = (
+  title: string | null,
+  recipe: HtmlSelectorRecipe,
+  folderId: number | null,
+) => invoke<Feed>("add_html_selector_feed", { title, recipe, folderId });
+export const getHtmlSelectorRecipe = (feedId: number) =>
+  invoke<HtmlSelectorRecipe>("get_html_selector_recipe", { feedId });
+export const updateHtmlSelectorRecipe = (
+  feedId: number,
+  recipe: HtmlSelectorRecipe,
+) => invoke<Feed>("update_html_selector_recipe", { feedId, recipe });
 /**
  * Discover feeds matching a query — curated directory + live page scrape.
  * `lang` is the UI language; the curated directory is scoped to it so the
