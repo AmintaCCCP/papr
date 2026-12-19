@@ -1925,13 +1925,25 @@ async fn cmd_extract(path: &Path, id: i64) -> Result<String, AxiError> {
         )));
     };
     let client = http_client()?;
-    let (bytes, _e, final_url) = fetch::get(&client, &url)
+    let (cleaned, image) = if detail.source_type == "youtube" {
+        let preferred_lang = db::get_setting(&conn, "language").ok().flatten();
+        papr_core::youtube::fetch_and_extract_transcript(
+            &client,
+            &url,
+            preferred_lang.as_deref(),
+        )
         .await
-        .map_err(|e| clean_err(&format!("could not fetch {url}"), e))?;
-    let html = String::from_utf8_lossy(&bytes);
-    let cleaned = papr_core::extraction::extract_article(&html, &final_url)
-        .map_err(|e| AxiError::runtime(format!("extraction failed: {e}")))?;
-    let image = papr_core::extraction::lead_image(&html, &final_url);
+        .map_err(|e| AxiError::runtime(format!("extraction failed: {e}")))?
+    } else {
+        let (bytes, _e, final_url) = fetch::get(&client, &url)
+            .await
+            .map_err(|e| clean_err(&format!("could not fetch {url}"), e))?;
+        let html = String::from_utf8_lossy(&bytes);
+        let cleaned = papr_core::extraction::extract_article(&html, &final_url)
+            .map_err(|e| AxiError::runtime(format!("extraction failed: {e}")))?;
+        let image = papr_core::extraction::lead_image(&html, &final_url);
+        (cleaned, image)
+    };
     db::set_extracted_html(&conn, id, &cleaned, image.as_deref()).map_err(db_err)?;
     let chars = papr_core::sanitize::html_to_text(&cleaned).chars().count();
     let mut d = Doc::new();

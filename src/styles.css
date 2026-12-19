@@ -1496,6 +1496,76 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   margin: 2em 0;
 }
 
+/* ── YouTube embed & jump-to-time transcript ───────────────────────────────
+   Editorial Quiet treatment: Newsreader serif for spoken prose, JetBrains Mono
+   for tabular timestamps, and the single terracotta accent reserved for hovered,
+   focused, or active cues. */
+.reader-yt-frame {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border: 0;
+  border-radius: 8px;
+  margin: 0 0 1.5em;
+  background: var(--panel);
+}
+.article-body .yt-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35em;
+}
+.article-body .yt-cue {
+  display: grid;
+  grid-template-columns: 60px minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  margin: 0;
+  padding: 6px 10px 6px 8px;
+  border-left: 2px solid transparent;
+  border-radius: 6px;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+.article-body .yt-cue:hover {
+  background: var(--hover);
+}
+.article-body .yt-cue.is-active {
+  background: var(--accent-soft);
+  border-left-color: var(--accent);
+}
+.article-body .yt-ts {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  text-align: right;
+  cursor: pointer;
+  border-radius: 4px;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+.article-body .yt-ts:hover,
+.article-body .yt-ts:focus-visible {
+  color: var(--accent);
+  background: var(--accent-soft);
+  outline: none;
+}
+.article-body .yt-cue.is-active .yt-ts,
+.article-body .yt-ts.is-active {
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.article-body .yt-cue-text {
+  font-family: var(--serif);
+  color: var(--ink);
+  min-width: 0;
+}
+
 /* ── X parser: one tweet per card ──────────────────────────────────────────
    The X parser renders each tweet as a self-contained card: an author head
    (who wrote it, when, link to that exact tweet) above the content, with any
