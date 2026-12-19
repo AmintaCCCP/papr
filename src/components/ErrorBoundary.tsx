@@ -29,6 +29,17 @@ export class ErrorBoundary extends Component<Props, State> {
     if (!this.state.crashed) return this.props.children;
     // Inline styles + i18n only — both are available before React renders,
     // so the fallback stands on its own even if app styles are implicated.
+    // CSS custom properties adapt to all six palette × mode combinations, while
+    // the fallback values inside var(--token, fallback) keep boot-time crashes
+    // legible if styles.css failed to load.
+    const isDark =
+      typeof document !== "undefined" &&
+      (document.documentElement.dataset.mode === "dark" ||
+        (document.documentElement.dataset.mode !== "light" &&
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-color-scheme: dark)").matches));
+
     return (
       <div
         role="alert"
@@ -40,9 +51,12 @@ export class ErrorBoundary extends Component<Props, State> {
           alignItems: "center",
           justifyContent: "center",
           gap: 14,
-          background: "#16140f",
-          color: "#e8e3d8",
-          fontFamily: "-apple-system, BlinkMacSystemFont, sans-serif",
+          background: isDark
+            ? "var(--reader, #1D1E1F)"
+            : "var(--reader, #FBF9F3)",
+          color: isDark ? "var(--ink, #EBE7E4)" : "var(--ink, #1A1816)",
+          fontFamily:
+            "var(--ui, -apple-system, BlinkMacSystemFont, sans-serif)",
           textAlign: "center",
           padding: 32,
         }}
@@ -59,8 +73,12 @@ export class ErrorBoundary extends Component<Props, State> {
             padding: "7px 16px",
             fontSize: 13,
             borderRadius: 7,
-            border: "1px solid rgba(255,255,255,0.2)",
-            background: "rgba(255,255,255,0.08)",
+            border: isDark
+              ? "1px solid var(--hair-strong, rgba(246, 240, 238, 0.15))"
+              : "1px solid var(--hair-strong, rgba(20, 18, 16, 0.14))",
+            background: isDark
+              ? "var(--hover, rgba(246, 240, 238, 0.05))"
+              : "var(--hover, rgba(20, 18, 16, 0.04))",
             color: "inherit",
             cursor: "pointer",
           }}
