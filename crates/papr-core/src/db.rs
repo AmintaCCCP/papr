@@ -3442,6 +3442,8 @@ fn article_filter(query: &ArticleQuery, unread_only: bool) -> (Vec<String>, Vec<
     (where_clauses, binds)
 }
 
+const ARTICLE_SORT_EXPR: &str = "datetime(COALESCE(a.published_at, a.fetched_at))";
+
 /// The non-search ORDER BY clause shared by `list_articles` and
 /// `article_index`. See `list_articles` for why the effective date is wrapped
 /// in `datetime(COALESCE(...))`.
@@ -3451,6 +3453,62 @@ fn article_order(oldest_first: bool) -> &'static str {
     } else {
         "datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC"
     }
+}
+
+/// Build the step-2 `COUNT(*)` SQL and bind list that counts rows strictly
+/// preceding `(sort_key, article_id)` under `article_order(oldest_first)`.
+///
+/// Uses the explicit `OR` form (`sort > ? OR (sort = ? AND a.id > ?)`) rather
+/// than SQLite row-value tuples so the planner turns `ArticleQuery::All` into
+/// `MULTI-INDEX OR` range searches on `idx_articles_sort` instead of a full
+/// index scan. Also mirrors SQLite `ORDER BY` `NULL` ordering (`NULLS FIRST`
+/// in `ASC`, `NULLS LAST` in `DESC`) for unparseable timestamps where
+/// `datetime(...)` evaluates to `NULL`.
+fn article_index_count_query(
+    where_clauses: &[String],
+    base_binds: &[Value],
+    oldest_first: bool,
+    sort_key: Option<&str>,
+    article_id: i64,
+) -> (String, Vec<Value>) {
+    let mut binds = base_binds.to_vec();
+    let keyset_predicate = match (oldest_first, sort_key) {
+        (false, Some(key)) => {
+            binds.push(Value::Text(key.to_string()));
+            binds.push(Value::Text(key.to_string()));
+            binds.push(Value::Integer(article_id));
+            format!(
+                "({ARTICLE_SORT_EXPR} > ? OR ({ARTICLE_SORT_EXPR} = ? AND a.id > ?))"
+            )
+        }
+        (false, None) => {
+            binds.push(Value::Integer(article_id));
+            format!(
+                "({ARTICLE_SORT_EXPR} IS NOT NULL OR ({ARTICLE_SORT_EXPR} IS NULL AND a.id > ?))"
+            )
+        }
+        (true, Some(key)) => {
+            binds.push(Value::Text(key.to_string()));
+            binds.push(Value::Text(key.to_string()));
+            binds.push(Value::Integer(article_id));
+            format!(
+                "({ARTICLE_SORT_EXPR} IS NULL OR {ARTICLE_SORT_EXPR} < ? OR ({ARTICLE_SORT_EXPR} = ? AND a.id < ?))"
+            )
+        }
+        (true, None) => {
+            binds.push(Value::Integer(article_id));
+            format!("({ARTICLE_SORT_EXPR} IS NULL AND a.id < ?)")
+        }
+    };
+    let sql = format!(
+        "SELECT COUNT(*)
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE {where_sql} AND {keyset_predicate}",
+        where_sql = where_clauses.join(" AND "),
+    );
+    (sql, binds)
 }
 
 /// 0-based position of `article_id` within the list `query` would produce under
@@ -3466,29 +3524,49 @@ pub fn article_index(
     article_id: i64,
     triage_filter: Option<TriageFilter>,
 ) -> AppResult<Option<i64>> {
-    let (mut where_clauses, mut binds) = article_filter(query, unread_only);
+    let (mut where_clauses, base_binds) = article_filter(query, unread_only);
     // Must mirror `list_articles_impl` exactly, or paging lands on a different
     // row than the visible window (e.g. folded `low` rows inflate the index).
     if let Some(cond) = triage_condition(query, triage_filter) {
         where_clauses.push(cond.into());
     }
-    let sql = format!(
-        "SELECT pos FROM (
-             SELECT a.id AS aid,
-                    ROW_NUMBER() OVER (ORDER BY {order}) - 1 AS pos
-             FROM articles a JOIN feeds f ON f.id = a.feed_id
-             LEFT JOIN article_triage t ON t.article_id = a.id
-             WHERE {where_sql}
-         ) WHERE aid = ?",
-        order = article_order(oldest_first),
+
+    // Step 1: verify the article belongs to the filtered view and fetch its
+    // canonical sort key (`None` inner value when `datetime(...)` is NULL).
+    let target_sql = format!(
+        "SELECT {ARTICLE_SORT_EXPR}
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE {where_sql} AND a.id = ?",
         where_sql = where_clauses.join(" AND "),
     );
-    binds.push(Value::Integer(article_id));
-    let pos = conn
-        .prepare(&sql)?
-        .query_row(params_from_iter(binds), |r| r.get::<_, i64>(0))
-        .optional()?;
-    Ok(pos)
+    let mut target_binds = base_binds.clone();
+    target_binds.push(Value::Integer(article_id));
+    let Some(sort_key) = conn
+        .prepare(&target_sql)?
+        .query_row(params_from_iter(target_binds), |r| {
+            r.get::<_, Option<String>>(0)
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+
+    // Step 2: count strictly preceding rows with a keyset predicate matching
+    // `article_order(oldest_first)` (avoiding a full-view ROW_NUMBER() window
+    // scan and temp B-tree sorts).
+    let (count_sql, count_binds) = article_index_count_query(
+        &where_clauses,
+        &base_binds,
+        oldest_first,
+        sort_key.as_deref(),
+        article_id,
+    );
+    let pos: i64 = conn
+        .prepare(&count_sql)?
+        .query_row(params_from_iter(count_binds), |r| r.get(0))?;
+    Ok(Some(pos))
 }
 
 /// Build an `ArticleTriageMeta` from the seven columns a triage-aware query
@@ -17539,5 +17617,334 @@ mod tests {
         assert!((timeline[4].1 - 0.0).abs() < 1e-9);
         assert_eq!(timeline[4].2, "milestone");
         assert_eq!(timeline[4].3, None);
+    }
+
+    #[test]
+    fn article_index_matches_list_articles_across_queries_ties_null_dates_and_triage() {
+        let conn = test_conn();
+        let folder_a = create_folder(&conn, "Folder A").unwrap();
+        let folder_b = create_folder(&conn, "Folder B").unwrap();
+        let feed_a = insert_feed(
+            &conn,
+            "https://example.com/a.xml",
+            None,
+            "Feed A",
+            None,
+            SourceType::Rss,
+            Some(folder_a),
+        )
+        .unwrap();
+        let feed_b = insert_feed(
+            &conn,
+            "https://example.com/b.xml",
+            None,
+            "Feed B",
+            None,
+            SourceType::Rss,
+            Some(folder_b),
+        )
+        .unwrap();
+        let tag_rust = create_tag(&conn, "rust").unwrap();
+        let topic_id = create_topic(
+            &conn,
+            &TopicWrite {
+                name: "Systems",
+                description: "",
+                color: "#3b82f6",
+                seed_tags: &[],
+                muted_tags: &[],
+                threshold: 0.6,
+                pinned: false,
+            },
+        )
+        .unwrap();
+
+        #[allow(clippy::too_many_arguments)]
+        let insert_row = |feed_id: i64,
+                          guid: &str,
+                          published_at: Option<&str>,
+                          fetched_at: &str,
+                          is_read: bool,
+                          is_starred: bool,
+                          read_later: bool,
+                          article_kind: &str,
+                          triage_status: Option<&str>|
+         -> i64 {
+            conn.execute(
+                "INSERT INTO articles
+                    (feed_id, guid, title, body_text, published_at, fetched_at,
+                     is_read, is_starred, read_later, article_kind)
+                 VALUES (?1, ?2, ?2, 'body', ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    feed_id,
+                    guid,
+                    published_at,
+                    fetched_at,
+                    is_read,
+                    is_starred,
+                    read_later,
+                    article_kind,
+                ],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            if let Some(status) = triage_status {
+                conn.execute(
+                    "INSERT INTO article_triage (article_id, status, base_score, final_score)
+                     VALUES (?1, ?2, 5.0, 5.0)",
+                    params![id, status],
+                )
+                .unwrap();
+            }
+            id
+        };
+
+        // Mix of distinct timestamps, duplicate timestamps (RFC 3339 + space
+        // form resolving to the exact same `datetime(...)`), NULL published_at
+        // falling back to fetched_at, and unparseable timestamps whose
+        // `datetime(...)` evaluates to SQL NULL.
+        let id_newest = insert_row(
+            feed_a,
+            "newest",
+            Some("2025-05-10T12:00:00+00:00"),
+            "2025-05-10 12:00:00",
+            false,
+            true,
+            false,
+            "normal",
+            Some("high"),
+        );
+        let id_tie_1 = insert_row(
+            feed_a,
+            "tie-1",
+            Some("2025-05-09T08:30:00Z"),
+            "2025-05-09 08:30:00",
+            false,
+            false,
+            true,
+            "normal",
+            Some("normal"),
+        );
+        let id_tie_2 = insert_row(
+            feed_b,
+            "tie-2",
+            None,
+            "2025-05-09 08:30:00",
+            true,
+            true,
+            true,
+            "normal",
+            Some("low"),
+        );
+        let id_tie_3 = insert_row(
+            feed_a,
+            "tie-3",
+            Some("2025-05-09T10:30:00+02:00"),
+            "2025-05-09 09:00:00",
+            false,
+            false,
+            false,
+            "ai_merged",
+            Some("rescued"),
+        );
+        let id_older = insert_row(
+            feed_b,
+            "older",
+            Some("2025-05-01T00:00:00Z"),
+            "2025-05-01 00:00:00",
+            false,
+            false,
+            false,
+            "normal",
+            Some("failed"),
+        );
+        let id_null_dt_1 = insert_row(
+            feed_a,
+            "null-dt-1",
+            Some("not-a-valid-date"),
+            "2025-05-08 00:00:00",
+            false,
+            true,
+            false,
+            "normal",
+            None,
+        );
+        let id_null_dt_2 = insert_row(
+            feed_b,
+            "null-dt-2",
+            Some("also-invalid"),
+            "2025-05-07 00:00:00",
+            true,
+            false,
+            true,
+            "ai_merged",
+            Some("low"),
+        );
+
+        set_article_tag(&conn, id_newest, tag_rust, true).unwrap();
+        set_article_tag(&conn, id_tie_2, tag_rust, true).unwrap();
+        set_article_tag(&conn, id_null_dt_1, tag_rust, true).unwrap();
+        replace_topic_matches(
+            &conn,
+            topic_id,
+            &[
+                (id_tie_1, 0.9, "tag", Some("rust".into())),
+                (id_tie_3, 0.8, "vector", None),
+                (id_null_dt_2, 0.7, "tag", Some("rust".into())),
+            ],
+        )
+        .unwrap();
+
+        let all_ids = [
+            id_newest,
+            id_tie_1,
+            id_tie_2,
+            id_tie_3,
+            id_older,
+            id_null_dt_1,
+            id_null_dt_2,
+            999_999, // nonexistent ID
+        ];
+        let queries = [
+            ArticleQuery::All,
+            ArticleQuery::Unread,
+            ArticleQuery::Starred,
+            ArticleQuery::ReadLater,
+            ArticleQuery::Feed(feed_a),
+            ArticleQuery::Feed(feed_b),
+            ArticleQuery::Folder(folder_a),
+            ArticleQuery::Folder(folder_b),
+            ArticleQuery::Tag(tag_rust),
+            ArticleQuery::Topic(topic_id),
+            ArticleQuery::AiDedup,
+        ];
+        let triage_filters = [
+            None,
+            Some(TriageFilter::All),
+            Some(TriageFilter::Pick),
+            Some(TriageFilter::Untriaged),
+            Some(TriageFilter::Low),
+        ];
+
+        for query in &queries {
+            for unread_only in [false, true] {
+                for oldest_first in [false, true] {
+                    for triage_filter in triage_filters {
+                        let listed = match triage_filter {
+                            None => list_articles(
+                                &conn,
+                                query,
+                                unread_only,
+                                None,
+                                oldest_first,
+                                100,
+                                0,
+                            )
+                            .unwrap(),
+                            Some(tf) => list_articles_with_triage(
+                                &conn,
+                                query,
+                                unread_only,
+                                None,
+                                oldest_first,
+                                100,
+                                0,
+                                tf,
+                            )
+                            .unwrap(),
+                        };
+                        let expected_positions: HashMap<i64, i64> = listed
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, item)| (item.id, idx as i64))
+                            .collect();
+
+                        for &aid in &all_ids {
+                            let actual = article_index(
+                                &conn,
+                                query,
+                                unread_only,
+                                oldest_first,
+                                aid,
+                                triage_filter,
+                            )
+                            .unwrap();
+                            let expected = expected_positions.get(&aid).copied();
+                            assert_eq!(
+                                actual, expected,
+                                "mismatch for query={query:?} unread_only={unread_only} oldest_first={oldest_first} triage={triage_filter:?} aid={aid}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn article_index_query_plan_avoids_window_and_temp_btree_sorts() {
+        let conn = test_conn();
+        let folder_id = create_folder(&conn, "Tech").unwrap();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/plan.xml",
+            None,
+            "Plan Feed",
+            None,
+            SourceType::Rss,
+            Some(folder_id),
+        )
+        .unwrap();
+        let tag_id = create_tag(&conn, "perf").unwrap();
+        add_article(&conn, feed_id, "p1", "Title", "body");
+        let aid: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'p1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        set_article_tag(&conn, aid, tag_id, true).unwrap();
+
+        let explain = |query: &ArticleQuery, oldest_first: bool| -> String {
+            let (where_clauses, base_binds) = article_filter(query, false);
+            let (sql, binds) = article_index_count_query(
+                &where_clauses,
+                &base_binds,
+                oldest_first,
+                Some("2025-05-01 00:00:00"),
+                aid,
+            );
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(params_from_iter(binds), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join(" | ")
+        };
+
+        for (label, query) in [
+            ("All", ArticleQuery::All),
+            ("Folder", ArticleQuery::Folder(folder_id)),
+            ("Feed", ArticleQuery::Feed(feed_id)),
+            ("Tag", ArticleQuery::Tag(tag_id)),
+        ] {
+            for oldest_first in [false, true] {
+                let p = explain(&query, oldest_first);
+                assert!(
+                    !p.contains("USE TEMP B-TREE FOR ORDER BY"),
+                    "{label} (oldest_first={oldest_first}) must not sort with temp B-tree: {p}"
+                );
+                assert!(
+                    !p.contains("CO-ROUTINE"),
+                    "{label} (oldest_first={oldest_first}) must not use a window co-routine: {p}"
+                );
+                if matches!(query, ArticleQuery::All) {
+                    assert!(
+                        p.contains("idx_articles_sort"),
+                        "All (oldest_first={oldest_first}) must use idx_articles_sort range searches: {p}"
+                    );
+                }
+            }
+        }
     }
 }
