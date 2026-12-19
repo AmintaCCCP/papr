@@ -23,7 +23,10 @@
   "crash": {
     "title": "出了点问题",
     "body": "应用遇到意外错误。",
-    "reload": "重新加载"
+    "reload": "重新加载",
+    "paneTitle": "此面板遇到问题",
+    "paneBody": "其余工作区不受影响，可尝试重新加载此面板。",
+    "retry": "重试"
   },
   "tagPicker": {
     "title": "为这篇文章打标签",
@@ -281,6 +284,10 @@
     "imageSaveFailed": "图片保存失败",
     "imageSaved": "图片已保存",
     "loadError": "无法加载这篇文章",
+    "imageUnavailable": "图片无法加载",
+    "webviewErrorTitle": "无法打开原网页",
+    "webviewErrorBody": "内置网页视图启动失败。你可以重试、切换回阅读视图，或在浏览器中打开。",
+    "webviewSwitchToReader": "切换回阅读视图",
     "emptyStartTitle": "我们先从哪里开始？",
     "emptyActionsLabel": "快捷操作",
     "emptySummarizeTimeline": "总结当前时间线",
