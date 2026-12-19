@@ -3735,6 +3735,9 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   cursor: pointer;
   user-select: none;
 }
+.folo-map-row input {
+  accent-color: var(--accent);
+}
 
 /* ── Explore dialog — marketplace gallery of the curated feed directory ── */
 .modal-explore {
@@ -3912,6 +3915,98 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   border-top: 1px solid var(--hair);
 }
 .explore-footer .s-select { width: 240px; }
+
+/* ── Unified Add Source modal (five-tab shell) ── */
+.modal-add-source .add-source-header {
+  padding: 20px 24px 12px;
+  align-items: center;
+}
+.add-source-tabs {
+  padding: 0 24px 14px;
+  border-bottom: 1px solid var(--hair);
+}
+.add-source-seg {
+  display: inline-flex;
+  width: auto;
+  max-width: 100%;
+}
+.add-source-seg .seg-btn {
+  flex: 0 0 auto;
+  padding: 6px 13px;
+  white-space: nowrap;
+}
+.modal-add-source .explore-toolbar {
+  padding-top: 12px;
+}
+.add-source-form-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 22px 24px;
+}
+.add-source-form-inner {
+  max-width: 520px;
+}
+.add-source-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.import-section-title {
+  margin: 0 0 4px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.import-section .modal-hint {
+  margin-bottom: 12px;
+}
+.import-section-divider {
+  margin-top: 22px;
+  padding-top: 20px;
+  border-top: 1px solid var(--hair);
+}
+
+/* Inline RSSHub toolbar when embedded inside Add Source */
+.rsshub-toolbar-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.rsshub-toolbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.rsshub-toolbar-inline .explore-search {
+  flex: 1;
+  min-width: 180px;
+  max-width: 280px;
+  height: 34px;
+}
+.rsshub-toolbar-inline .rsshub-filters {
+  margin-top: 0;
+}
+.rsshub-sub-seg {
+  flex-shrink: 0;
+  width: auto;
+}
+.rsshub-sub-seg .seg-btn {
+  flex: 0 0 auto;
+  padding: 4px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.rsshub-installed-summary {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
 
 /* ====== RSSHub route marketplace (RsshubMarketplaceDialog) ====== */
 .rsshub-tabs {
