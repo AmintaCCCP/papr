@@ -1,40 +1,68 @@
-//! `papr setup` — register an ambient SessionStart integration so every agent
-//! conversation starts with the current unread state already in context.
-//! Supports Claude Code, Codex and OpenCode; installs are idempotent and
-//! repair a stale binary path on re-run.
+//! `papr setup` — register SessionStart hooks (Claude Code, Codex, OpenCode)
+//! and MCP stdio server entries (Claude Desktop, Cursor, Windsurf). Installs
+//! are idempotent and repair a stale binary path on re-run.
 
 use crate::{AxiError, Doc};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Which agent host(s) to wire up.
+/// Which agent host(s) or MCP client(s) to wire up.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum App {
     Claude,
     Codex,
     OpenCode,
+    ClaudeDesktop,
+    Cursor,
+    Windsurf,
 }
 
 impl App {
     fn parse(s: &str) -> Option<Vec<App>> {
         match s {
-            "all" => Some(vec![App::Claude, App::Codex, App::OpenCode]),
+            "all" => Some(vec![
+                App::Claude,
+                App::Codex,
+                App::OpenCode,
+                App::ClaudeDesktop,
+                App::Cursor,
+                App::Windsurf,
+            ]),
+            "mcp" => Some(vec![App::ClaudeDesktop, App::Cursor, App::Windsurf]),
             "claude" => Some(vec![App::Claude]),
             "codex" => Some(vec![App::Codex]),
             "opencode" => Some(vec![App::OpenCode]),
+            "claude-desktop" => Some(vec![App::ClaudeDesktop]),
+            "cursor" => Some(vec![App::Cursor]),
+            "windsurf" => Some(vec![App::Windsurf]),
             _ => None,
         }
     }
 }
 
-pub fn run(app: &str) -> Result<String, AxiError> {
+pub fn run(
+    app: &str,
+    print_only: bool,
+    allow_writes: bool,
+    db_override: Option<&Path>,
+) -> Result<String, AxiError> {
     let apps = App::parse(app).ok_or_else(|| {
         AxiError::usage(
             format!("unknown app target `{app}`"),
-            vec!["Run `papr setup --app all|claude|codex|opencode`".into()],
+            vec![
+                "Run `papr setup --app all|claude|codex|opencode|mcp|claude-desktop|cursor|windsurf`"
+                    .into(),
+            ],
         )
     })?;
     let bin = resolve_bin();
+
+    if print_only {
+        let snippet = mcp_config_snippet(&bin, allow_writes, db_override);
+        return serde_json::to_string_pretty(&snippet)
+            .map(|s| format!("{s}\n"))
+            .map_err(|e| AxiError::runtime(format!("serialize mcp config: {e}")));
+    }
 
     let mut apps_rows: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
@@ -43,6 +71,15 @@ pub fn run(app: &str) -> Result<String, AxiError> {
             App::Claude => ("claude", install_claude(&bin)),
             App::Codex => ("codex", install_codex(&bin)),
             App::OpenCode => ("opencode", install_opencode(&bin)),
+            App::ClaudeDesktop => (
+                "claude-desktop",
+                install_claude_desktop(&bin, allow_writes, db_override),
+            ),
+            App::Cursor => ("cursor", install_cursor(&bin, allow_writes, db_override)),
+            App::Windsurf => (
+                "windsurf",
+                install_windsurf(&bin, allow_writes, db_override),
+            ),
         };
         let row = match result {
             Ok(status) => json!({ "app": name, "status": "ok", "detail": status }),
@@ -67,8 +104,9 @@ pub fn run(app: &str) -> Result<String, AxiError> {
     d.set("setup", json!({ "bin": bin }));
     d.set("apps", Value::Array(apps_rows));
     d.help(vec![
-        "Start a new agent session — the unread dashboard loads automatically".into(),
-        "Run `papr` to preview the context that will be injected".into(),
+        "Restart Claude Desktop / Cursor / Windsurf to pick up the `papr` MCP server".into(),
+        "Run `papr setup --print` to print a copyable MCP JSON snippet".into(),
+        "Run `papr` to preview the SessionStart unread dashboard".into(),
     ]);
     Ok(d.into_toon())
 }
@@ -305,6 +343,149 @@ export const papr = async () => ({{
     Ok(format!("installed → {}", collapse(&file)))
 }
 
+// ───────────────────────────── MCP Clients ─────────────────────────────
+
+fn mcp_server_entry(bin: &str, allow_writes: bool, db_override: Option<&Path>) -> Value {
+    let mut args: Vec<String> = Vec::new();
+    if let Some(db) = db_override {
+        args.push("--db".to_string());
+        args.push(db.display().to_string());
+    }
+    args.push("mcp".to_string());
+    if allow_writes {
+        args.push("--allow-writes".to_string());
+    } else {
+        args.push("--read-only".to_string());
+    }
+    json!({
+        "command": bin,
+        "args": args,
+    })
+}
+
+fn mcp_config_snippet(bin: &str, allow_writes: bool, db_override: Option<&Path>) -> Value {
+    json!({
+        "mcpServers": {
+            "papr": mcp_server_entry(bin, allow_writes, db_override)
+        }
+    })
+}
+
+/// Merge a `mcpServers.papr` entry into a JSON MCP client config file,
+/// preserving every other key and server. Re-running repairs a stale binary
+/// path or updated args in place.
+fn install_mcp_json(
+    file: &Path,
+    bin: &str,
+    allow_writes: bool,
+    db_override: Option<&Path>,
+) -> Result<String, String> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("mkdir {}: {e}", collapse(parent)))?;
+    }
+
+    let mut root: Value = if file.exists() {
+        let text = std::fs::read_to_string(file)
+            .map_err(|e| format!("read {}: {e}", collapse(file)))?;
+        if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|e| format!("{} is not valid JSON: {e}", collapse(file)))?
+        }
+    } else {
+        json!({})
+    };
+
+    let Some(root_obj) = root.as_object_mut() else {
+        return Err(format!("{} root is not a JSON object", collapse(file)));
+    };
+    let servers = root_obj
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}));
+    let Some(servers_obj) = servers.as_object_mut() else {
+        return Err(format!(
+            "{}: `mcpServers` is not a JSON object",
+            collapse(file)
+        ));
+    };
+
+    let existed = servers_obj.contains_key("papr");
+    servers_obj.insert(
+        "papr".to_string(),
+        mcp_server_entry(bin, allow_writes, db_override),
+    );
+
+    let pretty = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("serialize {}: {e}", collapse(file)))?;
+    std::fs::write(file, pretty + "\n")
+        .map_err(|e| format!("write {}: {e}", collapse(file)))?;
+
+    let status = if existed { "updated" } else { "installed" };
+    Ok(format!("{status} → {}", collapse(file)))
+}
+
+fn claude_desktop_config_path() -> Result<PathBuf, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let h = home().map_err(|e| e.message.clone())?;
+        Ok(h.join("Library/Application Support/Claude/claude_desktop_config.json"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let appdata = std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|_| home().map(|h| h.join("AppData/Roaming")))
+            .map_err(|_| "could not resolve APPDATA or HOME".to_string())?;
+        Ok(appdata.join("Claude/claude_desktop_config.json"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                home()
+                    .map(|h| h.join(".config"))
+                    .unwrap_or_else(|_| PathBuf::from(".config"))
+            });
+        Ok(base.join("Claude/claude_desktop_config.json"))
+    }
+}
+
+fn install_claude_desktop(
+    bin: &str,
+    allow_writes: bool,
+    db_override: Option<&Path>,
+) -> Result<String, String> {
+    let file = claude_desktop_config_path()?;
+    install_mcp_json(&file, bin, allow_writes, db_override)
+}
+
+fn install_cursor(
+    bin: &str,
+    allow_writes: bool,
+    db_override: Option<&Path>,
+) -> Result<String, String> {
+    let file = home()
+        .map_err(|e| e.message.clone())?
+        .join(".cursor/mcp.json");
+    install_mcp_json(&file, bin, allow_writes, db_override)
+}
+
+fn install_windsurf(
+    bin: &str,
+    allow_writes: bool,
+    db_override: Option<&Path>,
+) -> Result<String, String> {
+    let file = home()
+        .map_err(|e| e.message.clone())?
+        .join(".codeium/windsurf/mcp_config.json");
+    install_mcp_json(&file, bin, allow_writes, db_override)
+}
+
 fn collapse(p: &std::path::Path) -> String {
     let s = p.display().to_string();
     if let Ok(h) = std::env::var("HOME") {
@@ -317,7 +498,8 @@ fn collapse(p: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_codex_hooks;
+    use super::{ensure_codex_hooks, install_mcp_json, mcp_config_snippet};
+    use serde_json::{json, Value};
 
     #[test]
     fn empty_config_gets_a_clean_features_section() {
@@ -370,5 +552,68 @@ mod tests {
         assert!(out.matches("hooks = true").count() >= 1);
         // The active (non-comment) line is present.
         assert!(out.lines().any(|l| l.trim() == "hooks = true"));
+    }
+
+    #[test]
+    fn mcp_json_install_preserves_siblings_and_repairs_stale_bin() {
+        let dir = std::env::temp_dir().join(format!(
+            "papr-setup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("mcp.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &file,
+            serde_json::to_string_pretty(&json!({
+                "theme": "dark",
+                "mcpServers": {
+                    "other": { "command": "other-mcp", "args": [] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // First install inserts `papr` without clobbering `other` or `theme`.
+        let status1 = install_mcp_json(&file, "/old/path/papr", false, None).unwrap();
+        assert!(status1.starts_with("installed → "));
+        let parsed1: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(parsed1["theme"], "dark");
+        assert_eq!(parsed1["mcpServers"]["other"]["command"], "other-mcp");
+        assert_eq!(parsed1["mcpServers"]["papr"]["command"], "/old/path/papr");
+        assert_eq!(
+            parsed1["mcpServers"]["papr"]["args"],
+            json!(["mcp", "--read-only"])
+        );
+
+        // Second run repairs the stale binary path and updates args.
+        let status2 = install_mcp_json(&file, "/new/bin/papr", true, None).unwrap();
+        assert!(status2.starts_with("updated → "));
+        let parsed2: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(parsed2["mcpServers"]["other"]["command"], "other-mcp");
+        assert_eq!(parsed2["mcpServers"]["papr"]["command"], "/new/bin/papr");
+        assert_eq!(
+            parsed2["mcpServers"]["papr"]["args"],
+            json!(["mcp", "--allow-writes"])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_snippet_includes_optional_db_override() {
+        let snippet = mcp_config_snippet(
+            "papr",
+            false,
+            Some(std::path::Path::new("/tmp/custom.db")),
+        );
+        assert_eq!(snippet["mcpServers"]["papr"]["command"], "papr");
+        assert_eq!(
+            snippet["mcpServers"]["papr"]["args"],
+            json!(["--db", "/tmp/custom.db", "mcp", "--read-only"])
+        );
     }
 }
