@@ -1187,7 +1187,7 @@ fn tool_get_briefing(path: &Path, args: &Value) -> Result<Value, ToolErr> {
 fn tool_list_highlights(path: &Path, args: &Value) -> Result<Value, ToolErr> {
     let article_id = opt_i64(args, "article_id")?;
     let conn = open_ro(path)?;
-    let items = match article_id {
+    let items: Vec<papr_core::models::Highlight> = match article_id {
         Some(id) => db::list_highlights(&conn, id).map_err(db_err)?,
         None => db::list_all_highlights(&conn)
             .map_err(db_err)?

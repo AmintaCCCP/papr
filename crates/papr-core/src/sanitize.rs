@@ -115,8 +115,53 @@ impl FeedSanitizer {
 
         let html = promote_lazy_images(html);
         let builder = self.builder.as_ref().unwrap_or(&BASE_BUILDER);
-        builder.clean(&html).to_string()
+        let cleaned = builder.clean(&html).to_string();
+        filter_code_classes(&cleaned)
     }
+}
+
+/// Returns true iff `token` is a safe syntax-highlighting language class of the
+/// form `language-[a-zA-Z0-9_+-]+` or `lang-[a-zA-Z0-9_+-]+`.
+fn is_safe_code_lang_class(token: &str) -> bool {
+    let rest = token
+        .strip_prefix("language-")
+        .or_else(|| token.strip_prefix("lang-"));
+    rest.is_some_and(|r| {
+        !r.is_empty()
+            && r.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+    })
+}
+
+/// Keep ONLY safe `language-*` / `lang-*` class tokens on `<code>` and `<pre>`
+/// elements, dropping any other classes (and removing the `class` attribute
+/// when nothing survives). Runs on ammonia-sanitized HTML.
+fn filter_code_classes(html: &str) -> String {
+    if !html.contains("class=") {
+        return html.to_string();
+    }
+    let rewrite = rewrite_str(
+        html,
+        RewriteStrSettings {
+            element_content_handlers: vec![element!("code[class], pre[class]", |el| {
+                let kept: Vec<String> = el
+                    .get_attribute("class")
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .filter(|c| is_safe_code_lang_class(c))
+                    .map(str::to_string)
+                    .collect();
+                if kept.is_empty() {
+                    el.remove_attribute("class");
+                } else {
+                    el.set_attribute("class", &kept.join(" ")).ok();
+                }
+                Ok(())
+            })],
+            ..RewriteStrSettings::default()
+        },
+    );
+    rewrite.unwrap_or_else(|_| html.to_string())
 }
 
 /// Sanitize untrusted HTML for safe rendering inside the reader webview.
@@ -138,6 +183,8 @@ fn base_builder() -> Builder<'static> {
     builder
         .link_rel(Some("noopener noreferrer nofollow"))
         .add_generic_attributes(["loading"])
+        .add_tag_attributes("code", ["class"])
+        .add_tag_attributes("pre", ["class"])
         // Allow inline HTML5 video. ammonia's default whitelist drops <video>
         // and <source> entirely, so a feed that embeds a clip with a <video>
         // tag reached the reader as nothing at all. Permit the element plus its
@@ -1063,6 +1110,36 @@ mod tests {
         assert_eq!(
             FeedSanitizer::new(None).sanitize(html),
             sanitize(html, None)
+        );
+    }
+
+    #[test]
+    fn sanitize_keeps_safe_code_language_classes() {
+        let html = r#"<pre class="lang-c++ evil"><code class="language-rust lang-objective_c-2 btn">fn main() {}</code></pre>"#;
+        let out = sanitize(html, None);
+        assert!(
+            out.contains(r#"<pre class="lang-c++">"#),
+            "safe pre lang class dropped or unsafe class kept: {out}"
+        );
+        assert!(
+            out.contains(r#"<code class="language-rust lang-objective_c-2">"#),
+            "safe code language classes dropped or unsafe class kept: {out}"
+        );
+        assert!(!out.contains("evil"), "unsafe class survived: {out}");
+        assert!(!out.contains("btn"), "unsafe class survived: {out}");
+    }
+
+    #[test]
+    fn sanitize_strips_unsafe_classes_from_code_pre_and_other_tags() {
+        let html = r#"<p class="language-rust">hi</p><pre class="not-a-lang"><code class="language- lang-bad!foo">x</code></pre>"#;
+        let out = sanitize(html, None);
+        assert!(
+            out.contains("<p>hi</p>"),
+            "non-code tag kept class attribute: {out}"
+        );
+        assert!(
+            out.contains("<pre><code>x</code></pre>"),
+            "unsafe code/pre classes were not removed: {out}"
         );
     }
 
