@@ -46,6 +46,7 @@ function offerUpdate(update: Update): void {
   useToasts.getState().push({
     text: i18n.t("update.available", { version: update.version }),
     tone: "default",
+    priority: "high",
     // Hold until the user acts; an update prompt shouldn't vanish on its own.
     duration: 3_600_000,
     action: {

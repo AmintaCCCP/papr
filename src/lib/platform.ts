@@ -14,6 +14,8 @@ export const isMac =
 // command-palette hints, the shortcuts cheat sheet — anywhere a label sits
 // next to (or instead of) the actual key.
 export const modKey = isMac ? "⌘" : "Ctrl";
+export const altKey = isMac ? "⌥" : "Alt";
+export const shiftKey = isMac ? "⇧" : "Shift";
 
 // Render a full modifier+key combo the way each platform spells it: macOS
 // concatenates the glyph (⌘K), Windows / Linux use the "Ctrl+K" form.

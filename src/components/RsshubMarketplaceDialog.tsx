@@ -106,6 +106,7 @@ export default function RsshubMarketplaceDialog({
             className="explore-close"
             onClick={onClose}
             aria-label={t("common.close")}
+            title={t("common.close")}
           >
             <Icon name="x" size={16} />
           </button>
@@ -373,11 +374,7 @@ function MarketTab({
                       <span className="rsshub-row-title">
                         {hit.route.name || hit.routePath}
                         {isInstalled && (
-                          <Icon
-                            name="check"
-                            size={12}
-                            color="var(--ok, #2E7D4F)"
-                          />
+                          <Icon name="check" size={12} color="var(--success)" />
                         )}
                       </span>
                       <span className="rsshub-row-path">{hit.routePath}</span>
@@ -665,7 +662,7 @@ function RouteDetail({
         <p
           className="rsshub-field-hint"
           style={{
-            color: testOk ? "var(--ok, #2E7D4F)" : "var(--danger, #CC2936)",
+            color: testOk ? "var(--success)" : "var(--danger)",
           }}
         >
           {testResult}

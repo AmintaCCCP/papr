@@ -786,7 +786,7 @@ describe("AIChatPanel (Global)", () => {
 
   it("guards deleteSession with withUndo recovery and ignores rapid repeat clicks", async () => {
     await i18n.changeLanguage("en");
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
     h.aiChatListSessions.mockResolvedValue([
       {
         id: "sess-1",
@@ -830,7 +830,7 @@ describe("AIChatPanel (Global)", () => {
       expect(h.aiChatDeleteSession).toHaveBeenCalledWith("sess-1");
     } finally {
       vi.useRealTimers();
-      useToasts.setState({ current: null });
+      useToasts.getState().clear();
     }
   });
 });

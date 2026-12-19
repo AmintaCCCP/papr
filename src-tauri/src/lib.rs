@@ -446,6 +446,7 @@ pub fn run() {
             web_server::web_server_status,
             web_server::web_server_start,
             web_server::web_server_stop,
+            web_server::web_server_refresh_pair_code,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Papr")

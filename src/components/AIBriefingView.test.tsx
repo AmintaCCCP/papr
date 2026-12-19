@@ -459,7 +459,7 @@ describe("AIBriefingView", () => {
 
   it("guards briefing deletion with withUndo recovery and ignores rapid repeat clicks", async () => {
     await i18n.changeLanguage("en");
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
     const saved: AiBriefing = {
       id: 7,
       title: "Morning Digest",
@@ -507,7 +507,7 @@ describe("AIBriefingView", () => {
       expect(h.aiDeleteBriefing).toHaveBeenCalledWith(7);
     } finally {
       vi.useRealTimers();
-      useToasts.setState({ current: null });
+      useToasts.getState().clear();
     }
   });
 });
