@@ -29,7 +29,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, Runtime, State, ipc::Channel};
+use tauri::{
+    ipc::{Channel, Response},
+    AppHandle, Emitter, Manager, Runtime, State,
+};
 use tauri_plugin_dialog::DialogExt;
 use url::Url;
 
@@ -1967,6 +1970,10 @@ pub(crate) async fn fetch_image_bytes(
     Err(last_err)
 }
 
+fn image_bytes_response(bytes: Vec<u8>) -> Response {
+    Response::new(bytes)
+}
+
 /// Fetch an image's bytes for the webview — the retry path for images the
 /// webview itself failed to load. See [`fetch_image_bytes`] for why the fetch
 /// lives in Rust.
@@ -1975,9 +1982,10 @@ pub async fn fetch_image(
     state: State<'_, AppState>,
     url: String,
     page_url: Option<String>,
-) -> AppResult<Vec<u8>> {
+) -> AppResult<Response> {
     let http = state.http();
-    fetch_image_bytes(&http, &url, page_url.as_deref()).await
+    let bytes = fetch_image_bytes(&http, &url, page_url.as_deref()).await?;
+    Ok(image_bytes_response(bytes))
 }
 
 /// The reader's "Save image" action. Fetches the bytes through the same
@@ -7917,6 +7925,42 @@ mod tests {
         // Article link identical to the image origin would be a wasted retry.
         let got = referer_candidates("https://ex.com/a.png", Some("https://ex.com/"));
         assert_eq!(got, vec![None, Some("https://ex.com/".to_string())]);
+    }
+
+    #[test]
+    fn image_bytes_response_uses_raw_binary_ipc_body() {
+        use tauri::ipc::IpcResponse;
+
+        let png_bytes = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        let response = image_bytes_response(png_bytes.clone());
+        match response.body().unwrap() {
+            tauri::ipc::InvokeResponseBody::Raw(body) => assert_eq!(body, png_bytes),
+            tauri::ipc::InvokeResponseBody::Json(json) => {
+                panic!("expected raw binary IPC response, got JSON: {json}")
+            }
+        }
+    }
+
+    #[test]
+    fn image_bytes_response_handles_empty_payload() {
+        use tauri::ipc::IpcResponse;
+
+        let response = image_bytes_response(Vec::new());
+        match response.body().unwrap() {
+            tauri::ipc::InvokeResponseBody::Raw(body) => assert!(body.is_empty()),
+            tauri::ipc::InvokeResponseBody::Json(json) => {
+                panic!("expected raw binary IPC response, got JSON: {json}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_image_bytes_rejects_non_http_url() {
+        let http = reqwest::Client::new();
+        let err = fetch_image_bytes(&http, "javascript:alert(1)", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code_str(), "badImageUrl");
     }
 
     // --- AI routing & budget gate ---
