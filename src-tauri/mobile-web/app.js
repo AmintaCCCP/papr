@@ -70,6 +70,38 @@
       briefingDayOne: "近 1 天",
       expandFolder: "展开文件夹",
       collapseFolder: "折叠文件夹",
+      pairTitle: "连接电脑端 Papr",
+      pairExpiredTitle: "配对二维码已过期",
+      pairExpiredDesc: "该配对码已过期或已被使用。请在电脑端「设置 → 同步」点击「刷新二维码」重新扫码，或粘贴 20 位访问 Token。",
+      pairAuthDesc: "当前会话需要重新配对。请在电脑端「设置 → 同步」刷新二维码，或粘贴 20 位访问 Token。",
+      pairTokenLabel: "访问 Token",
+      pairTokenPlaceholder: "输入 20 位访问 Token",
+      pairSubmit: "验证并连接",
+      pairValidating: "正在验证…",
+      pairTokenRequired: "请输入访问 Token",
+      pairTokenInvalid: "Token 无效，请检查电脑端「设置 → 同步」中的访问 Token",
+      pairNeededTitle: "尚未连接到电脑端",
+      pairNeededDesc: "请重新扫描电脑端二维码，或手动输入访问 Token。",
+      pairOpenBtn: "输入 Token",
+      offlineBanner: "无法连接电脑端 Papr（可能已休眠或停止服务）",
+      reconnectingBanner: "正在重新连接电脑端…",
+      retry: "重试",
+      retrying: "重试中…",
+      listLoadErrorTitle: "无法加载文章列表",
+      readerLoadErrorTitle: "无法加载文章内容",
+      markAllTitle: "全部标为已读",
+      markAllConfirmBtn: "确认标为已读",
+      errNetworkOffline: "无法连接电脑端，请确认桌面应用正在运行且处于同一局域网",
+      errTimeout: "请求超时，电脑端可能已休眠或网络较慢",
+      errNoAiKey: "电脑端尚未配置 AI 服务，请在「设置 → AI 与模型」中填写 API Key",
+      errNoArticleBody: "该文章没有可供处理的正文内容",
+      errAiEmpty: "AI 返回了空内容，请重试",
+      errAiIncomplete: "AI 输出被截断，请重试",
+      errAiBudget: "本月 AI 预算已用完。请在电脑端调整预算，或等待预算重置",
+      errArticleChanged: "文章内容在处理过程中发生了变化，请重试",
+      errNoExtractableContent: "未能从该页面提取到正文",
+      errIntegrationUnknown: "该集成未启用或配置已变更，请刷新后重试",
+      errUnauthorized: "未授权，请重新配对",
       more: "更多",
       moreActions: "更多操作",
       openInBrowser: "在浏览器中打开",
@@ -154,6 +186,38 @@
       briefingDayOne: "Last 1 day",
       expandFolder: "Expand folder",
       collapseFolder: "Collapse folder",
+      pairTitle: "Pair with desktop Papr",
+      pairExpiredTitle: "Pairing code expired",
+      pairExpiredDesc: "This QR pairing code has expired or was already used. Click Refresh QR code in desktop Settings → Sync to scan a new one, or paste the 20-character access token below.",
+      pairAuthDesc: "Your session needs to be paired again. Refresh the QR code in desktop Settings → Sync, or paste the 20-character access token below.",
+      pairTokenLabel: "Access token",
+      pairTokenPlaceholder: "Paste 20-character token",
+      pairSubmit: "Connect",
+      pairValidating: "Verifying…",
+      pairTokenRequired: "Please enter the access token",
+      pairTokenInvalid: "Invalid token. Check the access token in desktop Settings → Sync.",
+      pairNeededTitle: "Pairing required",
+      pairNeededDesc: "Scan a fresh QR code from desktop Settings or enter your access token.",
+      pairOpenBtn: "Enter token",
+      offlineBanner: "Desktop host unreachable — Papr may be asleep or stopped",
+      reconnectingBanner: "Reconnecting to desktop…",
+      retry: "Retry",
+      retrying: "Retrying…",
+      listLoadErrorTitle: "Couldn't load articles",
+      readerLoadErrorTitle: "Couldn't load article",
+      markAllTitle: "Mark all as read",
+      markAllConfirmBtn: "Mark all read",
+      errNetworkOffline: "Could not reach desktop Papr. Make sure it is running on the same network.",
+      errTimeout: "Request timed out. The desktop host may be asleep or unreachable.",
+      errNoAiKey: "No AI provider is configured on desktop. Add an API key in Settings → AI & Models.",
+      errNoArticleBody: "This article has no body text to process.",
+      errAiEmpty: "The AI returned an empty response. Try again.",
+      errAiIncomplete: "The AI reply was cut off. Try again.",
+      errAiBudget: "This month's AI budget is used up. Adjust the budget on desktop or wait for it to reset.",
+      errArticleChanged: "The article changed while processing. Try again.",
+      errNoExtractableContent: "Couldn't extract readable content from this page.",
+      errIntegrationUnknown: "This integration is disabled or no longer configured.",
+      errUnauthorized: "Unauthorized — please pair again.",
       more: "More",
       moreActions: "More Actions",
       openInBrowser: "Open in Browser",
@@ -238,6 +302,38 @@
       briefingDayOne: "過去 1 日",
       expandFolder: "フォルダを展開",
       collapseFolder: "フォルダを折りたたむ",
+      pairTitle: "PC 版 Papr とペアリング",
+      pairExpiredTitle: "ペアリングコードの期限切れ",
+      pairExpiredDesc: "この QR ペアリングコードは期限切れまたは使用済みです。PC 側の「設定 → 同期」で「QR コードを更新」を押して再スキャンするか、20 文字のアクセス Token を貼り付けてください。",
+      pairAuthDesc: "再ペアリングが必要です。PC 側の「設定 → 同期」で QR コードを更新するか、20 文字のアクセス Token を貼り付けてください。",
+      pairTokenLabel: "アクセス Token",
+      pairTokenPlaceholder: "20 文字の Token を入力",
+      pairSubmit: "接続",
+      pairValidating: "確認中…",
+      pairTokenRequired: "アクセス Token を入力してください",
+      pairTokenInvalid: "Token が無効です。PC 側の「設定 → 同期」でアクセス Token を確認してください",
+      pairNeededTitle: "ペアリングが必要です",
+      pairNeededDesc: "PC 側の設定から新しい QR コードを読み取るか、アクセス Token を入力してください。",
+      pairOpenBtn: "Token を入力",
+      offlineBanner: "PC 版 Papr に接続できません（スリープ中または停止中の可能性があります）",
+      reconnectingBanner: "PC に再接続中…",
+      retry: "再試行",
+      retrying: "再試行中…",
+      listLoadErrorTitle: "記事一覧を読み込めませんでした",
+      readerLoadErrorTitle: "記事を読み込めませんでした",
+      markAllTitle: "すべて既読にする",
+      markAllConfirmBtn: "すべて既読にする",
+      errNetworkOffline: "PC 版 Papr に接続できませんでした。同じネットワーク上で起動しているか確認してください。",
+      errTimeout: "リクエストがタイムアウトしました。PC がスリープ中か応答していない可能性があります。",
+      errNoAiKey: "PC 側で AI サービスが未設定です。「設定 → AI とモデル」で API キーを設定してください。",
+      errNoArticleBody: "この記事には処理できる本文がありません。",
+      errAiEmpty: "AI の応答が空でした。もう一度お試しください。",
+      errAiIncomplete: "AI の応答が途中で切れました。もう一度お試しください。",
+      errAiBudget: "今月の AI 予算を使い切りました。PC 側で予算を変更するか、リセットまでお待ちください。",
+      errArticleChanged: "処理中に記事の内容が変更されました。もう一度お試しください。",
+      errNoExtractableContent: "このページから本文を抽出できませんでした。",
+      errIntegrationUnknown: "この連携は無効か設定が変更されています。",
+      errUnauthorized: "認証が必要です。再ペアリングしてください。",
       more: "その他",
       moreActions: "その他の操作",
       openInBrowser: "ブラウザで開く",
@@ -312,8 +408,45 @@
     } catch {}
   }
 
+  const LANG_KEY = "papr_mobile_lang";
+  function normalizeLang(raw) {
+    if (!raw || typeof raw !== "string") return null;
+    const lower = raw.trim().toLowerCase();
+    if (lower.startsWith("zh")) return "zh";
+    if (lower.startsWith("ja")) return "ja";
+    if (lower.startsWith("en")) return "en";
+    return null;
+  }
+  function detectInitialLang() {
+    try {
+      const saved = normalizeLang(localStorage.getItem(LANG_KEY));
+      if (saved && I18N[saved]) return saved;
+    } catch {}
+    const candidates = Array.isArray(navigator.languages) && navigator.languages.length
+      ? navigator.languages
+      : [navigator.language];
+    for (const c of candidates) {
+      const norm = normalizeLang(c);
+      if (norm && I18N[norm]) return norm;
+    }
+    return "en";
+  }
+  function saveLang(lang) {
+    try {
+      localStorage.setItem(LANG_KEY, lang);
+    } catch {}
+  }
+  function applyDocumentLang(lang) {
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : lang === "ja" ? "ja" : "en";
+  }
+
   const state = {
-    lang: "zh",
+    lang: detectInitialLang(),
+    connection: navigator.onLine === false ? "offline" : "online",
+    authNeeded: false,
+    listError: null,
+    readerError: null,
+    lastArticleId: null,
     folders: [],
     feeds: [],
     collapsedFolders: loadCollapsedFolders(),
@@ -340,6 +473,7 @@
     briefingScope: "all",
     briefingBusy: false,
   };
+  applyDocumentLang(state.lang);
 
   function tr(key, vars) {
     const dict = I18N[state.lang] || I18N.zh;
@@ -377,47 +511,313 @@
 
   const TOKEN_KEY = "papr_mobile_token";
   function getToken() {
-    return localStorage.getItem(TOKEN_KEY) || "";
+    try {
+      return localStorage.getItem(TOKEN_KEY) || "";
+    } catch {
+      return "";
+    }
   }
   function setToken(t) {
-    if (t) localStorage.setItem(TOKEN_KEY, t);
-    else localStorage.removeItem(TOKEN_KEY);
+    try {
+      if (t) localStorage.setItem(TOKEN_KEY, t);
+      else localStorage.removeItem(TOKEN_KEY);
+    } catch {}
+  }
+
+  const DEFAULT_TIMEOUT_MS = 10000;
+  const LONG_TIMEOUT_MS = 60000;
+
+  function makeApiError(message, extra = {}) {
+    const err = new Error(message);
+    Object.assign(err, extra);
+    return err;
+  }
+
+  function formatApiError(err) {
+    if (!err) return tr("errNetworkOffline");
+    if (err.isTimeout) return tr("errTimeout");
+    if (err.isNetwork) return tr("errNetworkOffline");
+    const raw = String(err.code || err.message || "").trim();
+    if (!raw) return tr("errNetworkOffline");
+    if (/\bnoAiKey\b/.test(raw)) return tr("errNoAiKey");
+    if (/\bnoArticleBody\b/.test(raw)) return tr("errNoArticleBody");
+    if (/\baiEmptyResponse\b/.test(raw)) return tr("errAiEmpty");
+    if (/\baiIncompleteResponse\b/.test(raw)) return tr("errAiIncomplete");
+    if (/\baiBudgetExceeded\b/.test(raw)) return tr("errAiBudget");
+    if (/\barticleChanged\b/.test(raw)) return tr("errArticleChanged");
+    if (/\bnoArticles\b/.test(raw)) return tr("briefingNoArticles");
+    if (/\bdedupUnsupportedScope\b/.test(raw)) return tr("dedupUnsupported");
+    if (/\bdedupAlreadyRunning\b/.test(raw)) return tr("dedupRunning");
+    if (/\bdedupDisabledOnLan\b|\baiConsentRequired\b/.test(raw)) return tr("dedupDisabled");
+    if (/\bnoExtractableContent\b/.test(raw)) return tr("errNoExtractableContent");
+    if (/\bnoArticleUrl\b/.test(raw)) return tr("noUrl");
+    if (/\bintegrationUnknown\b/.test(raw)) return tr("errIntegrationUnknown");
+    if (/\bUnauthorized\b/i.test(raw) || err.status === 401) return tr("errUnauthorized");
+    if (/AbortError|timed?\s*out/i.test(raw)) return tr("errTimeout");
+    if (/Failed to fetch|NetworkError|Load failed/i.test(raw)) return tr("errNetworkOffline");
+    return raw;
+  }
+
+  function renderConnectionBanners() {
+    const ids = [
+      "list-connection-banner",
+      "reader-connection-banner",
+      "briefing-connection-banner",
+    ];
+    const isOffline = state.connection === "offline";
+    const isReconnecting = state.connection === "reconnecting";
+    const visible = isOffline || isReconnecting;
+    const text = isReconnecting ? tr("reconnectingBanner") : tr("offlineBanner");
+    const btnLabel = isReconnecting ? tr("retrying") : tr("retry");
+    for (const id of ids) {
+      const el = $(id);
+      if (!el) continue;
+      el.classList.toggle("hidden", !visible);
+      el.classList.toggle("is-reconnecting", isReconnecting);
+      const textEl = el.querySelector(".connection-text");
+      if (textEl) textEl.textContent = text;
+      const btnEl = el.querySelector(".connection-retry-btn");
+      if (btnEl) {
+        btnEl.textContent = btnLabel;
+        btnEl.disabled = isReconnecting;
+      }
+    }
+  }
+
+  function setConnectionState(next) {
+    if (state.connection === next) return;
+    state.connection = next;
+    renderConnectionBanners();
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    let timedOut = false;
+    let timer = null;
+    if (controller && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+    }
+    try {
+      const res = await fetch(url, {
+        ...options,
+        signal: controller ? controller.signal : options.signal,
+      });
+      return res;
+    } catch (e) {
+      if (timedOut || (e && e.name === "AbortError")) {
+        throw makeApiError("Request timeout", { isNetwork: true, isTimeout: true });
+      }
+      throw makeApiError("Network error", { isNetwork: true, isTimeout: false });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  // ── In-app Pairing Sheet (single-flight) ──
+  let activePairPromise = null;
+  let activePairResolve = null;
+  let pairSubmitting = false;
+  let pairReason = "unauthorized";
+
+  function setPairError(msg) {
+    const errEl = $("pair-error");
+    if (!errEl) return;
+    if (msg) {
+      errEl.textContent = msg;
+      errEl.classList.remove("hidden");
+    } else {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+  }
+
+  function updatePairSheetCopy() {
+    const titleEl = $("pair-title");
+    const descEl = $("pair-desc");
+    const labelEl = $("pair-input-label");
+    const inputEl = $("pair-token-input");
+    const submitEl = $("pair-submit");
+    const cancelEl = $("pair-cancel");
+    if (!titleEl) return;
+    titleEl.textContent = pairReason === "expired" ? tr("pairExpiredTitle") : tr("pairTitle");
+    descEl.textContent = pairReason === "expired" ? tr("pairExpiredDesc") : tr("pairAuthDesc");
+    labelEl.textContent = tr("pairTokenLabel");
+    inputEl.placeholder = tr("pairTokenPlaceholder");
+    submitEl.textContent = pairSubmitting ? tr("pairValidating") : tr("pairSubmit");
+    submitEl.disabled = pairSubmitting;
+    cancelEl.textContent = tr("cancel");
+  }
+
+  function closePairSheet(paired) {
+    $("pair-backdrop").classList.add("hidden");
+    $("pair-sheet").classList.add("hidden");
+    setPairError("");
+    pairSubmitting = false;
+    const resolve = activePairResolve;
+    activePairResolve = null;
+    activePairPromise = null;
+    if (resolve) resolve(Boolean(paired));
+  }
+
+  function requestPairing(reason = "unauthorized") {
+    if (activePairPromise) {
+      if (reason === "expired" && pairReason !== "expired") {
+        pairReason = "expired";
+        updatePairSheetCopy();
+      }
+      return activePairPromise;
+    }
+    pairReason = reason;
+    pairSubmitting = false;
+    updatePairSheetCopy();
+    setPairError("");
+    const inputEl = $("pair-token-input");
+    inputEl.value = "";
+    $("pair-backdrop").classList.remove("hidden");
+    $("pair-sheet").classList.remove("hidden");
+    setTimeout(() => {
+      try {
+        inputEl.focus();
+      } catch {}
+    }, 50);
+    activePairPromise = new Promise((resolve) => {
+      activePairResolve = resolve;
+    });
+    return activePairPromise;
+  }
+
+  async function submitPairForm(e) {
+    e.preventDefault();
+    if (pairSubmitting) return;
+    const inputEl = $("pair-token-input");
+    const candidate = String(inputEl.value || "").trim();
+    if (!candidate) {
+      setPairError(tr("pairTokenRequired"));
+      inputEl.focus();
+      return;
+    }
+    pairSubmitting = true;
+    setPairError("");
+    updatePairSheetCopy();
+    try {
+      const res = await fetchWithTimeout(
+        "/api/auth",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${candidate}`,
+          },
+          body: "{}",
+        },
+        DEFAULT_TIMEOUT_MS,
+      );
+      setConnectionState("online");
+      if (res.ok) {
+        setToken(candidate);
+        state.authNeeded = false;
+        closePairSheet(true);
+        return;
+      }
+      setPairError(tr("pairTokenInvalid"));
+      inputEl.focus();
+    } catch (err) {
+      if (err && err.isNetwork) setConnectionState("offline");
+      setPairError(formatApiError(err));
+    } finally {
+      if (activePairPromise) {
+        pairSubmitting = false;
+        updatePairSheetCopy();
+      }
+    }
+  }
+
+  // ── In-app Confirmation Action Sheet ──
+  let activeConfirmResolve = null;
+
+  function closeConfirmSheet(confirmed) {
+    $("confirm-backdrop").classList.add("hidden");
+    $("confirm-sheet").classList.add("hidden");
+    const resolve = activeConfirmResolve;
+    activeConfirmResolve = null;
+    if (resolve) resolve(Boolean(confirmed));
+  }
+
+  function openConfirmSheet({ title, message, confirmLabel }) {
+    if (activeConfirmResolve) {
+      closeConfirmSheet(false);
+    }
+    $("confirm-title").textContent = title || "";
+    $("confirm-message").textContent = message || "";
+    $("confirm-ok").textContent = confirmLabel || tr("markAllConfirmBtn");
+    $("confirm-cancel").textContent = tr("cancel");
+    $("confirm-backdrop").classList.remove("hidden");
+    $("confirm-sheet").classList.remove("hidden");
+    return new Promise((resolve) => {
+      activeConfirmResolve = resolve;
+    });
   }
 
   async function apiFetch(url, options = {}) {
+    const {
+      timeoutMs = DEFAULT_TIMEOUT_MS,
+      silentAuth = false,
+      _authRetry = false,
+      ...fetchOptions
+    } = options;
     const tok = getToken();
     const headers = {
       "Content-Type": "application/json",
-      ...(options.headers || {}),
+      ...(fetchOptions.headers || {}),
     };
     if (tok) {
       headers.Authorization = `Bearer ${tok}`;
     }
-    const res = await fetch(url, {
-      ...options,
-      headers,
-    });
-    if (res.status === 401) {
-      const entered = window.prompt(
-        state.lang === "en"
-          ? "Enter pairing token from Papr Settings:"
-          : state.lang === "ja"
-          ? "Papr 設定のペアリングトークンを入力してください:"
-          : "请输入电脑端「设置 → 同步」链接中的 token："
+    let res;
+    try {
+      res = await fetchWithTimeout(
+        url,
+        {
+          ...fetchOptions,
+          headers,
+        },
+        timeoutMs,
       );
-      if (entered && entered.trim()) {
-        setToken(entered.trim());
-        await fetch("/api/auth", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${entered.trim()}`,
-          },
-          body: "{}",
-        }).catch(() => {});
-        return apiFetch(url, options);
+    } catch (err) {
+      if (err && err.isNetwork) {
+        setConnectionState("offline");
       }
+      throw err;
     }
+
+    setConnectionState("online");
+
+    if (res.status === 401) {
+      if (silentAuth || _authRetry) {
+        state.authNeeded = true;
+        throw makeApiError("Unauthorized", {
+          status: 401,
+          code: "unauthorized",
+          authCancelled: true,
+        });
+      }
+      const paired = await requestPairing("unauthorized");
+      if (paired) {
+        return apiFetch(url, { ...options, _authRetry: true });
+      }
+      state.authNeeded = true;
+      renderArticleList();
+      throw makeApiError("Unauthorized", {
+        status: 401,
+        code: "unauthorized",
+        authCancelled: true,
+      });
+    }
+
+    state.authNeeded = false;
     const text = await res.text();
     let data = null;
     try {
@@ -426,7 +826,11 @@
       data = null;
     }
     if (!res.ok) {
-      throw new Error((data && data.error) || text || `HTTP ${res.status}`);
+      const code = data && typeof data.error === "string" ? data.error : "";
+      throw makeApiError(code || text || `HTTP ${res.status}`, {
+        status: res.status,
+        code,
+      });
     }
     return data;
   }
@@ -556,7 +960,6 @@
   }
 
   function updateStaticLabels() {
-    document.documentElement.lang = docLang();
     $("search-input").placeholder = tr("searchPlaceholder");
     $("briefing-head-title").textContent = tr("briefing");
     $("more-sheet-title").textContent = tr("moreActions");
@@ -588,6 +991,9 @@
       const key = el.getAttribute("data-i18n");
       if (key) el.textContent = tr(key);
     });
+    applyDocumentLang(state.lang);
+    renderConnectionBanners();
+    updatePairSheetCopy();
   }
 
   function currentCategoryLabel() {
@@ -767,6 +1173,55 @@
     dedupBtn.style.opacity = dedupOk ? "" : "0.35";
 
     const listEl = $("article-list");
+    if (state.loadingList && state.articles.length === 0) {
+      let skeletons = "";
+      for (let i = 0; i < 6; i += 1) {
+        skeletons += `<div class="skeleton-card" aria-hidden="true">
+          <div class="skeleton-body">
+            <div class="skeleton-line is-meta"></div>
+            <div class="skeleton-line is-title"></div>
+            <div class="skeleton-line is-excerpt"></div>
+          </div>
+          ${i % 2 === 0 ? '<div class="skeleton-thumb"></div>' : ""}
+        </div>`;
+      }
+      listEl.innerHTML = skeletons;
+      return;
+    }
+    if (state.authNeeded && state.articles.length === 0) {
+      listEl.innerHTML = `<div class="state-card">
+        <h3 class="state-card-title">${escapeHtml(tr("pairNeededTitle"))}</h3>
+        <p class="state-card-desc">${escapeHtml(tr("pairNeededDesc"))}</p>
+        <div class="state-card-actions">
+          <button type="button" id="list-pair-btn" class="state-card-btn">${escapeHtml(tr("pairOpenBtn"))}</button>
+        </div>
+      </div>`;
+      const pairBtn = $("list-pair-btn");
+      if (pairBtn) {
+        pairBtn.addEventListener("click", async () => {
+          const ok = await requestPairing("unauthorized");
+          if (ok) {
+            await loadBootstrap(false);
+            await loadArticles(true);
+          }
+        });
+      }
+      return;
+    }
+    if (state.listError && state.articles.length === 0) {
+      listEl.innerHTML = `<div class="state-card">
+        <h3 class="state-card-title">${escapeHtml(tr("listLoadErrorTitle"))}</h3>
+        <p class="state-card-desc">${escapeHtml(state.listError)}</p>
+        <div class="state-card-actions">
+          <button type="button" id="list-retry-btn" class="state-card-btn">${escapeHtml(tr("retry"))}</button>
+        </div>
+      </div>`;
+      const retryBtn = $("list-retry-btn");
+      if (retryBtn) {
+        retryBtn.addEventListener("click", () => reconnectNow());
+      }
+      return;
+    }
     if (state.articles.length === 0 && !state.loadingList) {
       listEl.innerHTML = `<div class="empty-state">${escapeHtml(tr("empty"))}</div>`;
       return;
@@ -891,7 +1346,7 @@
 
   async function loadBootstrap(silent = false) {
     try {
-      const data = await apiFetch("/api/bootstrap");
+      const data = await apiFetch("/api/bootstrap", { silentAuth: silent });
       state.folders = data.folders || [];
       state.feeds = data.feeds || [];
       state.counts =
@@ -902,12 +1357,15 @@
       state.translateTargetLang = data.translateTargetLang || "zh";
       if (data.language && I18N[data.language]) {
         state.lang = data.language;
+        saveLang(data.language);
       }
       updateStaticLabels();
       renderDrawer();
       $("current-category-title").textContent = currentCategoryLabel();
+      return true;
     } catch (e) {
-      if (!silent) showToast(e.message);
+      if (!silent && !e.authCancelled && !e.isNetwork) showToast(formatApiError(e));
+      return false;
     }
   }
 
@@ -938,22 +1396,29 @@
   // Fetch `count` rows from `offset` in server-sized pages: one request is
   // clamped to 100, so refreshing a longer loaded list must be batched instead
   // of replacing it with a truncated first page.
-  async function fetchArticles(count, offset) {
+  async function fetchArticles(count, offset, silentAuth = false) {
     const rows = [];
     while (rows.length < count) {
       const limit = Math.min(PAGE_LIMIT, count - rows.length);
-      const page = await apiFetch(`/api/articles?${articleParams(limit, offset + rows.length)}`);
+      const page = await apiFetch(
+        `/api/articles?${articleParams(limit, offset + rows.length)}`,
+        { silentAuth },
+      );
       rows.push(...page);
       if (page.length < limit) break;
     }
     return rows;
   }
 
-  async function loadArticles(reset = true, preserveScroll = false) {
-    if (!reset && loadingMore) return;
+  async function loadArticles(reset = true, preserveScroll = false, silent = false) {
+    if (!reset && loadingMore) return false;
     const seq = reset ? ++listSeq : listSeq;
     if (reset) {
       state.loadingList = true;
+      state.listError = null;
+      if (state.articles.length === 0) {
+        renderArticleList();
+      }
     } else {
       loadingMore = true;
     }
@@ -961,8 +1426,9 @@
     const count = reset && preserveScroll ? Math.max(40, state.articles.length) : 40;
 
     try {
-      const rows = await fetchArticles(count, offset);
-      if (seq !== listSeq) return;
+      const rows = await fetchArticles(count, offset, silent);
+      if (seq !== listSeq) return false;
+      state.listError = null;
       if (reset) {
         const prevScroll = $("article-list").scrollTop;
         state.articles = rows;
@@ -972,12 +1438,26 @@
         state.articles = state.articles.concat(rows.filter((a) => !seen.has(a.id)));
       }
       state.hasMore = rows.length === count;
+      state.loadingList = false;
       renderArticleList();
       // A reload can reshuffle (or filter out) the open article, which moves
       // the prev/next window — keep the floating shortcuts honest.
       updateReaderNav();
+      return true;
     } catch (e) {
-      if (seq === listSeq) showToast(e.message);
+      if (seq === listSeq) {
+        state.loadingList = false;
+        if (!e.authCancelled) {
+          const msg = formatApiError(e);
+          if (state.articles.length === 0) {
+            state.listError = msg;
+          } else if (!silent) {
+            showToast(msg);
+          }
+        }
+        renderArticleList();
+      }
+      return false;
     } finally {
       if (seq === listSeq) state.loadingList = false;
       loadingMore = false;
@@ -998,8 +1478,44 @@
   // history.back() would leave the app instead of popping our own entry.
   let readerEntryPushed = false;
 
+  function renderReaderError(id, msg) {
+    state.readerError = msg;
+    state.currentArticle = null;
+    state.translating = false;
+    state.summarizing = false;
+    closeAllSheets();
+    updateReaderNav();
+    for (const [btnId, cls] of [
+      ["btn-translate", "is-active"],
+      ["btn-summarize", "is-active"],
+      ["btn-star", "is-starred"],
+    ]) {
+      const actionBtn = $(btnId);
+      if (!actionBtn) continue;
+      actionBtn.classList.remove(cls);
+      actionBtn.setAttribute("aria-pressed", "false");
+    }
+    const cached = state.articles.find((x) => x.id === id);
+    if (cached && cached.feedTitle) {
+      $("reader-feed-name").textContent = cached.feedTitle;
+    }
+    $("reader-article").innerHTML = `<div class="state-card">
+      <h3 class="state-card-title">${escapeHtml(tr("readerLoadErrorTitle"))}</h3>
+      <p class="state-card-desc">${escapeHtml(msg)}</p>
+      <div class="state-card-actions">
+        <button type="button" id="reader-retry-btn" class="state-card-btn">${escapeHtml(tr("retry"))}</button>
+      </div>
+    </div>`;
+    const btn = $("reader-retry-btn");
+    if (btn) {
+      btn.addEventListener("click", () => openArticle(id));
+    }
+  }
+
   async function openArticle(id) {
     const seq = ++openSeq;
+    state.lastArticleId = id;
+    state.readerError = null;
     try {
       const detail = await apiFetch(`/api/articles/${id}`);
       if (seq !== openSeq) return;
@@ -1042,12 +1558,24 @@
             if (readMutSeq.get(id) === mutSeq) {
               patchLocalArticle(id, { isRead: false });
               if (state.currentArticle && state.currentArticle.id === id) renderReader();
-              showToast(e.message);
+              if (!e.authCancelled) showToast(formatApiError(e));
             }
           });
       }
     } catch (e) {
-      if (seq === openSeq) showToast(e.message);
+      if (seq === openSeq && !e.authCancelled) {
+        const msg = formatApiError(e);
+        const wasOpen = $("reader-view").classList.contains("active");
+        $("reader-view").classList.add("active");
+        if (!wasOpen && !readerHistoryEntry) {
+          try {
+            window.history.pushState({ paprReader: id }, "");
+            readerHistoryEntry = true;
+            readerEntryPushed = true;
+          } catch {}
+        }
+        renderReaderError(id, msg);
+      }
     }
   }
 
@@ -1222,7 +1750,7 @@
         state.counts.readLater = prevCount;
         renderDrawer();
       }
-      showToast(e.message);
+      if (!e.authCancelled) showToast(formatApiError(e));
     }
   }
 
@@ -1328,6 +1856,7 @@
             const res = await apiFetch(`/api/articles/${a.id}/integration`, {
               method: "POST",
               body: JSON.stringify({ id: item.id }),
+              timeoutMs: LONG_TIMEOUT_MS,
             });
             if (res && res.clientOpen && res.url) {
               showToast(tr("sentTo", { name: item.name }), res.url, tr("openApp"));
@@ -1336,7 +1865,7 @@
               showToast(tr("sentTo", { name: item.name }));
             }
           } catch (e) {
-            showToast(e.message);
+            if (!e.authCancelled) showToast(formatApiError(e));
           }
         });
       });
@@ -1350,11 +1879,38 @@
     const btn = $("sync-btn");
     btn.classList.add("spinning");
     try {
-      await loadBootstrap(silent);
-      await loadArticles(true, preserveScroll);
-      if (!silent) showToast(tr("synced"));
+      const bootOk = await loadBootstrap(silent);
+      if (state.authNeeded) return false;
+      const listOk = await loadArticles(true, preserveScroll, silent);
+      if (!silent && bootOk && listOk) showToast(tr("synced"));
+      return bootOk && listOk;
     } finally {
       btn.classList.remove("spinning");
+    }
+  }
+
+  let reconnectingInFlight = false;
+  async function reconnectNow() {
+    if (reconnectingInFlight) return;
+    reconnectingInFlight = true;
+    setConnectionState("reconnecting");
+    try {
+      const bootOk = await loadBootstrap(true);
+      if (state.authNeeded) return;
+      if (!bootOk) {
+        if (state.connection !== "offline") setConnectionState("offline");
+        return;
+      }
+      await loadArticles(true, state.articles.length > 0, true);
+      if (
+        $("reader-view").classList.contains("active") &&
+        state.readerError &&
+        state.lastArticleId != null
+      ) {
+        await openArticle(state.lastArticleId);
+      }
+    } finally {
+      reconnectingInFlight = false;
     }
   }
 
@@ -1436,7 +1992,9 @@
     if (state.dedupRunId !== runId) return;
     let s;
     try {
-      s = await apiFetch(`/api/dedup/status?runId=${encodeURIComponent(runId)}`);
+      s = await apiFetch(`/api/dedup/status?runId=${encodeURIComponent(runId)}`, {
+        silentAuth: true,
+      });
     } catch (e) {
       // A 404 "unknown runId" is terminal: the job is gone (app restarted, or a
       // newer run replaced it). Any other failure is transient — the server
@@ -1446,6 +2004,8 @@
       if (/unknown runId/i.test(e.message)) {
         stopDedupPolling();
         setDedupBar(null);
+      } else if (e.authCancelled || state.authNeeded || e.status === 401) {
+        return;
       } else {
         dedupPollTimer = setTimeout(() => pollDedup(runId), 2000);
       }
@@ -1502,6 +2062,7 @@
     try {
       const res = await apiFetch("/api/dedup/start", {
         method: "POST",
+        timeoutMs: LONG_TIMEOUT_MS,
         body: JSON.stringify({
           kind: state.query.kind,
           value: state.query.value,
@@ -1518,17 +2079,7 @@
       setDedupBar(tr("dedupScanning", { count: 0 }));
       pollDedup(res.runId);
     } catch (e) {
-      // The server's coded errors are stable ids, not prose — show the
-      // localised line instead of the raw code.
-      showToast(
-        /dedupAlreadyRunning/.test(e.message)
-          ? tr("dedupRunning")
-          : /dedupUnsupportedScope/.test(e.message)
-            ? tr("dedupUnsupported")
-            : /dedupDisabledOnLan|aiConsentRequired/.test(e.message)
-              ? tr("dedupDisabled")
-              : e.message
-      );
+      if (!e.authCancelled) showToast(formatApiError(e));
     } finally {
       btn.classList.remove("spinning");
     }
@@ -1543,7 +2094,7 @@
         body: JSON.stringify({ runId }),
       });
     } catch (e) {
-      showToast(e.message);
+      if (!e.authCancelled) showToast(formatApiError(e));
     }
   }
 
@@ -1628,7 +2179,7 @@
     } catch (e) {
       // Keep the list already on screen (for example the briefing the POST
       // just returned); only the newest request shows the error.
-      if (seq === briefingListSeq) showToast(e.message);
+      if (seq === briefingListSeq && !e.authCancelled) showToast(formatApiError(e));
       return;
     }
     renderBriefing();
@@ -1755,6 +2306,7 @@
     try {
       const res = await apiFetch("/api/briefings/generate", {
         method: "POST",
+        timeoutMs: LONG_TIMEOUT_MS,
         body: JSON.stringify({
           days: state.briefingDays,
           kind,
@@ -1774,22 +2326,7 @@
       }
       await loadBriefings();
     } catch (e) {
-      // Server errors are stable codes, not prose: localise the ones the
-      // user can act on instead of showing e.g. "noAiKey".
-      const msg = String(e.message || "");
-      showToast(
-        /noArticles/.test(msg)
-          ? tr("briefingNoArticles")
-          : /noAiKey/.test(msg)
-            ? tr("briefingAiNotConfigured")
-            : /aiEmptyResponse/.test(msg)
-              ? tr("briefingAiEmpty")
-              : /aiIncompleteResponse/.test(msg)
-                ? tr("briefingAiIncomplete")
-                : /aiBudgetExceeded/.test(msg)
-                  ? tr("briefingAiBudget")
-                  : msg
-      );
+      if (!e.authCancelled) showToast(formatApiError(e));
     } finally {
       state.briefingBusy = false;
       renderBriefingControls();
@@ -1809,7 +2346,12 @@
 
     $("mark-all-btn").addEventListener("click", async () => {
       if (state.search.trim()) return;
-      if (!window.confirm(tr("markAllConfirm"))) return;
+      const confirmed = await openConfirmSheet({
+        title: tr("markAllTitle"),
+        message: tr("markAllConfirm"),
+        confirmLabel: tr("markAllConfirmBtn"),
+      });
+      if (!confirmed) return;
       try {
         await apiFetch("/api/articles/mark-all-read", {
           method: "POST",
@@ -1821,7 +2363,7 @@
         showToast(tr("markedAllRead"));
         await syncNow(true);
       } catch (e) {
-        showToast(e.message);
+        if (!e.authCancelled) showToast(formatApiError(e));
       }
     });
 
@@ -1987,7 +2529,7 @@
           patchLocalArticle(targetId, { isRead: prev });
           if (state.currentArticle && state.currentArticle.id === targetId) renderReader();
         }
-        showToast(e.message);
+        if (!e.authCancelled) showToast(formatApiError(e));
       }
     });
 
@@ -1998,14 +2540,17 @@
       const btn = $("reader-fulltext-btn");
       btn.classList.add("spinning");
       try {
-        const res = await apiFetch(`/api/articles/${targetId}/fulltext`, { method: "POST" });
+        const res = await apiFetch(`/api/articles/${targetId}/fulltext`, {
+          method: "POST",
+          timeoutMs: LONG_TIMEOUT_MS,
+        });
         if (!state.currentArticle || state.currentArticle.id !== targetId) return;
         state.currentArticle.extractedHtml = res.html;
         state.showTranslation = false;
         renderReader();
         showToast(tr("fulltextDone"));
       } catch (e) {
-        showToast(e.message);
+        if (!e.authCancelled) showToast(formatApiError(e));
       } finally {
         btn.classList.remove("spinning");
       }
@@ -2025,6 +2570,7 @@
       try {
         const res = await apiFetch(`/api/articles/${targetId}/translate`, {
           method: "POST",
+          timeoutMs: LONG_TIMEOUT_MS,
           body: JSON.stringify({
             lang: state.translateTargetLang,
             engine: state.translateEngine,
@@ -2036,7 +2582,9 @@
         state.currentArticle.translatedLang = res.translatedLang;
         state.showTranslation = true;
       } catch (e) {
-        if (state.currentArticle && state.currentArticle.id === targetId) showToast(e.message);
+        if (state.currentArticle && state.currentArticle.id === targetId && !e.authCancelled) {
+          showToast(formatApiError(e));
+        }
       } finally {
         if (state.currentArticle && state.currentArticle.id === targetId) {
           state.translating = false;
@@ -2056,12 +2604,17 @@
       state.summarizing = true;
       renderReader();
       try {
-        const res = await apiFetch(`/api/articles/${targetId}/summarize`, { method: "POST" });
+        const res = await apiFetch(`/api/articles/${targetId}/summarize`, {
+          method: "POST",
+          timeoutMs: LONG_TIMEOUT_MS,
+        });
         if (!state.currentArticle || state.currentArticle.id !== targetId) return;
         state.currentArticle.aiSummary = res.summary;
         $("reader-scroll").scrollTo({ top: 0, behavior: "smooth" });
       } catch (e) {
-        if (state.currentArticle && state.currentArticle.id === targetId) showToast(e.message);
+        if (state.currentArticle && state.currentArticle.id === targetId && !e.authCancelled) {
+          showToast(formatApiError(e));
+        }
       } finally {
         if (state.currentArticle && state.currentArticle.id === targetId) {
           state.summarizing = false;
@@ -2091,7 +2644,7 @@
           patchLocalArticle(targetId, { isStarred: prev });
           if (state.currentArticle && state.currentArticle.id === targetId) renderReader();
         }
-        showToast(e.message);
+        if (!e.authCancelled) showToast(formatApiError(e));
       }
     });
 
@@ -2100,23 +2653,56 @@
     $("more-sheet-cancel").addEventListener("click", closeAllSheets);
     $("sheet-cancel").addEventListener("click", closeAllSheets);
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") closeAllSheets();
+      if (e.key !== "Escape") return;
+      if (!$("pair-sheet").classList.contains("hidden")) {
+        closePairSheet(false);
+      } else if (!$("confirm-sheet").classList.contains("hidden")) {
+        closeConfirmSheet(false);
+      } else {
+        closeAllSheets();
+      }
     });
 
+    $("confirm-backdrop").addEventListener("click", () => closeConfirmSheet(false));
+    $("confirm-cancel").addEventListener("click", () => closeConfirmSheet(false));
+    $("confirm-ok").addEventListener("click", () => closeConfirmSheet(true));
+
+    $("pair-form").addEventListener("submit", submitPairForm);
+    $("pair-backdrop").addEventListener("click", () => closePairSheet(false));
+    $("pair-cancel").addEventListener("click", () => closePairSheet(false));
+
+    document.querySelectorAll(".connection-retry-btn").forEach((btn) => {
+      btn.addEventListener("click", () => reconnectNow());
+    });
+
+    window.addEventListener("offline", () => {
+      setConnectionState("offline");
+    });
+    window.addEventListener("online", () => {
+      if (state.connection !== "online") {
+        reconnectNow();
+      }
+    });
     // Sync with PC when returning to app/tab or periodically while visible.
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && !state.authNeeded) {
         syncNow(true, true);
       }
     });
     setInterval(() => {
-      if (document.visibilityState === "visible" && !state.currentArticle) {
+      if (document.visibilityState !== "visible" || state.authNeeded) return;
+      if (state.connection === "offline") {
+        reconnectNow();
+      } else if (!state.currentArticle) {
         syncNow(true, true);
       }
     }, 15000);
   }
 
   async function init() {
+    updateStaticLabels();
+    bindEvents();
+
     const urlParams = new URLSearchParams(window.location.search);
     // Stable link (`/#token=...`): lets an installed PWA authenticate
     // permanently, then strips the credential from the address bar so it never
@@ -2132,46 +2718,86 @@
       setToken(urlToken.trim());
       hadToken = true;
     }
+
+    let pairFailureReason = null;
     const pairCode = urlParams.get("pair");
     if (pairCode && pairCode.trim()) {
       try {
-        const res = await fetch("/api/pair", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code: pairCode.trim() }),
-        });
+        const res = await fetchWithTimeout(
+          "/api/pair",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code: pairCode.trim() }),
+          },
+          DEFAULT_TIMEOUT_MS,
+        );
+        setConnectionState("online");
         if (res.ok) {
           const data = await res.json();
           if (data && data.token) setToken(data.token);
+        } else {
+          pairFailureReason = "expired";
         }
-      } catch {}
+      } catch (err) {
+        if (err && err.isNetwork) {
+          setConnectionState("offline");
+        } else {
+          pairFailureReason = "expired";
+        }
+      }
       window.history.replaceState(null, "", window.location.pathname);
     } else if (hadToken) {
       window.history.replaceState(null, "", window.location.pathname);
-      await fetch("/api/auth", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${getToken()}`,
+      await fetchWithTimeout(
+        "/api/auth",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${getToken()}`,
+          },
+          body: "{}",
         },
-        body: "{}",
-      }).catch(() => {});
+        DEFAULT_TIMEOUT_MS,
+      ).catch((err) => {
+        if (err && err.isNetwork) setConnectionState("offline");
+      });
     } else if (getToken()) {
       // Refresh HttpOnly cookie for <img> requests on session restore
-      await fetch("/api/auth", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${getToken()}`,
+      await fetchWithTimeout(
+        "/api/auth",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${getToken()}`,
+          },
+          body: "{}",
         },
-        body: "{}",
-      }).catch(() => {});
+        DEFAULT_TIMEOUT_MS,
+      ).catch((err) => {
+        if (err && err.isNetwork) setConnectionState("offline");
+      });
     }
+
+    if (pairFailureReason === "expired") {
+      const paired = await requestPairing("expired");
+      if (!paired) {
+        state.authNeeded = true;
+        renderArticleList();
+        return;
+      }
+    }
+
     // No service worker: the LAN server is plain HTTP, and browsers only
     // install SWs on secure origins. "Add to Home Screen" still gives the
     // standalone UI from the manifest.
-    bindEvents();
     await loadBootstrap(false);
+    if (state.authNeeded) {
+      renderArticleList();
+      return;
+    }
     await loadArticles(true);
     // A reload while reading leaves history.state naming the article; reopen
     // it now that the list (and the API token) are ready.

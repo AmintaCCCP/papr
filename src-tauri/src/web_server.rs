@@ -84,6 +84,7 @@ pub struct WebServerStatus {
     pub token: Option<String>,
     pub url: Option<String>,
     pub urls: Vec<String>,
+    pub pair_code_expires_in_secs: Option<u64>,
 }
 
 pub(crate) fn read_saved_port(conn: &rusqlite::Connection) -> u16 {
@@ -235,11 +236,28 @@ fn detect_lan_ips() -> Vec<String> {
     rfc1918
 }
 
+fn active_pair_code(slot: &Option<(String, Instant)>, now: Instant) -> Option<(String, u64)> {
+    slot.as_ref().and_then(|(code, exp)| {
+        let remaining = exp.checked_duration_since(now)?;
+        if remaining.is_zero() {
+            return None;
+        }
+        let secs = remaining.as_secs().max(1);
+        Some((code.clone(), secs))
+    })
+}
+
+fn mint_pair_code(slot: &mut Option<(String, Instant)>, now: Instant) -> (String, u64) {
+    let code = random_code(12);
+    *slot = Some((code.clone(), now + PAIR_CODE_TTL));
+    (code, PAIR_CODE_TTL.as_secs())
+}
+
 fn build_status(
     running: bool,
     port: u16,
     token: Option<String>,
-    pair_code: Option<String>,
+    pair_code: Option<(String, u64)>,
 ) -> WebServerStatus {
     if !running {
         return WebServerStatus {
@@ -248,11 +266,16 @@ fn build_status(
             token: None,
             url: None,
             urls: Vec::new(),
+            pair_code_expires_in_secs: None,
         };
     }
+    let (code_opt, expires_in) = match pair_code {
+        Some((code, secs)) => (Some(code), Some(secs)),
+        None => (None, None),
+    };
     let urls: Vec<String> = detect_lan_ips()
         .into_iter()
-        .map(|ip| match &pair_code {
+        .map(|ip| match &code_opt {
             Some(code) => format!("http://{ip}:{port}/?pair={code}"),
             None => format!("http://{ip}:{port}/"),
         })
@@ -264,6 +287,7 @@ fn build_status(
         token,
         url,
         urls,
+        pair_code_expires_in_secs: expires_in,
     }
 }
 
@@ -276,19 +300,13 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
         if let Some(existing) = guard.as_ref() {
             if existing.port == port {
                 let mut pc = existing.pair_code.lock().unwrap_or_else(|e| e.into_inner());
-                let code = match pc.as_ref() {
-                    Some((c, exp)) if Instant::now() < *exp => c.clone(),
-                    _ => {
-                        let c = random_code(12);
-                        *pc = Some((c.clone(), Instant::now() + PAIR_CODE_TTL));
-                        c
-                    }
-                };
+                let now = Instant::now();
+                let pair = active_pair_code(&pc, now).unwrap_or_else(|| mint_pair_code(&mut pc, now));
                 return Ok(build_status(
                     true,
                     port,
                     Some(existing.token.clone()),
-                    Some(code),
+                    Some(pair),
                 ));
             }
         }
@@ -411,7 +429,12 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
         });
     }
 
-    Ok(build_status(true, port, Some(token), Some(pair_code)))
+    Ok(build_status(
+        true,
+        port,
+        Some(token),
+        Some((pair_code, PAIR_CODE_TTL.as_secs())),
+    ))
 }
 
 async fn stop_server_await(app: &AppHandle) {
@@ -442,15 +465,30 @@ pub async fn web_server_status(state: State<'_, AppState>) -> AppResult<WebServe
         let guard = state.web_server.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|h| {
             let pc = h.pair_code.lock().unwrap_or_else(|e| e.into_inner());
-            let code = pc
-                .as_ref()
-                .filter(|(_, exp)| Instant::now() < *exp)
-                .map(|(c, _)| c.clone());
-            (h.port, h.token.clone(), code)
+            let pair = active_pair_code(&pc, Instant::now());
+            (h.port, h.token.clone(), pair)
         })
     };
-    if let Some((port, token, code)) = running {
-        return Ok(build_status(true, port, Some(token), code));
+    if let Some((port, token, pair)) = running {
+        return Ok(build_status(true, port, Some(token), pair));
+    }
+    let port = state.db.read(read_saved_port).await;
+    Ok(build_status(false, port, None, None))
+}
+
+#[tauri::command]
+pub async fn web_server_refresh_pair_code(state: State<'_, AppState>) -> AppResult<WebServerStatus> {
+    let _op = state.web_server_lock.lock().await;
+    let refreshed = {
+        let guard = state.web_server.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|h| {
+            let mut pc = h.pair_code.lock().unwrap_or_else(|e| e.into_inner());
+            let pair = mint_pair_code(&mut pc, Instant::now());
+            (h.port, h.token.clone(), pair)
+        })
+    };
+    if let Some((port, token, pair)) = refreshed {
+        return Ok(build_status(true, port, Some(token), Some(pair)));
     }
     let port = state.db.read(read_saved_port).await;
     Ok(build_status(false, port, None, None))
@@ -2397,5 +2435,48 @@ mod tests {
         let err = AppError::code("dedupDisabledOnLan");
         assert_eq!(err.code_str(), "dedupDisabledOnLan");
         assert_eq!(dedup_err_resp(err).status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn pair_code_ttl_and_refresh_helpers_work_without_restarting_server() {
+        let now = Instant::now();
+        let mut slot: Option<(String, Instant)> = None;
+
+        // Consumed / empty slot yields None.
+        assert_eq!(active_pair_code(&slot, now), None);
+
+        // Minting produces a 12-char code with full 600s TTL.
+        let (code1, secs1) = mint_pair_code(&mut slot, now);
+        assert_eq!(code1.len(), 12);
+        assert_eq!(secs1, PAIR_CODE_TTL.as_secs());
+
+        // Active check halfway through reports remaining seconds.
+        let half = now + Duration::from_secs(240);
+        let active = active_pair_code(&slot, half).expect("code should still be active");
+        assert_eq!(active.0, code1);
+        assert_eq!(active.1, 360);
+
+        // Once expired, active_pair_code returns None.
+        let expired = now + PAIR_CODE_TTL + Duration::from_secs(1);
+        assert_eq!(active_pair_code(&slot, expired), None);
+
+        // Refreshing mints a fresh code with full TTL while keeping the same status token.
+        let (code2, secs2) = mint_pair_code(&mut slot, expired);
+        assert_eq!(code2.len(), 12);
+        assert_eq!(secs2, PAIR_CODE_TTL.as_secs());
+
+        let status = build_status(true, DEFAULT_PORT, Some("stable-token-12345678".into()), Some((code2.clone(), secs2)));
+        assert!(status.running);
+        assert_eq!(status.token.as_deref(), Some("stable-token-12345678"));
+        assert_eq!(status.pair_code_expires_in_secs, Some(PAIR_CODE_TTL.as_secs()));
+        assert!(status.url.as_deref().unwrap().contains(&format!("?pair={code2}")));
+
+        let consumed_status = build_status(true, DEFAULT_PORT, Some("stable-token-12345678".into()), None);
+        assert_eq!(consumed_status.pair_code_expires_in_secs, None);
+        assert!(!consumed_status.url.as_deref().unwrap().contains("?pair="));
+
+        let stopped_status = build_status(false, DEFAULT_PORT, None, None);
+        assert_eq!(stopped_status.pair_code_expires_in_secs, None);
+        assert!(stopped_status.url.is_none());
     }
 }
