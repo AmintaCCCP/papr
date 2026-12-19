@@ -962,10 +962,17 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
   const qc = useQueryClient();
   const readerFont = useUi((s) => s.readerFont);
   const setReaderFont = useUi((s) => s.setReaderFont);
+  const readerCustomFont = useUi((s) => s.readerCustomFont);
+  const setReaderCustomFont = useUi((s) => s.setReaderCustomFont);
   const readerSize = useUi((s) => s.readerSize);
   const readerLeading = useUi((s) => s.readerLeading);
   const readerWidth = useUi((s) => s.readerWidth);
+  const readerParagraphGap = useUi((s) => s.readerParagraphGap);
+  const readerLetterSpacing = useUi((s) => s.readerLetterSpacing);
+  const readerAlign = useUi((s) => s.readerAlign);
+  const setReaderAlign = useUi((s) => s.setReaderAlign);
   const setReader = useUi((s) => s.setReader);
+  const resetReaderTypography = useUi((s) => s.resetReaderTypography);
   const prefs = useUi((s) => s.prefs);
   const setPref = useUi((s) => s.setPref);
 
@@ -1008,7 +1015,7 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
           label={t("settings.reading.bodyFont")}
           desc={t("settings.reading.bodyFontDesc")}
         >
-          <Segmented
+          <Select
             value={readerFont}
             options={[
               { value: "serif", label: t("settings.reading.serif") },
@@ -1017,10 +1024,31 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
                 value: "hyperlegible",
                 label: t("settings.reading.hyperlegible"),
               },
+              { value: "mono", label: t("settings.reading.mono") },
+              {
+                value: "system-serif",
+                label: t("settings.reading.systemSerif"),
+              },
+              {
+                value: "system-sans",
+                label: t("settings.reading.systemSans"),
+              },
+              { value: "custom", label: t("settings.reading.customFont") },
             ]}
-            onChange={setReaderFont}
+            onChange={(v) => setReaderFont(v as typeof readerFont)}
           />
         </Row>
+        {readerFont === "custom" && (
+          <Row label={t("settings.reading.customFontLabel")}>
+            <input
+              type="text"
+              className="s-input"
+              placeholder={t("settings.reading.customFontPlaceholder")}
+              value={readerCustomFont}
+              onChange={(e) => setReaderCustomFont(e.target.value)}
+            />
+          </Row>
+        )}
         <Row label={t("settings.reading.fontSize")}>
           <Slider
             value={readerSize}
@@ -1039,6 +1067,45 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
             unit="%"
             onChange={(v) => setReader({ readerLeading: v })}
           />
+        </Row>
+        <Row label={t("settings.reading.paragraphGap")}>
+          <Slider
+            value={readerParagraphGap}
+            min={READER_BOUNDS.paragraphGap.min}
+            max={READER_BOUNDS.paragraphGap.max}
+            step={5}
+            unit="%"
+            onChange={(v) => setReader({ readerParagraphGap: v })}
+          />
+        </Row>
+        <Row label={t("settings.reading.letterSpacing")}>
+          <Slider
+            value={readerLetterSpacing}
+            min={READER_BOUNDS.letterSpacing.min}
+            max={READER_BOUNDS.letterSpacing.max}
+            step={1}
+            unit="‰"
+            onChange={(v) => setReader({ readerLetterSpacing: v })}
+          />
+        </Row>
+        <Row label={t("settings.reading.alignment")}>
+          <Segmented
+            value={readerAlign}
+            options={[
+              { value: "left", label: t("settings.reading.alignLeft") },
+              { value: "justify", label: t("settings.reading.alignJustify") },
+            ]}
+            onChange={setReaderAlign}
+          />
+        </Row>
+        <Row label={t("settings.reading.resetTypography")}>
+          <button
+            type="button"
+            className="s-btn"
+            onClick={resetReaderTypography}
+          >
+            {t("settings.reading.resetTypography")}
+          </button>
         </Row>
       </div>
       <div className="settings-group">
@@ -3919,10 +3986,14 @@ function DangerZone({ onToast }: { onToast: (m: string) => void }) {
             "density",
             "viewMode",
             "readerFont",
+            "readerCustomFont",
             "useSerif",
             "readerSize",
             "readerLeading",
             "readerWidth",
+            "readerParagraphGap",
+            "readerLetterSpacing",
+            "readerAlign",
             "collapsedFolders",
           ].includes(k)
         ) {

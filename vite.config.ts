@@ -50,6 +50,12 @@ export default defineConfig(async () => ({
           if (id.includes("/marked/")) {
             return "vendor-marked";
           }
+          if (id.includes("/highlight.js/")) {
+            return "vendor-hljs";
+          }
+          if (id.includes("/katex/")) {
+            return "vendor-katex";
+          }
         },
       },
     },

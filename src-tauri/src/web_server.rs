@@ -2105,6 +2105,80 @@ async fn api_run_integration(app: &AppHandle, article_id: i64, target_id: &str) 
     }))
 }
 
+fn reader_typography_setting(conn: &rusqlite::Connection) -> Value {
+    let raw = db::get_setting(conn, "reader_typography").ok().flatten();
+    let parsed: Option<Value> = raw.as_deref().and_then(|s| serde_json::from_str(s).ok());
+    let obj = parsed.as_ref().and_then(|v| v.as_object());
+
+    let reader_font = obj
+        .and_then(|o| o.get("readerFont"))
+        .and_then(|v| v.as_str())
+        .filter(|f| {
+            matches!(
+                *f,
+                "serif"
+                    | "sans"
+                    | "hyperlegible"
+                    | "mono"
+                    | "system-serif"
+                    | "system-sans"
+                    | "custom"
+            )
+        })
+        .unwrap_or("serif");
+    let reader_custom_font: String = obj
+        .and_then(|o| o.get("readerCustomFont"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ';' | '{' | '}' | '\\' | '"' | '\'' | '`' | '(' | ')' | '<' | '>'))
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let reader_size = obj
+        .and_then(|o| o.get("readerSize"))
+        .and_then(|v| v.as_i64())
+        .map(|n| n.clamp(14, 24))
+        .unwrap_or(17);
+    let reader_leading = obj
+        .and_then(|o| o.get("readerLeading"))
+        .and_then(|v| v.as_i64())
+        .map(|n| n.clamp(130, 200))
+        .unwrap_or(165);
+    let reader_width = obj
+        .and_then(|o| o.get("readerWidth"))
+        .and_then(|v| v.as_i64())
+        .map(|n| n.clamp(520, 840))
+        .unwrap_or(680);
+    let reader_paragraph_gap = obj
+        .and_then(|o| o.get("readerParagraphGap"))
+        .and_then(|v| v.as_i64())
+        .map(|n| n.clamp(60, 200))
+        .unwrap_or(105);
+    let reader_letter_spacing = obj
+        .and_then(|o| o.get("readerLetterSpacing"))
+        .and_then(|v| v.as_i64())
+        .map(|n| n.clamp(-20, 80))
+        .unwrap_or(3);
+    let reader_align = obj
+        .and_then(|o| o.get("readerAlign"))
+        .and_then(|v| v.as_str())
+        .filter(|a| *a == "justify")
+        .unwrap_or("left");
+
+    json!({
+        "readerFont": reader_font,
+        "readerCustomFont": reader_custom_font,
+        "readerSize": reader_size,
+        "readerLeading": reader_leading,
+        "readerWidth": reader_width,
+        "readerParagraphGap": reader_paragraph_gap,
+        "readerLetterSpacing": reader_letter_spacing,
+        "readerAlign": reader_align,
+    })
+}
+
 async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
     let state = app.state::<AppState>();
     state
@@ -2125,6 +2199,7 @@ async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
             let translate_target_lang = translate_target_lang(conn);
             let integrations_raw = db::get_setting(conn, "integrations").ok().flatten();
             let integrations = safe_integration_list(integrations_raw.as_deref());
+            let reader_typography = reader_typography_setting(conn);
 
             Ok(json!({
                 "folders": folders,
@@ -2139,6 +2214,7 @@ async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
                 "translateEngine": translate_engine,
                 "translateTargetLang": translate_target_lang,
                 "integrations": integrations,
+                "readerTypography": reader_typography,
                 // The SPA hides the dedup button unless the desktop owner opted in.
                 "dedupEnabled": db::get_setting(conn, "lan_dedup_enabled")
                     .ok()
