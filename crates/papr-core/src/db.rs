@@ -4212,47 +4212,66 @@ pub fn article_summaries_by_ids(
     conn: &Connection,
     ids: &[i64],
 ) -> AppResult<Vec<ArticleSummary>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen = HashSet::with_capacity(ids.len());
+    let unique_ids: Vec<i64> = ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+
+    let mut by_id: HashMap<i64, ArticleSummary> = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author,
+                    substr(a.body_text,1,{snippet_len}), a.image_url, a.url,
+                    a.published_at, a.is_read, a.is_starred, a.read_later,
+                    a.article_kind,
+                    (SELECT COUNT(*) FROM dedup_merges dm
+                     JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
+                     WHERE dm.merged_article_id = a.id)
+             FROM articles a JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id IN ({placeholders})",
+            snippet_len = PREVIEW_SNIPPET_CHARS,
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(chunk.iter().map(|id| Value::Integer(*id))),
+            |r| {
+                Ok(ArticleSummary {
+                    id: r.get(0)?,
+                    feed_id: r.get(1)?,
+                    feed_title: r.get(2)?,
+                    source_type: r.get(3)?,
+                    title: r.get(4)?,
+                    author: r.get(5)?,
+                    snippet: r.get(6)?,
+                    image_url: r.get(7)?,
+                    url: r.get(8)?,
+                    published_at: r.get(9)?,
+                    is_read: r.get(10)?,
+                    is_starred: r.get(11)?,
+                    read_later: r.get(12)?,
+                    article_kind: r.get(13)?,
+                    merged_source_count: r.get(14)?,
+                    triage: None,
+                })
+            },
+        )?;
+        for row in rows {
+            let summary = row?;
+            by_id.insert(summary.id, summary);
+        }
+    }
+
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
-        let summary = conn
-            .query_row(
-                &format!(
-                    "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author,
-                            substr(a.body_text,1,{snippet_len}), a.image_url, a.url,
-                            a.published_at, a.is_read, a.is_starred, a.read_later,
-                            a.article_kind,
-                            (SELECT COUNT(*) FROM dedup_merges dm
-                             JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
-                             WHERE dm.merged_article_id = a.id)
-                     FROM articles a JOIN feeds f ON f.id = a.feed_id
-                     WHERE a.id = ?1",
-                    snippet_len = PREVIEW_SNIPPET_CHARS,
-                ),
-                params![id],
-                |r| {
-                    Ok(ArticleSummary {
-                        id: r.get(0)?,
-                        feed_id: r.get(1)?,
-                        feed_title: r.get(2)?,
-                        source_type: r.get(3)?,
-                        title: r.get(4)?,
-                        author: r.get(5)?,
-                        snippet: r.get(6)?,
-                        image_url: r.get(7)?,
-                        url: r.get(8)?,
-                        published_at: r.get(9)?,
-                        is_read: r.get(10)?,
-                        is_starred: r.get(11)?,
-                        read_later: r.get(12)?,
-                        article_kind: r.get(13)?,
-                        merged_source_count: r.get(14)?,
-                        triage: None,
-                    })
-                },
-            )
-            .optional()?;
-        if let Some(summary) = summary {
-            out.push(summary);
+        if let Some(summary) = by_id.get(&id) {
+            out.push(summary.clone());
         }
     }
     Ok(out)
@@ -7481,6 +7500,52 @@ pub fn article_ai_tags(conn: &Connection, article_id: i64) -> AppResult<Vec<(Str
         .query_map(params![article_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// The `(normalized, display)` tags extracted for a set of articles, keyed by
+/// article id and preserving `rowid` extraction order per article.
+pub fn article_ai_tags_by_ids(
+    conn: &Connection,
+    article_ids: &[i64],
+) -> AppResult<HashMap<i64, Vec<(String, String)>>> {
+    if article_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut seen = HashSet::with_capacity(article_ids.len());
+    let unique_ids: Vec<i64> = article_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+
+    let mut out: HashMap<i64, Vec<(String, String)>> = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT article_id, tag_norm, tag_display FROM article_ai_tags
+             WHERE article_id IN ({placeholders})
+             ORDER BY article_id, rowid"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(chunk.iter().map(|id| Value::Integer(*id))),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (article_id, tag_norm, tag_display) = row?;
+            out.entry(article_id)
+                .or_default()
+                .push((tag_norm, tag_display));
+        }
+    }
+    Ok(out)
 }
 
 /// Add `delta` to one interest tag. New tags start at `delta`; existing
