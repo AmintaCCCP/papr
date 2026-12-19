@@ -863,7 +863,13 @@ mod tests {
             },
         )
         .unwrap();
-        db::upsert_topic_match(&conn, topic, article, 0.9, "tag", Some("ai")).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO topic_articles
+                (topic_id, article_id, match_score, match_source, matched_tag, matched_at)
+             VALUES (?1, ?2, 0.9, 'tag', 'ai', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+            rusqlite::params![topic, article],
+        )
+        .unwrap();
         let mut map = HashMap::new();
         map.insert(article, parsed(5.0, "ai"));
         apply_triage_results(&conn, &[input(article, "Aging")], &map, "m", 7.5, 4.0).unwrap();
