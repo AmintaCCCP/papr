@@ -11,6 +11,7 @@ pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestio
 mod ai_pipelines;
 mod backing;
 mod commands;
+mod dedup_runner;
 // Article integrations — Cubox / Readwise / Instapaper / Outline / Readeck /
 // Zotero / Obsidian plus custom webhook + URL-scheme senders.
 mod integrations;

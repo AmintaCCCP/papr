@@ -4,6 +4,8 @@ import {
   extractSentencesFromElement,
   extractSentencesFromHtml,
   findSentenceAtPoint,
+  hasReadableTextInElement,
+  hasReadableTextInHtml,
   resolveVoice,
 } from "./tts";
 
@@ -75,6 +77,25 @@ describe("tts sentence extraction", () => {
     } finally {
       root.remove();
     }
+  });
+
+  it("detects readable text in DOM elements and HTML strings without false positives on non-spoken markup", () => {
+    const emptyEl = document.createElement("div");
+    emptyEl.innerHTML =
+      '<img src="a.png" alt="photo" /><script>var x = 1;</script><span aria-hidden="true">Hidden</span><p>&nbsp;...</p>';
+    expect(hasReadableTextInElement(emptyEl)).toBe(false);
+
+    const textEl = document.createElement("div");
+    textEl.innerHTML = '<figure><img src="a.png" /></figure><p>Hello world</p>';
+    expect(hasReadableTextInElement(textEl)).toBe(true);
+
+    expect(
+      hasReadableTextInHtml(
+        '<script>alert("hi")</script><style>body{}</style><img src="a.png" /><p>&nbsp;&mdash;</p>',
+      ),
+    ).toBe(false);
+    expect(hasReadableTextInHtml("<p>Translated batch 1</p>")).toBe(true);
+    expect(hasReadableTextInHtml("<p>第一句话。</p>")).toBe(true);
   });
 });
 
