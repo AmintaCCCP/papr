@@ -66,7 +66,7 @@ const ACCENTS: Record<
 > = {
   paper: {
     light: {
-      accent: "oklch(0.60 0.13 38)",
+      accent: "oklch(0.53 0.13 38)",
       soft: "oklch(0.94 0.04 50)",
       ink: "oklch(0.42 0.10 38)",
     },
@@ -78,12 +78,12 @@ const ACCENTS: Record<
   },
   frost: {
     light: {
-      accent: "#007AFF",
+      accent: "#0060CC",
       soft: "rgba(0, 122, 255, 0.13)",
-      ink: "#0062CC",
+      ink: "#0057B8",
     },
     dark: {
-      accent: "#0A84FF",
+      accent: "#4DA3FF",
       soft: "rgba(10, 132, 255, 0.20)",
       ink: "#6FB4FF",
     },
@@ -95,7 +95,7 @@ const ACCENTS: Record<
       ink: "#003E9E",
     },
     dark: {
-      accent: "#0A84FF",
+      accent: "#4DA3FF",
       soft: "rgba(10, 132, 255, 0.24)",
       ink: "#8CC4FF",
     },
