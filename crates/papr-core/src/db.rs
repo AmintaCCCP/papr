@@ -7200,6 +7200,80 @@ pub fn tool_search_highlights(
 /// `published_at`), the raw bodies the Stage-2 prompt and image extraction
 /// read, and the `folder_id` used to pick the merged article's home feed.
 ///
+/// Maximum number of characters projected from `articles.body_text` for Stage 1
+/// dedup clustering after trimming leading ASCII whitespace. Larger than
+/// `dedup::STAGE1_LEAD_CHARS` (240) so leading Unicode whitespace can still be
+/// trimmed in Rust without truncating the final 240-char lead.
+pub const DEDUP_STAGE1_LEAD_PREFIX_CHARS: usize = 512;
+
+/// Scan-time identity tuple pinned for a dedup candidate so Stage 2 hydration
+/// and [`commit_dedup_cluster`] reject any row whose id, guid, or feed was
+/// recycled or replaced mid-run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedupSourceIdentity {
+    pub id: i64,
+    pub guid: String,
+    pub feed_id: i64,
+    pub feed_url: String,
+}
+
+/// Lightweight Stage 1 candidate projection: carries only the metadata,
+/// scan-time identity, and bounded `body_text` lead needed for Stage 1
+/// clustering — never `content_html`, `extracted_html`, `summary`, `image_url`,
+/// or unbounded `body_text`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedupStage1Candidate {
+    pub id: i64,
+    pub guid: String,
+    pub feed_id: i64,
+    pub feed_url: String,
+    pub feed_title: String,
+    pub title: String,
+    pub effective_date: String,
+    pub lead: String,
+}
+
+impl DedupStage1Candidate {
+    pub fn identity(&self) -> DedupSourceIdentity {
+        DedupSourceIdentity {
+            id: self.id,
+            guid: self.guid.clone(),
+            feed_id: self.feed_id,
+            feed_url: self.feed_url.clone(),
+        }
+    }
+
+    pub fn into_identity(self) -> DedupSourceIdentity {
+        DedupSourceIdentity {
+            id: self.id,
+            guid: self.guid,
+            feed_id: self.feed_id,
+            feed_url: self.feed_url,
+        }
+    }
+}
+
+impl From<&DedupCandidateRow> for DedupStage1Candidate {
+    fn from(row: &DedupCandidateRow) -> Self {
+        let lead = row
+            .body_text
+            .trim_start_matches([' ', '\t', '\n', '\r'])
+            .chars()
+            .take(DEDUP_STAGE1_LEAD_PREFIX_CHARS)
+            .collect();
+        Self {
+            id: row.id,
+            guid: row.guid.clone(),
+            feed_id: row.feed_id,
+            feed_url: row.feed_url.clone(),
+            feed_title: row.feed_title.clone(),
+            title: row.title.clone(),
+            effective_date: row.effective_date.clone(),
+            lead,
+        }
+    }
+}
+
 /// `Clone` so a Stage-2 task can take its cluster's own subset of the run's
 /// candidate list without borrowing the whole run's slice.
 #[derive(Clone)]
@@ -7227,6 +7301,124 @@ pub struct DedupCandidateRow {
     pub summary: Option<String>,
     pub body_text: String,
     pub image_url: Option<String>,
+}
+
+impl DedupCandidateRow {
+    pub fn matches_identity(&self, expected: &DedupSourceIdentity) -> bool {
+        self.id == expected.id
+            && self.guid == expected.guid
+            && self.feed_id == expected.feed_id
+            && self.feed_url == expected.feed_url
+    }
+}
+
+fn map_dedup_candidate_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DedupCandidateRow> {
+    Ok(DedupCandidateRow {
+        id: r.get(0)?,
+        guid: r.get(1)?,
+        feed_id: r.get(2)?,
+        feed_url: r.get(3)?,
+        folder_id: r.get(4)?,
+        feed_title: r.get(5)?,
+        title: r.get(6)?,
+        url: r.get(7)?,
+        published_at: r.get(8)?,
+        effective_date: r.get(9)?,
+        content_html: r.get(10)?,
+        extracted_html: r.get(11)?,
+        summary: r.get(12)?,
+        body_text: r.get(13)?,
+        image_url: r.get(14)?,
+    })
+}
+
+/// Lightweight Stage 1 candidate query: applies the exact same `article_filter`,
+/// `article_kind = 'standard'`, time window, ordering, and `limit` predicates
+/// as [`list_dedup_candidates`], but projects only metadata and a bounded prefix
+/// of `body_text` (`DEDUP_STAGE1_LEAD_PREFIX_CHARS` chars after leading ASCII
+/// whitespace trim) — zero full-body columns.
+pub fn list_dedup_stage1_candidates(
+    conn: &Connection,
+    query: &ArticleQuery,
+    window_hours: i64,
+    limit: i64,
+) -> AppResult<Vec<DedupStage1Candidate>> {
+    let (where_clauses, mut binds) = article_filter(query, true);
+    let modifier = format!("-{window_hours} hours");
+    let sql = format!(
+        "SELECT a.id, a.guid, a.feed_id, f.feed_url, f.title, a.title,
+                datetime(COALESCE(a.published_at, a.fetched_at)) AS effective_date,
+                SUBSTR(LTRIM(a.body_text, ' ' || char(9, 10, 13)), 1, {lead_prefix})
+         FROM articles a JOIN feeds f ON f.id = a.feed_id
+         WHERE {clauses}
+           AND a.article_kind = 'standard'
+           AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', ?)
+         ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC
+         LIMIT ?",
+        lead_prefix = DEDUP_STAGE1_LEAD_PREFIX_CHARS,
+        clauses = where_clauses.join(" AND "),
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    binds.push(Value::Text(modifier));
+    binds.push(Value::Integer(limit));
+    let rows = stmt
+        .query_map(params_from_iter(binds), |r| {
+            Ok(DedupStage1Candidate {
+                id: r.get(0)?,
+                guid: r.get(1)?,
+                feed_id: r.get(2)?,
+                feed_url: r.get(3)?,
+                feed_title: r.get(4)?,
+                title: r.get(5)?,
+                effective_date: r.get(6)?,
+                lead: r.get(7)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Stage 2 batch hydration: loads full [`DedupCandidateRow`] records for a
+/// deduplicated list of shortlisted `article_ids` in a single `WHERE a.id IN (...)`
+/// query (chunked by [`ID_CHUNK`] if the list ever exceeds SQLite bind limits).
+/// Only still-unread `standard` articles are returned; callers also verify each
+/// row against its Stage 1 scan-time [`DedupSourceIdentity`].
+pub fn load_dedup_candidates_by_ids(
+    conn: &Connection,
+    article_ids: &[i64],
+) -> AppResult<HashMap<i64, DedupCandidateRow>> {
+    if article_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut seen = HashSet::with_capacity(article_ids.len());
+    let mut unique_ids = Vec::with_capacity(article_ids.len());
+    for &id in article_ids {
+        if seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+    let mut out = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT a.id, a.guid, a.feed_id, f.feed_url, f.folder_id, f.title, a.title, a.url,
+                    a.published_at,
+                    datetime(COALESCE(a.published_at, a.fetched_at)) AS effective_date,
+                    a.content_html, a.extracted_html, a.summary, a.body_text, a.image_url
+             FROM articles a JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id IN ({placeholders})
+               AND a.is_read = 0
+               AND a.article_kind = 'standard'"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let binds: Vec<Value> = chunk.iter().map(|&id| Value::Integer(id)).collect();
+        let rows = stmt.query_map(params_from_iter(binds), map_dedup_candidate_row)?;
+        for row in rows {
+            let row = row?;
+            out.insert(row.id, row);
+        }
+    }
+    Ok(out)
 }
 
 /// The unread standard articles `query` selects, newest-first, restricted to
@@ -7261,25 +7453,7 @@ pub fn list_dedup_candidates(
     binds.push(Value::Text(modifier));
     binds.push(Value::Integer(limit));
     let rows = stmt
-        .query_map(params_from_iter(binds), |r| {
-            Ok(DedupCandidateRow {
-                id: r.get(0)?,
-                guid: r.get(1)?,
-                feed_id: r.get(2)?,
-                feed_url: r.get(3)?,
-                folder_id: r.get(4)?,
-                feed_title: r.get(5)?,
-                title: r.get(6)?,
-                url: r.get(7)?,
-                published_at: r.get(8)?,
-                effective_date: r.get(9)?,
-                content_html: r.get(10)?,
-                extracted_html: r.get(11)?,
-                summary: r.get(12)?,
-                body_text: r.get(13)?,
-                image_url: r.get(14)?,
-            })
-        })?
+        .query_map(params_from_iter(binds), map_dedup_candidate_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -14754,6 +14928,216 @@ mod tests {
             .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id2], |r| r.get(0))
             .unwrap();
         assert_eq!(untouched_read, 0);
+    }
+
+    #[test]
+    fn dedup_stage1_projection_bounds_lead_and_hydrates_only_shortlisted_ids() {
+        let conn = test_conn();
+        let feed = insert_feed(
+            &conn,
+            "https://example.com/stage1.xml",
+            None,
+            "Stage1 Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        let huge_html = format!("<article><p>{}</p></article>", "H".repeat(25_000));
+        let huge_extracted = format!("<main><p>{}</p></main>", "E".repeat(25_000));
+        let huge_summary = "S".repeat(8_000);
+        let huge_body_ascii_ws = format!("   \t\r\n   {}", "A".repeat(12_000));
+        let huge_body_unicode_ws = format!(
+            "\u{00A0}\u{3000} \n{}",
+            "新闻报道🚀".repeat(2_000)
+        );
+        let huge_body_unshortlisted = "U".repeat(12_000);
+
+        let insert_heavy = |guid: &str, title: &str, body_text: &str, offset: &str, is_read: bool| {
+            conn.execute(
+                "INSERT INTO articles
+                    (feed_id, guid, title, url, published_at, fetched_at,
+                     content_html, extracted_html, summary, body_text, image_url, is_read)
+                 VALUES (?1, ?2, ?3, ?4, datetime('now', ?5), datetime('now', ?5),
+                         ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    feed,
+                    guid,
+                    title,
+                    format!("https://example.com/{guid}"),
+                    offset,
+                    huge_html,
+                    huge_extracted,
+                    huge_summary,
+                    body_text,
+                    format!("https://cdn.example.com/{guid}.jpg"),
+                    i64::from(is_read),
+                ],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        let id1 = insert_heavy("g1", "Shortlisted 1", &huge_body_ascii_ws, "-1 hour", false);
+        let id2 = insert_heavy("g2", "Shortlisted 2", &huge_body_unicode_ws, "-2 hours", false);
+        let id3 = insert_heavy("g3", "Unshortlisted", &huge_body_unshortlisted, "-3 hours", false);
+        let _read = insert_heavy("g4", "Already Read", &huge_body_unshortlisted, "-1 hour", true);
+        let _old = insert_heavy("g5", "Too Old", &huge_body_unshortlisted, "-200 hours", false);
+
+        let stage1 = list_dedup_stage1_candidates(&conn, &ArticleQuery::Feed(feed), 72, 100).unwrap();
+        let legacy = list_dedup_candidates(&conn, &ArticleQuery::Feed(feed), 72, 100).unwrap();
+
+        let stage1_ids: Vec<i64> = stage1.iter().map(|c| c.id).collect();
+        let legacy_ids: Vec<i64> = legacy.iter().map(|c| c.id).collect();
+        assert_eq!(stage1_ids, vec![id1, id2, id3]);
+        assert_eq!(stage1_ids, legacy_ids);
+
+        // Every projected lead is bounded by DEDUP_STAGE1_LEAD_PREFIX_CHARS
+        // (and far smaller than the 12 KB raw body_text).
+        for c in &stage1 {
+            assert!(
+                c.lead.chars().count() <= DEDUP_STAGE1_LEAD_PREFIX_CHARS,
+                "lead exceeded bounded prefix: {} chars",
+                c.lead.chars().count()
+            );
+        }
+        assert!(stage1[0].lead.starts_with("AAAA"));
+        assert!(stage1[1].lead.trim().starts_with("新闻报道🚀"));
+
+        // Stage 1 allocated payload must be >90% smaller than legacy full rows.
+        let stage1_bytes: usize = stage1
+            .iter()
+            .map(|c| {
+                c.guid.len()
+                    + c.feed_url.len()
+                    + c.feed_title.len()
+                    + c.title.len()
+                    + c.effective_date.len()
+                    + c.lead.len()
+            })
+            .sum();
+        let legacy_bytes: usize = legacy
+            .iter()
+            .map(|c| {
+                c.guid.len()
+                    + c.feed_url.len()
+                    + c.feed_title.len()
+                    + c.title.len()
+                    + c.effective_date.len()
+                    + c.content_html.as_deref().map_or(0, str::len)
+                    + c.extracted_html.as_deref().map_or(0, str::len)
+                    + c.summary.as_deref().map_or(0, str::len)
+                    + c.body_text.len()
+                    + c.image_url.as_deref().map_or(0, str::len)
+            })
+            .sum();
+        assert!(
+            stage1_bytes * 10 < legacy_bytes,
+            "expected >90% payload reduction: stage1={stage1_bytes}, legacy={legacy_bytes}"
+        );
+
+        // Empty shortlist returns empty without error.
+        assert!(load_dedup_candidates_by_ids(&conn, &[]).unwrap().is_empty());
+
+        // Shortlisted hydration loads ONLY [id1, id2] (deduplicating repeated IDs)
+        // and never loads unshortlisted id3.
+        let hydrated = load_dedup_candidates_by_ids(&conn, &[id1, id2, id1]).unwrap();
+        assert_eq!(hydrated.len(), 2);
+        assert!(hydrated.contains_key(&id1));
+        assert!(hydrated.contains_key(&id2));
+        assert!(!hydrated.contains_key(&id3));
+        assert_eq!(hydrated[&id1].content_html.as_deref(), Some(huge_html.as_str()));
+        assert_eq!(
+            hydrated[&id1].extracted_html.as_deref(),
+            Some(huge_extracted.as_str())
+        );
+        assert_eq!(hydrated[&id2].body_text, huge_body_unicode_ws);
+    }
+
+    #[test]
+    fn dedup_stage2_hydration_rejects_read_and_drifted_identities_and_chunks() {
+        let conn = test_conn();
+        let feed1 = insert_feed(
+            &conn,
+            "https://example.com/feed-one.xml",
+            None,
+            "Feed One",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let id1 = seed_dedup_article(&conn, feed1, "g1", "A1", "-1 hour", false);
+        let id2 = seed_dedup_article(&conn, feed1, "g2", "A2", "-2 hours", false);
+        let id3 = seed_dedup_article(&conn, feed1, "g3", "B1", "-3 hours", false);
+        let id4 = seed_dedup_article(&conn, feed1, "g4", "B2", "-4 hours", false);
+        let id5 = seed_dedup_article(&conn, feed1, "g5", "C1", "-5 hours", false);
+        let id6 = seed_dedup_article(&conn, feed1, "g6", "C2", "-6 hours", false);
+
+        let stage1 = list_dedup_stage1_candidates(&conn, &ArticleQuery::All, 72, 100).unwrap();
+        let clusters = vec![
+            crate::dedup::ValidatedCluster {
+                topic: "Valid".into(),
+                reason: "same".into(),
+                article_ids: vec![id1, id2],
+            },
+            crate::dedup::ValidatedCluster {
+                topic: "Read mid-run".into(),
+                reason: "same".into(),
+                article_ids: vec![id3, id4],
+            },
+            crate::dedup::ValidatedCluster {
+                topic: "Guid drifted".into(),
+                reason: "same".into(),
+                article_ids: vec![id5, id6],
+            },
+        ];
+        let (shortlisted_ids, identities) =
+            crate::dedup::collect_shortlisted_identities(stage1, &clusters);
+        assert_eq!(shortlisted_ids.len(), 6);
+
+        // Simulate mid-run mutations between Stage 1 and Stage 2 hydration:
+        // - id3 marked read
+        // - id5 deleted and rowid recycled with a different guid
+        conn.execute("UPDATE articles SET is_read = 1 WHERE id = ?1", params![id3])
+            .unwrap();
+        conn.execute("DELETE FROM articles WHERE id = ?1", params![id5])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO articles(id, feed_id, guid, title, published_at, fetched_at, body_text, is_read)
+             VALUES (?1, ?2, 'g5-recycled', 'Recycled', datetime('now', '-1 hour'), datetime('now', '-1 hour'), 'new', 0)",
+            params![id5, feed1],
+        )
+        .unwrap();
+
+        let hydrated = load_dedup_candidates_by_ids(&conn, &shortlisted_ids).unwrap();
+        // id3 is filtered out by `is_read = 0`; id5 is still unread so hydrated,
+        // but fails the scan-time identity check.
+        assert!(!hydrated.contains_key(&id3));
+        assert!(hydrated.contains_key(&id5));
+
+        let valid = crate::dedup::resolve_cluster_sources(&clusters[0], &hydrated, &identities);
+        assert!(valid.is_some());
+        let valid_ids: Vec<i64> = valid.unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(valid_ids, vec![id1, id2]);
+
+        assert!(
+            crate::dedup::resolve_cluster_sources(&clusters[1], &hydrated, &identities).is_none(),
+            "cluster with a read source must be skipped"
+        );
+        assert!(
+            crate::dedup::resolve_cluster_sources(&clusters[2], &hydrated, &identities).is_none(),
+            "cluster with a recycled/drifted guid must be skipped"
+        );
+
+        // Verify chunking when > ID_CHUNK IDs are passed.
+        let mut many_ids: Vec<i64> = (10_000..10_000 + (ID_CHUNK as i64) + 25).collect();
+        many_ids.push(id1);
+        many_ids.push(id2);
+        let chunked = load_dedup_candidates_by_ids(&conn, &many_ids).unwrap();
+        assert_eq!(chunked.len(), 2);
+        assert!(chunked.contains_key(&id1) && chunked.contains_key(&id2));
     }
 
     // ── sync state reconciliation (issue #96) ────────────────────────
