@@ -27,8 +27,8 @@ const TopicHealthDialog = lazy(() => import("./TopicHealthDialog"));
 
 interface Props {
   onAddFeed: () => void;
-  /** Opens the Add-feed dialog on its Explore tab. */
-  onExplore: () => void;
+  /** Deprecated: Explore now lives inside the unified Add Source modal. */
+  onExplore?: () => void;
   onOpenSettings: (section?: string) => void;
   onSearchClick: () => void;
   /** Opens the feed-edit dialog (URL + per-feed settings) for one feed.
@@ -113,7 +113,6 @@ function fetchErrorText(code: string, t: (key: string) => string): string {
 
 function Sidebar({
   onAddFeed,
-  onExplore,
   onOpenSettings,
   onSearchClick,
   onEditFeed,
@@ -1202,14 +1201,6 @@ function Sidebar({
       <div className="sb-footer">
         <button
           type="button"
-          title={t("sidebar.addFeedShortcut")}
-          aria-label={t("sidebar.addFeedShortcut")}
-          onClick={onAddFeed}
-        >
-          <Icon name="plus" size={14} />
-        </button>
-        <button
-          type="button"
           title={t("sidebar.refreshAll")}
           aria-label={t("sidebar.refreshAll")}
           onClick={() => onRefresh()}
@@ -1217,14 +1208,6 @@ function Sidebar({
           className={refreshing ? "spinning" : ""}
         >
           <Icon name="refresh" size={14} />
-        </button>
-        <button
-          type="button"
-          title={t("sidebar.explore")}
-          aria-label={t("sidebar.explore")}
-          onClick={onExplore}
-        >
-          <Icon name="globe" size={14} />
         </button>
         <div className="spacer" />
         <button

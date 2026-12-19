@@ -59,7 +59,7 @@
     "aiDedup": "AI 統合"
   },
   "addFeed": {
-    "title": "フィードを追加",
+    "title": "ソースを追加",
     "hint": "フィードURL、ウェブサイトURL、または YouTube / Reddit / Mastodon のリンクを貼り付けてください — Papr が自動で処理します。",
     "urlLabel": "フィードまたはサイトの URL",
     "folderLabel": "フォルダ",
@@ -68,7 +68,15 @@
     "adding": "追加中…",
     "subscribed": "{{title}} を購読しました",
     "tabFeed": "フィード / URL",
+    "tabExplore": "見つける",
+    "tabRsshub": "RSSHub",
     "tabNewsletter": "ニュースレター",
+    "tabImport": "インポート",
+    "importOpmlTitle": "OPML ファイル",
+    "importOpmlHint": "他の RSS リーダーからエクスポートした OPML または XML ファイルから購読をインポートします。",
+    "importOpmlChoose": "OPML ファイルを選択…",
+    "importOpmlImporting": "インポート中…",
+    "importFoloTitle": "Folo 共有リスト",
     "newsletterHint": "IMAP メールボックスをポーリングして、メールニュースレターを記事として受信します。アプリ専用パスワードを使用してください。",
     "nlTitleLabel": "名前",
     "nlTitlePlaceholder": "名前（任意）",
@@ -200,6 +208,8 @@
     "actionOpenBriefing": "AIブリーフィングを開く",
     "actionRefresh": "すべてのフィードを更新",
     "actionAddFeed": "フィードを追加…",
+    "actionExploreFeeds": "フィードを見つける…",
+    "actionRsshubMarketplace": "RSSHub マーケットプレイス…",
     "actionNewFolder": "新規フォルダ…",
     "actionOpml": "OPMLインポート / エクスポート",
     "actionOpenSettings": "設定を開く…",
@@ -364,12 +374,21 @@
   "settings": {
     "title": "設定",
     "closeTitle": "閉じる (Esc)",
+    "filterPlaceholder": "設定を絞り込む…",
+    "filterEmpty": "一致する設定がありません",
+    "group": {
+      "reading": "閲覧",
+      "content": "コンテンツとトリアージ",
+      "ai": "AI と検索",
+      "system": "システム"
+    },
     "nav": {
       "general": "一般",
       "appearance": "外観",
       "reading": "閲覧",
       "subscriptions": "購読",
       "filters": "フィルター",
+      "triage": "トリアージと重複整理",
       "sync": "同期",
       "integrations": "連携",
       "shortcuts": "ショートカット",
@@ -377,22 +396,25 @@
       "advanced": "詳細設定",
       "about": "情報",
       "parsers": "パーサー",
-      "ai": "AI とモデル"
+      "ai": "AI モデルと予算",
+      "semantic": "意味検索"
     },
     "sub": {
       "general": "フィードの更新、既定の動作、起動方法",
       "appearance": "テーマ、アクセントカラー、密度",
-      "reading": "本文のフォント、文字サイズ、レイアウト",
+      "reading": "本文のフォント、レイアウト、翻訳",
       "subscriptions": "{{count}} 件のフィード",
       "filters": "新着記事へのキーワードルール",
+      "triage": "トリアージ閾値、関心プロファイル、スマート重複整理",
       "sync": "クラウド同期と外部サービス",
       "integrations": "記事を連携サービスに保存",
       "shortcuts": "キーボードショートカット",
       "notifications": "新着記事の通知とバッジ",
-      "advanced": "キャッシュ、ネットワーク、実験的機能",
+      "advanced": "キャッシュ、ネットワーク、ストレージ",
       "about": "バージョン情報とクレジット",
       "parsers": "内蔵パーサーと認証情報",
-      "ai": "クラウド／ローカルモデル、タスク別ルーティング、月次予算ガード"
+      "ai": "クラウド／ローカルモデル、タスク別ルーティング、月次予算ガード",
+      "semantic": "オフラインベクトル検索と関連記事"
     },
     "general": {
       "refresh": "更新",
@@ -471,7 +493,11 @@
       "readingTimeDesc": "記事情報バーに推定読了時間を表示します",
       "openModeTitle": "表示方法",
       "defaultOpenMode": "記事のデフォルト表示",
-      "defaultOpenModeDesc": "記事を開くときのデフォルトの表示方法。フィードごとに上書きできます"
+      "defaultOpenModeDesc": "記事を開くときのデフォルトの表示方法。フィードごとに上書きできます",
+      "translation": "翻訳"
+    },
+    "triage": {
+      "dedupTitle": "スマート重複整理"
     },
     "subscriptions": {
       "searchPlaceholder": "フィードを検索…",
@@ -947,7 +973,7 @@
       "aiPromptDesc": "AI が要約を生成する際の指示です。空欄の場合はプレースホルダーに表示された既定のプロンプトを使用します。変更は新しく生成する要約に適用されます",
       "aiPromptReset": "既定に戻す",
       "translateEngine": "翻訳エンジン",
-      "translateEngineDesc": "記事翻訳の既定エンジン。LLM は上の AI プロバイダーを使用します。Google・DeepL・Bing は独立サービスです。閲覧画面で記事ごとに一時的に切り替えられます",
+      "translateEngineDesc": "記事翻訳の既定エンジン。LLM は「AI モデルと予算」で設定したプロバイダーを使用します。Google・DeepL・Bing は独立サービスです。閲覧画面で記事ごとに一時的に切り替えられます",
       "translateEngineLabel": "翻訳エンジン",
       "translateEngineLlm": "LLM（上の AI プロバイダー）",
       "translateLang": "翻訳言語",
@@ -1017,7 +1043,9 @@
       "semanticDownload": "オフラインモデルをダウンロード（約 118MB）",
       "semanticDownloading": "ダウンロード中",
       "semanticDeleteModel": "モデルを削除",
+      "semanticModelStatus": "モデルの状態",
       "semanticModelReady": "モデルの準備完了",
+      "semanticProgressLabel": "インデックス進捗",
       "semanticIndexProgress": "{{indexed}} / {{total}} 件をインデックス済み · {{pct}}%",
       "semanticPause": "インデックスを一時停止",
       "semanticResume": "インデックスを再開",

@@ -123,9 +123,15 @@ vi.mock("./components/SettingsDialog", () => ({
   ),
 }));
 
-vi.mock("./components/RsshubMarketplaceDialog", () => ({
-  default: ({ onClose }: { onClose: () => void }) => (
-    <div data-testid="mock-rsshub-market">
+vi.mock("./components/AddFeedDialog", () => ({
+  default: ({
+    onClose,
+    initialTab,
+  }: {
+    onClose: () => void;
+    initialTab?: string;
+  }) => (
+    <div data-testid="mock-add-source" data-initial-tab={initialTab ?? ""}>
       <button type="button" onClick={onClose}>
         Close Marketplace
       </button>
@@ -162,7 +168,7 @@ afterEach(() => {
 });
 
 describe("App modalOpen guard and pane-level ErrorBoundary isolation", () => {
-  it("keeps modalOpen true while RsshubMarketplaceDialog is open and resets it on close", async () => {
+  it("keeps modalOpen true while AddFeedDialog (RSSHub tab) is open and resets it on close", async () => {
     renderApp();
     expect(useUi.getState().modalOpen).toBe(false);
 
@@ -174,13 +180,15 @@ describe("App modalOpen guard and pane-level ErrorBoundary isolation", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "RSSHub Marketplace" }));
     await waitFor(() => {
-      expect(screen.getByTestId("mock-rsshub-market")).toBeTruthy();
+      const dialog = screen.getByTestId("mock-add-source");
+      expect(dialog).toBeTruthy();
+      expect(dialog.getAttribute("data-initial-tab")).toBe("rsshub");
       expect(useUi.getState().modalOpen).toBe(true);
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Close Marketplace" }));
     await waitFor(() => {
-      expect(screen.queryByTestId("mock-rsshub-market")).toBeNull();
+      expect(screen.queryByTestId("mock-add-source")).toBeNull();
       expect(useUi.getState().modalOpen).toBe(false);
     });
   });

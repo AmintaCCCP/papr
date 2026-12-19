@@ -14,6 +14,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "./api";
+import type { AddSourceTab } from "./components/AddFeedDialog";
 import ArticleList from "./components/ArticleList";
 import BudgetGuardBanner from "./components/BudgetGuardBanner";
 import type { CommandAction } from "./components/CommandPalette";
@@ -27,6 +28,11 @@ import WelcomeCanvas from "./components/WelcomeCanvas";
 import { useArticleActions } from "./hooks/articleActions";
 import { readCurrentItems } from "./lib/currentList";
 import { isComposingKey } from "./lib/ime";
+import {
+  resolveSettingsSection,
+  SETTINGS_OPEN_EVENT,
+  type SettingsSectionId,
+} from "./lib/settingsNav";
 import { checkForUpdates } from "./lib/updater";
 import type { Palette, ResolvedMode } from "./store";
 import {
@@ -44,11 +50,7 @@ const AIBriefingView = lazy(() => import("./components/AIBriefingView"));
 const AIChatPanel = lazy(() => import("./components/AIChatPanel"));
 const CommandPalette = lazy(() => import("./components/CommandPalette"));
 const EditFeedDialog = lazy(() => import("./components/EditFeedDialog"));
-const ExploreDialog = lazy(() => import("./components/ExploreDialog"));
 const PromptDialog = lazy(() => import("./components/PromptDialog"));
-const RsshubMarketplaceDialog = lazy(
-  () => import("./components/RsshubMarketplaceDialog"),
-);
 const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
 const ShortcutsOverlay = lazy(() => import("./components/ShortcutsOverlay"));
 
@@ -161,17 +163,18 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [cpOpen, setCpOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
-  const [settings, setSettings] = useState<{ open: boolean; section?: string }>(
-    {
-      open: false,
-    },
-  );
-  const [addFeed, setAddFeed] = useState(false);
+  const [settings, setSettings] = useState<{
+    open: boolean;
+    section?: SettingsSectionId;
+  }>({
+    open: false,
+  });
+  const [addSource, setAddSource] = useState<{
+    open: boolean;
+    tab?: AddSourceTab;
+  }>({ open: false });
   // Feed URL handed over by a `papr://subscribe` deep link (browser extension).
   const [addFeedUrl, setAddFeedUrl] = useState<string | undefined>(undefined);
-  // The standalone Explore (curated-directory marketplace) dialog.
-  const [explore, setExplore] = useState(false);
-  const [rsshubMarket, setRsshubMarket] = useState(false);
   const [newFolder, setNewFolder] = useState(false);
   // The sidebar's feed-edit dialog (URL + per-feed settings). Owned here — not
   // in the Sidebar — so its open state joins the modal mirror below and the
@@ -189,9 +192,7 @@ export default function App() {
       cpOpen ||
         shortcutsOpen ||
         settings.open ||
-        addFeed ||
-        explore ||
-        rsshubMarket ||
+        addSource.open ||
         newFolder ||
         !!editFeed ||
         topicModalCount > 0,
@@ -200,9 +201,7 @@ export default function App() {
     cpOpen,
     shortcutsOpen,
     settings.open,
-    addFeed,
-    explore,
-    rsshubMarket,
+    addSource.open,
     newFolder,
     editFeed,
     topicModalCount,
@@ -430,7 +429,7 @@ export default function App() {
   useEffect(() => {
     const un = listen<string>("deep-link-subscribe", (e) => {
       setAddFeedUrl(e.payload);
-      setAddFeed(true);
+      setAddSource({ open: true, tab: "feed" });
     });
     // A cold-start link arrives during the backend's `setup()` — before this
     // listener exists — so the `emit` above is dropped. The backend buffers
@@ -441,7 +440,7 @@ export default function App() {
       .then((url) => {
         if (url) {
           setAddFeedUrl(url);
-          setAddFeed(true);
+          setAddSource({ open: true, tab: "feed" });
         }
       })
       .catch(() => {});
@@ -513,11 +512,26 @@ export default function App() {
   }, [actions, showToast, t]);
 
   const openSettings = useCallback(
-    (section?: string) => setSettings({ open: true, section }),
+    (section?: string) =>
+      setSettings({
+        open: true,
+        section:
+          section !== undefined ? resolveSettingsSection(section) : undefined,
+      }),
     [],
   );
-  const handleAddFeed = useCallback(() => setAddFeed(true), []);
-  const handleExplore = useCallback(() => setExplore(true), []);
+  const openAddSource = useCallback(
+    (tab: AddSourceTab = "feed") => setAddSource({ open: true, tab }),
+    [],
+  );
+  const handleAddFeed = useCallback(
+    () => openAddSource("feed"),
+    [openAddSource],
+  );
+  const handleExplore = useCallback(
+    () => openAddSource("explore"),
+    [openAddSource],
+  );
   const handleSearchClick = useCallback(() => setCpOpen(true), []);
   const handleEditFeed = useCallback((feed: Feed) => setEditFeed(feed), []);
   const handleCloseAiChat = useCallback(
@@ -576,11 +590,11 @@ export default function App() {
   // must be opened by its host, never on top of a topic dialog.
   useEffect(() => {
     const onOpen = (e: Event) => {
-      const section = (e as CustomEvent<string>).detail;
-      setSettings({ open: true, section });
+      const detail = (e as CustomEvent<unknown>).detail;
+      setSettings({ open: true, section: resolveSettingsSection(detail) });
     };
-    window.addEventListener("papr:open-settings", onOpen);
-    return () => window.removeEventListener("papr:open-settings", onOpen);
+    window.addEventListener(SETTINGS_OPEN_EVENT, onOpen);
+    return () => window.removeEventListener(SETTINGS_OPEN_EVENT, onOpen);
   }, []);
 
   // Toggle the AI summary card. The card renders inline in the reading view,
@@ -637,7 +651,13 @@ export default function App() {
         doRefresh();
         break;
       case "add-feed":
-        setAddFeed(true);
+        openAddSource("feed");
+        break;
+      case "explore-feeds":
+        openAddSource("explore");
+        break;
+      case "rsshub-marketplace":
+        openAddSource("rsshub");
         break;
       case "new-folder":
         setNewFolder(true);
@@ -894,7 +914,7 @@ export default function App() {
             markAllRead();
           } else {
             e.preventDefault();
-            setAddFeed(true);
+            openAddSource("feed");
           }
           break;
         case "d":
@@ -931,7 +951,6 @@ export default function App() {
           <SidebarBoundary briefingOpen={briefingOpen}>
             <Sidebar
               onAddFeed={handleAddFeed}
-              onExplore={handleExplore}
               onOpenSettings={openSettings}
               onSearchClick={handleSearchClick}
               onEditFeed={handleEditFeed}
@@ -1019,21 +1038,18 @@ export default function App() {
           shortcutsOpen,
           settings.open,
           settings.section,
-          addFeed,
-          explore,
+          addSource.open,
+          addSource.tab ?? null,
           editFeed?.id ?? null,
-          rsshubMarket,
           newFolder,
         ]}
         onDismiss={() => {
           setCpOpen(false);
           setShortcutsOpen(false);
           setSettings({ open: false });
-          setAddFeed(false);
+          setAddSource({ open: false });
           setAddFeedUrl(undefined);
-          setExplore(false);
           setEditFeed(null);
-          setRsshubMarket(false);
           setNewFolder(false);
         }}
       >
@@ -1059,30 +1075,31 @@ export default function App() {
               initialSection={settings.section}
               onAddFeed={() => {
                 setSettings({ open: false });
-                setAddFeed(true);
+                openAddSource("feed");
               }}
               onOpenMarketplace={() => {
                 setSettings({ open: false });
-                setRsshubMarket(true);
+                openAddSource("rsshub");
               }}
             />
           )}
 
-          {addFeed && (
+          {addSource.open && (
             <AddFeedDialog
               onClose={() => {
-                setAddFeed(false);
+                setAddSource({ open: false });
                 setAddFeedUrl(undefined);
               }}
               onToast={showToast}
               initialUrl={addFeedUrl}
-            />
-          )}
-
-          {explore && (
-            <ExploreDialog
-              onClose={() => setExplore(false)}
-              onToast={showToast}
+              initialTab={addSource.tab}
+              onOpenEngineSettings={() => {
+                // Both the RSSHub route marketplace entry and the local engine
+                // installer live together in Settings → Parsers.
+                setAddSource({ open: false });
+                setAddFeedUrl(undefined);
+                openSettings("parsers");
+              }}
             />
           )}
 
@@ -1091,20 +1108,6 @@ export default function App() {
               feed={editFeed}
               onToast={showToast}
               onClose={() => setEditFeed(null)}
-            />
-          )}
-
-          {rsshubMarket && (
-            <RsshubMarketplaceDialog
-              onClose={() => setRsshubMarket(false)}
-              onToast={showToast}
-              onOpenEngineSettings={() => {
-                // The browser-flavor engine is installed from the settings page's
-                // engine card (subscriptions section) — same place as the
-                // standard engine.
-                setRsshubMarket(false);
-                openSettings("subscriptions");
-              }}
             />
           )}
 

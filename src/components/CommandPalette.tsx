@@ -8,6 +8,7 @@ import { feedHost, relTime } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { modCombo } from "../lib/platform";
+import { dispatchOpenSettings } from "../lib/settingsNav";
 import { useUi } from "../store";
 import type { ArticleSummary, Feed, SearchMode } from "../types";
 import FeedAvatar from "./FeedAvatar";
@@ -22,6 +23,8 @@ export type CommandAction =
   | "open-briefing"
   | "refresh"
   | "add-feed"
+  | "explore-feeds"
+  | "rsshub-marketplace"
   | "new-folder"
   | "opml"
   | "open-settings"
@@ -110,6 +113,18 @@ const ACTIONS: {
     labelKey: "commandPalette.actionAddFeed",
     hint: "A",
     action: "add-feed",
+  },
+  {
+    icon: "globe",
+    labelKey: "commandPalette.actionExploreFeeds",
+    hint: "",
+    action: "explore-feeds",
+  },
+  {
+    icon: "rss",
+    labelKey: "commandPalette.actionRsshubMarketplace",
+    hint: "",
+    action: "rsshub-marketplace",
   },
   {
     icon: "folder",
@@ -254,9 +269,7 @@ export default function CommandPalette({
 
   const openSemanticSettings = () => {
     onClose();
-    window.dispatchEvent(
-      new CustomEvent("papr:open-settings", { detail: "ai" }),
-    );
+    dispatchOpenSettings("semantic");
   };
 
   const items: Item[] = useMemo(() => {

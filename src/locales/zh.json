@@ -68,7 +68,15 @@
     "adding": "添加中…",
     "subscribed": "已订阅 {{title}}",
     "tabFeed": "订阅源 / 网址",
+    "tabExplore": "探索",
+    "tabRsshub": "RSSHub",
     "tabNewsletter": "邮件通讯",
+    "tabImport": "导入",
+    "importOpmlTitle": "OPML 文件",
+    "importOpmlHint": "从其他 RSS 阅读器导出的 OPML 或 XML 文件批量导入订阅。",
+    "importOpmlChoose": "选择 OPML 文件…",
+    "importOpmlImporting": "导入中…",
+    "importFoloTitle": "Folo 分享列表",
     "newsletterHint": "轮询一个 IMAP 邮箱，把邮件通讯作为文章接收。请使用应用专用密码。",
     "nlTitleLabel": "名称",
     "nlTitlePlaceholder": "名称（可选）",
@@ -200,6 +208,8 @@
     "actionOpenBriefing": "打开 AI 简报",
     "actionRefresh": "刷新所有订阅源",
     "actionAddFeed": "添加订阅源…",
+    "actionExploreFeeds": "探索订阅源…",
+    "actionRsshubMarketplace": "RSSHub 路由市场…",
     "actionNewFolder": "新建文件夹…",
     "actionOpml": "OPML 导入 / 导出",
     "actionOpenSettings": "打开设置…",
@@ -364,12 +374,21 @@
   "settings": {
     "title": "设置",
     "closeTitle": "关闭 (Esc)",
+    "filterPlaceholder": "筛选设置…",
+    "filterEmpty": "没有匹配的设置项",
+    "group": {
+      "reading": "阅读",
+      "content": "内容与分拣",
+      "ai": "AI 与搜索",
+      "system": "系统"
+    },
     "nav": {
       "general": "通用",
       "appearance": "外观",
       "reading": "阅读",
       "subscriptions": "订阅",
       "filters": "过滤规则",
+      "triage": "分拣与去重",
       "sync": "同步",
       "integrations": "集成",
       "shortcuts": "快捷键",
@@ -377,22 +396,25 @@
       "advanced": "高级",
       "about": "关于",
       "parsers": "解析器",
-      "ai": "AI 与模型"
+      "ai": "AI 模型与预算",
+      "semantic": "语义搜索"
     },
     "sub": {
       "general": "订阅源刷新、默认行为、启动方式",
       "appearance": "主题、强调色、密度",
-      "reading": "正文字体、字号、版面",
+      "reading": "正文字体、版面与翻译",
       "subscriptions": "{{count}} 个订阅源",
       "filters": "针对新文章的关键词规则",
+      "triage": "分拣阈值、兴趣画像与智能去重",
       "sync": "云端同步与第三方服务",
       "integrations": "把文章保存到常用服务",
       "shortcuts": "键盘快捷键",
       "notifications": "新文章提醒与角标",
-      "advanced": "缓存、网络、实验功能",
+      "advanced": "缓存、网络与存储",
       "about": "版本信息与致谢",
       "parsers": "内置解析器与凭据",
-      "ai": "云端或本地模型、任务级路由与月度费用护栏"
+      "ai": "云端或本地模型、任务级路由与月度费用护栏",
+      "semantic": "离线向量检索与相关文章"
     },
     "general": {
       "refresh": "刷新",
@@ -471,7 +493,11 @@
       "readingTimeDesc": "在文章信息栏显示估算阅读时长",
       "openModeTitle": "打开方式",
       "defaultOpenMode": "默认打开方式",
-      "defaultOpenModeDesc": "文章默认的打开方式，可在订阅源列表中按源覆盖"
+      "defaultOpenModeDesc": "文章默认的打开方式，可在订阅源列表中按源覆盖",
+      "translation": "翻译"
+    },
+    "triage": {
+      "dedupTitle": "智能去重"
     },
     "subscriptions": {
       "searchPlaceholder": "在订阅源中查找…",
@@ -947,7 +973,7 @@
       "aiPromptDesc": "AI 生成摘要时遵循的指令。留空使用占位符中显示的默认提示词，修改后对新摘要生效",
       "aiPromptReset": "恢复默认",
       "translateEngine": "翻译引擎",
-      "translateEngineDesc": "翻译文章的默认引擎。LLM 使用上方的 AI 服务商；Google、DeepL、Bing 为独立服务。可在阅读界面按文章临时切换",
+      "translateEngineDesc": "翻译文章的默认引擎。LLM 使用「AI 模型与预算」中配置的服务商；Google、DeepL、Bing 为独立服务。可在阅读界面按文章临时切换",
       "translateEngineLabel": "翻译引擎",
       "translateEngineLlm": "LLM（上方 AI 服务商）",
       "translateLang": "翻译语言",
@@ -1017,7 +1043,9 @@
       "semanticDownload": "下载离线模型（约 118MB）",
       "semanticDownloading": "下载中",
       "semanticDeleteModel": "删除模型",
+      "semanticModelStatus": "模型状态",
       "semanticModelReady": "模型已就绪",
+      "semanticProgressLabel": "索引进度",
       "semanticIndexProgress": "已索引 {{indexed}} / {{total}} 篇 · {{pct}}%",
       "semanticPause": "暂停索引",
       "semanticResume": "恢复索引",
