@@ -2,8 +2,14 @@
 //! All SQL is delegated to `db`; commands only orchestrate.
 
 use crate::ai::{self, AiConfig, AiEvent};
+use crate::ai_pipelines::{
+    self, BriefingOutcome, BriefingRequest, DedupRequest, DedupRunGuard, DedupSink,
+    TranslateBudgetPolicy, TranslateRequest,
+};
+#[cfg(test)]
+use crate::ai_pipelines::resolve_stage1_for_candidates;
+use crate::ai_pipelines::response_language;
 use crate::db::{self};
-use crate::dedup;
 use crate::error::{AppError, AppResult};
 use crate::extraction;
 use crate::ingestion::discovery::{self, DiscoveryResult};
@@ -81,6 +87,145 @@ pub async fn delete_folder(state: State<'_, AppState>, id: i64) -> AppResult<()>
 #[tauri::command]
 pub async fn list_feeds(state: State<'_, AppState>) -> AppResult<Vec<Feed>> {
     state.db.read(db::list_feeds).await
+}
+
+#[derive(Clone, Copy)]
+enum SubscriptionGate {
+    Parser(&'static str),
+    RsshubEngine { installed: bool },
+}
+
+fn check_subscription_gate_on_conn(
+    conn: &rusqlite::Connection,
+    gate: SubscriptionGate,
+    feed_url: &str,
+) -> AppResult<()> {
+    match gate {
+        SubscriptionGate::Parser(id) if !parsers::parser_enabled(conn, id) => {
+            return Err(AppError::code("parserDisabled"));
+        }
+        SubscriptionGate::RsshubEngine { installed: false } => {
+            return Err(AppError::code(rsshub::engine::CODE_ENGINE_MISSING));
+        }
+        _ => {}
+    }
+    if db::find_feed_by_url(conn, feed_url)?.is_some() {
+        return Err(AppError::code("alreadySubscribed"));
+    }
+    Ok(())
+}
+
+async fn check_subscription_gate(
+    db: &db::DbPool,
+    gate: SubscriptionGate,
+    feed_url: &str,
+) -> AppResult<()> {
+    if let SubscriptionGate::RsshubEngine { installed: false } = gate {
+        return Err(AppError::code(rsshub::engine::CODE_ENGINE_MISSING));
+    }
+    let feed_url = feed_url.to_string();
+    db.read(move |conn| check_subscription_gate_on_conn(conn, gate, &feed_url))
+        .await
+}
+
+struct PersistSubscription<'a> {
+    feed_url: String,
+    site_url: Option<String>,
+    title: String,
+    description: Option<String>,
+    favicon_url: Option<String>,
+    source_type: SourceType,
+    folder_id: Option<i64>,
+    articles: &'a [db::NewArticle],
+    check_duplicate: bool,
+    defer_topic_matching: bool,
+}
+
+struct PersistedSubscription {
+    feed: Feed,
+    post_effects: Vec<db::PostCommitRuleEffect>,
+}
+
+fn persist_subscription<F>(
+    conn: &rusqlite::Connection,
+    input: PersistSubscription<'_>,
+    on_before_commit: F,
+) -> AppResult<PersistedSubscription>
+where
+    F: FnOnce(&rusqlite::Transaction<'_>, i64),
+{
+    let tx = conn.unchecked_transaction()?;
+    if input.check_duplicate && db::find_feed_by_url(&tx, &input.feed_url)?.is_some() {
+        return Err(AppError::code("alreadySubscribed"));
+    }
+    let feed_id = db::insert_feed(
+        &tx, &input.feed_url, input.site_url.as_deref(), &input.title,
+        input.description.as_deref(), input.source_type, input.folder_id,
+    )?;
+    if let Some(fav) = &input.favicon_url {
+        db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
+    }
+    let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+    let rules = db::active_rules(&tx).unwrap_or_default();
+
+    let (landed, post_effects) = if input.defer_topic_matching {
+        let (mut landed, mut post_effects) = (Vec::new(), Vec::new());
+        for article in input.articles {
+            let Some(effects) = db::article_precheck(&tx, feed_id, article, dedup, &rules)? else {
+                continue;
+            };
+            if let Some(id) = db::insert_article_with_effects(&tx, feed_id, article, &effects)? {
+                landed.push(id);
+                if let Some(p) = db::PostCommitRuleEffect::from_effects(id, &article.title, &effects) {
+                    post_effects.push(p);
+                }
+            }
+        }
+        (landed, post_effects)
+    } else {
+        let s = db::upsert_articles_in_tx(
+            &tx, feed_id, input.articles, dedup, &rules, db::BatchErrorMode::FailFast,
+        )?;
+        (Vec::new(), s.post_effects)
+    };
+
+    on_before_commit(&tx, feed_id);
+
+    let (unread, last_fetched_at) = if input.defer_topic_matching {
+        tx.commit()?;
+        for id in &landed {
+            let _ = topics::match_single_article_all_topics(conn, *id);
+        }
+        let unread = db::count_feed_unread(conn, feed_id)?;
+        let _ = db::touch_feed(conn, feed_id);
+        (unread, db::feed_last_fetched(conn, feed_id).ok().flatten())
+    } else {
+        let _ = db::touch_feed(&tx, feed_id);
+        let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
+        let unread = db::count_feed_unread(&tx, feed_id)?;
+        tx.commit()?;
+        (unread, last_fetched_at)
+    };
+
+    Ok(PersistedSubscription {
+        feed: Feed {
+            id: feed_id,
+            feed_url: input.feed_url,
+            site_url: input.site_url,
+            title: input.title,
+            description: input.description,
+            favicon_url: input.favicon_url,
+            folder_id: input.folder_id,
+            source_type: input.source_type.as_str().to_string(),
+            last_fetched_at,
+            fetch_error: None,
+            unread_count: unread,
+            refresh_interval_min: None,
+            auto_translate: false,
+            open_mode: None,
+        },
+        post_effects,
+    })
 }
 
 /// Subscribe to a feed. Accepts either a feed URL or a website URL (in which
@@ -186,75 +331,25 @@ pub async fn add_feed(
     });
 
     // Step 4: persist.
-    let (feed, post_effects) = state
+    let persisted = state
         .db
-        .write(move |conn| -> AppResult<(Feed, Vec<db::PostCommitRuleEffect>)> {
-            let tx = conn.unchecked_transaction()?;
-            if db::find_feed_by_url(&tx, &feed_url)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url,
-                parsed.site_url.as_deref(),
-                &title,
-                parsed.description.as_deref(),
+        .write(move |conn| {
+            persist_subscription(conn, PersistSubscription {
+                feed_url,
+                site_url: parsed.site_url,
+                title,
+                description: parsed.description,
+                favicon_url: favicon,
                 source_type,
                 folder_id,
-            )?;
-            if let Some(fav) = &favicon {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
-            }
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            let summary = db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &parsed.articles,
-                dedup,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            // Record that the feed was just fetched. `add_feed` fetches the document
-            // here in step 1/2, so without this `last_fetched_at` would stay NULL —
-            // the feed would wrongly read as "never refreshed" until the next
-            // scheduler tick, and the tick would also re-fetch it in full a moment
-            // after this add. (The conditional-GET revalidators are not captured —
-            // `fetch::get` does not surface ETag / Last-Modified — so the next poll
-            // does one full GET before it can store them; that is a single missed
-            // optimisation, not incorrect behaviour, and many feeds send no ETag at
-            // all.)
-            let _ = db::touch_feed(&tx, feed_id);
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            // Count actual unread rows rather than tallying insertions: keeps the
-            // returned `unread_count` aligned with the sidebar's `list_feeds` count
-            // regardless of how filter rules pre-set article state.
-            let unread = db::count_feed_unread(&tx, feed_id)?;
-            tx.commit()?;
-
-            Ok((
-                Feed {
-                    id: feed_id,
-                    feed_url,
-                    site_url: parsed.site_url,
-                    title,
-                    description: parsed.description,
-                    favicon_url: favicon,
-                    folder_id,
-                    source_type: source_type.as_str().to_string(),
-                    last_fetched_at,
-                    fetch_error: None,
-                    unread_count: unread,
-                    refresh_interval_min: None,
-                    auto_translate: false,
-                    open_mode: None,
-                },
-                summary.post_effects,
-            ))
+                articles: &parsed.articles,
+                check_duplicate: true,
+                defer_topic_matching: false,
+            }, |_, _| {})
         })
         .await?;
-    crate::integrations::spawn_post_commit_rule_effects(&app, post_effects);
-    Ok(feed)
+    crate::integrations::spawn_post_commit_rule_effects(&app, persisted.post_effects);
+    Ok(persisted.feed)
 }
 
 /// Preview an HTML page with auto-suggested repeating containers or a
@@ -470,19 +565,7 @@ async fn add_x_feed(
 ) -> AppResult<Feed> {
     // Enabled + duplicate checks come from the read pool; only the persist
     // step below takes the writer.
-    let feed_url_check = feed_url.to_string();
-    state
-        .db
-        .read(move |conn| {
-            if !parsers::parser_enabled(conn, parsers::X) {
-                return Err(AppError::code("parserDisabled"));
-            }
-            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            Ok(())
-        })
-        .await?;
+    check_subscription_gate(&state.db, SubscriptionGate::Parser(parsers::X), feed_url).await?;
     let (auth_token, ct0) = state
         .db
         .read(parsers::x_credentials)
@@ -503,96 +586,30 @@ async fn add_x_feed(
             .map_err(parsers::x::XError::into_app_error)?;
 
     let feed_url_owned = feed_url.to_string();
-    let (feed, post_effects) = state
+    let feed_title = match page.profile.display_name.trim() {
+        "" => handle.clone(),
+        name => name.to_string(),
+    };
+    let articles: Vec<db::NewArticle> = page.tweets.iter().map(parsers::x::tweet_to_article).collect();
+    let persisted = state
         .db
-        .write(move |conn| -> AppResult<(Feed, Vec<db::PostCommitRuleEffect>)> {
-            // The whole ingest is one transaction: the feed row, the article rows and
-            // the parser state (with its enriched-article marks) land together or not
-            // at all. An article-row failure mid-way with only the feed row committed
-            // would leave a half-subscribed feed — re-subscribing it hits
-            // `alreadySubscribed` with zero articles. The state rides in the same
-            // transaction so the marks can never outlive the rows they were made
-            // for; queryId / rest_id caches are pure accelerators but cost nothing to
-            // keep honest here.
-            let tx = conn.unchecked_transaction()?;
-            // 作者显示名（为空时回退到 handle）作为 feed 标题；avatar 作为 favicon
-            //（请求 x.com 同样需要登录 Cookie）。
-            let feed_title = match page.profile.display_name.trim() {
-                "" => handle.clone(),
-                name => name.to_string(),
-            };
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url_owned,
-                Some(&feed_url_owned),
-                &feed_title,
-                page.profile.bio.as_deref(),
-                SourceType::X,
+        .write(move |conn| {
+            persist_subscription(conn, PersistSubscription {
+                site_url: Some(feed_url_owned.clone()),
+                feed_url: feed_url_owned,
+                title: feed_title,
+                description: page.profile.bio,
+                favicon_url: page.profile.avatar,
+                source_type: SourceType::X,
                 folder_id,
-            )?;
-            if let Some(avatar) = &page.profile.avatar {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(avatar))?;
-            }
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            let mut landed = Vec::new();
-            let mut post_effects = Vec::new();
-            for tweet in &page.tweets {
-                let article = parsers::x::tweet_to_article(tweet);
-                let Some(effects) = db::article_precheck(&tx, feed_id, &article, dedup, &rules)?
-                else {
-                    continue;
-                };
-                let new_id = db::insert_article_with_effects(&tx, feed_id, &article, &effects)?;
-                if let Some(article_id) = new_id {
-                    landed.push(article_id);
-                    if let Some(post) =
-                        db::PostCommitRuleEffect::from_effects(article_id, &article.title, &effects)
-                    {
-                        post_effects.push(post);
-                    }
-                }
-            }
-            parser_state.save(&tx);
-            tx.commit()?;
-            // Zero-LLM topic attribution for the rows that just landed, as ingest
-            // does. Best effort: a matching failure must never fail the import.
-            for article_id in &landed {
-                let _ = topics::match_single_article_all_topics(conn, *article_id);
-            }
-            // Count actual unread rows rather than tallying insertions — a filter
-            // rule may pre-mark fetched tweets read, and the returned `unread_count`
-            // must agree with the sidebar's `list_feeds` count (same reasoning as
-            // `add_feed`).
-            let unread = db::count_feed_unread(conn, feed_id)?;
-            // The timeline fetch above is a genuine refresh — record it so the
-            // scheduler does not immediately re-fetch (mirrors `add_feed`).
-            let _ = db::touch_feed(conn, feed_id);
-            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
-
-            Ok((
-                Feed {
-                    id: feed_id,
-                    feed_url: feed_url_owned.clone(),
-                    site_url: Some(feed_url_owned),
-                    title: feed_title,
-                    description: page.profile.bio,
-                    favicon_url: page.profile.avatar,
-                    folder_id,
-                    source_type: SourceType::X.as_str().to_string(),
-                    last_fetched_at,
-                    fetch_error: None,
-                    unread_count: unread,
-                    refresh_interval_min: None,
-                    auto_translate: false,
-                    open_mode: None,
-                },
-                post_effects,
-            ))
+                articles: &articles,
+                check_duplicate: false,
+                defer_topic_matching: true,
+            }, |tx, _| parser_state.save(tx))
         })
         .await?;
-    crate::integrations::spawn_post_commit_rule_effects(app, post_effects);
-    Ok(feed)
+    crate::integrations::spawn_post_commit_rule_effects(app, persisted.post_effects);
+    Ok(persisted.feed)
 }
 
 /// Result of the settings "test connection" probe for one parser.
@@ -656,18 +673,7 @@ async fn add_xiaohongshu_feed(
     feed_url: &str,
     folder_id: Option<i64>,
 ) -> AppResult<Feed> {
-    let feed_url_check = feed_url.to_string();
-    state
-        .db
-        .read(move |conn| {
-            if !parsers::parser_enabled(conn, parsers::XIAOHONGSHU) {
-                return Err(AppError::code("parserDisabled"));
-            }
-            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            Ok(())
-        })
+    check_subscription_gate(&state.db, SubscriptionGate::Parser(parsers::XIAOHONGSHU), feed_url)
         .await?;
     let cookie = state
         .db
@@ -730,62 +736,27 @@ async fn add_xiaohongshu_feed(
     state
         .db
         .write(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            // 昵称 as feed title, bio as description, avatar as favicon — the same
-            // contract the X parser uses.
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url_owned,
-                Some(&feed_url_owned),
-                &page.profile.nickname,
-                page.profile.desc.as_deref(),
-                SourceType::Xiaohongshu,
-                folder_id,
-            )?;
-            if let Some(avatar) = &page.profile.avatar {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(avatar))?;
-            }
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &articles,
-                dedup,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            // Notes beyond the add-time detail cap wait in the parser state's pending
-            // queue under their real feed id; the refresh leg retries them (also
-            // covering any detail fetch that failed above).
-            if !deferred.is_empty() {
-                let mut st = parsers::xiaohongshu::XhsState::load(&tx);
-                for note in deferred {
-                    st.enqueue(feed_id, note);
-                }
-                st.save(&tx);
-            }
-            let unread = db::count_feed_unread(&tx, feed_id)?;
-            let _ = db::touch_feed(&tx, feed_id);
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            tx.commit()?;
-
-            Ok(Feed {
-                id: feed_id,
-                feed_url: feed_url_owned.clone(),
-                site_url: Some(feed_url_owned),
+            persist_subscription(conn, PersistSubscription {
+                site_url: Some(feed_url_owned.clone()),
+                feed_url: feed_url_owned,
                 title: page.profile.nickname,
                 description: page.profile.desc,
                 favicon_url: page.profile.avatar,
+                source_type: SourceType::Xiaohongshu,
                 folder_id,
-                source_type: SourceType::Xiaohongshu.as_str().to_string(),
-                last_fetched_at,
-                fetch_error: None,
-                unread_count: unread,
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
+                articles: &articles,
+                check_duplicate: false,
+                defer_topic_matching: false,
+            }, |tx, feed_id| {
+                if !deferred.is_empty() {
+                    let mut st = parsers::xiaohongshu::XhsState::load(tx);
+                    for note in deferred {
+                        st.enqueue(feed_id, note);
+                    }
+                    st.save(tx);
+                }
             })
+            .map(|p| p.feed)
         })
         .await
 }
@@ -799,18 +770,7 @@ async fn add_kuaishou_feed(
     feed_url: &str,
     folder_id: Option<i64>,
 ) -> AppResult<Feed> {
-    let feed_url_check = feed_url.to_string();
-    state
-        .db
-        .read(move |conn| {
-            if !parsers::parser_enabled(conn, parsers::KUAISHOU) {
-                return Err(AppError::code("parserDisabled"));
-            }
-            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            Ok(())
-        })
+    check_subscription_gate(&state.db, SubscriptionGate::Parser(parsers::KUAISHOU), feed_url)
         .await?;
     let cookie = state
         .db
@@ -836,51 +796,19 @@ async fn add_kuaishou_feed(
     state
         .db
         .write(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            // 昵称 as feed title, bio as description, avatar as favicon.
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url_owned,
-                Some(&feed_url_owned),
-                &page.profile.name,
-                page.profile.bio.as_deref(),
-                SourceType::Kuaishou,
-                folder_id,
-            )?;
-            if let Some(avatar) = &page.profile.avatar {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(avatar))?;
-            }
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &articles,
-                dedup,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            let unread = db::count_feed_unread(&tx, feed_id)?;
-            let _ = db::touch_feed(&tx, feed_id);
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            tx.commit()?;
-
-            Ok(Feed {
-                id: feed_id,
-                feed_url: feed_url_owned.clone(),
-                site_url: Some(feed_url_owned),
+            persist_subscription(conn, PersistSubscription {
+                site_url: Some(feed_url_owned.clone()),
+                feed_url: feed_url_owned,
                 title: page.profile.name,
                 description: page.profile.bio,
                 favicon_url: page.profile.avatar,
+                source_type: SourceType::Kuaishou,
                 folder_id,
-                source_type: SourceType::Kuaishou.as_str().to_string(),
-                last_fetched_at,
-                fetch_error: None,
-                unread_count: unread,
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
-            })
+                articles: &articles,
+                check_duplicate: false,
+                defer_topic_matching: false,
+            }, |_, _| {})
+            .map(|p| p.feed)
         })
         .await
 }
@@ -1150,19 +1078,8 @@ async fn add_rsshub_feed(
 ) -> AppResult<Feed> {
     // Engine + duplicate checks come from the read pool; only the persist
     // step takes the writer.
-    if !state.engine.installed() {
-        return Err(AppError::code(rsshub::engine::CODE_ENGINE_MISSING));
-    }
-    let feed_url_check = feed_url.to_string();
-    state
-        .db
-        .read(move |conn| {
-            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            Ok(())
-        })
-        .await?;
+    let gate = SubscriptionGate::RsshubEngine { installed: state.engine.installed() };
+    check_subscription_gate(&state.db, gate, feed_url).await?;
     let route = rsshub::route_from_url(feed_url)
         .filter(|r| !r.is_empty())
         .ok_or_else(|| AppError::code("rsshubRouteInvalid"))?;
@@ -1213,49 +1130,19 @@ async fn add_rsshub_feed(
     state
         .db
         .write(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url_owned,
-                None,
-                &title,
-                parsed.description.as_deref(),
-                SourceType::Rsshub,
-                folder_id,
-            )?;
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &parsed.articles,
-                dedup,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            let unread = db::count_feed_unread(&tx, feed_id)?;
-            // The route fetch above is a genuine refresh — record it so the
-            // scheduler does not immediately re-fetch (mirrors `add_feed`).
-            let _ = db::touch_feed(&tx, feed_id);
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            tx.commit()?;
-
-            Ok(Feed {
-                id: feed_id,
+            persist_subscription(conn, PersistSubscription {
                 feed_url: feed_url_owned,
                 site_url: None,
                 title,
                 description: parsed.description,
                 favicon_url: None,
+                source_type: SourceType::Rsshub,
                 folder_id,
-                source_type: SourceType::Rsshub.as_str().to_string(),
-                last_fetched_at,
-                fetch_error: None,
-                unread_count: unread,
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
-            })
+                articles: &parsed.articles,
+                check_duplicate: false,
+                defer_topic_matching: false,
+            }, |_, _| {})
+            .map(|p| p.feed)
         })
         .await
 }
@@ -2396,21 +2283,6 @@ pub async fn set_setting(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn configure_ai_provider(
-    state: State<'_, AppState>,
-    provider: String,
-    model: Option<String>,
-    base_url: Option<String>,
-) -> AppResult<(String, String)> {
-    state
-        .db
-        .write(move |conn| {
-            db::configure_ai_provider(conn, &provider, model.as_deref(), base_url.as_deref())
-        })
-        .await
-}
-
 // ─────────────────────────── AI ───────────────────────────
 
 /// The built-in article-summary system prompt. Settings shows it as the
@@ -2727,7 +2599,7 @@ fn monthly_cap_exceeded(conn: &rusqlite::Connection) -> Option<(f64, f64)> {
 /// cloud cap is reached: `fallback_local` switches the in-flight translation to
 /// the local slot; `block` stops it. An under-cap, local, or one-shot-bypassed
 /// call continues.
-enum TranslationBudgetAction {
+pub(crate) enum TranslationBudgetAction {
     Continue,
     SwitchLocal { cfg: AiConfig, used: f64, limit: f64 },
     Block { used: f64, limit: f64 },
@@ -2737,7 +2609,7 @@ enum TranslationBudgetAction {
 /// gate in `resolve_ai_for_task`, a long translation can cross the cap between
 /// batches, so this must honour `fallback_local` too instead of failing the
 /// whole article.
-fn translation_budget_action(
+pub(crate) fn translation_budget_action(
     conn: &rusqlite::Connection,
     stamp: Option<&UsageStamp>,
     bypass: bool,
@@ -2775,7 +2647,7 @@ fn translation_budget_action(
 ///
 /// Both the production pool path and the sync unit-test wrapper share this
 /// logic so the verdict handling cannot drift between them.
-fn apply_translation_budget_action<R: Runtime>(
+pub(crate) fn apply_translation_budget_action<R: Runtime>(
     action: TranslationBudgetAction,
     backend: &mut translate::Backend,
     stamp: &mut Option<UsageStamp>,
@@ -2956,7 +2828,7 @@ pub(crate) struct UsageStamp {
 impl UsageStamp {
     /// A fresh stamp sharing this call's metadata but timing from now. Used by
     /// the title/batch calls of one translation.
-    fn restart(&self) -> Self {
+    pub(crate) fn restart(&self) -> Self {
         Self {
             started: std::time::Instant::now(),
             ..self.clone()
@@ -3028,7 +2900,7 @@ impl UsageStamp {
 /// Surface the budget verdict to the frontend banner. An `ok` verdict is
 /// emitted too: it is what clears a stale warning/block banner once spending
 /// resets (new month, raised limit, or a local call).
-fn emit_budget_status<R: Runtime>(app: &AppHandle<R>, status: &BudgetStatus) {
+pub(crate) fn emit_budget_status<R: Runtime>(app: &AppHandle<R>, status: &BudgetStatus) {
     let _ = app.emit("ai:budget-status", status);
 }
 
@@ -3079,7 +2951,7 @@ pub(crate) fn resolve_for_ui(
 /// The verdict the hard-block path reports to the banner: the cap is reached
 /// and no local fallback could take the call. Takes the amounts the gate saw
 /// so the banner never disagrees with the decision.
-fn blocked_budget_status(used: f64, limit: f64) -> BudgetStatus {
+pub(crate) fn blocked_budget_status(used: f64, limit: f64) -> BudgetStatus {
     let mut status = BudgetStatus::ok(used, limit);
     status.state = "exceeded_blocked".to_string();
     status.pct = if limit > 0.0 {
@@ -3281,7 +3153,7 @@ pub(crate) fn build_translate_selection(
 /// AI command, and hands back the [`UsageStamp`] so the translation's tokens
 /// land in the ledger. Machine-translation engines cost nothing, so they get
 /// `None`.
-fn build_translate_selection_for_ui(
+pub(crate) fn build_translate_selection_for_ui(
     app: &AppHandle,
     conn: &rusqlite::Connection,
     engine: &str,
@@ -3303,16 +3175,6 @@ fn build_translate_selection_for_ui(
 /// Truncate to at most `max` characters without splitting a UTF-8 boundary.
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
-}
-
-/// A system-prompt directive so AI output matches the UI language rather than
-/// defaulting to whatever language the source article happens to be in.
-fn response_language(conn: &rusqlite::Connection) -> &'static str {
-    match db::get_setting(conn, "language").ok().flatten().as_deref() {
-        Some("zh") => "\n\nAlways write your response in Simplified Chinese.",
-        Some("ja") => "\n\nAlways write your response in Japanese.",
-        _ => "\n\nAlways write your response in English.",
-    }
 }
 
 /// The article-translation target language code: the dedicated
@@ -3428,8 +3290,8 @@ pub async fn ai_summarize(
     // A title-only item (link-aggregator posts, some podcast/video feeds carry
     // no body text) gives the model nothing to summarize. Without this guard it
     // would invent a "summary" from the bare title alone — and that fabricated
-    // text would then be persisted to `ai_summary`. Bail out the same way
-    // `ai_ask` / `ai_digest` do when their input is empty.
+    // text would then be persisted to `ai_summary`. Bail out when the input is
+    // empty.
     if body.trim().is_empty() {
         return Err(AppError::code("noArticleBody"));
     }
@@ -3474,72 +3336,6 @@ pub async fn ai_summarize(
 #[tauri::command]
 pub fn default_summary_prompt() -> &'static str {
     DEFAULT_SUMMARY_PROMPT
-}
-
-/// Answer a question using the user's subscribed articles as RAG context.
-/// Retrieval currently uses FTS5 keyword search (semantic search is Phase 5).
-#[tauri::command]
-pub async fn ai_ask(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    question: String,
-    bypass_budget_once: Option<bool>,
-    on_token: Channel<AiEvent>,
-) -> AppResult<()> {
-    let app_db = app.clone();
-    let question_db = question.clone();
-    let bypass = bypass_budget_once.unwrap_or(false);
-    let (resolved, context, lang) = state
-        .db
-        .read(move |conn| {
-            let resolved = resolve_for_ui(&app_db, conn, AiTaskKind::Chat, bypass)?;
-            // RAG retrieval is recall-oriented: match articles that share *any* of
-            // the question's keywords. `list_articles` AND-joins every search word,
-            // which for a natural-language question matches nothing.
-            let hits = db::search_articles_for_rag(conn, &question_db, 6)?;
-            let mut context = String::new();
-            for (id, _title, feed_title) in hits {
-                let (title, body) = db::article_text(conn, id)?;
-                context.push_str(&format!(
-                    "## {} — {}\n{}\n\n",
-                    title,
-                    feed_title,
-                    truncate(&body, 1200)
-                ));
-            }
-            Ok::<_, AppError>((resolved, context, response_language(conn)))
-        })
-        .await?;
-
-    let system = format!(
-        "You answer the user's question using only the provided \
-         articles from their RSS subscriptions. Cite the article \
-         titles you draw from. If the articles do not contain the \
-         answer, say so plainly.{lang}"
-    );
-    let user = if context.trim().is_empty() {
-        format!("No relevant articles were found.\n\nQuestion: {question}")
-    } else {
-        format!("Articles from the user's feeds:\n\n{context}---\n\nQuestion: {question}")
-    };
-
-    let http = state.http();
-    let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
-    match &result {
-        Ok(outcome) => {
-            let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record_pool(&state.db, outcome.usage, status).await;
-        }
-        Err(_) => {
-            stamp
-                .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                .await;
-        }
-    }
-    result?;
-    Ok(())
 }
 
 /// One article the importance sorter rates, as the webview holds it —
@@ -3723,156 +3519,11 @@ pub struct ChatTurn {
     content: String,
 }
 
-/// Stream an answer to a question about ONE article — the reader's AI-chat
-/// sidebar. The full article text rides in the system prompt; the prior turns
-/// of the sidebar conversation fold into the user message (the shared
-/// [`ai::stream_chat`] takes one system + one user turn, and the history is
-/// short — a chat session about a single article).
-#[tauri::command]
-pub async fn ai_article_chat(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    article_id: i64,
-    history: Vec<ChatTurn>,
-    question: String,
-    bypass_budget_once: Option<bool>,
-    on_token: Channel<AiEvent>,
-) -> AppResult<()> {
-    let app_db = app.clone();
-    let bypass = bypass_budget_once.unwrap_or(false);
-    let ((title, body), resolved, lang) = state
-        .db
-        .read(move |conn| {
-            Ok::<_, AppError>((
-                db::article_text(conn, article_id)?,
-                resolve_for_ui(&app_db, conn, AiTaskKind::Chat, bypass)?,
-                response_language(conn),
-            ))
-        })
-        .await?;
-    if body.trim().is_empty() {
-        return Err(AppError::code("noArticleBody"));
-    }
-
-    let system = format!(
-        "You are the reader's AI assistant for one article. Answer the \
-         user's questions grounded in the article below; if the answer is \
-         not in the article, say so plainly. You may also follow the user's \
-         instructions about the article (explain, translate a passage, \
-         extract facts, take a side on its argument). Quote short passages \
-         when they support the answer.\n\n\
-         Article: “{title}”\n\n{}{lang}",
-        truncate(&body, ARTICLE_CHAT_BODY_BUDGET)
-    );
-
-    // Fold the conversation so far into the user turn, transcript-style.
-    // Bounded both ways: only the most recent turns ride along (a long
-    // sidebar session must not grow the request until the provider rejects
-    // it) and each turn's text is truncated.
-    let recent_turns: &[ChatTurn] = if history.len() > CHAT_HISTORY_TURNS {
-        &history[history.len() - CHAT_HISTORY_TURNS..]
-    } else {
-        &history
-    };
-    let mut user = String::new();
-    for turn in recent_turns {
-        let speaker = if turn.role == "assistant" {
-            "Assistant"
-        } else {
-            "User"
-        };
-        user.push_str(&format!("{speaker}: {}\n\n", truncate(&turn.content, 2000)));
-    }
-    user.push_str(&format!(
-        "User: {}",
-        truncate(&question, CHAT_QUESTION_BUDGET)
-    ));
-
-    let http = state.http();
-    let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::CHAT_MAX_TOKENS)
-            .await;
-    match &result {
-        Ok(outcome) => {
-            let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record_pool(&state.db, outcome.usage, status).await;
-        }
-        Err(_) => {
-            stamp
-                .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                .await;
-        }
-    }
-    result?;
-    Ok(())
-}
-
-/// Character budget for the article body embedded in the chat system prompt:
-/// enough for even the longest extracted feed article, small enough to leave
-/// the model room for the conversation itself.
-const ARTICLE_CHAT_BODY_BUDGET: usize = 16_000;
 /// Prior turns folded into a chat request — older ones drop off; the recent
 /// context is what an answer needs.
 const CHAT_HISTORY_TURNS: usize = 20;
 /// Character cap on one chat question.
 const CHAT_QUESTION_BUDGET: usize = 4000;
-
-/// Stream an AI briefing that synthesizes the most recent articles by theme.
-#[tauri::command]
-pub async fn ai_digest(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    bypass_budget_once: Option<bool>,
-    on_token: Channel<AiEvent>,
-) -> AppResult<()> {
-    let app_db = app.clone();
-    let bypass = bypass_budget_once.unwrap_or(false);
-    let (resolved, articles, lang) = state
-        .db
-        .read(move |conn| {
-            Ok::<_, AppError>((
-                resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
-                db::digest_source(conn, 30)?,
-                response_language(conn),
-            ))
-        })
-        .await?;
-    if articles.is_empty() {
-        return Err(AppError::code("noArticles"));
-    }
-
-    let mut corpus = String::new();
-    for (title, feed, text) in &articles {
-        corpus.push_str(&format!("- [{feed}] {title}: {}\n", truncate(text, 400)));
-    }
-
-    let system = format!(
-        "You are the user's personal news briefer. From the recent \
-         articles, write a crisp briefing: group related items into \
-         2-4 themed sections with short headers, lead with what \
-         matters most, and keep it skimmable. Plain prose, no preamble.{lang}"
-    );
-    let user = format!("Recent articles from my feeds:\n\n{corpus}");
-
-    let http = state.http();
-    let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
-    match &result {
-        Ok(outcome) => {
-            let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record_pool(&state.db, outcome.usage, status).await;
-        }
-        Err(_) => {
-            stamp
-                .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                .await;
-        }
-    }
-    result?;
-    Ok(())
-}
 
 // ── Global AI assistant (multi-turn, read-only tools, sessions, briefings) ───
 
@@ -4355,30 +4006,6 @@ pub async fn ai_chat_list_sessions(state: State<'_, AppState>) -> AppResult<Vec<
 }
 
 #[tauri::command]
-pub async fn ai_chat_create_session(
-    state: State<'_, AppState>,
-    id: String,
-    title: Option<String>,
-) -> AppResult<AiChatSession> {
-    state
-        .db
-        .write(move |conn| db::create_ai_session(conn, &id, title.as_deref().unwrap_or("")))
-        .await
-}
-
-#[tauri::command]
-pub async fn ai_chat_rename_session(
-    state: State<'_, AppState>,
-    id: String,
-    title: String,
-) -> AppResult<()> {
-    state
-        .db
-        .write(move |conn| db::rename_ai_session(conn, &id, &title))
-        .await
-}
-
-#[tauri::command]
 pub async fn ai_chat_delete_session(state: State<'_, AppState>, id: String) -> AppResult<()> {
     // Cancel any in-flight stream for this session before acquiring the DB
     // write lock so a finishing run cannot resurrect the deleted session.
@@ -4810,125 +4437,44 @@ pub async fn ai_generate_briefing(
     bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<Option<AiBriefing>> {
-    let days = days.clamp(1, 30);
     let cancel = state.register_ai_run(&run_id, None);
-    let res = async {
-        let app_db = app.clone();
-        let bypass = bypass_budget_once.unwrap_or(false);
-        let (resolved, articles, lang) = state
-            .db
-            .read(move |conn| {
-                Ok::<_, AppError>((
-                    resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
-                    db::tool_list_recent_articles(
-                        conn,
-                        feed_id,
-                        folder_id,
-                        None,
-                        unread_only,
-                        starred_only,
-                        false,
-                        Some(days),
-                        40,
-                    )?,
-                    response_language(conn),
-                ))
-            })
-            .await?;
-        if articles.is_empty() {
-            return Err(AppError::code("noArticles"));
-        }
-
-        let article_count = articles.len() as i64;
-        let mut corpus = String::new();
-        for a in &articles {
-            corpus.push_str(&format!(
-                "- [id={}] [{}] {} ({}): {}\n",
-                a.id,
-                a.feed_title,
-                a.title,
-                a.published_at.as_deref().unwrap_or(""),
-                truncate(&a.snippet, 300)
-            ));
-        }
-
-        let system = format!(
-            "You are Papr's personal news briefer. Synthesize the provided recent articles into \
-             a crisp, skimmable briefing:\n\
-             - Group related stories into 2–5 themed sections with `##` headers.\n\
-             - Lead with the most important takeaways and notable trends.\n\
-             - Cite every mentioned article as a clickable markdown link `[Article Title](papr://article/<id>)`.\n\
-             - Keep it concise, factual, and free of filler preamble.{lang}"
-        );
-        let user = format!(
-            "Scope: {scope_label} (last {days} day(s), {article_count} articles)\n\n{corpus}"
-        );
-
-        let http = state.http();
-        let mut sink = |tok: &str| {
-            if cancel.is_cancelled() {
+    let cancel_sink = Arc::clone(&cancel);
+    let on_token_sink = on_token.clone();
+    let outcome = ai_pipelines::run_briefing(
+        &app,
+        BriefingRequest {
+            days,
+            folder_id,
+            feed_id,
+            unread_only,
+            starred_only,
+            scope_label,
+            bypass_budget_once: bypass_budget_once.unwrap_or(false),
+            cancel: Some(Arc::clone(&cancel)),
+        },
+        move |tok| {
+            if cancel_sink.is_cancelled() {
                 return false;
             }
-            on_token.send(AiEvent::Delta(tok.to_string())).is_ok()
-        };
-        let stamp = UsageStamp::new(&resolved);
-        let outcome = match ai::stream_chat_cancellable(
-            &http,
-            &resolved.cfg,
-            &system,
-            &user,
-            &mut sink,
-            ai::CHAT_MAX_TOKENS,
-            Some(cancel.as_ref()),
-        )
-        .await
-        {
-            Ok(o) => {
-                let status = usage_status(o.completed, cancel.is_cancelled());
-                stamp.record_pool(&state.db, o.usage, status).await;
-                o
-            }
-            Err(e) => {
-                stamp
-                    .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                    .await;
-                let _ = on_token.send(AiEvent::Error(e.to_string()));
-                return Err(e);
-            }
-        };
-
-        let saved = if outcome.completed && !cancel.is_cancelled() && !outcome.text.trim().is_empty()
-        {
-            let title = format!("{scope_label} · {days}d");
-            let scope_label_db = scope_label.clone();
-            let text_db = outcome.text.trim().to_string();
-            let cancel_db = Arc::clone(&cancel);
-            state
-                .db
-                .write(move |conn| {
-                    if cancel_db.is_cancelled() {
-                        Ok(None)
-                    } else {
-                        Ok::<_, AppError>(Some(db::save_ai_briefing(
-                            conn,
-                            &title,
-                            &scope_label_db,
-                            days,
-                            article_count,
-                            &text_db,
-                        )?))
-                    }
-                })
-                .await?
-        } else {
-            None
-        };
-        let _ = on_token.send(AiEvent::Done);
-        Ok(saved)
-    }
+            on_token_sink.send(AiEvent::Delta(tok.to_string())).is_ok()
+        },
+    )
     .await;
     state.finish_ai_run(&run_id, &cancel);
-    res
+    match outcome? {
+        BriefingOutcome::Saved(saved) => {
+            let _ = on_token.send(AiEvent::Done);
+            Ok(Some(saved))
+        }
+        BriefingOutcome::Cancelled | BriefingOutcome::Incomplete | BriefingOutcome::Empty => {
+            let _ = on_token.send(AiEvent::Done);
+            Ok(None)
+        }
+        BriefingOutcome::StreamError(e) => {
+            let _ = on_token.send(AiEvent::Error(e.to_string()));
+            Err(e)
+        }
+    }
 }
 
 /// Undo one AI merge: delete the digest, restore its originals to unread
@@ -4968,140 +4514,9 @@ pub async fn dedup_undo_run(
 
 // ─────────────────────────── AI dedup & merge ───────────────────────────
 
-/// Releases the single-flight dedup lock on drop — whether the command
-/// returns normally, errors early, is cancelled, or panics mid-run.
-struct DedupRunGuard(Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for DedupRunGuard {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Resolve Stage 1 only once the candidate list has merge work. Kept for
-/// unit tests verifying the zero/one-candidate budget-cap contract.
-#[cfg(test)]
-async fn resolve_stage1_for_candidates<F, Fut>(
-    candidate_count: usize,
-    resolve: F,
-) -> AppResult<Option<ResolvedAiCall>>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = AppResult<ResolvedAiCall>>,
-{
-    if candidate_count < 2 {
-        return Ok(None);
-    }
-    resolve().await.map(Some)
-}
-
-struct DesktopDedupSink {
-    on_event: Channel<DedupEvent>,
-}
-
-impl crate::dedup_runner::DedupProgressSink for DesktopDedupSink {
-    fn on_scanning(&self, run_id: &str, candidate_count: usize) {
-        let _ = self.on_event.send(DedupEvent::Scanning {
-            run_id: run_id.to_string(),
-            candidate_count,
-        });
-    }
-
-    fn on_clusters_found(&self, run_id: &str, cluster_count: usize, total_sources: usize) {
-        let _ = self.on_event.send(DedupEvent::ClustersFound {
-            run_id: run_id.to_string(),
-            cluster_count,
-            total_sources,
-        });
-    }
-
-    fn on_cluster_started(&self, run_id: &str, index: usize, total: usize, topic: &str) {
-        let _ = self.on_event.send(DedupEvent::ClusterStarted {
-            run_id: run_id.to_string(),
-            index,
-            total,
-            topic: topic.to_string(),
-        });
-    }
-
-    fn on_cluster_merged(
-        &self,
-        run_id: &str,
-        index: usize,
-        total: usize,
-        merged_article_id: i64,
-        title: &str,
-        source_article_ids: &[i64],
-    ) {
-        let _ = self.on_event.send(DedupEvent::ClusterMerged {
-            run_id: run_id.to_string(),
-            index,
-            total,
-            merged_article_id,
-            title: title.to_string(),
-            source_article_ids: source_article_ids.to_vec(),
-        });
-    }
-
-    fn on_cluster_skipped(&self, _run_id: &str) {}
-
-    fn on_cluster_failed(
-        &self,
-        run_id: &str,
-        index: usize,
-        total: usize,
-        topic: &str,
-        error: &str,
-    ) {
-        if index == 0 {
-            return;
-        }
-        let _ = self.on_event.send(DedupEvent::ClusterFailed {
-            run_id: run_id.to_string(),
-            index,
-            total,
-            topic: topic.to_string(),
-            error: error.to_string(),
-        });
-    }
-
-    fn on_stage1_aborted(&self, run_id: &str, candidate_count: usize, cancelled: bool) {
-        let _ = self.on_event.send(DedupEvent::Done {
-            run_id: run_id.to_string(),
-            candidate_count,
-            merged_count: 0,
-            source_count: 0,
-            failed_count: usize::from(!cancelled),
-            cancelled,
-            first_merged_article_id: None,
-        });
-    }
-
-    fn on_done(
-        &self,
-        run_id: &str,
-        candidate_count: usize,
-        merged_count: usize,
-        source_count: usize,
-        failed_count: usize,
-        cancelled: bool,
-        first_merged_article_id: Option<i64>,
-    ) {
-        let _ = self.on_event.send(DedupEvent::Done {
-            run_id: run_id.to_string(),
-            candidate_count,
-            merged_count,
-            source_count,
-            failed_count,
-            cancelled,
-            first_merged_article_id,
-        });
-    }
-}
-
 /// Merge similar unread articles in the current view into AI-synthesised
 /// long-form digests, streaming live progress over `on_event` via the shared
-/// hybrid dedup runner (`dedup_runner::run_dedup`).
+/// hybrid dedup pipeline (`ai_pipelines::run_dedup`).
 ///
 /// Single-flight via `AppState.dedup_running` (RAII-released); cancellable via
 /// `ai_chat_abort(run_id)`; `Starred`/`ReadLater`/`AiDedup` scopes are refused.
@@ -5136,15 +4551,18 @@ pub async fn ai_dedup_articles(
     }
     let _dedup_guard = DedupRunGuard(Arc::clone(&state.dedup_running));
     let cancel = state.register_ai_run(&run_id, None);
-    let req = crate::dedup_runner::DedupRunRequest {
-        run_id: run_id.clone(),
-        query,
-        window_hours: window_hours.unwrap_or(dedup::DEFAULT_WINDOW_HOURS),
-        bypass_budget_once: bypass_budget_once.unwrap_or(false),
-        cancel: Arc::clone(&cancel),
-    };
-    let sink = Arc::new(DesktopDedupSink { on_event });
-    let res = crate::dedup_runner::run_dedup(app, req, sink).await;
+    let res = ai_pipelines::run_dedup(
+        &app,
+        DedupRequest {
+            run_id: run_id.clone(),
+            query,
+            window_hours,
+            bypass_budget_once: bypass_budget_once.unwrap_or(false),
+            cancel: Arc::clone(&cancel),
+            sink: DedupSink::Desktop(on_event),
+        },
+    )
+    .await;
     state.finish_ai_run(&run_id, &cancel);
     res
 }
@@ -5359,7 +4777,7 @@ pub async fn translate_article_preview(
 #[tauri::command]
 pub async fn ai_translate(
     app: AppHandle,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     article_id: i64,
     lang: String,
     engine: String,
@@ -5367,451 +4785,22 @@ pub async fn ai_translate(
     force: Option<bool>,
     on_event: Channel<TranslateEvent>,
 ) -> AppResult<()> {
-    let bypass = bypass_budget_once.unwrap_or(false);
-    let force_retranslate = force.unwrap_or(false);
-    let app_db = app.clone();
-    let engine_db = engine.clone();
-    let (source_html, article_title, sel, stamp, target) = state
-        .db
-        .read(move |conn| {
-            let detail = db::get_article(conn, article_id)?;
-            // Translate the richest body available: the extracted full text when the
-            // user has run extraction, otherwise the feed's own HTML.
-            let source = detail
-                .extracted_html
-                .filter(|s| !s.trim().is_empty())
-                .or(detail.content_html)
-                .unwrap_or_default();
-            // The reader picks the target language and engine per translation; fall
-            // back to the stored default only if the caller sent none.
-            let target = if lang.trim().is_empty() {
-                translate_target_lang(conn)
-            } else {
-                lang
-            };
-            let (sel, stamp) =
-                build_translate_selection_for_ui(&app_db, conn, &engine_db, bypass)?;
-            Ok::<_, AppError>((source, detail.title, sel, stamp, target))
-        })
-        .await?;
-    if source_html.trim().is_empty() {
-        return Err(AppError::code("noArticleBody"));
-    }
-
-    let source_hash = translate::source_content_hash(&source_html);
-    if force_retranslate {
-        let target_clear = target.clone();
-        state
-            .db
-            .write(move |conn| db::clear_translation_blocks(conn, article_id, &target_clear))
-            .await?;
-    }
-    let cached_blocks: std::collections::HashMap<String, String> = if force_retranslate {
-        std::collections::HashMap::new()
-    } else {
-        let target_load = target.clone();
-        let hash_load = source_hash.clone();
-        state
-            .db
-            .read(move |conn| {
-                db::get_translation_blocks(conn, article_id, &target_load, Some(&hash_load))
-            })
-            .await?
-            .into_iter()
-            .map(|b| (b.key, b.html))
-            .collect()
-    };
-
-    let http = state.http();
-    // Resolve the chosen engine into its backend before the loop, so a bad
-    // engine choice surfaces before any progress is reported rather than
-    // mid-stream.
-    let mut backend = translate::ready(sel)?;
-    // The stamp tracks which model produced the remaining calls; a mid-article
-    // `fallback_local` switch re-points it at the local slot.
-    let mut stamp = stamp;
-
-    // A parser-rendered tweet card translates differently: only its bodies are
-    // content. Chrome (author head, handle, date, the RT marker) is metadata —
-    // sending it would both waste the request and yield a translated author
-    // name — and the card markup must survive, which whole-batch translation
-    // cannot guarantee (the model's output is re-sanitized into plain blocks).
-    // Everything else splits into deterministic indexed content blocks so
-    // bilingual mode aligns every paragraph and interrupted runs resume from
-    // SQLite checkpoints.
-    let is_card = translate::is_tweet_card(&source_html);
-    let card_batches = if is_card {
-        translate::tweet_body_batches(&source_html)
-    } else {
-        Vec::new()
-    };
-    let indexed_batches = if is_card {
-        Vec::new()
-    } else {
-        translate::chunk_indexed_blocks(&source_html, translate::chunk_budget(&engine))
-    };
-    let legacy_batches = if !is_card && indexed_batches.is_empty() {
-        translate::chunk_blocks(&source_html, translate::chunk_budget(&engine))
-    } else {
-        Vec::new()
-    };
-    let total = if is_card {
-        card_batches.len()
-    } else if !indexed_batches.is_empty() {
-        indexed_batches.len()
-    } else {
-        legacy_batches.len()
-    };
-    let _ = on_event.send(TranslateEvent::Start { total });
-
-    let target_name = translate::language_name(&target);
-    let system = translate::translate_system_prompt(target_name);
-    let block_system = translate::translate_blocks_system_prompt(target_name);
-
-    // Translate the title alongside the body: a one-line `<h1>` fragment goes
-    // through the same engine, prompt and sanitizer as the preview
-    // translation, then the heading text is pulled back out of the sanitized
-    // fragment. Done first so the reader heading is already translated while
-    // the body batches stream in. Skipped for tweet cards — the reader renders
-    // those without a heading, so the extra request buys nothing. A failed
-    // title request must not sink the body translation either: the reader
-    // keeps the original title and the body still translates.
-    let title_budget = {
-        let stamp_check = stamp.clone();
-        let action = state
-            .db
-            .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass))
-            .await;
-        apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
-    };
-    let translated_title = if is_card || article_title.trim().is_empty() {
-        None
-    } else if let Some((used, limit)) = title_budget {
-        emit_budget_status(&app, &blocked_budget_status(used, limit));
-        return Err(AppError::code("aiBudgetExceeded"));
-    } else {
-        let title_source = format!("<h1>{}</h1>", escape_preview_text(article_title.trim()));
-        let title_stamp = stamp.as_ref().map(UsageStamp::restart);
-        match backend
-            .translate_batch_usage(&http, &system, &title_source, &target)
-            .await
-        {
-            Ok((raw, usage)) => {
-                if let (Some(s), Some(u)) = (&title_stamp, usage) {
-                    s.record_pool(&state.db, u, "ok").await;
-                }
-                let clean = sanitize::sanitize(raw.trim(), None);
-                let text = text_for_selector(&clean, "h1");
-                (!text.trim().is_empty()).then_some(text)
-            }
-            Err(e) => {
-                if let Some(s) = &title_stamp {
-                    s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                        .await;
-                }
-                log::warn!("article title translation skipped: {e}");
-                None
-            }
-        }
-    };
-    if let Some(title) = &translated_title {
-        let _ = on_event.send(TranslateEvent::Title {
-            title: title.clone(),
-        });
-    }
-
-    let mut all_blocks: Vec<papr_core::models::TranslatedBlock> = Vec::new();
-    let mut block_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut full = String::new();
-    // Translated tweet bodies, in document order, for the splice below.
-    let mut bodies: Vec<String> = Vec::new();
-
-    if is_card {
-        for (i, batch) in card_batches.iter().enumerate() {
-            let key = format!("t{i}");
-            let clean = if let Some(cached) = cached_blocks.get(&key) {
-                cached.clone()
-            } else {
-                let exceeded = {
-                    let stamp_check = stamp.clone();
-                    let action = state
-                        .db
-                        .read(move |conn| {
-                            translation_budget_action(conn, stamp_check.as_ref(), bypass)
-                        })
-                        .await;
-                    apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
-                };
-                if let Some((used, limit)) = exceeded {
-                    emit_budget_status(&app, &blocked_budget_status(used, limit));
-                    return Err(AppError::code("aiBudgetExceeded"));
-                }
-                let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
-                let (raw, usage) = match backend
-                    .translate_batch_usage(&http, &system, batch, &target)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if let Some(s) = &batch_stamp {
-                            s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                                .await;
-                        }
-                        return Err(e);
-                    }
-                };
-                if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-                    s.record_pool(&state.db, u, "ok").await;
-                }
-                let sanitized = sanitize::sanitize_parser(raw.trim(), None);
-                let checkpoint = vec![papr_core::models::TranslatedBlock {
-                    key: key.clone(),
-                    html: sanitized.clone(),
-                }];
-                let target_cp = target.clone();
-                let hash_cp = source_hash.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        db::upsert_translation_blocks(
-                            conn,
-                            article_id,
-                            &target_cp,
-                            &hash_cp,
-                            &checkpoint,
-                        )
-                    })
-                    .await?;
-                sanitized
-            };
-            bodies.push(clean.clone());
-            let pair = papr_core::models::TranslatedBlock {
-                key: key.clone(),
-                html: clean,
-            };
-            block_map.insert(key, pair.html.clone());
-            all_blocks.push(pair.clone());
-            let _ = on_event.send(TranslateEvent::Batch {
-                html: String::new(),
-                done: i + 1,
-                blocks: vec![pair],
-            });
-        }
-    } else if !indexed_batches.is_empty() {
-        for (i, batch) in indexed_batches.iter().enumerate() {
-            let all_cached = batch
-                .blocks
-                .iter()
-                .all(|b| cached_blocks.contains_key(&b.key));
-            let batch_pairs: Vec<papr_core::models::TranslatedBlock> = if all_cached {
-                batch
-                    .blocks
-                    .iter()
-                    .map(|b| papr_core::models::TranslatedBlock {
-                        key: b.key.clone(),
-                        html: cached_blocks.get(&b.key).cloned().unwrap_or_default(),
-                    })
-                    .collect()
-            } else {
-                // Check budget before each uncached batch.
-                let exceeded = {
-                    let stamp_check = stamp.clone();
-                    let action = state
-                        .db
-                        .read(move |conn| {
-                            translation_budget_action(conn, stamp_check.as_ref(), bypass)
-                        })
-                        .await;
-                    apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
-                };
-                if let Some((used, limit)) = exceeded {
-                    emit_budget_status(&app, &blocked_budget_status(used, limit));
-                    return Err(AppError::code("aiBudgetExceeded"));
-                }
-                let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
-                let (result, usage) = match backend
-                    .translate_block_batch_usage(&http, &block_system, batch, &target)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if let Some(s) = &batch_stamp {
-                            s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                                .await;
-                        }
-                        return Err(e);
-                    }
-                };
-                if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-                    s.record_pool(&state.db, u, "ok").await;
-                }
-                let pairs: Vec<papr_core::models::TranslatedBlock> = match result {
-                    translate::BlockBatchTranslation::Aligned(raw_pairs) => raw_pairs
-                        .into_iter()
-                        .map(|(key, raw_html)| papr_core::models::TranslatedBlock {
-                            key,
-                            html: sanitize::sanitize(raw_html.trim(), None),
-                        })
-                        .collect(),
-                    translate::BlockBatchTranslation::Fallback(raw_batch) => {
-                        // LLM dropped or merged block markers for this batch:
-                        // sanitize the batch safely and attach it to the batch's
-                        // last key (marking earlier keys in the batch empty) so
-                        // subsequent batches stay aligned and checkpoints still
-                        // record this batch as complete.
-                        log::warn!(
-                            "ai_translate: block marker mismatch on article {article_id} batch {i}; falling back to batch-level rendering"
-                        );
-                        let clean_batch = sanitize::sanitize(raw_batch.trim(), None);
-                        let last_idx = batch.blocks.len().saturating_sub(1);
-                        batch
-                            .blocks
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, b)| papr_core::models::TranslatedBlock {
-                                key: b.key.clone(),
-                                html: if idx == last_idx {
-                                    clean_batch.clone()
-                                } else {
-                                    String::new()
-                                },
-                            })
-                            .collect()
-                    }
-                };
-                let pairs_cp = pairs.clone();
-                let target_cp = target.clone();
-                let hash_cp = source_hash.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        db::upsert_translation_blocks(
-                            conn,
-                            article_id,
-                            &target_cp,
-                            &hash_cp,
-                            &pairs_cp,
-                        )
-                    })
-                    .await?;
-                pairs
-            };
-
-            let mut batch_html = String::new();
-            for pair in &batch_pairs {
-                if !pair.html.is_empty() {
-                    batch_html.push_str(&pair.html);
-                    batch_html.push('\n');
-                }
-                block_map.insert(pair.key.clone(), pair.html.clone());
-                all_blocks.push(pair.clone());
-            }
-            let _ = on_event.send(TranslateEvent::Batch {
-                html: batch_html,
-                done: i + 1,
-                blocks: batch_pairs,
-            });
-        }
-    } else {
-        for (i, batch) in legacy_batches.iter().enumerate() {
-            let exceeded = {
-                let stamp_check = stamp.clone();
-                let action = state
-                    .db
-                    .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass))
-                    .await;
-                apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
-            };
-            if let Some((used, limit)) = exceeded {
-                emit_budget_status(&app, &blocked_budget_status(used, limit));
-                return Err(AppError::code("aiBudgetExceeded"));
-            }
-            let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
-            let (raw, usage) = match backend
-                .translate_batch_usage(&http, &system, batch, &target)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some(s) = &batch_stamp {
-                        s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                            .await;
-                    }
-                    return Err(e);
-                }
-            };
-            if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-                s.record_pool(&state.db, u, "ok").await;
-            }
-            let clean = sanitize::sanitize(raw.trim(), None);
-            full.push_str(&clean);
-            full.push('\n');
-            let _ = on_event.send(TranslateEvent::Batch {
-                html: clean,
-                done: i + 1,
-                blocks: Vec::new(),
-            });
-        }
-    }
-
-    let final_html = if is_card {
-        // Reassemble around the source card: the head, wrappers and classes
-        // come from our renderer, only the bodies are engine output.
-        translate::splice_tweet_bodies(&source_html, &bodies)
-    } else if !indexed_batches.is_empty() {
-        translate::splice_translated_blocks(&source_html, &block_map)
-    } else {
-        full.trim().to_string()
-    };
-    if !final_html.is_empty() {
-        let final_html_db = final_html.clone();
-        let saved = state
-            .db
-            .write(move |conn| {
-                // Verify neither the original source text nor the title changed (e.g.
-                // upgraded from a title card to full text or edited by a background
-                // refresh) while translation was in flight.
-                let (current_source, current_title) = match db::get_article(conn, article_id) {
-                    Ok(d) => (
-                        d.extracted_html
-                            .filter(|s| !s.trim().is_empty())
-                            .or(d.content_html)
-                            .unwrap_or_default(),
-                        d.title,
-                    ),
-                    Err(_) => (String::new(), String::new()),
-                };
-                if current_source == source_html && current_title == article_title {
-                    db::set_translation(
-                        conn,
-                        article_id,
-                        &final_html_db,
-                        &target,
-                        translated_title.as_deref(),
-                    )?;
-                    Ok::<bool, AppError>(true)
-                } else {
-                    Ok(false)
-                }
-            })
-            .await?;
-        if saved {
-            let _ = on_event.send(TranslateEvent::Done {
-                html: final_html,
-                blocks: all_blocks,
-            });
-        } else {
-            log::info!(
-                "ai_translate: original text or title for article {article_id} changed in background; discarding stale translation"
-            );
-            let _ = on_event.send(TranslateEvent::Discarded);
-        }
-    } else {
-        let _ = on_event.send(TranslateEvent::Done {
-            html: final_html,
-            blocks: all_blocks,
-        });
-    }
+    ai_pipelines::run_translation(
+        &app,
+        TranslateRequest {
+            article_id,
+            lang: Some(lang),
+            engine: Some(engine),
+            force: force.unwrap_or(false),
+            use_cached_article: false,
+            use_indexed_blocks: true,
+            budget: TranslateBudgetPolicy::UiBudgeted {
+                bypass_budget_once: bypass_budget_once.unwrap_or(false),
+            },
+            on_event: Some(on_event),
+        },
+    )
+    .await?;
     Ok(())
 }
 
@@ -6268,39 +5257,6 @@ pub async fn reorder_topics(state: State<'_, AppState>, ids: Vec<i64>) -> AppRes
         .db
         .write(move |conn| db::reorder_topics(conn, &ids))
         .await
-}
-
-#[tauri::command]
-pub async fn topic_rematch_all(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
-    // A model switch invalidates every cached centroid; heal that first so the
-    // rematch below runs with vectors from the current engine.
-    // Committed on its own, before the rematch below: it stays saved even if
-    // that rematch fails, so its change must still be announced.
-    let (refreshed, _) = refresh_stale_topic_centroids(state.inner()).await?;
-    let outcome = state
-        .db
-        .write(|conn| {
-            // One transaction: a topic failing half-way must not leave the others
-            // rebuilt and the triage scores stale while the command reports an
-            // error and the "topics changed" event is never emitted.
-            let tx = conn.unchecked_transaction()?;
-            let count = topics::rematch_all(&tx)?;
-            triage::recompute_unread_triage_scores(&tx)?;
-            tx.commit()?;
-            Ok::<usize, AppError>(count)
-        })
-        .await;
-    let count = match outcome {
-        Ok(count) => count,
-        Err(e) => {
-            if refreshed > 0 {
-                emit_topics_changed(&app);
-            }
-            return Err(e);
-        }
-    };
-    emit_topics_changed(&app);
-    Ok(count)
 }
 
 #[tauri::command]
@@ -6805,18 +5761,6 @@ pub async fn rule_actions_for_article(
 
 // ─────────────────────────── newsletter sources ───────────────────────────
 
-/// A configured email-newsletter source, as shown in the UI (no password).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NewsletterSource {
-    feed_id: i64,
-    title: String,
-    host: String,
-    port: u16,
-    username: String,
-    folder: String,
-}
-
 /// Payload for `add_newsletter_source` — the IMAP mailbox to start polling.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -6954,34 +5898,6 @@ pub async fn add_newsletter_source(
         auto_translate: false,
         open_mode: None,
     })
-}
-
-/// Every configured newsletter source (passwords omitted).
-#[tauri::command]
-pub async fn list_newsletter_sources(
-    state: State<'_, AppState>,
-) -> AppResult<Vec<NewsletterSource>> {
-    let rows = state.db.read(db::list_newsletter_sources).await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| NewsletterSource {
-            feed_id: r.feed_id,
-            title: r.title,
-            host: r.host,
-            port: r.port,
-            username: r.username,
-            folder: r.folder,
-        })
-        .collect())
-}
-
-/// Remove a newsletter source and all of its ingested articles.
-#[tauri::command]
-pub async fn remove_newsletter_source(state: State<'_, AppState>, feed_id: i64) -> AppResult<()> {
-    state
-        .db
-        .write(move |conn| db::delete_newsletter_source(conn, feed_id))
-        .await
 }
 
 // ─────────────────────────── highlights (F7) ───────────────────────────
@@ -8395,5 +7311,102 @@ mod tests {
         assert!(rows[0].is_local);
         assert_eq!(rows[0].estimated_usd, 0.0);
         assert_eq!(db::current_month_cloud_usd(&conn).unwrap(), 0.0);
+    }
+
+    // --- extracted subscription helpers: gate & persistence ---
+
+    fn sample_article(guid: &str, title: &str) -> db::NewArticle {
+        db::NewArticle {
+            guid: guid.into(), url: Some(format!("https://example.com/{guid}")), title: title.into(),
+            author: None, summary: Some(format!("Summary for {title}")), content_html: None,
+            body_text: String::new(), image_url: None, published_at: None, enclosures: Vec::new(),
+        }
+    }
+
+    fn sample_sub<'a>(feed_url: &str, source_type: SourceType, articles: &'a [db::NewArticle]) -> PersistSubscription<'a> {
+        PersistSubscription {
+            feed_url: feed_url.into(), site_url: Some(feed_url.into()), title: "Feed".into(),
+            description: Some("Desc".into()), favicon_url: Some("https://example.com/fav.ico".into()),
+            source_type, folder_id: None, articles, check_duplicate: false, defer_topic_matching: false,
+        }
+    }
+
+    #[test]
+    fn subscription_gate_enforces_readiness_before_duplicate() {
+        let conn = crate::db::open(Path::new(":memory:")).unwrap();
+        let x_url = "https://x.com/alice";
+        db::insert_feed(&conn, x_url, Some(x_url), "Alice", None, SourceType::X, None).unwrap();
+
+        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), x_url).unwrap_err();
+        assert_eq!(err.code_str(), "parserDisabled");
+
+        db::set_setting(&conn, "parsers", r#"{"x":{"enabled":true}}"#).unwrap();
+        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), x_url).unwrap_err();
+        assert_eq!(err.code_str(), "alreadySubscribed");
+        check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), "https://x.com/bob").unwrap();
+
+        let rh_url = "rsshub://github/trending/daily";
+        db::insert_feed(&conn, rh_url, None, "GH", None, SourceType::Rsshub, None).unwrap();
+        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::RsshubEngine { installed: false }, rh_url).unwrap_err();
+        assert_eq!(err.code_str(), rsshub::engine::CODE_ENGINE_MISSING);
+        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::RsshubEngine { installed: true }, rh_url).unwrap_err();
+        assert_eq!(err.code_str(), "alreadySubscribed");
+        check_subscription_gate_on_conn(&conn, SubscriptionGate::RsshubEngine { installed: true }, "rsshub://github/trending/weekly").unwrap();
+    }
+
+    #[test]
+    fn persist_subscription_handles_standard_duplicate_and_rsshub_none_meta() {
+        let conn = crate::db::open(Path::new(":memory:")).unwrap();
+        let articles = vec![sample_article("g1", "Hello"), sample_article("g2", "World")];
+
+        let mut input = sample_sub("https://example.com/feed.xml", SourceType::Rss, &articles);
+        input.check_duplicate = true;
+        let std_feed = persist_subscription(&conn, input, |_, _| {}).unwrap().feed;
+        assert_eq!(std_feed.unread_count, 2);
+        assert!(std_feed.last_fetched_at.is_some());
+        assert_eq!(std_feed.favicon_url.as_deref(), Some("https://example.com/fav.ico"));
+
+        let mut dup_input = sample_sub("https://example.com/feed.xml", SourceType::Rss, &[]);
+        dup_input.check_duplicate = true;
+        assert_eq!(persist_subscription(&conn, dup_input, |_, _| {}).err().unwrap().code_str(), "alreadySubscribed");
+
+        let mut rh_input = sample_sub("rsshub://demo/route", SourceType::Rsshub, &articles[..1]);
+        rh_input.site_url = None;
+        rh_input.favicon_url = None;
+        let rh = persist_subscription(&conn, rh_input, |_, _| {}).unwrap().feed;
+        assert_eq!((rh.site_url, rh.favicon_url, rh.source_type.as_str(), rh.unread_count), (None, None, "rsshub", 1));
+    }
+
+    #[test]
+    fn persist_subscription_runs_hooks_and_deferred_topic_matching() {
+        let conn = crate::db::open(Path::new(":memory:")).unwrap();
+        let articles = vec![sample_article("x1", "Rust async patterns")];
+
+        let mut hook_fid = None;
+        let mut x_input = sample_sub("https://x.com/rustlang", SourceType::X, &articles);
+        x_input.defer_topic_matching = true;
+        let x_feed = persist_subscription(&conn, x_input, |tx, fid| {
+            hook_fid = Some(fid);
+            parsers::x::XState::load(tx).save(tx);
+        })
+        .unwrap()
+        .feed;
+        assert_eq!(hook_fid, Some(x_feed.id));
+        assert_eq!(x_feed.unread_count, 1);
+        assert!(x_feed.last_fetched_at.is_some());
+
+        let xhs_input = sample_sub("https://www.xiaohongshu.com/user/profile/123", SourceType::Xiaohongshu, &articles);
+        let xhs_feed = persist_subscription(&conn, xhs_input, |tx, fid| {
+            let mut st = parsers::xiaohongshu::XhsState::load(tx);
+            st.enqueue(fid, parsers::xiaohongshu::XhsPendingNote {
+                note_id: "n1".into(),
+                xsec_token: None,
+                guid: "xhs:123:n1".into(),
+            });
+            st.save(tx);
+        })
+        .unwrap()
+        .feed;
+        assert_eq!(parsers::xiaohongshu::XhsState::load(&conn).take(xhs_feed.id, 10).len(), 1);
     }
 }

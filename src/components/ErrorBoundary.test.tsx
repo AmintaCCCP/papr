@@ -4,28 +4,6 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ErrorBoundary } from "./ErrorBoundary";
 
-vi.hoisted(() => {
-  if (
-    typeof globalThis.localStorage === "undefined" ||
-    typeof globalThis.localStorage?.getItem !== "function"
-  ) {
-    const store = new Map<string, string>();
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => {
-          store.set(k, String(v));
-        },
-        removeItem: (k: string) => {
-          store.delete(k);
-        },
-        clear: () => store.clear(),
-      },
-    });
-  }
-});
-
 function Bomb({ shouldThrow }: { shouldThrow: boolean }) {
   if (shouldThrow) throw new Error("synthetic pane crash");
   return <div data-testid="healthy-pane">Healthy content</div>;

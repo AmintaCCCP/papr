@@ -53,11 +53,9 @@ regex = "1"
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 
 # RSSHub route marketplace: engine archive install/extract/integrity.
-# tar+flate2 for .tar.gz, zip for .zip, sha2 for the optional checksum the
-# marketplace verifies a downloaded archive against. Small, maintained crates
-# only — no browser automation or heavy runtimes are pulled in.
-tar = "0.4"
-flate2 = "1"
+# zip for .zip archives, sha2 for the optional checksum the marketplace
+# verifies a downloaded archive against. Small, maintained crates only —
+# no browser automation or heavy runtimes are pulled in.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 

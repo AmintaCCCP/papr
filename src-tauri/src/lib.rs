@@ -8,9 +8,9 @@
 // `crate::ingestion`, etc. unchanged.
 pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, models, opml, sanitize, search, sync, topics, triage};
 
+mod ai_pipelines;
 mod backing;
 mod commands;
-mod dedup_runner;
 // Article integrations — Cubox / Readwise / Instapaper / Outline / Readeck /
 // Zotero / Obsidian plus custom webhook + URL-scheme senders.
 mod integrations;
@@ -330,7 +330,6 @@ pub fn run() {
             commands::save_text_file,
             commands::get_setting,
             commands::set_setting,
-            commands::configure_ai_provider,
             commands::ai_test,
             commands::ai_detect_ollama_models,
             commands::ai_get_routing_config,
@@ -340,16 +339,11 @@ pub fn run() {
             commands::ai_export_usage_csv,
             commands::ai_summarize,
             commands::default_summary_prompt,
-            commands::ai_ask,
-            commands::ai_article_chat,
             commands::ai_global_chat,
             commands::ai_chat_abort,
             commands::ai_chat_list_sessions,
-            commands::ai_chat_create_session,
-            commands::ai_chat_rename_session,
             commands::ai_chat_delete_session,
             commands::ai_chat_get_messages,
-            commands::ai_digest,
             commands::ai_rate_articles,
             commands::triage_run_batch,
             commands::triage_cancel_run,
@@ -396,7 +390,6 @@ pub fn run() {
             commands::update_topic,
             commands::delete_topic,
             commands::reorder_topics,
-            commands::topic_rematch_all,
             commands::topic_preview_matches,
             commands::topic_suggest_tags,
             commands::topic_get_health,
@@ -422,8 +415,6 @@ pub fn run() {
             commands::apply_rule_to_existing,
             commands::rule_actions_for_article,
             commands::add_newsletter_source,
-            commands::list_newsletter_sources,
-            commands::remove_newsletter_source,
             commands::create_highlight,
             commands::list_highlights,
             commands::list_all_highlights,

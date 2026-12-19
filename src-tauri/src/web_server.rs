@@ -14,17 +14,20 @@
 //! service-worker/offline mode; "Add to Home Screen" gets the standalone UI
 //! from the manifest only.
 
+use crate::ai_pipelines::{
+    self, dedup_patch_job, BriefingOutcome, BriefingRequest, DedupRequest, DedupRunGuard,
+    DedupSink, TranslateBudgetPolicy, TranslateOutcome, TranslateRequest,
+};
 use crate::commands::{
-    build_translate_selection, escape_preview_text, extract_fulltext_with_state, load_ai_config,
-    mark_all_read, mark_read, mark_starred, referer_candidates, resolve_for_ui,
-    summary_system_prompt, summary_user_turn, text_for_selector, translate_target_lang, usage_status,
-    UsageStamp, IMAGE_UA, MAX_IMAGE_BYTES,
+    extract_fulltext_with_state, load_ai_config, mark_all_read, mark_read, mark_starred,
+    referer_candidates, summary_system_prompt, summary_user_turn, translate_target_lang, IMAGE_UA,
+    MAX_IMAGE_BYTES,
 };
 use crate::error::{AppError, AppResult};
 use crate::integrations::{run_integration_with_state, IntegrationConfig};
-use crate::models::{AiBriefing, AiTaskKind, ArticleQuery};
+use crate::models::{AiBriefing, ArticleQuery};
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
-use crate::{ai, db, dedup, sanitize, translate};
+use crate::{ai, db};
 use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -747,6 +750,149 @@ fn json_resp<T: Serialize>(status: StatusCode, value: &T) -> Resp {
         .unwrap()
 }
 
+fn json_resp_with_etag<T: Serialize>(status: StatusCode, value: &T, etag: &str) -> Resp {
+    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::ETAG, etag)
+        .body(Full::new(Bytes::from(bytes)))
+        .unwrap()
+}
+
+fn not_modified_resp(etag: &str) -> Resp {
+    Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::ETAG, etag)
+        .body(Full::new(Bytes::new()))
+        .unwrap()
+}
+
+fn bootstrap_etag(rev_token: &str) -> String {
+    format!("W/\"b-{rev_token}\"")
+}
+
+fn articles_etag(
+    rev_token: &str,
+    kind: Option<&str>,
+    value: Option<i64>,
+    unread_only: bool,
+    search: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    mix(kind.unwrap_or("").as_bytes());
+    mix(&value.unwrap_or(i64::MIN).to_le_bytes());
+    mix(&[u8::from(unread_only)]);
+    mix(search.unwrap_or("").as_bytes());
+    mix(&limit.to_le_bytes());
+    mix(&offset.to_le_bytes());
+    format!("W/\"a-{rev_token}-{hash:016x}\"")
+}
+
+fn normalize_etag(tag: &str) -> &str {
+    let trimmed = tag.trim();
+    trimmed
+        .strip_prefix("W/")
+        .or_else(|| trimmed.strip_prefix("w/"))
+        .unwrap_or(trimmed)
+}
+
+/// Weak ETag comparison per RFC 9110 §13.1.2.
+fn etag_matches(if_none_match: Option<&str>, current_etag: &str) -> bool {
+    let Some(header_val) = if_none_match else {
+        return false;
+    };
+    let target = normalize_etag(current_etag);
+    header_val.split(',').any(|candidate| {
+        let c = candidate.trim();
+        c == "*" || normalize_etag(c) == target
+    })
+}
+
+async fn serve_bootstrap(db: &db::DbPool, if_none_match: Option<&str>) -> Resp {
+    let rev_token = db.revision_token();
+    let etag = bootstrap_etag(&rev_token);
+    if etag_matches(if_none_match, &etag) {
+        return not_modified_resp(&etag);
+    }
+    match api_bootstrap_from_pool(db).await {
+        Ok(v) => json_resp_with_etag(StatusCode::OK, &v, &etag),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn serve_articles(
+    db: &db::DbPool,
+    params: &HashMap<String, String>,
+    if_none_match: Option<&str>,
+) -> Resp {
+    let kind = params.get("kind").map(String::as_str);
+    let value = params.get("value").and_then(|s| s.parse::<i64>().ok());
+    let unread_only = params
+        .get("unreadOnly")
+        .map(|s| s == "true" || s == "1")
+        .unwrap_or(false);
+    let search = params
+        .get("search")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(40)
+        .clamp(1, 100);
+    let offset = params
+        .get("offset")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+
+    let rev_token = db.revision_token();
+    let etag = articles_etag(
+        &rev_token,
+        kind,
+        value,
+        unread_only,
+        search.as_deref(),
+        limit,
+        offset,
+    );
+    if etag_matches(if_none_match, &etag) {
+        return not_modified_resp(&etag);
+    }
+
+    let query = build_article_query(kind, value);
+    match db
+        .read(move |conn| {
+            db::list_articles(
+                conn,
+                &query,
+                unread_only,
+                search.as_deref(),
+                false,
+                limit,
+                offset,
+            )
+        })
+        .await
+    {
+        Ok(list) => json_resp_with_etag(StatusCode::OK, &list, &etag),
+        Err(e) => err_resp(e),
+    }
+}
+
 fn err_resp(err: AppError) -> Resp {
     let msg = err.to_string();
     let status = if msg.contains("articleChanged") {
@@ -864,28 +1010,6 @@ fn dedup_err_resp(err: AppError) -> Resp {
     json_resp(status, &json!({ "error": err.to_string(), "code": err.code_str() }))
 }
 
-/// Releases the single-flight dedup lock on drop — whether the spawned run
-/// returns, errors, is cancelled, or panics. Same contract as the desktop
-/// command's guard.
-struct DedupWebGuard(Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for DedupWebGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-/// Patch the tracked job if it is still the same run (a superseded run must
-/// never overwrite a newer one's progress).
-fn dedup_patch_job(state: &AppState, run_id: &str, f: impl FnOnce(&mut DedupWebJob)) {
-    let mut guard = state.dedup_web_job.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(job) = guard.as_mut() {
-        if job.run_id == run_id {
-            f(job);
-        }
-    }
-}
-
 /// Start a dedup run and return its id. Returns as soon as the job is
 /// registered — the pipeline runs on a spawned task.
 async fn dedup_start(
@@ -959,7 +1083,7 @@ async fn dedup_start(
 
     let app_task = app.clone();
     let run_id_task = run_id.clone();
-    let guard = DedupWebGuard(Arc::clone(&state.dedup_running));
+    let guard = DedupRunGuard(Arc::clone(&state.dedup_running));
     tauri::async_runtime::spawn(async move {
         let _guard = guard; // releases the lock when this task ends, however it ends
         let result = dedup_run_web(app_task.clone(), run_id_task.clone(), query, cancel.clone()).await;
@@ -1004,128 +1128,25 @@ fn dedup_status(app: &AppHandle, run_id: &str) -> Option<Value> {
     }))
 }
 
-struct WebDedupSink {
-    app: AppHandle,
-}
-
-impl crate::dedup_runner::DedupProgressSink for WebDedupSink {
-    fn on_scanning(&self, run_id: &str, candidate_count: usize) {
-        let state = self.app.state::<AppState>();
-        dedup_patch_job(&state, run_id, |job| {
-            job.candidate_count = candidate_count;
-        });
-    }
-
-    fn on_clusters_found(&self, run_id: &str, cluster_count: usize, _total_sources: usize) {
-        let state = self.app.state::<AppState>();
-        dedup_patch_job(&state, run_id, |job| {
-            job.cluster_count = cluster_count;
-            job.phase = DedupWebPhase::Merging;
-        });
-    }
-
-    fn on_cluster_started(&self, _run_id: &str, _index: usize, _total: usize, _topic: &str) {}
-
-    fn on_cluster_merged(
-        &self,
-        run_id: &str,
-        _index: usize,
-        _total: usize,
-        merged_article_id: i64,
-        _title: &str,
-        source_article_ids: &[i64],
-    ) {
-        let state = self.app.state::<AppState>();
-        dedup_patch_job(&state, run_id, |job| {
-            job.done_clusters += 1;
-            job.merged_clusters += 1;
-            job.merged_source_count += source_article_ids.len();
-            if job.first_merged_article_id.is_none() {
-                job.first_merged_article_id = Some(merged_article_id);
-            }
-        });
-    }
-
-    fn on_cluster_skipped(&self, run_id: &str) {
-        let state = self.app.state::<AppState>();
-        dedup_patch_job(&state, run_id, |job| {
-            job.done_clusters += 1;
-        });
-    }
-
-    fn on_cluster_failed(
-        &self,
-        run_id: &str,
-        _index: usize,
-        _total: usize,
-        _topic: &str,
-        _error: &str,
-    ) {
-        let state = self.app.state::<AppState>();
-        dedup_patch_job(&state, run_id, |job| {
-            job.done_clusters += 1;
-            job.failed_count += 1;
-        });
-    }
-
-    fn on_stage1_aborted(&self, run_id: &str, _candidate_count: usize, cancelled: bool) {
-        let state = self.app.state::<AppState>();
-        dedup_patch_job(&state, run_id, |job| {
-            job.phase = if cancelled {
-                DedupWebPhase::Cancelled
-            } else {
-                DedupWebPhase::Error
-            };
-            if !cancelled {
-                job.failed_count = 1;
-                // No message: the SPA localises the failure itself.
-            }
-        });
-    }
-
-    fn on_done(
-        &self,
-        run_id: &str,
-        _candidate_count: usize,
-        _merged_count: usize,
-        _source_count: usize,
-        _failed_count: usize,
-        cancelled: bool,
-        _first_merged_article_id: Option<i64>,
-    ) {
-        let state = self.app.state::<AppState>();
-        dedup_patch_job(&state, run_id, |job| {
-            job.phase = if cancelled {
-                DedupWebPhase::Cancelled
-            } else {
-                DedupWebPhase::Done
-            };
-        });
-        // Let an open desktop webview re-read the list too.
-        let _ = self.app.emit("mobile-sync", ());
-    }
-}
-
-/// The run body. Delegates to the shared hybrid dedup orchestrator so desktop
-/// and LAN mobile use the exact same Stage 0 / 0.5 / 1 / 2 pipeline, routing,
-/// budget checks, usage accounting, and commit semantics.
+/// The run body. Delegates to the shared hybrid `ai_pipelines::run_dedup`
+/// pipeline so desktop and LAN mobile use the exact same Stage 0 / 0.5 / 1 / 2
+/// pipeline, routing, budget checks, usage accounting, and commit semantics.
 async fn dedup_run_web(
     app: AppHandle,
     run_id: String,
     query: ArticleQuery,
     cancel: Arc<papr_core::ai::CancelSignal>,
 ) -> AppResult<()> {
-    let sink = Arc::new(WebDedupSink { app: app.clone() });
-    crate::dedup_runner::run_dedup(
-        app,
-        crate::dedup_runner::DedupRunRequest {
+    ai_pipelines::run_dedup(
+        &app,
+        DedupRequest {
             run_id,
             query,
-            window_hours: dedup::DEFAULT_WINDOW_HOURS,
+            window_hours: None,
             bypass_budget_once: false,
             cancel,
+            sink: DedupSink::Web,
         },
-        sink,
     )
     .await
 }
@@ -1167,111 +1188,31 @@ async fn api_generate_briefing(
     value: Option<i64>,
     scope_label: Option<&str>,
 ) -> AppResult<AiBriefing> {
-    let days = days.clamp(1, 30);
-    let state = app.state::<AppState>();
     let (folder_id, feed_id, unread_only, starred_only) =
         briefing_scope(&build_article_query(kind, value));
-    let label = clamp_scope_label(scope_label);
-
-    let app_for_read = app.clone();
-    let (resolved, articles, lang) = state
-        .db
-        .read(move |conn| -> AppResult<_> {
-            // Honour the briefing task route (Fast/Strong) and the monthly cloud
-            // budget, exactly like the desktop command.
-            let resolved = resolve_for_ui(&app_for_read, conn, AiTaskKind::Briefing, false)?;
-            let articles = db::tool_list_recent_articles(
-                conn,
-                feed_id,
-                folder_id,
-                None,
-                unread_only,
-                starred_only,
-                false,
-                Some(days),
-                40,
-            )?;
-            let lang = match db::get_setting(conn, "language").ok().flatten().as_deref() {
-                Some("zh") => "\n\nAlways write your response in Simplified Chinese.",
-                Some("ja") => "\n\nAlways write your response in Japanese.",
-                _ => "\n\nAlways write your response in English.",
-            };
-            Ok((resolved, articles, lang))
-        })
-        .await?;
-    if articles.is_empty() {
-        return Err(AppError::code("noArticles"));
-    }
-
-    let article_count = articles.len() as i64;
-    let mut corpus = String::new();
-    for a in &articles {
-        corpus.push_str(&format!(
-            "- [id={}] [{}] {} ({}): {}\n",
-            a.id,
-            a.feed_title,
-            a.title,
-            a.published_at.as_deref().unwrap_or(""),
-            a.snippet.chars().take(300).collect::<String>()
-        ));
-    }
-    let system = format!(
-        "You are Papr's personal news briefer. Synthesize the provided recent articles into \
-         a crisp, skimmable briefing:\n\
-         - Group related stories into 2–5 themed sections with `##` headers.\n\
-         - Lead with the most important takeaways and notable trends.\n\
-         - Cite every mentioned article as a clickable markdown link `[Article Title](papr://article/<id>)`.\n\
-         - Keep it concise, factual, and free of filler preamble.{lang}"
-    );
-    let user = format!(
-        "Scope: {label} (last {days} day(s), {article_count} articles)\n\n{corpus}"
-    );
-
-    let http = state.http();
-    let stamp = UsageStamp::new(&resolved);
-    // Deltas are discarded (the phone waits for the stored row), but the
-    // streaming path still reports `completed`, so a reply cut off by
-    // `finish_reason: "length"` is rejected instead of saved as finished.
-    let mut sink = |_tok: &str| true;
-    let outcome = match ai::stream_chat_cancellable(
-        &http,
-        &resolved.cfg,
-        &system,
-        &user,
-        &mut sink,
-        ai::CHAT_MAX_TOKENS,
-        None,
+    let outcome = ai_pipelines::run_briefing(
+        app,
+        BriefingRequest {
+            days,
+            folder_id,
+            feed_id,
+            unread_only,
+            starred_only,
+            scope_label: clamp_scope_label(scope_label),
+            bypass_budget_once: false,
+            cancel: None,
+        },
+        |_tok| true,
     )
-    .await
-    {
-        Ok(o) => {
-            let status = usage_status(o.completed, false);
-            stamp.record_pool(&state.db, o.usage, status).await;
-            o
+    .await?;
+    match outcome {
+        BriefingOutcome::Saved(saved) => Ok(saved),
+        BriefingOutcome::Incomplete => Err(AppError::code("aiIncompleteResponse")),
+        BriefingOutcome::Empty | BriefingOutcome::Cancelled => {
+            Err(AppError::code("aiEmptyResponse"))
         }
-        Err(e) => {
-            stamp
-                .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                .await;
-            return Err(e);
-        }
-    };
-    if !outcome.completed {
-        return Err(AppError::code("aiIncompleteResponse"));
+        BriefingOutcome::StreamError(e) => Err(e),
     }
-    let text = outcome.text;
-    if text.trim().is_empty() {
-        return Err(AppError::code("aiEmptyResponse"));
-    }
-
-    let title = format!("{label} · {days}d");
-    let saved = state
-        .db
-        .write(move |conn| {
-            db::save_ai_briefing(conn, &title, &label, days, article_count, text.trim())
-        })
-        .await?;
-    Ok(saved)
 }
 
 async fn handle_request(
@@ -1282,6 +1223,11 @@ async fn handle_request(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let params = parse_query_params(req.uri().query());
+    let if_none_match = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
     if method == Method::GET {
         match path.as_str() {
@@ -1364,53 +1310,15 @@ async fn handle_request(
             .unwrap(),
 
         // ── Bootstrap ──
-        (Method::GET, "/api/bootstrap") => match api_bootstrap(&app).await {
-            Ok(v) => json_resp(StatusCode::OK, &v),
-            Err(e) => err_resp(e),
-        },
+        (Method::GET, "/api/bootstrap") => {
+            let state = app.state::<AppState>();
+            serve_bootstrap(&state.db, if_none_match.as_deref()).await
+        }
 
         // ── Articles list ──
         (Method::GET, "/api/articles") => {
-            let kind = params.get("kind").map(String::as_str);
-            let value = params.get("value").and_then(|s| s.parse::<i64>().ok());
-            let unread_only = params
-                .get("unreadOnly")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
-            let search = params
-                .get("search")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let limit = params
-                .get("limit")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(40)
-                .clamp(1, 100);
-            let offset = params
-                .get("offset")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
-                .max(0);
-            let query = build_article_query(kind, value);
             let state = app.state::<AppState>();
-            match state
-                .db
-                .read(move |conn| {
-                    db::list_articles(
-                        conn,
-                        &query,
-                        unread_only,
-                        search.as_deref(),
-                        false,
-                        limit,
-                        offset,
-                    )
-                })
-                .await
-            {
-                Ok(list) => json_resp(StatusCode::OK, &list),
-                Err(e) => err_resp(e),
-            }
+            serve_articles(&state.db, &params, if_none_match.as_deref()).await
         }
 
         // ── Mark all read ──
@@ -1946,11 +1854,8 @@ fn reader_typography_setting(conn: &rusqlite::Connection) -> Value {
     })
 }
 
-async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
-    let state = app.state::<AppState>();
-    state
-        .db
-        .read(|conn| -> AppResult<Value> {
+async fn api_bootstrap_from_pool(db: &db::DbPool) -> AppResult<Value> {
+    db.read(|conn| -> AppResult<Value> {
             let folders = db::list_folders(conn)?;
             let feeds = db::list_feeds(conn)?;
             let (unread, starred, read_later, ai_dedup, highlights) = db::smart_counts(conn)?;
@@ -2039,150 +1944,52 @@ async fn api_translate(
     lang: Option<String>,
     engine: Option<String>,
 ) -> AppResult<Value> {
-    let state = app.state::<AppState>();
-    let prep = state
-        .db
-        .read(move |conn| -> AppResult<_> {
-            let detail = db::get_article(conn, article_id)?;
-            let target = lang
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| translate_target_lang(conn));
-            if let (Some(th), Some(tl)) = (
-                detail.translated_html.as_ref().filter(|s| !s.trim().is_empty()),
-                detail.translated_lang.as_deref(),
-            ) {
-                if tl == target {
-                    return Ok(Err(json!({
-                        "translatedHtml": th,
-                        "translatedTitle": detail.translated_title,
-                        "translatedLang": tl,
-                    })));
-                }
+    let outcome = ai_pipelines::run_translation(
+        app,
+        TranslateRequest {
+            article_id,
+            lang,
+            engine,
+            force: false,
+            use_cached_article: true,
+            use_indexed_blocks: false,
+            budget: TranslateBudgetPolicy::Bypassed,
+            on_event: None,
+        },
+    )
+    .await?;
+    match outcome {
+        TranslateOutcome::Cached {
+            translated_html,
+            translated_title,
+            translated_lang,
+        } => Ok(json!({
+            "translatedHtml": translated_html,
+            "translatedTitle": translated_title,
+            "translatedLang": translated_lang,
+        })),
+        TranslateOutcome::Completed {
+            translated_html,
+            translated_title,
+            translated_lang,
+            saved,
+        } => {
+            if !saved {
+                return Err(AppError::code("articleChanged"));
             }
-            let source = detail
-                .extracted_html
-                .filter(|s| !s.trim().is_empty())
-                .or(detail.content_html)
-                .unwrap_or_default();
-            let engine_str = engine
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| db::get_setting(conn, "translate_engine").ok().flatten())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "llm".to_string());
-            Ok(Ok((
-                source,
-                detail.title,
-                build_translate_selection(conn, &engine_str)?,
-                target,
-            )))
-        })
-        .await?;
-    let (source_html, article_title, sel, target) = match prep {
-        Err(cached) => return Ok(cached),
-        Ok(data) => data,
-    };
-    if source_html.trim().is_empty() {
-        return Err(AppError::code("noArticleBody"));
-    }
-
-    let engine_name = match &sel {
-        translate::Selection::Google => "google",
-        translate::Selection::Bing => "bing",
-        translate::Selection::Deepl => "deepl",
-        translate::Selection::Llm(_) => "llm",
-    };
-    let http = state.http();
-    let backend = translate::ready(sel)?;
-
-    let is_card = translate::is_tweet_card(&source_html);
-    let batches = if is_card {
-        translate::tweet_body_batches(&source_html)
-    } else {
-        translate::chunk_blocks(&source_html, translate::chunk_budget(engine_name))
-    };
-    let system = translate::translate_system_prompt(translate::language_name(&target));
-
-    let translated_title = if is_card || article_title.trim().is_empty() {
-        None
-    } else {
-        let title_source = format!("<h1>{}</h1>", escape_preview_text(article_title.trim()));
-        match backend
-            .translate_batch(&http, &system, &title_source, &target)
-            .await
-        {
-            Ok(raw) => {
-                let clean = sanitize::sanitize(raw.trim(), None);
-                let text = text_for_selector(&clean, "h1");
-                (!text.trim().is_empty()).then_some(text)
-            }
-            Err(_) => None,
-        }
-    };
-
-    let mut full = String::new();
-    let mut bodies = Vec::new();
-    for batch in &batches {
-        let raw = backend.translate_batch(&http, &system, batch, &target).await?;
-        let clean = if is_card {
-            sanitize::sanitize_parser(raw.trim(), None)
-        } else {
-            sanitize::sanitize(raw.trim(), None)
-        };
-        if is_card {
-            bodies.push(clean);
-        } else {
-            full.push_str(&clean);
-            full.push('\n');
+            Ok(json!({
+                "translatedHtml": translated_html,
+                "translatedTitle": translated_title,
+                "translatedLang": translated_lang,
+            }))
         }
     }
-
-    let final_html = if is_card {
-        translate::splice_tweet_bodies(&source_html, &bodies)
-    } else {
-        full.trim().to_string()
-    };
-
-    if !final_html.is_empty() {
-        let final_html_w = final_html.clone();
-        let target_w = target.clone();
-        let translated_title_w = translated_title.clone();
-        state
-            .db
-            .write(move |conn| -> AppResult<()> {
-                let (current_source, current_title) = match db::get_article(conn, article_id) {
-                    Ok(d) => (
-                        d.extracted_html
-                            .filter(|s| !s.trim().is_empty())
-                            .or(d.content_html)
-                            .unwrap_or_default(),
-                        d.title,
-                    ),
-                    Err(_) => (String::new(), String::new()),
-                };
-                if current_source != source_html || current_title != article_title {
-                    return Err(AppError::code("articleChanged"));
-                }
-                db::set_translation(
-                    conn,
-                    article_id,
-                    &final_html_w,
-                    &target_w,
-                    translated_title_w.as_deref(),
-                )
-            })
-            .await?;
-    }
-
-    Ok(json!({
-        "translatedHtml": final_html,
-        "translatedTitle": translated_title,
-        "translatedLang": target,
-    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dedup;
 
     #[test]
     fn detect_lan_ips_returns_non_empty() {
@@ -2322,5 +2129,137 @@ mod tests {
         let stopped_status = build_status(false, DEFAULT_PORT, None, None);
         assert_eq!(stopped_status.pair_code_expires_in_secs, None);
         assert!(stopped_status.url.is_none());
+    }
+
+    #[test]
+    fn etag_weak_matching_handles_lists_and_wildcard() {
+        let tag = "W/\"b-42\"";
+        assert!(etag_matches(Some("W/\"b-42\""), tag));
+        assert!(etag_matches(Some("\"b-42\""), tag));
+        assert!(etag_matches(Some("W/\"b-1\", W/\"b-42\""), tag));
+        assert!(etag_matches(Some("*"), tag));
+        assert!(!etag_matches(Some("W/\"b-41\""), tag));
+        assert!(!etag_matches(None, tag));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_and_articles_support_etag_and_304_invalidation() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "papr-web-etag-{}-{nanos}.db",
+            std::process::id()
+        ));
+        let pool = db::DbPool::open_with_readers(&db_path, 2).unwrap();
+
+        // 1. Initial GET /api/bootstrap -> 200 OK with weak ETag and Cache-Control: no-cache.
+        let r1 = serve_bootstrap(&pool, None).await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let etag1 = r1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("bootstrap must include ETag")
+            .to_string();
+        assert!(etag1.starts_with("W/\"b-"));
+
+        // 2. Repeating with matching If-None-Match -> 304 Not Modified, empty body, same ETag.
+        let r2 = serve_bootstrap(&pool, Some(&etag1)).await;
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            r2.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag1.as_str())
+        );
+        assert_eq!(
+            r2.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let r2_body = http_body_util::BodyExt::collect(r2.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(r2_body.is_empty());
+
+        // 3. Initial GET /api/articles -> 200 OK with weak ETag; matching If-None-Match -> 304.
+        let mut params_a = HashMap::new();
+        params_a.insert("kind".to_string(), "unread".to_string());
+        params_a.insert("limit".to_string(), "40".to_string());
+        params_a.insert("offset".to_string(), "0".to_string());
+        let a1 = serve_articles(&pool, &params_a, None).await;
+        assert_eq!(a1.status(), StatusCode::OK);
+        let a_etag1 = a1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("articles must include ETag")
+            .to_string();
+        assert!(a_etag1.starts_with("W/\"a-"));
+
+        let a2 = serve_articles(&pool, &params_a, Some(&a_etag1)).await;
+        assert_eq!(a2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            a2.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(a_etag1.as_str())
+        );
+
+        // Different query params must produce a different ETag and return 200 OK.
+        let mut params_b = params_a.clone();
+        params_b.insert("offset".to_string(), "40".to_string());
+        let b1 = serve_articles(&pool, &params_b, Some(&a_etag1)).await;
+        assert_eq!(b1.status(), StatusCode::OK);
+        let b_etag1 = b1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(b_etag1, a_etag1);
+
+        // 4. Write to DB -> both /api/bootstrap and /api/articles return 200 OK with new ETags.
+        pool.write_mut(|conn| {
+            db::create_folder(conn, "News").unwrap();
+        })
+        .await;
+
+        let r3 = serve_bootstrap(&pool, Some(&etag1)).await;
+        assert_eq!(r3.status(), StatusCode::OK);
+        let etag3 = r3
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(etag3, etag1);
+        let r3_bytes = http_body_util::BodyExt::collect(r3.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let r3_json: Value = serde_json::from_slice(&r3_bytes).unwrap();
+        assert_eq!(r3_json["folders"].as_array().unwrap().len(), 1);
+
+        let a3 = serve_articles(&pool, &params_a, Some(&a_etag1)).await;
+        assert_eq!(a3.status(), StatusCode::OK);
+        let a_etag3 = a3
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(a_etag3, a_etag1);
+
+        drop(pool);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }
