@@ -15,7 +15,7 @@
 //! The LLM never sees a raw image URL (only manifest numbers), and every
 //! deterministic step here is unit-tested without any network.
 
-use crate::ai::{AiConfig, CancelSignal, complete_chat_cancellable};
+use crate::ai::CancelSignal;
 use crate::db::DedupCandidateRow;
 use crate::embeddings::{
     EmbeddingManager, EmbeddingSettings, build_passage_input, content_hash_for_embedding,
@@ -2208,136 +2208,134 @@ fn max_published_at(sources: &[DedupCandidateRow]) -> String {
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339())
 }
 
-// ── End-to-end pipeline (no DB, no UI) ───────────────────────────────────────
-
-/// Run the whole hybrid pipeline for one candidate set (Stage 0.5 pre-clustering
-/// → batched Stage 1 verification → per-cluster Stage 2 synthesis + assembly),
-/// returning the finished digests in cluster order. Cancellation (or an
-/// incomplete stream) yields an empty/short result rather than a parse error —
-/// a truncated reply must never reach the strict parser. Clusters that fail to
-/// synthesise are skipped.
-pub async fn run_hybrid_pipeline(
-    client: &reqwest::Client,
-    cfg: &AiConfig,
-    cancel: Option<&CancelSignal>,
-    sources: &[DedupCandidateRow],
-    vectors: &HashMap<i64, Vec<f32>>,
-    precluster_cfg: &PreclusterConfig,
-    target_lang_name: &str,
-    references_heading: &str,
-) -> AppResult<Vec<(ValidatedCluster, MergedArticle)>> {
-    let plan = plan_stage1_batches(sources, vectors, precluster_cfg);
-    if plan.batches.is_empty() {
-        return Ok(vec![]);
-    }
-    let by_id: HashMap<i64, &DedupCandidateRow> = sources.iter().map(|s| (s.id, s)).collect();
-    let mut batch_clusters: Vec<Vec<ValidatedCluster>> = Vec::with_capacity(plan.batches.len());
-    for batch in &plan.batches {
-        if cancel.is_some_and(CancelSignal::is_cancelled) {
-            return Ok(vec![]);
-        }
-        let batch_sources: Vec<DedupCandidateRow> = batch
-            .article_ids
-            .iter()
-            .filter_map(|id| by_id.get(id).copied().cloned())
-            .collect();
-        if batch_sources.len() < 2 {
-            continue;
-        }
-        let batch_valid_ids: HashSet<i64> = batch_sources.iter().map(|s| s.id).collect();
-        let stage1 = complete_chat_cancellable(
-            client,
-            cfg,
-            STAGE1_SYSTEM_PROMPT,
-            &build_stage1_batch_prompt(&batch_sources, batch.lead_chars),
-            stage1_batch_max_tokens(batch_sources.len()),
-            cancel,
-        )
-        .await?;
-        if cancel.is_some_and(CancelSignal::is_cancelled) || !stage1.completed {
-            return Ok(vec![]);
-        }
-        let parsed = parse_and_validate_clusters(&stage1.text, &batch_valid_ids)?;
-        batch_clusters.push(parsed);
-    }
-    let clusters = merge_validated_clusters(batch_clusters);
-    let mut out = Vec::new();
-    for cluster in clusters {
-        if cancel.is_some_and(CancelSignal::is_cancelled) {
-            break;
-        }
-        let cluster_sources: Vec<DedupCandidateRow> = cluster
-            .article_ids
-            .iter()
-            .filter_map(|id| by_id.get(id).copied().cloned())
-            .collect();
-        let images = extract_cluster_images(&cluster_sources);
-        // A per-cluster request error must not discard the clusters already
-        // synthesised: skip this cluster and keep going. Cancellation stops
-        // the loop instead (the outcome then reads as cancelled, not failed).
-        let stage2 = match complete_chat_cancellable(
-            client,
-            cfg,
-            &build_stage2_system_prompt(target_lang_name),
-            &build_stage2_user_prompt(&cluster, &cluster_sources, &images),
-            crate::ai::DEDUP_MERGE_MAX_TOKENS,
-            cancel,
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                if cancel.is_some_and(CancelSignal::is_cancelled) {
-                    return Err(e);
-                }
-                continue;
-            }
-        };
-        if !stage2.completed || cancel.is_some_and(CancelSignal::is_cancelled) {
-            continue;
-        }
-        let Some(merged) = assemble_merged_html(
-            &stage2.text,
-            &cluster,
-            &cluster_sources,
-            &images,
-            references_heading,
-        ) else {
-            continue;
-        };
-        out.push((cluster, merged));
-    }
-    Ok(out)
-}
-
-/// Convenience wrapper over [`run_hybrid_pipeline`] with no preloaded vectors
-/// (lexical-blocking + batched Stage 1 fallback).
-pub async fn run_pipeline(
-    client: &reqwest::Client,
-    cfg: &AiConfig,
-    cancel: Option<&CancelSignal>,
-    sources: &[DedupCandidateRow],
-    target_lang_name: &str,
-    references_heading: &str,
-) -> AppResult<Vec<(ValidatedCluster, MergedArticle)>> {
-    let empty_vectors = HashMap::new();
-    run_hybrid_pipeline(
-        client,
-        cfg,
-        cancel,
-        sources,
-        &empty_vectors,
-        &PreclusterConfig::default(),
-        target_lang_name,
-        references_heading,
-    )
-    .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::{AiConfig, complete_chat_cancellable};
     use crate::db;
+
+    /// Run the whole hybrid pipeline for one candidate set (Stage 0.5 pre-clustering
+    /// → batched Stage 1 verification → per-cluster Stage 2 synthesis + assembly),
+    /// returning the finished digests in cluster order. Kept as a
+    /// network-free-testable helper for unit tests (desktop and web run the
+    /// shared `dedup_runner` loop).
+    async fn run_hybrid_pipeline(
+        client: &reqwest::Client,
+        cfg: &AiConfig,
+        cancel: Option<&CancelSignal>,
+        sources: &[DedupCandidateRow],
+        vectors: &HashMap<i64, Vec<f32>>,
+        precluster_cfg: &PreclusterConfig,
+        target_lang_name: &str,
+        references_heading: &str,
+    ) -> AppResult<Vec<(ValidatedCluster, MergedArticle)>> {
+        let plan = plan_stage1_batches(sources, vectors, precluster_cfg);
+        if plan.batches.is_empty() {
+            return Ok(vec![]);
+        }
+        let by_id: HashMap<i64, &DedupCandidateRow> = sources.iter().map(|s| (s.id, s)).collect();
+        let mut batch_clusters: Vec<Vec<ValidatedCluster>> = Vec::with_capacity(plan.batches.len());
+        for batch in &plan.batches {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return Ok(vec![]);
+            }
+            let batch_sources: Vec<DedupCandidateRow> = batch
+                .article_ids
+                .iter()
+                .filter_map(|id| by_id.get(id).copied().cloned())
+                .collect();
+            if batch_sources.len() < 2 {
+                continue;
+            }
+            let batch_valid_ids: HashSet<i64> = batch_sources.iter().map(|s| s.id).collect();
+            let stage1 = complete_chat_cancellable(
+                client,
+                cfg,
+                STAGE1_SYSTEM_PROMPT,
+                &build_stage1_batch_prompt(&batch_sources, batch.lead_chars),
+                stage1_batch_max_tokens(batch_sources.len()),
+                cancel,
+            )
+            .await?;
+            if cancel.is_some_and(CancelSignal::is_cancelled) || !stage1.completed {
+                return Ok(vec![]);
+            }
+            let parsed = parse_and_validate_clusters(&stage1.text, &batch_valid_ids)?;
+            batch_clusters.push(parsed);
+        }
+        let clusters = merge_validated_clusters(batch_clusters);
+        let mut out = Vec::new();
+        for cluster in clusters {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                break;
+            }
+            let cluster_sources: Vec<DedupCandidateRow> = cluster
+                .article_ids
+                .iter()
+                .filter_map(|id| by_id.get(id).copied().cloned())
+                .collect();
+            let images = extract_cluster_images(&cluster_sources);
+            // A per-cluster request error must not discard the clusters already
+            // synthesised: skip this cluster and keep going. Cancellation stops
+            // the loop instead (the outcome then reads as cancelled, not failed).
+            let stage2 = match complete_chat_cancellable(
+                client,
+                cfg,
+                &build_stage2_system_prompt(target_lang_name),
+                &build_stage2_user_prompt(&cluster, &cluster_sources, &images),
+                crate::ai::DEDUP_MERGE_MAX_TOKENS,
+                cancel,
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    if cancel.is_some_and(CancelSignal::is_cancelled) {
+                        return Err(e);
+                    }
+                    continue;
+                }
+            };
+            if !stage2.completed || cancel.is_some_and(CancelSignal::is_cancelled) {
+                continue;
+            }
+            let Some(merged) = assemble_merged_html(
+                &stage2.text,
+                &cluster,
+                &cluster_sources,
+                &images,
+                references_heading,
+            ) else {
+                continue;
+            };
+            out.push((cluster, merged));
+        }
+        Ok(out)
+    }
+
+    /// Convenience wrapper over [`run_hybrid_pipeline`] with no preloaded vectors
+    /// (lexical-blocking + batched Stage 1 fallback).
+    async fn run_pipeline(
+        client: &reqwest::Client,
+        cfg: &AiConfig,
+        cancel: Option<&CancelSignal>,
+        sources: &[DedupCandidateRow],
+        target_lang_name: &str,
+        references_heading: &str,
+    ) -> AppResult<Vec<(ValidatedCluster, MergedArticle)>> {
+        let empty_vectors = HashMap::new();
+        run_hybrid_pipeline(
+            client,
+            cfg,
+            cancel,
+            sources,
+            &empty_vectors,
+            &PreclusterConfig::default(),
+            target_lang_name,
+            references_heading,
+        )
+        .await
+    }
 
     /// A Stage-0 candidate with the shape the pipeline tests rely on.
     fn candidate(id: i64, title: &str, body_html: &str) -> db::DedupCandidateRow {
@@ -3258,13 +3256,13 @@ mod tests {
         let vec_a1 = vec![0.6f32, 0.8f32];
         let blob = crate::embeddings::encode_f32_le(&vec_a1);
         let hash = crate::embeddings::content_hash_for_embedding("Title 1", "Feed", "Body 1");
-        let written = db::upsert_article_embeddings_batch(
+        let written = db::upsert_article_embeddings_batch_ids(
             &conn,
             "test-model",
             &[(a1, 2, hash, blob)],
         )
         .unwrap();
-        assert_eq!(written, 1);
+        assert_eq!(written.ids.len(), 1);
 
         let mgr = EmbeddingManager::new(dir.path().join("models"), reqwest::Client::new());
         let rows = vec![

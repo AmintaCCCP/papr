@@ -421,28 +421,8 @@ fn to_ranks(scored: Vec<(i64, f32)>) -> Vec<(i64, usize, f32)> {
         .collect()
 }
 
-/// Rank the cached vectors against a query vector. Dimension-mismatched rows
-/// are skipped, not scored as zero — switching engines must never pollute the
-/// ranking with incompatible vectors.
-pub fn vector_ranks_for_query(
-    query_vec: &[f32],
-    all_vecs: &[(i64, Vec<f32>)],
-    limit: usize,
-    min_similarity: f32,
-) -> Vec<(i64, usize, f32)> {
-    let (top, _) = top_k_from_iter(
-        query_vec,
-        all_vecs.iter().map(|(id, vec)| (*id, vec.as_slice())),
-        min_similarity,
-        limit,
-        None,
-    );
-    LAST_SORTED_CANDIDATES.with(|c| c.set(top.len()));
-    to_ranks(top.into_iter().map(|c| (c.id, c.similarity)).collect())
-}
-
-/// [`vector_ranks_for_query`] over an in-memory [`FlatVectorIndex`], trusting
-/// only rows that still describe their article in `conn`.
+/// Rank vectors in an in-memory [`FlatVectorIndex`] against a query vector,
+/// trusting only rows that still describe their article in `conn`.
 ///
 /// Uses a bounded min-heap of size `K_cap` (`O(N log K_cap)`). If stale rows
 /// exhaust the initial heap before reaching `limit`, `K_cap` widens
@@ -494,8 +474,8 @@ pub fn vector_ranks_from_flat_index(
     Ok(to_ranks(kept))
 }
 
-/// [`vector_ranks_for_query`] over the whole index for `model_id`, trusting
-/// only rows that still describe their article. Loads vectors into one
+/// Rank vectors over the whole index for `model_id` against a query vector,
+/// trusting only rows that still describe their article. Loads vectors into one
 /// contiguous [`FlatVectorIndex`] buffer and runs bounded top-K selection.
 pub fn vector_ranks_from_index(
     conn: &Connection,
@@ -733,22 +713,6 @@ where
     Ok(out)
 }
 
-/// Score cached vectors against one target article's vector, filtering self,
-/// dedup siblings, weak matches, stale rows and same-feed flooding. Stale
-/// rows are checked in rank order, only as far as the result reaches.
-pub fn find_related_from_cache(
-    conn: &Connection,
-    model_id: &str,
-    target_id: i64,
-    target_vec: &[f32],
-    all_vecs: &[(i64, Vec<f32>)],
-    limit: usize,
-) -> AppResult<Vec<RelatedArticle>> {
-    find_related_from_source(conn, model_id, target_id, target_vec, limit, || {
-        all_vecs.iter().map(|(id, vec)| (*id, vec.as_slice()))
-    })
-}
-
 /// Score a contiguous [`FlatVectorIndex`] against one target article's vector,
 /// filtering self, dedup siblings, weak matches, stale rows and same-feed
 /// flooding using a bounded top-K heap with automatic widening.
@@ -847,6 +811,25 @@ mod tests {
     use super::*;
     use crate::db;
     use std::path::PathBuf;
+
+    /// Rank cached vectors against a query vector. Dimension-mismatched rows
+    /// are skipped, not scored as zero.
+    fn vector_ranks_for_query(
+        query_vec: &[f32],
+        all_vecs: &[(i64, Vec<f32>)],
+        limit: usize,
+        min_similarity: f32,
+    ) -> Vec<(i64, usize, f32)> {
+        let (top, _) = top_k_from_iter(
+            query_vec,
+            all_vecs.iter().map(|(id, vec)| (*id, vec.as_slice())),
+            min_similarity,
+            limit,
+            None,
+        );
+        LAST_SORTED_CANDIDATES.with(|c| c.set(top.len()));
+        to_ranks(top.into_iter().map(|c| (c.id, c.similarity)).collect())
+    }
 
     struct TempDb {
         path: PathBuf,

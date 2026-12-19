@@ -55,8 +55,28 @@ fn synth_unit_vec(seed: usize, axis0_bias: f32) -> Vec<f32> {
     v
 }
 
+/// Local full-BLOB loader for uncached benchmark baselines.
+fn load_all_embeddings_for_model(conn: &Connection, model_id: &str) -> Vec<(i64, Vec<f32>)> {
+    let mut stmt = conn
+        .prepare("SELECT article_id, vector FROM article_embeddings WHERE model_id = ?1")
+        .unwrap();
+    let rows = stmt
+        .query_map(params![model_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })
+        .unwrap();
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, blob) = row.unwrap();
+        if let Some(vec) = embeddings::decode_f32_le(&blob) {
+            out.push((id, vec));
+        }
+    }
+    out
+}
+
 /// Reference uncached baseline matching the pre-optimization implementation:
-/// calls `db::load_all_embeddings_for_model` and runs a full `O(M log M)` sort.
+/// loads every BLOB with `load_all_embeddings_for_model` and runs a full `O(M log M)` sort.
 fn baseline_vector_ranks(
     conn: &Connection,
     model_id: &str,
@@ -64,7 +84,7 @@ fn baseline_vector_ranks(
     limit: usize,
     min_similarity: f32,
 ) -> Vec<(i64, usize, f32)> {
-    let all_vecs = db::load_all_embeddings_for_model(conn, model_id).unwrap();
+    let all_vecs = load_all_embeddings_for_model(conn, model_id);
     let mut scored: Vec<(i64, f32)> = all_vecs
         .iter()
         .filter(|(_, v)| v.len() == query_vec.len())
@@ -97,7 +117,7 @@ fn baseline_vector_ranks(
 }
 
 /// Reference uncached baseline for `related_articles`: reloads every BLOB via
-/// `db::load_all_embeddings_for_model` and runs a full `O(M log M)` sort.
+/// `load_all_embeddings_for_model` and runs a full `O(M log M)` sort.
 fn baseline_related_articles(
     conn: &Connection,
     model_id: &str,
@@ -113,7 +133,7 @@ fn baseline_related_articles(
         )
         .unwrap();
     let target_vec = embeddings::decode_f32_le(&target_blob).unwrap();
-    let all_vecs = db::load_all_embeddings_for_model(&tx, model_id).unwrap();
+    let all_vecs = load_all_embeddings_for_model(&tx, model_id);
     let mut candidates: Vec<(i64, f32)> = all_vecs
         .iter()
         .filter(|(id, _)| *id != target_id)

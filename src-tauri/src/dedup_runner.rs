@@ -336,7 +336,7 @@ pub(crate) async fn run_dedup_job(
             let _ = state
                 .db
                 .write(move |conn| {
-                    let _ = db::upsert_article_embeddings_batch(conn, &model_id, &rows_to_write);
+                    let _ = db::upsert_article_embeddings_batch_ids(conn, &model_id, &rows_to_write);
                 })
                 .await;
         }
