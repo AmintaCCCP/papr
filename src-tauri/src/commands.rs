@@ -4515,18 +4515,16 @@ pub async fn dedup_undo_run(
 // ─────────────────────────── AI dedup & merge ───────────────────────────
 
 /// Merge similar unread articles in the current view into AI-synthesised
-/// long-form digests, streaming live progress over `on_event`:
+/// long-form digests, streaming live progress over `on_event`.
 ///
-/// Stage 0 (Rust): collect the newest `window_hours` (default 72, clamped
-/// 12..=168) unread *standard* articles, capped at the `dedup_max_candidates`
-/// setting (default 100, clamped 10..=1000). Stage 1 (LLM):
-/// strictly-same-event clustering from titles/leads only. Stage 2 (LLM,
-/// 2 concurrent): per-cluster lossless synthesis, committed per cluster in an
-/// atomic transaction — a cancelled or failed run keeps every cluster already
-/// landed, and untouched originals stay unread.
+/// Delegates Stage 0, Stage 0.5 (calibrated vector + lexical pre-clustering),
+/// Stage 1 (batched cross-lingual clustering), and Stage 2 (concurrent
+/// synthesis + atomic commits) to [`crate::ai_pipelines::run_dedup`] (backed
+/// by [`crate::dedup_runner::run_dedup_job`]), shared with the LAN mobile web
+/// endpoint.
 ///
 /// Single-flight via `AppState.dedup_running` (RAII-released); cancellable via
-/// `ai_chat_abort(run_id)`; `Starred`/`ReadLater` scopes are refused outright.
+/// `ai_chat_abort(run_id)`; `Starred`/`ReadLater`/`AiDedup` scopes are refused.
 #[tauri::command]
 pub async fn ai_dedup_articles(
     app: AppHandle,
@@ -5139,13 +5137,6 @@ fn topic_write<'a>(topic: &'a topics::NormalizedTopic) -> db::TopicWrite<'a> {
 #[tauri::command]
 pub async fn list_topics(state: State<'_, AppState>) -> AppResult<Vec<Topic>> {
     state.db.read(db::list_topics).await
-}
-
-#[tauri::command]
-pub async fn list_topic_overviews(
-    state: State<'_, AppState>,
-) -> AppResult<Vec<TopicOverview>> {
-    state.db.read(db::list_topic_overviews).await
 }
 
 #[tauri::command]
@@ -7066,15 +7057,35 @@ mod tests {
             },
             "ok",
         );
-        let rows = db::list_ai_usage(&conn, 0).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT task_kind, tier, provider, input_tokens, output_tokens, status, estimated_usd
+                 FROM ai_usage_logs ORDER BY id DESC",
+            )
+            .unwrap();
+        let rows: Vec<(String, String, String, i64, i64, String, f64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].task_kind, "summary");
-        assert_eq!(rows[0].tier, "fast");
-        assert_eq!(rows[0].provider, "openai");
-        assert_eq!(rows[0].input_tokens, 1_000);
-        assert_eq!(rows[0].output_tokens, 500);
-        assert_eq!(rows[0].status, "ok");
-        assert!(rows[0].estimated_usd > 0.0);
+        assert_eq!(rows[0].0, "summary");
+        assert_eq!(rows[0].1, "fast");
+        assert_eq!(rows[0].2, "openai");
+        assert_eq!(rows[0].3, 1_000);
+        assert_eq!(rows[0].4, 500);
+        assert_eq!(rows[0].5, "ok");
+        assert!(rows[0].6 > 0.0);
     }
 
     #[test]
@@ -7315,10 +7326,17 @@ mod tests {
             },
             "ok",
         );
-        let rows = db::list_ai_usage(&conn, 0).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT is_local, estimated_usd FROM ai_usage_logs ORDER BY id DESC")
+            .unwrap();
+        let rows: Vec<(bool, f64)> = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].is_local);
-        assert_eq!(rows[0].estimated_usd, 0.0);
+        assert!(rows[0].0);
+        assert_eq!(rows[0].1, 0.0);
         assert_eq!(db::current_month_cloud_usd(&conn).unwrap(), 0.0);
     }
 

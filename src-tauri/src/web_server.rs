@@ -1128,8 +1128,11 @@ fn dedup_status(app: &AppHandle, run_id: &str) -> Option<Value> {
     }))
 }
 
-/// The run body. Delegates to the shared `ai_pipelines::run_dedup` pipeline
-/// with the LAN web progress sink and static-config AI policy.
+/// The run body. Delegates to the shared hybrid pipeline via
+/// [`crate::ai_pipelines::run_dedup`] so desktop and web execute the exact
+/// same Stage 0.5 pre-clustering, batched Stage 1 (`AiTaskKind::DedupCluster`),
+/// concurrent Stage 2 (`AiTaskKind::DedupMerge`), budget checks, and usage
+/// recording.
 async fn dedup_run_web(
     app: AppHandle,
     run_id: String,
@@ -1143,7 +1146,9 @@ async fn dedup_run_web(
             query,
             window_hours: None,
             cancel,
-            policy: DedupAiPolicy::StaticConfig,
+            policy: DedupAiPolicy::UiBudgeted {
+                bypass_budget_once: false,
+            },
             sink: DedupSink::Web,
         },
     )

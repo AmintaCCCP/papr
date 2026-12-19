@@ -1372,9 +1372,20 @@ mod tests {
                 .unwrap();
             db_base
                 .write(move |conn| -> AppResult<()> {
+                    use rusqlite::{params, OptionalExtension};
                     for item in unread.iter().chain(starred.iter()) {
-                        if let Some(aid) = db::article_id_by_url(conn, &item.url)? {
-                            db::set_remote_id(conn, aid, &item.id)?;
+                        if let Some(aid) = conn
+                            .query_row(
+                                "SELECT id FROM articles WHERE url = ?1 LIMIT 1",
+                                params![&item.url],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .optional()?
+                        {
+                            conn.execute(
+                                "UPDATE articles SET remote_id = ?2 WHERE id = ?1",
+                                params![aid, &item.id],
+                            )?;
                         }
                     }
                     Ok(())
