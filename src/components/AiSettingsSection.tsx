@@ -1,11 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  cloneElement,
-  isValidElement,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { errorText } from "../lib/errors";
@@ -22,6 +16,7 @@ import type {
   OllamaModelInfo,
 } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
+import { Row, Select, Toggle } from "./SettingsControls";
 
 const PROVIDERS: AiProvider[] = ["anthropic", "openai", "deepseek", "ollama"];
 
@@ -988,87 +983,5 @@ function SlotSection({
         </div>
       </Row>
     </div>
-  );
-}
-
-/* ── local row helpers (module-private in SettingsDialog) ── */
-function Row({
-  label,
-  desc,
-  children,
-}: {
-  label: string;
-  desc?: string;
-  children: React.ReactNode;
-}) {
-  const control = isValidElement(children)
-    ? cloneElement(children as React.ReactElement<{ "aria-label"?: string }>, {
-        "aria-label": label,
-      })
-    : children;
-  return (
-    <div className="settings-row">
-      <div className="settings-row-text">
-        <div className="settings-row-label">{label}</div>
-        {desc && <div className="settings-row-desc">{desc}</div>}
-      </div>
-      <div className="settings-row-control">{control}</div>
-    </div>
-  );
-}
-
-function Toggle({
-  checked,
-  onChange,
-  disabled,
-  id,
-  "aria-label": ariaLabel,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  disabled?: boolean;
-  id?: string;
-  "aria-label"?: string;
-}) {
-  return (
-    <input
-      type="checkbox"
-      className="s-toggle"
-      id={id}
-      checked={checked}
-      disabled={disabled}
-      aria-label={ariaLabel}
-      onChange={(e) => onChange(e.target.checked)}
-    />
-  );
-}
-
-function Select<T extends string>({
-  value,
-  options,
-  onChange,
-  id,
-  "aria-label": ariaLabel,
-}: {
-  value: T;
-  options: { value: T; label: string }[];
-  onChange: (v: T) => void;
-  id?: string;
-  "aria-label"?: string;
-}) {
-  return (
-    <select
-      className="s-select"
-      id={id}
-      value={value}
-      aria-label={ariaLabel}
-      onChange={(e) => onChange(e.target.value as T)}
-    >
-      {options.map((o) => (
-        <option key={o.value} value={o.value}>
-          {o.label}
-        </option>
-      ))}
-    </select>
   );
 }

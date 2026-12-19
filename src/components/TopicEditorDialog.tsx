@@ -2,6 +2,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -25,6 +26,7 @@ import type {
   TopicPreviewResult,
 } from "../types";
 import Icon from "./Icon";
+import { Segmented, Toggle } from "./SettingsControls";
 
 interface Props {
   topic?: Topic | null;
@@ -65,6 +67,7 @@ export default function TopicEditorDialog({
   onClose,
 }: Props) {
   const { t } = useTranslation();
+  const pinnedId = useId();
   const pushTopicModal = useUi((s) => s.pushTopicModal);
   const popTopicModal = useUi((s) => s.popTopicModal);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -592,34 +595,28 @@ export default function TopicEditorDialog({
 
             <div className="integ-field">
               <span>{t("topics.sensitivityLabel")}</span>
-              {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
-              <div className="s-seg" role="group">
-                {SENSITIVITY.map((s) => (
-                  <button
-                    key={s.key}
-                    type="button"
-                    className={
-                      Math.abs(threshold - s.value) < 0.001 ? "on" : ""
-                    }
-                    aria-pressed={Math.abs(threshold - s.value) < 0.001}
-                    onClick={() => setThreshold(s.value)}
-                  >
-                    {t(
-                      `topics.sensitivity${s.key[0].toUpperCase()}${s.key.slice(1)}`,
-                    )}
-                  </button>
-                ))}
-              </div>
+              <Segmented
+                value={
+                  SENSITIVITY.find((s) => Math.abs(threshold - s.value) < 0.001)
+                    ?.key
+                }
+                aria-label={t("topics.sensitivityLabel")}
+                options={SENSITIVITY.map((s) => ({
+                  value: s.key,
+                  label: t(
+                    `topics.sensitivity${s.key[0].toUpperCase()}${s.key.slice(1)}`,
+                  ),
+                }))}
+                onChange={(key) => {
+                  const match = SENSITIVITY.find((s) => s.key === key);
+                  if (match) setThreshold(match.value);
+                }}
+              />
               <p className="integ-hint">{t("topics.sensitivityHint")}</p>
             </div>
 
-            <label className="topic-dialog-check">
-              <input
-                type="checkbox"
-                className="s-toggle"
-                checked={pinned}
-                onChange={(e) => setPinned(e.target.checked)}
-              />
+            <label className="topic-dialog-check" htmlFor={pinnedId}>
+              <Toggle id={pinnedId} checked={pinned} onChange={setPinned} />
               <span>{t("topics.pinnedToBriefing")}</span>
             </label>
             <p className="integ-hint">{t("topics.pinnedHint")}</p>
