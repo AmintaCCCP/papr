@@ -54,6 +54,9 @@ export type IconName =
   | "pause"
   | "skip-back"
   | "skip-fwd"
+  | "skip-prev"
+  | "skip-next"
+  | "volume"
   | "headphones"
   // integrations
   | "box"
@@ -424,6 +427,28 @@ export default function Icon({
         <svg aria-hidden="true" {...p}>
           <path d="M13 5a7 7 0 1 0 6.32 4" />
           <path d="M19 3.5 19.5 9 14 8.5" />
+        </svg>
+      );
+    case "skip-prev":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M6 5v14" />
+          <path d="M18 6.5 10 12l8 5.5z" />
+        </svg>
+      );
+    case "skip-next":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M18 5v14" />
+          <path d="M6 6.5 14 12l-8 5.5z" />
+        </svg>
+      );
+    case "volume":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M11 5 6 9H3v6h3l5 4V5z" />
+          <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+          <path d="M18.5 5.5a9 9 0 0 1 0 13" />
         </svg>
       );
     case "headphones":
