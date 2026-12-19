@@ -1810,6 +1810,84 @@ pub fn refresh_parser_article_with_status_and_matcher(
     refresh_parser_article_with_status_inner(conn, feed_id, a, rules, Some(matcher))
 }
 
+/// Counts returned by [`refresh_parser_articles_in_tx`] and
+/// [`refresh_parser_articles_batch`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BatchParserRefreshSummary {
+    pub updated: usize,
+    pub unchanged: usize,
+    pub not_found: usize,
+    pub failed: usize,
+}
+
+/// Refresh a slice of parser articles inside a caller-owned transaction,
+/// loading [`crate::topics::TopicBatchMatcher`] once for the entire batch
+/// (falling back to [`refresh_parser_article_with_status`] if matcher load
+/// fails). Per-article savepoints isolate failures so one bad item never rolls
+/// back valid siblings.
+pub fn refresh_parser_articles_in_tx(
+    conn: &Connection,
+    feed_id: i64,
+    articles: &[NewArticle],
+    rules: &[Rule],
+) -> BatchParserRefreshSummary {
+    if articles.is_empty() {
+        return BatchParserRefreshSummary::default();
+    }
+    let matcher = match crate::topics::TopicBatchMatcher::load(conn) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            log::warn!("batch parser refresh: topic matcher load failed (feed {feed_id}): {e}");
+            None
+        }
+    };
+    let mut summary = BatchParserRefreshSummary::default();
+    for article in articles {
+        let res = match matcher.as_ref() {
+            Some(m) => {
+                refresh_parser_article_with_status_and_matcher(conn, feed_id, article, rules, m)
+            }
+            None => refresh_parser_article_with_status(conn, feed_id, article, rules),
+        };
+        match res {
+            Ok(ParserRefreshOutcome::Updated) => summary.updated += 1,
+            Ok(ParserRefreshOutcome::Unchanged) => summary.unchanged += 1,
+            Ok(ParserRefreshOutcome::NotFound) => summary.not_found += 1,
+            Err(e) => {
+                log::warn!(
+                    "batch parser refresh: article failed (feed {feed_id}, guid {}): {e}",
+                    article.guid
+                );
+                summary.failed += 1;
+            }
+        }
+    }
+    summary
+}
+
+/// Refresh a slice of parser articles inside a single outer SQLite transaction
+/// with one preloaded [`crate::topics::TopicBatchMatcher`]. When
+/// `touch_feed_after` is `true`, updates the feed's `last_fetched_at` timestamp
+/// inside the same transaction (even when `articles` is empty).
+pub fn refresh_parser_articles_batch(
+    conn: &Connection,
+    feed_id: i64,
+    articles: &[NewArticle],
+    rules: &[Rule],
+    touch_feed_after: bool,
+) -> AppResult<BatchParserRefreshSummary> {
+    if articles.is_empty() && !touch_feed_after {
+        return Ok(BatchParserRefreshSummary::default());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let summary = refresh_parser_articles_in_tx(&tx, feed_id, articles, rules);
+    if touch_feed_after {
+        let _ = touch_feed(&tx, feed_id);
+    }
+    tx.commit()?;
+    Ok(summary)
+}
+
 fn refresh_parser_article_with_status_inner(
     conn: &Connection,
     feed_id: i64,
@@ -2860,6 +2938,101 @@ pub fn upsert_article_with_matcher_collecting(
     matcher: &crate::topics::TopicBatchMatcher,
 ) -> AppResult<(bool, Option<PostCommitRuleEffect>)> {
     upsert_article_inner(conn, feed_id, a, dedup, rules, Some(matcher))
+}
+
+/// Error-handling policy for [`upsert_articles_in_tx`] and
+/// [`upsert_articles_batch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchErrorMode {
+    /// Abort the batch on the first article error and propagate it.
+    FailFast,
+    /// Rely on `upsert_article_inner`'s per-article savepoint to roll back
+    /// only the failing article, increment `failed`, and continue.
+    BestEffort,
+}
+
+/// Result summary returned by [`upsert_articles_in_tx`] and
+/// [`upsert_articles_batch`].
+#[derive(Debug, Default, Clone)]
+pub struct BatchUpsertSummary {
+    /// Number of genuinely new, unread rows inserted.
+    pub inserted: usize,
+    /// Number of articles that failed in [`BatchErrorMode::BestEffort`] mode.
+    pub failed: usize,
+    /// Post-commit rule effects (`notify` / `webhook`) collected from new rows.
+    pub post_effects: Vec<PostCommitRuleEffect>,
+}
+
+/// Upsert a slice of articles inside a caller-owned transaction, loading
+/// [`crate::topics::TopicBatchMatcher`] once for the entire batch (falling back
+/// to [`upsert_article_collecting`] if matcher load fails).
+pub fn upsert_articles_in_tx(
+    conn: &Connection,
+    feed_id: i64,
+    articles: &[NewArticle],
+    dedup: bool,
+    rules: &[Rule],
+    mode: BatchErrorMode,
+) -> AppResult<BatchUpsertSummary> {
+    if articles.is_empty() {
+        return Ok(BatchUpsertSummary::default());
+    }
+    let matcher = match crate::topics::TopicBatchMatcher::load(conn) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            log::warn!("batch upsert: topic matcher load failed (feed {feed_id}): {e}");
+            None
+        }
+    };
+    let mut summary = BatchUpsertSummary::default();
+    for article in articles {
+        let res = match matcher.as_ref() {
+            Some(m) => {
+                upsert_article_with_matcher_collecting(conn, feed_id, article, dedup, rules, m)
+            }
+            None => upsert_article_collecting(conn, feed_id, article, dedup, rules),
+        };
+        match res {
+            Ok((is_new, post_effect)) => {
+                if is_new {
+                    summary.inserted += 1;
+                }
+                if let Some(effect) = post_effect {
+                    summary.post_effects.push(effect);
+                }
+            }
+            Err(e) => match mode {
+                BatchErrorMode::FailFast => return Err(e),
+                BatchErrorMode::BestEffort => {
+                    log::warn!(
+                        "batch upsert: article failed (feed {feed_id}, guid {}): {e}",
+                        article.guid
+                    );
+                    summary.failed += 1;
+                }
+            },
+        }
+    }
+    Ok(summary)
+}
+
+/// Upsert a slice of articles inside a single outer SQLite transaction with one
+/// preloaded [`crate::topics::TopicBatchMatcher`].
+pub fn upsert_articles_batch(
+    conn: &Connection,
+    feed_id: i64,
+    articles: &[NewArticle],
+    dedup: bool,
+    rules: &[Rule],
+    mode: BatchErrorMode,
+) -> AppResult<BatchUpsertSummary> {
+    if articles.is_empty() {
+        return Ok(BatchUpsertSummary::default());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let summary = upsert_articles_in_tx(&tx, feed_id, articles, dedup, rules, mode)?;
+    tx.commit()?;
+    Ok(summary)
 }
 
 fn upsert_article_inner(
