@@ -128,7 +128,7 @@ describe("Reader bilingual mode and three-state toggle", () => {
     h.article = { ...h.baseArticle };
     h.aiTranslate.mockClear();
     useTranslationJobs.setState({ jobs: {} });
-    useUi.getState().setPref("translationDisplayMode", "bilingual");
+    useUi.getState().setPref({ translationDisplayMode: "bilingual" });
     useUi.setState({ selectedArticleId: h.article.id, aiOpen: false });
   });
 
