@@ -12,7 +12,7 @@ autobins = false
 
 [lib]
 name = "papr_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 # Distinct binary name so the desktop app's cargo output (`papr-desktop`) does
 # not collide with the agent CLI's `papr` binary in the shared workspace target

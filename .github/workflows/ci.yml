@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   frontend:
     name: Type-check & build frontend
@@ -44,6 +48,8 @@ jobs:
     name: Check Rust (src-tauri)
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v5
 
@@ -62,6 +68,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: .
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check compile
         run: cargo check --workspace --all-targets
