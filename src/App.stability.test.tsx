@@ -189,12 +189,12 @@ describe("App modalOpen guard and pane-level ErrorBoundary isolation", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     h.readerShouldCrash = true;
 
-    renderApp();
+    const { container } = renderApp();
 
     // Sidebar and ArticleList stay mounted and interactive while Reader shows its local fallback.
     expect(screen.getByTestId("mock-sidebar")).toBeTruthy();
     expect(screen.getByTestId("mock-article-list")).toBeTruthy();
-    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(container.querySelector('.pane-error[role="alert"]')).toBeTruthy();
     expect(screen.queryByTestId("mock-reader")).toBeNull();
 
     // Switching to another article resets Reader's ErrorBoundary automatically.
@@ -205,7 +205,7 @@ describe("App modalOpen guard and pane-level ErrorBoundary isolation", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("mock-reader")).toBeTruthy();
-      expect(screen.queryByRole("alert")).toBeNull();
+      expect(container.querySelector('.pane-error[role="alert"]')).toBeNull();
     });
   });
 });
