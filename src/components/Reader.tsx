@@ -32,6 +32,11 @@ import {
   type ParserKey,
 } from "../lib/parsers";
 import { isMac } from "../lib/platform";
+import {
+  enhanceArticleHtml,
+  hasCodeBlocks,
+  hasMathDelimiters,
+} from "../lib/richRender";
 import { tagColor } from "../lib/tagColors";
 import {
   applyTtsHighlight,
@@ -51,6 +56,8 @@ import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import Lightbox from "./Lightbox";
+import MutePhrasePopover from "./MutePhrasePopover";
+import ReaderTypographyPopover from "./ReaderTypographyPopover";
 import RelatedArticles from "./RelatedArticles";
 import TagPicker from "./TagPicker";
 import TriageBadge from "./TriageBadge";
@@ -370,6 +377,11 @@ function Reader({ onToast }: Props) {
   const readerView = useUi((s) => s.readerView);
   const setReaderView = useUi((s) => s.setReaderView);
   const [tagPick, setTagPick] = useState<{ x: number; y: number } | null>(null);
+  const [mutePopover, setMutePopover] = useState<{
+    phrase: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
     y: number;
@@ -412,8 +424,16 @@ function Reader({ onToast }: Props) {
     source: string;
     html: string;
   } | null>(null);
+  const [enhancedBody, setEnhancedBody] = useState<{
+    source: string;
+    html: string;
+  } | null>(null);
+  const [typoOpen, setTypoOpen] = useState(false);
+  const typoBtnRef = useRef<HTMLButtonElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const ytIframeRef = useRef<HTMLIFrameElement>(null);
+  const [activeYtSec, setActiveYtSec] = useState<number | null>(null);
   // Preserves the active text selection (or right-clicked link visual state)
   // across WKWebView's right-mousedown / contextmenu / right-mouseup cycle.
   const ctxSavedRangeRef = useRef<Range | null>(null);
@@ -890,6 +910,7 @@ function Reader({ onToast }: Props) {
     setOutlineOpen(false);
     setActiveHeadingIdx(0);
     setTagPick(null);
+    setMutePopover(null);
     setHeroStatus("loading");
     setHeroDataUrl(null);
     setWebviewState("loading");
@@ -1340,9 +1361,41 @@ function Reader({ onToast }: Props) {
       (translating ? `<p><em>${t("reader.translating")}</em></p>` : baseBody)
     : baseBody;
   const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
-  const displayBody =
+  const rawDisplayBody =
     proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
+  const displayBody =
+    enhancedBody?.source === rawDisplayBody
+      ? enhancedBody.html
+      : rawDisplayBody;
   const noContentHtml = `<p><em>${t("reader.noContent")}</em></p>`;
+
+  useEffect(() => {
+    if (
+      !rawDisplayBody ||
+      (!hasCodeBlocks(rawDisplayBody) && !hasMathDelimiters(rawDisplayBody))
+    ) {
+      setEnhancedBody(null);
+      return;
+    }
+    let alive = true;
+    enhanceArticleHtml(rawDisplayBody)
+      .then((html) => {
+        if (!alive) return;
+        setEnhancedBody(
+          html === rawDisplayBody ? null : { source: rawDisplayBody, html },
+        );
+      })
+      .catch(() => {
+        if (alive) setEnhancedBody(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [rawDisplayBody]);
+
+  useEffect(() => {
+    if (readerView === "web") setTypoOpen(false);
+  }, [readerView]);
   const bodyHtml = useMemo(
     () => ({ __html: displayBody || noContentHtml }),
     [displayBody, noContentHtml],
@@ -1946,14 +1999,75 @@ function Reader({ onToast }: Props) {
     }
   }, [a, undoingMerge, actions, onToast, t]);
 
-  // Article-body clicks: an image opens the full-screen viewer (issue #87), with
+  // Article-body clicks: transcript timestamp buttons seek the embedded YouTube
+  // player in place; an image opens the full-screen viewer (issue #87), with
   // the article's other images available for ← / → navigation; anything else
   // falls through to the link handler (in-page anchors, external links).
+  const seekYoutubePlayer = useCallback((seconds: number) => {
+    const win = ytIframeRef.current?.contentWindow;
+    if (!win) return;
+    const origin = "https://www.youtube-nocookie.com";
+    win.postMessage(
+      JSON.stringify({
+        event: "command",
+        func: "seekTo",
+        args: [seconds, true],
+      }),
+      origin,
+    );
+    win.postMessage(
+      JSON.stringify({
+        event: "command",
+        func: "playVideo",
+        args: [],
+      }),
+      origin,
+    );
+  }, []);
+
+  // Reset the active transcript cue when switching articles.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset cue highlight whenever the displayed article changes
+  useEffect(() => {
+    setActiveYtSec(null);
+  }, [a?.id]);
+
+  // Keep the rendered transcript DOM's `.is-active` class synchronized with
+  // `activeYtSec` whenever the active cue or sanitized body HTML changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-apply active cue class whenever displayBody re-renders
+  useEffect(() => {
+    const root = bodyRef.current;
+    if (!root) return;
+    const buttons = root.querySelectorAll<HTMLButtonElement>(
+      "button[data-yt-start]",
+    );
+    for (const btn of buttons) {
+      const sec = Number.parseInt(btn.dataset.ytStart ?? "", 10);
+      const active = activeYtSec !== null && sec === activeYtSec;
+      btn.classList.toggle("is-active", active);
+      btn.closest(".yt-cue")?.classList.toggle("is-active", active);
+    }
+  }, [activeYtSec, displayBody]);
+
   const linkClick = makeLinkClickHandler(a?.url ?? null, handleInternalJump);
   const handleBodyClick = (e: React.MouseEvent) => {
     const target = e.target as HTMLElement;
-    const img = target.closest("img") as HTMLImageElement | null;
     const root = bodyRef.current;
+    const tsBtn = target.closest(
+      "button[data-yt-start]",
+    ) as HTMLButtonElement | null;
+    if (tsBtn && root?.contains(tsBtn)) {
+      const raw = tsBtn.dataset.ytStart ?? "";
+      if (/^\d+$/.test(raw)) {
+        const seconds = Number.parseInt(raw, 10);
+        if (Number.isFinite(seconds) && seconds >= 0) {
+          e.preventDefault();
+          setActiveYtSec(seconds);
+          seekYoutubePlayer(seconds);
+          return;
+        }
+      }
+    }
+    const img = target.closest("img") as HTMLImageElement | null;
     if (img && root?.contains(img)) {
       // Use the src the DOM actually renders — a proxied data: URL when the
       // original hotlink-protected host needed a Referer — and skip hidden /
@@ -2340,13 +2454,21 @@ function Reader({ onToast }: Props) {
             disabled={extract.isPending || (!hasExtracted && !a.url)}
             title={
               hasExtracted
-                ? t("reader.tbToggleFullText")
-                : t("reader.tbExtractFullText")
+                ? ytId
+                  ? t("reader.tbToggleTranscript")
+                  : t("reader.tbToggleFullText")
+                : ytId
+                  ? t("reader.tbExtractTranscript")
+                  : t("reader.tbExtractFullText")
             }
             aria-label={
               hasExtracted
-                ? t("reader.tbToggleFullText")
-                : t("reader.tbExtractFullText")
+                ? ytId
+                  ? t("reader.tbToggleTranscript")
+                  : t("reader.tbToggleFullText")
+                : ytId
+                  ? t("reader.tbExtractTranscript")
+                  : t("reader.tbExtractFullText")
             }
             aria-pressed={hasExtracted ? showExtracted : undefined}
             aria-busy={extract.isPending}
@@ -2471,8 +2593,15 @@ function Reader({ onToast }: Props) {
           key={a.id}
           articleId={a.id}
           articleTitle={a.title}
+          articleUrl={a.url}
+          feedTitle={a.feedTitle}
+          publishedAt={a.publishedAt}
+          onToast={onToast}
           bodyRef={bodyRef}
           bodyVersion={displayBody}
+          onMutePhrase={(phrase, pos) =>
+            setMutePopover({ phrase, x: pos.x, y: pos.y })
+          }
         />
         {readerView !== "web" && outlineHeadings.length >= 2 && (
           <button
@@ -2489,6 +2618,24 @@ function Reader({ onToast }: Props) {
           </button>
         )}
         <div className="tb-btn spacer" />
+        <button
+          ref={typoBtnRef}
+          type="button"
+          className={`tb-btn tb-aa ${typoOpen ? "on" : ""}`}
+          title={t("reader.tbTypography")}
+          aria-label={t("reader.tbTypography")}
+          aria-haspopup="dialog"
+          aria-expanded={typoOpen}
+          onClick={() => setTypoOpen((v) => !v)}
+        >
+          Aa
+        </button>
+        {typoOpen && (
+          <ReaderTypographyPopover
+            anchorRef={typoBtnRef}
+            onClose={() => setTypoOpen(false)}
+          />
+        )}
         {a.url && (
           <button
             type="button"
@@ -3012,13 +3159,23 @@ function Reader({ onToast }: Props) {
 
             {ytId ? (
               <iframe
-                style={{ width: "100%", aspectRatio: "16 / 9" }}
+                ref={ytIframeRef}
+                className="reader-yt-frame"
                 // Privacy-enhanced host: YouTube sets no tracking cookies
-                // until the viewer actually starts the video.
-                src={`https://www.youtube-nocookie.com/embed/${ytId}`}
+                // until the viewer actually starts the video. `enablejsapi=1`
+                // allows jump-to-time `seekTo` commands via `postMessage`
+                // without reloading the iframe or reader.
+                src={`https://www.youtube-nocookie.com/embed/${ytId}?enablejsapi=1&rel=0`}
                 title={a.title}
                 referrerPolicy="strict-origin-when-cross-origin"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                 allowFullScreen
+                onLoad={() => {
+                  ytIframeRef.current?.contentWindow?.postMessage(
+                    JSON.stringify({ event: "listening" }),
+                    "https://www.youtube-nocookie.com",
+                  );
+                }}
               />
             ) : (
               a.imageUrl &&
@@ -3324,6 +3481,16 @@ function Reader({ onToast }: Props) {
                                 ctxMenu.selection!,
                               ),
                         },
+                        {
+                          icon: "mute" as const,
+                          label: t("reader.ctxMutePhrase"),
+                          onClick: () =>
+                            setMutePopover({
+                              phrase: ctxMenu.selection!,
+                              x: ctxMenu.x,
+                              y: ctxMenu.y,
+                            }),
+                        },
                       ]
                     : []),
                   ...(ctxMenu.linkUrl
@@ -3414,6 +3581,19 @@ function Reader({ onToast }: Props) {
             />
           );
         })()}
+      {mutePopover && (
+        <MutePhrasePopover
+          phrase={mutePopover.phrase}
+          x={mutePopover.x}
+          y={mutePopover.y}
+          feedId={a.feedId}
+          feedTitle={a.feedTitle}
+          onClose={() => setMutePopover(null)}
+          onMuted={(phrase) =>
+            onToast(t("reader.mutedPhraseToast", { phrase }))
+          }
+        />
+      )}
     </div>
   );
 }

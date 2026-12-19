@@ -34,6 +34,11 @@ pub enum SourceType {
     /// short link the user subscribed with; which routes are installed and
     /// their environment variables live in the `rsshub_routes` table.
     Rsshub,
+    /// A web page scraped via user-configured or auto-suggested CSS selectors
+    /// (see `ingestion::html_selector`). The feed's URL is the target web page
+    /// URL; the CSS selector recipe lives in `html_selector_recipes`.
+    #[serde(rename = "html_selector")]
+    HtmlSelector,
     /// A hidden per-folder / global virtual source holding AI-merged articles
     /// produced by the deduplication pipeline (`papr-internal://ai-dedup/…`).
     /// Never listed in the sidebar, never refreshed, never exported (see
@@ -56,9 +61,62 @@ impl SourceType {
             SourceType::Xiaohongshu => "xiaohongshu",
             SourceType::Kuaishou => "kuaishou",
             SourceType::Rsshub => "rsshub",
+            SourceType::HtmlSelector => "html_selector",
             SourceType::AiDedup => "ai_dedup",
         }
     }
+}
+
+/// Persisted CSS selector recipe for an `html_selector` feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlSelectorRecipe {
+    pub target_url: String,
+    pub item_selector: String,
+    pub title_selector: String,
+    pub link_selector: Option<String>,
+    pub summary_selector: Option<String>,
+    pub date_selector: Option<String>,
+    pub image_selector: Option<String>,
+    pub link_attr: Option<String>,
+}
+
+/// One auto-suggested repeating container candidate for an HTML page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlSelectorSuggestion {
+    pub label: String,
+    pub item_selector: String,
+    pub title_selector: String,
+    pub link_selector: Option<String>,
+    pub summary_selector: Option<String>,
+    pub date_selector: Option<String>,
+    pub image_selector: Option<String>,
+    pub match_count: usize,
+}
+
+/// One sample article shown in the HTML selector preview pane (at most 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlPreviewItem {
+    pub title: String,
+    pub url: Option<String>,
+    pub summary: Option<String>,
+    pub published_at: Option<String>,
+    pub image_url: Option<String>,
+}
+
+/// Result of previewing an HTML page with auto-suggested or user-supplied CSS
+/// selectors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlPreviewResponse {
+    pub doc_url: String,
+    pub page_title: String,
+    pub recipe: Option<HtmlSelectorRecipe>,
+    pub suggestions: Vec<HtmlSelectorSuggestion>,
+    pub total_items: usize,
+    pub samples: Vec<HtmlPreviewItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +207,18 @@ pub struct RuleRewrite {
     pub to: String,
 }
 
+/// Optional action-specific configuration stored alongside a [`Rule`].
+/// Currently used by `tag` (`tag_name`) and `webhook` (`webhook_id`); other
+/// actions leave this `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleActionConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_id: Option<String>,
+}
+
 /// A user-defined filter rule. Ingestion-time actions apply the moment an
 /// article lands; open-time actions take effect when a matching article is
 /// opened in the reader (see [`RULE_ACTIONS`]).
@@ -166,12 +236,18 @@ pub struct Rule {
     /// synthesises one from their `field`/`query` keyword columns.
     pub conditions: Vec<Vec<RuleCondition>>,
     /// What to do on a match: an ingestion-time action (`skip` | `read` |
-    /// `star` | `rewrite`) or an open-time one (`translate` | `summarize` |
-    /// `fulltext` | `open_original`).
+    /// `star` | `rewrite` | `tag` | `notify` | `webhook`) or an open-time one
+    /// (`translate` | `summarize` | `fulltext` | `open_original`).
     pub action: String,
     /// Literal from→to replacements applied when `action` is `rewrite`.
     pub rewrites: Vec<RuleRewrite>,
     pub position: i64,
+    /// Optional UTC RFC3339 expiration timestamp (`None` = permanent).
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    /// Optional action-specific configuration (e.g. `tagName`, `webhookId`).
+    #[serde(default)]
+    pub action_config: Option<RuleActionConfig>,
 }
 
 /// The article fields a [`RuleCondition`] can test.
@@ -199,6 +275,9 @@ pub const RULE_ACTIONS: &[&str] = &[
     "read",
     "star",
     "rewrite",
+    "tag",
+    "notify",
+    "webhook",
     "translate",
     "summarize",
     "fulltext",
@@ -285,13 +364,16 @@ pub fn validate_conditions(
     Ok(())
 }
 
-/// Validate a draft rule's full Then-parts (action + rewrites) on top of its
-/// When-document. Open-time actions carry no Then-extras — their effect lives
-/// in the action name itself, resolved against the reader at open time.
+/// Validate a draft rule's full Then-parts (action, rewrites, action config,
+/// and optional expiration timestamp) on top of its When-document. Open-time
+/// actions carry no Then-extras — their effect lives in the action name
+/// itself, resolved against the reader at open time.
 pub fn validate_rule_parts(
     conditions: &[Vec<RuleCondition>],
     action: &str,
     rewrites: &[RuleRewrite],
+    action_config: Option<&RuleActionConfig>,
+    expires_at: Option<&str>,
 ) -> Result<(), &'static str> {
     validate_conditions(conditions)?;
     if !RULE_ACTIONS.contains(&action) {
@@ -306,7 +388,58 @@ pub fn validate_rule_parts(
     if rewrites.iter().any(|r| !r.is_valid()) {
         return Err("emptyRuleRewrite");
     }
+    if action == "tag" {
+        let has_tag = action_config
+            .and_then(|c| c.tag_name.as_deref())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_tag {
+            return Err("needRuleTag");
+        }
+    }
+    if action == "webhook" {
+        let has_webhook = action_config
+            .and_then(|c| c.webhook_id.as_deref())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_webhook {
+            return Err("needRuleWebhook");
+        }
+    }
+    if let Some(ts) = expires_at {
+        if chrono::DateTime::parse_from_rfc3339(ts).is_err() {
+            return Err("badRuleExpiration");
+        }
+    }
     Ok(())
+}
+
+/// Normalize optional action configuration so only the fields relevant to
+/// `action` are stored (trimmed); irrelevant actions clear it to `None`.
+pub fn normalize_rule_action_config(
+    action: &str,
+    action_config: Option<RuleActionConfig>,
+) -> Option<RuleActionConfig> {
+    let cfg = action_config?;
+    match action {
+        "tag" => cfg
+            .tag_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|tag_name| RuleActionConfig {
+                tag_name: Some(tag_name),
+                webhook_id: None,
+            }),
+        "webhook" => cfg
+            .webhook_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|webhook_id| RuleActionConfig {
+                tag_name: None,
+                webhook_id: Some(webhook_id),
+            }),
+        _ => None,
+    }
 }
 
 /// A row in the article list pane. Keeps the payload small (no full HTML body).
@@ -413,6 +546,20 @@ pub struct Highlight {
     /// Optional user note; an empty string means no note.
     pub note: String,
     pub created_at: String,
+}
+
+/// A highlight joined with its parent article and feed metadata for the
+/// global Highlights library view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightWithArticle {
+    #[serde(flatten)]
+    pub highlight: Highlight,
+    pub article_title: String,
+    pub article_url: Option<String>,
+    pub feed_id: i64,
+    pub feed_title: String,
+    pub published_at: Option<String>,
 }
 
 /// Filters for the article list. Mirrors the sidebar selection in the UI.

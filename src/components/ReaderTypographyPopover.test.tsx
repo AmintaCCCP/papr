@@ -1,0 +1,199 @@
+// @vitest-environment jsdom
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "../i18n";
+import { READER_DEFAULTS, useUi } from "../store";
+import Reader from "./Reader";
+
+const h = vi.hoisted(() => {
+  const article = {
+    id: 77,
+    feedId: 1,
+    feedTitle: "Engineering Journal",
+    sourceType: "rss" as const,
+    title: "Typography and Code",
+    author: "Grace",
+    url: "https://example.com/typography-and-code",
+    contentHtml: "<p>Long-form reading surface.</p>",
+    extractedHtml: null,
+    imageUrl: null,
+    publishedAt: "2026-12-10T08:00:00Z",
+    isRead: false,
+    isStarred: false,
+    readLater: false,
+    aiSummary: null,
+    translatedHtml: null,
+    translatedLang: null,
+    translatedTitle: null,
+    enclosures: [],
+    tags: [],
+    articleKind: "standard",
+    mergedSources: [],
+  };
+  const integrationsJson = JSON.stringify({
+    useAiSummary: false,
+    builtins: {
+      obsidian: {
+        enabled: true,
+        vaultPath: "/tmp/notes",
+      },
+    },
+    customs: [],
+  });
+  return { article, integrationsJson };
+});
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(async () => {}),
+}));
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    getArticle: vi.fn(async () => h.article),
+    listFeeds: vi.fn(async () => []),
+    listTags: vi.fn(async () => []),
+    listHighlights: vi.fn(async () => []),
+    getRuleActions: vi.fn(async () => []),
+    getRelatedArticles: vi.fn(async () => []),
+    getSetting: vi.fn(async (key: string) =>
+      key === "integrations" ? h.integrationsJson : null,
+    ),
+    setSetting: vi.fn(async () => {}),
+    listTopics: vi.fn(async () => []),
+    openPageView: vi.fn(async () => {}),
+    closePageView: vi.fn(async () => {}),
+    setPageViewBounds: vi.fn(async () => {}),
+    setPageViewVisible: vi.fn(async () => {}),
+  };
+});
+
+function renderReader() {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={qc}>
+      <Reader onToast={() => {}} />
+    </QueryClientProvider>,
+  );
+}
+
+describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    useUi.getState().resetReaderTypography();
+    useUi.setState({ selectedArticleId: h.article.id, readerView: "reader" });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("keeps all direct toolbar actions and enabled integration buttons visible alongside the Aa button", async () => {
+    const { container } = renderReader();
+
+    await waitFor(() => {
+      expect(screen.getByText("Typography and Code")).toBeTruthy();
+    });
+
+    const toolbar = container.querySelector(".reader-toolbar");
+    expect(toolbar).toBeTruthy();
+    // Existing direct top-level buttons + enabled Obsidian integration button
+    const aaButton = screen.getByRole("button", {
+      name: "Reading appearance",
+    });
+    expect(aaButton.textContent).toBe("Aa");
+    expect(
+      container.querySelector(
+        'button[title*="Obsidian"], button[aria-label*="Obsidian"]',
+      ),
+    ).toBeTruthy();
+    // WebView and Open in browser buttons stay right of spacer alongside Aa
+    const aaBtn = container.querySelector(".tb-btn.tb-aa");
+    const spacer = container.querySelector(".tb-btn.spacer");
+    expect(aaBtn).toBeTruthy();
+    expect(spacer).toBeTruthy();
+    if (!spacer || !aaBtn) throw new Error("Missing toolbar elements");
+    expect(
+      spacer.compareDocumentPosition(aaBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("opens live popover, updates typography state immediately, supports custom font, resets, and closes on Escape / outside click", async () => {
+    const { container } = renderReader();
+
+    await waitFor(() => {
+      expect(screen.getByText("Typography and Code")).toBeTruthy();
+    });
+
+    const aaBtn = container.querySelector(".tb-btn.tb-aa") as HTMLButtonElement;
+    fireEvent.click(aaBtn);
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toBeTruthy();
+
+    // Switch to custom font and enter a font family
+    const customBtn = dialog.querySelector(
+      'button[data-font="custom"]',
+    ) as HTMLButtonElement;
+    expect(customBtn).toBeTruthy();
+    fireEvent.click(customBtn);
+    expect(useUi.getState().readerFont).toBe("custom");
+
+    const customInput = dialog.querySelector(
+      ".reader-typo-custom-input",
+    ) as HTMLInputElement;
+    expect(customInput).toBeTruthy();
+    fireEvent.change(customInput, { target: { value: "Palatino" } });
+    expect(useUi.getState().readerCustomFont).toBe("Palatino");
+
+    // Adjust sliders
+    const ranges = dialog.querySelectorAll('input[type="range"]');
+    expect(ranges.length).toBe(5);
+    fireEvent.change(ranges[0], { target: { value: "21" } }); // font size
+    fireEvent.change(ranges[1], { target: { value: "185" } }); // line height
+    fireEvent.change(ranges[2], { target: { value: "760" } }); // max width
+    fireEvent.change(ranges[3], { target: { value: "150" } }); // paragraph gap
+    fireEvent.change(ranges[4], { target: { value: "25" } }); // letter spacing
+
+    expect(useUi.getState().readerSize).toBe(21);
+    expect(useUi.getState().readerLeading).toBe(185);
+    expect(useUi.getState().readerWidth).toBe(760);
+    expect(useUi.getState().readerParagraphGap).toBe(150);
+    expect(useUi.getState().readerLetterSpacing).toBe(25);
+
+    // Alignment justify
+    const alignBtns = dialog.querySelectorAll(".reader-typo-align-btn");
+    fireEvent.click(alignBtns[1]);
+    expect(useUi.getState().readerAlign).toBe("justify");
+
+    // Reset restores defaults
+    const resetBtn = dialog.querySelector(
+      ".reader-typo-reset",
+    ) as HTMLButtonElement;
+    fireEvent.click(resetBtn);
+    expect(useUi.getState().readerFont).toBe(READER_DEFAULTS.readerFont);
+    expect(useUi.getState().readerSize).toBe(READER_DEFAULTS.readerSize);
+    expect(useUi.getState().readerAlign).toBe(READER_DEFAULTS.readerAlign);
+
+    // Escape closes popover
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Reopen and close via outside click
+    fireEvent.click(aaBtn);
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});

@@ -15,8 +15,8 @@ use crate::ingestion::newsletter;
 use crate::ingestion::parsers::transport::jittered_delay_ms;
 use crate::ingestion::parsers::{self, kuaishou, x, xiaohongshu};
 use crate::ingestion::rsshub::{self, engine::EngineManager};
-use crate::ingestion::{fetch, parse};
-use crate::models::{RefreshProgress, SourceType};
+use crate::ingestion::{fetch, html_selector, parse};
+use crate::models::{HtmlSelectorRecipe, RefreshProgress, SourceType};
 use rusqlite::Connection;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,7 +34,7 @@ pub const NEWSLETTER_POLL_TIMEOUT_SECS: u64 = 90;
 type MailboxPoll = (i64, Result<Vec<Vec<u8>>, String>);
 
 /// Outcome of a [`refresh_core`] run.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RefreshSummary {
     /// Number of newly inserted articles across all sources.
     pub new_articles: usize,
@@ -42,6 +42,9 @@ pub struct RefreshSummary {
     /// pipeline entirely. Lets the desktop scheduler keep idle ticks genuinely
     /// idle (no notifications / sync / tray refresh on an empty cycle).
     pub ran: bool,
+    /// Post-commit rule side effects (`notify` / `webhook`) for newly inserted
+    /// articles, dispatched asynchronously after ingestion commits.
+    pub post_commit_effects: Vec<db::PostCommitRuleEffect>,
 }
 
 /// Which feeds a refresh run should touch.
@@ -71,14 +74,25 @@ pub fn upsert_articles_chunk(
     rules: &[crate::models::Rule],
     label: &str,
 ) -> usize {
+    upsert_articles_chunk_collecting(conn, feed_id, chunk, dedup, rules, label).0
+}
+
+fn upsert_articles_chunk_collecting(
+    conn: &Connection,
+    feed_id: i64,
+    chunk: &[db::NewArticle],
+    dedup: bool,
+    rules: &[crate::models::Rule],
+    label: &str,
+) -> (usize, Vec<db::PostCommitRuleEffect>) {
     if chunk.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     let tx = match conn.unchecked_transaction() {
         Ok(tx) => tx,
         Err(e) => {
             log::warn!("{label} chunk transaction start failed (feed {feed_id}): {e}");
-            return 0;
+            return (0, Vec::new());
         }
     };
     let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
@@ -89,22 +103,31 @@ pub fn upsert_articles_chunk(
         }
     };
     let mut new_count = 0usize;
+    let mut effects = Vec::new();
     for article in chunk {
         let res = match matcher.as_ref() {
-            Some(m) => db::upsert_article_with_matcher(&tx, feed_id, article, dedup, rules, m),
-            None => db::upsert_article(&tx, feed_id, article, dedup, rules),
+            Some(m) => {
+                db::upsert_article_with_matcher_collecting(&tx, feed_id, article, dedup, rules, m)
+            }
+            None => db::upsert_article_collecting(&tx, feed_id, article, dedup, rules),
         };
         match res {
-            Ok(true) => new_count += 1,
-            Ok(false) => {}
+            Ok((is_new, post_effect)) => {
+                if is_new {
+                    new_count += 1;
+                }
+                if let Some(effect) = post_effect {
+                    effects.push(effect);
+                }
+            }
             Err(e) => log::warn!("{label} upsert failed (feed {feed_id}): {e}"),
         }
     }
     match tx.commit() {
-        Ok(()) => new_count,
+        Ok(()) => (new_count, effects),
         Err(e) => {
             log::warn!("{label} chunk commit failed (feed {feed_id}): {e}");
-            0
+            (0, Vec::new())
         }
     }
 }
@@ -120,14 +143,19 @@ async fn upsert_articles(
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
     label: &'static str,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     let mut new_count = 0usize;
     for chunk in articles.chunks(64) {
         let chunk = chunk.to_vec();
         let rules = Arc::clone(rules);
-        new_count += db
-            .write(move |conn| upsert_articles_chunk(conn, feed_id, &chunk, dedup, &rules, label))
+        let (chunk_new, chunk_effects) = db
+            .write(move |conn| {
+                upsert_articles_chunk_collecting(conn, feed_id, &chunk, dedup, &rules, label)
+            })
             .await;
+        new_count += chunk_new;
+        post_effects.extend(chunk_effects);
     }
     new_count
 }
@@ -204,6 +232,7 @@ async fn ingest_newsletter_messages(
     messages: &[Vec<u8>],
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     if messages.is_empty() {
         return 0;
@@ -232,7 +261,16 @@ async fn ingest_newsletter_messages(
         .filter_map(|(idx, _)| newsletter::email_to_article(&messages[idx]))
         .map(|p| p.article)
         .collect();
-    upsert_articles(db, feed_id, &articles, dedup, rules, "newsletter").await
+    upsert_articles(
+        db,
+        feed_id,
+        &articles,
+        dedup,
+        rules,
+        "newsletter",
+        post_effects,
+    )
+    .await
 }
 
 /// Refresh the sources selected by `scope`: fetch with bounded concurrency,
@@ -250,7 +288,16 @@ pub async fn refresh_core(
     scope: RefreshScope,
     mut on_event: impl FnMut(RefreshProgress),
 ) -> AppResult<RefreshSummary> {
-    let (feeds, newsletters, parser_feeds, rsshub_feeds, concurrency, dedup, rules) = db
+    let (
+        feeds,
+        newsletters,
+        parser_feeds,
+        rsshub_feeds,
+        html_selector_feeds,
+        concurrency,
+        dedup,
+        rules,
+    ) = db
         .read(move |conn| -> AppResult<_> {
             // One read snapshot for the feed sets, settings and rules: readers
             // run on separate connections, so without a transaction a
@@ -265,36 +312,37 @@ pub async fn refresh_core(
                 .filter(|m| *m >= 5)
                 .map(|m| m.min(db::REFRESH_OFF_MINUTES))
                 .unwrap_or(30);
-            let (feeds, newsletters, parser_feeds, rsshub_feeds) = match scope {
+            let (feeds, newsletters, parser_feeds, rsshub_feeds, html_selector_feeds) = match scope {
                 RefreshScope::All => (
                     db::feeds_to_refresh(conn)?,
                     db::newsletter_sources_to_poll(conn).unwrap_or_default(),
                     db::parser_feeds_to_refresh(conn).unwrap_or_default(),
                     db::rsshub_feeds_to_refresh(conn).unwrap_or_default(),
+                    db::html_selector_feeds_to_refresh(conn).unwrap_or_default(),
                 ),
                 RefreshScope::Due => (
                     db::feeds_due_for_refresh(conn, global_min)?,
                     db::newsletter_sources_due_to_poll(conn, global_min).unwrap_or_default(),
                     db::parser_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
                     db::rsshub_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
+                    db::html_selector_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
                 ),
-                // The HTTP fetch set excludes newsletter / parser / rsshub sources
-                // (`NOT IN ('newsletter','x','rsshub')` in the queries), so a newsletter's
-                // synthetic `newsletter://` URL is never handed to `fetch_one`, an X
-                // feed is never fetched as a feed document, and an `rsshub://`
-                // short link never reaches a plain HTTP GET; each is polled by its
-                // own leg below instead.
+                // The HTTP fetch set excludes newsletter / parser / rsshub / html_selector
+                // sources (`NOT IN NON_HTTP_SOURCE_TYPES` in the queries), so each is
+                // polled by its own leg below instead.
                 RefreshScope::Feed(id) => (
                     db::feeds_to_refresh_for_feed(conn, id)?,
                     db::newsletter_sources_for_feed(conn, id).unwrap_or_default(),
                     db::parser_feeds_for_feed(conn, id).unwrap_or_default(),
                     db::rsshub_feeds_for_feed(conn, id).unwrap_or_default(),
+                    db::html_selector_feeds_for_feed(conn, id).unwrap_or_default(),
                 ),
                 RefreshScope::Folder(id) => (
                     db::feeds_to_refresh_in_folder(conn, id)?,
                     db::newsletter_sources_in_folder(conn, id).unwrap_or_default(),
                     db::parser_feeds_in_folder(conn, id).unwrap_or_default(),
                     db::rsshub_feeds_in_folder(conn, id).unwrap_or_default(),
+                    db::html_selector_feeds_in_folder(conn, id).unwrap_or_default(),
                 ),
             };
             let concurrency =
@@ -306,6 +354,7 @@ pub async fn refresh_core(
                 newsletters,
                 parser_feeds,
                 rsshub_feeds,
+                html_selector_feeds,
                 concurrency,
                 dedup,
                 rules,
@@ -320,12 +369,14 @@ pub async fn refresh_core(
         && newsletters.is_empty()
         && parser_feeds.is_empty()
         && rsshub_feeds.is_empty()
+        && html_selector_feeds.is_empty()
     {
         on_event(RefreshProgress::Started { total: 0 });
         on_event(RefreshProgress::Finished { new_articles: 0 });
         return Ok(RefreshSummary {
             new_articles: 0,
             ran: false,
+            post_commit_effects: Vec::new(),
         });
     }
 
@@ -345,6 +396,7 @@ pub async fn refresh_core(
         });
     }
 
+    let mut post_commit_effects: Vec<db::PostCommitRuleEffect> = Vec::new();
     let mut total_new = 0usize;
     while let Some(joined) = set.join_next().await {
         let Ok((feed_id, feed_url, outcome)) = joined else {
@@ -398,8 +450,16 @@ pub async fn refresh_core(
                 last_modified,
             } => {
                 let parsed = materialize_unseen_feed(db, feed_id, *raw_feed).await;
-                new_here +=
-                    upsert_articles(db, feed_id, &parsed.articles, dedup, &rules, "rss").await;
+                new_here += upsert_articles(
+                    db,
+                    feed_id,
+                    &parsed.articles,
+                    dedup,
+                    &rules,
+                    "rss",
+                    &mut post_commit_effects,
+                )
+                .await;
                 // Promote a still-generic `'rss'` feed to its real kind now that
                 // the parsed document reveals it (audio enclosures → podcast,
                 // `/@user.rss` → mastodon). Classified against the document's
@@ -439,15 +499,38 @@ pub async fn refresh_core(
 
     // Newsletter sources: poll each configured IMAP mailbox and ingest any new
     // messages as articles, alongside the RSS refresh above.
-    total_new += poll_newsletters(db, newsletters, dedup, &rules).await;
+    total_new += poll_newsletters(db, newsletters, dedup, &rules, &mut post_commit_effects).await;
 
     // Parser feeds: fetch each X timeline through the built-in X parser, same
     // cadence as the RSS refresh above.
-    total_new += poll_parsers(db, client, parser_feeds, dedup, &rules).await;
+    total_new +=
+        poll_parsers(db, client, parser_feeds, dedup, &rules, &mut post_commit_effects).await;
 
     // rsshub feeds: run each route through the bundled local engine, same
     // cadence as the RSS refresh above.
-    total_new += poll_rsshub(db, engine, rsshub_feeds, concurrency, dedup, &rules).await;
+    total_new += poll_rsshub(
+        db,
+        engine,
+        rsshub_feeds,
+        concurrency,
+        dedup,
+        &rules,
+        &mut post_commit_effects,
+    )
+    .await;
+
+    // HTML selector feeds: fetch each web page with conditional GET, extract
+    // items with its stored CSS selector recipe, and ingest new articles.
+    total_new += poll_html_selectors(
+        db,
+        client,
+        html_selector_feeds,
+        concurrency,
+        dedup,
+        &rules,
+        &mut post_commit_effects,
+    )
+    .await;
 
     // Retention: drop old read articles when a finite window is configured. The
     // DELETE scans the whole table, so throttle it to once per day rather than
@@ -478,7 +561,157 @@ pub async fn refresh_core(
     Ok(RefreshSummary {
         new_articles: total_new,
         ran: true,
+        post_commit_effects,
     })
+}
+
+/// Poll `html_selector` feeds concurrently using conditional GET (`ETag` and
+/// `Last-Modified`), extracting articles with each feed's stored CSS selector
+/// recipe. Per-feed network or selector failures are recorded in `fetch_error`
+/// without aborting sibling feeds.
+async fn poll_html_selectors(
+    db: &DbPool,
+    client: &reqwest::Client,
+    feeds: Vec<db::HtmlSelectorFeedToRefresh>,
+    concurrency: usize,
+    dedup: bool,
+    rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
+) -> usize {
+    if feeds.is_empty() {
+        return 0;
+    }
+
+    enum HtmlOutcome {
+        NotModified,
+        Updated {
+            articles: Vec<db::NewArticle>,
+            etag: Option<String>,
+            last_modified: Option<String>,
+        },
+        Failed(String),
+    }
+
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let mut set: JoinSet<(i64, HtmlSelectorRecipe, HtmlOutcome)> = JoinSet::new();
+
+    for (feed_id, etag, last_modified, recipe) in feeds {
+        let client = client.clone();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire().await;
+            let outcome = match fetch::conditional_get(
+                &client,
+                &recipe.target_url,
+                etag.as_deref(),
+                last_modified.as_deref(),
+            )
+            .await
+            {
+                Ok(fetch::Fetched::NotModified) => HtmlOutcome::NotModified,
+                Ok(fetch::Fetched::Body {
+                    bytes,
+                    doc_url,
+                    etag,
+                    last_modified,
+                }) => {
+                    let html = fetch::decode_html(&bytes, None);
+                    match html_selector::extract_articles(&html, &doc_url, &recipe) {
+                        Ok(extracted) if extracted.articles.is_empty() => {
+                            HtmlOutcome::Failed("htmlNoItemsMatched".to_string())
+                        }
+                        Ok(extracted) => HtmlOutcome::Updated {
+                            articles: extracted.articles,
+                            etag,
+                            last_modified,
+                        },
+                        Err(e) => HtmlOutcome::Failed(e.to_string()),
+                    }
+                }
+                Err(e) => HtmlOutcome::Failed(e.to_string()),
+            };
+            (feed_id, recipe, outcome)
+        });
+    }
+
+    let mut total_new = 0usize;
+    while let Some(joined) = set.join_next().await {
+        let Ok((feed_id, recipe, outcome)) = joined else {
+            continue;
+        };
+
+        // Guard against a recipe edited or feed deleted while this fetch was in flight.
+        let recipe_for_check = recipe.clone();
+        let stale = db
+            .read(move |conn| {
+                db::get_html_selector_recipe(conn, feed_id)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|current| current != recipe_for_check)
+            })
+            .await;
+        if stale {
+            continue;
+        }
+
+        match outcome {
+            HtmlOutcome::NotModified => {
+                db.write(move |conn| {
+                    let _ = db::touch_feed(conn, feed_id);
+                })
+                .await;
+            }
+            HtmlOutcome::Failed(err_msg) => {
+                log::warn!("html_selector poll failed (feed {feed_id}): {err_msg}");
+                db.write(move |conn| {
+                    let _ = db::set_feed_error(conn, feed_id, &err_msg);
+                })
+                .await;
+            }
+            HtmlOutcome::Updated {
+                articles,
+                etag,
+                last_modified,
+            } => {
+                let candidate_guids: Vec<String> =
+                    articles.iter().map(|a| a.guid.clone()).collect();
+                let known = if candidate_guids.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    db.read(move |conn| {
+                        db::filter_known_or_tombstoned_guids(conn, feed_id, &candidate_guids)
+                            .unwrap_or_default()
+                    })
+                    .await
+                };
+                let unseen: Vec<db::NewArticle> = articles
+                    .into_iter()
+                    .filter(|a| !known.contains(&a.guid))
+                    .collect();
+                total_new += upsert_articles(
+                    db,
+                    feed_id,
+                    &unseen,
+                    dedup,
+                    rules,
+                    "html_selector",
+                    post_effects,
+                )
+                .await;
+                db.write(move |conn| {
+                    let _ = db::set_feed_fetch_state(
+                        conn,
+                        feed_id,
+                        etag.as_deref(),
+                        last_modified.as_deref(),
+                        None,
+                    );
+                })
+                .await;
+            }
+        }
+    }
+    total_new
 }
 
 /// Poll every configured email-newsletter source over IMAP and ingest any new
@@ -492,6 +725,7 @@ async fn poll_newsletters(
     sources: Vec<(i64, newsletter::NewsletterConfig)>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     if sources.is_empty() {
         return 0;
@@ -543,8 +777,15 @@ async fn poll_newsletters(
         };
         match fetched {
             Ok(messages) => {
-                total_new +=
-                    ingest_newsletter_messages(db, feed_id, &messages, dedup, rules).await;
+                total_new += ingest_newsletter_messages(
+                    db,
+                    feed_id,
+                    &messages,
+                    dedup,
+                    rules,
+                    post_effects,
+                )
+                .await;
                 db.write(move |conn| {
                     let _ = db::touch_feed(conn, feed_id);
                 })
@@ -579,6 +820,7 @@ async fn poll_parsers(
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     if feeds.is_empty() {
         return 0;
@@ -603,7 +845,7 @@ async fn poll_parsers(
 
     let mut total_new = 0usize;
     if !by_x.is_empty() {
-        total_new += poll_x_feeds(db, client, by_x, dedup, rules).await;
+        total_new += poll_x_feeds(db, client, by_x, dedup, rules, post_effects).await;
     }
     // The xiaohongshu / kuaishou legs need the dedicated parser client: the
     // shared feed client runs a cookie jar that would overwrite their
@@ -612,11 +854,26 @@ async fn poll_parsers(
     if !by_xiaohongshu.is_empty() || !by_kuaishou.is_empty() {
         let parser_client = db.read(fetch::build_parser_client).await;
         if !by_xiaohongshu.is_empty() {
-            total_new +=
-                poll_xiaohongshu_feeds(db, &parser_client, by_xiaohongshu, dedup, rules).await;
+            total_new += poll_xiaohongshu_feeds(
+                db,
+                &parser_client,
+                by_xiaohongshu,
+                dedup,
+                rules,
+                post_effects,
+            )
+            .await;
         }
         if !by_kuaishou.is_empty() {
-            total_new += poll_kuaishou_feeds(db, &parser_client, by_kuaishou, dedup, rules).await;
+            total_new += poll_kuaishou_feeds(
+                db,
+                &parser_client,
+                by_kuaishou,
+                dedup,
+                rules,
+                post_effects,
+            )
+            .await;
         }
     }
     total_new
@@ -656,6 +913,7 @@ async fn poll_x_feeds(
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     // The enabled toggle gates the whole leg: disabling the parser stops new
     // subscriptions AND puts existing feeds to sleep (no more x.com traffic)
@@ -716,8 +974,8 @@ async fn poll_x_feeds(
             Ok(page) => {
                 let handle_for_tx = handle.clone();
                 let rules_for_tx = Arc::clone(rules);
-                let (feed_new, to_unmark) = db
-                    .write(move |conn| -> (usize, Vec<String>) {
+                let (feed_new, to_unmark, feed_effects) = db
+                    .write(move |conn| -> (usize, Vec<String>, Vec<db::PostCommitRuleEffect>) {
                         match conn.unchecked_transaction() {
                             Ok(tx) => {
                                 migrate_x_feed_title_if_needed(
@@ -736,12 +994,13 @@ async fn poll_x_feeds(
                                     }
                                 };
                                 let mut feed_new = 0usize;
+                                let mut feed_effects: Vec<db::PostCommitRuleEffect> = Vec::new();
                                 let mut failed_enriched: Vec<String> = Vec::new();
                                 for tweet in &page.tweets {
                                     let article = x::tweet_to_article(tweet);
                                     let mut write_ok = false;
                                     let upsert_res = match matcher.as_ref() {
-                                        Some(m) => db::upsert_article_with_matcher(
+                                        Some(m) => db::upsert_article_with_matcher_collecting(
                                             &tx,
                                             feed_id,
                                             &article,
@@ -749,7 +1008,7 @@ async fn poll_x_feeds(
                                             &rules_for_tx,
                                             m,
                                         ),
-                                        None => db::upsert_article(
+                                        None => db::upsert_article_collecting(
                                             &tx,
                                             feed_id,
                                             &article,
@@ -758,11 +1017,17 @@ async fn poll_x_feeds(
                                         ),
                                     };
                                     match upsert_res {
-                                        Ok(true) => {
+                                        Ok((true, post_effect)) => {
                                             feed_new += 1;
                                             write_ok = true;
+                                            if let Some(effect) = post_effect {
+                                                feed_effects.push(effect);
+                                            }
                                         }
-                                        Ok(false) => {
+                                        Ok((false, post_effect)) => {
+                                            if let Some(effect) = post_effect {
+                                                feed_effects.push(effect);
+                                            }
                                             // Re-render rows that already existed: without this a
                                             // tweet stored before a renderer change or before its
                                             // full article was fetched keeps the old markup.
@@ -812,7 +1077,7 @@ async fn poll_x_feeds(
                                 }
                                 let _ = db::touch_feed(&tx, feed_id);
                                 match tx.commit() {
-                                    Ok(()) => (feed_new, failed_enriched),
+                                    Ok(()) => (feed_new, failed_enriched, feed_effects),
                                     Err(e) => {
                                         log::warn!(
                                             "x parser: batch commit failed (feed {feed_id}): {e}"
@@ -823,7 +1088,7 @@ async fn poll_x_feeds(
                                             .filter(|t| t.is_article)
                                             .map(|t| t.id.clone())
                                             .collect();
-                                        (0, all_enriched)
+                                        (0, all_enriched, Vec::new())
                                     }
                                 }
                             }
@@ -837,12 +1102,13 @@ async fn poll_x_feeds(
                                     .filter(|t| t.is_article)
                                     .map(|t| t.id.clone())
                                     .collect();
-                                (0, all_enriched)
+                                (0, all_enriched, Vec::new())
                             }
                         }
                     })
                     .await;
                 total_new += feed_new;
+                post_effects.extend(feed_effects);
                 for tweet_id in to_unmark {
                     state.unmark_enriched(&handle, &tweet_id);
                 }
@@ -881,6 +1147,7 @@ async fn poll_xiaohongshu_feeds(
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     let Some((cookie, mut state)) = db
         .read(|conn| {
@@ -984,7 +1251,16 @@ async fn poll_xiaohongshu_feeds(
             }
         }
         if !retried.is_empty() {
-            upsert_articles(db, feed_id, &retried, dedup, rules, "xiaohongshu").await;
+            upsert_articles(
+                db,
+                feed_id,
+                &retried,
+                dedup,
+                rules,
+                "xiaohongshu",
+                post_effects,
+            )
+            .await;
             // Upgraded rows carry the full text the card row lacked — push
             // the refreshed markup (and enclosures) into them.
             let rules_for_tx = Arc::clone(rules);
@@ -1074,8 +1350,16 @@ async fn poll_xiaohongshu_feeds(
                     }
                     articles.push(article);
                 }
-                let inserted =
-                    upsert_articles(db, feed_id, &articles, dedup, rules, "xiaohongshu").await;
+                let inserted = upsert_articles(
+                    db,
+                    feed_id,
+                    &articles,
+                    dedup,
+                    rules,
+                    "xiaohongshu",
+                    post_effects,
+                )
+                .await;
                 total_new += inserted;
                 let rules_for_tx = Arc::clone(rules);
                 db.write(move |conn| {
@@ -1126,6 +1410,7 @@ async fn poll_kuaishou_feeds(
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     let Some(cookie) = db
         .read(|conn| {
@@ -1173,8 +1458,16 @@ async fn poll_kuaishou_feeds(
                     .rev()
                     .map(|photo| kuaishou::photo_to_article(photo, feed_url))
                     .collect();
-                let inserted =
-                    upsert_articles(db, feed_id, &articles, dedup, rules, "kuaishou").await;
+                let inserted = upsert_articles(
+                    db,
+                    feed_id,
+                    &articles,
+                    dedup,
+                    rules,
+                    "kuaishou",
+                    post_effects,
+                )
+                .await;
                 total_new += inserted;
                 let rules_for_tx = Arc::clone(rules);
                 db.write(move |conn| {
@@ -1250,6 +1543,7 @@ async fn poll_rsshub(
     concurrency: usize,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     if feeds.is_empty() {
         return 0;
@@ -1414,8 +1708,16 @@ async fn poll_rsshub(
                 last_modified,
             } => {
                 let parsed = materialize_unseen_feed(db, feed_id, *raw_feed).await;
-                total_new +=
-                    upsert_articles(db, feed_id, &parsed.articles, dedup, rules, "rsshub").await;
+                total_new += upsert_articles(
+                    db,
+                    feed_id,
+                    &parsed.articles,
+                    dedup,
+                    rules,
+                    "rsshub",
+                    post_effects,
+                )
+                .await;
                 db.write(move |conn| {
                     let _ = db::update_feed_meta(
                         conn,
@@ -1752,12 +2054,14 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         // Steady-state: only existing + tombstoned messages -> zero sanitization.
         crate::sanitize::test_counters::reset();
+        let mut post_effects = Vec::new();
         let inserted = ingest_newsletter_messages(
             &db,
             feed_id,
             &[existing_mail.clone(), tombstoned_mail.clone()],
             false,
             &rules,
+            &mut post_effects,
         )
         .await;
         let counts = crate::sanitize::test_counters::snapshot();
@@ -1774,6 +2078,7 @@ Content-Type: text/html; charset=utf-8\r\n\
             &[existing_mail, tombstoned_mail, fresh_mail],
             false,
             &rules,
+            &mut post_effects,
         )
         .await;
         let counts = crate::sanitize::test_counters::snapshot();
@@ -1835,5 +2140,193 @@ Content-Type: text/html; charset=utf-8\r\n\
         assert_eq!(parsed.articles[0].guid, "item-3");
         assert_eq!(counts.sanitize, 1);
         assert_eq!(counts.html_to_text, 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_core_polls_html_selector_with_conditional_get_and_isolates_errors() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_inner = Arc::clone(&hits_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+
+                    if first_line.contains("/broken") {
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    hits_inner.fetch_add(1, Ordering::SeqCst);
+                    let has_etag = req
+                        .lines()
+                        .any(|l| l.to_ascii_lowercase().starts_with("if-none-match:") && l.contains("\"v1\""));
+                    if has_etag {
+                        let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let body = r#"<!doctype html><html><head><title>Changelog</title></head><body>
+                        <article class="entry"><h2><a href="/post-1">Release One</a></h2><p>First release notes.</p></article>
+                        <article class="entry"><h2><a href="/post-2">Release Two</a></h2><p>Second release notes.</p></article>
+                        <section class="alt"><h3><a href="/alt-1">Alt Entry One</a></h3></section>
+                    </body></html>"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2026 07:28:00 GMT\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("html_selector_refresh.db")).unwrap();
+        let ok_url = format!("http://{addr}/changelog");
+        let broken_url = format!("http://{addr}/broken");
+
+        let (ok_feed_id, broken_feed_id) = db
+            .write({
+                let ok_url = ok_url.clone();
+                let broken_url = broken_url.clone();
+                move |conn| {
+                    let ok_id = db::insert_feed(
+                        conn,
+                        &ok_url,
+                        Some(&ok_url),
+                        "Changelog",
+                        None,
+                        SourceType::HtmlSelector,
+                        None,
+                    )
+                    .unwrap();
+                    db::upsert_html_selector_recipe(
+                        conn,
+                        ok_id,
+                        &HtmlSelectorRecipe {
+                            target_url: ok_url,
+                            item_selector: "article.entry".into(),
+                            title_selector: "h2 a".into(),
+                            link_selector: Some("h2 a".into()),
+                            summary_selector: Some("p".into()),
+                            date_selector: None,
+                            image_selector: None,
+                            link_attr: None,
+                        },
+                    )
+                    .unwrap();
+
+                    let bad_id = db::insert_feed(
+                        conn,
+                        &broken_url,
+                        Some(&broken_url),
+                        "Broken",
+                        None,
+                        SourceType::HtmlSelector,
+                        None,
+                    )
+                    .unwrap();
+                    db::upsert_html_selector_recipe(
+                        conn,
+                        bad_id,
+                        &HtmlSelectorRecipe {
+                            target_url: broken_url,
+                            item_selector: "article".into(),
+                            title_selector: "h2".into(),
+                            link_selector: None,
+                            summary_selector: None,
+                            date_selector: None,
+                            image_selector: None,
+                            link_attr: None,
+                        },
+                    )
+                    .unwrap();
+
+                    // Ensure NON_HTTP_SOURCE_TYPES keeps html_selector out of plain RSS polling.
+                    assert!(db::feeds_to_refresh(conn).unwrap().is_empty());
+                    (ok_id, bad_id)
+                }
+            })
+            .await;
+
+        let client = fetch::build_client(10, "none");
+
+        // Cycle 1: ok feed ingests 2 articles & stores ETag; broken feed records fetch_error without aborting.
+        let summary1 = refresh_core(&db, &client, None, RefreshScope::All, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(summary1.new_articles, 2);
+        let (ok_feed, bad_feed) = db
+            .read(move |conn| {
+                (
+                    db::feed_by_id(conn, ok_feed_id).unwrap().unwrap(),
+                    db::feed_by_id(conn, broken_feed_id).unwrap().unwrap(),
+                )
+            })
+            .await;
+        assert_eq!(ok_feed.fetch_error, None);
+        assert!(ok_feed.last_fetched_at.is_some());
+        assert_eq!(ok_feed.unread_count, 2);
+        assert!(bad_feed.fetch_error.is_some());
+
+        // Cycle 2: conditional GET returns 304 Not Modified -> 0 new articles.
+        let summary2 = refresh_core(&db, &client, None, RefreshScope::Feed(ok_feed_id), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(summary2.new_articles, 0);
+
+        // Edit recipe -> clears etag so next refresh re-runs extraction with the new selectors.
+        db.write({
+            let ok_url = ok_url.clone();
+            move |conn| {
+                db::update_html_selector_feed_recipe(
+                    conn,
+                    ok_feed_id,
+                    &HtmlSelectorRecipe {
+                        target_url: ok_url,
+                        item_selector: "section.alt".into(),
+                        title_selector: "h3 a".into(),
+                        link_selector: Some("h3 a".into()),
+                        summary_selector: None,
+                        date_selector: None,
+                        image_selector: None,
+                        link_attr: None,
+                    },
+                )
+                .unwrap();
+            }
+        })
+        .await;
+
+        let summary3 = refresh_core(&db, &client, None, RefreshScope::Feed(ok_feed_id), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(summary3.new_articles, 1);
+
+        // Cascade delete: deleting the feed removes its stored recipe.
+        db.write(move |conn| {
+            db::delete_feed(conn, ok_feed_id).unwrap();
+            assert!(db::get_html_selector_recipe(conn, ok_feed_id).unwrap().is_none());
+        })
+        .await;
+
+        assert!(hits.load(Ordering::SeqCst) >= 3);
+        server.abort();
     }
 }

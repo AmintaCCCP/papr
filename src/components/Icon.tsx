@@ -70,7 +70,10 @@ export type IconName =
   | "terminal"
   // AI chat
   | "chat"
-  | "send-fill";
+  | "send-fill"
+  // highlights
+  | "highlighter"
+  | "download";
 
 interface Props {
   name: IconName;
@@ -547,6 +550,22 @@ export default function Icon({
       return (
         <svg aria-hidden="true" {...filled}>
           <path d="M21.5 2.5 10.5 13.5M21.5 2.5l-7 19-4-8.5-8.5-4z" />
+        </svg>
+      );
+    // ── highlights ──
+    case "highlighter":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="m9 11-6 6v3h9l3-3" />
+          <path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" />
+        </svg>
+      );
+    case "download":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M12 3v12" />
+          <path d="m7 10 5 5 5-5" />
+          <path d="M4 19h16" />
         </svg>
       );
     default:

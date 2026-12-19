@@ -126,8 +126,10 @@ function Sidebar({
   const query = useUi((s) => s.query);
   const selectStore = useUi((s) => s.select);
   const briefingOpen = useUi((s) => s.briefingOpen);
+  const highlightsOpen = useUi((s) => s.highlightsOpen);
   const select = (nextQuery: ArticleQuery, label: string) => {
-    const sameView = !briefingOpen && sameQuery(nextQuery, query);
+    const sameView =
+      !briefingOpen && !highlightsOpen && sameQuery(nextQuery, query);
     selectStore(nextQuery, label);
     if (sameView) {
       useUi.getState().consumePendingListRefresh();
@@ -144,6 +146,7 @@ function Sidebar({
     }
   };
   const setBriefingOpen = useUi((s) => s.setBriefingOpen);
+  const setHighlightsOpen = useUi((s) => s.setHighlightsOpen);
   const aiChatOpen = useUi((s) => s.aiChatOpen);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
   const showCounts = useUi((s) => s.prefs.showSidebarCounts);
@@ -261,7 +264,8 @@ function Sidebar({
   const allFeeds = feeds.data ?? EMPTY_FEEDS;
   const allFolders = folders.data ?? EMPTY_FOLDERS;
   const allTags = tags.data ?? [];
-  const isActive = (q: ArticleQuery) => !briefingOpen && sameQuery(q, query);
+  const isActive = (q: ArticleQuery) =>
+    !briefingOpen && !highlightsOpen && sameQuery(q, query);
 
   // Keep the selected feed in view. Opening an article from search jumps the
   // selection to a feed that may be scrolled out of sight — or hidden inside a
@@ -295,7 +299,9 @@ function Sidebar({
   // from under the user the moment its last article is marked read, and the
   // filter is suspended mid-drag so a drag target never disappears.
   const activeFeedId =
-    !briefingOpen && query.kind === "feed" ? query.value : null;
+    !briefingOpen && !highlightsOpen && query.kind === "feed"
+      ? query.value
+      : null;
   const visibleFeeds = useMemo(() => {
     if (!unreadOnly || dragId != null) return allFeeds;
     return allFeeds.filter((f) => f.unreadCount > 0 || f.id === activeFeedId);
@@ -859,10 +865,17 @@ function Sidebar({
               icon="bookmark"
               label={t("smart.readLater")}
               count={showCounts ? counts.data?.readLater : undefined}
-              active={!briefingOpen && isActive({ kind: "readLater" })}
+              active={isActive({ kind: "readLater" })}
               onClick={() =>
                 select({ kind: "readLater" }, t("smart.readLater"))
               }
+            />
+            <SbItem
+              icon="highlighter"
+              label={t("smart.highlights")}
+              count={showCounts ? counts.data?.highlights : undefined}
+              active={highlightsOpen}
+              onClick={() => setHighlightsOpen(true)}
             />
             <SbItem
               icon="layers"

@@ -22,6 +22,9 @@ import type {
   FoloImportReport,
   FoloListPreview,
   Highlight,
+  HighlightWithArticle,
+  HtmlPreviewResponse,
+  HtmlSelectorRecipe,
   HybridSearchHit,
   InterestSignal,
   NewsletterInput,
@@ -37,6 +40,7 @@ import type {
   RsshubRouteRow,
   Rule,
   RuleAction,
+  RuleActionConfig,
   RuleCondition,
   RulePreview,
   RuleRewrite,
@@ -94,6 +98,21 @@ export const saveImage = (url: string, pageUrl?: string | null) =>
 export const listFeeds = () => invoke<Feed[]>("list_feeds");
 export const addFeed = (url: string, folderId: number | null) =>
   invoke<Feed>("add_feed", { url, folderId });
+export const previewHtmlSelectorFeed = (
+  url: string,
+  recipe: HtmlSelectorRecipe | null = null,
+) => invoke<HtmlPreviewResponse>("preview_html_selector_feed", { url, recipe });
+export const addHtmlSelectorFeed = (
+  title: string | null,
+  recipe: HtmlSelectorRecipe,
+  folderId: number | null,
+) => invoke<Feed>("add_html_selector_feed", { title, recipe, folderId });
+export const getHtmlSelectorRecipe = (feedId: number) =>
+  invoke<HtmlSelectorRecipe>("get_html_selector_recipe", { feedId });
+export const updateHtmlSelectorRecipe = (
+  feedId: number,
+  recipe: HtmlSelectorRecipe,
+) => invoke<Feed>("update_html_selector_recipe", { feedId, recipe });
 /**
  * Discover feeds matching a query — curated directory + live page scrape.
  * `lang` is the UI language; the curated directory is scoped to it so the
@@ -702,6 +721,8 @@ export const createRule = (
   conditions: RuleCondition[][],
   action: RuleAction,
   rewrites: RuleRewrite[],
+  expiresAt: string | null = null,
+  actionConfig: RuleActionConfig | null = null,
 ) =>
   invoke<number>("create_rule", {
     name,
@@ -709,6 +730,8 @@ export const createRule = (
     conditions,
     action,
     rewrites,
+    expiresAt,
+    actionConfig,
   });
 export const updateRule = (
   id: number,
@@ -718,6 +741,8 @@ export const updateRule = (
   conditions: RuleCondition[][],
   action: RuleAction,
   rewrites: RuleRewrite[],
+  expiresAt: string | null = null,
+  actionConfig: RuleActionConfig | null = null,
 ) =>
   invoke<void>("update_rule", {
     id,
@@ -727,6 +752,8 @@ export const updateRule = (
     conditions,
     action,
     rewrites,
+    expiresAt,
+    actionConfig,
   });
 export const deleteRule = (id: number) => invoke<void>("delete_rule", { id });
 export const previewRule = (
@@ -741,12 +768,14 @@ export const applyRuleToExisting = (
   conditions: RuleCondition[][],
   action: RuleAction,
   rewrites: RuleRewrite[],
+  actionConfig: RuleActionConfig | null = null,
 ) =>
   invoke<number>("apply_rule_to_existing", {
     feedId,
     conditions,
     action,
     rewrites,
+    actionConfig,
   });
 /** The open-time rule actions (`translate` / `summarize` / `fulltext` /
  *  `open_original`) matching this article — the reader asks once per open and
@@ -769,13 +798,23 @@ export const createHighlight = (h: NewHighlight) =>
 export const listHighlights = (articleId: number) =>
   invoke<Highlight[]>("list_highlights", { articleId });
 export const listAllHighlights = () =>
-  invoke<Highlight[]>("list_all_highlights");
+  invoke<HighlightWithArticle[]>("list_all_highlights");
 export const updateHighlightNote = (id: number, note: string) =>
   invoke<void>("update_highlight_note", { id, note });
 export const setHighlightColor = (id: number, color: string) =>
   invoke<void>("set_highlight_color", { id, color });
 export const deleteHighlight = (id: number) =>
   invoke<void>("delete_highlight", { id });
+export const exportHighlightsObsidian = (
+  vaultPath: string,
+  filename: string,
+  content: string,
+) =>
+  invoke<string>("export_highlights_obsidian", {
+    vaultPath,
+    filename,
+    content,
+  });
 
 // ── newsletter sources (IMAP-polled email newsletters) ──
 export const addNewsletterSource = (input: NewsletterInput) =>

@@ -652,6 +652,28 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
             END;
             "#,
         ),
+        // v35: timed mute rules and rule action metadata (`tag`, `notify`, `webhook`).
+        // Both columns are nullable so existing permanent rules continue working unchanged.
+        M::up(
+            "ALTER TABLE rules ADD COLUMN expires_at TEXT;
+             ALTER TABLE rules ADD COLUMN action_config TEXT;",
+        ),
+        // v36: per-feed CSS selector recipes for `html_selector` feeds.
+        M::up(
+            r#"
+            CREATE TABLE html_selector_recipes (
+                feed_id          INTEGER PRIMARY KEY REFERENCES feeds(id) ON DELETE CASCADE,
+                target_url       TEXT NOT NULL,
+                item_selector    TEXT NOT NULL,
+                title_selector   TEXT NOT NULL,
+                link_selector    TEXT,
+                summary_selector TEXT,
+                date_selector    TEXT,
+                image_selector   TEXT,
+                link_attr        TEXT
+            );
+            "#,
+        ),
     ])
 });
 
@@ -1223,10 +1245,11 @@ pub const PARSER_SOURCE_TYPES_IN: &str = "('x', 'xiaohongshu', 'kuaishou')";
 
 /// The `NOT IN (…)` operand list every plain-HTTP query filters with:
 /// newsletters (IMAP leg), the built-in parser source types (parser leg), the
-/// engine-run rsshub sources (engine leg) and the hidden AI-dedup virtual
-/// sources (whose `papr-internal://` URLs are not fetchable documents at all).
+/// engine-run rsshub sources (engine leg), CSS-selector HTML feeds
+/// (`html_selector` leg), and the hidden AI-dedup virtual sources (whose
+/// `papr-internal://` URLs are not fetchable documents at all).
 pub const NON_HTTP_SOURCE_TYPES: &str =
-    "('newsletter', 'x', 'xiaohongshu', 'kuaishou', 'rsshub', 'ai_dedup')";
+    "('newsletter', 'x', 'xiaohongshu', 'kuaishou', 'rsshub', 'html_selector', 'ai_dedup')";
 
 /// All feeds that need an HTTP fetch. Newsletter, parser and rsshub sources
 /// are excluded — newsletters are polled over IMAP, parser feeds are fetched
@@ -2415,6 +2438,220 @@ pub fn rsshub_feeds_in_folder(conn: &Connection, folder_id: i64) -> AppResult<Ve
     Ok(rows)
 }
 
+// ─────────────────────────── html_selector_recipes ───────────────────────────
+
+/// An `html_selector` feed paired with its conditional-GET revalidators and
+/// stored CSS selector recipe: `(feed_id, etag, last_modified, recipe)`.
+pub type HtmlSelectorFeedToRefresh = (i64, Option<String>, Option<String>, HtmlSelectorRecipe);
+
+fn row_to_html_selector_recipe(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<HtmlSelectorRecipe> {
+    Ok(HtmlSelectorRecipe {
+        target_url: r.get(offset)?,
+        item_selector: r.get(offset + 1)?,
+        title_selector: r.get(offset + 2)?,
+        link_selector: r.get(offset + 3)?,
+        summary_selector: r.get(offset + 4)?,
+        date_selector: r.get(offset + 5)?,
+        image_selector: r.get(offset + 6)?,
+        link_attr: r.get(offset + 7)?,
+    })
+}
+
+/// Insert or replace the CSS selector recipe for an `html_selector` feed.
+pub fn upsert_html_selector_recipe(
+    conn: &Connection,
+    feed_id: i64,
+    recipe: &HtmlSelectorRecipe,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO html_selector_recipes
+            (feed_id, target_url, item_selector, title_selector, link_selector,
+             summary_selector, date_selector, image_selector, link_attr)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(feed_id) DO UPDATE SET
+            target_url       = excluded.target_url,
+            item_selector    = excluded.item_selector,
+            title_selector   = excluded.title_selector,
+            link_selector    = excluded.link_selector,
+            summary_selector = excluded.summary_selector,
+            date_selector    = excluded.date_selector,
+            image_selector   = excluded.image_selector,
+            link_attr        = excluded.link_attr",
+        params![
+            feed_id,
+            recipe.target_url,
+            recipe.item_selector,
+            recipe.title_selector,
+            recipe.link_selector,
+            recipe.summary_selector,
+            recipe.date_selector,
+            recipe.image_selector,
+            recipe.link_attr,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Fetch the persisted CSS selector recipe for a single feed, if any.
+pub fn get_html_selector_recipe(
+    conn: &Connection,
+    feed_id: i64,
+) -> AppResult<Option<HtmlSelectorRecipe>> {
+    Ok(conn
+        .query_row(
+            "SELECT target_url, item_selector, title_selector, link_selector,
+                    summary_selector, date_selector, image_selector, link_attr
+             FROM html_selector_recipes
+             WHERE feed_id = ?1",
+            params![feed_id],
+            |r| row_to_html_selector_recipe(r, 0),
+        )
+        .optional()?)
+}
+
+/// Update an existing `html_selector` feed's recipe, keep its `feed_url` /
+/// `site_url` in sync with `recipe.target_url`, and clear conditional-GET
+/// revalidators + `fetch_error` so the next refresh re-runs extraction.
+pub fn update_html_selector_feed_recipe(
+    conn: &Connection,
+    feed_id: i64,
+    recipe: &HtmlSelectorRecipe,
+) -> AppResult<()> {
+    let feed = feed_by_id(conn, feed_id)?.ok_or_else(|| AppError::code("htmlRecipeNotFound"))?;
+    if feed.source_type != SourceType::HtmlSelector.as_str() {
+        return Err(AppError::code("htmlNotHtmlFeed"));
+    }
+    if feed.feed_url != recipe.target_url {
+        if let Some(other_id) = find_feed_by_url(conn, &recipe.target_url)? {
+            if other_id != feed_id {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+        }
+    }
+    let tx = conn.unchecked_transaction()?;
+    upsert_html_selector_recipe(&tx, feed_id, recipe)?;
+    tx.execute(
+        "UPDATE feeds
+            SET feed_url = ?2,
+                site_url = ?2,
+                etag = NULL,
+                last_modified = NULL,
+                fetch_error = NULL
+          WHERE id = ?1",
+        params![feed_id, recipe.target_url],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Every `html_selector` feed paired with its recipe — for `RefreshScope::All`.
+pub fn html_selector_feeds_to_refresh(
+    conn: &Connection,
+) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.etag, f.last_modified,
+                r.target_url, r.item_selector, r.title_selector, r.link_selector,
+                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
+           FROM feeds f
+           JOIN html_selector_recipes r ON r.feed_id = f.id
+          WHERE f.source_type = 'html_selector'",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                row_to_html_selector_recipe(r, 3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// `html_selector` feeds due for refresh, using the same per-feed/global
+/// interval rules as [`feeds_due_for_refresh`].
+pub fn html_selector_feeds_due_for_refresh(
+    conn: &Connection,
+    global_min: i64,
+) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.etag, f.last_modified,
+                r.target_url, r.item_selector, r.title_selector, r.link_selector,
+                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
+           FROM feeds f
+           JOIN html_selector_recipes r ON r.feed_id = f.id
+          WHERE f.source_type = 'html_selector'
+            AND COALESCE(f.refresh_interval_min, ?1) < ?2
+            AND ( f.last_fetched_at IS NULL
+                  OR (julianday('now') - julianday(f.last_fetched_at)) * 1440.0
+                     >= COALESCE(f.refresh_interval_min, ?1) )",
+    )?;
+    let rows = stmt
+        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                row_to_html_selector_recipe(r, 3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Single `html_selector` feed by id — for `RefreshScope::Feed`.
+pub fn html_selector_feeds_for_feed(
+    conn: &Connection,
+    feed_id: i64,
+) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.etag, f.last_modified,
+                r.target_url, r.item_selector, r.title_selector, r.link_selector,
+                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
+           FROM feeds f
+           JOIN html_selector_recipes r ON r.feed_id = f.id
+          WHERE f.source_type = 'html_selector' AND f.id = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![feed_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                row_to_html_selector_recipe(r, 3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// `html_selector` feeds inside a folder — for `RefreshScope::Folder`.
+pub fn html_selector_feeds_in_folder(
+    conn: &Connection,
+    folder_id: i64,
+) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.etag, f.last_modified,
+                r.target_url, r.item_selector, r.title_selector, r.link_selector,
+                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
+           FROM feeds f
+           JOIN html_selector_recipes r ON r.feed_id = f.id
+          WHERE f.source_type = 'html_selector' AND f.folder_id = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![folder_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                row_to_html_selector_recipe(r, 3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 // ─────────────────────────── articles ───────────────────────────
 
 /// A parsed article ready for insertion.
@@ -2521,14 +2758,41 @@ fn condition_matches(c: &RuleCondition, a: &NewArticle) -> bool {
 }
 
 /// The rule effects [`article_precheck`] collects for one article: the read /
-/// starred state the insert should start with, and the literal replacements
-/// (from every matching `rewrite` rule, applied in rule order) to run on the
-/// article before it lands.
+/// starred state the insert should start with, literal replacements (from every
+/// matching `rewrite` rule, applied in rule order), local tag names to attach
+/// atomically on insert, and post-commit `notify` / `webhook` triggers.
 #[derive(Debug, Default, Clone)]
 pub struct RuleEffects {
     pub read: bool,
     pub starred: bool,
     pub rewrites: Vec<RuleRewrite>,
+    pub tags: Vec<String>,
+    pub notify: bool,
+    pub webhook_ids: Vec<String>,
+}
+
+/// Post-commit side effects for a newly inserted article, dispatched
+/// asynchronously after the SQLite transaction commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostCommitRuleEffect {
+    pub article_id: i64,
+    pub article_title: String,
+    pub notify: bool,
+    pub webhook_ids: Vec<String>,
+}
+
+impl PostCommitRuleEffect {
+    pub fn from_effects(article_id: i64, article_title: &str, effects: &RuleEffects) -> Option<Self> {
+        if !effects.notify && effects.webhook_ids.is_empty() {
+            return None;
+        }
+        Some(Self {
+            article_id,
+            article_title: article_title.to_string(),
+            notify: effects.notify,
+            webhook_ids: effects.webhook_ids.clone(),
+        })
+    }
 }
 
 /// Insert an article if it is new (by feed_id + guid). Returns `true` only when
@@ -2556,6 +2820,18 @@ pub fn upsert_article(
     dedup: bool,
     rules: &[Rule],
 ) -> AppResult<bool> {
+    upsert_article_inner(conn, feed_id, a, dedup, rules, None).map(|(is_new, _)| is_new)
+}
+
+/// Variant of [`upsert_article`] that also returns any post-commit rule
+/// effects (`notify` / `webhook`) when a new row landed.
+pub fn upsert_article_collecting(
+    conn: &Connection,
+    feed_id: i64,
+    a: &NewArticle,
+    dedup: bool,
+    rules: &[Rule],
+) -> AppResult<(bool, Option<PostCommitRuleEffect>)> {
     upsert_article_inner(conn, feed_id, a, dedup, rules, None)
 }
 
@@ -2570,6 +2846,19 @@ pub fn upsert_article_with_matcher(
     rules: &[Rule],
     matcher: &crate::topics::TopicBatchMatcher,
 ) -> AppResult<bool> {
+    upsert_article_inner(conn, feed_id, a, dedup, rules, Some(matcher)).map(|(is_new, _)| is_new)
+}
+
+/// Batch-friendly variant of [`upsert_article_collecting`] reusing a preloaded
+/// [`crate::topics::TopicBatchMatcher`].
+pub fn upsert_article_with_matcher_collecting(
+    conn: &Connection,
+    feed_id: i64,
+    a: &NewArticle,
+    dedup: bool,
+    rules: &[Rule],
+    matcher: &crate::topics::TopicBatchMatcher,
+) -> AppResult<(bool, Option<PostCommitRuleEffect>)> {
     upsert_article_inner(conn, feed_id, a, dedup, rules, Some(matcher))
 }
 
@@ -2580,18 +2869,20 @@ fn upsert_article_inner(
     dedup: bool,
     rules: &[Rule],
     matcher: Option<&crate::topics::TopicBatchMatcher>,
-) -> AppResult<bool> {
+) -> AppResult<(bool, Option<PostCommitRuleEffect>)> {
     let Some(effects) = article_precheck(conn, feed_id, a, dedup, rules)? else {
-        return Ok(false);
+        return Ok((false, None));
     };
-    // The article row, its FTS index entry, and its enclosures must land
-    // together — a partial insert leaves an unsearchable or enclosure-less
-    // article. Wrap them in a savepoint so a mid-loop failure rolls back only
-    // this article while composing cleanly inside a batch transaction.
+    // The article row, its FTS index entry, its enclosures, and any rule-applied
+    // tags must land together — a partial insert leaves an inconsistent article.
+    // Wrap them in a savepoint so a mid-loop failure rolls back only this
+    // article while composing cleanly inside a batch transaction.
     let new_id = savepoint(conn, "upsert_article", || {
         insert_article_with_effects(conn, feed_id, a, &effects)
     })?;
+    let mut post_effect = None;
     if let Some(article_id) = new_id {
+        post_effect = PostCommitRuleEffect::from_effects(article_id, &a.title, &effects);
         // Zero-LLM topic attribution at ingest: a new article has no AI tags
         // yet, so only the seeded-title fallback can place it in a swimlane.
         // A `read` rule pre-marking the row read must not skip this — the row
@@ -2604,7 +2895,7 @@ fn upsert_article_inner(
         };
     }
     // "New" for the user means a landed row that was not pre-marked read.
-    Ok(new_id.is_some() && !effects.read)
+    Ok((new_id.is_some() && !effects.read, post_effect))
 }
 
 /// Apply literal from→to replacements to an article's user-visible text:
@@ -2700,6 +2991,33 @@ pub fn article_precheck(
             "read" => effects.read = true,
             "star" => effects.starred = true,
             "rewrite" => effects.rewrites.extend(rule.rewrites.iter().cloned()),
+            "tag" => {
+                if let Some(tag) = rule
+                    .action_config
+                    .as_ref()
+                    .and_then(|c| c.tag_name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !effects.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                        effects.tags.push(tag.to_string());
+                    }
+                }
+            }
+            "notify" => effects.notify = true,
+            "webhook" => {
+                if let Some(wid) = rule
+                    .action_config
+                    .as_ref()
+                    .and_then(|c| c.webhook_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !effects.webhook_ids.iter().any(|id| id == wid) {
+                        effects.webhook_ids.push(wid.to_string());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2722,36 +3040,37 @@ pub fn insert_article_row(
     insert_article_row_with_raw_body(tx, feed_id, a, None, start_read, start_starred)
 }
 
-/// Apply [`RuleEffects`] (rewrites + initial read/starred flags) and insert the
-/// article row inside an existing transaction, preserving `raw_body_text`
-/// whenever rewrites mutate `body_text`.
+/// Apply [`RuleEffects`] (rewrites, initial read/starred flags, and local
+/// tags) and insert the article row inside an existing transaction, preserving
+/// `raw_body_text` whenever rewrites mutate `body_text`.
 pub fn insert_article_with_effects(
     tx: &Connection,
     feed_id: i64,
     a: &NewArticle,
     effects: &RuleEffects,
 ) -> AppResult<Option<i64>> {
-    if effects.rewrites.is_empty() {
-        return insert_article_row_with_raw_body(
+    let inserted = if effects.rewrites.is_empty() {
+        insert_article_row_with_raw_body(tx, feed_id, a, None, effects.read, effects.starred)?
+    } else {
+        let mut rewritten = a.clone();
+        apply_rewrites(&mut rewritten, &effects.rewrites);
+        let raw_body = (rewritten.body_text != a.body_text).then_some(a.body_text.as_str());
+        insert_article_row_with_raw_body(
             tx,
             feed_id,
-            a,
-            None,
+            &rewritten,
+            raw_body,
             effects.read,
             effects.starred,
-        );
+        )?
+    };
+    if let Some(article_id) = inserted {
+        for tag_name in &effects.tags {
+            let tag_id = create_tag(tx, tag_name)?;
+            set_article_tag(tx, article_id, tag_id, true)?;
+        }
     }
-    let mut rewritten = a.clone();
-    apply_rewrites(&mut rewritten, &effects.rewrites);
-    let raw_body = (rewritten.body_text != a.body_text).then_some(a.body_text.as_str());
-    insert_article_row_with_raw_body(
-        tx,
-        feed_id,
-        &rewritten,
-        raw_body,
-        effects.read,
-        effects.starred,
-    )
+    Ok(inserted)
 }
 
 fn insert_article_row_with_raw_body(
@@ -4582,6 +4901,8 @@ fn row_to_rule(r: &rusqlite::Row) -> rusqlite::Result<Rule> {
         }),
     };
     let rewrites = parse_rewrites(r.get(9)?);
+    let expires_at: Option<String> = r.get(10)?;
+    let action_config = parse_action_config(r.get(11)?);
     Ok(Rule {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -4591,6 +4912,8 @@ fn row_to_rule(r: &rusqlite::Row) -> rusqlite::Result<Rule> {
         action: r.get(6)?,
         rewrites,
         position: r.get(7)?,
+        expires_at,
+        action_config,
     })
 }
 
@@ -4601,8 +4924,13 @@ fn parse_rewrites(json: Option<String>) -> Vec<RuleRewrite> {
         .unwrap_or_default()
 }
 
+/// Parse stored action configuration JSON; malformed values degrade to `None`.
+fn parse_action_config(json: Option<String>) -> Option<RuleActionConfig> {
+    json.and_then(|s| serde_json::from_str(&s).ok())
+}
+
 const RULE_COLS: &str =
-    "id, name, enabled, feed_id, field, query, action, position, conditions, rewrite_rules";
+    "id, name, enabled, feed_id, field, query, action, position, conditions, rewrite_rules, expires_at, action_config";
 
 /// Flatten a When-document into the legacy `field`/`query` summary columns:
 /// the first condition's field (or `any` when fields are mixed) and every
@@ -4638,10 +4966,14 @@ pub fn list_rules(conn: &Connection) -> AppResult<Vec<Rule>> {
     Ok(rows)
 }
 
-/// Only the enabled rules — the set evaluated against incoming articles.
+/// Only the enabled, unexpired rules — the set evaluated against incoming
+/// articles and open-time reader checks.
 pub fn active_rules(conn: &Connection) -> AppResult<Vec<Rule>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {RULE_COLS} FROM rules WHERE enabled = 1 ORDER BY position, id"
+        "SELECT {RULE_COLS} FROM rules
+         WHERE enabled = 1
+           AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))
+         ORDER BY position, id"
     ))?;
     let rows = stmt
         .query_map([], row_to_rule)?
@@ -4657,6 +4989,20 @@ pub fn create_rule(
     action: &str,
     rewrites: &[RuleRewrite],
 ) -> AppResult<i64> {
+    create_rule_with_options(conn, name, feed_id, conditions, action, rewrites, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_rule_with_options(
+    conn: &Connection,
+    name: &str,
+    feed_id: Option<i64>,
+    conditions: &[Vec<RuleCondition>],
+    action: &str,
+    rewrites: &[RuleRewrite],
+    expires_at: Option<&str>,
+    action_config: Option<&RuleActionConfig>,
+) -> AppResult<i64> {
     // Position the new rule at the end. `MAX(position)+1` — not `COUNT(*)` —
     // is required: deleting a rule from the middle leaves a gap, so a fresh
     // `COUNT(*)` would collide with an existing rule's position and the new
@@ -4670,9 +5016,10 @@ pub fn create_rule(
         |r| r.get(0),
     )?;
     let (field, query) = keyword_summary(conditions);
+    let action_config_json = action_config.and_then(|c| serde_json::to_string(c).ok());
     conn.execute(
-        "INSERT INTO rules(name, feed_id, field, query, action, position, conditions, rewrite_rules)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO rules(name, feed_id, field, query, action, position, conditions, rewrite_rules, expires_at, action_config)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             name,
             feed_id,
@@ -4682,6 +5029,8 @@ pub fn create_rule(
             next,
             serde_json::to_string(conditions).unwrap_or_default(),
             serde_json::to_string(rewrites).unwrap_or_default(),
+            expires_at,
+            action_config_json,
         ],
     )?;
     Ok(conn.last_insert_rowid())
@@ -4698,11 +5047,31 @@ pub fn update_rule(
     action: &str,
     rewrites: &[RuleRewrite],
 ) -> AppResult<()> {
+    update_rule_with_options(
+        conn, id, name, enabled, feed_id, conditions, action, rewrites, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn update_rule_with_options(
+    conn: &Connection,
+    id: i64,
+    name: &str,
+    enabled: bool,
+    feed_id: Option<i64>,
+    conditions: &[Vec<RuleCondition>],
+    action: &str,
+    rewrites: &[RuleRewrite],
+    expires_at: Option<&str>,
+    action_config: Option<&RuleActionConfig>,
+) -> AppResult<()> {
     let (field, query) = keyword_summary(conditions);
+    let action_config_json = action_config.and_then(|c| serde_json::to_string(c).ok());
     conn.execute(
         "UPDATE rules SET name = ?2, enabled = ?3, feed_id = ?4,
                           field = ?5, query = ?6, action = ?7,
-                          conditions = ?8, rewrite_rules = ?9
+                          conditions = ?8, rewrite_rules = ?9,
+                          expires_at = ?10, action_config = ?11
          WHERE id = ?1",
         params![
             id,
@@ -4714,6 +5083,8 @@ pub fn update_rule(
             action,
             serde_json::to_string(conditions).unwrap_or_default(),
             serde_json::to_string(rewrites).unwrap_or_default(),
+            expires_at,
+            action_config_json,
         ],
     )?;
     Ok(())
@@ -4934,6 +5305,17 @@ pub fn apply_rule_to_existing(
     action: &str,
     rewrites: &[RuleRewrite],
 ) -> AppResult<usize> {
+    apply_rule_to_existing_with_config(conn, feed_id, conditions, action, rewrites, None)
+}
+
+pub fn apply_rule_to_existing_with_config(
+    conn: &Connection,
+    feed_id: Option<i64>,
+    conditions: &[Vec<RuleCondition>],
+    action: &str,
+    rewrites: &[RuleRewrite],
+    action_config: Option<&RuleActionConfig>,
+) -> AppResult<usize> {
     let Some((where_sql, binds)) = rule_match_where(conditions, feed_id) else {
         return Ok(0);
     };
@@ -4950,6 +5332,28 @@ pub fn apply_rule_to_existing(
             };
             let sql = format!("UPDATE articles SET {flag} = 1 WHERE ({where_sql}) AND {flag} = 0");
             Ok(conn.execute(&sql, params_from_iter(binds))?)
+        }
+        "tag" => {
+            let Some(tag_name) = action_config
+                .and_then(|c| c.tag_name.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Ok(0);
+            };
+            let tx = conn.unchecked_transaction()?;
+            let tag_id = create_tag(&tx, tag_name)?;
+            let sql = format!(
+                "INSERT INTO article_tags(article_id, tag_id)
+                 SELECT id, ? FROM articles WHERE {where_sql}
+                 ON CONFLICT DO NOTHING"
+            );
+            let mut all_binds = Vec::with_capacity(binds.len() + 1);
+            all_binds.push(Value::Integer(tag_id));
+            all_binds.extend(binds);
+            let n = tx.execute(&sql, params_from_iter(all_binds))?;
+            tx.commit()?;
+            Ok(n)
         }
         "rewrite" => {
             // Snapshot the matching ids first: the UPDATE statements below
@@ -5122,16 +5526,17 @@ pub fn apply_rule_to_existing(
     }
 }
 
-/// (total unread, starred, read-later, ai-merged) counts for the sidebar smart folders.
-pub fn smart_counts(conn: &Connection) -> AppResult<(i64, i64, i64, i64)> {
+/// (total unread, starred, read-later, ai-merged, highlights) counts for the sidebar smart folders.
+pub fn smart_counts(conn: &Connection) -> AppResult<(i64, i64, i64, i64, i64)> {
     Ok(conn.query_row(
         "SELECT
             (SELECT COUNT(*) FROM articles WHERE is_read = 0),
             (SELECT COUNT(*) FROM articles WHERE is_starred = 1),
             (SELECT COUNT(*) FROM articles WHERE read_later = 1),
-            (SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged')",
+            (SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged'),
+            (SELECT COUNT(*) FROM highlights)",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?)
 }
 
@@ -5198,13 +5603,30 @@ pub fn list_highlights(conn: &Connection, article_id: i64) -> AppResult<Vec<High
     Ok(rows)
 }
 
-/// Every highlight across all articles — used by the Highlights browser.
-pub fn list_all_highlights(conn: &Connection) -> AppResult<Vec<Highlight>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {HIGHLIGHT_COLS} FROM highlights ORDER BY created_at DESC, id DESC"
-    ))?;
+/// Every highlight across all articles joined with article & feed metadata —
+/// used by the Highlights browser so it loads in one query.
+pub fn list_all_highlights(conn: &Connection) -> AppResult<Vec<HighlightWithArticle>> {
+    let mut stmt = conn.prepare(
+        "SELECT h.id, h.article_id, h.quote, h.prefix, h.suffix, h.text_offset,
+                h.color, h.note, h.created_at,
+                COALESCE(a.title, ''), a.url, COALESCE(a.feed_id, 0),
+                COALESCE(f.title, ''), a.published_at
+         FROM highlights h
+         LEFT JOIN articles a ON a.id = h.article_id
+         LEFT JOIN feeds f ON f.id = a.feed_id
+         ORDER BY h.created_at DESC, h.id DESC",
+    )?;
     let rows = stmt
-        .query_map([], row_to_highlight)?
+        .query_map([], |r| {
+            Ok(HighlightWithArticle {
+                highlight: row_to_highlight(r)?,
+                article_title: r.get(9)?,
+                article_url: r.get(10)?,
+                feed_id: r.get(11)?,
+                feed_title: r.get(12)?,
+                published_at: r.get(13)?,
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -8929,9 +9351,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v33 (`idx_articles_feed_fetched_starred`);
+        // `to_latest` now includes v36 (`html_selector_recipes`);
         // v29's own tables are asserted below.
-        assert_eq!(version, 34);
+        assert_eq!(version, 36);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -8961,7 +9383,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34);
+        assert_eq!(version, 36);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -9051,7 +9473,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34);
+        assert_eq!(version, 36);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -9126,7 +9548,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34);
+        assert_eq!(version, 36);
 
         let old_index: i64 = conn
             .query_row(
@@ -9170,12 +9592,12 @@ mod tests {
         assert_eq!(smart_counts(&conn).unwrap(), v31_smart);
         // Sanity-check the actual counts (folder 1 includes 1 standard unread +
         // 1 hidden ai_dedup unread = 2; empty folder = 0; smart counts =
-        // (3 unread, 2 starred, 2 read_later, 2 ai_merged)).
+        // (3 unread, 2 starred, 2 read_later, 2 ai_merged, 0 highlights)).
         let folders = list_folders(&conn).unwrap();
         assert_eq!(folders.len(), 2);
         assert_eq!(folders[0].unread_count, 2);
         assert_eq!(folders[1].unread_count, 0);
-        assert_eq!(v31_smart, (3, 2, 2, 2));
+        assert_eq!(v31_smart, (3, 2, 2, 2, 0));
     }
 
     #[test]
@@ -9289,7 +9711,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34);
+        assert_eq!(version, 36);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -9310,7 +9732,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 34);
+        assert_eq!(version, 36);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -9339,6 +9761,23 @@ mod tests {
                 .unwrap();
             assert_eq!(exists, 1, "v34 creates {trigger}");
         }
+    }
+
+    #[test]
+    fn migration_v35_applies_cleanly_from_v34() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 34).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 36);
+        assert!(
+            conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
+                .is_ok(),
+            "v35 adds expires_at and action_config columns to rules"
+        );
     }
 
     /// Insert one article and its AI tags; returns the article id.
@@ -9615,8 +10054,27 @@ mod tests {
     }
 
     #[test]
+    fn migration_v36_applies_cleanly_from_v35() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 35).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 36);
+        assert!(
+            conn.prepare(
+                "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
+            )
+            .is_ok(),
+            "v36 creates html_selector_recipes table"
+        );
+    }
+
+    #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35] {
+        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -9627,7 +10085,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(34)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(36)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -9639,27 +10097,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 35 {
+            if version == 37 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 35).unwrap();
+                conn.pragma_update(None, "user_version", 37).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 35 {
+            if version == 37 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    35
+                    37
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    34
+                    36
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -10348,6 +10806,8 @@ mod tests {
                 to: "Jack R.".into(),
             }],
             position: 0,
+            expires_at: None,
+            action_config: None,
         };
         let full = NewArticle {
             guid: "950".into(),
@@ -10412,6 +10872,8 @@ mod tests {
                 },
             ],
             position: 0,
+            expires_at: None,
+            action_config: None,
         };
         let full = NewArticle {
             guid: "951".into(),
@@ -10479,6 +10941,8 @@ mod tests {
                 },
             ],
             position: 0,
+            expires_at: None,
+            action_config: None,
         };
         let full_with_rule = NewArticle {
             guid: "952".into(),
@@ -10597,6 +11061,8 @@ mod tests {
             action: "rewrite".into(),
             rewrites,
             position: 0,
+            expires_at: None,
+            action_config: None,
         };
         let stub = NewArticle {
             title: "jack".into(),
@@ -11256,7 +11722,15 @@ mod tests {
         let (conn, aid) = test_db();
         insert_highlight(&conn, &hl(aid, "one", "", "", 0, "yellow", "")).unwrap();
         insert_highlight(&conn, &hl(aid, "two", "", "", 5, "green", "noted")).unwrap();
-        assert_eq!(list_all_highlights(&conn).unwrap().len(), 2);
+        let all = list_all_highlights(&conn).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].highlight.quote, "two");
+        assert_eq!(all[0].highlight.note, "noted");
+        assert!(!all[0].article_title.is_empty());
+        assert!(all[0].feed_id > 0);
+        assert!(!all[0].feed_title.is_empty());
+        let (_, _, _, _, hl_count) = smart_counts(&conn).unwrap();
+        assert_eq!(hl_count, 2);
     }
 
     // ── FTS query building ───────────────────────────────────────────
@@ -11486,12 +11960,286 @@ mod tests {
         // The open-time actions are valid Then-parts with no extras — only
         // `rewrite` demands rewrites — and unknown names are still rejected.
         for action in RULE_OPEN_ACTIONS {
-            validate_rule_parts(&one("title", "contains", "x"), action, &[]).unwrap();
+            validate_rule_parts(&one("title", "contains", "x"), action, &[], None, None).unwrap();
         }
         assert_eq!(
-            validate_rule_parts(&one("title", "contains", "x"), "nope", &[]).unwrap_err(),
+            validate_rule_parts(&one("title", "contains", "x"), "nope", &[], None, None)
+                .unwrap_err(),
             "badRuleAction",
         );
+    }
+
+    #[test]
+    fn validate_rule_parts_validates_tag_webhook_notify_and_expiration() {
+        let cond = one("title", "contains", "rust");
+        // notify needs no action_config
+        validate_rule_parts(&cond, "notify", &[], None, None).unwrap();
+        // tag requires non-empty tag_name
+        assert_eq!(
+            validate_rule_parts(&cond, "tag", &[], None, None).unwrap_err(),
+            "needRuleTag"
+        );
+        assert_eq!(
+            validate_rule_parts(
+                &cond,
+                "tag",
+                &[],
+                Some(&RuleActionConfig {
+                    tag_name: Some("   ".into()),
+                    webhook_id: None,
+                }),
+                None,
+            )
+            .unwrap_err(),
+            "needRuleTag"
+        );
+        validate_rule_parts(
+            &cond,
+            "tag",
+            &[],
+            Some(&RuleActionConfig {
+                tag_name: Some("Rust".into()),
+                webhook_id: None,
+            }),
+            None,
+        )
+        .unwrap();
+        // webhook requires non-empty webhook_id
+        assert_eq!(
+            validate_rule_parts(&cond, "webhook", &[], None, None).unwrap_err(),
+            "needRuleWebhook"
+        );
+        validate_rule_parts(
+            &cond,
+            "webhook",
+            &[],
+            Some(&RuleActionConfig {
+                tag_name: None,
+                webhook_id: Some("wh-1".into()),
+            }),
+            Some("2030-01-01T00:00:00Z"),
+        )
+        .unwrap();
+        // invalid expires_at rejected
+        assert_eq!(
+            validate_rule_parts(&cond, "skip", &[], None, Some("not-a-date")).unwrap_err(),
+            "badRuleExpiration"
+        );
+    }
+
+    #[test]
+    fn active_rules_excludes_expired_and_retains_permanent_and_unexpired() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/feed.xml",
+            None,
+            "Example",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        let permanent_id = create_rule_with_options(
+            &conn,
+            "permanent",
+            None,
+            &one("title", "contains", "perm"),
+            "skip",
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        let future_ts = (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339();
+        let active_timed_id = create_rule_with_options(
+            &conn,
+            "future",
+            None,
+            &one("title", "contains", "future"),
+            "skip",
+            &[],
+            Some(&future_ts),
+            None,
+        )
+        .unwrap();
+        let past_ts = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let expired_skip_id = create_rule_with_options(
+            &conn,
+            "expired-skip",
+            None,
+            &one("title", "contains", "expired"),
+            "skip",
+            &[],
+            Some(&past_ts),
+            None,
+        )
+        .unwrap();
+        let expired_open_id = create_rule_with_options(
+            &conn,
+            "expired-open",
+            None,
+            &one("title", "contains", "expired"),
+            "translate",
+            &[],
+            Some(&past_ts),
+            None,
+        )
+        .unwrap();
+
+        let all_ids: Vec<i64> = list_rules(&conn).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(
+            all_ids,
+            vec![permanent_id, active_timed_id, expired_skip_id, expired_open_id]
+        );
+
+        let active_ids: Vec<i64> = active_rules(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(active_ids, vec![permanent_id, active_timed_id]);
+
+        // Expired skip rule must not drop incoming articles, and expired open-time rule must not apply.
+        let rules = active_rules(&conn).unwrap();
+        let article = NewArticle {
+            guid: "g-exp".into(),
+            url: Some("https://example.com/exp".into()),
+            title: "An expired topic story".into(),
+            author: None,
+            summary: None,
+            content_html: None,
+            body_text: "body".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        assert!(upsert_article(&conn, feed_id, &article, false, &rules).unwrap());
+        let open_actions = rule_actions_for_article(&conn, 1).unwrap();
+        assert!(open_actions.is_empty());
+    }
+
+    #[test]
+    fn rule_effects_attach_tags_collect_notify_webhook_and_skip_wins() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/feed.xml",
+            None,
+            "Example",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        create_rule_with_options(
+            &conn,
+            "tag-rust",
+            None,
+            &one("title", "contains", "rust"),
+            "tag",
+            &[],
+            None,
+            Some(&RuleActionConfig {
+                tag_name: Some("Rust".into()),
+                webhook_id: None,
+            }),
+        )
+        .unwrap();
+        create_rule_with_options(
+            &conn,
+            "notify-rust",
+            None,
+            &one("title", "contains", "rust"),
+            "notify",
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        create_rule_with_options(
+            &conn,
+            "webhook-rust",
+            None,
+            &one("title", "contains", "rust"),
+            "webhook",
+            &[],
+            None,
+            Some(&RuleActionConfig {
+                tag_name: None,
+                webhook_id: Some("wh-123".into()),
+            }),
+        )
+        .unwrap();
+        create_rule_with_options(
+            &conn,
+            "skip-sponsored",
+            None,
+            &one("title", "contains", "sponsored"),
+            "skip",
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+
+        let rules = active_rules(&conn).unwrap();
+
+        // Matching non-skipped article gets tagged atomically and emits notify + webhook effects.
+        let rust_article = NewArticle {
+            guid: "g-rust".into(),
+            url: Some("https://example.com/rust".into()),
+            title: "Rust 2.0 Released".into(),
+            author: None,
+            summary: None,
+            content_html: None,
+            body_text: "body".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        let (is_new, post) =
+            upsert_article_collecting(&conn, feed_id, &rust_article, false, &rules).unwrap();
+        assert!(is_new);
+        let post = post.expect("expected post-commit effects");
+        assert!(post.notify);
+        assert_eq!(post.webhook_ids, vec!["wh-123".to_string()]);
+        let attached_tags: Vec<String> = tags_for_article(&conn, post.article_id)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(attached_tags, vec!["Rust".to_string()]);
+
+        // Re-ingesting the same GUID does not emit duplicate post-commit effects.
+        let (is_new_dup, post_dup) =
+            upsert_article_collecting(&conn, feed_id, &rust_article, false, &rules).unwrap();
+        assert!(!is_new_dup);
+        assert!(post_dup.is_none());
+
+        // If a `skip` rule ALSO matches, the article is dropped before tag/notify/webhook fire.
+        let skipped_article = NewArticle {
+            guid: "g-skip".into(),
+            url: Some("https://example.com/skip".into()),
+            title: "Sponsored Rust Post".into(),
+            author: None,
+            summary: None,
+            content_html: None,
+            body_text: "body".into(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
+        };
+        let (is_new_skip, post_skip) =
+            upsert_article_collecting(&conn, feed_id, &skipped_article, false, &rules).unwrap();
+        assert!(!is_new_skip);
+        assert!(post_skip.is_none());
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     /// A title-keyword rule with a fixed action — thin enough that the test

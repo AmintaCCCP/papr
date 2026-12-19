@@ -859,7 +859,7 @@ fn ok_line(text: String) -> Result<String, AxiError> {
 /// agent can act immediately (content first: live state, not a manual).
 fn cmd_home(path: &Path) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
-    let (unread, starred, later, _ai_dedup) = db::smart_counts(&conn).map_err(db_err)?;
+    let (unread, starred, later, _ai_dedup, _highlights) = db::smart_counts(&conn).map_err(db_err)?;
     let feeds = db::list_feeds(&conn).map_err(db_err)?;
 
     // Most recent unread first. Low-score rows are folded into the review
@@ -1925,13 +1925,25 @@ async fn cmd_extract(path: &Path, id: i64) -> Result<String, AxiError> {
         )));
     };
     let client = http_client()?;
-    let (bytes, _e, final_url) = fetch::get(&client, &url)
+    let (cleaned, image) = if detail.source_type == "youtube" {
+        let preferred_lang = db::get_setting(&conn, "language").ok().flatten();
+        papr_core::youtube::fetch_and_extract_transcript(
+            &client,
+            &url,
+            preferred_lang.as_deref(),
+        )
         .await
-        .map_err(|e| clean_err(&format!("could not fetch {url}"), e))?;
-    let html = String::from_utf8_lossy(&bytes);
-    let cleaned = papr_core::extraction::extract_article(&html, &final_url)
-        .map_err(|e| AxiError::runtime(format!("extraction failed: {e}")))?;
-    let image = papr_core::extraction::lead_image(&html, &final_url);
+        .map_err(|e| AxiError::runtime(format!("extraction failed: {e}")))?
+    } else {
+        let (bytes, _e, final_url) = fetch::get(&client, &url)
+            .await
+            .map_err(|e| clean_err(&format!("could not fetch {url}"), e))?;
+        let html = String::from_utf8_lossy(&bytes);
+        let cleaned = papr_core::extraction::extract_article(&html, &final_url)
+            .map_err(|e| AxiError::runtime(format!("extraction failed: {e}")))?;
+        let image = papr_core::extraction::lead_image(&html, &final_url);
+        (cleaned, image)
+    };
     db::set_extracted_html(&conn, id, &cleaned, image.as_deref()).map_err(db_err)?;
     let chars = papr_core::sanitize::html_to_text(&cleaned).chars().count();
     let mut d = Doc::new();
@@ -2139,7 +2151,7 @@ fn cmd_rule(path: &Path, cmd: RuleCmd) -> Result<String, AxiError> {
                 })
                 .collect();
             let pairs = parse_rewrites(&rewrites).map_err(AxiError::runtime)?;
-            papr_core::models::validate_rule_parts(&conditions, &action, &pairs)
+            papr_core::models::validate_rule_parts(&conditions, &action, &pairs, None, None)
                 .map_err(AxiError::runtime)?;
             let id = db::create_rule(&conn, &name, feed, &conditions, &action, &pairs)
                 .map_err(db_err)?;
@@ -2169,7 +2181,7 @@ fn set_rule_enabled(conn: &Connection, id: i64, on: bool) -> Result<String, AxiE
             if on { "enabled" } else { "disabled" }
         ));
     }
-    db::update_rule(
+    db::update_rule_with_options(
         conn,
         id,
         &r.name,
@@ -2178,6 +2190,8 @@ fn set_rule_enabled(conn: &Connection, id: i64, on: bool) -> Result<String, AxiE
         &r.conditions,
         &r.action,
         &r.rewrites,
+        r.expires_at.as_deref(),
+        r.action_config.as_ref(),
     )
     .map_err(db_err)?;
     ok_line(format!(
@@ -2190,9 +2204,13 @@ fn set_rule_enabled(conn: &Connection, id: i64, on: bool) -> Result<String, AxiE
 
 fn cmd_highlights(path: &Path, article: Option<i64>) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
-    let items = match article {
+    let items: Vec<papr_core::models::Highlight> = match article {
         Some(id) => db::list_highlights(&conn, id).map_err(db_err)?,
-        None => db::list_all_highlights(&conn).map_err(db_err)?,
+        None => db::list_all_highlights(&conn)
+            .map_err(db_err)?
+            .into_iter()
+            .map(|h| h.highlight)
+            .collect(),
     };
     let rows: Vec<Value> = items
         .iter()
@@ -2840,7 +2858,7 @@ fn round6(v: f64) -> f64 {
 fn cmd_stats(path: &Path) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
     let (bytes, articles, feeds) = db::storage_stats(&conn).map_err(db_err)?;
-    let (unread, starred, later, _ai_dedup) = db::smart_counts(&conn).map_err(db_err)?;
+    let (unread, starred, later, _ai_dedup, _highlights) = db::smart_counts(&conn).map_err(db_err)?;
     Ok(Doc::new()
         .set(
             "stats",
