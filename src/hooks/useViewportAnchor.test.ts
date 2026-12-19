@@ -138,20 +138,32 @@ describe("useViewportAnchor (in-flight previous-page anchor tracking)", () => {
     // Trigger time: the fetch fires with the viewport at A(101) — scored, so
     // under the importance ordering the old code expected it not to move.
     el.scrollTop = 0;
-    expect(h.captureAnchor()).toEqual({ id: 101, index: 0 });
+    expect(h.captureAnchor()).toEqual({
+      id: 101,
+      index: 0,
+      offsetInViewport: 0,
+    });
 
     // Request in flight; the user keeps scrolling and the viewport's top edge
     // ends on C(103) — unscored. The response has not landed yet, but the
     // tracker must already hold C, not the stale trigger-time anchor.
     rerender({ ...initial, tracking: true });
     scrollTo(el, 200);
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
 
     // Response lands (tracking off). A straggler scroll must not rewrite the
     // capture: the listener is gone, so the compensation still sees C.
     rerender({ ...initial, tracking: false });
     scrollTo(el, 0);
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
 
     // The landed page prepends X, Y which sort ahead of C: C shifts two rows
     // down, so compensating by C's shift keeps it under the viewport edge.
@@ -165,19 +177,44 @@ describe("useViewportAnchor (in-flight previous-page anchor tracking)", () => {
     const h = exposed.current!;
     const el = h.scrollRef.current!;
     el.scrollTop = 0;
-    expect(h.captureAnchor()).toEqual({ id: 101, index: 0 });
+    expect(h.captureAnchor()).toEqual({
+      id: 101,
+      index: 0,
+      offsetInViewport: 0,
+    });
 
     // The resolvable window goes empty mid-flight (e.g. the virtualizer
     // momentarily has no measurements under a fast scroll): the scroll fires
     // but nothing valid is resolved, and the previous capture must survive.
     rerender({ ids: [], tracking: true });
     scrollTo(el, 150);
-    expect(h.anchorRef.current).toEqual({ id: 101, index: 0 });
+    expect(h.anchorRef.current).toEqual({
+      id: 101,
+      index: 0,
+      offsetInViewport: 0,
+    });
 
     // Scrolling back into a resolvable window overwrites again.
     rerender({ ...initial, tracking: true });
     scrollTo(el, 100);
-    expect(h.anchorRef.current).toEqual({ id: 102, index: 1 });
+    expect(h.anchorRef.current).toEqual({
+      id: 102,
+      index: 1,
+      offsetInViewport: 0,
+    });
+  });
+
+  it("captures negative offsetInViewport when scrolled partway into a row", () => {
+    mount({ ...initial, tracking: true });
+    const h = exposed.current!;
+    const el = h.scrollRef.current!;
+    // Row 102 starts at 100px; scrolling to 135px puts its top 35px above the viewport.
+    scrollTo(el, 135);
+    expect(h.anchorRef.current).toEqual({
+      id: 102,
+      index: 1,
+      offsetInViewport: -35,
+    });
   });
 
   it("removes the scroll listener when the fetch settles (symmetric cleanup, unmount-safe)", () => {
@@ -185,11 +222,19 @@ describe("useViewportAnchor (in-flight previous-page anchor tracking)", () => {
     const h = exposed.current!;
     const el = h.scrollRef.current!;
     scrollTo(el, 200);
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
     cleanup();
     // A leak here would re-capture against scrollTop 300 and rewrite the ref.
     expect(() => scrollTo(el, 300)).not.toThrow();
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
   });
 
   it("behaves the same under StrictMode's double effect run", () => {
@@ -197,13 +242,25 @@ describe("useViewportAnchor (in-flight previous-page anchor tracking)", () => {
     const h = exposed.current!;
     const el = h.scrollRef.current!;
     el.scrollTop = 0;
-    expect(h.captureAnchor()).toEqual({ id: 101, index: 0 });
+    expect(h.captureAnchor()).toEqual({
+      id: 101,
+      index: 0,
+      offsetInViewport: 0,
+    });
     rerender({ ...initial, tracking: true });
     scrollTo(el, 200);
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
     rerender({ ...initial, tracking: false });
     scrollTo(el, 0);
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
   });
 
   // The CodeRabbit timing gap: the trigger captures the anchor and fires the
@@ -222,19 +279,31 @@ describe("useViewportAnchor (in-flight previous-page anchor tracking)", () => {
     // then the synchronous tracking start, then the request — all in one
     // block, before React has re-rendered or any effect has run.
     el.scrollTop = 0;
-    expect(h.captureAnchor()).toEqual({ id: 101, index: 0 });
+    expect(h.captureAnchor()).toEqual({
+      id: 101,
+      index: 0,
+      offsetInViewport: 0,
+    });
     h.beginTracking();
     h.beginTracking(); // idempotent — must not stack a second listener
     // The scroll lands in the gap (React has not re-rendered yet): the
     // synchronous install must already re-capture to where the user went.
     scrollTo(el, 200);
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
 
     // Now the in-flight render commits (the effect re-asserts the install),
     // and the user never scrolls again. The anchor must still be 103 — not
     // the stale trigger-time 101.
     rerender({ ...initial, tracking: true });
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
 
     // Settle. The listener is gone, and a straggler scroll must not rewrite
     // the capture — which also proves the double beginTracking call never
@@ -242,7 +311,11 @@ describe("useViewportAnchor (in-flight previous-page anchor tracking)", () => {
     // detach and re-capture here).
     rerender({ ...initial, tracking: false });
     scrollTo(el, 50);
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
 
     // The compensation for the landed page follows 103's shift: two new rows
     // (201, 202) sort ahead of it under the importance ordering, so the view
@@ -260,14 +333,30 @@ describe("useViewportAnchor (in-flight previous-page anchor tracking)", () => {
     const h = exposed.current!;
     const el = h.scrollRef.current!;
     el.scrollTop = 0;
-    expect(h.captureAnchor()).toEqual({ id: 101, index: 0 });
+    expect(h.captureAnchor()).toEqual({
+      id: 101,
+      index: 0,
+      offsetInViewport: 0,
+    });
     h.beginTracking();
     scrollTo(el, 200);
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
     rerender({ ...initial, tracking: true });
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
     rerender({ ...initial, tracking: false });
     scrollTo(el, 0);
-    expect(h.anchorRef.current).toEqual({ id: 103, index: 2 });
+    expect(h.anchorRef.current).toEqual({
+      id: 103,
+      index: 2,
+      offsetInViewport: 0,
+    });
   });
 });

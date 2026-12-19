@@ -1589,6 +1589,7 @@ function TriageSettingsSection({ onToast }: { onToast: (m: string) => void }) {
             <button
               type="button"
               aria-label={t("triage.removeSignal")}
+              title={t("triage.removeSignal")}
               onClick={() => {
                 void api
                   .triageDeleteInterestSignal(s.tagNorm)

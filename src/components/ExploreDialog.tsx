@@ -142,6 +142,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
             className="explore-close"
             onClick={onClose}
             aria-label={t("common.close")}
+            title={t("common.close")}
           >
             <Icon name="x" size={16} />
           </button>

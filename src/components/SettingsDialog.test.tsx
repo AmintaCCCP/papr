@@ -92,7 +92,7 @@ function renderSettings(initialSection: string) {
 describe("SettingsDialog guarded mutations and persisted settings rollback", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
     h.getSetting.mockReset().mockResolvedValue(null);
     h.setSetting.mockReset().mockResolvedValue(undefined);
     h.applyNetworkSettings.mockReset().mockResolvedValue(undefined);
@@ -113,7 +113,7 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
 
   afterEach(() => {
     cleanup();
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
   });
 
   it("rolls back SettingFlag toggle and raises an error toast when setSetting fails", async () => {
@@ -153,7 +153,7 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     });
 
     // 2. net_concurrency slider
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
     h.setSetting.mockRejectedValueOnce(new Error("concurrency write failed"));
     const sliders = container.querySelectorAll('input.s-slider[type="range"]');
     const concurrencySlider = sliders[0] as HTMLInputElement;
@@ -170,7 +170,7 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     });
 
     // 3. net_timeout_sec slider
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
     h.setSetting.mockRejectedValueOnce(new Error("timeout write failed"));
     const timeoutSlider = sliders[1] as HTMLInputElement;
     expect(timeoutSlider.value).toBe("30");

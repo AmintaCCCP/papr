@@ -118,7 +118,7 @@ function renderList() {
 describe("ArticleList StateView, PaginationFooter, and guarded markAll", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
     useUi.setState({
       query: { kind: "all" },
       queryLabel: "All",
@@ -137,7 +137,7 @@ describe("ArticleList StateView, PaginationFooter, and guarded markAll", () => {
 
   afterEach(async () => {
     cleanup();
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
     await flushVirtualizerTimers();
   });
 

@@ -270,6 +270,13 @@ function makeLinkClickHandler(
   };
 }
 
+// 1x1 transparent SVG used when a body image fails both direct load and
+// backend proxy recovery. Replacing the broken `src` suppresses the browser's
+// native broken-image glyph while keeping the element's reserved aspect-ratio
+// frame intact (so reading prose never shifts) and preserving `data-papr-src`.
+const BROKEN_IMG_PLACEHOLDER_SRC =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'/%3E";
+
 function Reader({ onToast }: Props) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
@@ -340,12 +347,18 @@ function Reader({ onToast }: Props) {
     srcs: string[];
     index: number;
   } | null>(null);
-  const [heroBroken, setHeroBroken] = useState(false);
+  const [heroStatus, setHeroStatus] = useState<"loading" | "loaded" | "error">(
+    "loading",
+  );
   // data: URL of a hero image recovered through the backend after the webview
   // failed to load it directly (see the body-image retry effect below). A data:
   // URL (not blob:) so the bytes stay inline and survive the webview dropping
   // blob backing data under memory pressure — the same fix as body images.
   const [heroDataUrl, setHeroDataUrl] = useState<string | null>(null);
+  const [webviewState, setWebviewState] = useState<
+    "loading" | "ready" | "error"
+  >("loading");
+  const [webviewRetryTick, setWebviewRetryTick] = useState(0);
   const [proxiedBody, setProxiedBody] = useState<{
     source: string;
     html: string;
@@ -813,8 +826,9 @@ function Reader({ onToast }: Props) {
     setReaderView("reader");
     setScrolled(false);
     setTagPick(null);
-    setHeroBroken(false);
+    setHeroStatus("loading");
     setHeroDataUrl(null);
+    setWebviewState("loading");
     scrollMarkedRef.current = null;
     // The summary card is per-article: close it so the next article starts
     // fresh (the auto-summarize preference re-opens it below when enabled).
@@ -903,6 +917,7 @@ function Reader({ onToast }: Props) {
   // Webview lifecycle: create on entering web mode (or when the article's URL
   // changes), destroy on leaving. Bounds track the host across resizes even
   // while hidden, so re-showing never lands the page at a stale rect.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: webviewRetryTick intentionally retriggers api.openPageView on Retry
   useEffect(() => {
     const host = pageHostRef.current;
     if (readerView !== "web" || !articleUrl || !host) return;
@@ -913,6 +928,7 @@ function Reader({ onToast }: Props) {
     };
     let open = false;
     let cancelled = false;
+    setWebviewState("loading");
     api.openPageView(articleUrl, bounds()).then(
       () => {
         open = true;
@@ -923,12 +939,16 @@ function Reader({ onToast }: Props) {
           api.closePageView().catch(() => {});
           return;
         }
+        setWebviewState("ready");
         // Created visible by default; if an overlay is already up (e.g. a
         // modal was open when web mode was toggled on), hide it at once.
         if (overlayOpenRef.current)
           api.setPageViewVisible(false).catch(() => {});
       },
-      () => {},
+      () => {
+        if (cancelled) return;
+        setWebviewState("error");
+      },
     );
 
     const sync = () => {
@@ -944,7 +964,7 @@ function Reader({ onToast }: Props) {
       window.removeEventListener("resize", sync);
       api.closePageView().catch(() => {});
     };
-  }, [readerView, articleUrl]);
+  }, [readerView, articleUrl, webviewRetryTick]);
 
   // Visibility: toggle the webview as overlays come and go, without reloading.
   // No-op (backend-side) when no webview is open.
@@ -953,34 +973,44 @@ function Reader({ onToast }: Props) {
     api.setPageViewVisible(!overlayOpen).catch(() => {});
   }, [overlayOpen, readerView, articleUrl]);
 
-  // Recover article-body images the webview fails to load, then hide the
-  // stragglers. The webview sends no Referer (see sanitize.rs) — right for
+  // Event-driven load/error handling and backend proxy recovery for article-
+  // body images. The webview sends no Referer (see sanitize.rs) — right for
   // blacklist-style hotlink protection (*.sinaimg.cn) but fatal on hosts that
-  // *require* one (cdnfile.sspai.com 403s a bare request), and the webview
-  // can't vary the value per host. So a failed image gets one retry through
-  // the backend, which walks Referer fallbacks (fetch_image) and returns the
-  // bytes; the <img> is swapped to an inline data: URL, with the original kept
-  // in data-papr-src for the context-menu actions. A data: URL (not blob:) is
-  // deliberate — WKWebView/WebView2 silently drop a blob:'s backing data under
-  // memory pressure (e.g. layer recompositing while scrolling), so a recovered
-  // image carried by a blob: vanishes when the user scrolls away and back; the
-  // inline data: bytes always repaint. Images the backend can't recover are
-  // hidden — a broken-image icon mid-article is just noise. Runs whenever the
-  // body changes (article switch, extract toggle, extraction finishing).
+  // *require* one (cdnfile.sspai.com 403s a bare request). A failed image gets
+  // one retry through the backend (`api.fetchImage`) and is swapped to an
+  // inline data: URL with the original URL preserved in `data-papr-src` for
+  // context-menu copy/save actions. Images that still fail stay inside a
+  // quiet, non-collapsing placeholder frame (`data-papr-state="error"`) rather
+  // than collapsing via `display: none`, so reading prose never shifts.
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
     const pageUrl = a?.url;
-    const timers: number[] = [];
     let alive = true;
+    const markFailed = (img: HTMLImageElement, originalSrc: string) => {
+      if (
+        originalSrc &&
+        !img.dataset.paprSrc &&
+        /^https?:\/\//.test(originalSrc)
+      ) {
+        img.dataset.paprSrc = originalSrc;
+      }
+      img.dataset.paprState = "error";
+      img.removeAttribute("srcset");
+      if (img.getAttribute("src") !== BROKEN_IMG_PLACEHOLDER_SRC) {
+        img.src = BROKEN_IMG_PLACEHOLDER_SRC;
+      }
+    };
     const recover = async (img: HTMLImageElement) => {
-      const src = img.getAttribute("src") || "";
+      if (img.dataset.paprState === "error") return;
+      const src = img.dataset.paprSrc || img.getAttribute("src") || "";
       if (img.dataset.paprRetried || !/^https?:\/\//.test(src)) {
-        img.style.display = "none";
+        markFailed(img, src);
         return;
       }
       img.dataset.paprRetried = "1";
+      img.dataset.paprState = "loading";
       try {
         // A merged digest's images carry the *original* article URL in
         // data-source-url — hotlink protection checks that Referer, not the
@@ -991,40 +1021,38 @@ function Reader({ onToast }: Props) {
         img.dataset.paprSrc = src;
         img.src = imageDataUrl(src, buf);
       } catch {
-        img.style.display = "none";
+        if (!alive) return;
+        markFailed(img, src);
       }
     };
-    const recoverIfBroken = (img: HTMLImageElement) => {
-      if (img.dataset.paprRetried) return;
-      if (img.complete && img.naturalWidth === 0) void recover(img);
+    const onLoad = (e: Event) => {
+      const img = e.currentTarget as HTMLImageElement;
+      if (img.dataset.paprState === "error") return;
+      img.dataset.paprState = "loaded";
     };
     const onError = (e: Event) =>
       void recover(e.currentTarget as HTMLImageElement);
     const watched: HTMLImageElement[] = [];
     el.querySelectorAll("img").forEach((img) => {
+      img.addEventListener("load", onLoad);
       img.addEventListener("error", onError);
       watched.push(img);
-      // Proxy-eligible images (少数派/CDN hosts that reject a bare no-referrer
-      // request) are rewritten to data: URLs up front by the `proxiedBody`
-      // effect, so don't fetch them again here — that duplicated the backend /
-      // IPC / network work for every matched image. `onError` above stays as a
-      // fallback; this only retries an image that had already failed before the
-      // listener attached.
-      recoverIfBroken(img);
-    });
-    // WKWebView can finish a parser-inserted image before React's effect
-    // listener is attached, and in practice not every broken image reports
-    // that state synchronously. A few delayed sweeps make the fallback
-    // deterministic without retrying images that are still loading.
-    [250, 1000, 2500].forEach((delay) => {
-      timers.push(
-        window.setTimeout(() => watched.forEach(recoverIfBroken), delay),
-      );
+      if (img.complete) {
+        if (img.naturalWidth > 0) {
+          if (img.dataset.paprState !== "error") {
+            img.dataset.paprState = "loaded";
+          }
+        } else {
+          void recover(img);
+        }
+      } else {
+        img.dataset.paprState = "loading";
+      }
     });
     return () => {
       alive = false;
-      timers.forEach(window.clearTimeout);
       watched.forEach((img) => {
+        img.removeEventListener("load", onLoad);
         img.removeEventListener("error", onError);
       });
     };
@@ -1044,7 +1072,7 @@ function Reader({ onToast }: Props) {
     if (
       !a?.imageUrl ||
       heroDataUrl ||
-      heroBroken ||
+      heroStatus === "error" ||
       !needsImageProxy(a.imageUrl)
     )
       return;
@@ -1058,12 +1086,12 @@ function Reader({ onToast }: Props) {
       })
       .catch(() => {
         if (!alive || useUi.getState().selectedArticleId !== articleId) return;
-        setHeroBroken(true);
+        setHeroStatus("error");
       });
     return () => {
       alive = false;
     };
-  }, [a?.id, a?.imageUrl, a?.url, heroDataUrl, heroBroken]);
+  }, [a?.id, a?.imageUrl, a?.url, heroDataUrl, heroStatus]);
 
   // Mark as read once when an unread article is opened (if the user opted in).
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
@@ -1564,6 +1592,7 @@ function Reader({ onToast }: Props) {
       ).filter(
         (im) =>
           im.style.display !== "none" &&
+          im.dataset.paprState !== "error" &&
           (im.currentSrc || im.getAttribute("src")),
       );
       const index = imgs.indexOf(img);
@@ -2071,8 +2100,45 @@ function Reader({ onToast }: Props) {
           </div>
           {/* The native child webview (page_view.rs) floats over this host —
               it's not in the DOM, so this div only reserves the space. The
-              effect below measures it and positions the webview to match. */}
-          <div className="reader-webview-host" ref={pageHostRef} />
+              effect above measures it and positions the webview to match; when
+              `openPageView` rejects, we surface a themed recovery panel here. */}
+          <div className="reader-webview-host" ref={pageHostRef}>
+            {webviewState === "error" && (
+              <div className="reader-webview-error" role="alert">
+                <div className="reader-webview-error-card">
+                  <div className="reader-webview-error-title">
+                    {t("reader.webviewErrorTitle")}
+                  </div>
+                  <div className="reader-webview-error-body">
+                    {t("reader.webviewErrorBody")}
+                  </div>
+                  <div className="reader-webview-error-actions">
+                    <button
+                      type="button"
+                      className="reader-webview-error-btn reader-webview-error-btn--primary"
+                      onClick={() => setWebviewRetryTick((n) => n + 1)}
+                    >
+                      {t("common.retry")}
+                    </button>
+                    <button
+                      type="button"
+                      className="reader-webview-error-btn"
+                      onClick={() => setReaderView("reader")}
+                    >
+                      {t("reader.webviewSwitchToReader")}
+                    </button>
+                    <button
+                      type="button"
+                      className="reader-webview-error-btn"
+                      onClick={() => openUrl(a.url!).catch(() => {})}
+                    >
+                      {t("reader.tbOpenInBrowser")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       ) : (
         // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
@@ -2462,7 +2528,6 @@ function Reader({ onToast }: Props) {
               />
             ) : (
               a.imageUrl &&
-              !heroBroken &&
               // Skip the hero when the body already embeds the same image, so
               // feeds that repeat their lead image don't show it twice.
               !body.includes(a.imageUrl) &&
@@ -2470,42 +2535,62 @@ function Reader({ onToast }: Props) {
               // article already leads with a visual, so a separate thumbnail on
               // top would just be a redundant (often mismatched) image (#97).
               !leadsWithMedia && (
-                <img
-                  className="reader-hero"
-                  src={heroDataUrl ?? a.imageUrl}
-                  alt=""
-                  // The original URL when src is a recovered data: URL, so the
-                  // context-menu copy/save actions see a real address.
-                  data-papr-src={heroDataUrl ? a.imageUrl : undefined}
-                  // No Referer, for the same hotlink-protection reason feed-body
-                  // images are sanitized this way (e.g. *.sinaimg.cn 403s a
-                  // request carrying our origin). See `sanitize`.
-                  referrerPolicy="no-referrer"
-                  // Same recovery as body images: hosts that *require* a Referer
-                  // (cdnfile.sspai.com) 403 the direct load, so retry through
-                  // the backend's Referer-fallback fetch before giving up.
-                  onError={() => {
-                    // A failing data: URL means the recovered bytes weren't a
-                    // renderable image — don't loop, give up.
-                    if (heroDataUrl) {
-                      setHeroBroken(true);
-                      return;
-                    }
-                    const articleId = a.id;
-                    api
-                      .fetchImage(a.imageUrl!, a.url)
-                      .then((buf) => {
-                        if (useUi.getState().selectedArticleId !== articleId)
+                <div
+                  className={`reader-hero-frame${heroStatus === "error" ? " reader-hero-frame--broken" : ""}`}
+                  data-papr-state={heroStatus}
+                >
+                  {heroStatus === "error" ? (
+                    <div
+                      className="reader-hero-placeholder"
+                      role="img"
+                      aria-label={t("reader.imageUnavailable")}
+                    >
+                      <span>{t("reader.imageUnavailable")}</span>
+                    </div>
+                  ) : (
+                    <img
+                      className="reader-hero"
+                      src={heroDataUrl ?? a.imageUrl}
+                      alt=""
+                      // The original URL when src is a recovered data: URL, so the
+                      // context-menu copy/save actions see a real address.
+                      data-papr-src={heroDataUrl ? a.imageUrl : undefined}
+                      // No Referer, for the same hotlink-protection reason feed-body
+                      // images are sanitized this way (e.g. *.sinaimg.cn 403s a
+                      // request carrying our origin). See `sanitize`.
+                      referrerPolicy="no-referrer"
+                      onLoad={() => setHeroStatus("loaded")}
+                      // Same recovery as body images: hosts that *require* a Referer
+                      // (cdnfile.sspai.com) 403 the direct load, so retry through
+                      // the backend's Referer-fallback fetch before giving up.
+                      onError={() => {
+                        // A failing data: URL means the recovered bytes weren't a
+                        // renderable image — don't loop, give up.
+                        if (heroDataUrl) {
+                          setHeroStatus("error");
                           return;
-                        setHeroDataUrl(imageDataUrl(a.imageUrl!, buf));
-                      })
-                      .catch(() => {
-                        if (useUi.getState().selectedArticleId !== articleId)
-                          return;
-                        setHeroBroken(true);
-                      });
-                  }}
-                />
+                        }
+                        const articleId = a.id;
+                        api
+                          .fetchImage(a.imageUrl!, a.url)
+                          .then((buf) => {
+                            if (
+                              useUi.getState().selectedArticleId !== articleId
+                            )
+                              return;
+                            setHeroDataUrl(imageDataUrl(a.imageUrl!, buf));
+                          })
+                          .catch(() => {
+                            if (
+                              useUi.getState().selectedArticleId !== articleId
+                            )
+                              return;
+                            setHeroStatus("error");
+                          });
+                      }}
+                    />
+                  )}
+                </div>
               )
             )}
 

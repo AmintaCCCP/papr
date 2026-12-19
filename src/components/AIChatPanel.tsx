@@ -852,6 +852,7 @@ function AIChatPanel({
               className="ai-ctx-x"
               onClick={() => setDismissedAutoKey(autoKey)}
               aria-label={t("common.close")}
+              title={t("common.close")}
             >
               <Icon name="x" size={10} />
             </button>
@@ -884,6 +885,7 @@ function AIChatPanel({
               className="ai-ctx-x"
               onClick={() => removeAiContext(idx)}
               aria-label={t("common.close")}
+              title={t("common.close")}
             >
               <Icon name="x" size={10} />
             </button>

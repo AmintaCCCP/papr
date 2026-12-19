@@ -17,6 +17,7 @@ import * as api from "./api";
 import ArticleList from "./components/ArticleList";
 import BudgetGuardBanner from "./components/BudgetGuardBanner";
 import type { CommandAction } from "./components/CommandPalette";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import Icon from "./components/Icon";
 import PlayerBar from "./components/PlayerBar";
 import Reader from "./components/Reader";
@@ -48,6 +49,7 @@ const RsshubMarketplaceDialog = lazy(
   () => import("./components/RsshubMarketplaceDialog"),
 );
 const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
+const ShortcutsOverlay = lazy(() => import("./components/ShortcutsOverlay"));
 
 // The accent per (palette, mode), fed to --accent / --accent-soft / --accent-ink.
 // `accent` is the mark, `soft` the active-row/selection wash, `ink` text on that
@@ -155,6 +157,7 @@ export default function App() {
 
   const [refreshing, setRefreshing] = useState(false);
   const [cpOpen, setCpOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [settings, setSettings] = useState<{ open: boolean; section?: string }>(
     {
       open: false,
@@ -181,18 +184,22 @@ export default function App() {
   useEffect(() => {
     setModalOpen(
       cpOpen ||
+        shortcutsOpen ||
         settings.open ||
         addFeed ||
         explore ||
+        rsshubMarket ||
         newFolder ||
         !!editFeed ||
         topicModalCount > 0,
     );
   }, [
     cpOpen,
+    shortcutsOpen,
     settings.open,
     addFeed,
     explore,
+    rsshubMarket,
     newFolder,
     editFeed,
     topicModalCount,
@@ -766,6 +773,20 @@ export default function App() {
       )
         return;
 
+      if (
+        e.key === "?" &&
+        !e.altKey &&
+        !isComposingKey(e) &&
+        tag !== "SELECT" &&
+        !(e.target as HTMLElement | null)?.isContentEditable &&
+        useUi.getState().topicModalCount === 0 &&
+        !document.querySelector(".lightbox")
+      ) {
+        e.preventDefault();
+        setShortcutsOpen(true);
+        return;
+      }
+
       // Alt+← returns along the reader's in-app citation back stack (the
       // sticky back bar's keyboard twin). Guarded against the image lightbox
       // too — the overlay selector above doesn't include `.lightbox`, and ←
@@ -904,30 +925,40 @@ export default function App() {
         <div
           className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${briefingOpen ? "briefing-mode" : ""}`}
         >
-          <Sidebar
-            onAddFeed={handleAddFeed}
-            onExplore={handleExplore}
-            onOpenSettings={openSettings}
-            onSearchClick={handleSearchClick}
-            onEditFeed={handleEditFeed}
-            onRefresh={doRefresh}
-            refreshing={refreshing}
-            onToast={showToast}
-          />
+          <SidebarBoundary briefingOpen={briefingOpen}>
+            <Sidebar
+              onAddFeed={handleAddFeed}
+              onExplore={handleExplore}
+              onOpenSettings={openSettings}
+              onSearchClick={handleSearchClick}
+              onEditFeed={handleEditFeed}
+              onRefresh={doRefresh}
+              refreshing={refreshing}
+              onToast={showToast}
+            />
+          </SidebarBoundary>
           {briefingOpen ? (
-            <Suspense fallback={null}>
-              <AIBriefingView />
-            </Suspense>
+            <ErrorBoundary variant="pane" resetKeys={[briefingOpen]}>
+              <Suspense fallback={null}>
+                <AIBriefingView />
+              </Suspense>
+            </ErrorBoundary>
           ) : (
             <>
-              <ArticleList onToast={showToast} />
-              <Reader onToast={showToast} />
+              <ArticleListBoundary briefingOpen={briefingOpen}>
+                <ArticleList onToast={showToast} />
+              </ArticleListBoundary>
+              <ReaderBoundary briefingOpen={briefingOpen}>
+                <Reader onToast={showToast} />
+              </ReaderBoundary>
             </>
           )}
           {aiChatMounted && (
-            <Suspense fallback={null}>
-              <AIChatPanel open={aiChatOpen} onClose={handleCloseAiChat} />
-            </Suspense>
+            <AIChatBoundary aiChatOpen={aiChatOpen}>
+              <Suspense fallback={null}>
+                <AIChatPanel open={aiChatOpen} onClose={handleCloseAiChat} />
+              </Suspense>
+            </AIChatBoundary>
           )}
           {/* Pane resize handles. Hidden in focus mode (the sidebar + list are
               hidden then, collapsing the grid to a single reader column). They
@@ -970,155 +1001,292 @@ export default function App() {
         <PlayerBar />
       </div>
 
-      <Suspense fallback={null}>
-        {cpOpen && (
-          <CommandPalette
-            open={cpOpen}
-            onClose={() => setCpOpen(false)}
-            onAction={handleCommand}
-            onNavigateFeed={navigateFeed}
-            onNavigateArticle={navigateArticle}
-          />
-        )}
+      <ErrorBoundary
+        variant="pane"
+        className="pane-error--modal"
+        resetKeys={[
+          cpOpen,
+          shortcutsOpen,
+          settings.open,
+          settings.section,
+          addFeed,
+          explore,
+          editFeed?.id ?? null,
+          rsshubMarket,
+          newFolder,
+        ]}
+        onDismiss={() => {
+          setCpOpen(false);
+          setShortcutsOpen(false);
+          setSettings({ open: false });
+          setAddFeed(false);
+          setAddFeedUrl(undefined);
+          setExplore(false);
+          setEditFeed(null);
+          setRsshubMarket(false);
+          setNewFolder(false);
+        }}
+      >
+        <Suspense fallback={null}>
+          {cpOpen && (
+            <CommandPalette
+              open={cpOpen}
+              onClose={() => setCpOpen(false)}
+              onAction={handleCommand}
+              onNavigateFeed={navigateFeed}
+              onNavigateArticle={navigateArticle}
+            />
+          )}
 
-        {settings.open && (
-          <SettingsDialog
-            onClose={() => setSettings({ open: false })}
-            onToast={showToast}
-            initialSection={settings.section}
-            onAddFeed={() => {
-              setSettings({ open: false });
-              setAddFeed(true);
-            }}
-            onOpenMarketplace={() => {
-              setSettings({ open: false });
-              setRsshubMarket(true);
-            }}
-          />
-        )}
+          {shortcutsOpen && (
+            <ShortcutsOverlay onClose={() => setShortcutsOpen(false)} />
+          )}
 
-        {addFeed && (
-          <AddFeedDialog
-            onClose={() => {
-              setAddFeed(false);
-              setAddFeedUrl(undefined);
-            }}
-            onToast={showToast}
-            initialUrl={addFeedUrl}
-          />
-        )}
+          {settings.open && (
+            <SettingsDialog
+              onClose={() => setSettings({ open: false })}
+              onToast={showToast}
+              initialSection={settings.section}
+              onAddFeed={() => {
+                setSettings({ open: false });
+                setAddFeed(true);
+              }}
+              onOpenMarketplace={() => {
+                setSettings({ open: false });
+                setRsshubMarket(true);
+              }}
+            />
+          )}
 
-        {explore && (
-          <ExploreDialog
-            onClose={() => setExplore(false)}
-            onToast={showToast}
-          />
-        )}
+          {addFeed && (
+            <AddFeedDialog
+              onClose={() => {
+                setAddFeed(false);
+                setAddFeedUrl(undefined);
+              }}
+              onToast={showToast}
+              initialUrl={addFeedUrl}
+            />
+          )}
 
-        {editFeed && (
-          <EditFeedDialog
-            feed={editFeed}
-            onToast={showToast}
-            onClose={() => setEditFeed(null)}
-          />
-        )}
+          {explore && (
+            <ExploreDialog
+              onClose={() => setExplore(false)}
+              onToast={showToast}
+            />
+          )}
 
-        {rsshubMarket && (
-          <RsshubMarketplaceDialog
-            onClose={() => setRsshubMarket(false)}
-            onToast={showToast}
-            onOpenEngineSettings={() => {
-              // The browser-flavor engine is installed from the settings page's
-              // engine card (subscriptions section) — same place as the
-              // standard engine.
-              setRsshubMarket(false);
-              openSettings("subscriptions");
-            }}
-          />
-        )}
+          {editFeed && (
+            <EditFeedDialog
+              feed={editFeed}
+              onToast={showToast}
+              onClose={() => setEditFeed(null)}
+            />
+          )}
 
-        {newFolder && (
-          <PromptDialog
-            title={t("app.newFolderTitle")}
-            placeholder={t("app.folderNamePlaceholder")}
-            onSubmit={(v) =>
-              api
-                .createFolder(v)
-                .then(() => {
-                  qc.invalidateQueries({ queryKey: ["folders"] });
-                  showToast(t("app.folderCreated"));
-                })
-                .catch(reportError)
-            }
-            onClose={() => setNewFolder(false)}
-          />
-        )}
-      </Suspense>
+          {rsshubMarket && (
+            <RsshubMarketplaceDialog
+              onClose={() => setRsshubMarket(false)}
+              onToast={showToast}
+              onOpenEngineSettings={() => {
+                // The browser-flavor engine is installed from the settings page's
+                // engine card (subscriptions section) — same place as the
+                // standard engine.
+                setRsshubMarket(false);
+                openSettings("subscriptions");
+              }}
+            />
+          )}
+
+          {newFolder && (
+            <PromptDialog
+              title={t("app.newFolderTitle")}
+              placeholder={t("app.folderNamePlaceholder")}
+              onSubmit={(v) =>
+                api
+                  .createFolder(v)
+                  .then(() => {
+                    qc.invalidateQueries({ queryKey: ["folders"] });
+                    showToast(t("app.folderCreated"));
+                  })
+                  .catch(reportError)
+              }
+              onClose={() => setNewFolder(false)}
+            />
+          )}
+        </Suspense>
+      </ErrorBoundary>
 
       <ToastHost />
     </>
   );
 }
 
+/** Isolated pane error boundaries that subscribe to navigation state locally so
+ *  switching feeds or articles clears a crashed pane without re-rendering App. */
+function SidebarBoundary({
+  briefingOpen,
+  children,
+}: {
+  briefingOpen: boolean;
+  children: React.ReactNode;
+}) {
+  const query = useUi((s) => s.query);
+  const queryValue = "value" in query ? query.value : null;
+  return (
+    <ErrorBoundary
+      variant="pane"
+      resetKeys={[query.kind, queryValue, briefingOpen]}
+    >
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+function ArticleListBoundary({
+  briefingOpen,
+  children,
+}: {
+  briefingOpen: boolean;
+  children: React.ReactNode;
+}) {
+  const query = useUi((s) => s.query);
+  const unreadOnly = useUi((s) => s.unreadOnly);
+  const sortOldest = useUi((s) => s.sortOldest);
+  const triageFilter = useUi((s) => s.triageFilter);
+  const listAnchor = useUi((s) => s.listAnchor);
+  const queryValue = "value" in query ? query.value : null;
+  return (
+    <ErrorBoundary
+      variant="pane"
+      resetKeys={[
+        query.kind,
+        queryValue,
+        unreadOnly,
+        sortOldest,
+        triageFilter,
+        listAnchor,
+        briefingOpen,
+      ]}
+    >
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+function ReaderBoundary({
+  briefingOpen,
+  children,
+}: {
+  briefingOpen: boolean;
+  children: React.ReactNode;
+}) {
+  const selectedArticleId = useUi((s) => s.selectedArticleId);
+  return (
+    <ErrorBoundary variant="pane" resetKeys={[selectedArticleId, briefingOpen]}>
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+function AIChatBoundary({
+  aiChatOpen,
+  children,
+}: {
+  aiChatOpen: boolean;
+  children: React.ReactNode;
+}) {
+  const selectedArticleId = useUi((s) => s.selectedArticleId);
+  return (
+    <ErrorBoundary variant="pane" resetKeys={[aiChatOpen, selectedArticleId]}>
+      {children}
+    </ErrorBoundary>
+  );
+}
+
 /** Isolated toast host so showing or dismissing a toast never re-renders App
  *  or any workspace pane. */
-function ToastHost() {
+export function ToastHost() {
   const { t } = useTranslation();
-  const activeToast = useToasts((s) => s.current);
+  const toasts = useToasts((s) => s.toasts);
   const dismissToast = useToasts((s) => s.dismiss);
+  const pauseToast = useToasts((s) => s.pause);
+  const resumeToast = useToasts((s) => s.resume);
 
-  useEffect(() => {
-    if (!activeToast) return;
-    const timer = window.setTimeout(
-      () => dismissToast(activeToast.id),
-      activeToast.duration,
-    );
-    return () => window.clearTimeout(timer);
-  }, [activeToast, dismissToast]);
+  // Partition into polite (`role="status"`) and assertive (`role="alert"`)
+  // live regions. Within the polite region, place ephemeral `info` on top of
+  // protected items (and newer protected items above older ones) so appearing
+  // or disappearing routine notices never shift an active Undo button.
+  const politeToasts = [
+    ...toasts.filter(
+      (item) => item.tone !== "error" && item.priority === "info",
+    ),
+    ...toasts
+      .filter((item) => item.tone !== "error" && item.priority !== "info")
+      .reverse(),
+  ];
+  const alertToasts = toasts.filter((item) => item.tone === "error").reverse();
+
+  const renderPill = (item: (typeof toasts)[number]) => (
+    // biome-ignore lint/a11y/noStaticElementInteractions: hover and focus only pause the auto-dismiss countdown
+    <div
+      className={`toast${item.tone === "error" ? " toast-error" : ""}${
+        item.priority === "undo" ? " toast-undo" : ""
+      }`}
+      key={item.id}
+      onMouseEnter={() => pauseToast(item.id, "hover")}
+      onMouseLeave={() => resumeToast(item.id, "hover")}
+      onFocus={() => pauseToast(item.id, "focus")}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          resumeToast(item.id, "focus");
+        }
+      }}
+    >
+      {item.tone === "error" && (
+        <span className="toast-ico" aria-hidden="true">
+          <Icon name="alert" size={14} />
+        </span>
+      )}
+      <span className="toast-text">{item.text}</span>
+      {item.kbd && (
+        // biome-ignore lint/a11y/noAriaHiddenOnFocusable: decorative shortcut hint in toast
+        <kbd aria-hidden="true">{item.kbd}</kbd>
+      )}
+      {item.action && (
+        <button
+          type="button"
+          className="toast-action"
+          onClick={() => {
+            item.action?.run();
+            dismissToast(item.id, "action");
+          }}
+        >
+          {item.action.label}
+        </button>
+      )}
+      {(item.tone === "error" || item.action) && (
+        <button
+          type="button"
+          className="toast-dismiss"
+          aria-label={t("common.close")}
+          title={t("common.close")}
+          onClick={() => dismissToast(item.id, "close")}
+        >
+          <Icon name="x" size={13} />
+        </button>
+      )}
+    </div>
+  );
 
   return (
-    /* A live region so screen readers announce each toast; the toast
-       itself is position: fixed, so the wrapper adds no layout. */
-    <div role="status" aria-live="polite">
-      {activeToast && (
-        <div
-          className={`toast${activeToast.tone === "error" ? " toast-error" : ""}`}
-          key={activeToast.id}
-        >
-          {activeToast.tone === "error" && (
-            <span className="toast-ico" aria-hidden="true">
-              <Icon name="alert" size={14} />
-            </span>
-          )}
-          <span className="toast-text">{activeToast.text}</span>
-          {activeToast.kbd && (
-            // biome-ignore lint/a11y/noAriaHiddenOnFocusable: decorative shortcut hint in toast
-            <kbd aria-hidden="true">{activeToast.kbd}</kbd>
-          )}
-          {activeToast.action && (
-            <button
-              type="button"
-              className="toast-action"
-              onClick={() => {
-                activeToast.action!.run();
-                dismissToast(activeToast.id);
-              }}
-            >
-              {activeToast.action.label}
-            </button>
-          )}
-          {(activeToast.tone === "error" || activeToast.action) && (
-            <button
-              type="button"
-              className="toast-dismiss"
-              aria-label={t("common.close")}
-              onClick={() => dismissToast(activeToast.id)}
-            >
-              <Icon name="x" size={13} />
-            </button>
-          )}
-        </div>
-      )}
+    <div className="toast-stack">
+      <div className="toast-region" role="status" aria-live="polite">
+        {politeToasts.map(renderPill)}
+      </div>
+      <div className="toast-region" role="alert" aria-live="assertive">
+        {alertToasts.map(renderPill)}
+      </div>
     </div>
   );
 }

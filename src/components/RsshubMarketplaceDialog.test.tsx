@@ -249,7 +249,7 @@ describe("RsshubMarketplaceDialog", () => {
   });
 
   it("routes mutation errors through toast.error instead of short info onToast", async () => {
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
     h.rsshubMarketplaceCatalog.mockResolvedValue(SAMPLE_CATALOG);
     h.rsshubRoutesInstalled.mockResolvedValue(INSTALLED_ROWS);
     h.rsshubRouteSetEnabled.mockRejectedValueOnce(new Error("toggle failed"));
@@ -281,6 +281,6 @@ describe("RsshubMarketplaceDialog", () => {
       expect(useToasts.getState().current?.text).toContain("toggle failed");
     });
     expect(onToast).not.toHaveBeenCalled();
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
   });
 });

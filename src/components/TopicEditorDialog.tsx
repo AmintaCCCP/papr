@@ -10,6 +10,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { errorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { TAG_PALETTE } from "../lib/tagColors";
@@ -359,7 +360,7 @@ export default function TopicEditorDialog({
       if (mountedRef.current) onClose();
     } catch (e) {
       if (mountedRef.current) {
-        setError(String(e));
+        setError(errorText(e));
         reportError(e);
       }
     } finally {
@@ -437,6 +438,7 @@ export default function TopicEditorDialog({
                     <button
                       type="button"
                       aria-label={t("common.remove")}
+                      title={t("common.remove")}
                       onClick={() => removeTag(tag)}
                     >
                       ×
@@ -469,6 +471,7 @@ export default function TopicEditorDialog({
                       type="button"
                       className="icon-btn"
                       aria-label={t("common.clear")}
+                      title={t("common.clear")}
                       onClick={() => {
                         setTagSearch("");
                         setTagQuery("");

@@ -25,6 +25,7 @@ vi.hoisted(() => {
 const h = vi.hoisted(() => ({
   health: vi.fn(),
   toggle: vi.fn(),
+  listTopics: vi.fn(),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -33,6 +34,7 @@ vi.mock("../api", async (importOriginal) => {
     ...actual,
     topicGetHealth: h.health,
     topicToggleTagRule: h.toggle,
+    listTopics: h.listTopics,
     updateTopic: vi.fn(),
   };
 });
@@ -83,6 +85,8 @@ describe("TopicHealthDialog", () => {
   beforeEach(() => {
     h.health.mockReset();
     h.toggle.mockReset();
+    h.listTopics.mockReset();
+    h.listTopics.mockResolvedValue([]);
   });
   afterEach(cleanup);
 
@@ -157,5 +161,44 @@ describe("TopicHealthDialog", () => {
     await waitFor(() =>
       expect(h.toggle).toHaveBeenCalledWith(7, "spam", "unmute"),
     );
+  });
+
+  it("renders visible Loose, Balanced, and Strict labels and accessible range attributes on the sensitivity slider", async () => {
+    h.health.mockResolvedValue(report());
+    h.listTopics.mockResolvedValue([
+      {
+        id: 7,
+        name: "Agents",
+        description: "",
+        color: "clay",
+        seedTags: ["ai"],
+        mutedTags: [],
+        threshold: 0.86,
+        pinned: false,
+        position: 0,
+        articleCount: 12,
+        unreadCount: 4,
+        milestoneCount: 1,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-01T00:00:00Z",
+      },
+    ]);
+
+    const { findByRole, getByText } = renderDialog();
+    const slider = await findByRole("slider", { name: "Sensitivity" });
+    expect(slider.getAttribute("aria-valuemin")).toBe("0.84");
+    expect(slider.getAttribute("aria-valuemax")).toBe("0.9");
+    expect(slider.getAttribute("aria-valuenow")).toBe("0.86");
+    expect(slider.getAttribute("aria-valuetext")).toContain("Balanced");
+
+    expect(getByText("Loose")).toBeTruthy();
+    expect(getByText("Balanced")).toBeTruthy();
+    expect(getByText("Strict")).toBeTruthy();
+    expect(getByText("Balanced · 0.86")).toBeTruthy();
+
+    fireEvent.change(slider, { target: { value: "0.88" } });
+    expect(slider.getAttribute("aria-valuenow")).toBe("0.88");
+    expect(slider.getAttribute("aria-valuetext")).toContain("Strict");
+    expect(getByText("Strict · 0.88")).toBeTruthy();
   });
 });
