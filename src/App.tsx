@@ -1062,63 +1062,86 @@ export default function App() {
 
 /** Isolated toast host so showing or dismissing a toast never re-renders App
  *  or any workspace pane. */
-function ToastHost() {
+export function ToastHost() {
   const { t } = useTranslation();
-  const activeToast = useToasts((s) => s.current);
+  const toasts = useToasts((s) => s.toasts);
   const dismissToast = useToasts((s) => s.dismiss);
+  const pauseToast = useToasts((s) => s.pause);
+  const resumeToast = useToasts((s) => s.resume);
 
-  useEffect(() => {
-    if (!activeToast) return;
-    const timer = window.setTimeout(
-      () => dismissToast(activeToast.id),
-      activeToast.duration,
-    );
-    return () => window.clearTimeout(timer);
-  }, [activeToast, dismissToast]);
+  // Partition into polite (`role="status"`) and assertive (`role="alert"`)
+  // live regions. Within the polite region, place ephemeral `info` on top of
+  // protected items (and newer protected items above older ones) so appearing
+  // or disappearing routine notices never shift an active Undo button.
+  const politeToasts = [
+    ...toasts.filter(
+      (item) => item.tone !== "error" && item.priority === "info",
+    ),
+    ...toasts
+      .filter((item) => item.tone !== "error" && item.priority !== "info")
+      .reverse(),
+  ];
+  const alertToasts = toasts.filter((item) => item.tone === "error").reverse();
+
+  const renderPill = (item: (typeof toasts)[number]) => (
+    // biome-ignore lint/a11y/noStaticElementInteractions: hover and focus only pause the auto-dismiss countdown
+    <div
+      className={`toast${item.tone === "error" ? " toast-error" : ""}${
+        item.priority === "undo" ? " toast-undo" : ""
+      }`}
+      key={item.id}
+      onMouseEnter={() => pauseToast(item.id, "hover")}
+      onMouseLeave={() => resumeToast(item.id, "hover")}
+      onFocus={() => pauseToast(item.id, "focus")}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          resumeToast(item.id, "focus");
+        }
+      }}
+    >
+      {item.tone === "error" && (
+        <span className="toast-ico" aria-hidden="true">
+          <Icon name="alert" size={14} />
+        </span>
+      )}
+      <span className="toast-text">{item.text}</span>
+      {item.kbd && (
+        // biome-ignore lint/a11y/noAriaHiddenOnFocusable: decorative shortcut hint in toast
+        <kbd aria-hidden="true">{item.kbd}</kbd>
+      )}
+      {item.action && (
+        <button
+          type="button"
+          className="toast-action"
+          onClick={() => {
+            item.action?.run();
+            dismissToast(item.id, "action");
+          }}
+        >
+          {item.action.label}
+        </button>
+      )}
+      {(item.tone === "error" || item.action) && (
+        <button
+          type="button"
+          className="toast-dismiss"
+          aria-label={t("common.close")}
+          onClick={() => dismissToast(item.id, "close")}
+        >
+          <Icon name="x" size={13} />
+        </button>
+      )}
+    </div>
+  );
 
   return (
-    /* A live region so screen readers announce each toast; the toast
-       itself is position: fixed, so the wrapper adds no layout. */
-    <div role="status" aria-live="polite">
-      {activeToast && (
-        <div
-          className={`toast${activeToast.tone === "error" ? " toast-error" : ""}`}
-          key={activeToast.id}
-        >
-          {activeToast.tone === "error" && (
-            <span className="toast-ico" aria-hidden="true">
-              <Icon name="alert" size={14} />
-            </span>
-          )}
-          <span className="toast-text">{activeToast.text}</span>
-          {activeToast.kbd && (
-            // biome-ignore lint/a11y/noAriaHiddenOnFocusable: decorative shortcut hint in toast
-            <kbd aria-hidden="true">{activeToast.kbd}</kbd>
-          )}
-          {activeToast.action && (
-            <button
-              type="button"
-              className="toast-action"
-              onClick={() => {
-                activeToast.action!.run();
-                dismissToast(activeToast.id);
-              }}
-            >
-              {activeToast.action.label}
-            </button>
-          )}
-          {(activeToast.tone === "error" || activeToast.action) && (
-            <button
-              type="button"
-              className="toast-dismiss"
-              aria-label={t("common.close")}
-              onClick={() => dismissToast(activeToast.id)}
-            >
-              <Icon name="x" size={13} />
-            </button>
-          )}
-        </div>
-      )}
+    <div className="toast-stack">
+      <div className="toast-region" role="status" aria-live="polite">
+        {politeToasts.map(renderPill)}
+      </div>
+      <div className="toast-region" role="alert" aria-live="assertive">
+        {alertToasts.map(renderPill)}
+      </div>
     </div>
   );
 }
