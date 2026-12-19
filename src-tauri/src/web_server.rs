@@ -747,6 +747,149 @@ fn json_resp<T: Serialize>(status: StatusCode, value: &T) -> Resp {
         .unwrap()
 }
 
+fn json_resp_with_etag<T: Serialize>(status: StatusCode, value: &T, etag: &str) -> Resp {
+    let bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::ETAG, etag)
+        .body(Full::new(Bytes::from(bytes)))
+        .unwrap()
+}
+
+fn not_modified_resp(etag: &str) -> Resp {
+    Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::ETAG, etag)
+        .body(Full::new(Bytes::new()))
+        .unwrap()
+}
+
+fn bootstrap_etag(rev_token: &str) -> String {
+    format!("W/\"b-{rev_token}\"")
+}
+
+fn articles_etag(
+    rev_token: &str,
+    kind: Option<&str>,
+    value: Option<i64>,
+    unread_only: bool,
+    search: Option<&str>,
+    limit: i64,
+    offset: i64,
+) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    };
+    mix(kind.unwrap_or("").as_bytes());
+    mix(&value.unwrap_or(i64::MIN).to_le_bytes());
+    mix(&[u8::from(unread_only)]);
+    mix(search.unwrap_or("").as_bytes());
+    mix(&limit.to_le_bytes());
+    mix(&offset.to_le_bytes());
+    format!("W/\"a-{rev_token}-{hash:016x}\"")
+}
+
+fn normalize_etag(tag: &str) -> &str {
+    let trimmed = tag.trim();
+    trimmed
+        .strip_prefix("W/")
+        .or_else(|| trimmed.strip_prefix("w/"))
+        .unwrap_or(trimmed)
+}
+
+/// Weak ETag comparison per RFC 9110 §13.1.2.
+fn etag_matches(if_none_match: Option<&str>, current_etag: &str) -> bool {
+    let Some(header_val) = if_none_match else {
+        return false;
+    };
+    let target = normalize_etag(current_etag);
+    header_val.split(',').any(|candidate| {
+        let c = candidate.trim();
+        c == "*" || normalize_etag(c) == target
+    })
+}
+
+async fn serve_bootstrap(db: &db::DbPool, if_none_match: Option<&str>) -> Resp {
+    let rev_token = db.revision_token();
+    let etag = bootstrap_etag(&rev_token);
+    if etag_matches(if_none_match, &etag) {
+        return not_modified_resp(&etag);
+    }
+    match api_bootstrap_from_pool(db).await {
+        Ok(v) => json_resp_with_etag(StatusCode::OK, &v, &etag),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn serve_articles(
+    db: &db::DbPool,
+    params: &HashMap<String, String>,
+    if_none_match: Option<&str>,
+) -> Resp {
+    let kind = params.get("kind").map(String::as_str);
+    let value = params.get("value").and_then(|s| s.parse::<i64>().ok());
+    let unread_only = params
+        .get("unreadOnly")
+        .map(|s| s == "true" || s == "1")
+        .unwrap_or(false);
+    let search = params
+        .get("search")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let limit = params
+        .get("limit")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(40)
+        .clamp(1, 100);
+    let offset = params
+        .get("offset")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+
+    let rev_token = db.revision_token();
+    let etag = articles_etag(
+        &rev_token,
+        kind,
+        value,
+        unread_only,
+        search.as_deref(),
+        limit,
+        offset,
+    );
+    if etag_matches(if_none_match, &etag) {
+        return not_modified_resp(&etag);
+    }
+
+    let query = build_article_query(kind, value);
+    match db
+        .read(move |conn| {
+            db::list_articles(
+                conn,
+                &query,
+                unread_only,
+                search.as_deref(),
+                false,
+                limit,
+                offset,
+            )
+        })
+        .await
+    {
+        Ok(list) => json_resp_with_etag(StatusCode::OK, &list, &etag),
+        Err(e) => err_resp(e),
+    }
+}
+
 fn err_resp(err: AppError) -> Resp {
     let msg = err.to_string();
     let status = if msg.contains("articleChanged") {
@@ -1515,6 +1658,11 @@ async fn handle_request(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let params = parse_query_params(req.uri().query());
+    let if_none_match = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
     if method == Method::GET {
         match path.as_str() {
@@ -1597,53 +1745,15 @@ async fn handle_request(
             .unwrap(),
 
         // ── Bootstrap ──
-        (Method::GET, "/api/bootstrap") => match api_bootstrap(&app).await {
-            Ok(v) => json_resp(StatusCode::OK, &v),
-            Err(e) => err_resp(e),
-        },
+        (Method::GET, "/api/bootstrap") => {
+            let state = app.state::<AppState>();
+            serve_bootstrap(&state.db, if_none_match.as_deref()).await
+        }
 
         // ── Articles list ──
         (Method::GET, "/api/articles") => {
-            let kind = params.get("kind").map(String::as_str);
-            let value = params.get("value").and_then(|s| s.parse::<i64>().ok());
-            let unread_only = params
-                .get("unreadOnly")
-                .map(|s| s == "true" || s == "1")
-                .unwrap_or(false);
-            let search = params
-                .get("search")
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            let limit = params
-                .get("limit")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(40)
-                .clamp(1, 100);
-            let offset = params
-                .get("offset")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0)
-                .max(0);
-            let query = build_article_query(kind, value);
             let state = app.state::<AppState>();
-            match state
-                .db
-                .read(move |conn| {
-                    db::list_articles(
-                        conn,
-                        &query,
-                        unread_only,
-                        search.as_deref(),
-                        false,
-                        limit,
-                        offset,
-                    )
-                })
-                .await
-            {
-                Ok(list) => json_resp(StatusCode::OK, &list),
-                Err(e) => err_resp(e),
-            }
+            serve_articles(&state.db, &params, if_none_match.as_deref()).await
         }
 
         // ── Mark all read ──
@@ -2179,11 +2289,8 @@ fn reader_typography_setting(conn: &rusqlite::Connection) -> Value {
     })
 }
 
-async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
-    let state = app.state::<AppState>();
-    state
-        .db
-        .read(|conn| -> AppResult<Value> {
+async fn api_bootstrap_from_pool(db: &db::DbPool) -> AppResult<Value> {
+    db.read(|conn| -> AppResult<Value> {
             let folders = db::list_folders(conn)?;
             let feeds = db::list_feeds(conn)?;
             let (unread, starred, read_later, ai_dedup, highlights) = db::smart_counts(conn)?;
@@ -2555,5 +2662,137 @@ mod tests {
         let stopped_status = build_status(false, DEFAULT_PORT, None, None);
         assert_eq!(stopped_status.pair_code_expires_in_secs, None);
         assert!(stopped_status.url.is_none());
+    }
+
+    #[test]
+    fn etag_weak_matching_handles_lists_and_wildcard() {
+        let tag = "W/\"b-42\"";
+        assert!(etag_matches(Some("W/\"b-42\""), tag));
+        assert!(etag_matches(Some("\"b-42\""), tag));
+        assert!(etag_matches(Some("W/\"b-1\", W/\"b-42\""), tag));
+        assert!(etag_matches(Some("*"), tag));
+        assert!(!etag_matches(Some("W/\"b-41\""), tag));
+        assert!(!etag_matches(None, tag));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_and_articles_support_etag_and_304_invalidation() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "papr-web-etag-{}-{nanos}.db",
+            std::process::id()
+        ));
+        let pool = db::DbPool::open_with_readers(&db_path, 2).unwrap();
+
+        // 1. Initial GET /api/bootstrap -> 200 OK with weak ETag and Cache-Control: no-cache.
+        let r1 = serve_bootstrap(&pool, None).await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            r1.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let etag1 = r1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("bootstrap must include ETag")
+            .to_string();
+        assert!(etag1.starts_with("W/\"b-"));
+
+        // 2. Repeating with matching If-None-Match -> 304 Not Modified, empty body, same ETag.
+        let r2 = serve_bootstrap(&pool, Some(&etag1)).await;
+        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            r2.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(etag1.as_str())
+        );
+        assert_eq!(
+            r2.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let r2_body = http_body_util::BodyExt::collect(r2.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert!(r2_body.is_empty());
+
+        // 3. Initial GET /api/articles -> 200 OK with weak ETag; matching If-None-Match -> 304.
+        let mut params_a = HashMap::new();
+        params_a.insert("kind".to_string(), "unread".to_string());
+        params_a.insert("limit".to_string(), "40".to_string());
+        params_a.insert("offset".to_string(), "0".to_string());
+        let a1 = serve_articles(&pool, &params_a, None).await;
+        assert_eq!(a1.status(), StatusCode::OK);
+        let a_etag1 = a1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("articles must include ETag")
+            .to_string();
+        assert!(a_etag1.starts_with("W/\"a-"));
+
+        let a2 = serve_articles(&pool, &params_a, Some(&a_etag1)).await;
+        assert_eq!(a2.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            a2.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+            Some(a_etag1.as_str())
+        );
+
+        // Different query params must produce a different ETag and return 200 OK.
+        let mut params_b = params_a.clone();
+        params_b.insert("offset".to_string(), "40".to_string());
+        let b1 = serve_articles(&pool, &params_b, Some(&a_etag1)).await;
+        assert_eq!(b1.status(), StatusCode::OK);
+        let b_etag1 = b1
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(b_etag1, a_etag1);
+
+        // 4. Write to DB -> both /api/bootstrap and /api/articles return 200 OK with new ETags.
+        pool.write_mut(|conn| {
+            db::create_folder(conn, "News").unwrap();
+        })
+        .await;
+
+        let r3 = serve_bootstrap(&pool, Some(&etag1)).await;
+        assert_eq!(r3.status(), StatusCode::OK);
+        let etag3 = r3
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(etag3, etag1);
+        let r3_bytes = http_body_util::BodyExt::collect(r3.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let r3_json: Value = serde_json::from_slice(&r3_bytes).unwrap();
+        assert_eq!(r3_json["folders"].as_array().unwrap().len(), 1);
+
+        let a3 = serve_articles(&pool, &params_a, Some(&a_etag1)).await;
+        assert_eq!(a3.status(), StatusCode::OK);
+        let a_etag3 = a3
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+        assert_ne!(a_etag3, a_etag1);
+
+        drop(pool);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }
