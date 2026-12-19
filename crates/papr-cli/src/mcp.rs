@@ -21,9 +21,10 @@ use crate::{
 use papr_core::db;
 use papr_core::embeddings::{EmbeddingManager, EmbeddingSettings};
 use papr_core::ingestion::refresh;
-use papr_core::models::{ArticleQuery, TriageFilter};
+use papr_core::models::{AiBriefing, ArticleQuery, TriageFilter};
 use papr_core::search::{self, SearchMode};
 use papr_core::topics;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -1136,10 +1137,30 @@ fn tool_get_briefing(path: &Path, args: &Value) -> Result<Value, ToolErr> {
     if !table_exists(&conn, "ai_briefings") {
         return Err(ToolErr::Runtime("No briefings table in this database".into()));
     }
-    let briefings = db::list_ai_briefings(&conn, 100).map_err(db_err)?;
     let found = match id {
-        Some(target) => briefings.into_iter().find(|b| b.id == target),
-        None => briefings.into_iter().next(),
+        Some(target) => conn
+            .query_row(
+                "SELECT id, title, scope_label, days, article_count, content, created_at
+                 FROM ai_briefings WHERE id = ?1",
+                params![target],
+                |r| {
+                    Ok(AiBriefing {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        scope_label: r.get(2)?,
+                        days: r.get(3)?,
+                        article_count: r.get(4)?,
+                        content: r.get(5)?,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| ToolErr::Runtime(format!("db: {e}")))?,
+        None => db::list_ai_briefings(&conn, 1)
+            .map_err(db_err)?
+            .into_iter()
+            .next(),
     };
     let Some(b) = found else {
         return Err(ToolErr::Runtime(match id {
@@ -1221,9 +1242,8 @@ fn tool_get_stats(path: &Path) -> Result<Value, ToolErr> {
     let highlights_count = db::list_all_highlights(&conn)
         .map(|h| h.len())
         .unwrap_or(0);
-    let briefings_count = if table_exists(&conn, "ai_briefings") {
-        db::list_ai_briefings(&conn, 100)
-            .map(|b| b.len())
+    let briefings_count: i64 = if table_exists(&conn, "ai_briefings") {
+        conn.query_row("SELECT COUNT(*) FROM ai_briefings", [], |r| r.get(0))
             .unwrap_or(0)
     } else {
         0

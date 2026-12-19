@@ -631,3 +631,45 @@ fn setup_cursor_and_print_snippet() {
         json!(["mcp", "--read-only"])
     );
 }
+
+#[test]
+fn briefing_lookup_and_stats_cover_more_than_the_list_window() {
+    let dir = TempDir::new("briefings");
+    let db_path = dir.join("papr.db");
+    let conn = db::open(&db_path).expect("open & migrate test db");
+    let mut oldest_id = 0;
+    for i in 0..105 {
+        let b = db::save_ai_briefing(
+            &conn,
+            &format!("Briefing {i}"),
+            "all",
+            1,
+            0,
+            &format!("content {i}"),
+        )
+        .unwrap();
+        if i == 0 {
+            oldest_id = b.id;
+        }
+    }
+    drop(conn);
+
+    let mut client = McpClient::spawn(&db_path, &[]);
+    let briefing = parse_tool_json(&client.request(
+        1,
+        "tools/call",
+        json!({ "name": "get_briefing", "arguments": { "id": oldest_id } }),
+    ));
+    assert_eq!(briefing["id"], oldest_id);
+    assert_eq!(briefing["title"], "Briefing 0");
+
+    let stats = parse_tool_json(&client.request(
+        2,
+        "tools/call",
+        json!({ "name": "get_stats" }),
+    ));
+    assert_eq!(stats["briefings"], 105);
+
+    let (status, _) = client.close();
+    assert!(status.success());
+}
