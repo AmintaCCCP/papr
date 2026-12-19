@@ -34,6 +34,11 @@ pub enum SourceType {
     /// short link the user subscribed with; which routes are installed and
     /// their environment variables live in the `rsshub_routes` table.
     Rsshub,
+    /// A web page scraped via user-configured or auto-suggested CSS selectors
+    /// (see `ingestion::html_selector`). The feed's URL is the target web page
+    /// URL; the CSS selector recipe lives in `html_selector_recipes`.
+    #[serde(rename = "html_selector")]
+    HtmlSelector,
     /// A hidden per-folder / global virtual source holding AI-merged articles
     /// produced by the deduplication pipeline (`papr-internal://ai-dedup/…`).
     /// Never listed in the sidebar, never refreshed, never exported (see
@@ -56,9 +61,62 @@ impl SourceType {
             SourceType::Xiaohongshu => "xiaohongshu",
             SourceType::Kuaishou => "kuaishou",
             SourceType::Rsshub => "rsshub",
+            SourceType::HtmlSelector => "html_selector",
             SourceType::AiDedup => "ai_dedup",
         }
     }
+}
+
+/// Persisted CSS selector recipe for an `html_selector` feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlSelectorRecipe {
+    pub target_url: String,
+    pub item_selector: String,
+    pub title_selector: String,
+    pub link_selector: Option<String>,
+    pub summary_selector: Option<String>,
+    pub date_selector: Option<String>,
+    pub image_selector: Option<String>,
+    pub link_attr: Option<String>,
+}
+
+/// One auto-suggested repeating container candidate for an HTML page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlSelectorSuggestion {
+    pub label: String,
+    pub item_selector: String,
+    pub title_selector: String,
+    pub link_selector: Option<String>,
+    pub summary_selector: Option<String>,
+    pub date_selector: Option<String>,
+    pub image_selector: Option<String>,
+    pub match_count: usize,
+}
+
+/// One sample article shown in the HTML selector preview pane (at most 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlPreviewItem {
+    pub title: String,
+    pub url: Option<String>,
+    pub summary: Option<String>,
+    pub published_at: Option<String>,
+    pub image_url: Option<String>,
+}
+
+/// Result of previewing an HTML page with auto-suggested or user-supplied CSS
+/// selectors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HtmlPreviewResponse {
+    pub doc_url: String,
+    pub page_title: String,
+    pub recipe: Option<HtmlSelectorRecipe>,
+    pub suggestions: Vec<HtmlSelectorSuggestion>,
+    pub total_items: usize,
+    pub samples: Vec<HtmlPreviewItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -33,6 +33,11 @@ import {
   type ParserKey,
 } from "../lib/parsers";
 import { isMac } from "../lib/platform";
+import {
+  enhanceArticleHtml,
+  hasCodeBlocks,
+  hasMathDelimiters,
+} from "../lib/richRender";
 import { tagColor } from "../lib/tagColors";
 import { usePlayer } from "../player";
 import {
@@ -49,6 +54,7 @@ import Icon from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import Lightbox from "./Lightbox";
 import MutePhrasePopover from "./MutePhrasePopover";
+import ReaderTypographyPopover from "./ReaderTypographyPopover";
 import RelatedArticles from "./RelatedArticles";
 import TagPicker from "./TagPicker";
 import TriageBadge from "./TriageBadge";
@@ -419,6 +425,12 @@ function Reader({ onToast }: Props) {
     source: string;
     html: string;
   } | null>(null);
+  const [enhancedBody, setEnhancedBody] = useState<{
+    source: string;
+    html: string;
+  } | null>(null);
+  const [typoOpen, setTypoOpen] = useState(false);
+  const typoBtnRef = useRef<HTMLButtonElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const ytIframeRef = useRef<HTMLIFrameElement>(null);
@@ -1372,8 +1384,41 @@ function Reader({ onToast }: Props) {
             ? `<p><em>${t("reader.translating")}</em></p>`
             : baseBody);
   const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
-  const displayBody =
+  const rawDisplayBody =
     proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
+  const displayBody =
+    enhancedBody?.source === rawDisplayBody
+      ? enhancedBody.html
+      : rawDisplayBody;
+
+  useEffect(() => {
+    if (
+      !rawDisplayBody ||
+      (!hasCodeBlocks(rawDisplayBody) && !hasMathDelimiters(rawDisplayBody))
+    ) {
+      setEnhancedBody(null);
+      return;
+    }
+    let alive = true;
+    enhanceArticleHtml(rawDisplayBody)
+      .then((html) => {
+        if (!alive) return;
+        setEnhancedBody(
+          html === rawDisplayBody ? null : { source: rawDisplayBody, html },
+        );
+      })
+      .catch(() => {
+        if (alive) setEnhancedBody(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [rawDisplayBody]);
+
+  useEffect(() => {
+    if (readerView === "web") setTypoOpen(false);
+  }, [readerView]);
+
   const bodyHtml = useMemo(
     () => ({
       __html: displayBody || `<p><em>${t("reader.noContent")}</em></p>`,
@@ -2387,6 +2432,24 @@ function Reader({ onToast }: Props) {
           </button>
         )}
         <div className="tb-btn spacer" />
+        <button
+          ref={typoBtnRef}
+          type="button"
+          className={`tb-btn tb-aa ${typoOpen ? "on" : ""}`}
+          title={t("reader.tbTypography")}
+          aria-label={t("reader.tbTypography")}
+          aria-haspopup="dialog"
+          aria-expanded={typoOpen}
+          onClick={() => setTypoOpen((v) => !v)}
+        >
+          Aa
+        </button>
+        {typoOpen && (
+          <ReaderTypographyPopover
+            anchorRef={typoBtnRef}
+            onClose={() => setTypoOpen(false)}
+          />
+        )}
         {a.url && (
           <button
             type="button"

@@ -2086,7 +2086,9 @@ const ArticleListRow = memo(function ArticleListRow({
           // feed (it literally is one — served by the local
           // engine), so it gets no source badge.
           feed.sourceType !== "rsshub" && (
-            <span className="src-badge">{feed.sourceType}</span>
+            <span className="src-badge">
+              {feed.sourceType === "html_selector" ? "web" : feed.sourceType}
+            </span>
           )
         )}
         <span className="art-sep">·</span>
