@@ -6513,13 +6513,6 @@ pub async fn list_topics(state: State<'_, AppState>) -> AppResult<Vec<Topic>> {
 }
 
 #[tauri::command]
-pub async fn list_topic_overviews(
-    state: State<'_, AppState>,
-) -> AppResult<Vec<TopicOverview>> {
-    state.db.read(db::list_topic_overviews).await
-}
-
-#[tauri::command]
 pub async fn create_topic(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -8510,15 +8503,35 @@ mod tests {
             },
             "ok",
         );
-        let rows = db::list_ai_usage(&conn, 0).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT task_kind, tier, provider, input_tokens, output_tokens, status, estimated_usd
+                 FROM ai_usage_logs ORDER BY id DESC",
+            )
+            .unwrap();
+        let rows: Vec<(String, String, String, i64, i64, String, f64)> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].task_kind, "summary");
-        assert_eq!(rows[0].tier, "fast");
-        assert_eq!(rows[0].provider, "openai");
-        assert_eq!(rows[0].input_tokens, 1_000);
-        assert_eq!(rows[0].output_tokens, 500);
-        assert_eq!(rows[0].status, "ok");
-        assert!(rows[0].estimated_usd > 0.0);
+        assert_eq!(rows[0].0, "summary");
+        assert_eq!(rows[0].1, "fast");
+        assert_eq!(rows[0].2, "openai");
+        assert_eq!(rows[0].3, 1_000);
+        assert_eq!(rows[0].4, 500);
+        assert_eq!(rows[0].5, "ok");
+        assert!(rows[0].6 > 0.0);
     }
 
     #[test]
@@ -8759,10 +8772,17 @@ mod tests {
             },
             "ok",
         );
-        let rows = db::list_ai_usage(&conn, 0).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT is_local, estimated_usd FROM ai_usage_logs ORDER BY id DESC")
+            .unwrap();
+        let rows: Vec<(bool, f64)> = stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)? != 0, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].is_local);
-        assert_eq!(rows[0].estimated_usd, 0.0);
+        assert!(rows[0].0);
+        assert_eq!(rows[0].1, 0.0);
         assert_eq!(db::current_month_cloud_usd(&conn).unwrap(), 0.0);
     }
 }
