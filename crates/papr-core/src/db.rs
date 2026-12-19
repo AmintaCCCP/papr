@@ -1732,7 +1732,7 @@ pub fn edit_feed_url(
 // ─────────────────────────── newsletter sources ───────────────────────────
 
 /// One configured email-newsletter source: the backing feed plus its IMAP
-/// connection details. Mirrors the `commands::NewsletterSource` payload.
+/// connection details.
 pub struct NewsletterSourceRow {
     pub feed_id: i64,
     pub title: String,
