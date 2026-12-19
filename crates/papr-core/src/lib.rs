@@ -13,6 +13,7 @@
 pub mod ai;
 pub mod db;
 pub mod dedup;
+pub mod dedup_bench;
 pub mod embeddings;
 pub mod error;
 pub mod extraction;
