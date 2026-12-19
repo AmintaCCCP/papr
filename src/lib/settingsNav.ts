@@ -105,6 +105,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "deepl",
       "bing",
       "target language",
+      "read aloud",
+      "tts",
+      "speech",
+      "voice",
+      "auto scroll",
     ],
   },
 
