@@ -1,13 +1,17 @@
 import type { Virtualizer } from "@tanstack/react-virtual";
 import { type RefObject, useCallback, useEffect, useRef } from "react";
 
-/** The row under the viewport's top edge: its article id and its index in
+/** The row under the viewport's top edge: its article id, its index in
  *  the *display* order (the same dedupe + importance ordering the list
- *  renders). Feeds the prepend scroll compensation in ArticleList, which
- *  measures how far this row shifted once a fetched page landed. */
+ *  renders), and its pixel offset relative to the viewport's top edge
+ *  (`top.start - el.scrollTop`, <= 0 when scrolled partway into the row).
+ *  Feeds the prepend scroll compensation in ArticleList, which keeps this row
+ *  anchored at the exact same viewport offset once a fetched page lands and
+ *  newly prepended rows finish measuring. */
 export interface ViewportAnchor {
   id: number;
   index: number;
+  offsetInViewport: number;
 }
 
 interface Options {
@@ -70,7 +74,11 @@ export function useViewportAnchor({
     const top = virtualizer.getVirtualItemForOffset(el.scrollTop);
     const item = top ? items[top.index] : undefined;
     if (!item || !top) return null;
-    const anchor = { id: item.id, index: top.index };
+    const anchor: ViewportAnchor = {
+      id: item.id,
+      index: top.index,
+      offsetInViewport: top.start - el.scrollTop,
+    };
     anchorRef.current = anchor;
     return anchor;
   }, [scrollRef, virtualizer, items]);

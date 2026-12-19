@@ -20,7 +20,11 @@ vi.hoisted(() => {
   }
 });
 
-const h = vi.hoisted(() => ({ preview: vi.fn(), suggest: vi.fn() }));
+const h = vi.hoisted(() => ({
+  preview: vi.fn(),
+  suggest: vi.fn(),
+  createTopic: vi.fn(),
+}));
 
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
@@ -28,6 +32,7 @@ vi.mock("../api", async (importOriginal) => {
     ...actual,
     topicPreviewMatches: h.preview,
     topicSuggestTags: h.suggest,
+    createTopic: h.createTopic,
   };
 });
 
@@ -252,5 +257,26 @@ describe("TopicEditorDialog", () => {
     } finally {
       window.removeEventListener("papr:open-settings", onOpen);
     }
+  });
+
+  it("formats structured Tauri errors with errorText instead of [object Object]", async () => {
+    h.createTopic.mockRejectedValueOnce({
+      code: "database",
+      detail: "UNIQUE constraint failed",
+    });
+    const { container, findByRole } = render(
+      <TopicEditorDialog onSaved={() => {}} onClose={() => {}} />,
+    );
+    const nameInput = container.querySelector<HTMLInputElement>(
+      ".topic-dialog-body input",
+    )!;
+    fireEvent.change(nameInput, { target: { value: "Rust" } });
+    fireEvent.click(
+      container.querySelector<HTMLButtonElement>(".s-btn.primary")!,
+    );
+
+    const alert = await findByRole("alert");
+    expect(alert.textContent).not.toContain("[object Object]");
+    expect(alert.textContent).toContain("UNIQUE constraint failed");
   });
 });

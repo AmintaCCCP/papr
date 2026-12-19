@@ -260,6 +260,7 @@ export default function TriageDedupSettingsSection({
               <button
                 type="button"
                 aria-label={t("triage.removeSignal")}
+                title={t("triage.removeSignal")}
                 onClick={() => {
                   void api
                     .triageDeleteInterestSignal(s.tagNorm)
