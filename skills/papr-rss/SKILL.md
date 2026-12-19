@@ -83,6 +83,22 @@ papr list --topic <id>                         # articles in a topic swimlane
 papr sync status | papr sync run   # reconcile read/starred + subscriptions with FreshRSS/Miniflux
 ```
 
+## MCP Server (Claude Desktop, Cursor, Windsurf)
+
+`papr mcp` runs a local Model Context Protocol (MCP) JSON-RPC 2.0 server over
+stdio with no background daemon or TCP port. It defaults to read-only mode so
+clients can search, read articles, inspect briefings, topics, and highlights
+without mutating the database; pass `--allow-writes` to enable state changes,
+highlighting, tagging, and feed refresh.
+
+```sh
+papr mcp                            # start stdio MCP server (read-only by default)
+papr mcp --read-only                # explicit read-only mode (write tools omitted & rejected)
+papr mcp --allow-writes             # enable write tools (mark, highlight, tag, refresh)
+papr setup --app cursor             # register MCP config for Cursor (or claude-desktop / windsurf / mcp)
+papr setup --print                  # print a copyable mcpServers JSON snippet
+```
+
 There are no summarize/ask/digest/translate commands: you are the language
 model, so read the text with `papr read <id>` (or gather candidates with
 `papr search`) and summarize, answer or translate it yourself — no second AI

@@ -189,6 +189,7 @@ pub async fn refresh_all(
     let _ = app.emit("feeds-updated", total_new);
 
     notify::notify_new_articles(app, total_new).await;
+    crate::integrations::spawn_post_commit_rule_effects(app, summary.post_commit_effects);
 
     // Reconcile read/starred state with the sync server, if one is connected.
     // A sync mutates article state and may add feeds, so emit `feeds-updated`
