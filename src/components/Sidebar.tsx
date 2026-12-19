@@ -811,8 +811,7 @@ function Sidebar({
   };
 
   return (
-    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-    <div className="sidebar" role="navigation">
+    <nav className="sidebar" aria-label={t("sidebar.navigation")}>
       {isMac && <div className="titlebar" data-tauri-drag-region />}
 
       {isMac && (
@@ -1275,7 +1274,7 @@ function Sidebar({
           />
         )}
       </Suspense>
-    </div>
+    </nav>
   );
 }
 

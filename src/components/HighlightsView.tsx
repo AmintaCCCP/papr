@@ -482,9 +482,9 @@ export default function HighlightsView({ onToast }: Props) {
     >
       <div className={`list-head highlights-head${isMac ? " is-mac" : ""}`}>
         <div className="list-head-row">
-          <h1 className="list-title">
+          <h2 className="list-title">
             <span className="list-title-text">{t("smart.highlights")}</span>
-          </h1>
+          </h2>
           <span className="hl-lib-count">
             {filtered.length}
             {hasFilters ? ` / ${allItems.length}` : ""}

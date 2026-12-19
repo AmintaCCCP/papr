@@ -999,6 +999,9 @@ export default function App() {
   return (
     <>
       <div className="app-shell">
+        <a className="skip-link" href="#main-content">
+          {t("common.skipToContent")}
+        </a>
         <BudgetGuardBanner />
         <div
           className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${isZeroFeed ? "welcome-mode" : briefingOpen ? "briefing-mode" : ""}`}

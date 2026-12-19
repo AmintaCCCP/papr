@@ -22,7 +22,8 @@
     "resetFilters": "重置筛选",
     "clearFilters": "清除筛选",
     "loadingMore": "正在加载更多…",
-    "loadMoreError": "无法加载更多内容。"
+    "loadMoreError": "无法加载更多内容。",
+    "skipToContent": "跳至主要内容"
   },
   "crash": {
     "title": "出了点问题",
@@ -1139,6 +1140,7 @@
     }
   },
   "sidebar": {
+    "navigation": "侧边栏导航",
     "searchArticles": "搜索文章",
     "library": "资料库",
     "feeds": "订阅源",

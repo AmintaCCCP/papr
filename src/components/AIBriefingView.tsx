@@ -276,8 +276,12 @@ export default function AIBriefingView() {
   );
 
   return (
-    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-    <div className="briefing-view" role="main" aria-label={t("briefing.title")}>
+    <main
+      className="briefing-view"
+      id="main-content"
+      tabIndex={-1}
+      aria-label={t("briefing.title")}
+    >
       <div
         className="briefing-header"
         {...(isMac && { "data-tauri-drag-region": true })}
@@ -286,7 +290,7 @@ export default function AIBriefingView() {
           <span className="accent-ico">
             <Icon name="sparkle" size={16} />
           </span>
-          <h2>{t("briefing.title")}</h2>
+          <span className="briefing-title-text">{t("briefing.title")}</span>
         </div>
 
         <div className="briefing-controls">
@@ -416,13 +420,17 @@ export default function AIBriefingView() {
 
         <div className="briefing-content-scroll">
           {!streaming && briefings.isLoading ? (
-            <ListSkeleton variant="article" />
+            <>
+              <h1 className="sr-only">{t("briefing.title")}</h1>
+              <ListSkeleton variant="article" />
+            </>
           ) : !streaming && briefings.isError ? (
             <StateView
               variant="error"
               framed
               icon="alert"
               title={t("briefing.loadError")}
+              titleAs="h1"
               description={t("briefing.loadErrorDesc")}
               action={{
                 label: t("common.retry"),
@@ -441,6 +449,7 @@ export default function AIBriefingView() {
               variant="empty"
               icon="sparkle"
               title={t("briefing.emptyTitle")}
+              titleAs="h1"
               description={t("briefing.emptyDesc")}
               action={{
                 label: t("briefing.generateNow"),
@@ -452,7 +461,7 @@ export default function AIBriefingView() {
             />
           ) : (
             <article className="article reader-content briefing-article">
-              {!streaming && activeBriefing && (
+              {!streaming && activeBriefing ? (
                 <div className="briefing-article-head">
                   <div>
                     <h1 className="article-title">{activeBriefing.title}</h1>
@@ -475,6 +484,8 @@ export default function AIBriefingView() {
                     {t("briefing.askFollowUp")}
                   </button>
                 </div>
+              ) : (
+                <h1 className="sr-only">{t("briefing.title")}</h1>
               )}
               {streaming && !streamText && (
                 <div className="ai-loading" style={{ padding: "24px 0" }}>
@@ -497,6 +508,6 @@ export default function AIBriefingView() {
           )}
         </div>
       </div>
-    </div>
+    </main>
   );
 }
