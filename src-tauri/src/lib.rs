@@ -8,6 +8,7 @@
 // `crate::ingestion`, etc. unchanged.
 pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, models, opml, sanitize, search, sync, topics, triage};
 
+mod ai_pipelines;
 mod backing;
 mod commands;
 // Article integrations — Cubox / Readwise / Instapaper / Outline / Readeck /
