@@ -22,7 +22,8 @@
     "resetFilters": "Reset filters",
     "clearFilters": "Clear filters",
     "loadingMore": "Loading more…",
-    "loadMoreError": "Couldn’t load more items."
+    "loadMoreError": "Couldn’t load more items.",
+    "skipToContent": "Skip to main content"
   },
   "crash": {
     "title": "Something went wrong",
@@ -49,7 +50,16 @@
     "speedValue": "Playback speed, {{rate}}× — click to change",
     "openArticle": "Open article: {{title}}",
     "close": "Close player",
-    "loadError": "Couldn't play this episode"
+    "loadError": "Couldn't play this episode",
+    "prevSentence": "Previous sentence",
+    "nextSentence": "Next sentence",
+    "seekSentence": "Jump to sentence",
+    "sentenceProgress": "Sentence {{current}} of {{total}}",
+    "voice": "Voice",
+    "voiceDefault": "System default",
+    "ttsUnsupported": "Read aloud isn't supported in this webview",
+    "ttsNoVoices": "No system voices are available for read aloud",
+    "ttsError": "Couldn't read this article aloud"
   },
   "smart": {
     "all": "All Articles",
@@ -373,6 +383,8 @@
     "resizeAiChat": "Drag to resize the chat sidebar",
     "tbToggleFullText": "Toggle full text / summary",
     "tbExtractFullText": "Extract full text",
+    "tbReadAloud": "Read aloud",
+    "tbReadAloudPause": "Pause read aloud",
     "tbToggleTranscript": "Toggle transcript / description",
     "tbExtractTranscript": "Extract transcript",
     "tbTranslate": "Translate article",
@@ -384,6 +396,7 @@
     "tbShare": "Share",
     "tbTags": "Tags",
     "tbFocusMode": "Focus mode (F)",
+    "tbTypography": "Reading appearance",
     "tbOpenInBrowser": "Open in browser (⌘O)",
     "tbWebView": "Open original page here",
     "tbOutline": "Outline",
@@ -531,8 +544,20 @@
       "serif": "Serif",
       "sans": "Sans-serif",
       "hyperlegible": "Hyperlegible",
+      "mono": "Monospace",
+      "systemSerif": "System serif",
+      "systemSans": "System sans",
+      "customFont": "Custom",
+      "customFontLabel": "Custom font family",
+      "customFontPlaceholder": "e.g. Georgia, PingFang SC",
       "fontSize": "Font size",
       "lineHeight": "Line spacing",
+      "paragraphGap": "Paragraph spacing",
+      "letterSpacing": "Letter spacing",
+      "alignment": "Text alignment",
+      "alignLeft": "Left",
+      "alignJustify": "Justify",
+      "resetTypography": "Reset defaults",
       "layout": "Layout",
       "maxWidth": "Body max width",
       "readingTime": "Show estimated reading time",
@@ -540,7 +565,12 @@
       "openModeTitle": "Open mode",
       "defaultOpenMode": "Open articles as",
       "defaultOpenModeDesc": "How articles open by default — individual feeds can override this in Subscriptions",
-      "translation": "Translation"
+      "translation": "Translation",
+      "readAloud": "Read Aloud",
+      "ttsVoice": "Voice",
+      "ttsVoiceDesc": "System speech voice used for reading articles aloud",
+      "ttsAutoScroll": "Auto-scroll active sentence",
+      "ttsAutoScrollDesc": "Smoothly scroll the article to keep the spoken sentence in view"
     },
     "triage": {
       "dedupTitle": "Smart deduplication"
@@ -1126,6 +1156,7 @@
     }
   },
   "sidebar": {
+    "navigation": "Sidebar navigation",
     "searchArticles": "Search articles",
     "library": "Library",
     "feeds": "Feeds",

@@ -19,18 +19,19 @@
 
   --ink: #1A1816;
   --ink-2: #3A3733;
-  --muted: #7A756C;
-  --muted-2: #A8A39A;
-  --hair: rgba(20, 18, 16, 0.08);
-  --hair-strong: rgba(20, 18, 16, 0.14);
+  --muted: #68635B;
+  --muted-2: #736E65;
+  --hair: rgba(20, 18, 16, 0.48);
+  --hair-strong: rgba(20, 18, 16, 0.56);
   --hover: rgba(20, 18, 16, 0.04);
   --selected: rgba(20, 18, 16, 0.06);
 
   /* accent — terracotta clay */
-  --accent: oklch(0.60 0.13 38);
+  --accent: oklch(0.53 0.13 38);
   --accent-soft: oklch(0.94 0.04 50);
   --accent-ink: oklch(0.42 0.10 38);
   --on-accent: #FFFEFA;
+  --on-solid: #FFFFFF;
   --favicon-surface: #FFFEFA;
 
   /* status — one red, one green, one amber; flipped per theme below */
@@ -39,7 +40,7 @@
   --danger-line: oklch(0.87 0.06 28);
   --success: oklch(0.45 0.10 150);
   --success-soft: oklch(0.93 0.045 150);
-  --warn: oklch(0.62 0.18 35);
+  --warn: oklch(0.51 0.16 35);
   /* a filled-danger button colour that holds white text in either theme */
   --danger-solid: oklch(0.53 0.18 28);
   /* the toast pill inverts per theme, so its alert icon must invert too */
@@ -60,6 +61,7 @@
   --settings-row-py: 12px;
   --card-py: 10px;
   --card-gap: 10px;
+  --target-min: 24px;
 
   /* type — bundled variable woff2 first (see main.tsx), then platform
      fallbacks so a missing/blocked font doesn't drop to a system serif. */
@@ -68,6 +70,20 @@
   --mono: 'JetBrains Mono Variable', 'JetBrains Mono', ui-monospace, 'Cascadia Mono', 'Cascadia Code', 'SF Mono', Menlo, Consolas, monospace;
 
   --reader-font: var(--serif);
+
+  /* syntax highlighting — Editorial Quiet, light */
+  --hljs-comment: oklch(0.54 0.015 55);
+  --hljs-keyword: oklch(0.49 0.14 34);
+  --hljs-string: oklch(0.45 0.10 148);
+  --hljs-number: oklch(0.50 0.13 62);
+  --hljs-title: oklch(0.44 0.11 255);
+  --hljs-attr: oklch(0.48 0.10 205);
+  --hljs-builtin: oklch(0.47 0.12 310);
+  --hljs-meta: oklch(0.52 0.07 75);
+  --hljs-addition: oklch(0.42 0.11 150);
+  --hljs-addition-bg: oklch(0.93 0.04 150);
+  --hljs-deletion: oklch(0.48 0.16 28);
+  --hljs-deletion-bg: oklch(0.94 0.04 28);
 
   --col-sidebar: 248px;
   --col-list: 388px;
@@ -86,6 +102,20 @@
   --success-soft: oklch(0.30 0.06 150);
   --warn: oklch(0.70 0.16 40);
   --toast-alert: oklch(0.50 0.17 28);
+
+  /* syntax highlighting — Editorial Quiet, dark */
+  --hljs-comment: oklch(0.58 0.012 55);
+  --hljs-keyword: oklch(0.74 0.12 42);
+  --hljs-string: oklch(0.74 0.10 148);
+  --hljs-number: oklch(0.77 0.12 72);
+  --hljs-title: oklch(0.76 0.10 245);
+  --hljs-attr: oklch(0.75 0.09 198);
+  --hljs-builtin: oklch(0.76 0.11 305);
+  --hljs-meta: oklch(0.72 0.06 75);
+  --hljs-addition: oklch(0.74 0.12 150);
+  --hljs-addition-bg: oklch(0.28 0.06 150);
+  --hljs-deletion: oklch(0.72 0.15 28);
+  --hljs-deletion-bg: oklch(0.28 0.07 28);
 }
 
 [data-palette="paper"][data-mode="dark"] {
@@ -114,23 +144,23 @@
 
   --ink: oklch(0.930 0.006 50);     /* #ebe7e4 — soft warm white, never #fff */
   --ink-2: oklch(0.800 0.006 48);
-  --muted: oklch(0.605 0.006 45);
-  --muted-2: oklch(0.455 0.006 44);
+  --muted: oklch(0.675 0.006 45);
+  --muted-2: oklch(0.630 0.006 44);
   /* Hairlines do real work here — they're what makes the stepped panes read as
      crisp divisions rather than a soft blur, so they're a touch stronger. */
-  --hair: rgba(246, 240, 238, 0.09);
-  --hair-strong: rgba(246, 240, 238, 0.15);
+  --hair: rgba(246, 240, 238, 0.36);
+  --hair-strong: rgba(246, 240, 238, 0.46);
   --hover: rgba(246, 240, 238, 0.05);
   --selected: rgba(246, 240, 238, 0.07);
 
   /* One accent, used rarely. Terracotta clay, calm — it tints small marks (the
      active dot, a link, a tag), never floods a whole surface. */
-  --accent: oklch(0.70 0.115 42);   /* #da8564 */
+  --accent: oklch(0.74 0.13 45);
   /* The selected/active wash: a restrained warm tone that lifts off the stepped
      surfaces enough to register, without the loud orange block of before. */
   --accent-soft: oklch(0.34 0.045 44); /* #4c3025 */
   --accent-ink: oklch(0.78 0.10 44);
-  --on-accent: #FAF8F4;
+  --on-accent: #1A1816;
   --favicon-surface: #F6F3EC;
 
   /* Status colours are hoisted to [data-mode="dark"] (shared by all dark
@@ -184,10 +214,10 @@
 
   --ink: #1D1D1F;                   /* near-black cool */
   --ink-2: #3A3A3C;
-  --muted: #6E6E73;
-  --muted-2: #8E8E93;
-  --hair: rgba(60, 60, 67, 0.11);   /* cool-grey separators, macOS style */
-  --hair-strong: rgba(60, 60, 67, 0.18);
+  --muted: #636368;
+  --muted-2: #6C6C72;
+  --hair: rgba(60, 60, 67, 0.58);   /* cool-grey separators, macOS style */
+  --hair-strong: rgba(60, 60, 67, 0.62);
   --hover: rgba(60, 60, 67, 0.05);
   --selected: rgba(0, 122, 255, 0.12);
 
@@ -212,10 +242,10 @@
 
   --ink: #E6E8EC;                   /* cool near-white */
   --ink-2: #B9BDC5;
-  --muted: #868B95;
-  --muted-2: #5C616B;
-  --hair: rgba(220, 226, 235, 0.09);
-  --hair-strong: rgba(220, 226, 235, 0.15);
+  --muted: #8E939D;
+  --muted-2: #888D97;
+  --hair: rgba(220, 226, 235, 0.42);
+  --hair-strong: rgba(220, 226, 235, 0.52);
   --hover: rgba(220, 226, 235, 0.05);
   --selected: rgba(10, 132, 255, 0.22);
 
@@ -225,7 +255,7 @@
   --shadow-ring: 0 0 0 1px rgba(0, 0, 0, 0.3);
 
   --accent-soft: rgba(10, 132, 255, 0.20);
-  --on-accent: #FFFFFF;
+  --on-accent: #0B0D10;
   --favicon-surface: #F2F2F5;
 }
 
@@ -245,8 +275,8 @@
   --ink-2: #1A1A1A;
   --muted: #595959;                 /* still AA on white */
   --muted-2: #757575;
-  --hair: rgba(0, 0, 0, 0.22);      /* strong, defined dividers */
-  --hair-strong: rgba(0, 0, 0, 0.40);
+  --hair: rgba(0, 0, 0, 0.42);      /* strong, defined dividers */
+  --hair-strong: rgba(0, 0, 0, 0.56);
   --hover: rgba(0, 0, 0, 0.06);
   --selected: rgba(0, 87, 217, 0.14);
 
@@ -271,8 +301,8 @@
   --ink-2: #E0E0E0;
   --muted: #B0B0B0;
   --muted-2: #8A8A8A;
-  --hair: rgba(255, 255, 255, 0.24);
-  --hair-strong: rgba(255, 255, 255, 0.42);
+  --hair: rgba(255, 255, 255, 0.36);
+  --hair-strong: rgba(255, 255, 255, 0.46);
   --hover: rgba(255, 255, 255, 0.08);
   --selected: rgba(10, 132, 255, 0.30);
 
@@ -282,7 +312,7 @@
   --shadow-ring: 0 0 0 1px rgba(255, 255, 255, 0.14);
 
   --accent-soft: rgba(10, 132, 255, 0.24);
-  --on-accent: #FFFFFF;
+  --on-accent: #000000;
   --favicon-surface: #FFFFFF;
 }
 
@@ -591,14 +621,17 @@ button { font-family: inherit; }
   gap: 2px;
 }
 .sb-section-title button {
+  min-width: var(--target-min);
+  min-height: var(--target-min);
   background: none;
   border: 0;
   color: var(--muted);
   cursor: pointer;
-  padding: 2px;
+  padding: 0;
   border-radius: 4px;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
 }
 .sb-section-title button:hover { background: var(--hover); color: var(--ink-2); }
 .sb-section-title button.active { color: var(--accent); }
@@ -692,7 +725,7 @@ button { font-family: inherit; }
   justify-content: center;
   font-size: 10px;
   font-weight: 700;
-  color: var(--on-accent);
+  color: var(--on-solid);
   flex-shrink: 0;
   font-family: var(--ui);
   overflow: hidden;
@@ -1420,24 +1453,48 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: calc(var(--reader-size, 17px) + var(--reader-font-adjust, 0px));
   line-height: var(--reader-leading, 1.65);
   color: var(--ink);
-  letter-spacing: 0.003em;
+  letter-spacing: var(--reader-letter-spacing, 0.003em);
+  text-align: var(--reader-align, left);
+  hyphens: var(--reader-hyphens, manual);
   /* Break long unbreakable strings (e.g. a bare URL in the text) instead of
      letting them overflow the reading column. */
   overflow-wrap: break-word;
 }
 .article { max-width: var(--reader-width, 680px); }
-.article-body p { margin: 0 0 1.05em; }
+.article-body p { margin: 0 0 var(--reader-paragraph-gap, 1.05em); }
+.article-body h1 {
+  font-size: 1.55em;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  margin: 1.8em 0 0.6em;
+  line-height: 1.25;
+}
 .article-body h2 {
-  font-size: 22px;
+  font-size: 1.32em;
   font-weight: 650;
   letter-spacing: -0.01em;
   margin: 1.8em 0 0.6em;
   line-height: 1.25;
 }
 .article-body h3 {
-  font-size: 18px;
+  font-size: 1.14em;
   font-weight: 650;
   margin: 1.5em 0 0.4em;
+  line-height: 1.3;
+}
+.article-body h4 {
+  font-size: 1.04em;
+  font-weight: 600;
+  margin: 1.4em 0 0.4em;
+  line-height: 1.35;
+}
+.article-body pre,
+.article-body code,
+.article-body blockquote,
+.article-body figcaption,
+.article-body .x-tweet-head {
+  text-align: left;
+  hyphens: manual;
 }
 .article-body blockquote {
   margin: 1.4em 0;
@@ -1468,6 +1525,194 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   color: var(--ink-2);
 }
 .article-body pre code { background: transparent; padding: 0; }
+.article-body .hljs { color: var(--ink-2); background: transparent; }
+.article-body .hljs-comment,
+.article-body .hljs-quote { color: var(--hljs-comment); font-style: italic; }
+.article-body .hljs-keyword,
+.article-body .hljs-selector-tag,
+.article-body .hljs-subst,
+.article-body .hljs-doctag { color: var(--hljs-keyword); }
+.article-body .hljs-string,
+.article-body .hljs-regexp,
+.article-body .hljs-template-tag,
+.article-body .hljs-template-variable { color: var(--hljs-string); }
+.article-body .hljs-number,
+.article-body .hljs-literal,
+.article-body .hljs-variable,
+.article-body .hljs-link { color: var(--hljs-number); }
+.article-body .hljs-title,
+.article-body .hljs-section,
+.article-body .hljs-selector-id,
+.article-body .hljs-selector-class { color: var(--hljs-title); }
+.article-body .hljs-attr,
+.article-body .hljs-attribute,
+.article-body .hljs-property,
+.article-body .hljs-name { color: var(--hljs-attr); }
+.article-body .hljs-built_in,
+.article-body .hljs-type,
+.article-body .hljs-class .hljs-title,
+.article-body .hljs-params { color: var(--hljs-builtin); }
+.article-body .hljs-meta,
+.article-body .hljs-symbol,
+.article-body .hljs-bullet { color: var(--hljs-meta); }
+.article-body .hljs-addition { color: var(--hljs-addition); background: var(--hljs-addition-bg); }
+.article-body .hljs-deletion { color: var(--hljs-deletion); background: var(--hljs-deletion-bg); }
+.article-body .hljs-emphasis { font-style: italic; }
+.article-body .hljs-strong { font-weight: 600; }
+
+.article-body .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
+  margin: 1.1em 0;
+  text-align: center;
+}
+.article-body .katex {
+  font-size: 1.05em;
+}
+
+/* ── Live reader typography popover ── */
+.tb-btn.tb-aa {
+  font-family: var(--serif);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  width: auto;
+  min-width: 30px;
+  padding: 0 7px;
+}
+.reader-typo-pop {
+  position: fixed;
+  z-index: 90;
+  width: 320px;
+  max-height: calc(100vh - 72px);
+  overflow-y: auto;
+  background: var(--panel-2);
+  border: 1px solid var(--hair-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-pop);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  font-family: var(--ui);
+  color: var(--ink);
+}
+.reader-typo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.reader-typo-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.reader-typo-reset {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 5px;
+}
+.reader-typo-reset:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.reader-typo-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.reader-typo-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.reader-typo-val {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.reader-typo-fonts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.reader-typo-font-btn {
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink-2);
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms, border-color 120ms, color 120ms;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.reader-typo-font-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.reader-typo-font-btn.on {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+.reader-typo-custom-input {
+  width: 100%;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  color: var(--ink);
+  border-radius: 7px;
+  padding: 6px 9px;
+  font-size: 12.5px;
+  font-family: var(--ui);
+}
+.reader-typo-custom-input:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+.reader-typo-range {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.reader-typo-align {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.reader-typo-align-btn {
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink-2);
+  border-radius: 7px;
+  padding: 6px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.reader-typo-align-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.reader-typo-align-btn.on {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 500;
+}
 .article-body a {
   color: var(--ink);
   text-decoration: underline;
@@ -1890,15 +2135,33 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .ai-history-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: 4px;
+  padding: 2px 4px 2px 0;
   border-radius: 6px;
   font-size: 12px;
-  cursor: pointer;
   color: var(--ink);
 }
 .ai-history-row:hover { background: var(--hover); }
 .ai-history-row.active { background: var(--accent-soft); color: var(--accent-ink); }
+.ai-history-select {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--target-min);
+  display: flex;
+  align-items: center;
+  padding: 4px 4px 4px 8px;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ai-history-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .ai-history-title {
   flex: 1;
   min-width: 0;
@@ -1907,18 +2170,11 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   white-space: nowrap;
 }
 .ai-history-del {
-  background: none;
-  border: none;
-  color: var(--muted);
-  cursor: pointer;
-  padding: 2px;
-  border-radius: 4px;
   opacity: 0;
 }
 .ai-history-row:hover .ai-history-del,
-.ai-history-row:focus-visible .ai-history-del,
-.ai-history-del:focus-visible { opacity: 1; }
-.ai-history-del:hover { color: var(--danger); }
+.ai-history-row:focus-within .ai-history-del { opacity: 1; }
+.ai-history-row .ai-history-del:hover { color: var(--danger); }
 
 .ai-starters {
   display: flex;
@@ -2140,7 +2396,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: center;
   gap: 8px;
 }
-.briefing-title-group h2 {
+.briefing-title-group .briefing-title-text {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
@@ -2210,10 +2466,11 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   color: var(--muted);
 }
 .briefing-history-item {
-  position: relative;
-  padding: var(--card-py) 26px var(--card-py) 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 0 4px 0 0;
   border-radius: 7px;
-  cursor: pointer;
   margin-bottom: 2px;
 }
 .briefing-history-item:hover { background: var(--hover); }
@@ -2221,7 +2478,26 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
+.briefing-history-select {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: var(--card-py) 4px var(--card-py) 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.briefing-history-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .briefing-history-title {
+  display: block;
   font-size: 12.5px;
   font-weight: 500;
   overflow: hidden;
@@ -2236,20 +2512,12 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   margin-top: 2px;
 }
 .briefing-history-del {
-  position: absolute;
-  right: 6px;
-  top: 8px;
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
+  margin-top: calc(var(--card-py) - 4px);
   opacity: 0;
-  padding: 2px;
 }
 .briefing-history-item:hover .briefing-history-del,
-.briefing-history-item:focus-visible .briefing-history-del,
-.briefing-history-del:focus-visible { opacity: 1; }
-.briefing-history-del:hover { color: var(--danger); }
+.briefing-history-item:focus-within .briefing-history-del { opacity: 1; }
+.briefing-history-item .briefing-history-del:hover { color: var(--danger); }
 .briefing-content-scroll {
   overflow-y: auto;
   padding: 28px 36px 48px;
@@ -2264,7 +2532,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   gap: 10px;
   color: var(--muted);
 }
-.briefing-empty h3 {
+.briefing-empty h1 {
   margin: 0;
   font-size: 16px;
   color: var(--ink);
@@ -2299,11 +2567,13 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-family: var(--reader-font);
   font-size: calc(var(--reader-size, 17px) + var(--reader-font-adjust, 0px));
   line-height: var(--reader-leading, 1.65);
-  letter-spacing: 0.003em;
+  letter-spacing: var(--reader-letter-spacing, 0.003em);
+  text-align: var(--reader-align, left);
+  hyphens: var(--reader-hyphens, manual);
   color: var(--ink);
   overflow-wrap: break-word;
 }
-.reader-content .briefing-prose p { margin: 0 0 1.05em; }
+.reader-content .briefing-prose p { margin: 0 0 var(--reader-paragraph-gap, 1.05em); }
 .reader-content .briefing-prose h1,
 .reader-content .briefing-prose h2,
 .reader-content .briefing-prose h3,
@@ -2313,26 +2583,35 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   line-height: 1.25;
 }
 .reader-content .briefing-prose h1 {
-  font-size: 26px;
+  font-size: 1.55em;
   font-weight: 650;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
   margin: 1.8em 0 0.6em;
 }
 .reader-content .briefing-prose h2 {
-  font-size: 22px;
+  font-size: 1.32em;
   font-weight: 650;
   letter-spacing: -0.01em;
   margin: 1.8em 0 0.6em;
 }
 .reader-content .briefing-prose h3 {
-  font-size: 18px;
+  font-size: 1.14em;
   font-weight: 650;
   margin: 1.5em 0 0.4em;
+  line-height: 1.3;
 }
 .reader-content .briefing-prose h4 {
-  font-size: 17px;
+  font-size: 1.04em;
   font-weight: 600;
   margin: 1.4em 0 0.4em;
+  line-height: 1.35;
+}
+.reader-content .briefing-prose pre,
+.reader-content .briefing-prose code,
+.reader-content .briefing-prose blockquote,
+.reader-content .briefing-prose figcaption {
+  text-align: left;
+  hyphens: manual;
 }
 .reader-content .briefing-prose blockquote {
   margin: 1.4em 0;
@@ -2548,10 +2827,16 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
    the label with the plain accent on the glyph — "one accent, used rarely"
    still holds: these rows are the only colour on the empty sheet. */
 .empty-title {
+  margin: 0;
   font-size: 15px;
   font-weight: 600;
   color: var(--ink);
   letter-spacing: -0.01em;
+}
+.empty-message {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
 }
 .empty-actions {
   display: flex;
@@ -3362,7 +3647,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .s-btn.primary.danger {
   background: var(--danger-solid);
   border-color: var(--danger-solid);
-  color: var(--on-accent);
+  color: var(--on-solid);
 }
 .s-btn.primary.danger:hover { background: var(--danger-solid); filter: brightness(0.94); }
 
@@ -3382,6 +3667,27 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .icon-btn:hover { background: var(--hover); color: var(--ink-2); }
 .icon-btn:disabled { opacity: 0.4; cursor: default; }
+
+/* Compact icon button utility: keeps 12px icons visually light while enforcing
+   the WCAG 2.2 SC 2.5.8 24x24px minimum target size via --target-min. */
+.icon-btn-sm {
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  background: none;
+  border: 0;
+  border-radius: 4px;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
+  transition: background .12s, color .12s;
+}
+.icon-btn-sm:hover { background: var(--hover); color: var(--ink-2); }
+.icon-btn-sm:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.icon-btn-sm:disabled { opacity: 0.4; cursor: default; }
 
 /* Feed list (in subscriptions section) */
 .s-feed-row {
@@ -3425,7 +3731,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: flex; align-items: center; justify-content: center;
   font-size: 14px;
   font-weight: 700;
-  color: var(--on-accent);
+  color: var(--on-solid);
   flex-shrink: 0;
 }
 .s-service .info { flex: 1; min-width: 0; }
@@ -3658,7 +3964,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   justify-content: center;
   border: none;
   cursor: pointer;
-  color: var(--on-accent);
+  color: var(--on-solid);
   background: rgba(255, 255, 255, 0.12);
   border-radius: 50%;
   transition: background 0.15s ease;
@@ -4611,6 +4917,61 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .s-text-input:focus { border-color: var(--accent); }
 
+/* ====== Accessibility: screen-reader-only + skip link ====== */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 12px;
+  z-index: 400;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  box-shadow: var(--shadow-pop);
+  transform: translateY(-200%);
+  opacity: 0;
+  pointer-events: none;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.skip-link:focus-visible {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+  clip-path: none;
+  overflow: visible;
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+:root[data-platform="mac"] .skip-link:focus-visible {
+  top: 40px;
+}
+
+#main-content:focus:not(:focus-visible) {
+  outline: none;
+}
+#main-content:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 /* ====== App shell + audio mini-player ====== */
 .app-shell {
   display: flex;
@@ -4712,6 +5073,44 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 /* A live stream / not-yet-loaded track has no finite length to seek within. */
 .player-scrub:disabled { opacity: 0.4; cursor: default; }
+.player-voice {
+  appearance: none;
+  max-width: 150px;
+  height: 28px;
+  padding: 0 24px 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  text-overflow: ellipsis;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 12px) 50%, calc(100% - 8px) 50%;
+  background-size: 4px 4px;
+  background-repeat: no-repeat;
+}
+.player-voice:hover { border-color: var(--hair-strong); }
+.player-voice:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Non-destructive active sentence highlight for Web Speech read-aloud. */
+::highlight(papr-tts-sentence) {
+  background-color: var(--accent-soft);
+}
+.tts-hl-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+.tts-hl-rect {
+  position: absolute;
+  background: var(--accent-soft);
+  border-radius: 3px;
+}
 
 /* ====== Tags ====== */
 .tag-dot {
@@ -7030,8 +7429,13 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   border-bottom: 1px solid var(--hair-strong);
 }
 .topic-timeline-item {
-  position: relative;
   border-bottom: 1px solid var(--hair);
+}
+.topic-timeline-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding-right: 4px;
 }
 /* Milestone card: accent edge + a tint lighter than the `.active` fill, so a
    milestone that is open in the reader still reads as the selected row. */
@@ -7045,12 +7449,13 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 /* The whole row is the hit target, so the empty gutter to the right of a
    short title is clickable too. */
 .topic-timeline-row {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 2px 10px;
-  width: 100%;
-  padding: var(--card-py) 34px var(--card-py) 8px;
+  padding: var(--card-py) 6px var(--card-py) 8px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -7114,26 +7519,18 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 13px;
   color: var(--muted);
 }
-/* Revealed on hover/focus only, absolutely positioned so it never adds a row. */
+/* Revealed on hover/focus only, seated in a sibling flex slot beside the row. */
 .topic-pin-btn {
-  position: absolute;
-  top: 6px;
-  right: 4px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
+  margin-top: calc(var(--card-py) - 2px);
   border: 1px solid var(--hair-strong);
   border-radius: 6px;
   background: var(--panel-2);
   color: var(--muted);
-  cursor: pointer;
   opacity: 0;
   transition: opacity .12s, color .12s, border-color .12s;
 }
 .topic-pin-btn:hover {
+  background: var(--panel-2);
   color: var(--accent);
   border-color: var(--accent);
 }

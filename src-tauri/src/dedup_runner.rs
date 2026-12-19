@@ -695,8 +695,7 @@ pub(crate) async fn run_dedup_job(
             match result {
                 Ok(Some((merged_article_id, title, source_article_ids))) => {
                     let _ = app_task.emit("feeds-updated", 0);
-                    crate::notify::update_badge(&app_task).await;
-                    crate::tray::refresh(&app_task).await;
+                    state_task.flush_unread_surfaces(&app_task).await;
                     sink_task.on_cluster_merged(
                         &state_task,
                         &run_id_task,

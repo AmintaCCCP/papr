@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useSpeechVoices } from "../hooks/useSpeechVoices";
+import { cancelSpeech, resolveVoice } from "../lib/tts";
 import { PLAYBACK_RATES, usePlayer } from "../player";
 import { useUi } from "../store";
 import Icon from "./Icon";
@@ -18,18 +20,25 @@ function clock(s: number): string {
 }
 
 /**
- * Persistent audio mini-player. Mounted once at the app shell, it keeps a
- * podcast episode playing while the user browses other articles. Renders
- * nothing until a track is loaded.
+ * Persistent audio & read-aloud mini-player. Mounted once at the app shell, it
+ * keeps a podcast episode or TTS article session playing while the user browses
+ * other articles. Renders nothing until a track is loaded.
  */
 export default function PlayerBar() {
   const { t } = useTranslation();
   const track = usePlayer((s) => s.track);
   const playing = usePlayer((s) => s.playing);
   const rate = usePlayer((s) => s.rate);
+  const sentenceIndex = usePlayer((s) => s.sentenceIndex);
+  const ttsRevision = usePlayer((s) => s.ttsRevision);
+  const voiceUri = usePlayer((s) => s.voiceUri);
   const setPlaying = usePlayer((s) => s.setPlaying);
   const toggle = usePlayer((s) => s.toggle);
   const setRate = usePlayer((s) => s.setRate);
+  const setSentenceIndex = usePlayer((s) => s.setSentenceIndex);
+  const stepSentence = usePlayer((s) => s.stepSentence);
+  const jumpToSentence = usePlayer((s) => s.jumpToSentence);
+  const setVoiceUri = usePlayer((s) => s.setVoiceUri);
   const close = usePlayer((s) => s.close);
 
   const audioRef = useRef<HTMLAudioElement>(null);
@@ -41,24 +50,65 @@ export default function PlayerBar() {
   // pause must not be mirrored into the store (it would cancel the new track).
   const loadingRef = useRef(false);
 
-  // Load a new src and reset the timeline when the track changes.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
+  // Web Speech TTS state.
+  const {
+    supported: ttsSupported,
+    voices,
+    ready: voicesReady,
+    refresh: refreshVoices,
+  } = useSpeechVoices();
+  const [ttsError, setTtsError] = useState<string | null>(null);
+  // Monotonically increasing token so stale onend/onerror callbacks from
+  // cancelled utterances are always ignored.
+  const speakTokenRef = useRef(0);
+  // True once the final sentence of a TTS session finishes naturally, so
+  // pressing Play again restarts from sentence 0.
+  const ttsEndedRef = useRef(false);
+
+  const isAudio = track?.kind === "audio";
+  const isTts = track?.kind === "tts";
+  const audioSrc = isAudio ? track.src : null;
+
+  // Cancel any active speechSynthesis on app unload or PlayerBar unmount so
+  // orphaned speech never continues after the window closes.
+  useEffect(() => {
+    const onUnload = () => cancelSpeech();
+    window.addEventListener("beforeunload", onUnload);
+    window.addEventListener("pagehide", onUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("pagehide", onUnload);
+      cancelSpeech();
+    };
+  }, []);
+
+  // Load a new src and reset the timeline when an audio track changes, or
+  // stop the <audio> element cleanly when switching to TTS / closing.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: audioSrc tracks the active audio enclosure URL
   useEffect(() => {
     const el = audioRef.current;
-    if (!el || !track) return;
+    if (!el) return;
+    if (!audioSrc) {
+      loadingRef.current = true;
+      el.pause();
+      el.removeAttribute("src");
+      setTime(0);
+      setDuration(0);
+      setFailed(false);
+      return;
+    }
     loadingRef.current = true;
-    el.src = track.src;
+    el.src = audioSrc;
     el.load();
     setTime(0);
     setDuration(0);
     setFailed(false);
-  }, [track?.src]);
+  }, [audioSrc]);
 
-  // Reflect play/pause intent onto the element.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
+  // Reflect play/pause intent onto the <audio> element for podcast tracks.
   useEffect(() => {
     const el = audioRef.current;
-    if (!el || !track) return;
+    if (!el || !audioSrc) return;
     if (playing) {
       // Re-requesting playback of a track that previously failed (same src,
       // so the track-change effect above does not re-run) should retry the
@@ -77,7 +127,7 @@ export default function PlayerBar() {
     } else {
       el.pause();
     }
-  }, [playing, track?.src, setPlaying, failed]);
+  }, [playing, audioSrc, setPlaying, failed]);
 
   // Keep the element's speed in sync with the store. `defaultPlaybackRate` is
   // set alongside `playbackRate` because loading a new src resets the live
@@ -85,14 +135,137 @@ export default function PlayerBar() {
   // without this a track switch would silently snap the user's chosen speed
   // back to 1×. The `onLoadedMetadata` handler re-asserts it after the load
   // actually completes, which is when the reset would otherwise land.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
+  // biome-ignore lint/correctness/useExhaustiveDependencies: audioSrc re-applies playbackRate whenever a new audio src loads
   useEffect(() => {
     const el = audioRef.current;
     if (el) {
       el.defaultPlaybackRate = rate;
       el.playbackRate = rate;
     }
-  }, [rate, track?.src]);
+  }, [rate, audioSrc]);
+
+  // Reset TTS error & ended flag whenever a new TTS session is loaded or closed.
+  const ttsSessionKey = isTts ? `${track.articleId}:${track.bodyVersion}` : "";
+  // biome-ignore lint/correctness/useExhaustiveDependencies: ttsSessionKey intentionally triggers reset on session change
+  useEffect(() => {
+    ttsEndedRef.current = false;
+    setTtsError(null);
+    if (!isTts) {
+      speakTokenRef.current += 1;
+      cancelSpeech();
+    }
+  }, [isTts, ttsSessionKey]);
+
+  // Drive window.speechSynthesis sentence by sentence when a TTS track is active.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: ttsRevision intentionally triggers re-speaking on explicit seeks/restarts
+  useEffect(() => {
+    if (!isTts || !track) return;
+
+    if (!ttsSupported) {
+      setTtsError(t("player.ttsUnsupported"));
+      if (playing) setPlaying(false);
+      return;
+    }
+
+    if (voicesReady && voices.length === 0) {
+      setTtsError(t("player.ttsNoVoices"));
+      if (playing) setPlaying(false);
+      return;
+    }
+
+    if (voices.length > 0 && ttsError === t("player.ttsNoVoices")) {
+      setTtsError(null);
+    }
+
+    if (!playing) {
+      speakTokenRef.current += 1;
+      cancelSpeech();
+      return;
+    }
+
+    if (!voicesReady) return;
+
+    const sentence = track.sentences[sentenceIndex];
+    if (!sentence) {
+      setPlaying(false);
+      return;
+    }
+
+    ttsEndedRef.current = false;
+    setTtsError(null);
+    const token = ++speakTokenRef.current;
+    cancelSpeech();
+
+    const utterance = new SpeechSynthesisUtterance(sentence);
+    utterance.rate = rate;
+    const voice = resolveVoice(voices, voiceUri, track.lang);
+    if (voice) {
+      utterance.voice = voice;
+      utterance.lang = voice.lang;
+    } else if (track.lang) {
+      utterance.lang = track.lang;
+    }
+
+    utterance.onend = () => {
+      if (speakTokenRef.current !== token) return;
+      const state = usePlayer.getState();
+      if (
+        !state.playing ||
+        !state.track ||
+        state.track.kind !== "tts" ||
+        state.track.articleId !== track.articleId
+      ) {
+        return;
+      }
+      if (sentenceIndex + 1 < state.track.sentences.length) {
+        setSentenceIndex(sentenceIndex + 1, false);
+      } else {
+        ttsEndedRef.current = true;
+        setPlaying(false);
+      }
+    };
+
+    utterance.onerror = (event) => {
+      if (speakTokenRef.current !== token) return;
+      const code = (event as SpeechSynthesisErrorEvent).error;
+      if (code === "canceled" || code === "interrupted") return;
+      setTtsError(
+        code === "voice-unavailable" || code === "synthesis-unavailable"
+          ? t("player.ttsNoVoices")
+          : t("player.ttsError"),
+      );
+      setPlaying(false);
+    };
+
+    try {
+      window.speechSynthesis.speak(utterance);
+    } catch {
+      setTtsError(t("player.ttsError"));
+      setPlaying(false);
+    }
+
+    return () => {
+      if (speakTokenRef.current === token) {
+        speakTokenRef.current += 1;
+        cancelSpeech();
+      }
+    };
+  }, [
+    isTts,
+    track,
+    playing,
+    sentenceIndex,
+    ttsRevision,
+    rate,
+    voiceUri,
+    voices,
+    voicesReady,
+    ttsSupported,
+    ttsError,
+    setPlaying,
+    setSentenceIndex,
+    t,
+  ]);
 
   if (!track) return null;
 
@@ -120,7 +293,34 @@ export default function PlayerBar() {
     setRate(PLAYBACK_RATES[(i + 1) % PLAYBACK_RATES.length]);
   };
 
-  const playLabel = failed
+  const totalSentences = isTts ? track.sentences.length : 0;
+  const clampedSentence = isTts
+    ? Math.min(sentenceIndex, Math.max(0, totalSentences - 1))
+    : 0;
+  const hasError = isAudio ? failed : ttsError != null;
+
+  const handlePlayToggle = () => {
+    if (isTts) {
+      if (ttsError) {
+        refreshVoices();
+        setTtsError(null);
+      }
+      if (!playing && ttsEndedRef.current) {
+        ttsEndedRef.current = false;
+        jumpToSentence(0);
+        return;
+      }
+    }
+    toggle();
+  };
+
+  const handleClose = () => {
+    speakTokenRef.current += 1;
+    cancelSpeech();
+    close();
+  };
+
+  const playLabel = hasError
     ? t("player.retry")
     : playing
       ? t("player.pause")
@@ -150,15 +350,16 @@ export default function PlayerBar() {
         // is a no-op for both the store and the play/pause effect.
         onPlay={() => {
           loadingRef.current = false;
-          setPlaying(true);
+          if (isAudio) setPlaying(true);
         }}
         onPause={() => {
           // `pause` also fires transiently while the element resets for a new
           // src; that pause is internal, not a user/media-key pause, so it
           // must not flip the store off (it would cancel the new track).
-          if (!loadingRef.current) setPlaying(false);
+          if (!loadingRef.current && isAudio) setPlaying(false);
         }}
         onError={() => {
+          if (!isAudio) return;
           // A bad enclosure URL or unsupported codec would otherwise leave
           // the bar stuck at 0:00 with no hint of what went wrong.
           setFailed(true);
@@ -168,7 +369,7 @@ export default function PlayerBar() {
       />
 
       <span className="player-ico">
-        <Icon name="headphones" size={15} />
+        <Icon name={isTts ? "volume" : "headphones"} size={15} />
       </span>
 
       <div className="player-meta">
@@ -185,63 +386,143 @@ export default function PlayerBar() {
       </div>
 
       <div className="player-controls">
-        <button
-          type="button"
-          className="player-btn"
-          onClick={() => nudge(-15)}
-          title={t("player.back15")}
-          aria-label={t("player.back15")}
-          disabled={failed}
-        >
-          <Icon name="skip-back" size={15} />
-        </button>
+        {isTts ? (
+          <button
+            type="button"
+            className="player-btn"
+            onClick={() => {
+              ttsEndedRef.current = false;
+              stepSentence(-1);
+            }}
+            title={t("player.prevSentence")}
+            aria-label={t("player.prevSentence")}
+            disabled={hasError || clampedSentence <= 0}
+          >
+            <Icon name="skip-prev" size={14} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="player-btn"
+            onClick={() => nudge(-15)}
+            title={t("player.back15")}
+            aria-label={t("player.back15")}
+            disabled={failed}
+          >
+            <Icon name="skip-back" size={15} />
+          </button>
+        )}
         <button
           type="button"
           className="player-btn play"
-          onClick={toggle}
+          onClick={handlePlayToggle}
           title={playLabel}
           aria-label={playLabel}
         >
           <Icon name={playing ? "pause" : "play"} size={15} />
         </button>
-        <button
-          type="button"
-          className="player-btn"
-          onClick={() => nudge(30)}
-          title={t("player.fwd30")}
-          aria-label={t("player.fwd30")}
-          disabled={failed}
-        >
-          <Icon name="skip-fwd" size={15} />
-        </button>
+        {isTts ? (
+          <button
+            type="button"
+            className="player-btn"
+            onClick={() => {
+              ttsEndedRef.current = false;
+              stepSentence(1);
+            }}
+            title={t("player.nextSentence")}
+            aria-label={t("player.nextSentence")}
+            disabled={hasError || clampedSentence >= totalSentences - 1}
+          >
+            <Icon name="skip-next" size={14} />
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="player-btn"
+            onClick={() => nudge(30)}
+            title={t("player.fwd30")}
+            aria-label={t("player.fwd30")}
+            disabled={failed}
+          >
+            <Icon name="skip-fwd" size={15} />
+          </button>
+        )}
       </div>
 
-      {failed ? (
-        <span className="player-error">
+      {isAudio ? (
+        failed ? (
+          <span className="player-error" role="status">
+            <Icon name="alert" size={13} />
+            {t("player.loadError")}
+          </span>
+        ) : (
+          <>
+            <span className="player-time">{clock(time)}</span>
+            <input
+              className="player-scrub"
+              type="range"
+              min={0}
+              max={seekMax}
+              step={1}
+              value={Math.min(time, seekMax)}
+              // A live stream / not-yet-loaded media has no finite length to
+              // seek within — leave the scrubber inert rather than letting it
+              // pretend an absolute position the element can't honour.
+              disabled={!seekable}
+              onChange={(e) => seek(Number(e.target.value))}
+              aria-label={t("player.seek")}
+              // Announce the elapsed time, not the raw second count.
+              aria-valuetext={clock(time)}
+            />
+            <span className="player-time">{clock(duration)}</span>
+          </>
+        )
+      ) : ttsError ? (
+        <span className="player-error" role="status">
           <Icon name="alert" size={13} />
-          {t("player.loadError")}
+          {ttsError}
         </span>
       ) : (
         <>
-          <span className="player-time">{clock(time)}</span>
           <input
             className="player-scrub"
             type="range"
             min={0}
-            max={seekMax}
+            max={Math.max(0, totalSentences - 1)}
             step={1}
-            value={Math.min(time, seekMax)}
-            // A live stream / not-yet-loaded media has no finite length to
-            // seek within — leave the scrubber inert rather than letting it
-            // pretend an absolute position the element can't honour.
-            disabled={!seekable}
-            onChange={(e) => seek(Number(e.target.value))}
-            aria-label={t("player.seek")}
-            // Announce the elapsed time, not the raw second count.
-            aria-valuetext={clock(time)}
+            value={clampedSentence}
+            disabled={totalSentences <= 1}
+            onChange={(e) => {
+              ttsEndedRef.current = false;
+              setSentenceIndex(Number(e.target.value), true);
+            }}
+            aria-label={t("player.seekSentence")}
+            aria-valuetext={t("player.sentenceProgress", {
+              current: totalSentences > 0 ? clampedSentence + 1 : 0,
+              total: totalSentences,
+            })}
           />
-          <span className="player-time">{clock(duration)}</span>
+          <span className="player-time">
+            {totalSentences > 0 ? clampedSentence + 1 : 0} / {totalSentences}
+          </span>
         </>
+      )}
+
+      {isTts && voices.length > 0 && (
+        <select
+          className="player-voice"
+          value={voiceUri}
+          onChange={(e) => setVoiceUri(e.target.value)}
+          title={t("player.voice")}
+          aria-label={t("player.voice")}
+        >
+          <option value="">{t("player.voiceDefault")}</option>
+          {voices.map((v) => (
+            <option key={v.voiceURI} value={v.voiceURI}>
+              {v.name} ({v.lang})
+            </option>
+          ))}
+        </select>
       )}
 
       <button
@@ -256,7 +537,7 @@ export default function PlayerBar() {
       <button
         type="button"
         className="player-btn"
-        onClick={close}
+        onClick={handleClose}
         title={t("player.close")}
         aria-label={t("player.close")}
       >

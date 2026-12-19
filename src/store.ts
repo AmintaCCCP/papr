@@ -48,11 +48,29 @@ export function resolveMode(mode: Mode): ResolvedMode {
 export type Density = "compact" | "cozy" | "spacious";
 export type ViewMode = "list" | "card";
 export type StartupView = "all" | "unread" | "starred" | "last";
-export type ReaderFont = "serif" | "sans" | "hyperlegible";
+export type ReaderFont =
+  | "serif"
+  | "sans"
+  | "hyperlegible"
+  | "mono"
+  | "system-serif"
+  | "system-sans"
+  | "custom";
+export type ReaderAlign = "left" | "justify";
+
+export const READER_FONT_OPTIONS: readonly ReaderFont[] = [
+  "serif",
+  "sans",
+  "hyperlegible",
+  "mono",
+  "system-serif",
+  "system-sans",
+  "custom",
+];
 
 /** Reader title/body typeface options. `stack` feeds the `--reader-font` CSS
- *  variable; `adjust` nudges the body font-size — sans and Hyperlegible read
- *  visually larger than the serif at the same pixel size, so they shrink a
+ *  variable; `adjust` nudges the body font-size — sans, Hyperlegible, and mono
+ *  read visually larger than the serif at the same pixel size, so they shrink a
  *  touch to keep the optical size even across choices. */
 export const READER_FONTS: Record<
   ReaderFont,
@@ -64,15 +82,72 @@ export const READER_FONTS: Record<
     stack: "'Atkinson Hyperlegible', var(--ui)",
     adjust: "-1.5px",
   },
+  mono: { stack: "var(--mono)", adjust: "-2px" },
+  "system-serif": {
+    stack:
+      "Georgia, 'Iowan Old Style', 'Songti SC', 'Noto Serif CJK SC', 'Times New Roman', serif",
+    adjust: "0px",
+  },
+  "system-sans": {
+    stack:
+      "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Noto Sans CJK SC', sans-serif",
+    adjust: "-1.5px",
+  },
+  custom: { stack: "var(--serif)", adjust: "0px" },
 };
 
+/** Sanitize a user-entered font family name: strip control characters and CSS
+ *  syntax metacharacters (`;`, `{`, `}`, `\`, quotes, parens) and cap length. */
+export function sanitizeCustomFont(raw: string): string {
+  const cleaned = raw
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: explicitly strip ASCII control chars from user font input
+    .replace(/[\x00-\x1f\x7f;{}\\"'`()<>]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return cleaned;
+}
+
+/** Resolve the effective CSS `font-family` value for `--reader-font`. When
+ *  `readerFont === "custom"`, safely quotes each sanitized family name and
+ *  falls back to `var(--serif)`. */
+export function resolveReaderFontStack(
+  readerFont: ReaderFont,
+  readerCustomFont: string,
+): string {
+  if (readerFont !== "custom") {
+    return READER_FONTS[readerFont].stack;
+  }
+  const parts = readerCustomFont
+    .split(",")
+    .map((part) => sanitizeCustomFont(part))
+    .filter(Boolean);
+  if (parts.length === 0) return "var(--serif)";
+  return `${parts.map((p) => `"${p}"`).join(", ")}, var(--serif)`;
+}
+
 /** Valid ranges for the reader appearance sliders — the single source of
- *  truth shared by the Settings sliders, persistence validation, and the
- *  `setReader` write guard, so all three stay in lockstep. */
+ *  truth shared by the Settings sliders, popover controls, persistence
+ *  validation, and the `setReader` write guard, so all stay in lockstep. */
 export const READER_BOUNDS = {
-  size: { min: 14, max: 22 },
+  size: { min: 14, max: 24 },
   leading: { min: 130, max: 200 },
   width: { min: 520, max: 840 },
+  /** Hundredths of `em` (e.g. `105` -> `1.05em`). */
+  paragraphGap: { min: 60, max: 200 },
+  /** Thousandths of `em` (e.g. `3` -> `0.003em`). */
+  letterSpacing: { min: -20, max: 80 },
+} as const;
+
+export const READER_DEFAULTS = {
+  readerFont: "serif" as ReaderFont,
+  readerCustomFont: "",
+  readerSize: 17,
+  readerLeading: 165,
+  readerWidth: 680,
+  readerParagraphGap: 105,
+  readerLetterSpacing: 3,
+  readerAlign: "left" as ReaderAlign,
 } as const;
 
 /** Valid ranges for the draggable pane widths — shared by the resize handles,
@@ -231,9 +306,13 @@ interface UiState {
   density: Density;
   viewMode: ViewMode;
   readerFont: ReaderFont;
+  readerCustomFont: string;
   readerSize: number;
   readerLeading: number;
   readerWidth: number;
+  readerParagraphGap: number;
+  readerLetterSpacing: number;
+  readerAlign: ReaderAlign;
 
   // draggable pane widths (px)
   sidebarWidth: number;
@@ -362,9 +441,21 @@ interface UiState {
   setDensity: (d: Density) => void;
   setViewMode: (v: ViewMode) => void;
   setReaderFont: (v: ReaderFont) => void;
+  setReaderCustomFont: (v: string) => void;
+  setReaderAlign: (v: ReaderAlign) => void;
   setReader: (
-    p: Partial<Pick<UiState, "readerSize" | "readerLeading" | "readerWidth">>,
+    p: Partial<
+      Pick<
+        UiState,
+        | "readerSize"
+        | "readerLeading"
+        | "readerWidth"
+        | "readerParagraphGap"
+        | "readerLetterSpacing"
+      >
+    >,
   ) => void;
+  resetReaderTypography: () => void;
   setPanel: (
     p: Partial<Pick<UiState, "sidebarWidth" | "listWidth" | "aiChatWidth">>,
   ) => void;
@@ -463,6 +554,37 @@ function mirrorDarkShade(): void {
   api.setSetting("dark_shade", "default").catch(() => {});
 }
 
+interface ReaderTypographyPayload {
+  readerFont: ReaderFont;
+  readerCustomFont: string;
+  readerSize: number;
+  readerLeading: number;
+  readerWidth: number;
+  readerParagraphGap: number;
+  readerLetterSpacing: number;
+  readerAlign: ReaderAlign;
+}
+
+/** Mirror reader typography preferences into SQLite settings so the mobile LAN
+ *  server can expose desktop defaults via `/api/bootstrap`. */
+function mirrorReaderTypography(t: ReaderTypographyPayload): void {
+  api
+    .setSetting(
+      "reader_typography",
+      JSON.stringify({
+        readerFont: t.readerFont,
+        readerCustomFont: t.readerCustomFont,
+        readerSize: t.readerSize,
+        readerLeading: t.readerLeading,
+        readerWidth: t.readerWidth,
+        readerParagraphGap: t.readerParagraphGap,
+        readerLetterSpacing: t.readerLetterSpacing,
+        readerAlign: t.readerAlign,
+      }),
+    )
+    .catch(() => {});
+}
+
 /** Default `mode` for an install with no persisted `mode` yet: honour an
  *  explicit legacy `theme` choice, else follow the OS (`"system"`). */
 function legacyModeDefault(): Mode {
@@ -476,7 +598,9 @@ function legacyModeDefault(): Mode {
  *  `useSerif` toggle (serif on/off) to the named-typeface preference. */
 function loadReaderFont(): ReaderFont {
   const v = localStorage.getItem("readerFont");
-  if (v === "serif" || v === "sans" || v === "hyperlegible") return v;
+  if (v != null && (READER_FONT_OPTIONS as readonly string[]).includes(v)) {
+    return v as ReaderFont;
+  }
   return localStorage.getItem("useSerif") === "0" ? "sans" : "serif";
 }
 
@@ -533,23 +657,43 @@ export const useUi = create<UiState>((set, get) => ({
   ),
   viewMode: ls.oneOf<ViewMode>("viewMode", ["list", "card"], "list"),
   readerFont: loadReaderFont(),
+  readerCustomFont: sanitizeCustomFont(
+    ls.get("readerCustomFont", READER_DEFAULTS.readerCustomFont),
+  ),
   readerSize: ls.num(
     "readerSize",
-    17,
+    READER_DEFAULTS.readerSize,
     READER_BOUNDS.size.min,
     READER_BOUNDS.size.max,
   ),
   readerLeading: ls.num(
     "readerLeading",
-    165,
+    READER_DEFAULTS.readerLeading,
     READER_BOUNDS.leading.min,
     READER_BOUNDS.leading.max,
   ),
   readerWidth: ls.num(
     "readerWidth",
-    680,
+    READER_DEFAULTS.readerWidth,
     READER_BOUNDS.width.min,
     READER_BOUNDS.width.max,
+  ),
+  readerParagraphGap: ls.num(
+    "readerParagraphGap",
+    READER_DEFAULTS.readerParagraphGap,
+    READER_BOUNDS.paragraphGap.min,
+    READER_BOUNDS.paragraphGap.max,
+  ),
+  readerLetterSpacing: ls.num(
+    "readerLetterSpacing",
+    READER_DEFAULTS.readerLetterSpacing,
+    READER_BOUNDS.letterSpacing.min,
+    READER_BOUNDS.letterSpacing.max,
+  ),
+  readerAlign: ls.oneOf<ReaderAlign>(
+    "readerAlign",
+    ["left", "justify"],
+    READER_DEFAULTS.readerAlign,
   ),
 
   sidebarWidth: ls.num(
@@ -701,16 +845,41 @@ export const useUi = create<UiState>((set, get) => ({
     set({ viewMode });
   },
   setReaderFont: (readerFont) => {
-    ls.set("readerFont", readerFont);
-    set({ readerFont });
+    const valid = (READER_FONT_OPTIONS as readonly string[]).includes(
+      readerFont,
+    )
+      ? readerFont
+      : READER_DEFAULTS.readerFont;
+    ls.set("readerFont", valid);
+    set({ readerFont: valid });
+    mirrorReaderTypography(get());
+  },
+  setReaderCustomFont: (raw) => {
+    const readerCustomFont = sanitizeCustomFont(raw);
+    ls.set("readerCustomFont", readerCustomFont);
+    set({ readerCustomFont });
+    mirrorReaderTypography(get());
+  },
+  setReaderAlign: (readerAlign) => {
+    const valid: ReaderAlign = readerAlign === "justify" ? "justify" : "left";
+    ls.set("readerAlign", valid);
+    set({ readerAlign: valid });
+    mirrorReaderTypography(get());
   },
   setReader: (p) => {
     // Clamp on write too: any caller (or a stale slider range) is kept from
     // pushing an out-of-range value into the persisted store or a CSS var.
     const next: Partial<
-      Pick<UiState, "readerSize" | "readerLeading" | "readerWidth">
+      Pick<
+        UiState,
+        | "readerSize"
+        | "readerLeading"
+        | "readerWidth"
+        | "readerParagraphGap"
+        | "readerLetterSpacing"
+      >
     > = {};
-    if (p.readerSize != null) {
+    if (p.readerSize != null && Number.isFinite(p.readerSize)) {
       next.readerSize = clamp(
         p.readerSize,
         READER_BOUNDS.size.min,
@@ -718,7 +887,7 @@ export const useUi = create<UiState>((set, get) => ({
       );
       ls.set("readerSize", next.readerSize);
     }
-    if (p.readerLeading != null) {
+    if (p.readerLeading != null && Number.isFinite(p.readerLeading)) {
       next.readerLeading = clamp(
         p.readerLeading,
         READER_BOUNDS.leading.min,
@@ -726,7 +895,7 @@ export const useUi = create<UiState>((set, get) => ({
       );
       ls.set("readerLeading", next.readerLeading);
     }
-    if (p.readerWidth != null) {
+    if (p.readerWidth != null && Number.isFinite(p.readerWidth)) {
       next.readerWidth = clamp(
         p.readerWidth,
         READER_BOUNDS.width.min,
@@ -734,7 +903,41 @@ export const useUi = create<UiState>((set, get) => ({
       );
       ls.set("readerWidth", next.readerWidth);
     }
-    set(next);
+    if (p.readerParagraphGap != null && Number.isFinite(p.readerParagraphGap)) {
+      next.readerParagraphGap = clamp(
+        p.readerParagraphGap,
+        READER_BOUNDS.paragraphGap.min,
+        READER_BOUNDS.paragraphGap.max,
+      );
+      ls.set("readerParagraphGap", next.readerParagraphGap);
+    }
+    if (
+      p.readerLetterSpacing != null &&
+      Number.isFinite(p.readerLetterSpacing)
+    ) {
+      next.readerLetterSpacing = clamp(
+        p.readerLetterSpacing,
+        READER_BOUNDS.letterSpacing.min,
+        READER_BOUNDS.letterSpacing.max,
+      );
+      ls.set("readerLetterSpacing", next.readerLetterSpacing);
+    }
+    if (Object.keys(next).length > 0) {
+      set(next);
+      mirrorReaderTypography(get());
+    }
+  },
+  resetReaderTypography: () => {
+    ls.set("readerFont", READER_DEFAULTS.readerFont);
+    ls.set("readerCustomFont", READER_DEFAULTS.readerCustomFont);
+    ls.set("readerSize", READER_DEFAULTS.readerSize);
+    ls.set("readerLeading", READER_DEFAULTS.readerLeading);
+    ls.set("readerWidth", READER_DEFAULTS.readerWidth);
+    ls.set("readerParagraphGap", READER_DEFAULTS.readerParagraphGap);
+    ls.set("readerLetterSpacing", READER_DEFAULTS.readerLetterSpacing);
+    ls.set("readerAlign", READER_DEFAULTS.readerAlign);
+    set({ ...READER_DEFAULTS });
+    mirrorReaderTypography(get());
   },
   setPanel: (p) => {
     // Clamp on write so neither a drag past the handle's guard nor a stale
@@ -929,3 +1132,4 @@ export const useUi = create<UiState>((set, get) => ({
 // launch background themed correctly from the next launch onward.
 mirrorAppearance(useUi.getState().palette, useUi.getState().mode);
 mirrorDarkShade();
+mirrorReaderTypography(useUi.getState());

@@ -6,9 +6,8 @@
 
 use crate::db;
 use crate::models::ArticleQuery;
-use crate::notify;
 use crate::scheduler;
-use crate::state::AppState;
+use crate::state::{AppState, TraySnapshot};
 use chrono::{NaiveDateTime, Utc};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -199,8 +198,7 @@ fn handle_event(app: &AppHandle, event: MenuEvent) {
                         .await;
                 }
                 let _ = app.emit("feeds-updated", 0);
-                notify::update_badge(&app).await;
-                refresh(&app).await;
+                app.state::<AppState>().flush_unread_surfaces(&app).await;
             });
         }
         "tray_settings" => {
@@ -227,33 +225,26 @@ pub fn build(app: &AppHandle, lang: &str, unread: i64, last: Option<&str>) -> ta
     if unread > 0 {
         let _ = tray.set_title(Some(unread.to_string()));
     }
+    app.state::<AppState>()
+        .unread_surfaces
+        .record_tray_snapshot(TraySnapshot {
+            unread,
+            lang: lang.to_string(),
+            latest_fetch: last.map(str::to_string),
+        });
     Ok(())
 }
 
-/// Rebuild the tray menu and menu-bar count from the current database state.
-/// Called after refreshes, mark-all-read, data clears and language changes.
-pub async fn refresh(app: &AppHandle) {
-    let (lang, unread, last) = {
-        let state = app.state::<AppState>();
-        state
-            .db
-            .read(|conn| {
-                (
-                    db::get_setting(conn, "language")
-                        .ok()
-                        .flatten()
-                        .unwrap_or_default(),
-                    db::count_unread(conn).unwrap_or(0),
-                    db::latest_fetch(conn).ok().flatten(),
-                )
-            })
-            .await
-    };
+/// Rebuild the tray menu and menu-bar count on the OS main thread using
+/// pre-fetched state.
+pub fn apply(app: &AppHandle, lang: &str, unread: i64, last: Option<&str>) {
     // Tray mutations touch AppKit, which on macOS must happen on the main
     // thread. Callers reach here from the async runtime (commands and the
     // background scheduler), where `set_menu`/`set_title` would silently
     // no-op — so hop onto the main thread before touching the tray.
     let app = app.clone();
+    let lang = lang.to_string();
+    let last = last.map(str::to_string);
     let _ = app.clone().run_on_main_thread(move || {
         let Some(tray) = app.tray_by_id(TRAY_ID) else {
             return;

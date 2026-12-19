@@ -2,14 +2,205 @@
 //! commands as `tauri::State<AppState>`.
 
 use papr_core::ai::CancelSignal;
-use papr_core::db::DbPool;
+use papr_core::db::{self, DbPool};
 use papr_core::embeddings::EmbeddingManager;
 use papr_core::ingestion::rsshub::engine::EngineManager;
 use reqwest::Client;
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tauri::AppHandle;
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+
+/// Trailing idle delay before refreshing the Dock badge and menu-bar tray after
+/// a burst of read mutations.
+pub const UNREAD_SURFACE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Combined unread-surface state fetched in a single `DbPool::read` call so
+/// Dock badge and menu-bar tray updates share one `db::count_unread` query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadSurfaceSnapshot {
+    pub unread: i64,
+    pub notify_badge: bool,
+    pub lang: String,
+    pub latest_fetch: Option<String>,
+}
+
+/// Subset of [`UnreadSurfaceSnapshot`] rendered by the native tray menu/title.
+/// Used to skip main-thread AppKit/GTK tray rebuilds when nothing visible changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraySnapshot {
+    pub unread: i64,
+    pub lang: String,
+    pub latest_fetch: Option<String>,
+}
+
+impl UnreadSurfaceSnapshot {
+    pub fn tray_snapshot(&self) -> TraySnapshot {
+        TraySnapshot {
+            unread: self.unread,
+            lang: self.lang.clone(),
+            latest_fetch: self.latest_fetch.clone(),
+        }
+    }
+}
+
+/// Read `unread`, `notify_badge`, `language`, and `latest_fetch` in one
+/// `DbPool::read` checkout.
+pub async fn read_unread_surface_snapshot(db: &DbPool) -> UnreadSurfaceSnapshot {
+    db.read(|conn| UnreadSurfaceSnapshot {
+        unread: db::count_unread(conn).unwrap_or(0),
+        notify_badge: db::setting_flag(conn, "notify_badge", true),
+        lang: db::get_setting(conn, "language")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+        latest_fetch: db::latest_fetch(conn).ok().flatten(),
+    })
+    .await
+}
+
+struct UnreadSurfaceInner {
+    generation: u64,
+    pending_task: Option<JoinHandle<()>>,
+    last_tray: Option<TraySnapshot>,
+}
+
+/// Coalesces Dock badge and menu-bar tray refreshes behind a trailing idle
+/// timer for bursts of single-article read mutations while supporting immediate
+/// flushes for bulk actions (`mark_all_read`, language changes, feed refreshes).
+pub struct UnreadSurfaceCoordinator {
+    debounce_delay: Duration,
+    inner: std::sync::Mutex<UnreadSurfaceInner>,
+    /// Serializes actual DB reads and surface applications so concurrent
+    /// flushes and settling timers never race out of order.
+    refresh_lock: Mutex<()>,
+}
+
+impl Default for UnreadSurfaceCoordinator {
+    fn default() -> Self {
+        Self::new(UNREAD_SURFACE_DEBOUNCE)
+    }
+}
+
+impl UnreadSurfaceCoordinator {
+    pub fn new(debounce_delay: Duration) -> Self {
+        Self {
+            debounce_delay,
+            inner: std::sync::Mutex::new(UnreadSurfaceInner {
+                generation: 0,
+                pending_task: None,
+                last_tray: None,
+            }),
+            refresh_lock: Mutex::new(()),
+        }
+    }
+
+    /// Seed the last rendered tray snapshot (e.g. after startup `tray::build`)
+    /// so a subsequent redundant refresh with identical state skips a rebuild.
+    pub fn record_tray_snapshot(&self, tray: TraySnapshot) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.last_tray = Some(tray);
+    }
+
+    /// Schedule one trailing background refresh after `debounce_delay`. Any
+    /// previously scheduled timer is aborted and replaced, so a rapid burst of
+    /// read mutations executes a single combined read and tray update once the
+    /// burst settles. Returns immediately without awaiting I/O.
+    pub fn schedule_with<R, RFut, B, T>(
+        self: &Arc<Self>,
+        read_snapshot: R,
+        apply_badge: B,
+        apply_tray: T,
+    ) where
+        R: FnOnce() -> RFut + Send + 'static,
+        RFut: Future<Output = UnreadSurfaceSnapshot> + Send + 'static,
+        B: FnOnce(i64, bool) + Send + 'static,
+        T: FnOnce(&str, i64, Option<&str>) + Send + 'static,
+    {
+        let delay = self.debounce_delay;
+        let coord = Arc::clone(self);
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.generation = inner.generation.wrapping_add(1);
+        let target_gen = inner.generation;
+        if let Some(prev) = inner.pending_task.take() {
+            prev.abort();
+        }
+        inner.pending_task = Some(tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let still_current = {
+                let guard = coord.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.generation == target_gen
+            };
+            if !still_current {
+                return;
+            }
+            coord
+                .execute_refresh(read_snapshot, apply_badge, apply_tray)
+                .await;
+        }));
+    }
+
+    /// Cancel any pending trailing timer and immediately refresh both unread
+    /// surfaces (used for bulk actions like `mark_all_read` and language changes).
+    pub async fn flush_with<R, RFut, B, T>(
+        &self,
+        read_snapshot: R,
+        apply_badge: B,
+        apply_tray: T,
+    ) where
+        R: FnOnce() -> RFut,
+        RFut: Future<Output = UnreadSurfaceSnapshot>,
+        B: FnOnce(i64, bool),
+        T: FnOnce(&str, i64, Option<&str>),
+    {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.generation = inner.generation.wrapping_add(1);
+            if let Some(prev) = inner.pending_task.take() {
+                prev.abort();
+            }
+        }
+        self.execute_refresh(read_snapshot, apply_badge, apply_tray)
+            .await;
+    }
+
+    async fn execute_refresh<R, RFut, B, T>(
+        &self,
+        read_snapshot: R,
+        apply_badge: B,
+        apply_tray: T,
+    ) where
+        R: FnOnce() -> RFut,
+        RFut: Future<Output = UnreadSurfaceSnapshot>,
+        B: FnOnce(i64, bool),
+        T: FnOnce(&str, i64, Option<&str>),
+    {
+        let _guard = self.refresh_lock.lock().await;
+        let snapshot = read_snapshot().await;
+        apply_badge(snapshot.unread, snapshot.notify_badge);
+        let next_tray = snapshot.tray_snapshot();
+        let should_rebuild_tray = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.last_tray.as_ref() == Some(&next_tray) {
+                false
+            } else {
+                inner.last_tray = Some(next_tray);
+                true
+            }
+        };
+        if should_rebuild_tray {
+            apply_tray(
+                &snapshot.lang,
+                snapshot.unread,
+                snapshot.latest_fetch.as_deref(),
+            );
+        }
+    }
+}
 
 /// Stage of a LAN-triggered AI dedup run, as the mobile client sees it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,6 +289,9 @@ pub struct AppState {
     /// Offline embedding engine + model download/status. Shared with the
     /// background indexer and every search/related command.
     pub embeddings: Arc<EmbeddingManager>,
+    /// Coalesces Dock badge and menu-bar tray refreshes behind a trailing idle
+    /// timer for single-article read bursts, with immediate flush for bulk ops.
+    pub unread_surfaces: Arc<UnreadSurfaceCoordinator>,
 }
 
 impl AppState {
@@ -120,7 +314,35 @@ impl AppState {
             web_server: std::sync::Mutex::new(None),
             web_server_lock: Mutex::new(()),
             embeddings,
+            unread_surfaces: Arc::new(UnreadSurfaceCoordinator::default()),
         }
+    }
+
+    /// Schedule a trailing coalesced refresh of the Dock badge and menu-bar
+    /// tray without blocking the caller (used by `mark_read`).
+    pub fn schedule_unread_surfaces(&self, app: AppHandle) {
+        let db = self.db.clone();
+        let app_badge = app.clone();
+        let app_tray = app;
+        self.unread_surfaces.schedule_with(
+            move || async move { read_unread_surface_snapshot(&db).await },
+            move |unread, notify_badge| crate::notify::apply_badge(&app_badge, unread, notify_badge),
+            move |lang, unread, last| crate::tray::apply(&app_tray, lang, unread, last),
+        );
+    }
+
+    /// Cancel any pending trailing refresh and immediately update both unread
+    /// surfaces from a single `DbPool::read` call (used by bulk actions such as
+    /// `mark_all_read`, feed refreshes, and language changes).
+    pub async fn flush_unread_surfaces(&self, app: &AppHandle) {
+        let db = self.db.clone();
+        self.unread_surfaces
+            .flush_with(
+                move || async move { read_unread_surface_snapshot(&db).await },
+                |unread, notify_badge| crate::notify::apply_badge(app, unread, notify_badge),
+                |lang, unread, last| crate::tray::apply(app, lang, unread, last),
+            )
+            .await;
     }
 
     pub fn register_ai_run(&self, run_id: &str, session_id: Option<&str>) -> Arc<CancelSignal> {
@@ -205,5 +427,328 @@ impl AppState {
     /// Swap in a freshly built HTTP client (e.g. after a proxy/timeout change).
     pub fn set_http(&self, client: Client) {
         *self.http.write().unwrap_or_else(|e| e.into_inner()) = client;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    fn temp_db_pool(name: &str) -> (DbPool, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "papr-state-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("papr.db");
+        let pool = DbPool::open_with_readers(&path, 2).unwrap();
+        (pool, dir)
+    }
+
+    async fn seed_unread_articles(pool: &DbPool, count: usize) -> Vec<i64> {
+        pool.write(move |conn| {
+            conn.execute(
+                "INSERT INTO feeds (feed_url, title) VALUES ('https://example.com/rss', 'Test Feed')",
+                [],
+            )
+            .unwrap();
+            let feed_id = conn.last_insert_rowid();
+            let mut ids = Vec::with_capacity(count);
+            for i in 0..count {
+                conn.execute(
+                    "INSERT INTO articles (feed_id, guid, title, is_read) VALUES (?1, ?2, ?3, 0)",
+                    rusqlite::params![feed_id, format!("guid-{i}"), format!("Article {i}")],
+                )
+                .unwrap();
+                ids.push(conn.last_insert_rowid());
+            }
+            ids
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn burst_of_20_read_mutations_coalesces_to_one_snapshot_read_and_one_tray_update() {
+        let coord = Arc::new(UnreadSurfaceCoordinator::new(Duration::from_millis(40)));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let badge_calls = Arc::new(AtomicUsize::new(0));
+        let tray_calls = Arc::new(AtomicUsize::new(0));
+        let last_unread = Arc::new(std::sync::Mutex::new(None::<i64>));
+
+        for remaining in (0..20).rev() {
+            let rc = Arc::clone(&read_calls);
+            let bc = Arc::clone(&badge_calls);
+            let tc = Arc::clone(&tray_calls);
+            let lu = Arc::clone(&last_unread);
+            coord.schedule_with(
+                move || async move {
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    UnreadSurfaceSnapshot {
+                        unread: remaining,
+                        notify_badge: true,
+                        lang: "en".to_string(),
+                        latest_fetch: Some("2026-01-01 00:00:00".to_string()),
+                    }
+                },
+                move |unread, _notify| {
+                    bc.fetch_add(1, Ordering::SeqCst);
+                    *lu.lock().unwrap() = Some(unread);
+                },
+                move |_lang, _unread, _last| {
+                    tc.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        }
+
+        // Scheduling must return immediately without awaiting the refresh.
+        assert_eq!(read_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tray_calls.load(Ordering::SeqCst), 0);
+
+        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(badge_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tray_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*last_unread.lock().unwrap(), Some(0));
+    }
+
+    #[tokio::test]
+    async fn immediate_flush_cancels_pending_trailing_refresh() {
+        let coord = Arc::new(UnreadSurfaceCoordinator::new(Duration::from_millis(50)));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let tray_calls = Arc::new(AtomicUsize::new(0));
+
+        {
+            let rc = Arc::clone(&read_calls);
+            let tc = Arc::clone(&tray_calls);
+            coord.schedule_with(
+                move || async move {
+                    rc.fetch_add(1, Ordering::SeqCst);
+                    UnreadSurfaceSnapshot {
+                        unread: 10,
+                        notify_badge: true,
+                        lang: "en".to_string(),
+                        latest_fetch: None,
+                    }
+                },
+                |_, _| {},
+                move |_, _, _| {
+                    tc.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        }
+
+        // Immediate flush (e.g. `mark_all_read`) supersedes the pending timer.
+        coord
+            .flush_with(
+                || {
+                    let rc = Arc::clone(&read_calls);
+                    async move {
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        UnreadSurfaceSnapshot {
+                            unread: 0,
+                            notify_badge: true,
+                            lang: "en".to_string(),
+                            latest_fetch: None,
+                        }
+                    }
+                },
+                |_, _| {},
+                |_, _, _| {
+                    tray_calls.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tray_calls.load(Ordering::SeqCst), 1);
+
+        // Wait past the original debounce delay to ensure the cancelled timer does not fire.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        assert_eq!(read_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tray_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn skips_tray_rebuild_when_count_language_and_timestamp_are_unchanged() {
+        let coord = UnreadSurfaceCoordinator::new(Duration::from_millis(20));
+        let tray_calls = Arc::new(AtomicUsize::new(0));
+
+        // Seed initial tray state matching startup `tray::build`.
+        coord.record_tray_snapshot(TraySnapshot {
+            unread: 5,
+            lang: "en".to_string(),
+            latest_fetch: Some("2026-01-01 00:00:00".to_string()),
+        });
+
+        // Identical snapshot skips tray rebuild.
+        coord
+            .flush_with(
+                || async {
+                    UnreadSurfaceSnapshot {
+                        unread: 5,
+                        notify_badge: true,
+                        lang: "en".to_string(),
+                        latest_fetch: Some("2026-01-01 00:00:00".to_string()),
+                    }
+                },
+                |_, _| {},
+                |_, _, _| {
+                    tray_calls.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert_eq!(tray_calls.load(Ordering::SeqCst), 0);
+
+        // Language change triggers a tray rebuild even with the same unread count.
+        coord
+            .flush_with(
+                || async {
+                    UnreadSurfaceSnapshot {
+                        unread: 5,
+                        notify_badge: true,
+                        lang: "ja".to_string(),
+                        latest_fetch: Some("2026-01-01 00:00:00".to_string()),
+                    }
+                },
+                |_, _| {},
+                |_, _, _| {
+                    tray_calls.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert_eq!(tray_calls.load(Ordering::SeqCst), 1);
+
+        // Timestamp change triggers a tray rebuild.
+        coord
+            .flush_with(
+                || async {
+                    UnreadSurfaceSnapshot {
+                        unread: 5,
+                        notify_badge: true,
+                        lang: "ja".to_string(),
+                        latest_fetch: Some("2026-01-01 00:05:00".to_string()),
+                    }
+                },
+                |_, _| {},
+                |_, _, _| {
+                    tray_calls.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+        assert_eq!(tray_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Integration / benchmark test comparing baseline (per-article synchronous
+    /// badge + tray refreshes running two `count_unread` queries and a tray
+    /// rebuild on every `mark_read`) vs post-fix (decoupled `mark_read` write +
+    /// coalesced `UnreadSurfaceCoordinator` with a single combined read) across
+    /// a 20-article triage burst.
+    #[tokio::test]
+    async fn triage_burst_20_articles_benchmark_reduces_sqlite_reads_tray_rebuilds_and_ipc_latency() {
+        let (baseline_pool, baseline_dir) = temp_db_pool("baseline");
+        let (optimized_pool, optimized_dir) = temp_db_pool("optimized");
+        let baseline_ids = seed_unread_articles(&baseline_pool, 20).await;
+        let optimized_ids = seed_unread_articles(&optimized_pool, 20).await;
+
+        // ── Baseline: each `mark_read` awaits two separate `DbPool::read`
+        //    checkouts (`notify::update_badge` + `tray::refresh`) and a tray rebuild.
+        let baseline_count_reads = Arc::new(AtomicUsize::new(0));
+        let baseline_tray_rebuilds = Arc::new(AtomicUsize::new(0));
+        let baseline_start = Instant::now();
+        for id in baseline_ids {
+            baseline_pool
+                .write(move |conn| db::set_read(conn, id, true))
+                .await
+                .unwrap();
+            // Simulate `notify::update_badge` DB checkout.
+            let _badge = baseline_pool
+                .read(|conn| {
+                    let enabled = db::setting_flag(conn, "notify_badge", true);
+                    if enabled {
+                        db::count_unread(conn).unwrap_or(0)
+                    } else {
+                        0
+                    }
+                })
+                .await;
+            baseline_count_reads.fetch_add(1, Ordering::SeqCst);
+            // Simulate `tray::refresh` second DB checkout + main-thread menu rebuild.
+            let _tray = baseline_pool
+                .read(|conn| {
+                    (
+                        db::get_setting(conn, "language")
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                        db::count_unread(conn).unwrap_or(0),
+                        db::latest_fetch(conn).ok().flatten(),
+                    )
+                })
+                .await;
+            baseline_count_reads.fetch_add(1, Ordering::SeqCst);
+            // Simulate minimal main-thread tray menu rebuild cost.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            baseline_tray_rebuilds.fetch_add(1, Ordering::SeqCst);
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+
+        // ── Post-fix: `mark_read` writes to SQLite and schedules coalesced refresh.
+        let coord = Arc::new(UnreadSurfaceCoordinator::new(Duration::from_millis(40)));
+        let optimized_count_reads = Arc::new(AtomicUsize::new(0));
+        let optimized_tray_rebuilds = Arc::new(AtomicUsize::new(0));
+        let final_unread = Arc::new(std::sync::Mutex::new(None::<i64>));
+        let optimized_start = Instant::now();
+        for id in optimized_ids {
+            optimized_pool
+                .write(move |conn| db::set_read(conn, id, true))
+                .await
+                .unwrap();
+            let db = optimized_pool.clone();
+            let reads = Arc::clone(&optimized_count_reads);
+            let trays = Arc::clone(&optimized_tray_rebuilds);
+            let fu = Arc::clone(&final_unread);
+            coord.schedule_with(
+                move || async move {
+                    let snap = read_unread_surface_snapshot(&db).await;
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    snap
+                },
+                move |unread, _| {
+                    *fu.lock().unwrap() = Some(unread);
+                },
+                move |_, _, _| {
+                    trays.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        }
+        let optimized_ipc_elapsed = optimized_start.elapsed();
+
+        // Wait for the trailing background refresh to settle once.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+
+        let baseline_reads = baseline_count_reads.load(Ordering::SeqCst);
+        let optimized_reads = optimized_count_reads.load(Ordering::SeqCst);
+        let baseline_trays = baseline_tray_rebuilds.load(Ordering::SeqCst);
+        let optimized_trays = optimized_tray_rebuilds.load(Ordering::SeqCst);
+
+        assert_eq!(baseline_reads, 40, "baseline should run 2 unread queries per article");
+        assert_eq!(optimized_reads, 1, "post-fix must run at most 1 combined unread query");
+        assert_eq!(baseline_trays, 20, "baseline should rebuild tray per article");
+        assert_eq!(optimized_trays, 1, "post-fix must trigger at most 1 tray rebuild");
+        assert_eq!(*final_unread.lock().unwrap(), Some(0));
+        assert!(
+            optimized_ipc_elapsed < baseline_elapsed,
+            "expected post-fix IPC latency ({optimized_ipc_elapsed:?}) < baseline ({baseline_elapsed:?})"
+        );
+
+        let _ = std::fs::remove_dir_all(&baseline_dir);
+        let _ = std::fs::remove_dir_all(&optimized_dir);
     }
 }

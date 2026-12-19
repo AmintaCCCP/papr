@@ -7,24 +7,32 @@ use chrono::{Local, Timelike};
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
+/// Apply a pre-fetched unread count to the Dock badge (or clear it when disabled).
+pub fn apply_badge(app: &AppHandle, unread: i64, notify_badge: bool) {
+    let count = if notify_badge { unread } else { 0 };
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_badge_count(if count > 0 { Some(count) } else { None });
+    }
+}
+
 /// Refresh the Dock badge to the unread count (or clear it when disabled).
 pub async fn update_badge(app: &AppHandle) {
-    let count = {
+    let (unread, notify_badge) = {
         let state = app.state::<AppState>();
         state
             .db
             .read(|conn| {
-                if !flag(conn, "notify_badge", true) {
-                    0
-                } else {
+                let enabled = flag(conn, "notify_badge", true);
+                let unread = if enabled {
                     db::count_unread(conn).unwrap_or(0)
-                }
+                } else {
+                    0
+                };
+                (unread, enabled)
             })
             .await
     };
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.set_badge_count(if count > 0 { Some(count) } else { None });
-    }
+    apply_badge(app, unread, notify_badge);
 }
 
 /// Localised "new articles" notification body for the active UI language.

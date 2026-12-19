@@ -16,6 +16,7 @@ export interface StateViewProps {
   framed?: boolean;
   icon?: IconName;
   title: string;
+  titleAs?: "h1" | "h2" | "h3" | "div";
   description?: string;
   action?: StateViewAction;
   secondaryAction?: StateViewAction;
@@ -35,6 +36,7 @@ export function StateView({
   framed = false,
   icon,
   title,
+  titleAs,
   description,
   action,
   secondaryAction,
@@ -55,6 +57,8 @@ export function StateView({
     .filter(Boolean)
     .join(" ");
 
+  const TitleTag = titleAs ?? (compact ? "div" : "h3");
+
   return (
     <div
       className={classes}
@@ -64,11 +68,7 @@ export function StateView({
       <div className="state-view-icon">
         <Icon name={resolvedIcon} size={iconSize} />
       </div>
-      {compact ? (
-        <div className="state-view-title">{title}</div>
-      ) : (
-        <h3 className="state-view-title">{title}</h3>
-      )}
+      <TitleTag className="state-view-title">{title}</TitleTag>
       {description && <p className="state-view-desc">{description}</p>}
       {(action || secondaryAction) && (
         <div className="state-view-actions">

@@ -11,7 +11,7 @@ use crate::embeddings::{self, EmbeddingSettings};
 use crate::ingestion::refresh;
 use crate::models::RefreshProgress;
 use crate::state::AppState;
-use crate::{db, notify, sync, tray};
+use crate::{db, notify, sync};
 use std::time::Duration;
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
 
@@ -202,8 +202,7 @@ pub async fn refresh_all(
         Err(e) => log::warn!("sync failed: {e}"),
     }
 
-    notify::update_badge(app).await;
-    tray::refresh(app).await;
+    state.flush_unread_surfaces(app).await;
 
     // Opt-in AI triage for freshly ingested articles. It runs detached so a
     // slow local model never delays the refresh result; the run is budget

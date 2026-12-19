@@ -39,6 +39,7 @@ import {
   PANEL_BOUNDS,
   READER_FONTS,
   resolveMode,
+  resolveReaderFontStack,
   systemPrefersDark,
   useUi,
 } from "./store";
@@ -66,7 +67,7 @@ const ACCENTS: Record<
 > = {
   paper: {
     light: {
-      accent: "oklch(0.60 0.13 38)",
+      accent: "oklch(0.53 0.13 38)",
       soft: "oklch(0.94 0.04 50)",
       ink: "oklch(0.42 0.10 38)",
     },
@@ -78,12 +79,12 @@ const ACCENTS: Record<
   },
   frost: {
     light: {
-      accent: "#007AFF",
+      accent: "#0060CC",
       soft: "rgba(0, 122, 255, 0.13)",
-      ink: "#0062CC",
+      ink: "#0057B8",
     },
     dark: {
-      accent: "#0A84FF",
+      accent: "#4DA3FF",
       soft: "rgba(10, 132, 255, 0.20)",
       ink: "#6FB4FF",
     },
@@ -95,7 +96,7 @@ const ACCENTS: Record<
       ink: "#003E9E",
     },
     dark: {
-      accent: "#0A84FF",
+      accent: "#4DA3FF",
       soft: "rgba(10, 132, 255, 0.24)",
       ink: "#8CC4FF",
     },
@@ -144,9 +145,13 @@ export default function App() {
   const effectiveMode: ResolvedMode =
     mode === "system" ? (systemDark ? "dark" : "light") : mode;
   const readerFont = useUi((s) => s.readerFont);
+  const readerCustomFont = useUi((s) => s.readerCustomFont);
   const readerSize = useUi((s) => s.readerSize);
   const readerLeading = useUi((s) => s.readerLeading);
   const readerWidth = useUi((s) => s.readerWidth);
+  const readerParagraphGap = useUi((s) => s.readerParagraphGap);
+  const readerLetterSpacing = useUi((s) => s.readerLetterSpacing);
+  const readerAlign = useUi((s) => s.readerAlign);
   const aiChatOpen = useUi((s) => s.aiChatOpen);
   const setAiChatOpen = useUi((s) => s.setAiChatOpen);
   // First-open latch: defer loading the AIChatPanel chunk until first open,
@@ -308,12 +313,37 @@ export default function App() {
   useEffect(() => {
     const root = document.documentElement.style;
     const font = READER_FONTS[readerFont];
-    root.setProperty("--reader-font", font.stack);
+    root.setProperty(
+      "--reader-font",
+      resolveReaderFontStack(readerFont, readerCustomFont),
+    );
     root.setProperty("--reader-font-adjust", font.adjust);
     root.setProperty("--reader-size", `${readerSize}px`);
     root.setProperty("--reader-leading", String(readerLeading / 100));
     root.setProperty("--reader-width", `${readerWidth}px`);
-  }, [readerFont, readerSize, readerLeading, readerWidth]);
+    root.setProperty(
+      "--reader-paragraph-gap",
+      `${(readerParagraphGap / 100).toFixed(2)}em`,
+    );
+    root.setProperty(
+      "--reader-letter-spacing",
+      `${(readerLetterSpacing / 1000).toFixed(3)}em`,
+    );
+    root.setProperty("--reader-align", readerAlign);
+    root.setProperty(
+      "--reader-hyphens",
+      readerAlign === "justify" ? "auto" : "manual",
+    );
+  }, [
+    readerFont,
+    readerCustomFont,
+    readerSize,
+    readerLeading,
+    readerWidth,
+    readerParagraphGap,
+    readerLetterSpacing,
+    readerAlign,
+  ]);
 
   // ── apply the draggable pane widths as the grid CSS variables ──
   // Applied once on mount and kept synced via `useUi.subscribe` outside React
@@ -969,6 +999,9 @@ export default function App() {
   return (
     <>
       <div className="app-shell">
+        <a className="skip-link" href="#main-content">
+          {t("common.skipToContent")}
+        </a>
         <BudgetGuardBanner />
         <div
           className={`window ${focusMode ? "focus" : ""} ${aiChatOpen ? "with-ai-chat" : ""} ${isZeroFeed ? "welcome-mode" : briefingOpen ? "briefing-mode" : ""}`}
