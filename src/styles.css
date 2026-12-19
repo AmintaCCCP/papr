@@ -1031,6 +1031,32 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.art-title-stack {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.art-title-orig {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  line-height: 1.35;
+  margin: 2px 0 4px;
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+[data-density="compact"] .art-title-orig {
+  font-size: 11.5px;
+  margin: 1px 0 3px;
+}
+[data-density="spacious"] .art-title-orig {
+  -webkit-line-clamp: 2;
+  margin: 3px 0 5px;
+}
+.art.read .art-title-orig {
+  color: var(--muted-2);
+}
 .art-snippet {
   font-size: 12.5px;
   color: var(--ink-2);
@@ -1392,6 +1418,21 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-family: var(--reader-font);
   overflow-wrap: break-word;
 }
+.article-title-bilingual {
+  margin: 14px 0 14px;
+}
+.article-title-bilingual .article-title {
+  margin: 0;
+}
+.article-title-orig {
+  font-family: var(--reader-font);
+  font-size: 17px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--muted);
+  margin: 6px 0 0;
+  overflow-wrap: break-word;
+}
 .article-meta {
   font-size: 13px;
   color: var(--muted);
@@ -1404,7 +1445,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .article-meta > * { white-space: nowrap; }
 .article-meta .author { color: var(--ink-2); font-weight: 500; }
 
-/* Inline original / translation toggle, shown above the body once a
+/* Inline original / bilingual / translation toggle, shown above the body once a
    translation exists or is streaming in. */
 .tr-toggle {
   display: flex;
@@ -1413,7 +1454,11 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   gap: 10px;
   margin: 0 0 1.1em;
 }
-.tr-toggle button {
+.tr-seg {
+  display: inline-flex;
+  align-items: center;
+}
+.tr-seg button {
   border: 1px solid var(--hair-strong);
   background: var(--panel);
   font-family: inherit;
@@ -1423,17 +1468,75 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   cursor: pointer;
   transition: background .12s, color .12s;
 }
-.tr-toggle button:first-of-type {
+.tr-seg button:first-of-type {
   border-radius: 7px 0 0 7px;
 }
-.tr-toggle button:nth-of-type(2) {
-  border-radius: 0 7px 7px 0;
+.tr-seg button:not(:first-of-type) {
   border-left: 0;
 }
-.tr-toggle button:hover { color: var(--ink-2); }
-.tr-toggle button.on {
+.tr-seg button:last-of-type {
+  border-radius: 0 7px 7px 0;
+}
+.tr-seg button:hover { color: var(--ink-2); }
+.tr-seg button.on {
   background: var(--panel-2);
   color: var(--ink);
+  font-weight: 500;
+}
+.tr-retranslate {
+  border: 1px solid var(--hair-strong);
+  border-radius: 7px;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 3px 10px;
+  cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.tr-retranslate:hover {
+  background: var(--panel-2);
+  color: var(--ink);
+}
+/* Editorial Quiet interleaved bilingual blocks: separated purely by
+   typographic weight, muted ink, and vertical rhythm — no boxes or cards. */
+.article-body .papr-bilingual-tr {
+  color: var(--ink-2);
+  font-size: 0.94em;
+  line-height: 1.65;
+  margin: -0.55em 0 1.25em;
+}
+.article-body .papr-bilingual-tr > :first-child {
+  margin-top: 0;
+}
+.article-body .papr-bilingual-tr > :last-child {
+  margin-bottom: 0;
+}
+.article-body .papr-bilingual-heading {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 0.98em;
+  margin: -0.35em 0 0.95em;
+}
+.article-body .papr-bilingual-li {
+  margin: 0.22em 0 0.35em;
+  color: var(--ink-2);
+}
+.article-body .papr-bilingual-quote {
+  color: var(--muted);
+  font-style: italic;
+  margin: -0.35em 0 1.2em;
+  padding-left: 1.1em;
+}
+.article-body .papr-bilingual-caption {
+  color: var(--muted);
+  font-size: 0.92em;
+  margin: 0.3em 0 0;
+}
+.article-body .papr-bilingual-tweet-tr {
+  color: var(--ink-2);
+  font-size: 0.95em;
+  margin: 0.55em 0 0;
 }
 /* Inline engine / language switchers sitting next to the original/translation
    toggle — slightly more compact than a settings select. */
@@ -6808,7 +6911,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .triage-reader-chip .triage-score { font: 600 11px var(--mono); color: var(--accent-ink); }
 
-.art-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.art-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .art-title-row .art-title { margin: 0; min-width: 0; }
 
 .triage-settings .settings-subtitle {
