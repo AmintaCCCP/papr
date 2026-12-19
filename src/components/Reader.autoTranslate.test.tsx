@@ -11,29 +11,7 @@ import Reader from "./Reader";
 // the assertion is on the *production* call seam — the translation job store
 // invoking api.aiTranslate — not on a test double.
 
-// Runs before every import: jsdom's localStorage may be shadowed by node's
-// (disabled) experimental global, and the i18n + prefs modules read it at
-// module-init time.
 const h = vi.hoisted(() => {
-  if (
-    typeof globalThis.localStorage === "undefined" ||
-    typeof globalThis.localStorage?.getItem !== "function"
-  ) {
-    const store = new Map<string, string>();
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => {
-          store.set(k, String(v));
-        },
-        removeItem: (k: string) => {
-          store.delete(k);
-        },
-        clear: () => store.clear(),
-      },
-    });
-  }
   const article = {
     id: 1,
     feedId: 1,

@@ -802,6 +802,8 @@ struct DbPoolInner {
     reader_count: usize,
     write_revision: AtomicU64,
     db_path: Option<PathBuf>,
+    #[cfg(test)]
+    writer_acquisitions: std::sync::atomic::AtomicUsize,
 }
 
 /// Computes a fast, zero-SQLite-query fingerprint of a file-backed database
@@ -967,6 +969,8 @@ impl DbPool {
                 reader_count,
                 write_revision: AtomicU64::new(1),
                 db_path,
+                #[cfg(test)]
+                writer_acquisitions: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -997,6 +1001,20 @@ impl DbPool {
     /// Number of reader connections currently idle and ready for checkout.
     pub fn available_readers(&self) -> usize {
         self.inner.reader_sem.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_acquisitions(&self) -> usize {
+        self.inner
+            .writer_acquisitions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_writer_acquisitions(&self) {
+        self.inner
+            .writer_acquisitions
+            .store(0, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Run a read-only closure on an idle reader connection inside
@@ -1058,6 +1076,10 @@ impl DbPool {
         F: FnOnce(&mut Connection) -> R + Send + 'static,
         R: Send + 'static,
     {
+        #[cfg(test)]
+        self.inner
+            .writer_acquisitions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let permit = self
             .inner
             .writer_sem
