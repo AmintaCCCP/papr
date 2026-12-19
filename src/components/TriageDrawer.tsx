@@ -173,6 +173,7 @@ export default function TriageDrawer({
       useToasts.getState().push({
         text: t("triage.rescuedToast"),
         tone: "default",
+        priority: "high",
         duration: 6000,
         action: top
           ? {

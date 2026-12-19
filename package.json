@@ -13,6 +13,7 @@
     "format": "biome format --write .",
     "format:check": "biome format .",
     "check": "biome check .",
+    "check:tokens": "node scripts/check-design-tokens.mjs",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --composite false --noEmit",
     "prepare": "simple-git-hooks"
   },

@@ -1555,7 +1555,14 @@ function RsshubEngineGroup() {
 }
 
 /* ── sync ────────────────────────────────────────────────── */
-function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
+function formatCountdown(totalSecs: number): string {
+  const clamped = Math.max(0, Math.floor(totalSecs));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const webStatus = useQuery({
@@ -1565,6 +1572,10 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   const [portInput, setPortInput] = useState("14320");
   const [selectedUrlIdx, setSelectedUrlIdx] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [refreshingQr, setRefreshingQr] = useState(false);
+  const [pairCodeRemaining, setPairCodeRemaining] = useState<number | null>(
+    null,
+  );
   // Server-side opt-in: the LAN token alone must not authorise exporting
   // article text to an AI provider. Off unless the owner turns it on here.
   const [dedupOnLan, setDedupOnLan] = useState(false);
@@ -1599,9 +1610,40 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   }, [webStatus.data?.port]);
 
   const running = webStatus.data?.running ?? false;
+  const serverExpiresIn = webStatus.data?.pairCodeExpiresInSecs ?? null;
+
+  useEffect(() => {
+    if (!running || serverExpiresIn == null || serverExpiresIn <= 0) {
+      setPairCodeRemaining(null);
+      return;
+    }
+    setPairCodeRemaining(serverExpiresIn);
+  }, [running, serverExpiresIn]);
+
+  const countdownActive =
+    running && pairCodeRemaining != null && pairCodeRemaining > 0;
+
+  useEffect(() => {
+    if (!countdownActive) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setPairCodeRemaining((prev) => {
+        if (prev == null || prev <= 1) return 0;
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [countdownActive]);
+
   const urls = webStatus.data?.urls ?? [];
   const accessUrl = urls[selectedUrlIdx] ?? webStatus.data?.url ?? null;
   const token = webStatus.data?.token ?? null;
+  const hasActivePairCode =
+    running &&
+    pairCodeRemaining != null &&
+    pairCodeRemaining > 0 &&
+    Boolean(accessUrl && accessUrl.includes("?pair="));
   // The stable link carries the long-lived token instead of the short-lived
   // pairing code, so an installed PWA never has to re-pair. The token rides in
   // the fragment: a query string would reach the server and any Referer header
@@ -1647,6 +1689,23 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
     }
   };
 
+  const refreshPairCode = async () => {
+    if (!running || refreshingQr) return;
+    setRefreshingQr(true);
+    try {
+      const next = await api.webServerRefreshPairCode();
+      qc.setQueryData(["web-server-status"], next);
+      setPairCodeRemaining(next.pairCodeExpiresInSecs ?? null);
+      if (next.running) {
+        onToast(t("settings.sync.mobileWebQrRefreshed"));
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setRefreshingQr(false);
+    }
+  };
+
   const copyUrl = async () => {
     if (!accessUrl) return;
     try {
@@ -1679,7 +1738,7 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
       <div className="s-service" style={{ marginBottom: 12 }}>
         <div
           className="logo"
-          style={{ background: running ? "#2E7D4F" : "#6B7280" }}
+          style={{ background: running ? "var(--success)" : "var(--muted)" }}
         >
           <Icon name="globe" size={16} />
         </div>
@@ -1742,6 +1801,16 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             {t("settings.sync.mobileWebCopy")}
           </button>
         )}
+        {running && (
+          <button
+            type="button"
+            className="s-btn"
+            onClick={refreshPairCode}
+            disabled={refreshingQr || busy}
+          >
+            {t("settings.sync.mobileWebQrRefresh")}
+          </button>
+        )}
       </div>
 
       {running && accessUrl && (
@@ -1750,9 +1819,10 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             marginTop: 14,
             padding: 14,
             borderRadius: 12,
-            background: "var(--bg-elevated, rgba(128,128,128,0.08))",
+            background: "var(--panel-2)",
+            border: "1px solid var(--hair)",
             display: "flex",
-            alignItems: "center",
+            alignItems: "flex-start",
             gap: 16,
             flexWrap: "wrap",
           }}
@@ -1768,10 +1838,47 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
                 boxShadow: "0 2px 10px rgba(0,0,0,0.08)",
                 flexShrink: 0,
                 display: "block",
+                opacity: hasActivePairCode ? 1 : 0.45,
+                transition: "opacity 0.2s ease",
               }}
             />
           )}
           <div style={{ flex: 1, minWidth: 180 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+                marginBottom: 8,
+              }}
+            >
+              <span
+                data-testid="qr-expiry-status"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  padding: "3px 9px",
+                  borderRadius: 999,
+                  fontSize: 12,
+                  fontWeight: 600,
+                  fontVariantNumeric: "tabular-nums",
+                  background: hasActivePairCode
+                    ? "var(--success-soft)"
+                    : "var(--accent-soft)",
+                  color: hasActivePairCode
+                    ? "var(--success)"
+                    : "var(--accent-ink)",
+                }}
+              >
+                {hasActivePairCode && pairCodeRemaining != null
+                  ? t("settings.sync.mobileWebQrExpiresIn", {
+                      time: formatCountdown(pairCodeRemaining),
+                    })
+                  : t("settings.sync.mobileWebQrExpiredOrUsed")}
+              </span>
+            </div>
+
             <div className="settings-row-desc" style={{ marginBottom: 4 }}>
               {t("settings.sync.mobileWebUrl")}
             </div>
@@ -1801,75 +1908,112 @@ function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
               {accessUrl}
             </div>
             <div className="settings-row-desc">
-              {t("settings.sync.mobileWebScanHint")}
+              {hasActivePairCode
+                ? t("settings.sync.mobileWebScanHint")
+                : t("settings.sync.mobileWebQrExpiredHint")}
             </div>
 
-            {token && (
-              <div style={{ marginTop: 10 }}>
-                <div className="settings-row-desc" style={{ marginBottom: 4 }}>
-                  {t("settings.sync.mobileWebToken")}
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <input
-                    className="s-text-input"
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      width: "auto",
-                      wordBreak: "break-all",
-                    }}
-                    readOnly
-                    value={token}
-                    aria-label={t("settings.sync.mobileWebToken")}
-                    onFocus={(e) => e.currentTarget.select()}
-                  />
-                  <button
-                    type="button"
-                    className="s-btn"
-                    onClick={() =>
-                      copyText(token, t("settings.sync.mobileWebTokenCopied"))
-                    }
-                  >
-                    {t("settings.sync.mobileWebCopy")}
-                  </button>
-                </div>
-              </div>
-            )}
+            {(token || stableUrl) && (
+              <details
+                style={{
+                  marginTop: 12,
+                  paddingTop: 10,
+                  borderTop: "1px solid var(--hair)",
+                }}
+              >
+                <summary
+                  style={{
+                    cursor: "pointer",
+                    fontSize: 13,
+                    fontWeight: 500,
+                    color: "var(--muted)",
+                    userSelect: "none",
+                  }}
+                >
+                  {t("settings.sync.mobileWebManualPairing")}
+                </summary>
 
-            {stableUrl && (
-              <div style={{ marginTop: 10 }}>
-                <div className="settings-row-desc" style={{ marginBottom: 4 }}>
-                  {t("settings.sync.mobileWebStableLink")}
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <div
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      fontFamily: "var(--mono, monospace)",
-                      fontSize: 13,
-                      wordBreak: "break-all",
-                    }}
-                  >
-                    {stableUrl}
+                {token && (
+                  <div style={{ marginTop: 10 }}>
+                    <div
+                      className="settings-row-desc"
+                      style={{ marginBottom: 4 }}
+                    >
+                      {t("settings.sync.mobileWebToken")}
+                    </div>
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 8 }}
+                    >
+                      <input
+                        className="s-text-input"
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          width: "auto",
+                          wordBreak: "break-all",
+                        }}
+                        readOnly
+                        value={token}
+                        aria-label={t("settings.sync.mobileWebToken")}
+                        onFocus={(e) => e.currentTarget.select()}
+                      />
+                      <button
+                        type="button"
+                        className="s-btn"
+                        onClick={() =>
+                          copyText(
+                            token,
+                            t("settings.sync.mobileWebTokenCopied"),
+                          )
+                        }
+                      >
+                        {t("settings.sync.mobileWebCopy")}
+                      </button>
+                    </div>
                   </div>
-                  <button
-                    type="button"
-                    className="s-btn"
-                    onClick={() =>
-                      copyText(
-                        stableUrl,
-                        t("settings.sync.mobileWebStableLinkCopied"),
-                      )
-                    }
-                  >
-                    {t("settings.sync.mobileWebCopy")}
-                  </button>
-                </div>
-                <div className="settings-row-desc" style={{ marginTop: 4 }}>
-                  {t("settings.sync.mobileWebStableHint")}
-                </div>
-              </div>
+                )}
+
+                {stableUrl && (
+                  <div style={{ marginTop: 10 }}>
+                    <div
+                      className="settings-row-desc"
+                      style={{ marginBottom: 4 }}
+                    >
+                      {t("settings.sync.mobileWebStableLink")}
+                    </div>
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 8 }}
+                    >
+                      <div
+                        style={{
+                          flex: 1,
+                          minWidth: 0,
+                          fontFamily: "var(--mono, monospace)",
+                          fontSize: 13,
+                          wordBreak: "break-all",
+                        }}
+                      >
+                        {stableUrl}
+                      </div>
+                      <button
+                        type="button"
+                        className="s-btn"
+                        onClick={() =>
+                          copyText(
+                            stableUrl,
+                            t("settings.sync.mobileWebStableLinkCopied"),
+                          )
+                        }
+                      >
+                        {t("settings.sync.mobileWebCopy")}
+                      </button>
+                    </div>
+                    <div className="settings-row-desc" style={{ marginTop: 4 }}>
+                      {t("settings.sync.mobileWebStableHint")}
+                    </div>
+                  </div>
+                )}
+              </details>
             )}
           </div>
         </div>
@@ -2718,7 +2862,7 @@ function ParsersSection({
             <div className="logo" style={{ background: "#F1471D" }}>
               <span
                 style={{
-                  color: "#fff",
+                  color: "var(--on-accent)",
                   fontWeight: 700,
                   fontSize: 15,
                   lineHeight: 1,
@@ -2785,7 +2929,7 @@ function ParserCard({
         <div className="logo" style={{ background: meta.color }}>
           <span
             style={{
-              color: "#fff",
+              color: "var(--on-accent)",
               fontWeight: 700,
               fontSize: 15,
               lineHeight: 1,
@@ -2956,7 +3100,7 @@ function ParserSettingsModal({
           <p
             className="integ-hint"
             style={{
-              color: testOk ? "var(--ok, #2E7D4F)" : "var(--danger, #CC2936)",
+              color: testOk ? "var(--success)" : "var(--danger)",
             }}
           >
             {testResult}
@@ -4216,7 +4360,7 @@ function AboutSection() {
   return (
     <div className="s-about">
       <div className="mark">
-        <Icon name="papr" size={34} color="#fff" />
+        <Icon name="papr" size={34} color="var(--on-accent)" />
       </div>
       <h1 className="app-name">Papr</h1>
       <p className="tagline">{t("settings.about.tagline")}</p>

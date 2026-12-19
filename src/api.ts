@@ -839,12 +839,15 @@ export interface WebServerStatus {
   token: string | null;
   url: string | null;
   urls: string[];
+  pairCodeExpiresInSecs: number | null;
 }
 export const webServerStatus = () =>
   invoke<WebServerStatus>("web_server_status");
 export const webServerStart = (port?: number) =>
   invoke<WebServerStatus>("web_server_start", { port: port ?? null });
 export const webServerStop = () => invoke<WebServerStatus>("web_server_stop");
+export const webServerRefreshPairCode = () =>
+  invoke<WebServerStatus>("web_server_refresh_pair_code");
 
 // ── topics (PR-04) ──
 export const listTopics = () => invoke<Topic[]>("list_topics");
