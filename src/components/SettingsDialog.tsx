@@ -1735,7 +1735,7 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
       <div className="s-service" style={{ marginBottom: 12 }}>
         <div
           className="logo"
-          style={{ background: running ? "#2E7D4F" : "#6B7280" }}
+          style={{ background: running ? "var(--success)" : "var(--muted)" }}
         >
           <Icon name="globe" size={16} />
         </div>
@@ -1816,7 +1816,8 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
             marginTop: 14,
             padding: 14,
             borderRadius: 12,
-            background: "var(--bg-elevated, rgba(128,128,128,0.08))",
+            background: "var(--panel-2)",
+            border: "1px solid var(--hair)",
             display: "flex",
             alignItems: "flex-start",
             gap: 16,
@@ -1860,9 +1861,11 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
                   fontWeight: 600,
                   fontVariantNumeric: "tabular-nums",
                   background: hasActivePairCode
-                    ? "rgba(46, 125, 79, 0.14)"
-                    : "rgba(184, 90, 58, 0.14)",
-                  color: hasActivePairCode ? "#2E7D4F" : "var(--accent)",
+                    ? "var(--success-soft)"
+                    : "var(--accent-soft)",
+                  color: hasActivePairCode
+                    ? "var(--success)"
+                    : "var(--accent-ink)",
                 }}
               >
                 {hasActivePairCode && pairCodeRemaining != null
@@ -1912,7 +1915,7 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
                 style={{
                   marginTop: 12,
                   paddingTop: 10,
-                  borderTop: "1px solid var(--border, rgba(128,128,128,0.18))",
+                  borderTop: "1px solid var(--hair)",
                 }}
               >
                 <summary
@@ -2856,7 +2859,7 @@ function ParsersSection({
             <div className="logo" style={{ background: "#F1471D" }}>
               <span
                 style={{
-                  color: "#fff",
+                  color: "var(--on-accent)",
                   fontWeight: 700,
                   fontSize: 15,
                   lineHeight: 1,
@@ -2923,7 +2926,7 @@ function ParserCard({
         <div className="logo" style={{ background: meta.color }}>
           <span
             style={{
-              color: "#fff",
+              color: "var(--on-accent)",
               fontWeight: 700,
               fontSize: 15,
               lineHeight: 1,
@@ -3094,7 +3097,7 @@ function ParserSettingsModal({
           <p
             className="integ-hint"
             style={{
-              color: testOk ? "var(--ok, #2E7D4F)" : "var(--danger, #CC2936)",
+              color: testOk ? "var(--success)" : "var(--danger)",
             }}
           >
             {testResult}
@@ -4393,7 +4396,7 @@ function AboutSection() {
   return (
     <div className="s-about">
       <div className="mark">
-        <Icon name="papr" size={34} color="#fff" />
+        <Icon name="papr" size={34} color="var(--on-accent)" />
       </div>
       <h1 className="app-name">Papr</h1>
       <p className="tagline">{t("settings.about.tagline")}</p>
