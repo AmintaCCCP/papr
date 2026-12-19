@@ -27,6 +27,7 @@ use papr_core::topics;
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const PROTOCOL_VERSION: &str = "2025-03-26";
@@ -46,6 +47,49 @@ pub struct McpConfig {
     pub read_only: bool,
 }
 
+/// Session-scoped runtime state shared across all JSON-RPC requests in one
+/// `papr mcp` session.
+///
+/// `EmbeddingManager` is initialized lazily on the first semantic search or
+/// related-articles call that actually needs embeddings, so sessions that only
+/// run lexical search or metadata tools never touch ONNX files, build an HTTP
+/// client, or open a vector loader connection.
+struct McpState {
+    config: McpConfig,
+    embeddings: Mutex<Option<Arc<EmbeddingManager>>>,
+}
+
+impl McpState {
+    fn new(config: McpConfig) -> Self {
+        Self {
+            config,
+            embeddings: Mutex::new(None),
+        }
+    }
+
+    fn embeddings(&self) -> Result<Arc<EmbeddingManager>, ToolErr> {
+        let mut slot = self
+            .embeddings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(ref mgr) = *slot {
+            return Ok(Arc::clone(mgr));
+        }
+        let mgr = Arc::new(EmbeddingManager::new(models_dir(), http_client()?));
+        *slot = Some(Arc::clone(&mgr));
+        Ok(mgr)
+    }
+
+    #[cfg(test)]
+    fn embeddings_if_initialized(&self) -> Option<Arc<EmbeddingManager>> {
+        self.embeddings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(Arc::clone)
+    }
+}
+
 /// Run the MCP server on standard input/output until stdin reaches EOF.
 pub async fn run_stdio(config: McpConfig) -> Result<(), String> {
     let stdin = BufReader::new(tokio::io::stdin());
@@ -54,7 +98,20 @@ pub async fn run_stdio(config: McpConfig) -> Result<(), String> {
 }
 
 /// Core transport loop parameterized over async streams for testability.
-pub async fn serve_io<R, W>(config: McpConfig, mut reader: R, mut writer: W) -> Result<(), String>
+pub async fn serve_io<R, W>(config: McpConfig, reader: R, writer: W) -> Result<(), String>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let state = McpState::new(config);
+    serve_io_with_state(&state, reader, writer).await
+}
+
+async fn serve_io_with_state<R, W>(
+    state: &McpState,
+    mut reader: R,
+    mut writer: W,
+) -> Result<(), String>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -73,7 +130,7 @@ where
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(response) = handle_raw_message(&config, trimmed).await {
+        if let Some(response) = handle_raw_message(state, trimmed).await {
             let serialized = serde_json::to_string(&response)
                 .map_err(|e| format!("serialize response error: {e}"))?;
             writer
@@ -94,7 +151,7 @@ where
 }
 
 /// Parse and dispatch one JSON-RPC 2.0 message. Returns `None` for notifications.
-async fn handle_raw_message(config: &McpConfig, raw: &str) -> Option<Value> {
+async fn handle_raw_message(state: &McpState, raw: &str) -> Option<Value> {
     let msg: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => {
@@ -154,13 +211,13 @@ async fn handle_raw_message(config: &McpConfig, raw: &str) -> Option<Value> {
 
     let req_id = id.unwrap_or(Value::Null);
     let response = match method {
-        "initialize" => handle_initialize(config, &params),
+        "initialize" => handle_initialize(&state.config, &params),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(handle_tools_list(config.read_only)),
-        "tools/call" => handle_tools_call(config, &params).await,
+        "tools/list" => Ok(handle_tools_list(state.config.read_only)),
+        "tools/call" => handle_tools_call(state, &params).await,
         "resources/list" => Ok(handle_resources_list()),
         "resources/templates/list" => Ok(handle_resource_templates_list()),
-        "resources/read" => handle_resources_read(config, &params),
+        "resources/read" => handle_resources_read(&state.config, &params),
         other => Err((
             JSONRPC_METHOD_NOT_FOUND,
             format!("Method not found: {other}"),
@@ -546,7 +603,7 @@ fn tool_def(
 
 // ───────────────────────────── tool dispatch ─────────────────────────────
 
-async fn handle_tools_call(config: &McpConfig, params: &Value) -> Result<Value, (i64, String)> {
+async fn handle_tools_call(state: &McpState, params: &Value) -> Result<Value, (i64, String)> {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return Err((
             JSONRPC_INVALID_PARAMS,
@@ -565,7 +622,7 @@ async fn handle_tools_call(config: &McpConfig, params: &Value) -> Result<Value, 
         }
     };
 
-    if is_write_tool(name) && config.read_only {
+    if is_write_tool(name) && state.config.read_only {
         return Err((
             JSONRPC_READ_ONLY_DENIED,
             format!(
@@ -574,13 +631,13 @@ async fn handle_tools_call(config: &McpConfig, params: &Value) -> Result<Value, 
         ));
     }
 
-    let path = &config.db_path;
+    let path = &state.config.db_path;
     let outcome = match name {
         "list_feeds" => tool_list_feeds(path),
         "list_articles" => tool_list_articles(path, &args),
         "read_article" => tool_read_article(path, &args),
-        "search_articles" => tool_search_articles(path, &args).await,
-        "related_articles" => tool_related_articles(path, &args),
+        "search_articles" => tool_search_articles(state, &args).await,
+        "related_articles" => tool_related_articles(state, &args),
         "list_topics" => tool_list_topics(path),
         "get_topic_health" => tool_get_topic_health(path, &args),
         "get_topic_timeline" => tool_get_topic_timeline(path, &args),
@@ -885,7 +942,7 @@ fn tool_read_article(path: &Path, args: &Value) -> Result<Value, ToolErr> {
     }
 }
 
-async fn tool_search_articles(path: &Path, args: &Value) -> Result<Value, ToolErr> {
+async fn tool_search_articles(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
     let query = req_str(args, "query")?;
     if query.trim().is_empty() {
         return Err(ToolErr::InvalidParams("`query` must not be empty".into()));
@@ -902,17 +959,30 @@ async fn tool_search_articles(path: &Path, args: &Value) -> Result<Value, ToolEr
         }
     };
     let limit = clamp_limit(opt_i64(args, "limit")?.unwrap_or(SEARCH_LIMIT)).min(100) as usize;
+    let path = &state.config.db_path;
 
-    let conn = open_ro(path)?;
-    let settings = EmbeddingSettings::from_conn(&conn);
-    let want_vector = mode != SearchMode::Exact && table_exists(&conn, "article_embeddings");
-    let query_vec = if want_vector {
-        let manager = EmbeddingManager::new(models_dir(), http_client()?);
-        manager.embed_query(&settings, query).await
+    // Read embedding settings and drop the SQLite handle before awaiting
+    // query inference so no database connection stays open across `.await`.
+    let (settings, query_vec, embeddings) = if mode == SearchMode::Exact {
+        (None, None, None)
     } else {
-        None
+        let (settings, want_vector) = {
+            let conn = open_ro(path)?;
+            let settings = EmbeddingSettings::from_conn(&conn);
+            let want_vector =
+                settings.engine != "disabled" && table_exists(&conn, "article_embeddings");
+            (settings, want_vector)
+        };
+        if want_vector {
+            let embeddings = state.embeddings()?;
+            let query_vec = embeddings.embed_query(&settings, query).await;
+            (Some(settings), query_vec, Some(embeddings))
+        } else {
+            (Some(settings), None, None)
+        }
     };
 
+    let conn = open_ro(path)?;
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| ToolErr::Runtime(format!("db: {e}")))?;
@@ -921,17 +991,28 @@ async fn tool_search_articles(path: &Path, args: &Value) -> Result<Value, ToolEr
     } else {
         Vec::new()
     };
-    let vector_ranks = match query_vec {
-        Some(qv) => {
+    let vector_ranks = match (query_vec, settings.as_ref(), embeddings.as_ref()) {
+        (Some(qv), Some(settings), Some(embeddings)) => {
             let min_sim = if mode == SearchMode::Semantic {
                 search::SEMANTIC_VECTOR_MIN_SIMILARITY
             } else {
                 search::HYBRID_VECTOR_MIN_SIMILARITY
             };
-            search::vector_ranks_from_index(&tx, &settings.model_id(), &qv, limit * 2, min_sim)
+            let model_id = settings.model_id();
+            embeddings
+                .with_vector_index(&tx, &model_id, |index| {
+                    search::vector_ranks_from_flat_index(
+                        &tx,
+                        &model_id,
+                        index,
+                        &qv,
+                        limit * 2,
+                        min_sim,
+                    )
+                })
                 .map_err(db_err)?
         }
-        None => Vec::new(),
+        _ => Vec::new(),
     };
     let exact = if mode != SearchMode::Semantic {
         db::exact_title_article_ids(&tx, query).map_err(db_err)?
@@ -974,15 +1055,24 @@ async fn tool_search_articles(path: &Path, args: &Value) -> Result<Value, ToolEr
     }))
 }
 
-fn tool_related_articles(path: &Path, args: &Value) -> Result<Value, ToolErr> {
+fn tool_related_articles(state: &McpState, args: &Value) -> Result<Value, ToolErr> {
     let article_id = req_i64(args, "article_id")?;
     let limit = clamp_limit(opt_i64(args, "limit")?.unwrap_or(5)).min(50) as usize;
-    let conn = open_ro(path)?;
+    let conn = open_ro(&state.config.db_path)?;
     let settings = EmbeddingSettings::from_conn(&conn);
     let related = if settings.engine == "disabled" || !table_exists(&conn, "article_embeddings") {
         Vec::new()
     } else {
-        search::related_articles(&conn, &settings.model_id(), article_id, limit).map_err(db_err)?
+        let model_id = settings.model_id();
+        let embeddings = state.embeddings()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| ToolErr::Runtime(format!("db: {e}")))?;
+        embeddings
+            .with_vector_index(&tx, &model_id, |index| {
+                search::related_articles_with_index(&tx, &model_id, article_id, index, limit)
+            })
+            .map_err(db_err)?
     };
     let rows: Vec<Value> = related
         .iter()
@@ -1639,5 +1729,604 @@ fn opt_i64_array(args: &Value, key: &str) -> Result<Option<Vec<i64>>, ToolErr> {
         Some(_) => Err(ToolErr::InvalidParams(format!(
             "`{key}` must be an array of integers"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use papr_core::embeddings;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    const DIM: usize = 384;
+    static TEST_SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "papr-mcp-unit-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn synth_unit_vec(seed: usize, axis0_bias: f32) -> Vec<f32> {
+        let mut v = vec![0.0f32; DIM];
+        let mut state = (seed as u64)
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        for slot in v.iter_mut() {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = ((state >> 33) as u32) as f32 / (u32::MAX as f32);
+            *slot = bits * 2.0 - 1.0;
+        }
+        v[0] = axis0_bias;
+        embeddings::l2_normalize(&mut v);
+        v
+    }
+
+    async fn spawn_mock_ollama(embedding: Vec<f32>) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = serde_json::to_string(&json!({ "embedding": embedding })).unwrap();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let resp = response.clone();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn seed_embedded_db(
+        db_path: &Path,
+        ollama_url: &str,
+        ollama_model: &str,
+        count: usize,
+    ) -> (i64, String) {
+        let conn = db::open(db_path).unwrap();
+        db::set_setting(&conn, embeddings::SETTING_ENGINE, "ollama").unwrap();
+        db::set_setting(&conn, embeddings::SETTING_OLLAMA_URL, ollama_url).unwrap();
+        db::set_setting(&conn, embeddings::SETTING_OLLAMA_MODEL, ollama_model).unwrap();
+        let settings = EmbeddingSettings::from_conn(&conn);
+        let model_id = settings.model_id();
+
+        let tx = conn.unchecked_transaction().unwrap();
+        let mut feed_ids = Vec::new();
+        for f in 0..20 {
+            tx.execute(
+                "INSERT INTO feeds(feed_url, title) VALUES (?1, ?2)",
+                params![format!("https://feed-{f}.example/rss"), format!("Feed {f}")],
+            )
+            .unwrap();
+            feed_ids.push(tx.last_insert_rowid());
+        }
+
+        let mut art_stmt = tx
+            .prepare(
+                "INSERT INTO articles(feed_id, guid, title, body_text, content_html, published_at, is_read, is_starred)
+                 VALUES (?1, ?2, ?3, ?4, '', datetime('now'), 0, 0)",
+            )
+            .unwrap();
+        let mut emb_stmt = tx
+            .prepare(
+                "INSERT INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .unwrap();
+
+        let mut target_id = 0i64;
+        for i in 0..count {
+            let feed_idx = i % feed_ids.len();
+            let feed_id = feed_ids[feed_idx];
+            let title = format!("Article {i}");
+            let body = format!("Synthetic body {i}");
+            art_stmt
+                .execute(params![feed_id, format!("guid-{i}"), title, body])
+                .unwrap();
+            let article_id = tx.last_insert_rowid();
+
+            let bias = if i % 4 == 0 {
+                10.0 + (i % 100) as f32 * 0.05
+            } else {
+                0.5
+            };
+            let vec = synth_unit_vec(i + 1, bias);
+            let hash =
+                embeddings::content_hash_for_embedding(&title, &format!("Feed {feed_idx}"), &body);
+            let blob = embeddings::encode_f32_le(&vec);
+            emb_stmt
+                .execute(params![article_id, &model_id, DIM as i64, hash, blob])
+                .unwrap();
+            if i == 0 {
+                target_id = article_id;
+            }
+        }
+        drop(art_stmt);
+        drop(emb_stmt);
+        tx.execute("INSERT INTO articles_fts(articles_fts) VALUES('rebuild')", [])
+            .unwrap();
+        tx.commit().unwrap();
+        (target_id, model_id)
+    }
+
+    fn parse_tool_payload(resp: &Value) -> Value {
+        assert!(
+            resp.get("error").is_none(),
+            "expected tool success, got error: {resp}"
+        );
+        assert_eq!(resp["result"]["isError"], json!(false));
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool content[0].text");
+        serde_json::from_str(text).expect("tool text should be valid JSON")
+    }
+
+    async fn run_requests(state: &McpState, requests: &[Value]) -> Vec<Value> {
+        let mut input = String::new();
+        for req in requests {
+            input.push_str(&serde_json::to_string(req).unwrap());
+            input.push('\n');
+        }
+        let mut out = Vec::new();
+        serve_io_with_state(state, input.as_bytes(), &mut out)
+            .await
+            .unwrap();
+        std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn lazy_initialization_skips_embedding_manager_for_non_semantic_calls() {
+        let dir = TempDir::new("lazy-init");
+        let db_path = dir.path.join("papr.db");
+        {
+            let conn = db::open(&db_path).unwrap();
+            db::set_setting(&conn, embeddings::SETTING_ENGINE, "ollama").unwrap();
+            db::set_setting(&conn, embeddings::SETTING_OLLAMA_URL, "http://127.0.0.1:1").unwrap();
+            db::set_setting(&conn, embeddings::SETTING_OLLAMA_MODEL, "unused-384").unwrap();
+            let feed_id = db::insert_feed(
+                &conn,
+                "https://example.com/feed.xml",
+                Some("https://example.com"),
+                "Rust Weekly",
+                None,
+                papr_core::models::SourceType::Rss,
+                None,
+            )
+            .unwrap();
+            db::upsert_article(
+                &conn,
+                feed_id,
+                &db::NewArticle {
+                    guid: "lazy-1".into(),
+                    url: Some("https://example.com/lazy-1".into()),
+                    title: "SQLite WAL Mode Deep Dive".into(),
+                    author: None,
+                    summary: None,
+                    content_html: Some("<p>Concurrent readers in WAL mode.</p>".into()),
+                    body_text: "Concurrent readers in WAL mode.".into(),
+                    image_url: None,
+                    published_at: Some("2026-06-20T10:00:00Z".into()),
+                    enclosures: vec![],
+                },
+                false,
+                &[],
+            )
+            .unwrap();
+        }
+
+        let state = McpState::new(McpConfig {
+            db_path,
+            read_only: true,
+        });
+        assert!(state.embeddings_if_initialized().is_none());
+
+        let responses = run_requests(
+            &state,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": "2025-03-26", "capabilities": {} }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "list_articles", "arguments": { "limit": 5 } }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_articles",
+                        "arguments": { "query": "Deep Dive", "mode": "exact", "limit": 5 }
+                    }
+                }),
+            ],
+        )
+        .await;
+
+        assert_eq!(responses.len(), 3);
+        let list_payload = parse_tool_payload(&responses[1]);
+        assert_eq!(list_payload["returned"], 1);
+        let search_payload = parse_tool_payload(&responses[2]);
+        assert_eq!(search_payload["count"], 1);
+
+        assert!(
+            state.embeddings_if_initialized().is_none(),
+            "EmbeddingManager must not be initialized for initialize, list_articles, or exact search"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_cache_hit_and_ranking_parity_across_search_and_related() {
+        let dir = TempDir::new("warm-cache");
+        let db_path = dir.path.join("papr.db");
+        let query_vec = synth_unit_vec(999_999, 12.0);
+        let (ollama_url, server_handle) = spawn_mock_ollama(query_vec.clone()).await;
+        let (target_id, model_id) = seed_embedded_db(&db_path, &ollama_url, "parity-384", 120);
+
+        let state = McpState::new(McpConfig {
+            db_path: db_path.clone(),
+            read_only: true,
+        });
+
+        let responses = run_requests(
+            &state,
+            &[
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_articles",
+                        "arguments": { "query": "Article 4", "mode": "semantic", "limit": 10 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_articles",
+                        "arguments": { "query": "Article 4", "mode": "hybrid", "limit": 10 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_articles",
+                        "arguments": { "query": "Article 4", "mode": "semantic", "limit": 10 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "related_articles",
+                        "arguments": { "article_id": target_id, "limit": 5 }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "related_articles",
+                        "arguments": { "article_id": target_id, "limit": 5 }
+                    }
+                }),
+            ],
+        )
+        .await;
+
+        server_handle.abort();
+
+        let mgr = state
+            .embeddings_if_initialized()
+            .expect("EmbeddingManager should be initialized after semantic/related calls");
+        assert_eq!(
+            mgr.vector_cache_loads(),
+            1,
+            "repeated search_articles and related_articles calls must share one vector index load"
+        );
+
+        let semantic1 = parse_tool_payload(&responses[0]);
+        let hybrid = parse_tool_payload(&responses[1]);
+        let semantic2 = parse_tool_payload(&responses[2]);
+        assert_eq!(semantic1, semantic2);
+
+        let related1 = parse_tool_payload(&responses[3]);
+        let related2 = parse_tool_payload(&responses[4]);
+        assert_eq!(related1, related2);
+
+        // Compare against uncached baseline paths for exact ranking parity.
+        let conn = db::open_reader(&db_path).unwrap();
+        let baseline_related = search::related_articles(&conn, &model_id, target_id, 5).unwrap();
+        let baseline_related_ids: Vec<i64> = baseline_related.iter().map(|r| r.id).collect();
+        let mcp_related_ids: Vec<i64> = related1["related"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        assert!(!mcp_related_ids.is_empty());
+        assert_eq!(
+            mcp_related_ids, baseline_related_ids,
+            "warm MCP related_articles must match uncached baseline ranking"
+        );
+
+        let tx = conn.unchecked_transaction().unwrap();
+        let base_sem_ranks = search::vector_ranks_from_index(
+            &tx,
+            &model_id,
+            &query_vec,
+            20,
+            search::SEMANTIC_VECTOR_MIN_SIMILARITY,
+        )
+        .unwrap();
+        let base_sem_hits = search::build_hits(
+            &tx,
+            &[],
+            &base_sem_ranks,
+            &std::collections::HashSet::new(),
+            false,
+            10,
+        )
+        .unwrap();
+        let base_sem_ids: Vec<i64> = base_sem_hits.iter().map(|h| h.article.id).collect();
+        let mcp_sem_ids: Vec<i64> = semantic1["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        assert!(!mcp_sem_ids.is_empty());
+        assert_eq!(
+            mcp_sem_ids, base_sem_ids,
+            "warm MCP semantic search_articles must match uncached baseline ranking"
+        );
+
+        let base_lex = search::lexical_search_ranked(&tx, "Article 4", 20).unwrap();
+        let base_hyb_ranks = search::vector_ranks_from_index(
+            &tx,
+            &model_id,
+            &query_vec,
+            20,
+            search::HYBRID_VECTOR_MIN_SIMILARITY,
+        )
+        .unwrap();
+        let base_exact = db::exact_title_article_ids(&tx, "Article 4").unwrap();
+        let base_hyb_hits =
+            search::build_hits(&tx, &base_lex, &base_hyb_ranks, &base_exact, true, 10).unwrap();
+        let base_hyb_ids: Vec<i64> = base_hyb_hits.iter().map(|h| h.article.id).collect();
+        let mcp_hyb_ids: Vec<i64> = hybrid["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            mcp_hyb_ids, base_hyb_ids,
+            "warm MCP hybrid search_articles must match uncached baseline ranking"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_embedding_commit_invalidates_cached_vector_index() {
+        let dir = TempDir::new("ext-invalidation");
+        let db_path = dir.path.join("papr.db");
+        let (target_id, model_id) =
+            seed_embedded_db(&db_path, "http://127.0.0.1:1", "inval-384", 40);
+
+        let state = McpState::new(McpConfig {
+            db_path: db_path.clone(),
+            read_only: true,
+        });
+
+        // First MCP call warms the cache.
+        let first_resp = run_requests(
+            &state,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "related_articles",
+                    "arguments": { "article_id": target_id, "limit": 5 }
+                }
+            })],
+        )
+        .await;
+        let first_payload = parse_tool_payload(&first_resp[0]);
+        assert!(!first_payload["related"].as_array().unwrap().is_empty());
+
+        let mgr = state
+            .embeddings_if_initialized()
+            .expect("EmbeddingManager should be initialized");
+        assert_eq!(mgr.vector_cache_loads(), 1);
+
+        // Simulate the desktop app committing a new embedded article on a
+        // separate SQLite connection whose vector is identical to `target_id`
+        // (cosine similarity = 1.0, guaranteed #1 related article).
+        let new_article_id = {
+            let writer = db::open(&db_path).unwrap();
+            let feed_id: i64 = writer
+                .query_row("SELECT id FROM feeds LIMIT 1", [], |r| r.get(0))
+                .unwrap();
+            let feed_title: String = writer
+                .query_row(
+                    "SELECT title FROM feeds WHERE id = ?1",
+                    params![feed_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let target_blob: Vec<u8> = writer
+                .query_row(
+                    "SELECT vector FROM article_embeddings WHERE article_id = ?1 AND model_id = ?2",
+                    params![target_id, &model_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let title = "Freshly Indexed Twin Article";
+            let body = "Committed by desktop app while MCP server is running.";
+            writer
+                .execute(
+                    "INSERT INTO articles(feed_id, guid, title, body_text, content_html, published_at, is_read, is_starred)
+                     VALUES (?1, 'guid-fresh-twin', ?2, ?3, '', datetime('now'), 0, 0)",
+                    params![feed_id, title, body],
+                )
+                .unwrap();
+            let new_id = writer.last_insert_rowid();
+            let hash = embeddings::content_hash_for_embedding(title, &feed_title, body);
+            writer
+                .execute(
+                    "INSERT INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![new_id, &model_id, DIM as i64, hash, target_blob],
+                )
+                .unwrap();
+            new_id
+        };
+
+        // Next MCP request must detect the external commit via PRAGMA data_version
+        // + EmbeddingTableToken, reload the vector index, and return the new article.
+        let second_resp = run_requests(
+            &state,
+            &[json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "related_articles",
+                    "arguments": { "article_id": target_id, "limit": 5 }
+                }
+            })],
+        )
+        .await;
+        let second_payload = parse_tool_payload(&second_resp[0]);
+        assert_eq!(
+            mgr.vector_cache_loads(),
+            2,
+            "external article_embeddings commit must invalidate and reload the vector cache"
+        );
+        let top_related_id = second_payload["related"][0]["id"].as_i64().unwrap();
+        assert_eq!(
+            top_related_id, new_article_id,
+            "reloaded index must surface the newly embedded article at rank 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn benchmark_mcp_serve_io_warm_2000_articles() {
+        let dir = TempDir::new("bench-warm");
+        let db_path = dir.path.join("papr.db");
+        let query_vec = synth_unit_vec(999_999, 12.0);
+        let (ollama_url, server_handle) = spawn_mock_ollama(query_vec).await;
+        let (target_id, _model_id) = seed_embedded_db(&db_path, &ollama_url, "bench-384", 2_000);
+
+        let config = McpConfig {
+            db_path,
+            read_only: true,
+        };
+
+        let related_state = McpState::new(config.clone());
+        let related_reqs: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "related_articles",
+                        "arguments": { "article_id": target_id, "limit": 5 }
+                    }
+                })
+            })
+            .collect();
+        let t0 = Instant::now();
+        let related_resps = run_requests(&related_state, &related_reqs).await;
+        let related_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let related_loads = related_state
+            .embeddings_if_initialized()
+            .unwrap()
+            .vector_cache_loads();
+        assert_eq!(related_resps.len(), 10);
+        assert_eq!(related_loads, 1);
+
+        let search_state = McpState::new(config);
+        let search_reqs: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_articles",
+                        "arguments": { "query": "synthetic", "mode": "semantic", "limit": 20 }
+                    }
+                })
+            })
+            .collect();
+        let t1 = Instant::now();
+        let search_resps = run_requests(&search_state, &search_reqs).await;
+        let search_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let search_loads = search_state
+            .embeddings_if_initialized()
+            .unwrap()
+            .vector_cache_loads();
+        assert_eq!(search_resps.len(), 10);
+        assert_eq!(search_loads, 1);
+
+        server_handle.abort();
+
+        eprintln!(
+            "\n[MCP WARM N=2000 dim=384]\n  10x related_articles: {related_ms:.2}ms ({:.2}ms/call) | loads={related_loads}\n  10x search_articles:  {search_ms:.2}ms ({:.2}ms/call) | loads={search_loads}",
+            related_ms / 10.0,
+            search_ms / 10.0
+        );
     }
 }

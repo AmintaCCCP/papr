@@ -28,6 +28,7 @@ import { reportError } from "../toast";
 import type { RsshubRouteRow } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
 import Icon from "./Icon";
+import { Toggle } from "./SettingsControls";
 import { ListSkeleton, StateView } from "./StateView";
 
 interface Props {
@@ -868,6 +869,7 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
                 <Toggle
                   checked={r.enabled}
                   onChange={() => toggle.mutate(r)}
+                  className="rsshub-toggle"
                   aria-label={`${r.routePath} — ${t("settings.rsshub.enabled")}`}
                 />
               </span>
@@ -894,28 +896,6 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
         />
       )}
     </div>
-  );
-}
-
-/** Small local toggle — the settings dialog owns a fancier one; this is the
- *  checkbox-styled minimal switch the installed list needs. */
-function Toggle({
-  checked,
-  onChange,
-  "aria-label": ariaLabel,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  "aria-label"?: string;
-}) {
-  return (
-    <input
-      type="checkbox"
-      checked={checked}
-      onChange={(e) => onChange(e.target.checked)}
-      aria-label={ariaLabel}
-      className="rsshub-toggle"
-    />
   );
 }
 
