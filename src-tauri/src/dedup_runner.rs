@@ -18,7 +18,8 @@
 //!    record `UsageStamp`, commit atomically via `db::commit_dedup_cluster`, and
 //!    refresh unread surfaces live.
 
-use crate::commands::{UsageStamp, resolve_for_ui, resolve_stage1_for_candidates, usage_status};
+use crate::ai_pipelines::{dedup_scope_kind, resolve_stage1_for_candidates};
+use crate::commands::{UsageStamp, resolve_for_ui, usage_status};
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
 use papr_core::ai::{self, CancelSignal};
 use papr_core::db;
@@ -208,21 +209,6 @@ impl DedupProgressSink {
                 });
             }
         }
-    }
-}
-
-/// Map `ArticleQuery` to `(scope_kind, scope_id)` recorded in `dedup_runs`.
-pub(crate) fn dedup_scope_kind(query: &ArticleQuery) -> (&'static str, Option<i64>) {
-    match query {
-        ArticleQuery::All => ("all", None),
-        ArticleQuery::Unread => ("unread", None),
-        ArticleQuery::Feed(id) => ("feed", Some(*id)),
-        ArticleQuery::Folder(id) => ("folder", Some(*id)),
-        ArticleQuery::Tag(id) => ("tag", Some(*id)),
-        ArticleQuery::Topic(id) => ("topic", Some(*id)),
-        ArticleQuery::Starred => ("starred", None),
-        ArticleQuery::ReadLater => ("readLater", None),
-        ArticleQuery::AiDedup => ("aiDedup", None),
     }
 }
 

@@ -41,6 +41,12 @@ pub(crate) mod test_counters {
         }
     }
 
+    pub(crate) fn merge(delta: Counts) {
+        SANITIZE_CALLS.with(|c| c.set(c.get() + delta.sanitize));
+        HTML_TO_TEXT_CALLS.with(|c| c.set(c.get() + delta.html_to_text));
+        FIRST_IMAGE_CALLS.with(|c| c.set(c.get() + delta.first_image));
+    }
+
     pub(super) fn record_sanitize() {
         SANITIZE_CALLS.with(|c| c.set(c.get() + 1));
     }

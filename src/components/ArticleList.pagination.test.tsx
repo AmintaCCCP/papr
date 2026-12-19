@@ -12,31 +12,6 @@ import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
 import type { ArticleSummary } from "../types";
 import ArticleList from "./ArticleList";
 
-// scrollCompensation (via currentList → store) and the store itself read
-// localStorage at import time, which this jsdom build does not ship — shim it
-// before the imports run (same guard as useViewportAnchor.test.ts).
-vi.hoisted(() => {
-  if (
-    typeof globalThis.localStorage === "undefined" ||
-    typeof globalThis.localStorage?.getItem !== "function"
-  ) {
-    const store = new Map<string, string>();
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => {
-          store.set(k, String(v));
-        },
-        removeItem: (k: string) => {
-          store.delete(k);
-        },
-        clear: () => store.clear(),
-      },
-    });
-  }
-});
-
 const h = vi.hoisted(() => ({
   getSetting: vi.fn(async () => null),
   listFeeds: vi.fn(async () => []),
