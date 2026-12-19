@@ -15,7 +15,7 @@
 //! The LLM never sees a raw image URL (only manifest numbers), and every
 //! deterministic step here is unit-tested without any network.
 
-use crate::ai::CancelSignal;
+use crate::ai::{CancelSignal, DEDUP_CLUSTER_MAX_TOKENS};
 use crate::db::DedupCandidateRow;
 use crate::embeddings::{
     EmbeddingManager, EmbeddingSettings, build_passage_input, content_hash_for_embedding,
@@ -1149,10 +1149,16 @@ fn split_large_component(
             .min_by_key(|c| c.len())
         {
             target.push(orphan);
-        } else if let Some(last) = final_chunks.last_mut() {
-            // Only happens if every chunk is already full; create a pair only if
-            // another orphan arrives, otherwise skip isolated leftover.
-            let _ = last;
+        } else if let Some(source) = final_chunks.iter_mut().max_by_key(|c| c.len()) {
+            // Every chunk is already full. Rebalance instead of dropping the
+            // leftover: move one node out of the largest chunk and pair it with
+            // the orphan so it still reaches Stage 1.
+            let moved = source.pop().expect("a non-singleton chunk is never empty");
+            final_chunks.push(vec![moved, orphan]);
+        } else {
+            // Defensive only (`max_size >= 2` is enforced by the planner): keep
+            // the lone node visible rather than losing it.
+            final_chunks.push(vec![orphan]);
         }
     }
     final_chunks
@@ -1391,12 +1397,12 @@ pub fn plan_stage1_batches(
 
     let mut batches: Vec<Stage1Batch> = Vec::new();
     for mut bin in packed_bins {
-        if bin.len() < 2 {
-            continue;
-        }
         bin.sort_unstable();
         let has_cross_lingual = bin.iter().any(|&i| features[i].has_cjk)
             && bin.iter().any(|&i| features[i].has_latin && !features[i].has_cjk);
+        // A 1-article bin can remain for a non-default `max_batch_size == 2` when
+        // an odd-sized component splits without a partner. Keep it in the plan
+        // (the runner skips <2-article batches) instead of silently dropping it.
         batches.push(Stage1Batch {
             article_ids: bin.into_iter().map(|i| candidates[i].id).collect(),
             lead_chars: cfg.ambiguous_lead_chars,
@@ -1409,16 +1415,44 @@ pub fn plan_stage1_batches(
     //    when embeddings are disabled or partially indexed; ordered newest-first
     //    matching `list_dedup_candidates` so contemporaneous breaking news lands
     //    in the same batch).
-    if unembedded_unlinked.len() >= 2 {
-        for chunk in unembedded_unlinked.chunks(max_batch) {
+    if !unembedded_unlinked.is_empty() {
+        let mut chunks: Vec<Vec<usize>> = unembedded_unlinked
+            .chunks(max_batch)
+            .map(<[usize]>::to_vec)
+            .collect();
+        // A trailing 1-article chunk cannot be clustered on its own, but
+        // dropping it hides a candidate from Stage 1 entirely. Rebalance with
+        // the preceding chunk (e.g. 24 + 1 -> 23 + 2).
+        if chunks.len() >= 2 && chunks.last().is_some_and(|c| c.len() == 1) {
+            let n = chunks.len();
+            let moved = chunks[n - 2].pop().expect("a full chunk is non-empty");
+            chunks[n - 1].push(moved);
+        }
+        // The `first()` batch drives the runner's pre-flight budget resolve, so
+        // never place a lone single-article chunk first when a larger one exists.
+        if chunks.len() > 1 && chunks[0].len() == 1 {
+            chunks.rotate_left(1);
+        }
+        for chunk in chunks {
             if chunk.len() < 2 {
-                // Attach single trailing fallback item to the previous fallback
-                // batch if it has room; otherwise skip (cannot form a cluster alone).
-                if let Some(prev) = batches
-                    .last_mut()
-                    .filter(|b| b.from_fallback && b.article_ids.len() < max_batch)
+                // A lone unlinked candidate (only possible when it is the whole
+                // fallback bucket). Attach it to an existing batch with room;
+                // if none has room, emit a single-article batch so the plan
+                // still accounts for every non-pruned candidate.
+                let id = candidates[chunk[0]].id;
+                if let Some(target) = batches
+                    .iter_mut()
+                    .rev()
+                    .find(|b| b.article_ids.len() < max_batch)
                 {
-                    prev.article_ids.push(candidates[chunk[0]].id);
+                    target.article_ids.push(id);
+                } else {
+                    batches.push(Stage1Batch {
+                        article_ids: vec![id],
+                        lead_chars: cfg.standard_lead_chars,
+                        has_cross_lingual: false,
+                        from_fallback: true,
+                    });
                 }
                 continue;
             }
@@ -1480,12 +1514,15 @@ JSON Schema:\n\
 If no articles cover the same event, return: {\"clusters\": []}";
 
 /// Dynamically size the Stage 1 output token budget for a single batch of
-/// `batch_size` candidates so compact batches stay fast and large batches never
-/// hit `DEDUP_CLUSTER_MAX_TOKENS` truncation.
+/// `batch_size` candidates: compact batches stay fast, and the result is
+/// always capped at the shared [`DEDUP_CLUSTER_MAX_TOKENS`] ceiling so a large
+/// batch can never ask for more output tokens than the provider allows.
 pub fn stage1_batch_max_tokens(batch_size: usize) -> u32 {
     let max_possible_clusters = batch_size / 2;
     let estimated = 256usize.saturating_add(max_possible_clusters.saturating_mul(96));
-    (estimated as u32).clamp(512, 4096)
+    (estimated as u32)
+        .clamp(512, 4096)
+        .min(DEDUP_CLUSTER_MAX_TOKENS)
 }
 
 /// Neutralise one untrusted text field before it enters a Stage 1 payload:
@@ -3083,6 +3120,7 @@ mod tests {
             8,
             "all 8 unrelated embedded singletons must be pruned locally"
         );
+        assert_candidates_partitioned(&plan, &sources);
     }
 
     #[test]
@@ -3182,6 +3220,101 @@ mod tests {
             .flat_map(|b| b.article_ids.iter().copied())
             .collect();
         assert_eq!(covered.len(), 1000);
+    }
+
+    /// A candidate must be accounted for exactly once: either pruned as a local
+    /// singleton or placed in exactly one Stage 1 batch. No silent drops, no
+    /// duplicates, and no references to unknown ids.
+    fn assert_candidates_partitioned(plan: &PreclusterPlan, sources: &[DedupCandidateRow]) {
+        let mut seen: HashMap<i64, usize> = HashMap::new();
+        for batch in &plan.batches {
+            for id in &batch.article_ids {
+                *seen.entry(*id).or_insert(0) += 1;
+            }
+        }
+        for id in &plan.pruned_singleton_ids {
+            *seen.entry(*id).or_insert(0) += 1;
+        }
+        for source in sources {
+            assert_eq!(
+                seen.get(&source.id).copied(),
+                Some(1),
+                "candidate {} must be pruned or in exactly one Stage 1 batch",
+                source.id
+            );
+        }
+        assert_eq!(
+            seen.len(),
+            sources.len(),
+            "plan must not reference unknown candidates"
+        );
+    }
+
+    #[test]
+    fn stage05_stage1_plan_partitions_every_non_pruned_candidate_once() {
+        // 25 lexically linked candidates: one oversized connected component whose
+        // greedy split leaves one orphan after a full 24-article chunk. The orphan
+        // must be rebalanced into a pair rather than silently dropped.
+        let linked: Vec<DedupCandidateRow> = (1..=25i64)
+            .map(|id| {
+                candidate(
+                    id,
+                    &format!("AcmeCorp announces Q9 milestone brief {id}"),
+                    &format!("<p>AcmeCorp Q9 9981 update across global feeds {id}.</p>"),
+                )
+            })
+            .collect();
+        let plan = plan_stage1_batches(&linked, &HashMap::new(), &PreclusterConfig::default());
+        assert!(!plan.used_vector_pruning);
+        assert!(plan.pruned_singleton_ids.is_empty());
+        assert!(!plan.batches.is_empty());
+        for batch in &plan.batches {
+            assert!(
+                batch.article_ids.len() >= 2 && batch.article_ids.len() <= STAGE1_MAX_BATCH_SIZE,
+                "batch size {} out of bounds",
+                batch.article_ids.len()
+            );
+        }
+        assert_candidates_partitioned(&plan, &linked);
+
+        // 25 unrelated candidates with embeddings disabled: fallback chunking
+        // used to produce 24 + a dropped trailing singleton. The remainder must
+        // be rebalanced (23 + 2) so every candidate stays in exactly one batch.
+        let unrelated: Vec<DedupCandidateRow> = (1..=25i64)
+            .map(|id| {
+                candidate(
+                    id,
+                    &format!("Independent brief ux{id:04} vy{}", id * 37),
+                    &format!("<p>Standalone dispatch wz{id} qt{}.</p>", id * 41),
+                )
+            })
+            .collect();
+        let plan = plan_stage1_batches(&unrelated, &HashMap::new(), &PreclusterConfig::default());
+        assert!(!plan.used_vector_pruning);
+        assert!(plan.pruned_singleton_ids.is_empty());
+        assert_candidates_partitioned(&plan, &unrelated);
+
+        // Non-default tiny batch size: an odd-sized oversized component (3)
+        // cannot be split into chunks of >= 2, but its lone chunk must still be
+        // represented in `batches` (the runner skips <2-article batches).
+        let tiny_cfg = PreclusterConfig {
+            max_batch_size: 2,
+            ..PreclusterConfig::default()
+        };
+        let tiny = plan_stage1_batches(&linked[..3], &HashMap::new(), &tiny_cfg);
+        assert_candidates_partitioned(&tiny, &linked[..3]);
+    }
+
+    #[test]
+    fn stage1_batch_max_tokens_never_exceeds_shared_cap() {
+        for batch_size in [2usize, 24, 64, 1000] {
+            assert!(
+                stage1_batch_max_tokens(batch_size) <= DEDUP_CLUSTER_MAX_TOKENS,
+                "batch size {batch_size} asked for more output tokens than the provider allows"
+            );
+        }
+        assert_eq!(stage1_batch_max_tokens(24), 1408);
+        assert_eq!(stage1_batch_max_tokens(1000), DEDUP_CLUSTER_MAX_TOKENS);
     }
 
     #[test]

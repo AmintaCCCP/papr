@@ -1,5 +1,11 @@
 //! Reproducible multilingual AI deduplication benchmark runner.
 //!
+//! Stage 1 clustering-quality metrics printed here come from the deterministic
+//! **oracle simulator** in `papr_core::dedup_eval`: it assigns articles to
+//! clusters by their gold `truth_cluster` labels and makes no LLM call. Only
+//! blocking recall, batch composition, singleton pruning, input-token
+//! estimates, latency and RSS are measured from the actual pipeline code.
+//!
 //! Usage:
 //!   cargo run -p papr-core --example dedup_benchmark
 //!   cargo run -p papr-core --example dedup_benchmark -- --scale 1000
@@ -67,6 +73,9 @@ fn print_table(reports: &[EvalReport]) {
             r.peak_rss_kb
         );
     }
+    println!();
+    println!("NOTE: PairP/PairR/PairF1/XL-R/B3-F1 and OutTok/Trunc are ORACLE-SIMULATED Stage 1 results (gold labels; no LLM call).");
+    println!("      Measured columns: BlkR, Pruned, Batch, InTok, peak RSS and latency (offline harness only).");
 }
 
 fn main() {

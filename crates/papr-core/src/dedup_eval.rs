@@ -13,6 +13,19 @@
 //! - Both a deterministic narrow-cone vector generator (matching the empirical
 //!   mean ~0.841, sd ~0.031 distribution of `intfloat/multilingual-e5-small`)
 //!   and a JSON loader for real ONNX model vectors.
+//!
+//! # Oracle simulation, not an LLM benchmark
+//!
+//! This harness makes **no LLM call**. `simulate_stage1_batch` assigns articles
+//! to clusters by their gold `truth_cluster` label and applies scripted
+//! baseline/hybrid "success rules". The clustering-quality metrics (pairwise
+//! precision/recall/F1, cross-lingual recall, B-cubed F1, cluster purity,
+//! distractor false merges) and the Stage 1 output token/truncation figures
+//! derived from the simulated JSON therefore describe an **oracle simulation**,
+//! not LLM accuracy. `evaluate_baseline` uses the same simulator in
+//! `baseline_mode`. The measured quantities are: blocking pair recall, batch
+//! composition/sizes, singleton pruning counts, input-prompt token estimates,
+//! and the offline harness's latency/RSS.
 
 use crate::ai::DEDUP_CLUSTER_MAX_TOKENS;
 use crate::db::DedupCandidateRow;
@@ -50,6 +63,14 @@ pub struct EvalArticle {
 }
 
 /// Clustering + cost + performance metrics for one pipeline run.
+///
+/// The clustering-quality fields (`pairwise_*`, `cross_lingual_recall`,
+/// `distractor_false_merges`, `cluster_purity`, `bcubed_*`) and the Stage 1
+/// output token / truncation fields are computed over the **oracle simulation**
+/// produced by `simulate_stage1_batch` — not a real LLM. `blocking_*`,
+/// `pruned_singletons`, `stage1_batches` / `max_batch_size`,
+/// `stage1_input_tokens`, `latency_ms` and `peak_rss_kb` come from running the
+/// actual Stage 0.5 planner, prompt builder and token estimator in this harness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
     pub variant: String,
@@ -1260,7 +1281,11 @@ fn blocking_recall(dataset: &[EvalArticle], batches: &[Vec<i64>]) -> (f64, f64) 
     (all_r, xl_r)
 }
 
-/// Offline deterministic verifier simulating Stage 1 LLM behavior on a batch:
+/// Offline deterministic **oracle simulator** for Stage 1 — never an LLM call.
+/// Articles are grouped by their gold `truth_cluster` label, so the result only
+/// scripts how a baseline/hybrid prompt would succeed; it is not a measured
+/// LLM response.
+///
 /// - In `baseline_mode` (single-pass ungrouped prompt without cross-lingual
 ///   rules, 240-char lead, 2048-token cap):
 ///   * Groups same-language duplicates reliably.
@@ -1360,6 +1385,10 @@ fn simulate_stage1_batch(
 }
 
 /// Evaluate the baseline single-pass Stage 1 pipeline on `dataset`.
+///
+/// Stage 1 clustering-quality metrics are **oracle-simulated** by
+/// `simulate_stage1_batch` (no LLM call). Blocking recall, prompt-token
+/// estimates, latency and RSS are measured from this harness.
 pub fn evaluate_baseline(dataset: &[EvalArticle]) -> EvalReport {
     let started = Instant::now();
     let rows: Vec<DedupCandidateRow> = dataset.iter().map(|a| a.row.clone()).collect();
@@ -1403,6 +1432,12 @@ pub fn evaluate_baseline(dataset: &[EvalArticle]) -> EvalReport {
 /// Evaluate the hybrid Stage 0.5 + batched cross-lingual Stage 1 pipeline on
 /// `dataset` with the provided `vectors` (pass an empty map to evaluate the
 /// disabled-embedding lexical-blocking fallback).
+///
+/// Blocking recall, pruning, batch counts and Stage 1 input-token estimates are
+/// measured from the real planner / prompt builder. Stage 1 clustering-quality
+/// metrics and output-token / truncation fields are **oracle-simulated** by
+/// `simulate_stage1_batch` (no LLM call); "real vectors" refers only to the
+/// embeddings fed into Stage 0.5.
 pub fn evaluate_hybrid(
     variant_name: &str,
     dataset: &[EvalArticle],
