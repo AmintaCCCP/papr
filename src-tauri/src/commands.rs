@@ -2,8 +2,14 @@
 //! All SQL is delegated to `db`; commands only orchestrate.
 
 use crate::ai::{self, AiConfig, AiEvent};
+use crate::ai_pipelines::{
+    self, BriefingOutcome, BriefingRequest, DedupAiPolicy, DedupRequest, DedupRunGuard, DedupSink,
+    TranslateBudgetPolicy, TranslateRequest,
+};
+#[cfg(test)]
+use crate::ai_pipelines::resolve_stage1_for_candidates;
+use crate::ai_pipelines::response_language;
 use crate::db::{self};
-use crate::dedup;
 use crate::error::{AppError, AppResult};
 use crate::extraction;
 use crate::ingestion::discovery::{self, DiscoveryResult};
@@ -2727,7 +2733,7 @@ fn monthly_cap_exceeded(conn: &rusqlite::Connection) -> Option<(f64, f64)> {
 /// cloud cap is reached: `fallback_local` switches the in-flight translation to
 /// the local slot; `block` stops it. An under-cap, local, or one-shot-bypassed
 /// call continues.
-enum TranslationBudgetAction {
+pub(crate) enum TranslationBudgetAction {
     Continue,
     SwitchLocal { cfg: AiConfig, used: f64, limit: f64 },
     Block { used: f64, limit: f64 },
@@ -2737,7 +2743,7 @@ enum TranslationBudgetAction {
 /// gate in `resolve_ai_for_task`, a long translation can cross the cap between
 /// batches, so this must honour `fallback_local` too instead of failing the
 /// whole article.
-fn translation_budget_action(
+pub(crate) fn translation_budget_action(
     conn: &rusqlite::Connection,
     stamp: Option<&UsageStamp>,
     bypass: bool,
@@ -2775,7 +2781,7 @@ fn translation_budget_action(
 ///
 /// Both the production pool path and the sync unit-test wrapper share this
 /// logic so the verdict handling cannot drift between them.
-fn apply_translation_budget_action<R: Runtime>(
+pub(crate) fn apply_translation_budget_action<R: Runtime>(
     action: TranslationBudgetAction,
     backend: &mut translate::Backend,
     stamp: &mut Option<UsageStamp>,
@@ -2956,7 +2962,7 @@ pub(crate) struct UsageStamp {
 impl UsageStamp {
     /// A fresh stamp sharing this call's metadata but timing from now. Used by
     /// the title/batch calls of one translation.
-    fn restart(&self) -> Self {
+    pub(crate) fn restart(&self) -> Self {
         Self {
             started: std::time::Instant::now(),
             ..self.clone()
@@ -3028,7 +3034,7 @@ impl UsageStamp {
 /// Surface the budget verdict to the frontend banner. An `ok` verdict is
 /// emitted too: it is what clears a stale warning/block banner once spending
 /// resets (new month, raised limit, or a local call).
-fn emit_budget_status<R: Runtime>(app: &AppHandle<R>, status: &BudgetStatus) {
+pub(crate) fn emit_budget_status<R: Runtime>(app: &AppHandle<R>, status: &BudgetStatus) {
     let _ = app.emit("ai:budget-status", status);
 }
 
@@ -3079,7 +3085,7 @@ pub(crate) fn resolve_for_ui(
 /// The verdict the hard-block path reports to the banner: the cap is reached
 /// and no local fallback could take the call. Takes the amounts the gate saw
 /// so the banner never disagrees with the decision.
-fn blocked_budget_status(used: f64, limit: f64) -> BudgetStatus {
+pub(crate) fn blocked_budget_status(used: f64, limit: f64) -> BudgetStatus {
     let mut status = BudgetStatus::ok(used, limit);
     status.state = "exceeded_blocked".to_string();
     status.pct = if limit > 0.0 {
@@ -3281,7 +3287,7 @@ pub(crate) fn build_translate_selection(
 /// AI command, and hands back the [`UsageStamp`] so the translation's tokens
 /// land in the ledger. Machine-translation engines cost nothing, so they get
 /// `None`.
-fn build_translate_selection_for_ui(
+pub(crate) fn build_translate_selection_for_ui(
     app: &AppHandle,
     conn: &rusqlite::Connection,
     engine: &str,
@@ -3303,16 +3309,6 @@ fn build_translate_selection_for_ui(
 /// Truncate to at most `max` characters without splitting a UTF-8 boundary.
 fn truncate(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
-}
-
-/// A system-prompt directive so AI output matches the UI language rather than
-/// defaulting to whatever language the source article happens to be in.
-fn response_language(conn: &rusqlite::Connection) -> &'static str {
-    match db::get_setting(conn, "language").ok().flatten().as_deref() {
-        Some("zh") => "\n\nAlways write your response in Simplified Chinese.",
-        Some("ja") => "\n\nAlways write your response in Japanese.",
-        _ => "\n\nAlways write your response in English.",
-    }
 }
 
 /// The article-translation target language code: the dedicated
@@ -4810,125 +4806,44 @@ pub async fn ai_generate_briefing(
     bypass_budget_once: Option<bool>,
     on_token: Channel<AiEvent>,
 ) -> AppResult<Option<AiBriefing>> {
-    let days = days.clamp(1, 30);
     let cancel = state.register_ai_run(&run_id, None);
-    let res = async {
-        let app_db = app.clone();
-        let bypass = bypass_budget_once.unwrap_or(false);
-        let (resolved, articles, lang) = state
-            .db
-            .read(move |conn| {
-                Ok::<_, AppError>((
-                    resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
-                    db::tool_list_recent_articles(
-                        conn,
-                        feed_id,
-                        folder_id,
-                        None,
-                        unread_only,
-                        starred_only,
-                        false,
-                        Some(days),
-                        40,
-                    )?,
-                    response_language(conn),
-                ))
-            })
-            .await?;
-        if articles.is_empty() {
-            return Err(AppError::code("noArticles"));
-        }
-
-        let article_count = articles.len() as i64;
-        let mut corpus = String::new();
-        for a in &articles {
-            corpus.push_str(&format!(
-                "- [id={}] [{}] {} ({}): {}\n",
-                a.id,
-                a.feed_title,
-                a.title,
-                a.published_at.as_deref().unwrap_or(""),
-                truncate(&a.snippet, 300)
-            ));
-        }
-
-        let system = format!(
-            "You are Papr's personal news briefer. Synthesize the provided recent articles into \
-             a crisp, skimmable briefing:\n\
-             - Group related stories into 2–5 themed sections with `##` headers.\n\
-             - Lead with the most important takeaways and notable trends.\n\
-             - Cite every mentioned article as a clickable markdown link `[Article Title](papr://article/<id>)`.\n\
-             - Keep it concise, factual, and free of filler preamble.{lang}"
-        );
-        let user = format!(
-            "Scope: {scope_label} (last {days} day(s), {article_count} articles)\n\n{corpus}"
-        );
-
-        let http = state.http();
-        let mut sink = |tok: &str| {
-            if cancel.is_cancelled() {
+    let cancel_sink = Arc::clone(&cancel);
+    let on_token_sink = on_token.clone();
+    let outcome = ai_pipelines::run_briefing(
+        &app,
+        BriefingRequest {
+            days,
+            folder_id,
+            feed_id,
+            unread_only,
+            starred_only,
+            scope_label,
+            bypass_budget_once: bypass_budget_once.unwrap_or(false),
+            cancel: Some(Arc::clone(&cancel)),
+        },
+        move |tok| {
+            if cancel_sink.is_cancelled() {
                 return false;
             }
-            on_token.send(AiEvent::Delta(tok.to_string())).is_ok()
-        };
-        let stamp = UsageStamp::new(&resolved);
-        let outcome = match ai::stream_chat_cancellable(
-            &http,
-            &resolved.cfg,
-            &system,
-            &user,
-            &mut sink,
-            ai::CHAT_MAX_TOKENS,
-            Some(cancel.as_ref()),
-        )
-        .await
-        {
-            Ok(o) => {
-                let status = usage_status(o.completed, cancel.is_cancelled());
-                stamp.record_pool(&state.db, o.usage, status).await;
-                o
-            }
-            Err(e) => {
-                stamp
-                    .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                    .await;
-                let _ = on_token.send(AiEvent::Error(e.to_string()));
-                return Err(e);
-            }
-        };
-
-        let saved = if outcome.completed && !cancel.is_cancelled() && !outcome.text.trim().is_empty()
-        {
-            let title = format!("{scope_label} · {days}d");
-            let scope_label_db = scope_label.clone();
-            let text_db = outcome.text.trim().to_string();
-            let cancel_db = Arc::clone(&cancel);
-            state
-                .db
-                .write(move |conn| {
-                    if cancel_db.is_cancelled() {
-                        Ok(None)
-                    } else {
-                        Ok::<_, AppError>(Some(db::save_ai_briefing(
-                            conn,
-                            &title,
-                            &scope_label_db,
-                            days,
-                            article_count,
-                            &text_db,
-                        )?))
-                    }
-                })
-                .await?
-        } else {
-            None
-        };
-        let _ = on_token.send(AiEvent::Done);
-        Ok(saved)
-    }
+            on_token_sink.send(AiEvent::Delta(tok.to_string())).is_ok()
+        },
+    )
     .await;
     state.finish_ai_run(&run_id, &cancel);
-    res
+    match outcome? {
+        BriefingOutcome::Saved(saved) => {
+            let _ = on_token.send(AiEvent::Done);
+            Ok(Some(saved))
+        }
+        BriefingOutcome::Cancelled | BriefingOutcome::Incomplete | BriefingOutcome::Empty => {
+            let _ = on_token.send(AiEvent::Done);
+            Ok(None)
+        }
+        BriefingOutcome::StreamError(e) => {
+            let _ = on_token.send(AiEvent::Error(e.to_string()));
+            Err(e)
+        }
+    }
 }
 
 /// Undo one AI merge: delete the digest, restore its originals to unread
@@ -4967,50 +4882,6 @@ pub async fn dedup_undo_run(
 }
 
 // ─────────────────────────── AI dedup & merge ───────────────────────────
-
-/// Releases the single-flight dedup lock on drop — whether the command
-/// returns normally, errors early, is cancelled, or panics mid-run.
-struct DedupRunGuard(Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for DedupRunGuard {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Resolve Stage 1 only once the candidate list has merge work. Kept separate
-/// so the ordering is explicit: a hard budget cap must not fail a dedup run
-/// that would make no LLM call at all.
-async fn resolve_stage1_for_candidates<F, Fut>(
-    candidate_count: usize,
-    resolve: F,
-) -> AppResult<Option<ResolvedAiCall>>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = AppResult<ResolvedAiCall>>,
-{
-    if candidate_count < 2 {
-        return Ok(None);
-    }
-    resolve().await.map(Some)
-}
-
-/// What one Stage 2 task reports back on success, folded into the run totals.
-struct MergedClusterOutcome {
-    merged_article_id: i64,
-    title: String,
-    source_article_ids: Vec<i64>,
-}
-
-/// How a Stage 2 task ended. `Skipped` covers cancellation and the commit
-/// guards (run undone / sources changed) — nothing merged, nothing failed;
-/// `Failed` is a real synthesis/commit error that must show up in the run's
-/// `failedCount` instead of silently undercounting it.
-enum ClusterOutcome {
-    Merged(MergedClusterOutcome),
-    Skipped,
-    Failed,
-}
 
 /// Merge similar unread articles in the current view into AI-synthesised
 /// long-form digests, streaming live progress over `on_event`:
@@ -5056,463 +4927,19 @@ pub async fn ai_dedup_articles(
     }
     let _dedup_guard = DedupRunGuard(Arc::clone(&state.dedup_running));
     let cancel = state.register_ai_run(&run_id, None);
-    let bypass = bypass_budget_once.unwrap_or(false);
-    let res: AppResult<()> = async {
-        let window_hours = window_hours
-            .unwrap_or(dedup::DEFAULT_WINDOW_HOURS)
-            .clamp(12, 168);
-
-        // One read-lock block for config, language labels and the candidates.
-        let query_db = query.clone();
-        let (target_lang, references_heading, virtual_feed_title, candidates) = state
-            .db
-            .read(move |conn| {
-                let ui_language = db::get_setting(conn, "language")
-                    .ok()
-                    .flatten()
-                    .filter(|s| !s.trim().is_empty());
-                let target_lang = dedup::resolve_target_language(
-                    db::get_setting(conn, "list_translate_mode")
-                        .ok()
-                        .flatten()
-                        .as_deref(),
-                    db::get_setting(conn, "translate_target_lang")
-                        .ok()
-                        .flatten()
-                        .as_deref(),
-                    ui_language.as_deref(),
-                );
-                let (references_heading, virtual_feed_title) = match ui_language.as_deref() {
-                    Some("zh") => ("引用原文", "AI 合并"),
-                    Some("ja") => ("引用元の記事", "AI 統合"),
-                    _ => ("Sources", "AI Merged"),
-                };
-                let candidates = db::list_dedup_candidates(
-                    conn,
-                    &query_db,
-                    window_hours,
-                    dedup::candidate_cap(
-                        db::get_setting(conn, "dedup_max_candidates")
-                            .ok()
-                            .flatten()
-                            .as_deref(),
-                    ),
-                )?;
-                Ok::<_, AppError>((target_lang, references_heading, virtual_feed_title, candidates))
-            })
-            .await?;
-        let candidate_count = candidates.len();
-        let _ = on_event.send(DedupEvent::Scanning {
+    let res = ai_pipelines::run_dedup(
+        &app,
+        DedupRequest {
             run_id: run_id.clone(),
-            candidate_count,
-        });
-        // Resolve Stage 1 only when there is merge work. Resolving it up front
-        // would let a hard budget cap fail a zero/one-candidate run that makes
-        // no LLM call at all. `resolve_for_ui` pushes the red "paused" banner
-        // when the gate hard-blocks, so the UI can explain the refusal.
-        let stage1_resolved = resolve_stage1_for_candidates(candidate_count, || {
-            let app_db = app.clone();
-            let db = state.db.clone();
-            async move {
-                db.read(move |conn| resolve_for_ui(&app_db, conn, AiTaskKind::DedupCluster, bypass))
-                    .await
-            }
-        })
-        .await?;
-        let Some(stage1_resolved) = stage1_resolved else {
-            // Nothing to compare — zero tokens spent, zero writes.
-            let _ = on_event.send(DedupEvent::Done {
-                run_id: run_id.clone(),
-                candidate_count,
-                merged_count: 0,
-                source_count: 0,
-                failed_count: 0,
-                cancelled: false,
-                first_merged_article_id: None,
-            });
-            return Ok(());
-        };
-
-        let (scope_kind, scope_id): (&'static str, Option<i64>) = match &query {
-            ArticleQuery::All => ("all", None),
-            ArticleQuery::Unread => ("unread", None),
-            ArticleQuery::Feed(id) => ("feed", Some(*id)),
-            ArticleQuery::Folder(id) => ("folder", Some(*id)),
-            ArticleQuery::Tag(id) => ("tag", Some(*id)),
-            ArticleQuery::Topic(id) => ("topic", Some(*id)),
-            // Refused above; unreachable.
-            ArticleQuery::Starred | ArticleQuery::ReadLater | ArticleQuery::AiDedup => {
-                ("starred", None)
-            }
-        };
-        let run_id_create = run_id.clone();
-        state
-            .db
-            .write(move |conn| {
-                db::create_dedup_run(
-                    conn,
-                    &run_id_create,
-                    scope_kind,
-                    scope_id,
-                    window_hours,
-                    candidate_count,
-                )
-            })
-            .await?;
-
-        // Stage 1: compact same-event clustering. A request failure must
-        // leave a terminal run status (`failed`) behind — nothing else would
-        // ever move the `running` row out of that state.
-        let http = state.http();
-        let stage1_stamp = UsageStamp::new(&stage1_resolved);
-        let stage1_outcome = match ai::complete_chat_cancellable(
-            &http,
-            &stage1_resolved.cfg,
-            dedup::STAGE1_SYSTEM_PROMPT,
-            &dedup::build_stage1_user_prompt(&candidates),
-            ai::DEDUP_CLUSTER_MAX_TOKENS,
-            Some(cancel.as_ref()),
-        )
-        .await
-        {
-            Ok(outcome) => {
-                let status = usage_status(outcome.completed, cancel.is_cancelled());
-                stage1_stamp
-                    .record_pool(&state.db, outcome.usage, status)
-                    .await;
-                outcome
-            }
-            Err(e) => {
-                let run_id_fail = run_id.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        stage1_stamp.record(conn, ai::TokenUsage::default(), "error");
-                        let _ = db::finish_dedup_run(conn, &run_id_fail, "failed", 0, 0);
-                    })
-                    .await;
-                return Err(e);
-            }
-        };
-        // A cancelled or truncated stream must never reach the strict parser —
-        // otherwise the user sees a bogus parse error for their own cancel.
-        // The two are reported differently: a user cancel reads as cancelled,
-        // an un-cancelled incomplete reply reads as a clustering failure.
-        let stage1_cancelled = cancel.is_cancelled();
-        if stage1_cancelled || !stage1_outcome.completed {
-            let status = if stage1_cancelled { "cancelled" } else { "failed" };
-            let run_id_fail = run_id.clone();
-            state
-                .db
-                .write(move |conn| {
-                    let _ = db::finish_dedup_run(conn, &run_id_fail, status, 0, 0);
-                })
-                .await;
-            let _ = on_event.send(DedupEvent::Done {
-                run_id: run_id.clone(),
-                candidate_count,
-                merged_count: 0,
-                source_count: 0,
-                failed_count: if stage1_cancelled { 0 } else { 1 },
-                cancelled: stage1_cancelled,
-                first_merged_article_id: None,
-            });
-            return Ok(());
-        }
-        let valid_ids: HashSet<i64> = candidates.iter().map(|c| c.id).collect();
-        let clusters = match dedup::parse_and_validate_clusters(&stage1_outcome.text, &valid_ids)
-        {
-            Ok(clusters) => clusters,
-            Err(e) => {
-                let run_id_fail = run_id.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        let _ = db::finish_dedup_run(conn, &run_id_fail, "failed", 0, 0);
-                    })
-                    .await;
-                return Err(e);
-            }
-        };
-        let total = clusters.len();
-        let total_sources: usize = clusters.iter().map(|c| c.article_ids.len()).sum();
-        let _ = on_event.send(DedupEvent::ClustersFound {
-            run_id: run_id.clone(),
-            cluster_count: total,
-            total_sources,
-        });
-        if total == 0 {
-            let run_id_done = run_id.clone();
-            state
-                .db
-                .write(move |conn| db::finish_dedup_run(conn, &run_id_done, "completed", 0, 0))
-                .await?;
-            let _ = on_event.send(DedupEvent::Done {
-                run_id: run_id.clone(),
-                candidate_count,
-                merged_count: 0,
-                source_count: 0,
-                failed_count: 0,
-                cancelled: false,
-                first_merged_article_id: None,
-            });
-            return Ok(());
-        }
-
-        // Stage 2: concurrent per-cluster synthesis + atomic commits. `State`
-        // is not `'static` and must never enter `JoinSet::spawn` — tasks reach
-        // the writer lock through `app.state::<AppState>()` instead.
-        let sem = Arc::new(tokio::sync::Semaphore::new(dedup::STAGE2_CONCURRENCY));
-        let mut tasks = tokio::task::JoinSet::new();
-        for (idx, cluster) in clusters.into_iter().enumerate() {
-            let index = idx + 1; // 1-based: `{{current}}/{{total}}` in the UI.
-            let app_task = app.clone();
-            let on_event_task = on_event.clone();
-            let http_task = http.clone();
-            let cancel_task = Arc::clone(&cancel);
-            let sem_task = Arc::clone(&sem);
-            let bypass_task = bypass;
-            let run_id_task = run_id.clone();
-            let query_task = query.clone();
-            let total_task = total;
-            let heading_task = references_heading;
-            let lang_task = target_lang;
-            let feed_title_task = virtual_feed_title;
-            let sources_task: Vec<db::DedupCandidateRow> = cluster
-                .article_ids
-                .iter()
-                .filter_map(|id| candidates.iter().find(|c| c.id == *id))
-                .cloned()
-                .collect();
-            let topic = dedup::cluster_topic(&cluster, &sources_task);
-            tasks.spawn(async move {
-                let result: AppResult<Option<MergedClusterOutcome>> = async {
-                    let _permit = sem_task
-                        .acquire_owned()
-                        .await
-                        .map_err(|e| AppError::other(e.to_string()))?;
-                    if cancel_task.is_cancelled() {
-                        return Ok(None);
-                    }
-                    // Re-resolve for every merge: a long run must not spend
-                    // past the monthly cap just because Stage 2 resolved once
-                    // at the start. A hard block skips the cluster and reports
-                    // it, never a silent overshoot.
-                    let resolved = {
-                        let state_task = app_task.state::<AppState>();
-                        let app_db = app_task.clone();
-                        match state_task
-                            .db
-                            .read(move |conn| {
-                                resolve_for_ui(&app_db, conn, AiTaskKind::DedupMerge, bypass_task)
-                            })
-                            .await
-                        {
-                            Ok(r) => r,
-                            // The cap was reached mid-run: the banner is up,
-                            // so skip this cluster rather than overspend or
-                            // count it as a failure.
-                            Err(e) if e.code_str() == "aiBudgetExceeded" => return Ok(None),
-                            Err(e) => return Err(e),
-                        }
-                    };
-                    let stamp_task = UsageStamp::new(&resolved);
-                    let _ = on_event_task.send(DedupEvent::ClusterStarted {
-                        run_id: run_id_task.clone(),
-                        index,
-                        total: total_task,
-                        topic: topic.clone(),
-                    });
-                    let images = dedup::extract_cluster_images(&sources_task);
-                    let outcome = ai::complete_chat_cancellable(
-                        &http_task,
-                        &resolved.cfg,
-                        &dedup::build_stage2_system_prompt(lang_task),
-                        &dedup::build_stage2_user_prompt(&cluster, &sources_task, &images),
-                        ai::DEDUP_MERGE_MAX_TOKENS,
-                        Some(cancel_task.as_ref()),
-                    )
-                    .await;
-                    {
-                        let state_task = app_task.state::<AppState>();
-                        match &outcome {
-                            Ok(o) => {
-                                let status =
-                                    usage_status(o.completed, cancel_task.is_cancelled());
-                                stamp_task
-                                    .record_pool(&state_task.db, o.usage, status)
-                                    .await;
-                            }
-                            Err(_) => {
-                                stamp_task
-                                    .record_pool(
-                                        &state_task.db,
-                                        ai::TokenUsage::default(),
-                                        "error",
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
-                    let outcome = outcome?;
-                    // Cancellation skips the cluster outright; an un-cancelled
-                    // but truncated stream is a failed cluster, never a silent
-                    // skip — the run's failedCount must tell the truth.
-                    if cancel_task.is_cancelled() {
-                        return Ok(None);
-                    }
-                    if !outcome.completed {
-                        return Err(AppError::code("aiDedupIncomplete"));
-                    }
-                    // A reply with no body (title-only) is skipped, not
-                    // committed as a references-section-only article.
-                    let Some(merged) = dedup::assemble_merged_html(
-                        &outcome.text,
-                        &cluster,
-                        &sources_task,
-                        &images,
-                        heading_task,
-                    ) else {
-                        return Ok(None);
-                    };
-                    // Commit atomically; the writer lock is held only for this.
-                    // The queue wait above can outlast the user's cancel, so
-                    // re-check it under the lock: a digest committed after
-                    // Cancel was pressed would surprise the user.
-                    let state_task = app_task.state::<AppState>();
-                    let run_id_commit = run_id_task.clone();
-                    let cancel_commit = Arc::clone(&cancel_task);
-                    let reason_commit = cluster.reason.clone();
-                    let article_ids_commit = cluster.article_ids.clone();
-                    state_task
-                        .db
-                        .write(move |conn| {
-                            if cancel_commit.is_cancelled() {
-                                return Ok(None);
-                            }
-                            let merged_article_id = db::commit_dedup_cluster(
-                                conn,
-                                &db::CommitDedupCluster {
-                                    run_id: run_id_commit,
-                                    cluster_index: index,
-                                    query: query_task,
-                                    title: merged.title.clone(),
-                                    reason: reason_commit,
-                                    published_at: merged.published_at.clone(),
-                                    content_html: merged.html.clone(),
-                                    summary: None,
-                                    body_text: merged.body_text.clone(),
-                                    image_url: merged.cover_image_url.clone(),
-                                    virtual_feed_title: feed_title_task.to_string(),
-                                    sources: sources_task,
-                                },
-                            )?;
-                            Ok(Some(MergedClusterOutcome {
-                                merged_article_id,
-                                title: merged.title,
-                                source_article_ids: article_ids_commit,
-                            }))
-                        })
-                        .await
-                }
-                .await;
-                match result {
-                    Ok(Some(merged)) => {
-                        // The new digest exists: refresh list queries and the
-                        // unread surfaces immediately so it streams into view.
-                        let MergedClusterOutcome {
-                            merged_article_id,
-                            title,
-                            source_article_ids,
-                        } = &merged;
-                        let _ = app_task.emit("feeds-updated", 0);
-                        refresh_unread_surfaces(&app_task).await;
-                        let _ = on_event_task.send(DedupEvent::ClusterMerged {
-                            run_id: run_id_task.clone(),
-                            index,
-                            total: total_task,
-                            merged_article_id: *merged_article_id,
-                            title: title.clone(),
-                            source_article_ids: source_article_ids.clone(),
-                        });
-                        ClusterOutcome::Merged(merged)
-                    }
-                    Ok(None) => ClusterOutcome::Skipped,
-                    Err(e) => {
-                        // A cancellation that landed mid-error is a skip, not
-                        // a failure. The commit-time guards (run undone,
-                        // source read/deleted mid-flight) also skip silently:
-                        // nothing merged, originals stay unread, undo stays
-                        // exact. Everything else is a reported failure.
-                        if cancel_task.is_cancelled()
-                            || matches!(
-                                e,
-                                AppError::Coded("dedupRunNotRunning" | "dedupSourceNotUnread")
-                            )
-                        {
-                            ClusterOutcome::Skipped
-                        } else {
-                            // One bad cluster never interrupts the others.
-                            let _ = on_event_task.send(DedupEvent::ClusterFailed {
-                                run_id: run_id_task.clone(),
-                                index,
-                                total: total_task,
-                                topic,
-                                error: e.to_string(),
-                            });
-                            ClusterOutcome::Failed
-                        }
-                    }
-                }
-            });
-        }
-
-        let mut merged_count = 0usize;
-        let mut source_count = 0usize;
-        let mut failed_count = 0usize;
-        let mut first_merged_article_id: Option<i64> = None;
-        while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok(ClusterOutcome::Merged(merged)) => {
-                    merged_count += 1;
-                    source_count += merged.source_article_ids.len();
-                    if first_merged_article_id.is_none() {
-                        first_merged_article_id = Some(merged.merged_article_id);
-                    }
-                }
-                Ok(ClusterOutcome::Skipped) => {}
-                Ok(ClusterOutcome::Failed) => failed_count += 1,
-                // A panicked task is a failed cluster like any other.
-                Err(_) => failed_count += 1,
-            }
-        }
-
-        let finished = cancel.is_cancelled();
-        let status = if finished { "cancelled" } else { "completed" };
-        let run_id_finish = run_id.clone();
-        state
-            .db
-            .write(move |conn| {
-                // Best-effort: if this terminal write fails, the Done event below
-                // must still go out — the frontend's whole-run undo entry depends
-                // on it, and the committed digests exist either way. (An undo
-                // still works on a run stuck in `running`; `commit_dedup_cluster`'s
-                // status guard keeps any straggler from writing afterwards.)
-                let _ =
-                    db::finish_dedup_run(conn, &run_id_finish, status, merged_count, source_count);
-            })
-            .await;
-        let _ = on_event.send(DedupEvent::Done {
-            run_id: run_id.clone(),
-            candidate_count,
-            merged_count,
-            source_count,
-            failed_count,
-            cancelled: finished,
-            first_merged_article_id,
-        });
-        Ok(())
-    }
+            query,
+            window_hours,
+            cancel: Arc::clone(&cancel),
+            policy: DedupAiPolicy::UiBudgeted {
+                bypass_budget_once: bypass_budget_once.unwrap_or(false),
+            },
+            sink: DedupSink::Desktop(on_event),
+        },
+    )
     .await;
     state.finish_ai_run(&run_id, &cancel);
     res
@@ -5728,7 +5155,7 @@ pub async fn translate_article_preview(
 #[tauri::command]
 pub async fn ai_translate(
     app: AppHandle,
-    state: State<'_, AppState>,
+    _state: State<'_, AppState>,
     article_id: i64,
     lang: String,
     engine: String,
@@ -5736,451 +5163,22 @@ pub async fn ai_translate(
     force: Option<bool>,
     on_event: Channel<TranslateEvent>,
 ) -> AppResult<()> {
-    let bypass = bypass_budget_once.unwrap_or(false);
-    let force_retranslate = force.unwrap_or(false);
-    let app_db = app.clone();
-    let engine_db = engine.clone();
-    let (source_html, article_title, sel, stamp, target) = state
-        .db
-        .read(move |conn| {
-            let detail = db::get_article(conn, article_id)?;
-            // Translate the richest body available: the extracted full text when the
-            // user has run extraction, otherwise the feed's own HTML.
-            let source = detail
-                .extracted_html
-                .filter(|s| !s.trim().is_empty())
-                .or(detail.content_html)
-                .unwrap_or_default();
-            // The reader picks the target language and engine per translation; fall
-            // back to the stored default only if the caller sent none.
-            let target = if lang.trim().is_empty() {
-                translate_target_lang(conn)
-            } else {
-                lang
-            };
-            let (sel, stamp) =
-                build_translate_selection_for_ui(&app_db, conn, &engine_db, bypass)?;
-            Ok::<_, AppError>((source, detail.title, sel, stamp, target))
-        })
-        .await?;
-    if source_html.trim().is_empty() {
-        return Err(AppError::code("noArticleBody"));
-    }
-
-    let source_hash = translate::source_content_hash(&source_html);
-    if force_retranslate {
-        let target_clear = target.clone();
-        state
-            .db
-            .write(move |conn| db::clear_translation_blocks(conn, article_id, &target_clear))
-            .await?;
-    }
-    let cached_blocks: std::collections::HashMap<String, String> = if force_retranslate {
-        std::collections::HashMap::new()
-    } else {
-        let target_load = target.clone();
-        let hash_load = source_hash.clone();
-        state
-            .db
-            .read(move |conn| {
-                db::get_translation_blocks(conn, article_id, &target_load, Some(&hash_load))
-            })
-            .await?
-            .into_iter()
-            .map(|b| (b.key, b.html))
-            .collect()
-    };
-
-    let http = state.http();
-    // Resolve the chosen engine into its backend before the loop, so a bad
-    // engine choice surfaces before any progress is reported rather than
-    // mid-stream.
-    let mut backend = translate::ready(sel)?;
-    // The stamp tracks which model produced the remaining calls; a mid-article
-    // `fallback_local` switch re-points it at the local slot.
-    let mut stamp = stamp;
-
-    // A parser-rendered tweet card translates differently: only its bodies are
-    // content. Chrome (author head, handle, date, the RT marker) is metadata —
-    // sending it would both waste the request and yield a translated author
-    // name — and the card markup must survive, which whole-batch translation
-    // cannot guarantee (the model's output is re-sanitized into plain blocks).
-    // Everything else splits into deterministic indexed content blocks so
-    // bilingual mode aligns every paragraph and interrupted runs resume from
-    // SQLite checkpoints.
-    let is_card = translate::is_tweet_card(&source_html);
-    let card_batches = if is_card {
-        translate::tweet_body_batches(&source_html)
-    } else {
-        Vec::new()
-    };
-    let indexed_batches = if is_card {
-        Vec::new()
-    } else {
-        translate::chunk_indexed_blocks(&source_html, translate::chunk_budget(&engine))
-    };
-    let legacy_batches = if !is_card && indexed_batches.is_empty() {
-        translate::chunk_blocks(&source_html, translate::chunk_budget(&engine))
-    } else {
-        Vec::new()
-    };
-    let total = if is_card {
-        card_batches.len()
-    } else if !indexed_batches.is_empty() {
-        indexed_batches.len()
-    } else {
-        legacy_batches.len()
-    };
-    let _ = on_event.send(TranslateEvent::Start { total });
-
-    let target_name = translate::language_name(&target);
-    let system = translate::translate_system_prompt(target_name);
-    let block_system = translate::translate_blocks_system_prompt(target_name);
-
-    // Translate the title alongside the body: a one-line `<h1>` fragment goes
-    // through the same engine, prompt and sanitizer as the preview
-    // translation, then the heading text is pulled back out of the sanitized
-    // fragment. Done first so the reader heading is already translated while
-    // the body batches stream in. Skipped for tweet cards — the reader renders
-    // those without a heading, so the extra request buys nothing. A failed
-    // title request must not sink the body translation either: the reader
-    // keeps the original title and the body still translates.
-    let title_budget = {
-        let stamp_check = stamp.clone();
-        let action = state
-            .db
-            .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass))
-            .await;
-        apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
-    };
-    let translated_title = if is_card || article_title.trim().is_empty() {
-        None
-    } else if let Some((used, limit)) = title_budget {
-        emit_budget_status(&app, &blocked_budget_status(used, limit));
-        return Err(AppError::code("aiBudgetExceeded"));
-    } else {
-        let title_source = format!("<h1>{}</h1>", escape_preview_text(article_title.trim()));
-        let title_stamp = stamp.as_ref().map(UsageStamp::restart);
-        match backend
-            .translate_batch_usage(&http, &system, &title_source, &target)
-            .await
-        {
-            Ok((raw, usage)) => {
-                if let (Some(s), Some(u)) = (&title_stamp, usage) {
-                    s.record_pool(&state.db, u, "ok").await;
-                }
-                let clean = sanitize::sanitize(raw.trim(), None);
-                let text = text_for_selector(&clean, "h1");
-                (!text.trim().is_empty()).then_some(text)
-            }
-            Err(e) => {
-                if let Some(s) = &title_stamp {
-                    s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                        .await;
-                }
-                log::warn!("article title translation skipped: {e}");
-                None
-            }
-        }
-    };
-    if let Some(title) = &translated_title {
-        let _ = on_event.send(TranslateEvent::Title {
-            title: title.clone(),
-        });
-    }
-
-    let mut all_blocks: Vec<papr_core::models::TranslatedBlock> = Vec::new();
-    let mut block_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut full = String::new();
-    // Translated tweet bodies, in document order, for the splice below.
-    let mut bodies: Vec<String> = Vec::new();
-
-    if is_card {
-        for (i, batch) in card_batches.iter().enumerate() {
-            let key = format!("t{i}");
-            let clean = if let Some(cached) = cached_blocks.get(&key) {
-                cached.clone()
-            } else {
-                let exceeded = {
-                    let stamp_check = stamp.clone();
-                    let action = state
-                        .db
-                        .read(move |conn| {
-                            translation_budget_action(conn, stamp_check.as_ref(), bypass)
-                        })
-                        .await;
-                    apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
-                };
-                if let Some((used, limit)) = exceeded {
-                    emit_budget_status(&app, &blocked_budget_status(used, limit));
-                    return Err(AppError::code("aiBudgetExceeded"));
-                }
-                let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
-                let (raw, usage) = match backend
-                    .translate_batch_usage(&http, &system, batch, &target)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if let Some(s) = &batch_stamp {
-                            s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                                .await;
-                        }
-                        return Err(e);
-                    }
-                };
-                if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-                    s.record_pool(&state.db, u, "ok").await;
-                }
-                let sanitized = sanitize::sanitize_parser(raw.trim(), None);
-                let checkpoint = vec![papr_core::models::TranslatedBlock {
-                    key: key.clone(),
-                    html: sanitized.clone(),
-                }];
-                let target_cp = target.clone();
-                let hash_cp = source_hash.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        db::upsert_translation_blocks(
-                            conn,
-                            article_id,
-                            &target_cp,
-                            &hash_cp,
-                            &checkpoint,
-                        )
-                    })
-                    .await?;
-                sanitized
-            };
-            bodies.push(clean.clone());
-            let pair = papr_core::models::TranslatedBlock {
-                key: key.clone(),
-                html: clean,
-            };
-            block_map.insert(key, pair.html.clone());
-            all_blocks.push(pair.clone());
-            let _ = on_event.send(TranslateEvent::Batch {
-                html: String::new(),
-                done: i + 1,
-                blocks: vec![pair],
-            });
-        }
-    } else if !indexed_batches.is_empty() {
-        for (i, batch) in indexed_batches.iter().enumerate() {
-            let all_cached = batch
-                .blocks
-                .iter()
-                .all(|b| cached_blocks.contains_key(&b.key));
-            let batch_pairs: Vec<papr_core::models::TranslatedBlock> = if all_cached {
-                batch
-                    .blocks
-                    .iter()
-                    .map(|b| papr_core::models::TranslatedBlock {
-                        key: b.key.clone(),
-                        html: cached_blocks.get(&b.key).cloned().unwrap_or_default(),
-                    })
-                    .collect()
-            } else {
-                // Check budget before each uncached batch.
-                let exceeded = {
-                    let stamp_check = stamp.clone();
-                    let action = state
-                        .db
-                        .read(move |conn| {
-                            translation_budget_action(conn, stamp_check.as_ref(), bypass)
-                        })
-                        .await;
-                    apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
-                };
-                if let Some((used, limit)) = exceeded {
-                    emit_budget_status(&app, &blocked_budget_status(used, limit));
-                    return Err(AppError::code("aiBudgetExceeded"));
-                }
-                let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
-                let (result, usage) = match backend
-                    .translate_block_batch_usage(&http, &block_system, batch, &target)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        if let Some(s) = &batch_stamp {
-                            s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                                .await;
-                        }
-                        return Err(e);
-                    }
-                };
-                if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-                    s.record_pool(&state.db, u, "ok").await;
-                }
-                let pairs: Vec<papr_core::models::TranslatedBlock> = match result {
-                    translate::BlockBatchTranslation::Aligned(raw_pairs) => raw_pairs
-                        .into_iter()
-                        .map(|(key, raw_html)| papr_core::models::TranslatedBlock {
-                            key,
-                            html: sanitize::sanitize(raw_html.trim(), None),
-                        })
-                        .collect(),
-                    translate::BlockBatchTranslation::Fallback(raw_batch) => {
-                        // LLM dropped or merged block markers for this batch:
-                        // sanitize the batch safely and attach it to the batch's
-                        // last key (marking earlier keys in the batch empty) so
-                        // subsequent batches stay aligned and checkpoints still
-                        // record this batch as complete.
-                        log::warn!(
-                            "ai_translate: block marker mismatch on article {article_id} batch {i}; falling back to batch-level rendering"
-                        );
-                        let clean_batch = sanitize::sanitize(raw_batch.trim(), None);
-                        let last_idx = batch.blocks.len().saturating_sub(1);
-                        batch
-                            .blocks
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, b)| papr_core::models::TranslatedBlock {
-                                key: b.key.clone(),
-                                html: if idx == last_idx {
-                                    clean_batch.clone()
-                                } else {
-                                    String::new()
-                                },
-                            })
-                            .collect()
-                    }
-                };
-                let pairs_cp = pairs.clone();
-                let target_cp = target.clone();
-                let hash_cp = source_hash.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        db::upsert_translation_blocks(
-                            conn,
-                            article_id,
-                            &target_cp,
-                            &hash_cp,
-                            &pairs_cp,
-                        )
-                    })
-                    .await?;
-                pairs
-            };
-
-            let mut batch_html = String::new();
-            for pair in &batch_pairs {
-                if !pair.html.is_empty() {
-                    batch_html.push_str(&pair.html);
-                    batch_html.push('\n');
-                }
-                block_map.insert(pair.key.clone(), pair.html.clone());
-                all_blocks.push(pair.clone());
-            }
-            let _ = on_event.send(TranslateEvent::Batch {
-                html: batch_html,
-                done: i + 1,
-                blocks: batch_pairs,
-            });
-        }
-    } else {
-        for (i, batch) in legacy_batches.iter().enumerate() {
-            let exceeded = {
-                let stamp_check = stamp.clone();
-                let action = state
-                    .db
-                    .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass))
-                    .await;
-                apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
-            };
-            if let Some((used, limit)) = exceeded {
-                emit_budget_status(&app, &blocked_budget_status(used, limit));
-                return Err(AppError::code("aiBudgetExceeded"));
-            }
-            let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
-            let (raw, usage) = match backend
-                .translate_batch_usage(&http, &system, batch, &target)
-                .await
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    if let Some(s) = &batch_stamp {
-                        s.record_pool(&state.db, ai::TokenUsage::default(), "error")
-                            .await;
-                    }
-                    return Err(e);
-                }
-            };
-            if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-                s.record_pool(&state.db, u, "ok").await;
-            }
-            let clean = sanitize::sanitize(raw.trim(), None);
-            full.push_str(&clean);
-            full.push('\n');
-            let _ = on_event.send(TranslateEvent::Batch {
-                html: clean,
-                done: i + 1,
-                blocks: Vec::new(),
-            });
-        }
-    }
-
-    let final_html = if is_card {
-        // Reassemble around the source card: the head, wrappers and classes
-        // come from our renderer, only the bodies are engine output.
-        translate::splice_tweet_bodies(&source_html, &bodies)
-    } else if !indexed_batches.is_empty() {
-        translate::splice_translated_blocks(&source_html, &block_map)
-    } else {
-        full.trim().to_string()
-    };
-    if !final_html.is_empty() {
-        let final_html_db = final_html.clone();
-        let saved = state
-            .db
-            .write(move |conn| {
-                // Verify neither the original source text nor the title changed (e.g.
-                // upgraded from a title card to full text or edited by a background
-                // refresh) while translation was in flight.
-                let (current_source, current_title) = match db::get_article(conn, article_id) {
-                    Ok(d) => (
-                        d.extracted_html
-                            .filter(|s| !s.trim().is_empty())
-                            .or(d.content_html)
-                            .unwrap_or_default(),
-                        d.title,
-                    ),
-                    Err(_) => (String::new(), String::new()),
-                };
-                if current_source == source_html && current_title == article_title {
-                    db::set_translation(
-                        conn,
-                        article_id,
-                        &final_html_db,
-                        &target,
-                        translated_title.as_deref(),
-                    )?;
-                    Ok::<bool, AppError>(true)
-                } else {
-                    Ok(false)
-                }
-            })
-            .await?;
-        if saved {
-            let _ = on_event.send(TranslateEvent::Done {
-                html: final_html,
-                blocks: all_blocks,
-            });
-        } else {
-            log::info!(
-                "ai_translate: original text or title for article {article_id} changed in background; discarding stale translation"
-            );
-            let _ = on_event.send(TranslateEvent::Discarded);
-        }
-    } else {
-        let _ = on_event.send(TranslateEvent::Done {
-            html: final_html,
-            blocks: all_blocks,
-        });
-    }
+    ai_pipelines::run_translation(
+        &app,
+        TranslateRequest {
+            article_id,
+            lang: Some(lang),
+            engine: Some(engine),
+            force: force.unwrap_or(false),
+            use_cached_article: false,
+            use_indexed_blocks: true,
+            budget: TranslateBudgetPolicy::UiBudgeted {
+                bypass_budget_once: bypass_budget_once.unwrap_or(false),
+            },
+            on_event: Some(on_event),
+        },
+    )
+    .await?;
     Ok(())
 }
 

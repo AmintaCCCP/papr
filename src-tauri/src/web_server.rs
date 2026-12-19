@@ -14,17 +14,20 @@
 //! service-worker/offline mode; "Add to Home Screen" gets the standalone UI
 //! from the manifest only.
 
+use crate::ai_pipelines::{
+    self, dedup_patch_job, BriefingOutcome, BriefingRequest, DedupAiPolicy, DedupRequest,
+    DedupRunGuard, DedupSink, TranslateBudgetPolicy, TranslateOutcome, TranslateRequest,
+};
 use crate::commands::{
-    build_translate_selection, escape_preview_text, extract_fulltext_with_state, load_ai_config,
-    mark_all_read, mark_read, mark_starred, referer_candidates, resolve_for_ui,
-    summary_system_prompt, summary_user_turn, text_for_selector, translate_target_lang, usage_status,
-    UsageStamp, IMAGE_UA, MAX_IMAGE_BYTES,
+    extract_fulltext_with_state, load_ai_config, mark_all_read, mark_read, mark_starred,
+    referer_candidates, summary_system_prompt, summary_user_turn, translate_target_lang, IMAGE_UA,
+    MAX_IMAGE_BYTES,
 };
 use crate::error::{AppError, AppResult};
 use crate::integrations::{run_integration_with_state, IntegrationConfig};
-use crate::models::{AiBriefing, AiTaskKind, ArticleQuery};
+use crate::models::{AiBriefing, ArticleQuery};
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
-use crate::{ai, db, dedup, sanitize, translate};
+use crate::{ai, db};
 use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
@@ -864,42 +867,6 @@ fn dedup_err_resp(err: AppError) -> Resp {
     json_resp(status, &json!({ "error": err.to_string(), "code": err.code_str() }))
 }
 
-fn dedup_scope_kind(query: &ArticleQuery) -> (&'static str, Option<i64>) {
-    match query {
-        ArticleQuery::All => ("all", None),
-        ArticleQuery::Unread => ("unread", None),
-        ArticleQuery::Feed(id) => ("feed", Some(*id)),
-        ArticleQuery::Folder(id) => ("folder", Some(*id)),
-        ArticleQuery::Tag(id) => ("tag", Some(*id)),
-        ArticleQuery::Topic(id) => ("topic", Some(*id)),
-        ArticleQuery::Starred => ("starred", None),
-        ArticleQuery::ReadLater => ("readLater", None),
-        ArticleQuery::AiDedup => ("aiDedup", None),
-    }
-}
-
-/// Releases the single-flight dedup lock on drop — whether the spawned run
-/// returns, errors, is cancelled, or panics. Same contract as the desktop
-/// command's guard.
-struct DedupWebGuard(Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for DedupWebGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-/// Patch the tracked job if it is still the same run (a superseded run must
-/// never overwrite a newer one's progress).
-fn dedup_patch_job(state: &AppState, run_id: &str, f: impl FnOnce(&mut DedupWebJob)) {
-    let mut guard = state.dedup_web_job.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(job) = guard.as_mut() {
-        if job.run_id == run_id {
-            f(job);
-        }
-    }
-}
-
 /// Start a dedup run and return its id. Returns as soon as the job is
 /// registered — the pipeline runs on a spawned task.
 async fn dedup_start(
@@ -973,7 +940,7 @@ async fn dedup_start(
 
     let app_task = app.clone();
     let run_id_task = run_id.clone();
-    let guard = DedupWebGuard(Arc::clone(&state.dedup_running));
+    let guard = DedupRunGuard(Arc::clone(&state.dedup_running));
     tauri::async_runtime::spawn(async move {
         let _guard = guard; // releases the lock when this task ends, however it ends
         let result = dedup_run_web(app_task.clone(), run_id_task.clone(), query, cancel.clone()).await;
@@ -1018,348 +985,26 @@ fn dedup_status(app: &AppHandle, run_id: &str) -> Option<Value> {
     }))
 }
 
-/// The run body. Mirrors `commands::ai_dedup_articles` step for step — same
-/// window, cap, prompts, commit helpers and terminal statuses; only the
-/// progress sink differs (the job record instead of a `Channel`).
+/// The run body. Delegates to the shared `ai_pipelines::run_dedup` pipeline
+/// with the LAN web progress sink and static-config AI policy.
 async fn dedup_run_web(
     app: AppHandle,
     run_id: String,
     query: ArticleQuery,
     cancel: Arc<papr_core::ai::CancelSignal>,
 ) -> AppResult<()> {
-    let state = app.state::<AppState>();
-    let window_hours = dedup::DEFAULT_WINDOW_HOURS;
-
-    let query_for_read = query.clone();
-    let (cfg, target_lang, references_heading, virtual_feed_title, candidates) = state
-        .db
-        .read(move |conn| -> AppResult<_> {
-            let cfg = Arc::new(load_ai_config(conn)?);
-            let ui_language = db::get_setting(conn, "language")
-                .ok()
-                .flatten()
-                .filter(|s| !s.trim().is_empty());
-            let target_lang = dedup::resolve_target_language(
-                db::get_setting(conn, "list_translate_mode")
-                    .ok()
-                    .flatten()
-                    .as_deref(),
-                db::get_setting(conn, "translate_target_lang")
-                    .ok()
-                    .flatten()
-                    .as_deref(),
-                ui_language.as_deref(),
-            );
-            let (references_heading, virtual_feed_title) = match ui_language.as_deref() {
-                Some("zh") => ("引用原文", "AI 合并"),
-                Some("ja") => ("引用元の記事", "AI 統合"),
-                _ => ("Sources", "AI Merged"),
-            };
-            // Same cap setting the desktop path reads, so both agree.
-            let candidates = db::list_dedup_candidates(
-                conn,
-                &query_for_read,
-                window_hours,
-                dedup::candidate_cap(
-                    db::get_setting(conn, "dedup_max_candidates")
-                        .ok()
-                        .flatten()
-                        .as_deref(),
-                ),
-            )?;
-            Ok((
-                cfg,
-                target_lang,
-                references_heading,
-                virtual_feed_title,
-                candidates,
-            ))
-        })
-        .await?;
-    let candidate_count = candidates.len();
-    dedup_patch_job(&state, &run_id, |job| job.candidate_count = candidate_count);
-    if candidate_count < 2 {
-        // Nothing to compare — zero tokens spent, zero writes.
-        dedup_patch_job(&state, &run_id, |job| job.phase = DedupWebPhase::Done);
-        return Ok(());
-    }
-
-    let (scope_kind, scope_id) = dedup_scope_kind(&query);
-    {
-        let run_id_w = run_id.clone();
-        state
-            .db
-            .write(move |conn| {
-                db::create_dedup_run(
-                    conn,
-                    &run_id_w,
-                    scope_kind,
-                    scope_id,
-                    window_hours,
-                    candidate_count,
-                )
-            })
-            .await?;
-    }
-
-    // Stage 1: clustering. A request failure must leave a terminal run status
-    // behind — nothing else would move the `running` row out of that state.
-    //
-    // Prompt-injection defence lives in `dedup`: `build_stage1_user_prompt`
-    // serialises titles/leads as a JSON array of inert strings (control chars
-    // stripped, lengths capped), `STAGE1_SYSTEM_PROMPT` rule 6 declares that
-    // data untrusted, and `parse_and_validate_clusters` drops every id not in
-    // the candidate set — so feed text can steer wording, never the merge set.
-    let http = state.http();
-    let stage1 = match ai::complete_chat_cancellable(
-        &http,
-        &cfg,
-        dedup::STAGE1_SYSTEM_PROMPT,
-        &dedup::build_stage1_user_prompt(&candidates),
-        ai::DEDUP_CLUSTER_MAX_TOKENS,
-        Some(cancel.as_ref()),
+    ai_pipelines::run_dedup(
+        &app,
+        DedupRequest {
+            run_id,
+            query,
+            window_hours: None,
+            cancel,
+            policy: DedupAiPolicy::StaticConfig,
+            sink: DedupSink::Web,
+        },
     )
     .await
-    {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            let run_id_w = run_id.clone();
-            state
-                .db
-                .write(move |conn| {
-                    let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
-                })
-                .await;
-            return Err(e);
-        }
-    };
-    let stage1_cancelled = cancel.is_cancelled();
-    if stage1_cancelled || !stage1.completed {
-        let status = if stage1_cancelled { "cancelled" } else { "failed" };
-        let run_id_w = run_id.clone();
-        state
-            .db
-            .write(move |conn| {
-                let _ = db::finish_dedup_run(conn, &run_id_w, status, 0, 0);
-            })
-            .await;
-        dedup_patch_job(&state, &run_id, |job| {
-            job.phase = if stage1_cancelled {
-                DedupWebPhase::Cancelled
-            } else {
-                DedupWebPhase::Error
-            };
-            if !stage1_cancelled {
-                job.failed_count = 1;
-                // No message: the SPA localises the failure itself.
-            }
-        });
-        return Ok(());
-    }
-    let valid_ids: std::collections::HashSet<i64> = candidates.iter().map(|c| c.id).collect();
-    let clusters = match dedup::parse_and_validate_clusters(&stage1.text, &valid_ids) {
-        Ok(clusters) => clusters,
-        Err(e) => {
-            let run_id_w = run_id.clone();
-            state
-                .db
-                .write(move |conn| {
-                    let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
-                })
-                .await;
-            return Err(e);
-        }
-    };
-    let total = clusters.len();
-    dedup_patch_job(&state, &run_id, |job| {
-        job.cluster_count = total;
-        job.phase = DedupWebPhase::Merging;
-    });
-    if total == 0 {
-        let run_id_w = run_id.clone();
-        state
-            .db
-            .write(move |conn| db::finish_dedup_run(conn, &run_id_w, "completed", 0, 0))
-            .await?;
-        dedup_patch_job(&state, &run_id, |job| job.phase = DedupWebPhase::Done);
-        return Ok(());
-    }
-
-    // Stage 2: concurrent per-cluster synthesis + atomic commits. `State` is
-    // not `'static`, so tasks reach the writer lock through
-    // `app.state::<AppState>()` instead.
-    let sem = Arc::new(tokio::sync::Semaphore::new(dedup::STAGE2_CONCURRENCY));
-    let mut tasks = tokio::task::JoinSet::new();
-    for (idx, cluster) in clusters.into_iter().enumerate() {
-        let index = idx + 1; // 1-based: `{{current}}/{{total}}` in the UI.
-        let app_task = app.clone();
-        let http_task = http.clone();
-        let cfg_task = Arc::clone(&cfg);
-        let cancel_task = Arc::clone(&cancel);
-        let sem_task = Arc::clone(&sem);
-        let run_id_task = run_id.clone();
-        let query_task = query.clone();
-        let heading_task = references_heading;
-        let lang_task = target_lang;
-        let feed_title_task = virtual_feed_title;
-        let sources_task: Vec<db::DedupCandidateRow> = cluster
-            .article_ids
-            .iter()
-            .filter_map(|id| candidates.iter().find(|c| c.id == *id))
-            .cloned()
-            .collect();
-        tasks.spawn(async move {
-            let result: AppResult<Option<i64>> = async {
-                let _permit = sem_task
-                    .acquire_owned()
-                    .await
-                    .map_err(|e| AppError::other(e.to_string()))?;
-                if cancel_task.is_cancelled() {
-                    return Ok(None);
-                }
-                let images = dedup::extract_cluster_images(&sources_task);
-                let outcome = ai::complete_chat_cancellable(
-                    &http_task,
-                    &cfg_task,
-                    &dedup::build_stage2_system_prompt(lang_task),
-                    &dedup::build_stage2_user_prompt(&cluster, &sources_task, &images),
-                    ai::DEDUP_MERGE_MAX_TOKENS,
-                    Some(cancel_task.as_ref()),
-                )
-                .await?;
-                // Cancellation skips the cluster outright; an un-cancelled but
-                // truncated stream is a failed cluster, never a silent skip.
-                if cancel_task.is_cancelled() {
-                    return Ok(None);
-                }
-                if !outcome.completed {
-                    return Err(AppError::code("aiDedupIncomplete"));
-                }
-                let Some(merged) = dedup::assemble_merged_html(
-                    &outcome.text,
-                    &cluster,
-                    &sources_task,
-                    &images,
-                    heading_task,
-                ) else {
-                    return Ok(None);
-                };
-                // Commit atomically; the writer is held only for this.
-                // The queue wait above can outlast the user's cancel, so
-                // re-check it inside the write closure.
-                let state_task = app_task.state::<AppState>();
-                let cancel_for_write = Arc::clone(&cancel_task);
-                let commit_payload = db::CommitDedupCluster {
-                    run_id: run_id_task.clone(),
-                    cluster_index: index,
-                    query: query_task,
-                    title: merged.title.clone(),
-                    reason: cluster.reason.clone(),
-                    published_at: merged.published_at.clone(),
-                    content_html: merged.html.clone(),
-                    summary: None,
-                    body_text: merged.body_text.clone(),
-                    image_url: merged.cover_image_url.clone(),
-                    virtual_feed_title: feed_title_task.to_string(),
-                    sources: sources_task.clone(),
-                };
-                state_task
-                    .db
-                    .write(move |conn| -> AppResult<Option<i64>> {
-                        if cancel_for_write.is_cancelled() {
-                            return Ok(None);
-                        }
-                        let merged_article_id = db::commit_dedup_cluster(conn, &commit_payload)?;
-                        Ok(Some(merged_article_id))
-                    })
-                    .await
-            }
-            .await;
-            let state_task = app_task.state::<AppState>();
-            match result {
-                Ok(Some(merged_article_id)) => {
-                    // The new digest exists: refresh the desktop list and the
-                    // unread surfaces so it streams into view.
-                    let _ = app_task.emit("feeds-updated", 0);
-                    state_task.flush_unread_surfaces(&app_task).await;
-                    dedup_patch_job(&state_task, &run_id_task, |job| {
-                        job.done_clusters += 1;
-                        job.merged_clusters += 1;
-                        job.merged_source_count += sources_task.len();
-                        if job.first_merged_article_id.is_none() {
-                            job.first_merged_article_id = Some(merged_article_id);
-                        }
-                    });
-                }
-                Ok(None) => {
-                    dedup_patch_job(&state_task, &run_id_task, |job| job.done_clusters += 1);
-                }
-                Err(e) => {
-                    // A cancellation that landed mid-error, or a commit-time
-                    // guard (run undone / source read), is a skip — nothing
-                    // merged, originals stay unread. Everything else is a
-                    // reported failure; one bad cluster never stops the rest.
-                    let skipped = cancel_task.is_cancelled()
-                        || matches!(
-                            e,
-                            AppError::Coded("dedupRunNotRunning" | "dedupSourceNotUnread")
-                        );
-                    dedup_patch_job(&state_task, &run_id_task, |job| {
-                        job.done_clusters += 1;
-                        if !skipped {
-                            job.failed_count += 1;
-                        }
-                    });
-                }
-            }
-        });
-    }
-    while let Some(joined) = tasks.join_next().await {
-        // A panicked task is a failed cluster like any other — same rule as
-        // the desktop pipeline, which counts `Err(_)` as failed.
-        if joined.is_err() {
-            dedup_patch_job(&state, &run_id, |job| {
-                job.done_clusters += 1;
-                job.failed_count += 1;
-            });
-        }
-    }
-
-    let cancelled = cancel.is_cancelled();
-    let (done, sources) = {
-        let job = state.dedup_web_job.lock().unwrap_or_else(|e| e.into_inner());
-        job.as_ref()
-            .filter(|j| j.run_id == run_id)
-            .map(|j| (j.merged_clusters, j.merged_source_count))
-            .unwrap_or((0, 0))
-    };
-    {
-        let run_id_w = run_id.clone();
-        state
-            .db
-            .write(move |conn| {
-                // Best-effort: the job phase below must still land even if this write
-                // fails, and an undo still works on a run stuck in `running`.
-                let _ = db::finish_dedup_run(
-                    conn,
-                    &run_id_w,
-                    if cancelled { "cancelled" } else { "completed" },
-                    done,
-                    sources,
-                );
-            })
-            .await;
-    }
-    dedup_patch_job(&state, &run_id, |job| {
-        job.phase = if cancelled {
-            DedupWebPhase::Cancelled
-        } else {
-            DedupWebPhase::Done
-        };
-    });
-    // Let an open desktop webview re-read the list too.
-    let _ = app.emit("mobile-sync", ());
-    Ok(())
 }
 
 /// Map the mobile view filter to the scope arguments the briefing writer
@@ -1399,111 +1044,31 @@ async fn api_generate_briefing(
     value: Option<i64>,
     scope_label: Option<&str>,
 ) -> AppResult<AiBriefing> {
-    let days = days.clamp(1, 30);
-    let state = app.state::<AppState>();
     let (folder_id, feed_id, unread_only, starred_only) =
         briefing_scope(&build_article_query(kind, value));
-    let label = clamp_scope_label(scope_label);
-
-    let app_for_read = app.clone();
-    let (resolved, articles, lang) = state
-        .db
-        .read(move |conn| -> AppResult<_> {
-            // Honour the briefing task route (Fast/Strong) and the monthly cloud
-            // budget, exactly like the desktop command.
-            let resolved = resolve_for_ui(&app_for_read, conn, AiTaskKind::Briefing, false)?;
-            let articles = db::tool_list_recent_articles(
-                conn,
-                feed_id,
-                folder_id,
-                None,
-                unread_only,
-                starred_only,
-                false,
-                Some(days),
-                40,
-            )?;
-            let lang = match db::get_setting(conn, "language").ok().flatten().as_deref() {
-                Some("zh") => "\n\nAlways write your response in Simplified Chinese.",
-                Some("ja") => "\n\nAlways write your response in Japanese.",
-                _ => "\n\nAlways write your response in English.",
-            };
-            Ok((resolved, articles, lang))
-        })
-        .await?;
-    if articles.is_empty() {
-        return Err(AppError::code("noArticles"));
-    }
-
-    let article_count = articles.len() as i64;
-    let mut corpus = String::new();
-    for a in &articles {
-        corpus.push_str(&format!(
-            "- [id={}] [{}] {} ({}): {}\n",
-            a.id,
-            a.feed_title,
-            a.title,
-            a.published_at.as_deref().unwrap_or(""),
-            a.snippet.chars().take(300).collect::<String>()
-        ));
-    }
-    let system = format!(
-        "You are Papr's personal news briefer. Synthesize the provided recent articles into \
-         a crisp, skimmable briefing:\n\
-         - Group related stories into 2–5 themed sections with `##` headers.\n\
-         - Lead with the most important takeaways and notable trends.\n\
-         - Cite every mentioned article as a clickable markdown link `[Article Title](papr://article/<id>)`.\n\
-         - Keep it concise, factual, and free of filler preamble.{lang}"
-    );
-    let user = format!(
-        "Scope: {label} (last {days} day(s), {article_count} articles)\n\n{corpus}"
-    );
-
-    let http = state.http();
-    let stamp = UsageStamp::new(&resolved);
-    // Deltas are discarded (the phone waits for the stored row), but the
-    // streaming path still reports `completed`, so a reply cut off by
-    // `finish_reason: "length"` is rejected instead of saved as finished.
-    let mut sink = |_tok: &str| true;
-    let outcome = match ai::stream_chat_cancellable(
-        &http,
-        &resolved.cfg,
-        &system,
-        &user,
-        &mut sink,
-        ai::CHAT_MAX_TOKENS,
-        None,
+    let outcome = ai_pipelines::run_briefing(
+        app,
+        BriefingRequest {
+            days,
+            folder_id,
+            feed_id,
+            unread_only,
+            starred_only,
+            scope_label: clamp_scope_label(scope_label),
+            bypass_budget_once: false,
+            cancel: None,
+        },
+        |_tok| true,
     )
-    .await
-    {
-        Ok(o) => {
-            let status = usage_status(o.completed, false);
-            stamp.record_pool(&state.db, o.usage, status).await;
-            o
+    .await?;
+    match outcome {
+        BriefingOutcome::Saved(saved) => Ok(saved),
+        BriefingOutcome::Incomplete => Err(AppError::code("aiIncompleteResponse")),
+        BriefingOutcome::Empty | BriefingOutcome::Cancelled => {
+            Err(AppError::code("aiEmptyResponse"))
         }
-        Err(e) => {
-            stamp
-                .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                .await;
-            return Err(e);
-        }
-    };
-    if !outcome.completed {
-        return Err(AppError::code("aiIncompleteResponse"));
+        BriefingOutcome::StreamError(e) => Err(e),
     }
-    let text = outcome.text;
-    if text.trim().is_empty() {
-        return Err(AppError::code("aiEmptyResponse"));
-    }
-
-    let title = format!("{label} · {days}d");
-    let saved = state
-        .db
-        .write(move |conn| {
-            db::save_ai_briefing(conn, &title, &label, days, article_count, text.trim())
-        })
-        .await?;
-    Ok(saved)
 }
 
 async fn handle_request(
@@ -2271,150 +1836,52 @@ async fn api_translate(
     lang: Option<String>,
     engine: Option<String>,
 ) -> AppResult<Value> {
-    let state = app.state::<AppState>();
-    let prep = state
-        .db
-        .read(move |conn| -> AppResult<_> {
-            let detail = db::get_article(conn, article_id)?;
-            let target = lang
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| translate_target_lang(conn));
-            if let (Some(th), Some(tl)) = (
-                detail.translated_html.as_ref().filter(|s| !s.trim().is_empty()),
-                detail.translated_lang.as_deref(),
-            ) {
-                if tl == target {
-                    return Ok(Err(json!({
-                        "translatedHtml": th,
-                        "translatedTitle": detail.translated_title,
-                        "translatedLang": tl,
-                    })));
-                }
+    let outcome = ai_pipelines::run_translation(
+        app,
+        TranslateRequest {
+            article_id,
+            lang,
+            engine,
+            force: false,
+            use_cached_article: true,
+            use_indexed_blocks: false,
+            budget: TranslateBudgetPolicy::Bypassed,
+            on_event: None,
+        },
+    )
+    .await?;
+    match outcome {
+        TranslateOutcome::Cached {
+            translated_html,
+            translated_title,
+            translated_lang,
+        } => Ok(json!({
+            "translatedHtml": translated_html,
+            "translatedTitle": translated_title,
+            "translatedLang": translated_lang,
+        })),
+        TranslateOutcome::Completed {
+            translated_html,
+            translated_title,
+            translated_lang,
+            saved,
+        } => {
+            if !saved {
+                return Err(AppError::code("articleChanged"));
             }
-            let source = detail
-                .extracted_html
-                .filter(|s| !s.trim().is_empty())
-                .or(detail.content_html)
-                .unwrap_or_default();
-            let engine_str = engine
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| db::get_setting(conn, "translate_engine").ok().flatten())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "llm".to_string());
-            Ok(Ok((
-                source,
-                detail.title,
-                build_translate_selection(conn, &engine_str)?,
-                target,
-            )))
-        })
-        .await?;
-    let (source_html, article_title, sel, target) = match prep {
-        Err(cached) => return Ok(cached),
-        Ok(data) => data,
-    };
-    if source_html.trim().is_empty() {
-        return Err(AppError::code("noArticleBody"));
-    }
-
-    let engine_name = match &sel {
-        translate::Selection::Google => "google",
-        translate::Selection::Bing => "bing",
-        translate::Selection::Deepl => "deepl",
-        translate::Selection::Llm(_) => "llm",
-    };
-    let http = state.http();
-    let backend = translate::ready(sel)?;
-
-    let is_card = translate::is_tweet_card(&source_html);
-    let batches = if is_card {
-        translate::tweet_body_batches(&source_html)
-    } else {
-        translate::chunk_blocks(&source_html, translate::chunk_budget(engine_name))
-    };
-    let system = translate::translate_system_prompt(translate::language_name(&target));
-
-    let translated_title = if is_card || article_title.trim().is_empty() {
-        None
-    } else {
-        let title_source = format!("<h1>{}</h1>", escape_preview_text(article_title.trim()));
-        match backend
-            .translate_batch(&http, &system, &title_source, &target)
-            .await
-        {
-            Ok(raw) => {
-                let clean = sanitize::sanitize(raw.trim(), None);
-                let text = text_for_selector(&clean, "h1");
-                (!text.trim().is_empty()).then_some(text)
-            }
-            Err(_) => None,
-        }
-    };
-
-    let mut full = String::new();
-    let mut bodies = Vec::new();
-    for batch in &batches {
-        let raw = backend.translate_batch(&http, &system, batch, &target).await?;
-        let clean = if is_card {
-            sanitize::sanitize_parser(raw.trim(), None)
-        } else {
-            sanitize::sanitize(raw.trim(), None)
-        };
-        if is_card {
-            bodies.push(clean);
-        } else {
-            full.push_str(&clean);
-            full.push('\n');
+            Ok(json!({
+                "translatedHtml": translated_html,
+                "translatedTitle": translated_title,
+                "translatedLang": translated_lang,
+            }))
         }
     }
-
-    let final_html = if is_card {
-        translate::splice_tweet_bodies(&source_html, &bodies)
-    } else {
-        full.trim().to_string()
-    };
-
-    if !final_html.is_empty() {
-        let final_html_w = final_html.clone();
-        let target_w = target.clone();
-        let translated_title_w = translated_title.clone();
-        state
-            .db
-            .write(move |conn| -> AppResult<()> {
-                let (current_source, current_title) = match db::get_article(conn, article_id) {
-                    Ok(d) => (
-                        d.extracted_html
-                            .filter(|s| !s.trim().is_empty())
-                            .or(d.content_html)
-                            .unwrap_or_default(),
-                        d.title,
-                    ),
-                    Err(_) => (String::new(), String::new()),
-                };
-                if current_source != source_html || current_title != article_title {
-                    return Err(AppError::code("articleChanged"));
-                }
-                db::set_translation(
-                    conn,
-                    article_id,
-                    &final_html_w,
-                    &target_w,
-                    translated_title_w.as_deref(),
-                )
-            })
-            .await?;
-    }
-
-    Ok(json!({
-        "translatedHtml": final_html,
-        "translatedTitle": translated_title,
-        "translatedLang": target,
-    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dedup;
 
     #[test]
     fn detect_lan_ips_returns_non_empty() {
