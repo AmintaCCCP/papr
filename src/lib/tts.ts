@@ -272,22 +272,56 @@ export function extractSentencesFromElement(
   return out;
 }
 
-const SKIPPED_BLOCK_RE =
-  /<(script|style|noscript|svg|template|iframe|video|audio|canvas|object|nav|button|select|textarea)\b[^>]*>[\s\S]*?<\/\1>/gi;
-const HTML_TAG_RE = /<[^>]*>/g;
-const HTML_ENTITY_RE = /&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);/gi;
+/**
+ * Fast DOM check for whether `root` contains any spoken text (skipping
+ * non-spoken elements) without allocating sentence segments or `Intl.Segmenter`.
+ */
+export function hasReadableTextInElement(root: Element): boolean {
+  const walk = (node: Node): boolean => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return HAS_SPOKEN_CHARS.test((node as Text).data);
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return false;
+    const el = node as Element;
+    if (el !== root && isSkippedElement(el)) return false;
+    for (let child = el.firstChild; child; child = child.nextSibling) {
+      if (walk(child)) return true;
+    }
+    return false;
+  };
+  return walk(root);
+}
+
+const SKIPPED_HTML_BLOCKS_RE =
+  /<(script|style|noscript|svg|template|nav|button|select|textarea)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const HTML_COMMENT_OR_TAG_RE = /<!--[\s\S]*?-->|<[^>]*>/g;
+const NAMED_ENTITY_RE = /&[a-zA-Z]+;/g;
+const NUMERIC_ENTITY_RE = /&#(?:x([0-9a-fA-F]+)|(\d+));/g;
 
 /**
- * Lightweight, DOMParser-free check for whether an HTML string contains any
- * speakable letters or numbers. Used to gate the Read Aloud button without
- * re-parsing the full article DOM on open or across streaming updates.
+ * Lightweight DOM-free check for whether an HTML string contains spoken text
+ * (used for streaming/derived bodies without incurring an extra `DOMParser` pass).
  */
-export function hasReadableHtmlText(html: string): boolean {
+export function hasReadableTextInHtml(html: string): boolean {
   if (!html) return false;
   const stripped = html
-    .replace(SKIPPED_BLOCK_RE, " ")
-    .replace(HTML_TAG_RE, " ")
-    .replace(HTML_ENTITY_RE, " ");
+    .replace(SKIPPED_HTML_BLOCKS_RE, " ")
+    .replace(HTML_COMMENT_OR_TAG_RE, " ")
+    .replace(NAMED_ENTITY_RE, " ")
+    .replace(
+      NUMERIC_ENTITY_RE,
+      (_, hex: string | undefined, dec: string | undefined) => {
+        const cp = hex
+          ? Number.parseInt(hex, 16)
+          : Number.parseInt(dec ?? "", 10);
+        if (!Number.isFinite(cp) || cp < 0 || cp > 0x10ffff) return " ";
+        try {
+          return String.fromCodePoint(cp);
+        } catch {
+          return " ";
+        }
+      },
+    );
   return HAS_SPOKEN_CHARS.test(stripped);
 }
 

@@ -524,6 +524,7 @@ export function aiTranslate(
   engine: string,
   onEvent: (e: TranslateEvent) => void,
   bypassBudgetOnce?: boolean,
+  force?: boolean,
 ): Promise<void> {
   const channel = new Channel<TranslateEvent>();
   channel.onmessage = onEvent;
@@ -533,6 +534,7 @@ export function aiTranslate(
     engine,
     onEvent: channel,
     bypassBudgetOnce: bypassBudgetOnce ?? null,
+    force: force ?? null,
   });
 }
 
