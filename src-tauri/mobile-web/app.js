@@ -67,8 +67,28 @@
       briefingAiIncomplete: "AI 输出被截断，请重试",
       briefingAiBudget: "本月 AI 预算已用完。请在电脑端调整预算，或等待预算重置",
       briefingDays: "近 {{n}} 天",
+      briefingDayOne: "近 1 天",
       expandFolder: "展开文件夹",
       collapseFolder: "折叠文件夹",
+      more: "更多",
+      moreActions: "更多操作",
+      openInBrowser: "在浏览器中打开",
+      removeReadLater: "移出稍后读",
+      addedReadLater: "已加入稍后读",
+      removedReadLater: "已移出稍后读",
+      untitled: "(无标题)",
+      close: "关闭",
+      categories: "分类",
+      unreadOnly: "仅看未读",
+      markAllRead: "全部标为已读",
+      sync: "同步",
+      back: "返回",
+      toggleRead: "切换已读状态",
+      extractFulltext: "提取全文",
+      justNow: "刚刚",
+      minsAgo: "{{n}}分钟前",
+      hoursAgo: "{{n}}小时前",
+      daysAgo: "{{n}}天前",
     },
     en: {
       unread: "Unread",
@@ -131,8 +151,28 @@
       briefingAiIncomplete: "The AI reply was cut off. Try again",
       briefingAiBudget: "This month's AI budget is used up. Change the budget on the desktop, or wait for it to reset",
       briefingDays: "Last {{n}} days",
+      briefingDayOne: "Last 1 day",
       expandFolder: "Expand folder",
       collapseFolder: "Collapse folder",
+      more: "More",
+      moreActions: "More Actions",
+      openInBrowser: "Open in Browser",
+      removeReadLater: "Remove from Read Later",
+      addedReadLater: "Added to Read Later",
+      removedReadLater: "Removed from Read Later",
+      untitled: "(Untitled)",
+      close: "Close",
+      categories: "Categories",
+      unreadOnly: "Unread only",
+      markAllRead: "Mark all read",
+      sync: "Sync",
+      back: "Back",
+      toggleRead: "Toggle read",
+      extractFulltext: "Extract full text",
+      justNow: "now",
+      minsAgo: "{{n}}m",
+      hoursAgo: "{{n}}h",
+      daysAgo: "{{n}}d",
     },
     ja: {
       unread: "未読",
@@ -195,8 +235,28 @@
       briefingAiIncomplete: "AI の応答が途中で切れました。もう一度お試しください",
       briefingAiBudget: "今月の AI 予算を使い切りました。PC 側で予算を変更するか、リセットまでお待ちください",
       briefingDays: "過去 {{n}} 日",
+      briefingDayOne: "過去 1 日",
       expandFolder: "フォルダを展開",
       collapseFolder: "フォルダを折りたたむ",
+      more: "その他",
+      moreActions: "その他の操作",
+      openInBrowser: "ブラウザで開く",
+      removeReadLater: "あとで読むから削除",
+      addedReadLater: "あとで読むに追加しました",
+      removedReadLater: "あとで読むから削除しました",
+      untitled: "(無題)",
+      close: "閉じる",
+      categories: "カテゴリ",
+      unreadOnly: "未読のみ",
+      markAllRead: "すべて既読にする",
+      sync: "同期",
+      back: "戻る",
+      toggleRead: "既読/未読を切り替え",
+      extractFulltext: "全文を取得",
+      justNow: "たった今",
+      minsAgo: "{{n}}分前",
+      hoursAgo: "{{n}}時間前",
+      daysAgo: "{{n}}日前",
     },
   };
 
@@ -307,9 +367,7 @@
       const a = document.createElement("a");
       a.href = actionHref;
       a.textContent = ` ${actionLabel}`;
-      a.style.color = "#ffd2bd";
-      a.style.textDecoration = "underline";
-      a.style.marginLeft = "6px";
+      a.className = "toast-action";
       el.appendChild(a);
     }
     el.classList.remove("hidden");
@@ -381,6 +439,12 @@
       .replace(/"/g, "&quot;");
   }
 
+  function docLang() {
+    if (state.lang === "en") return "en";
+    if (state.lang === "ja") return "ja";
+    return "zh-CN";
+  }
+
   function relTime(iso) {
     if (!iso) return "";
     // SQLite `datetime('now')` rows read "YYYY-MM-DD HH:MM:SS" (UTC); Safari
@@ -392,13 +456,13 @@
     const d = new Date(raw);
     if (Number.isNaN(d.getTime())) return "";
     const mins = Math.floor((Date.now() - d.getTime()) / 60000);
-    if (mins < 1) return "now";
-    if (mins < 60) return `${mins}m`;
+    if (mins < 1) return tr("justNow");
+    if (mins < 60) return tr("minsAgo", { n: mins });
     const hrs = Math.floor(mins / 60);
-    if (hrs < 24) return `${hrs}h`;
+    if (hrs < 24) return tr("hoursAgo", { n: hrs });
     const days = Math.floor(hrs / 24);
-    if (days < 30) return `${days}d`;
-    return d.toLocaleDateString();
+    if (days < 30) return tr("daysAgo", { n: days });
+    return d.toLocaleDateString(docLang());
   }
 
   function proxyImageUrl(url, pageUrl) {
@@ -492,21 +556,33 @@
   }
 
   function updateStaticLabels() {
+    document.documentElement.lang = docLang();
     $("search-input").placeholder = tr("searchPlaceholder");
     $("briefing-head-title").textContent = tr("briefing");
+    $("more-sheet-title").textContent = tr("moreActions");
+    $("more-sheet-cancel").textContent = tr("cancel");
     $("sheet-title").textContent = tr("shareTitle");
     $("sheet-cancel").textContent = tr("cancel");
     $("dedup-cancel-btn").textContent = tr("cancel");
-    const dedupBtn = $("dedup-btn");
-    dedupBtn.title = tr("dedup");
-    dedupBtn.setAttribute("aria-label", tr("dedup"));
     for (const [id, key] of [
+      ["drawer-close", "close"],
+      ["menu-btn", "categories"],
+      ["unread-filter-btn", "unreadOnly"],
+      ["mark-all-btn", "markAllRead"],
+      ["sync-btn", "sync"],
+      ["dedup-btn", "dedup"],
+      ["briefing-back-btn", "back"],
+      ["back-btn", "back"],
+      ["reader-read-btn", "toggleRead"],
+      ["reader-fulltext-btn", "extractFulltext"],
       ["reader-prev-btn", "prevArticle"],
       ["reader-next-btn", "nextArticle"],
     ]) {
       const el = $(id);
-      el.title = tr(key);
-      el.setAttribute("aria-label", tr(key));
+      if (!el) continue;
+      const label = tr(key);
+      el.title = label;
+      el.setAttribute("aria-label", label);
     }
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       const key = el.getAttribute("data-i18n");
@@ -706,10 +782,11 @@
           <div class="article-meta-row">
             <span class="unread-dot"></span>
             <span class="article-feed-label">${escapeHtml(a.feedTitle || "")}</span>
-            ${a.isStarred ? '<span class="article-star-badge">★</span>' : ""}
+            ${a.isStarred ? '<span class="article-star-badge" aria-hidden="true">★</span>' : ""}
+            ${a.readLater ? `<span class="article-bookmark-badge" title="${escapeHtml(tr("readLater"))}" aria-label="${escapeHtml(tr("readLater"))}"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 3a2 2 0 0 0-2 2v16l8-4.5L20 21V5a2 2 0 0 0-2-2H6z" /></svg></span>` : ""}
             <span class="article-time">${escapeHtml(relTime(a.publishedAt || a.fetchedAt))}</span>
           </div>
-          <h3 class="article-title">${escapeHtml(a.title || "(Untitled)")}</h3>
+          <h3 class="article-title">${escapeHtml(a.title || tr("untitled"))}</h3>
           ${a.summary ? `<p class="article-excerpt">${escapeHtml(a.summary)}</p>` : ""}
         </div>
         ${thumb}
@@ -758,7 +835,11 @@
     if (a.aiSummary && a.aiSummary.trim()) {
       summaryHtml = `<section class="ai-summary-card">
         <div class="ai-summary-head">
-          <span>✨ ${escapeHtml(tr("aiSummary"))}</span>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2l1.8 5.4L19.2 9.2l-5.4 1.8L12 16.4l-1.8-5.4L4.8 9.2l5.4-1.8z" />
+            <path d="M19 14l.9 2.6 2.6.9-2.6.9-.9 2.6-.9-2.6-2.6-.9 2.6-.9z" />
+          </svg>
+          <span>${escapeHtml(tr("aiSummary"))}</span>
         </div>
         <div class="ai-summary-body">${renderMarkdown(a.aiSummary)}</div>
       </section>`;
@@ -772,7 +853,7 @@
     }
 
     $("reader-article").innerHTML = `
-      <h1 class="reader-title">${escapeHtml(title || "(Untitled)")}</h1>
+      <h1 class="reader-title">${escapeHtml(title || tr("untitled"))}</h1>
       <div class="reader-byline">${bylineParts.join(" · ")}</div>
       ${summaryHtml}
       <div class="reader-content">${bodyHtml}</div>
@@ -781,6 +862,7 @@
     // Bottom bar states
     const trBtn = $("btn-translate");
     trBtn.classList.toggle("is-active", state.showTranslation);
+    trBtn.setAttribute("aria-pressed", state.showTranslation ? "true" : "false");
     trBtn.querySelector("span").textContent = state.translating
       ? tr("translating")
       : state.showTranslation
@@ -789,7 +871,9 @@
     trBtn.disabled = state.translating;
 
     const sumBtn = $("btn-summarize");
-    sumBtn.classList.toggle("is-active", Boolean(a.aiSummary));
+    const hasSummary = Boolean(a.aiSummary && a.aiSummary.trim());
+    sumBtn.classList.toggle("is-active", hasSummary);
+    sumBtn.setAttribute("aria-pressed", hasSummary ? "true" : "false");
     sumBtn.querySelector("span").textContent = state.summarizing
       ? tr("summarizing")
       : tr("summarize");
@@ -797,6 +881,7 @@
 
     const starBtn = $("btn-star");
     starBtn.classList.toggle("is-starred", Boolean(a.isStarred));
+    starBtn.setAttribute("aria-pressed", a.isStarred ? "true" : "false");
     starBtn.querySelector("span").textContent = a.isStarred
       ? tr("starredBtn")
       : tr("star");
@@ -902,6 +987,7 @@
   let openSeq = 0;
   const readMutSeq = new Map();
   const starMutSeq = new Map();
+  const readLaterMutSeq = new Map();
 
   // True while our own history entry (pushed when the reader opens) is on the
   // stack. Seeded from history.state so a reload with the reader open still
@@ -1016,6 +1102,7 @@
     // reader. Navigation inside an open reader is unaffected — every
     // openArticle call bumps openSeq itself.
     openSeq += 1;
+    closeAllSheets();
     $("reader-view").classList.remove("active");
     state.currentArticle = null;
     const hadEntry = readerHistoryEntry;
@@ -1100,6 +1187,121 @@
     }
   }
 
+  function closeAllSheets() {
+    $("sheet-backdrop").classList.add("hidden");
+    $("more-sheet").classList.add("hidden");
+    $("integration-sheet").classList.add("hidden");
+    const moreBtn = $("btn-more");
+    if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
+  }
+
+  async function toggleReadLater() {
+    const a = state.currentArticle;
+    if (!a) return;
+    const targetId = a.id;
+    const prev = Boolean(a.readLater);
+    const next = !prev;
+    const prevCount = state.counts.readLater || 0;
+    const mutSeq = (readLaterMutSeq.get(targetId) || 0) + 1;
+    readLaterMutSeq.set(targetId, mutSeq);
+
+    patchLocalArticle(targetId, { readLater: next });
+    state.counts.readLater = Math.max(0, prevCount + (next ? 1 : -1));
+    renderDrawer();
+    showToast(tr(next ? "addedReadLater" : "removedReadLater"));
+
+    try {
+      await apiFetch(`/api/articles/${targetId}/read-later`, {
+        method: "POST",
+        body: JSON.stringify({ value: next }),
+      });
+      loadBootstrap(true);
+    } catch (e) {
+      if (readLaterMutSeq.get(targetId) === mutSeq) {
+        patchLocalArticle(targetId, { readLater: prev });
+        state.counts.readLater = prevCount;
+        renderDrawer();
+      }
+      showToast(e.message);
+    }
+  }
+
+  function openInBrowser() {
+    const url = state.currentArticle && state.currentArticle.url;
+    if (!url || !/^https?:\/\//i.test(url)) {
+      showToast(tr("noUrl"));
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+
+  function openMoreSheet() {
+    const a = state.currentArticle;
+    if (!a) return;
+    const isSaved = Boolean(a.readLater);
+    const list = $("more-sheet-list");
+    list.innerHTML = `
+      <button type="button" class="sheet-item${isSaved ? " is-active" : ""}" data-action="read-later" aria-pressed="${isSaved ? "true" : "false"}">
+        <span class="sheet-item-main">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="${isSaved ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>${escapeHtml(isSaved ? tr("removeReadLater") : tr("readLater"))}</span>
+        </span>
+        <span class="sheet-item-trailing">${isSaved ? "✓" : ""}</span>
+      </button>
+      <button type="button" class="sheet-item" data-action="copy">
+        <span class="sheet-item-main">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+          </svg>
+          <span>${escapeHtml(tr("copy"))}</span>
+        </span>
+      </button>
+      <button type="button" class="sheet-item" data-action="browser">
+        <span class="sheet-item-main">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+            <polyline points="15 3 21 3 21 9" />
+            <line x1="10" y1="14" x2="21" y2="3" />
+          </svg>
+          <span>${escapeHtml(tr("openInBrowser"))}</span>
+        </span>
+      </button>
+      <button type="button" class="sheet-item" data-action="share">
+        <span class="sheet-item-main">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
+            <polyline points="16 6 12 2 8 6" />
+            <line x1="12" y1="2" x2="12" y2="15" />
+          </svg>
+          <span>${escapeHtml(tr("shareTitle"))}</span>
+        </span>
+        <span class="sheet-item-trailing">→</span>
+      </button>
+    `;
+    list.querySelectorAll(".sheet-item").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const action = btn.getAttribute("data-action");
+        closeAllSheets();
+        if (action === "read-later") {
+          toggleReadLater();
+        } else if (action === "copy") {
+          copyArticleLink();
+        } else if (action === "browser") {
+          openInBrowser();
+        } else if (action === "share") {
+          openShareSheet();
+        }
+      });
+    });
+    $("integration-sheet").classList.add("hidden");
+    $("sheet-backdrop").classList.remove("hidden");
+    $("more-sheet").classList.remove("hidden");
+    $("btn-more").setAttribute("aria-expanded", "true");
+  }
+
   function openShareSheet() {
     const a = state.currentArticle;
     if (!a) return;
@@ -1110,9 +1312,9 @@
     } else {
       list.innerHTML = items
         .map(
-          (item) => `<button class="sheet-item" data-id="${escapeHtml(item.id)}">
+          (item) => `<button type="button" class="sheet-item" data-id="${escapeHtml(item.id)}">
             <span>${escapeHtml(item.name)}</span>
-            <span style="color:var(--text-faint)">→</span>
+            <span class="sheet-item-trailing">→</span>
           </button>`
         )
         .join("");
@@ -1120,7 +1322,7 @@
         btn.addEventListener("click", async () => {
           const item = items.find((x) => x.id === btn.getAttribute("data-id"));
           if (!item) return;
-          closeShareSheet();
+          closeAllSheets();
           try {
             showToast(`${item.name}…`);
             const res = await apiFetch(`/api/articles/${a.id}/integration`, {
@@ -1139,13 +1341,9 @@
         });
       });
     }
+    $("more-sheet").classList.add("hidden");
     $("sheet-backdrop").classList.remove("hidden");
     $("integration-sheet").classList.remove("hidden");
-  }
-
-  function closeShareSheet() {
-    $("sheet-backdrop").classList.add("hidden");
-    $("integration-sheet").classList.add("hidden");
   }
 
   async function syncNow(silent = false, preserveScroll = false) {
@@ -1492,10 +1690,12 @@
     $("briefing-days")
       .querySelectorAll("button")
       .forEach((btn) => {
-        const active = Number(btn.getAttribute("data-days")) === state.briefingDays;
+        const days = Number(btn.getAttribute("data-days"));
+        const active = days === state.briefingDays;
         btn.classList.toggle("active", active);
         btn.setAttribute("aria-pressed", active ? "true" : "false");
-        btn.textContent = tr("briefingDays", { n: btn.getAttribute("data-days") });
+        btn.textContent =
+          days === 1 ? tr("briefingDayOne") : tr("briefingDays", { n: days });
       });
   }
 
@@ -1895,20 +2095,13 @@
       }
     });
 
-    $("btn-copy").addEventListener("click", copyArticleLink);
-
-    $("btn-browser").addEventListener("click", () => {
-      const url = state.currentArticle && state.currentArticle.url;
-      if (!url || !/^https?:\/\//i.test(url)) {
-        showToast(tr("noUrl"));
-        return;
-      }
-      window.open(url, "_blank", "noopener,noreferrer");
+    $("btn-more").addEventListener("click", openMoreSheet);
+    $("sheet-backdrop").addEventListener("click", closeAllSheets);
+    $("more-sheet-cancel").addEventListener("click", closeAllSheets);
+    $("sheet-cancel").addEventListener("click", closeAllSheets);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeAllSheets();
     });
-
-    $("btn-share").addEventListener("click", openShareSheet);
-    $("sheet-backdrop").addEventListener("click", closeShareSheet);
-    $("sheet-cancel").addEventListener("click", closeShareSheet);
 
     // Sync with PC when returning to app/tab or periodically while visible.
     document.addEventListener("visibilitychange", () => {

@@ -174,28 +174,13 @@
             </svg>
             <span data-i18n="star">收藏</span>
           </button>
-          <button id="btn-copy" class="bar-btn">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+          <button id="btn-more" class="bar-btn" aria-haspopup="dialog" aria-expanded="false">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+              <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+              <circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none" />
             </svg>
-            <span data-i18n="copy">复制链接</span>
-          </button>
-          <button id="btn-browser" class="bar-btn">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-              <polyline points="15 3 21 3 21 9" />
-              <line x1="10" y1="14" x2="21" y2="3" />
-            </svg>
-            <span data-i18n="open">浏览器</span>
-          </button>
-          <button id="btn-share" class="bar-btn">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8" />
-              <polyline points="16 6 12 2 8 6" />
-              <line x1="12" y1="2" x2="12" y2="15" />
-            </svg>
-            <span data-i18n="share">集成</span>
+            <span data-i18n="more">更多</span>
           </button>
           <button id="reader-next-btn" class="reader-nav-btn is-next" aria-label="Next article" disabled>
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -205,13 +190,19 @@
         </footer>
       </section>
 
-      <!-- Integrations Action Sheet -->
+      <!-- Action Sheets (More & Integrations) -->
       <div id="sheet-backdrop" class="sheet-backdrop hidden"></div>
+      <div id="more-sheet" class="action-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="more-sheet-title">
+        <div class="sheet-handle"></div>
+        <div class="sheet-title" id="more-sheet-title">更多操作</div>
+        <div id="more-sheet-list" class="sheet-list"></div>
+        <button id="more-sheet-cancel" class="sheet-cancel" type="button">取消</button>
+      </div>
       <div id="integration-sheet" class="action-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
         <div class="sheet-handle"></div>
         <div class="sheet-title" id="sheet-title">分享到集成</div>
         <div id="sheet-list" class="sheet-list"></div>
-        <button id="sheet-cancel" class="sheet-cancel">取消</button>
+        <button id="sheet-cancel" class="sheet-cancel" type="button">取消</button>
       </div>
 
       <!-- Toast -->
