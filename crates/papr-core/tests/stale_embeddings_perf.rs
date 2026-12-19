@@ -78,7 +78,10 @@ fn run_bench_for_size(n: usize) -> (usize, u128, usize, u128, usize, u128) {
                 (*id, 4, hash, blob.clone())
             })
             .collect();
-        let written = db::upsert_article_embeddings_batch(&conn, model, &items).unwrap();
+        let written = db::upsert_article_embeddings_batch_ids(&conn, model, &items)
+            .unwrap()
+            .ids
+            .len();
         assert_eq!(written, batch.len());
         total_embedded += written;
     }

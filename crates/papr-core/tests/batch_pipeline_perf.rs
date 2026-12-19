@@ -303,7 +303,10 @@ fn query_trace_regression_and_benchmark() {
         .collect();
     reset_stats();
     let t0 = Instant::now();
-    let embedded = db::upsert_article_embeddings_batch(&conn, "bench-model", &embed_items).unwrap();
+    let embedded = db::upsert_article_embeddings_batch_ids(&conn, "bench-model", &embed_items)
+        .unwrap()
+        .ids
+        .len();
     let embed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let embed_stats = read_stats();
     assert_eq!(embedded, 16);
@@ -520,7 +523,10 @@ fn batched_and_single_article_pipelines_are_exact_equivalents() {
         db::upsert_article_embedding(&conn_single, *id, "eq-model", 8, &hash, &blob).unwrap();
         embed_items.push((*id, 8, hash, blob.clone()));
     }
-    let batch_emb = db::upsert_article_embeddings_batch(&conn_batch, "eq-model", &embed_items).unwrap();
+    let batch_emb = db::upsert_article_embeddings_batch_ids(&conn_batch, "eq-model", &embed_items)
+        .unwrap()
+        .ids
+        .len();
     assert_eq!(batch_emb, rows_batch.len());
     assert_eq!(
         snapshot_topic_articles(&conn_single),
@@ -652,7 +658,8 @@ fn batched_and_single_article_pipelines_are_exact_equivalents() {
             .filter_map(|t| triage::normalize_tag(t))
             .filter(|(n, _)| seen.insert(n.clone()))
             .collect();
-        db::upsert_article_triage(
+        let mut matcher = topics::TopicBatchMatcher::load(&conn_single).unwrap();
+        db::upsert_article_triage_with_matcher(
             &conn_single,
             article.id,
             &db::NewArticleTriage {
@@ -665,6 +672,7 @@ fn batched_and_single_article_pipelines_are_exact_equivalents() {
                 model_used: "eq-model",
             },
             &tags,
+            &mut matcher,
         )
         .unwrap();
     }
@@ -758,7 +766,7 @@ fn per_article_savepoint_error_isolation() {
         .unwrap();
     assert!(exists, "article must persist even if topic matching fails");
 
-    // 3. In upsert_article_embeddings_batch, a topic_articles failure on 'match-fail'
+    // 3. In upsert_article_embeddings_batch_ids, a topic_articles failure on 'match-fail'
     // rolls back ONLY that article's embedding while valid siblings commit.
     let mut stmt = conn
         .prepare("SELECT id, guid, title, body_text FROM articles ORDER BY id ASC")
@@ -776,7 +784,10 @@ fn per_article_savepoint_error_isolation() {
             (*id, 8, hash, blob.clone())
         })
         .collect();
-    let written = db::upsert_article_embeddings_batch(&conn, "iso-model", &items).unwrap();
+    let written = db::upsert_article_embeddings_batch_ids(&conn, "iso-model", &items)
+        .unwrap()
+        .ids
+        .len();
     assert_eq!(written, 2, "only the 2 valid siblings should commit");
     let emb_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM article_embeddings", [], |r| r.get(0))
