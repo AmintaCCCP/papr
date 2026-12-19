@@ -22,6 +22,7 @@ import type {
   FoloImportReport,
   FoloListPreview,
   Highlight,
+  HighlightWithArticle,
   HybridSearchHit,
   InterestSignal,
   NewsletterInput,
@@ -769,13 +770,23 @@ export const createHighlight = (h: NewHighlight) =>
 export const listHighlights = (articleId: number) =>
   invoke<Highlight[]>("list_highlights", { articleId });
 export const listAllHighlights = () =>
-  invoke<Highlight[]>("list_all_highlights");
+  invoke<HighlightWithArticle[]>("list_all_highlights");
 export const updateHighlightNote = (id: number, note: string) =>
   invoke<void>("update_highlight_note", { id, note });
 export const setHighlightColor = (id: number, color: string) =>
   invoke<void>("set_highlight_color", { id, color });
 export const deleteHighlight = (id: number) =>
   invoke<void>("delete_highlight", { id });
+export const exportHighlightsObsidian = (
+  vaultPath: string,
+  filename: string,
+  content: string,
+) =>
+  invoke<string>("export_highlights_obsidian", {
+    vaultPath,
+    filename,
+    content,
+  });
 
 // ── newsletter sources (IMAP-polled email newsletters) ──
 export const addNewsletterSource = (input: NewsletterInput) =>

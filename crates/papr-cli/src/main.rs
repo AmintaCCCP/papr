@@ -792,7 +792,7 @@ fn ok_line(text: String) -> Result<String, AxiError> {
 /// agent can act immediately (content first: live state, not a manual).
 fn cmd_home(path: &Path) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
-    let (unread, starred, later, _ai_dedup) = db::smart_counts(&conn).map_err(db_err)?;
+    let (unread, starred, later, _ai_dedup, _highlights) = db::smart_counts(&conn).map_err(db_err)?;
     let feeds = db::list_feeds(&conn).map_err(db_err)?;
 
     // Most recent unread first. Low-score rows are folded into the review
@@ -2123,9 +2123,13 @@ fn set_rule_enabled(conn: &Connection, id: i64, on: bool) -> Result<String, AxiE
 
 fn cmd_highlights(path: &Path, article: Option<i64>) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
-    let items = match article {
+    let items: Vec<papr_core::models::Highlight> = match article {
         Some(id) => db::list_highlights(&conn, id).map_err(db_err)?,
-        None => db::list_all_highlights(&conn).map_err(db_err)?,
+        None => db::list_all_highlights(&conn)
+            .map_err(db_err)?
+            .into_iter()
+            .map(|h| h.highlight)
+            .collect(),
     };
     let rows: Vec<Value> = items
         .iter()
@@ -2773,7 +2777,7 @@ fn round6(v: f64) -> f64 {
 fn cmd_stats(path: &Path) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
     let (bytes, articles, feeds) = db::storage_stats(&conn).map_err(db_err)?;
-    let (unread, starred, later, _ai_dedup) = db::smart_counts(&conn).map_err(db_err)?;
+    let (unread, starred, later, _ai_dedup, _highlights) = db::smart_counts(&conn).map_err(db_err)?;
     Ok(Doc::new()
         .set(
             "stats",

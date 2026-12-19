@@ -2074,6 +2074,10 @@ function Reader({ onToast }: Props) {
           key={a.id}
           articleId={a.id}
           articleTitle={a.title}
+          articleUrl={a.url}
+          feedTitle={a.feedTitle}
+          publishedAt={a.publishedAt}
+          onToast={onToast}
           bodyRef={bodyRef}
           bodyVersion={displayBody}
         />
