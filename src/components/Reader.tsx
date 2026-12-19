@@ -65,6 +65,8 @@ function youtubeId(url: string | null): string | null {
   return m ? m[1] : null;
 }
 
+const IMAGE_PROXY_HOST_RE = /(?:cdnfile|rssfile)\.sspai\.com/i;
+
 function needsImageProxy(src: string): boolean {
   try {
     const host = new URL(src).hostname.toLowerCase();
@@ -74,18 +76,45 @@ function needsImageProxy(src: string): boolean {
   }
 }
 
-/** Plain, entity-decoded text of an HTML body — for the reading-time estimate.
- *  A bare `replace(/<[^>]+>/g, " ")` tag-strip leaves HTML entities intact, so
- *  `Tom &amp; Jerry &mdash; done` would be counted as 5 words / 28 chars when
- *  the real text ("Tom & Jerry — done") is 4 words / 18 chars — inflating the
- *  estimate on entity-heavy articles. Parsing into an inert document decodes
- *  every entity (`&amp;` → `&`, `&mdash;` → `—`) and drops markup cleanly. */
-function bodyPlainText(html: string): string {
-  if (!html) return "";
+interface ParsedBodyMeta {
+  plainText: string;
+  leadsWithMedia: boolean;
+}
+
+const EMPTY_BODY_META: ParsedBodyMeta = {
+  plainText: "",
+  leadsWithMedia: false,
+};
+
+/** Parse an HTML body once into an inert document to extract both:
+ *  - Plain, entity-decoded text (`plainText`) for reading-time estimates and
+ *    the auto-extraction stub threshold. A bare `replace(/<[^>]+>/g, " ")`
+ *    tag-strip leaves HTML entities intact, inflating estimates on entity-heavy
+ *    articles.
+ *  - Whether the body opens with visual media (`leadsWithMedia`: image / video
+ *    / iframe / picture before any non-whitespace text node) so the redundant
+ *    list-thumbnail hero can be suppressed (issue #97). */
+function parseBodyMeta(html: string): ParsedBodyMeta {
+  if (!html) return EMPTY_BODY_META;
   // DOMParser documents are inert — nothing here executes or loads.
-  return (
-    new DOMParser().parseFromString(html, "text/html").body.textContent ?? ""
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const plainText = doc.body.textContent ?? "";
+  let leadsWithMedia = false;
+  const walker = doc.createTreeWalker(
+    doc.body,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
   );
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if ((node.textContent ?? "").trim().length > 0) break;
+    } else if (node instanceof Element) {
+      if (["IMG", "VIDEO", "IFRAME", "PICTURE"].includes(node.tagName)) {
+        leadsWithMedia = true;
+        break;
+      }
+    }
+  }
+  return { plainText, leadsWithMedia };
 }
 
 /** Safeguard for already-stored X/Twitter posts: if an `<a href="https://...">`
@@ -132,32 +161,6 @@ export function urlsMatchIgnoringTrailingSlash(
   const na = norm(a);
   const nb = norm(b);
   return Boolean(na) && na === nb;
-}
-
-/** True when the body opens with its own visual media (image / video / iframe)
- *  before any real text. Such an article already leads with a strong visual, so
- *  prepending the list-thumbnail hero on top of it just shows a second, often
- *  unrelated image — the exact complaint in issue #97, where the body starts
- *  with a `<video>` cover while the feed's `media:thumbnail` is a different png.
- *  Walking in document order (media element before the first non-whitespace text
- *  node) is what the plain `body.includes(imageUrl)` guard can't catch, since
- *  the hero image and the body's lead media are distinct URLs here. */
-function bodyLeadsWithMedia(html: string): boolean {
-  if (!html) return false;
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  const walker = doc.createTreeWalker(
-    doc.body,
-    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
-  );
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (node.nodeType === Node.TEXT_NODE) {
-      if ((node.textContent ?? "").trim().length > 0) return false;
-    } else if (node instanceof Element) {
-      if (["IMG", "VIDEO", "IFRAME", "PICTURE"].includes(node.tagName))
-        return true;
-    }
-  }
-  return false;
 }
 
 /** CJK ideographs + Japanese kana + Korean Hangul — scripts read by the
@@ -410,6 +413,7 @@ function Reader({ onToast }: Props) {
     source: string;
     html: string;
   } | null>(null);
+  const proxiedImageCacheRef = useRef<Map<string, string>>(new Map());
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const ytIframeRef = useRef<HTMLIFrameElement>(null);
@@ -859,13 +863,25 @@ function Reader({ onToast }: Props) {
       ? undefined
       : (ruleOpenMode ?? feedOpenMode ?? defaultOpenMode);
 
+  const contentMeta = useMemo(
+    () => parseBodyMeta(a?.contentHtml || ""),
+    [a?.contentHtml],
+  );
+  const extractedMeta = useMemo(
+    () =>
+      a?.extractedHtml && a.extractedHtml === a?.contentHtml
+        ? contentMeta
+        : parseBodyMeta(a?.extractedHtml || ""),
+    [a?.extractedHtml, a?.contentHtml, contentMeta],
+  );
+
   const readMinutes = useMemo(() => {
     return estimateReadMinutes(
-      bodyPlainText(a?.extractedHtml || a?.contentHtml || ""),
+      a?.extractedHtml ? extractedMeta.plainText : contentMeta.plainText,
     );
     // Recompute when the body changes — including after full-text extraction
     // replaces the short feed snippet, which keeps the same article id.
-  }, [a?.extractedHtml, a?.contentHtml]);
+  }, [a?.extractedHtml, extractedMeta.plainText, contentMeta.plainText]);
 
   // Reset scroll + extraction view on article change.
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
@@ -1249,7 +1265,7 @@ function Reader({ onToast }: Props) {
     !isXPost &&
     (feedOpenMode === "extracted" ||
       ruleOpenMode === "extracted" ||
-      bodyPlainText(a.contentHtml || "").trim().length < 800);
+      contentMeta.plainText.trim().length < 800);
   const extractionBlocking =
     extract.isPending ||
     (extractionPlanned && !(extract.isError && extract.variables === a?.id));
@@ -1340,10 +1356,17 @@ function Reader({ onToast }: Props) {
   );
   // Whether the body already opens with its own image/video — if so, the hero
   // thumbnail is suppressed to avoid a redundant top image (issue #97).
-  const leadsWithMedia = useMemo(
-    () => bodyLeadsWithMedia(baseBody),
-    [baseBody],
-  );
+  const leadsWithMedia =
+    !isXPost && showExtracted && a?.extractedHtml
+      ? extractedMeta.leadsWithMedia
+      : contentMeta.leadsWithMedia;
+
+  // Clear cached proxied image data URLs when switching articles so inlined
+  // image strings do not accumulate in memory across articles.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: clear cache strictly when article id changes
+  useEffect(() => {
+    proxiedImageCacheRef.current.clear();
+  }, [a?.id]);
 
   // For hosts that require a Referer (notably 少数派's image CDN), proxy image
   // URLs before injecting the HTML. This avoids relying on WKWebView's image
@@ -1351,7 +1374,7 @@ function Reader({ onToast }: Props) {
   // builds. The fetched bytes are inlined as data: URLs (not blob:) so they
   // survive the webview dropping blob backing data while scrolling.
   useEffect(() => {
-    if (!preparedBody) {
+    if (!preparedBody || !IMAGE_PROXY_HOST_RE.test(preparedBody)) {
       setProxiedBody(null);
       return;
     }
@@ -1365,20 +1388,61 @@ function Reader({ onToast }: Props) {
       return;
     }
 
+    const applyProxiedDataUrl = (
+      img: HTMLImageElement,
+      src: string,
+      dataUrl: string,
+    ) => {
+      img.dataset.paprSrc = src;
+      img.setAttribute("src", dataUrl);
+      img.removeAttribute("srcset");
+      img.removeAttribute("referrerpolicy");
+    };
+
+    const cache = proxiedImageCacheRef.current;
+    const uncached: Array<{
+      img: HTMLImageElement;
+      src: string;
+      referer: string | undefined;
+      cacheKey: string;
+    }> = [];
+
+    for (const img of imgs) {
+      const src = img.getAttribute("src") || "";
+      // Same data-source-url Referer preference as the retry path above —
+      // merged-digest figures need the source article's page as Referer.
+      const referer =
+        img.getAttribute("data-source-url") || a?.url || undefined;
+      const cacheKey = `${referer ?? ""}\0${src}`;
+      const cached = cache.get(cacheKey);
+      if (cached) {
+        applyProxiedDataUrl(img, src, cached);
+      } else {
+        uncached.push({ img, src, referer, cacheKey });
+      }
+    }
+
+    if (uncached.length === 0) {
+      setProxiedBody({ source: preparedBody, html: doc.body.innerHTML });
+      return;
+    }
+
     let alive = true;
+    const inFlight = new Map<string, Promise<string>>();
     Promise.all(
-      imgs.map(async (img) => {
-        const src = img.getAttribute("src") || "";
+      uncached.map(async ({ img, src, referer, cacheKey }) => {
         try {
-          // Same data-source-url Referer preference as the retry path below —
-          // merged-digest figures need the source article's page as Referer.
-          const referer = img.getAttribute("data-source-url") || a?.url;
-          const buf = await api.fetchImage(src, referer);
+          let req = inFlight.get(cacheKey);
+          if (!req) {
+            req = api
+              .fetchImage(src, referer)
+              .then((buf) => imageDataUrl(src, buf));
+            inFlight.set(cacheKey, req);
+          }
+          const dataUrl = await req;
           if (!alive) return;
-          img.dataset.paprSrc = src;
-          img.setAttribute("src", imageDataUrl(src, buf));
-          img.removeAttribute("srcset");
-          img.removeAttribute("referrerpolicy");
+          cache.set(cacheKey, dataUrl);
+          applyProxiedDataUrl(img, src, dataUrl);
         } catch {
           if (!alive) return;
           img.style.display = "none";
