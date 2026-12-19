@@ -34,7 +34,7 @@ pub const NEWSLETTER_POLL_TIMEOUT_SECS: u64 = 90;
 type MailboxPoll = (i64, Result<Vec<Vec<u8>>, String>);
 
 /// Outcome of a [`refresh_core`] run.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct RefreshSummary {
     /// Number of newly inserted articles across all sources.
     pub new_articles: usize,
@@ -42,6 +42,9 @@ pub struct RefreshSummary {
     /// pipeline entirely. Lets the desktop scheduler keep idle ticks genuinely
     /// idle (no notifications / sync / tray refresh on an empty cycle).
     pub ran: bool,
+    /// Post-commit rule side effects (`notify` / `webhook`) for newly inserted
+    /// articles, dispatched asynchronously after ingestion commits.
+    pub post_commit_effects: Vec<db::PostCommitRuleEffect>,
 }
 
 /// Which feeds a refresh run should touch.
@@ -71,14 +74,25 @@ pub fn upsert_articles_chunk(
     rules: &[crate::models::Rule],
     label: &str,
 ) -> usize {
+    upsert_articles_chunk_collecting(conn, feed_id, chunk, dedup, rules, label).0
+}
+
+fn upsert_articles_chunk_collecting(
+    conn: &Connection,
+    feed_id: i64,
+    chunk: &[db::NewArticle],
+    dedup: bool,
+    rules: &[crate::models::Rule],
+    label: &str,
+) -> (usize, Vec<db::PostCommitRuleEffect>) {
     if chunk.is_empty() {
-        return 0;
+        return (0, Vec::new());
     }
     let tx = match conn.unchecked_transaction() {
         Ok(tx) => tx,
         Err(e) => {
             log::warn!("{label} chunk transaction start failed (feed {feed_id}): {e}");
-            return 0;
+            return (0, Vec::new());
         }
     };
     let matcher = match crate::topics::TopicBatchMatcher::load(&tx) {
@@ -89,22 +103,31 @@ pub fn upsert_articles_chunk(
         }
     };
     let mut new_count = 0usize;
+    let mut effects = Vec::new();
     for article in chunk {
         let res = match matcher.as_ref() {
-            Some(m) => db::upsert_article_with_matcher(&tx, feed_id, article, dedup, rules, m),
-            None => db::upsert_article(&tx, feed_id, article, dedup, rules),
+            Some(m) => {
+                db::upsert_article_with_matcher_collecting(&tx, feed_id, article, dedup, rules, m)
+            }
+            None => db::upsert_article_collecting(&tx, feed_id, article, dedup, rules),
         };
         match res {
-            Ok(true) => new_count += 1,
-            Ok(false) => {}
+            Ok((is_new, post_effect)) => {
+                if is_new {
+                    new_count += 1;
+                }
+                if let Some(effect) = post_effect {
+                    effects.push(effect);
+                }
+            }
             Err(e) => log::warn!("{label} upsert failed (feed {feed_id}): {e}"),
         }
     }
     match tx.commit() {
-        Ok(()) => new_count,
+        Ok(()) => (new_count, effects),
         Err(e) => {
             log::warn!("{label} chunk commit failed (feed {feed_id}): {e}");
-            0
+            (0, Vec::new())
         }
     }
 }
@@ -120,14 +143,19 @@ async fn upsert_articles(
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
     label: &'static str,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     let mut new_count = 0usize;
     for chunk in articles.chunks(64) {
         let chunk = chunk.to_vec();
         let rules = Arc::clone(rules);
-        new_count += db
-            .write(move |conn| upsert_articles_chunk(conn, feed_id, &chunk, dedup, &rules, label))
+        let (chunk_new, chunk_effects) = db
+            .write(move |conn| {
+                upsert_articles_chunk_collecting(conn, feed_id, &chunk, dedup, &rules, label)
+            })
             .await;
+        new_count += chunk_new;
+        post_effects.extend(chunk_effects);
     }
     new_count
 }
@@ -204,6 +232,7 @@ async fn ingest_newsletter_messages(
     messages: &[Vec<u8>],
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     if messages.is_empty() {
         return 0;
@@ -232,7 +261,16 @@ async fn ingest_newsletter_messages(
         .filter_map(|(idx, _)| newsletter::email_to_article(&messages[idx]))
         .map(|p| p.article)
         .collect();
-    upsert_articles(db, feed_id, &articles, dedup, rules, "newsletter").await
+    upsert_articles(
+        db,
+        feed_id,
+        &articles,
+        dedup,
+        rules,
+        "newsletter",
+        post_effects,
+    )
+    .await
 }
 
 /// Refresh the sources selected by `scope`: fetch with bounded concurrency,
@@ -326,6 +364,7 @@ pub async fn refresh_core(
         return Ok(RefreshSummary {
             new_articles: 0,
             ran: false,
+            post_commit_effects: Vec::new(),
         });
     }
 
@@ -345,6 +384,7 @@ pub async fn refresh_core(
         });
     }
 
+    let mut post_commit_effects: Vec<db::PostCommitRuleEffect> = Vec::new();
     let mut total_new = 0usize;
     while let Some(joined) = set.join_next().await {
         let Ok((feed_id, feed_url, outcome)) = joined else {
@@ -398,8 +438,16 @@ pub async fn refresh_core(
                 last_modified,
             } => {
                 let parsed = materialize_unseen_feed(db, feed_id, *raw_feed).await;
-                new_here +=
-                    upsert_articles(db, feed_id, &parsed.articles, dedup, &rules, "rss").await;
+                new_here += upsert_articles(
+                    db,
+                    feed_id,
+                    &parsed.articles,
+                    dedup,
+                    &rules,
+                    "rss",
+                    &mut post_commit_effects,
+                )
+                .await;
                 // Promote a still-generic `'rss'` feed to its real kind now that
                 // the parsed document reveals it (audio enclosures → podcast,
                 // `/@user.rss` → mastodon). Classified against the document's
@@ -439,15 +487,25 @@ pub async fn refresh_core(
 
     // Newsletter sources: poll each configured IMAP mailbox and ingest any new
     // messages as articles, alongside the RSS refresh above.
-    total_new += poll_newsletters(db, newsletters, dedup, &rules).await;
+    total_new += poll_newsletters(db, newsletters, dedup, &rules, &mut post_commit_effects).await;
 
     // Parser feeds: fetch each X timeline through the built-in X parser, same
     // cadence as the RSS refresh above.
-    total_new += poll_parsers(db, client, parser_feeds, dedup, &rules).await;
+    total_new +=
+        poll_parsers(db, client, parser_feeds, dedup, &rules, &mut post_commit_effects).await;
 
     // rsshub feeds: run each route through the bundled local engine, same
     // cadence as the RSS refresh above.
-    total_new += poll_rsshub(db, engine, rsshub_feeds, concurrency, dedup, &rules).await;
+    total_new += poll_rsshub(
+        db,
+        engine,
+        rsshub_feeds,
+        concurrency,
+        dedup,
+        &rules,
+        &mut post_commit_effects,
+    )
+    .await;
 
     // Retention: drop old read articles when a finite window is configured. The
     // DELETE scans the whole table, so throttle it to once per day rather than
@@ -478,6 +536,7 @@ pub async fn refresh_core(
     Ok(RefreshSummary {
         new_articles: total_new,
         ran: true,
+        post_commit_effects,
     })
 }
 
@@ -492,6 +551,7 @@ async fn poll_newsletters(
     sources: Vec<(i64, newsletter::NewsletterConfig)>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     if sources.is_empty() {
         return 0;
@@ -543,8 +603,15 @@ async fn poll_newsletters(
         };
         match fetched {
             Ok(messages) => {
-                total_new +=
-                    ingest_newsletter_messages(db, feed_id, &messages, dedup, rules).await;
+                total_new += ingest_newsletter_messages(
+                    db,
+                    feed_id,
+                    &messages,
+                    dedup,
+                    rules,
+                    post_effects,
+                )
+                .await;
                 db.write(move |conn| {
                     let _ = db::touch_feed(conn, feed_id);
                 })
@@ -579,6 +646,7 @@ async fn poll_parsers(
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     if feeds.is_empty() {
         return 0;
@@ -603,7 +671,7 @@ async fn poll_parsers(
 
     let mut total_new = 0usize;
     if !by_x.is_empty() {
-        total_new += poll_x_feeds(db, client, by_x, dedup, rules).await;
+        total_new += poll_x_feeds(db, client, by_x, dedup, rules, post_effects).await;
     }
     // The xiaohongshu / kuaishou legs need the dedicated parser client: the
     // shared feed client runs a cookie jar that would overwrite their
@@ -612,11 +680,26 @@ async fn poll_parsers(
     if !by_xiaohongshu.is_empty() || !by_kuaishou.is_empty() {
         let parser_client = db.read(fetch::build_parser_client).await;
         if !by_xiaohongshu.is_empty() {
-            total_new +=
-                poll_xiaohongshu_feeds(db, &parser_client, by_xiaohongshu, dedup, rules).await;
+            total_new += poll_xiaohongshu_feeds(
+                db,
+                &parser_client,
+                by_xiaohongshu,
+                dedup,
+                rules,
+                post_effects,
+            )
+            .await;
         }
         if !by_kuaishou.is_empty() {
-            total_new += poll_kuaishou_feeds(db, &parser_client, by_kuaishou, dedup, rules).await;
+            total_new += poll_kuaishou_feeds(
+                db,
+                &parser_client,
+                by_kuaishou,
+                dedup,
+                rules,
+                post_effects,
+            )
+            .await;
         }
     }
     total_new
@@ -656,6 +739,7 @@ async fn poll_x_feeds(
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     // The enabled toggle gates the whole leg: disabling the parser stops new
     // subscriptions AND puts existing feeds to sleep (no more x.com traffic)
@@ -716,8 +800,8 @@ async fn poll_x_feeds(
             Ok(page) => {
                 let handle_for_tx = handle.clone();
                 let rules_for_tx = Arc::clone(rules);
-                let (feed_new, to_unmark) = db
-                    .write(move |conn| -> (usize, Vec<String>) {
+                let (feed_new, to_unmark, feed_effects) = db
+                    .write(move |conn| -> (usize, Vec<String>, Vec<db::PostCommitRuleEffect>) {
                         match conn.unchecked_transaction() {
                             Ok(tx) => {
                                 migrate_x_feed_title_if_needed(
@@ -736,12 +820,13 @@ async fn poll_x_feeds(
                                     }
                                 };
                                 let mut feed_new = 0usize;
+                                let mut feed_effects: Vec<db::PostCommitRuleEffect> = Vec::new();
                                 let mut failed_enriched: Vec<String> = Vec::new();
                                 for tweet in &page.tweets {
                                     let article = x::tweet_to_article(tweet);
                                     let mut write_ok = false;
                                     let upsert_res = match matcher.as_ref() {
-                                        Some(m) => db::upsert_article_with_matcher(
+                                        Some(m) => db::upsert_article_with_matcher_collecting(
                                             &tx,
                                             feed_id,
                                             &article,
@@ -749,7 +834,7 @@ async fn poll_x_feeds(
                                             &rules_for_tx,
                                             m,
                                         ),
-                                        None => db::upsert_article(
+                                        None => db::upsert_article_collecting(
                                             &tx,
                                             feed_id,
                                             &article,
@@ -758,11 +843,17 @@ async fn poll_x_feeds(
                                         ),
                                     };
                                     match upsert_res {
-                                        Ok(true) => {
+                                        Ok((true, post_effect)) => {
                                             feed_new += 1;
                                             write_ok = true;
+                                            if let Some(effect) = post_effect {
+                                                feed_effects.push(effect);
+                                            }
                                         }
-                                        Ok(false) => {
+                                        Ok((false, post_effect)) => {
+                                            if let Some(effect) = post_effect {
+                                                feed_effects.push(effect);
+                                            }
                                             // Re-render rows that already existed: without this a
                                             // tweet stored before a renderer change or before its
                                             // full article was fetched keeps the old markup.
@@ -812,7 +903,7 @@ async fn poll_x_feeds(
                                 }
                                 let _ = db::touch_feed(&tx, feed_id);
                                 match tx.commit() {
-                                    Ok(()) => (feed_new, failed_enriched),
+                                    Ok(()) => (feed_new, failed_enriched, feed_effects),
                                     Err(e) => {
                                         log::warn!(
                                             "x parser: batch commit failed (feed {feed_id}): {e}"
@@ -823,7 +914,7 @@ async fn poll_x_feeds(
                                             .filter(|t| t.is_article)
                                             .map(|t| t.id.clone())
                                             .collect();
-                                        (0, all_enriched)
+                                        (0, all_enriched, Vec::new())
                                     }
                                 }
                             }
@@ -837,12 +928,13 @@ async fn poll_x_feeds(
                                     .filter(|t| t.is_article)
                                     .map(|t| t.id.clone())
                                     .collect();
-                                (0, all_enriched)
+                                (0, all_enriched, Vec::new())
                             }
                         }
                     })
                     .await;
                 total_new += feed_new;
+                post_effects.extend(feed_effects);
                 for tweet_id in to_unmark {
                     state.unmark_enriched(&handle, &tweet_id);
                 }
@@ -881,6 +973,7 @@ async fn poll_xiaohongshu_feeds(
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     let Some((cookie, mut state)) = db
         .read(|conn| {
@@ -984,7 +1077,16 @@ async fn poll_xiaohongshu_feeds(
             }
         }
         if !retried.is_empty() {
-            upsert_articles(db, feed_id, &retried, dedup, rules, "xiaohongshu").await;
+            upsert_articles(
+                db,
+                feed_id,
+                &retried,
+                dedup,
+                rules,
+                "xiaohongshu",
+                post_effects,
+            )
+            .await;
             // Upgraded rows carry the full text the card row lacked — push
             // the refreshed markup (and enclosures) into them.
             let rules_for_tx = Arc::clone(rules);
@@ -1074,8 +1176,16 @@ async fn poll_xiaohongshu_feeds(
                     }
                     articles.push(article);
                 }
-                let inserted =
-                    upsert_articles(db, feed_id, &articles, dedup, rules, "xiaohongshu").await;
+                let inserted = upsert_articles(
+                    db,
+                    feed_id,
+                    &articles,
+                    dedup,
+                    rules,
+                    "xiaohongshu",
+                    post_effects,
+                )
+                .await;
                 total_new += inserted;
                 let rules_for_tx = Arc::clone(rules);
                 db.write(move |conn| {
@@ -1126,6 +1236,7 @@ async fn poll_kuaishou_feeds(
     feeds: Vec<db::ParserFeed>,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     let Some(cookie) = db
         .read(|conn| {
@@ -1173,8 +1284,16 @@ async fn poll_kuaishou_feeds(
                     .rev()
                     .map(|photo| kuaishou::photo_to_article(photo, feed_url))
                     .collect();
-                let inserted =
-                    upsert_articles(db, feed_id, &articles, dedup, rules, "kuaishou").await;
+                let inserted = upsert_articles(
+                    db,
+                    feed_id,
+                    &articles,
+                    dedup,
+                    rules,
+                    "kuaishou",
+                    post_effects,
+                )
+                .await;
                 total_new += inserted;
                 let rules_for_tx = Arc::clone(rules);
                 db.write(move |conn| {
@@ -1250,6 +1369,7 @@ async fn poll_rsshub(
     concurrency: usize,
     dedup: bool,
     rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
 ) -> usize {
     if feeds.is_empty() {
         return 0;
@@ -1414,8 +1534,16 @@ async fn poll_rsshub(
                 last_modified,
             } => {
                 let parsed = materialize_unseen_feed(db, feed_id, *raw_feed).await;
-                total_new +=
-                    upsert_articles(db, feed_id, &parsed.articles, dedup, rules, "rsshub").await;
+                total_new += upsert_articles(
+                    db,
+                    feed_id,
+                    &parsed.articles,
+                    dedup,
+                    rules,
+                    "rsshub",
+                    post_effects,
+                )
+                .await;
                 db.write(move |conn| {
                     let _ = db::update_feed_meta(
                         conn,
@@ -1752,12 +1880,14 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         // Steady-state: only existing + tombstoned messages -> zero sanitization.
         crate::sanitize::test_counters::reset();
+        let mut post_effects = Vec::new();
         let inserted = ingest_newsletter_messages(
             &db,
             feed_id,
             &[existing_mail.clone(), tombstoned_mail.clone()],
             false,
             &rules,
+            &mut post_effects,
         )
         .await;
         let counts = crate::sanitize::test_counters::snapshot();
@@ -1774,6 +1904,7 @@ Content-Type: text/html; charset=utf-8\r\n\
             &[existing_mail, tombstoned_mail, fresh_mail],
             false,
             &rules,
+            &mut post_effects,
         )
         .await;
         let counts = crate::sanitize::test_counters::snapshot();

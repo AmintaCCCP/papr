@@ -43,6 +43,7 @@ import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import Lightbox from "./Lightbox";
+import MutePhrasePopover from "./MutePhrasePopover";
 import RelatedArticles from "./RelatedArticles";
 import TagPicker from "./TagPicker";
 import TriageBadge from "./TriageBadge";
@@ -345,6 +346,11 @@ function Reader({ onToast }: Props) {
   const readerView = useUi((s) => s.readerView);
   const setReaderView = useUi((s) => s.setReaderView);
   const [tagPick, setTagPick] = useState<{ x: number; y: number } | null>(null);
+  const [mutePopover, setMutePopover] = useState<{
+    phrase: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
     y: number;
@@ -850,6 +856,7 @@ function Reader({ onToast }: Props) {
     setReaderView("reader");
     setScrolled(false);
     setTagPick(null);
+    setMutePopover(null);
     setHeroStatus("loading");
     setHeroDataUrl(null);
     setWebviewState("loading");
@@ -2076,6 +2083,9 @@ function Reader({ onToast }: Props) {
           articleTitle={a.title}
           bodyRef={bodyRef}
           bodyVersion={displayBody}
+          onMutePhrase={(phrase, pos) =>
+            setMutePopover({ phrase, x: pos.x, y: pos.y })
+          }
         />
         <div className="tb-btn spacer" />
         {a.url && (
@@ -2829,6 +2839,16 @@ function Reader({ onToast }: Props) {
                                 ctxMenu.selection!,
                               ),
                         },
+                        {
+                          icon: "mute" as const,
+                          label: t("reader.ctxMutePhrase"),
+                          onClick: () =>
+                            setMutePopover({
+                              phrase: ctxMenu.selection!,
+                              x: ctxMenu.x,
+                              y: ctxMenu.y,
+                            }),
+                        },
                       ]
                     : []),
                   ...(ctxMenu.linkUrl
@@ -2919,6 +2939,19 @@ function Reader({ onToast }: Props) {
             />
           );
         })()}
+      {mutePopover && (
+        <MutePhrasePopover
+          phrase={mutePopover.phrase}
+          x={mutePopover.x}
+          y={mutePopover.y}
+          feedId={a.feedId}
+          feedTitle={a.feedTitle}
+          onClose={() => setMutePopover(null)}
+          onMuted={(phrase) =>
+            onToast(t("reader.mutedPhraseToast", { phrase }))
+          }
+        />
+      )}
     </div>
   );
 }

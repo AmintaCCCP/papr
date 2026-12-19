@@ -86,6 +86,7 @@ pub async fn list_feeds(state: State<'_, AppState>) -> AppResult<Vec<Feed>> {
 /// populated, then returns the stored feed.
 #[tauri::command]
 pub async fn add_feed(
+    app: AppHandle,
     state: State<'_, AppState>,
     url: String,
     folder_id: Option<i64>,
@@ -125,7 +126,7 @@ pub async fn add_feed(
     // An X profile URL never reaches the feed-document fetch/parse below: the
     // built-in X parser produces the feed data instead (see `add_x_feed`).
     if forced_type == Some(SourceType::X) {
-        return add_x_feed(state, &effective_url, folder_id).await;
+        return add_x_feed(&app, state, &effective_url, folder_id).await;
     }
     // Xiaohongshu profile URLs run through their parser the same way.
     if forced_type == Some(SourceType::Xiaohongshu) {
@@ -181,9 +182,9 @@ pub async fn add_feed(
     });
 
     // Step 4: persist.
-    state
+    let (feed, post_effects) = state
         .db
-        .write(move |conn| {
+        .write(move |conn| -> AppResult<(Feed, Vec<db::PostCommitRuleEffect>)> {
             if db::find_feed_by_url(conn, &feed_url)?.is_some() {
                 return Err(AppError::code("alreadySubscribed"));
             }
@@ -201,8 +202,13 @@ pub async fn add_feed(
             }
             let dedup = db::setting_flag(conn, "dedup_enabled", false);
             let rules = db::active_rules(conn).unwrap_or_default();
+            let mut post_effects = Vec::new();
             for article in &parsed.articles {
-                db::upsert_article(conn, feed_id, article, dedup, &rules)?;
+                let (_, post_effect) =
+                    db::upsert_article_collecting(conn, feed_id, article, dedup, &rules)?;
+                if let Some(effect) = post_effect {
+                    post_effects.push(effect);
+                }
             }
             // Record that the feed was just fetched. `add_feed` fetches the document
             // here in step 1/2, so without this `last_fetched_at` would stay NULL —
@@ -220,24 +226,29 @@ pub async fn add_feed(
             // regardless of how filter rules pre-set article state.
             let unread = db::count_feed_unread(conn, feed_id)?;
 
-            Ok(Feed {
-                id: feed_id,
-                feed_url,
-                site_url: parsed.site_url,
-                title,
-                description: parsed.description,
-                favicon_url: favicon,
-                folder_id,
-                source_type: source_type.as_str().to_string(),
-                last_fetched_at,
-                fetch_error: None,
-                unread_count: unread,
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
-            })
+            Ok((
+                Feed {
+                    id: feed_id,
+                    feed_url,
+                    site_url: parsed.site_url,
+                    title,
+                    description: parsed.description,
+                    favicon_url: favicon,
+                    folder_id,
+                    source_type: source_type.as_str().to_string(),
+                    last_fetched_at,
+                    fetch_error: None,
+                    unread_count: unread,
+                    refresh_interval_min: None,
+                    auto_translate: false,
+                    open_mode: None,
+                },
+                post_effects,
+            ))
         })
-        .await
+        .await?;
+    crate::integrations::spawn_post_commit_rule_effects(&app, post_effects);
+    Ok(feed)
 }
 
 /// The X-parser add flow: `https://x.com/<handle>` → the built-in parser's
@@ -248,6 +259,7 @@ pub async fn add_feed(
 /// The gate order matters: enabled → not subscribed → credentials, so each
 /// failure names the one thing the user must fix.
 async fn add_x_feed(
+    app: &AppHandle,
     state: State<'_, AppState>,
     feed_url: &str,
     folder_id: Option<i64>,
@@ -287,9 +299,9 @@ async fn add_x_feed(
             .map_err(parsers::x::XError::into_app_error)?;
 
     let feed_url_owned = feed_url.to_string();
-    state
+    let (feed, post_effects) = state
         .db
-        .write(move |conn| {
+        .write(move |conn| -> AppResult<(Feed, Vec<db::PostCommitRuleEffect>)> {
             // The whole ingest is one transaction: the feed row, the article rows and
             // the parser state (with its enriched-article marks) land together or not
             // at all. An article-row failure mid-way with only the feed row committed
@@ -320,6 +332,7 @@ async fn add_x_feed(
             let dedup = db::setting_flag(&tx, "dedup_enabled", false);
             let rules = db::active_rules(&tx).unwrap_or_default();
             let mut landed = Vec::new();
+            let mut post_effects = Vec::new();
             for tweet in &page.tweets {
                 let article = parsers::x::tweet_to_article(tweet);
                 let Some(effects) = db::article_precheck(&tx, feed_id, &article, dedup, &rules)?
@@ -327,7 +340,14 @@ async fn add_x_feed(
                     continue;
                 };
                 let new_id = db::insert_article_with_effects(&tx, feed_id, &article, &effects)?;
-                landed.extend(new_id);
+                if let Some(article_id) = new_id {
+                    landed.push(article_id);
+                    if let Some(post) =
+                        db::PostCommitRuleEffect::from_effects(article_id, &article.title, &effects)
+                    {
+                        post_effects.push(post);
+                    }
+                }
             }
             parser_state.save(&tx);
             tx.commit()?;
@@ -346,24 +366,29 @@ async fn add_x_feed(
             let _ = db::touch_feed(conn, feed_id);
             let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
 
-            Ok(Feed {
-                id: feed_id,
-                feed_url: feed_url_owned.clone(),
-                site_url: Some(feed_url_owned),
-                title: feed_title,
-                description: page.profile.bio,
-                favicon_url: page.profile.avatar,
-                folder_id,
-                source_type: SourceType::X.as_str().to_string(),
-                last_fetched_at,
-                fetch_error: None,
-                unread_count: unread,
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
-            })
+            Ok((
+                Feed {
+                    id: feed_id,
+                    feed_url: feed_url_owned.clone(),
+                    site_url: Some(feed_url_owned),
+                    title: feed_title,
+                    description: page.profile.bio,
+                    favicon_url: page.profile.avatar,
+                    folder_id,
+                    source_type: SourceType::X.as_str().to_string(),
+                    last_fetched_at,
+                    fetch_error: None,
+                    unread_count: unread,
+                    refresh_interval_min: None,
+                    auto_translate: false,
+                    open_mode: None,
+                },
+                post_effects,
+            ))
         })
-        .await
+        .await?;
+    crate::integrations::spawn_post_commit_rule_effects(app, post_effects);
+    Ok(feed)
 }
 
 /// Result of the settings "test connection" probe for one parser.
@@ -1249,7 +1274,12 @@ pub async fn rename_feed(state: State<'_, AppState>, id: i64, title: String) -> 
 /// An unchanged URL short-circuits to the stored feed — saving the dialog
 /// without touching the address must not cost a network round-trip.
 #[tauri::command]
-pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> AppResult<Feed> {
+pub async fn edit_feed_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: i64,
+    url: String,
+) -> AppResult<Feed> {
     let url = url.trim().to_string();
     if url.is_empty() {
         return Err(AppError::code("noFeedFound"));
@@ -1307,9 +1337,9 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
     // Adopt the new document's articles at once, so the sidebar's unread
     // counts are correct before the next scheduled refresh.
     let current_feed_url = current.feed_url;
-    state
+    let post_effects = state
         .db
-        .write(move |conn| {
+        .write(move |conn| -> AppResult<Vec<db::PostCommitRuleEffect>> {
             if db::find_feed_by_url(conn, &feed_url)?.is_some_and(|other| other != id) {
                 return Err(AppError::code("alreadySubscribed"));
             }
@@ -1335,11 +1365,21 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
             let dedup = db::setting_flag(&tx, "dedup_enabled", false);
             let rules = db::active_rules(&tx).unwrap_or_default();
             let mut landed = Vec::new();
+            let mut post_effects = Vec::new();
             for article in &parsed.articles {
                 if let Some(effects) = db::article_precheck(&tx, id, article, dedup, &rules)? {
-                    landed.extend(db::insert_article_with_effects(
-                        &tx, id, article, &effects,
-                    )?);
+                    if let Some(article_id) =
+                        db::insert_article_with_effects(&tx, id, article, &effects)?
+                    {
+                        landed.push(article_id);
+                        if let Some(post) = db::PostCommitRuleEffect::from_effects(
+                            article_id,
+                            &article.title,
+                            &effects,
+                        ) {
+                            post_effects.push(post);
+                        }
+                    }
                 }
             }
             // The document was fetched here, so record it — otherwise the feed
@@ -1371,9 +1411,10 @@ pub async fn edit_feed_url(state: State<'_, AppState>, id: i64, url: String) -> 
             for article_id in &landed {
                 let _ = topics::match_single_article_all_topics(conn, *article_id);
             }
-            Ok(())
+            Ok(post_effects)
         })
         .await?;
+    crate::integrations::spawn_post_commit_rule_effects(&app, post_effects);
 
     state
         .db
@@ -6456,6 +6497,7 @@ pub async fn list_rules(state: State<'_, AppState>) -> AppResult<Vec<Rule>> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_rule(
     state: State<'_, AppState>,
     name: String,
@@ -6463,12 +6505,34 @@ pub async fn create_rule(
     conditions: Vec<Vec<RuleCondition>>,
     action: String,
     rewrites: Vec<RuleRewrite>,
+    expires_at: Option<String>,
+    action_config: Option<RuleActionConfig>,
 ) -> AppResult<i64> {
-    validate_rule_parts(&conditions, &action, &rewrites).map_err(AppError::code)?;
+    let expires_at = expires_at
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let action_config = normalize_rule_action_config(&action, action_config);
+    validate_rule_parts(
+        &conditions,
+        &action,
+        &rewrites,
+        action_config.as_ref(),
+        expires_at.as_deref(),
+    )
+    .map_err(AppError::code)?;
     state
         .db
         .write(move |conn| {
-            db::create_rule(conn, name.trim(), feed_id, &conditions, &action, &rewrites)
+            db::create_rule_with_options(
+                conn,
+                name.trim(),
+                feed_id,
+                &conditions,
+                &action,
+                &rewrites,
+                expires_at.as_deref(),
+                action_config.as_ref(),
+            )
         })
         .await
 }
@@ -6484,12 +6548,25 @@ pub async fn update_rule(
     conditions: Vec<Vec<RuleCondition>>,
     action: String,
     rewrites: Vec<RuleRewrite>,
+    expires_at: Option<String>,
+    action_config: Option<RuleActionConfig>,
 ) -> AppResult<()> {
-    validate_rule_parts(&conditions, &action, &rewrites).map_err(AppError::code)?;
+    let expires_at = expires_at
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let action_config = normalize_rule_action_config(&action, action_config);
+    validate_rule_parts(
+        &conditions,
+        &action,
+        &rewrites,
+        action_config.as_ref(),
+        expires_at.as_deref(),
+    )
+    .map_err(AppError::code)?;
     state
         .db
         .write(move |conn| {
-            db::update_rule(
+            db::update_rule_with_options(
                 conn,
                 id,
                 name.trim(),
@@ -6498,6 +6575,8 @@ pub async fn update_rule(
                 &conditions,
                 &action,
                 &rewrites,
+                expires_at.as_deref(),
+                action_config.as_ref(),
             )
         })
         .await
@@ -6522,12 +6601,22 @@ pub async fn apply_rule_to_existing(
     conditions: Vec<Vec<RuleCondition>>,
     action: String,
     rewrites: Vec<RuleRewrite>,
+    action_config: Option<RuleActionConfig>,
 ) -> AppResult<usize> {
-    validate_rule_parts(&conditions, &action, &rewrites).map_err(AppError::code)?;
+    let action_config = normalize_rule_action_config(&action, action_config);
+    validate_rule_parts(&conditions, &action, &rewrites, action_config.as_ref(), None)
+        .map_err(AppError::code)?;
     state
         .db
         .write(move |conn| {
-            db::apply_rule_to_existing(conn, feed_id, &conditions, &action, &rewrites)
+            db::apply_rule_to_existing_with_config(
+                conn,
+                feed_id,
+                &conditions,
+                &action,
+                &rewrites,
+                action_config.as_ref(),
+            )
         })
         .await
 }

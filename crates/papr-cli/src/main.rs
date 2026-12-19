@@ -2072,7 +2072,7 @@ fn cmd_rule(path: &Path, cmd: RuleCmd) -> Result<String, AxiError> {
                 })
                 .collect();
             let pairs = parse_rewrites(&rewrites).map_err(AxiError::runtime)?;
-            papr_core::models::validate_rule_parts(&conditions, &action, &pairs)
+            papr_core::models::validate_rule_parts(&conditions, &action, &pairs, None, None)
                 .map_err(AxiError::runtime)?;
             let id = db::create_rule(&conn, &name, feed, &conditions, &action, &pairs)
                 .map_err(db_err)?;
@@ -2102,7 +2102,7 @@ fn set_rule_enabled(conn: &Connection, id: i64, on: bool) -> Result<String, AxiE
             if on { "enabled" } else { "disabled" }
         ));
     }
-    db::update_rule(
+    db::update_rule_with_options(
         conn,
         id,
         &r.name,
@@ -2111,6 +2111,8 @@ fn set_rule_enabled(conn: &Connection, id: i64, on: bool) -> Result<String, AxiE
         &r.conditions,
         &r.action,
         &r.rewrites,
+        r.expires_at.as_deref(),
+        r.action_config.as_ref(),
     )
     .map_err(db_err)?;
     ok_line(format!(

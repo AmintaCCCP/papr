@@ -38,6 +38,8 @@ interface Props {
    *  (extract toggle, extraction finishing) so highlights are re-applied to
    *  the fresh DOM. Compared by value, so a no-op render does not re-apply. */
   bodyVersion: string;
+  /** Optional handler to open the timed mute popover for the selected phrase. */
+  onMutePhrase?: (phrase: string, pos: { x: number; y: number }) => void;
 }
 
 /** The floating colour toolbar's anchor point (viewport coordinates). */
@@ -57,6 +59,7 @@ export default function HighlightLayer({
   articleTitle = "",
   bodyRef,
   bodyVersion,
+  onMutePhrase,
 }: Props) {
   const { t } = useTranslation();
   const [highlights, setHighlights] = useState<Highlight[]>([]);
@@ -255,6 +258,16 @@ export default function HighlightLayer({
     pendingRef.current = null;
   };
 
+  const muteSelection = () => {
+    const pending = pendingRef.current;
+    if (!pending?.quote.trim() || !onMutePhrase) return;
+    const pos = toolbar ?? { x: window.innerWidth / 2, y: 120 };
+    onMutePhrase(pending.quote.trim(), pos);
+    window.getSelection()?.removeAllRanges();
+    setToolbar(null);
+    pendingRef.current = null;
+  };
+
   return (
     <>
       {toolbar && (
@@ -262,6 +275,7 @@ export default function HighlightLayer({
           pos={toolbar}
           onPick={createHighlight}
           onAskAi={askAiSelection}
+          onMute={onMutePhrase ? muteSelection : undefined}
           onDismiss={() => setToolbar(null)}
         />
       )}
@@ -289,11 +303,13 @@ function SelectionToolbar({
   pos,
   onPick,
   onAskAi,
+  onMute,
   onDismiss,
 }: {
   pos: ToolbarPos;
   onPick: (color: string) => void;
   onAskAi: () => void;
+  onMute?: () => void;
   onDismiss: () => void;
 }) {
   const { t } = useTranslation();
@@ -351,6 +367,18 @@ function SelectionToolbar({
         <Icon name="sparkle" size={12} />
         <span>{t("reader.ctxAskAi")}</span>
       </button>
+      {onMute && (
+        <button
+          type="button"
+          className="hl-ask-btn"
+          title={t("reader.ctxMutePhrase")}
+          aria-label={t("reader.ctxMutePhrase")}
+          onClick={onMute}
+        >
+          <Icon name="mute" size={12} />
+          <span>{t("reader.ctxMutePhrase")}</span>
+        </button>
+      )}
     </div>
   );
 }
