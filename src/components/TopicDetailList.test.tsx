@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   ArticleSummary,
@@ -232,5 +238,66 @@ describe("TopicDetailList", () => {
         0,
       ),
     );
+  });
+
+  it("shows Reset filters button when active filters hide all topic rows", async () => {
+    const { findByText, findByRole, getByRole } = renderList();
+    await findByText("Briefed tag hit");
+
+    // Weak + In briefing matches 0 rows even though stats.total === 4.
+    fireEvent.click(getByRole("button", { name: "Weak" }));
+    fireEvent.click(getByRole("button", { name: "In briefing" }));
+
+    const resetBtn = await findByRole("button", { name: "Reset filters" });
+    fireEvent.click(resetBtn);
+
+    await findByText("Briefed tag hit");
+    expect(h.list).toHaveBeenLastCalledWith(7, "all", "all", "score", 60, 0);
+  });
+
+  it("renders PaginationFooter loading and retry controls on next-page fetches", async () => {
+    let calls = 0;
+    let rejectNext!: (err: Error) => void;
+    h.list.mockImplementation(
+      async (
+        _id: number,
+        _ev: string,
+        _br: string,
+        _sort: string,
+        _limit: number,
+        offset: number,
+      ) => {
+        calls += 1;
+        if (offset === 0) {
+          return {
+            items: all,
+            stats: pageFor("all", "all").stats,
+            totalFiltered: 10,
+          };
+        }
+        if (calls === 2) {
+          return new Promise<TopicArticlePage>((_res, rej) => {
+            rejectNext = rej;
+          });
+        }
+        return {
+          items: [],
+          stats: pageFor("all", "all").stats,
+          totalFiltered: 4,
+        };
+      },
+    );
+
+    const { container, findByRole } = renderList();
+    await waitFor(() => expect(calls).toBeGreaterThanOrEqual(2));
+    expect(container.querySelector(".pagination-footer-loading")).toBeTruthy();
+
+    await act(async () => {
+      rejectNext(new Error("next page failed"));
+    });
+
+    const retryBtn = await findByRole("button", { name: "Retry" });
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(calls).toBeGreaterThanOrEqual(3));
   });
 });
