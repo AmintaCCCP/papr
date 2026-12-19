@@ -1480,6 +1480,21 @@
 
   function renderReaderError(id, msg) {
     state.readerError = msg;
+    state.currentArticle = null;
+    state.translating = false;
+    state.summarizing = false;
+    closeAllSheets();
+    updateReaderNav();
+    for (const [btnId, cls] of [
+      ["btn-translate", "is-active"],
+      ["btn-summarize", "is-active"],
+      ["btn-star", "is-starred"],
+    ]) {
+      const actionBtn = $(btnId);
+      if (!actionBtn) continue;
+      actionBtn.classList.remove(cls);
+      actionBtn.setAttribute("aria-pressed", "false");
+    }
     const cached = state.articles.find((x) => x.id === id);
     if (cached && cached.feedTitle) {
       $("reader-feed-name").textContent = cached.feedTitle;
@@ -1735,7 +1750,7 @@
         state.counts.readLater = prevCount;
         renderDrawer();
       }
-      showToast(e.message);
+      if (!e.authCancelled) showToast(formatApiError(e));
     }
   }
 
@@ -1977,7 +1992,9 @@
     if (state.dedupRunId !== runId) return;
     let s;
     try {
-      s = await apiFetch(`/api/dedup/status?runId=${encodeURIComponent(runId)}`);
+      s = await apiFetch(`/api/dedup/status?runId=${encodeURIComponent(runId)}`, {
+        silentAuth: true,
+      });
     } catch (e) {
       // A 404 "unknown runId" is terminal: the job is gone (app restarted, or a
       // newer run replaced it). Any other failure is transient — the server
@@ -1987,6 +2004,8 @@
       if (/unknown runId/i.test(e.message)) {
         stopDedupPolling();
         setDedupBar(null);
+      } else if (e.authCancelled || state.authNeeded || e.status === 401) {
+        return;
       } else {
         dedupPollTimer = setTimeout(() => pollDedup(runId), 2000);
       }

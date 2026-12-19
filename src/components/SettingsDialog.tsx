@@ -1695,7 +1695,9 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
       const next = await api.webServerRefreshPairCode();
       qc.setQueryData(["web-server-status"], next);
       setPairCodeRemaining(next.pairCodeExpiresInSecs ?? null);
-      onToast(t("settings.sync.mobileWebQrRefreshed"));
+      if (next.running) {
+        onToast(t("settings.sync.mobileWebQrRefreshed"));
+      }
     } catch (e) {
       reportError(e);
     } finally {
