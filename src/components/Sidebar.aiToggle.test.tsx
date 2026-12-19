@@ -112,4 +112,32 @@ describe("Sidebar pinned AI Assistant toggle", () => {
       expect(toggleBtn.classList.contains("active")).toBe(false);
     });
   });
+
+  it("applies .icon-btn-sm to all sidebar section header action buttons", () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <Sidebar
+          onAddFeed={() => {}}
+          onExplore={() => {}}
+          onOpenSettings={() => {}}
+          onSearchClick={() => {}}
+          onEditFeed={() => {}}
+          onRefresh={() => {}}
+          refreshing={false}
+          onToast={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+
+    const sectionButtons = container.querySelectorAll(
+      ".sb-section-title button",
+    );
+    expect(sectionButtons.length).toBeGreaterThanOrEqual(4);
+    for (const btn of sectionButtons) {
+      expect(btn.classList.contains("icon-btn-sm")).toBe(true);
+    }
+  });
 });

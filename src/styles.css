@@ -61,6 +61,7 @@
   --settings-row-py: 12px;
   --card-py: 10px;
   --card-gap: 10px;
+  --target-min: 24px;
 
   /* type — bundled variable woff2 first (see main.tsx), then platform
      fallbacks so a missing/blocked font doesn't drop to a system serif. */
@@ -620,14 +621,17 @@ button { font-family: inherit; }
   gap: 2px;
 }
 .sb-section-title button {
+  min-width: var(--target-min);
+  min-height: var(--target-min);
   background: none;
   border: 0;
   color: var(--muted);
   cursor: pointer;
-  padding: 2px;
+  padding: 0;
   border-radius: 4px;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
 }
 .sb-section-title button:hover { background: var(--hover); color: var(--ink-2); }
 .sb-section-title button.active { color: var(--accent); }
@@ -2234,15 +2238,33 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .ai-history-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: 4px;
+  padding: 2px 4px 2px 0;
   border-radius: 6px;
   font-size: 12px;
-  cursor: pointer;
   color: var(--ink);
 }
 .ai-history-row:hover { background: var(--hover); }
 .ai-history-row.active { background: var(--accent-soft); color: var(--accent-ink); }
+.ai-history-select {
+  flex: 1;
+  min-width: 0;
+  min-height: var(--target-min);
+  display: flex;
+  align-items: center;
+  padding: 4px 4px 4px 8px;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ai-history-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .ai-history-title {
   flex: 1;
   min-width: 0;
@@ -2251,18 +2273,11 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   white-space: nowrap;
 }
 .ai-history-del {
-  background: none;
-  border: none;
-  color: var(--muted);
-  cursor: pointer;
-  padding: 2px;
-  border-radius: 4px;
   opacity: 0;
 }
 .ai-history-row:hover .ai-history-del,
-.ai-history-row:focus-visible .ai-history-del,
-.ai-history-del:focus-visible { opacity: 1; }
-.ai-history-del:hover { color: var(--danger); }
+.ai-history-row:focus-within .ai-history-del { opacity: 1; }
+.ai-history-row .ai-history-del:hover { color: var(--danger); }
 
 .ai-starters {
   display: flex;
@@ -2484,7 +2499,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: center;
   gap: 8px;
 }
-.briefing-title-group h2 {
+.briefing-title-group .briefing-title-text {
   margin: 0;
   font-size: 14px;
   font-weight: 600;
@@ -2554,10 +2569,11 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   color: var(--muted);
 }
 .briefing-history-item {
-  position: relative;
-  padding: var(--card-py) 26px var(--card-py) 10px;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 0 4px 0 0;
   border-radius: 7px;
-  cursor: pointer;
   margin-bottom: 2px;
 }
 .briefing-history-item:hover { background: var(--hover); }
@@ -2565,7 +2581,26 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   background: var(--accent-soft);
   color: var(--accent-ink);
 }
+.briefing-history-select {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: var(--card-py) 4px var(--card-py) 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.briefing-history-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 .briefing-history-title {
+  display: block;
   font-size: 12.5px;
   font-weight: 500;
   overflow: hidden;
@@ -2580,20 +2615,12 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   margin-top: 2px;
 }
 .briefing-history-del {
-  position: absolute;
-  right: 6px;
-  top: 8px;
-  border: none;
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
+  margin-top: calc(var(--card-py) - 4px);
   opacity: 0;
-  padding: 2px;
 }
 .briefing-history-item:hover .briefing-history-del,
-.briefing-history-item:focus-visible .briefing-history-del,
-.briefing-history-del:focus-visible { opacity: 1; }
-.briefing-history-del:hover { color: var(--danger); }
+.briefing-history-item:focus-within .briefing-history-del { opacity: 1; }
+.briefing-history-item .briefing-history-del:hover { color: var(--danger); }
 .briefing-content-scroll {
   overflow-y: auto;
   padding: 28px 36px 48px;
@@ -2608,7 +2635,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   gap: 10px;
   color: var(--muted);
 }
-.briefing-empty h3 {
+.briefing-empty h1 {
   margin: 0;
   font-size: 16px;
   color: var(--ink);
@@ -2903,10 +2930,16 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
    the label with the plain accent on the glyph — "one accent, used rarely"
    still holds: these rows are the only colour on the empty sheet. */
 .empty-title {
+  margin: 0;
   font-size: 15px;
   font-weight: 600;
   color: var(--ink);
   letter-spacing: -0.01em;
+}
+.empty-message {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
 }
 .empty-actions {
   display: flex;
@@ -3737,6 +3770,27 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .icon-btn:hover { background: var(--hover); color: var(--ink-2); }
 .icon-btn:disabled { opacity: 0.4; cursor: default; }
+
+/* Compact icon button utility: keeps 12px icons visually light while enforcing
+   the WCAG 2.2 SC 2.5.8 24x24px minimum target size via --target-min. */
+.icon-btn-sm {
+  min-width: var(--target-min);
+  min-height: var(--target-min);
+  background: none;
+  border: 0;
+  border-radius: 4px;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  flex-shrink: 0;
+  transition: background .12s, color .12s;
+}
+.icon-btn-sm:hover { background: var(--hover); color: var(--ink-2); }
+.icon-btn-sm:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.icon-btn-sm:disabled { opacity: 0.4; cursor: default; }
 
 /* Feed list (in subscriptions section) */
 .s-feed-row {
@@ -4966,6 +5020,61 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .s-text-input:focus { border-color: var(--accent); }
 
+/* ====== Accessibility: screen-reader-only + skip link ====== */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 12px;
+  z-index: 400;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  box-shadow: var(--shadow-pop);
+  transform: translateY(-200%);
+  opacity: 0;
+  pointer-events: none;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.skip-link:focus-visible {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+  clip-path: none;
+  overflow: visible;
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+:root[data-platform="mac"] .skip-link:focus-visible {
+  top: 40px;
+}
+
+#main-content:focus:not(:focus-visible) {
+  outline: none;
+}
+#main-content:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 /* ====== App shell + audio mini-player ====== */
 .app-shell {
   display: flex;
@@ -5067,6 +5176,44 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 /* A live stream / not-yet-loaded track has no finite length to seek within. */
 .player-scrub:disabled { opacity: 0.4; cursor: default; }
+.player-voice {
+  appearance: none;
+  max-width: 150px;
+  height: 28px;
+  padding: 0 24px 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  text-overflow: ellipsis;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 12px) 50%, calc(100% - 8px) 50%;
+  background-size: 4px 4px;
+  background-repeat: no-repeat;
+}
+.player-voice:hover { border-color: var(--hair-strong); }
+.player-voice:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Non-destructive active sentence highlight for Web Speech read-aloud. */
+::highlight(papr-tts-sentence) {
+  background-color: var(--accent-soft);
+}
+.tts-hl-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+.tts-hl-rect {
+  position: absolute;
+  background: var(--accent-soft);
+  border-radius: 3px;
+}
 
 /* ====== Tags ====== */
 .tag-dot {
@@ -7385,8 +7532,13 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   border-bottom: 1px solid var(--hair-strong);
 }
 .topic-timeline-item {
-  position: relative;
   border-bottom: 1px solid var(--hair);
+}
+.topic-timeline-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  padding-right: 4px;
 }
 /* Milestone card: accent edge + a tint lighter than the `.active` fill, so a
    milestone that is open in the reader still reads as the selected row. */
@@ -7400,12 +7552,13 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 /* The whole row is the hit target, so the empty gutter to the right of a
    short title is clickable too. */
 .topic-timeline-row {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
   gap: 2px 10px;
-  width: 100%;
-  padding: var(--card-py) 34px var(--card-py) 8px;
+  padding: var(--card-py) 6px var(--card-py) 8px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -7469,26 +7622,18 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 13px;
   color: var(--muted);
 }
-/* Revealed on hover/focus only, absolutely positioned so it never adds a row. */
+/* Revealed on hover/focus only, seated in a sibling flex slot beside the row. */
 .topic-pin-btn {
-  position: absolute;
-  top: 6px;
-  right: 4px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
+  margin-top: calc(var(--card-py) - 2px);
   border: 1px solid var(--hair-strong);
   border-radius: 6px;
   background: var(--panel-2);
   color: var(--muted);
-  cursor: pointer;
   opacity: 0;
   transition: opacity .12s, color .12s, border-color .12s;
 }
 .topic-pin-btn:hover {
+  background: var(--panel-2);
   color: var(--accent);
   border-color: var(--accent);
 }
