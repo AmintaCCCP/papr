@@ -22,6 +22,7 @@ import type {
   FoloImportReport,
   FoloListPreview,
   Highlight,
+  HighlightWithArticle,
   HybridSearchHit,
   InterestSignal,
   NewsletterInput,
@@ -37,6 +38,7 @@ import type {
   RsshubRouteRow,
   Rule,
   RuleAction,
+  RuleActionConfig,
   RuleCondition,
   RulePreview,
   RuleRewrite,
@@ -702,6 +704,8 @@ export const createRule = (
   conditions: RuleCondition[][],
   action: RuleAction,
   rewrites: RuleRewrite[],
+  expiresAt: string | null = null,
+  actionConfig: RuleActionConfig | null = null,
 ) =>
   invoke<number>("create_rule", {
     name,
@@ -709,6 +713,8 @@ export const createRule = (
     conditions,
     action,
     rewrites,
+    expiresAt,
+    actionConfig,
   });
 export const updateRule = (
   id: number,
@@ -718,6 +724,8 @@ export const updateRule = (
   conditions: RuleCondition[][],
   action: RuleAction,
   rewrites: RuleRewrite[],
+  expiresAt: string | null = null,
+  actionConfig: RuleActionConfig | null = null,
 ) =>
   invoke<void>("update_rule", {
     id,
@@ -727,6 +735,8 @@ export const updateRule = (
     conditions,
     action,
     rewrites,
+    expiresAt,
+    actionConfig,
   });
 export const deleteRule = (id: number) => invoke<void>("delete_rule", { id });
 export const previewRule = (
@@ -741,12 +751,14 @@ export const applyRuleToExisting = (
   conditions: RuleCondition[][],
   action: RuleAction,
   rewrites: RuleRewrite[],
+  actionConfig: RuleActionConfig | null = null,
 ) =>
   invoke<number>("apply_rule_to_existing", {
     feedId,
     conditions,
     action,
     rewrites,
+    actionConfig,
   });
 /** The open-time rule actions (`translate` / `summarize` / `fulltext` /
  *  `open_original`) matching this article — the reader asks once per open and
@@ -769,13 +781,23 @@ export const createHighlight = (h: NewHighlight) =>
 export const listHighlights = (articleId: number) =>
   invoke<Highlight[]>("list_highlights", { articleId });
 export const listAllHighlights = () =>
-  invoke<Highlight[]>("list_all_highlights");
+  invoke<HighlightWithArticle[]>("list_all_highlights");
 export const updateHighlightNote = (id: number, note: string) =>
   invoke<void>("update_highlight_note", { id, note });
 export const setHighlightColor = (id: number, color: string) =>
   invoke<void>("set_highlight_color", { id, color });
 export const deleteHighlight = (id: number) =>
   invoke<void>("delete_highlight", { id });
+export const exportHighlightsObsidian = (
+  vaultPath: string,
+  filename: string,
+  content: string,
+) =>
+  invoke<string>("export_highlights_obsidian", {
+    vaultPath,
+    filename,
+    content,
+  });
 
 // ── newsletter sources (IMAP-polled email newsletters) ──
 export const addNewsletterSource = (input: NewsletterInput) =>

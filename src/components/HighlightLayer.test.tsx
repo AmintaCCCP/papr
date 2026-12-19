@@ -197,4 +197,48 @@ describe("HighlightLayer", () => {
       dialog!.querySelector<HTMLTextAreaElement>(".hl-note-input")!.value,
     ).toBe("Solo note");
   });
+
+  it("renders per-article export trigger when highlights exist and copies Markdown", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    const html = "<p>Hello world today.</p>";
+    const single: Highlight = {
+      id: 7,
+      articleId: 1,
+      quote: "world",
+      prefix: "Hello ",
+      suffix: " today.",
+      textOffset: 6,
+      color: "yellow",
+      note: "Exportable note",
+      createdAt: "2026-12-11T00:00:00Z",
+    };
+
+    const { container } = renderLayer([single], html);
+    const trigger = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".hl-export-wrap > button",
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+
+    fireEvent.click(trigger);
+    const copyBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".hl-export-menu .ctx-item",
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+
+    fireEvent.click(copyBtn);
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
+    const md = (writeText.mock.calls[0] as unknown[])[0] as string;
+    expect(md).toContain("> world");
+    expect(md).toContain("Exportable note");
+  });
 });

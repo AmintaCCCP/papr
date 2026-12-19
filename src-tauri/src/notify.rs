@@ -37,12 +37,28 @@ fn new_articles_body(lang: &str, count: usize) -> String {
     }
 }
 
-/// Show a "new articles" notification, honouring the notification preferences
-/// (enabled, sound, night do-not-disturb window).
-pub async fn notify_new_articles(app: &AppHandle, count: usize) {
-    if count == 0 {
-        return;
+/// Localised "rule matched" notification body for the active UI language.
+fn rule_match_body(lang: &str, titles: &[String]) -> String {
+    let first = titles
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("New matching article");
+    let extra = titles.len().saturating_sub(1);
+    if extra == 0 {
+        return first.to_string();
     }
+    match lang {
+        "zh" => format!("{first}（另有 {extra} 篇匹配）"),
+        "ja" => format!("{first}（他 {extra} 件）"),
+        _ => format!("{first} (+{extra} more)"),
+    }
+}
+
+/// Check whether an OS notification should fire right now: skips when the main
+/// window is focused, when `notify_enabled` is off, or during night DND hours.
+/// Returns `(sound, lang)` when eligible.
+async fn notification_prefs(app: &AppHandle) -> Option<(bool, String)> {
     // Skip the notification when the window is already focused — the new
     // articles just appear in the list; an OS notification would only
     // interrupt content the user is actively looking at.
@@ -51,30 +67,37 @@ pub async fn notify_new_articles(app: &AppHandle, count: usize) {
         .and_then(|w| w.is_focused().ok())
         .unwrap_or(false);
     if focused {
-        return;
+        return None;
     }
-    let Some((sound, lang)) = ({
-        let state = app.state::<AppState>();
-        state
-            .db
-            .read(|conn| {
-                if !flag(conn, "notify_enabled", true) {
+    let state = app.state::<AppState>();
+    state
+        .db
+        .read(|conn| {
+            if !flag(conn, "notify_enabled", true) {
+                return None;
+            }
+            if flag(conn, "notify_dnd_night", false) {
+                let hour = Local::now().hour();
+                if !(8..22).contains(&hour) {
                     return None;
                 }
-                if flag(conn, "notify_dnd_night", false) {
-                    let hour = Local::now().hour();
-                    if !(8..22).contains(&hour) {
-                        return None;
-                    }
-                }
-                let lang = db::get_setting(conn, "language")
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                Some((flag(conn, "notify_sound", false), lang))
-            })
-            .await
-    }) else {
+            }
+            let lang = db::get_setting(conn, "language")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            Some((flag(conn, "notify_sound", false), lang))
+        })
+        .await
+}
+
+/// Show a "new articles" notification, honouring the notification preferences
+/// (enabled, sound, night do-not-disturb window).
+pub async fn notify_new_articles(app: &AppHandle, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let Some((sound, lang)) = notification_prefs(app).await else {
         return;
     };
 
@@ -83,6 +106,28 @@ pub async fn notify_new_articles(app: &AppHandle, count: usize) {
         .builder()
         .title("Papr")
         .body(new_articles_body(&lang, count));
+    if sound {
+        builder = builder.sound("default");
+    }
+    let _ = builder.show();
+}
+
+/// Show a desktop notification for articles matched by a `notify` rule,
+/// obeying the same focus, `notify_enabled`, `notify_dnd_night`, and
+/// `notify_sound` preferences as [`notify_new_articles`].
+pub async fn notify_rule_matches(app: &AppHandle, titles: &[String]) {
+    if titles.is_empty() {
+        return;
+    }
+    let Some((sound, lang)) = notification_prefs(app).await else {
+        return;
+    };
+
+    let mut builder = app
+        .notification()
+        .builder()
+        .title("Papr")
+        .body(rule_match_body(&lang, titles));
     if sound {
         builder = builder.sound("default");
     }

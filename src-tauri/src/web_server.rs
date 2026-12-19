@@ -2186,7 +2186,7 @@ async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
         .read(|conn| -> AppResult<Value> {
             let folders = db::list_folders(conn)?;
             let feeds = db::list_feeds(conn)?;
-            let (unread, starred, read_later, ai_dedup) = db::smart_counts(conn)?;
+            let (unread, starred, read_later, ai_dedup, highlights) = db::smart_counts(conn)?;
             let language = db::get_setting(conn, "language")
                 .ok()
                 .flatten()
@@ -2209,6 +2209,7 @@ async fn api_bootstrap(app: &AppHandle) -> AppResult<Value> {
                     "starred": starred,
                     "readLater": read_later,
                     "aiDedup": ai_dedup,
+                    "highlights": highlights,
                 },
                 "language": language,
                 "translateEngine": translate_engine,

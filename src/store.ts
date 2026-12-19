@@ -333,6 +333,20 @@ interface UiState {
   aiChatOpen: boolean;
   /** The AI Briefing view is active in the main area instead of list+reader. */
   briefingOpen: boolean;
+  /** The Highlights library view is active in the middle pane alongside Reader. */
+  highlightsOpen: boolean;
+  /** One-shot scroll target when the user clicks a highlight in HighlightsView. */
+  pendingHighlightScroll: {
+    articleId: number;
+    highlightId: number;
+    nonce: number;
+  } | null;
+  /** Monotonic revision counter bumped on any highlight mutation so Reader and
+   *  HighlightsView stay synchronized without requiring QueryClient in unit tests. */
+  highlightsRevision: number;
+  /** Highlight IDs currently hidden inside an Undo window so Reader drops them
+   *  immediately while still allowing Undo to restore them. */
+  pendingDeletedHighlightIds: number[];
   /** Active persisted AI chat session ID (null = fresh unsaved session). */
   aiActiveSessionId: string | null;
   /** Manually pinned / attached context chips in the global AI composer. */
@@ -452,6 +466,11 @@ interface UiState {
   setAiOpen: (v: boolean) => void;
   setAiChatOpen: (v: boolean) => void;
   setBriefingOpen: (v: boolean) => void;
+  setHighlightsOpen: (v: boolean) => void;
+  openHighlight: (articleId: number, highlightId: number) => void;
+  consumePendingHighlightScroll: () => void;
+  bumpHighlights: () => void;
+  setHighlightPendingDelete: (id: number, pending: boolean) => void;
   setAiActiveSessionId: (id: string | null) => void;
   addAiContext: (ctx: AiContextRef) => void;
   removeAiContext: (index: number) => void;
@@ -702,6 +721,10 @@ export const useUi = create<UiState>((set, get) => ({
   aiOpen: false,
   aiChatOpen: false,
   briefingOpen: false,
+  highlightsOpen: false,
+  pendingHighlightScroll: null,
+  highlightsRevision: 0,
+  pendingDeletedHighlightIds: [],
   aiActiveSessionId: null,
   aiPinnedContexts: [],
   aiPendingPrompt: null,
@@ -737,6 +760,7 @@ export const useUi = create<UiState>((set, get) => ({
       listAnchor: 0,
       triageFilter: protectedView ? "all" : get().triageFilter,
       briefingOpen: false,
+      highlightsOpen: false,
       readerBackStack: [],
       pendingRestoreScrollTop: null,
     });
@@ -963,7 +987,38 @@ export const useUi = create<UiState>((set, get) => ({
   setBriefingOpen: (briefingOpen) =>
     set((s) => ({
       briefingOpen,
+      highlightsOpen: briefingOpen ? false : s.highlightsOpen,
       focusMode: briefingOpen ? false : s.focusMode,
+    })),
+  setHighlightsOpen: (highlightsOpen) =>
+    set((s) => ({
+      highlightsOpen,
+      briefingOpen: highlightsOpen ? false : s.briefingOpen,
+      focusMode: highlightsOpen ? false : s.focusMode,
+    })),
+  openHighlight: (articleId, highlightId) =>
+    set((s) => ({
+      selectedArticleId: articleId,
+      briefingOpen: false,
+      readerView: "reader",
+      readerBackStack: [],
+      pendingRestoreScrollTop: null,
+      pendingHighlightScroll: {
+        articleId,
+        highlightId,
+        nonce: (s.pendingHighlightScroll?.nonce ?? 0) + 1,
+      },
+    })),
+  consumePendingHighlightScroll: () => set({ pendingHighlightScroll: null }),
+  bumpHighlights: () =>
+    set((s) => ({ highlightsRevision: s.highlightsRevision + 1 })),
+  setHighlightPendingDelete: (id, pending) =>
+    set((s) => ({
+      pendingDeletedHighlightIds: pending
+        ? s.pendingDeletedHighlightIds.includes(id)
+          ? s.pendingDeletedHighlightIds
+          : [...s.pendingDeletedHighlightIds, id]
+        : s.pendingDeletedHighlightIds.filter((x) => x !== id),
     })),
   setAiActiveSessionId: (aiActiveSessionId) => set({ aiActiveSessionId }),
   addAiContext: (ctx) =>

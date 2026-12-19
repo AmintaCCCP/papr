@@ -10,7 +10,7 @@
 //! user credentials a webhook config embeds.
 
 use crate::error::{AppError, AppResult};
-use crate::models::ArticleDetail;
+use crate::models::{ArticleDetail, Highlight};
 use crate::state::AppState;
 use base64::Engine as _;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -84,10 +84,10 @@ pub(crate) async fn run_integration_with_state(
     article_id: i64,
     open_scheme_locally: bool,
 ) -> AppResult<RunOutcome> {
-    // Load the article (plus its feed's URL for the Obsidian frontmatter)
-    // behind a short-lived read; the network work below needs none.
+    // Load the article (plus its feed's URL and highlights for the Obsidian
+    // note) behind a short-lived read; the network work below needs none.
     let is_obsidian = kind == "obsidian";
-    let (mut article, feed_url) = state
+    let (mut article, feed_url, highlights) = state
         .db
         .read(move |conn| -> AppResult<_> {
             let article = crate::db::get_article(conn, article_id)?;
@@ -100,7 +100,11 @@ pub(crate) async fn run_integration_with_state(
                 }),
                 false => None,
             };
-            Ok((article, feed_url))
+            let highlights = match is_obsidian {
+                true => crate::db::list_highlights(conn, article_id).unwrap_or_default(),
+                false => Vec::new(),
+            };
+            Ok((article, feed_url, highlights))
         })
         .await?;
     // "AI summary as description" (Folo's `generateSummary` on-demand flow):
@@ -117,11 +121,162 @@ pub(crate) async fn run_integration_with_state(
     {
         ensure_ai_summary(app, state, &mut article).await?;
     }
-    let ctx = ArticleContext::build(article, feed_url).await?;
+    let ctx = ArticleContext::build(article, feed_url, highlights).await?;
 
     let client = state.http();
     let url = dispatch(app, &client, &kind, use_ai_summary, &config, &ctx, open_scheme_locally).await?;
     Ok(RunOutcome { url })
+}
+
+/// Bounded concurrency and per-request timeout for rule-triggered webhooks so
+/// slow or unreachable endpoints never stall feed refresh or starve resources.
+const RULE_WEBHOOK_CONCURRENCY: usize = 4;
+const RULE_WEBHOOK_TIMEOUT_SECS: u64 = 15;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredIntegrationsBlob {
+    #[serde(default)]
+    use_ai_summary: bool,
+    #[serde(default)]
+    customs: Vec<StoredCustomWebhook>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredCustomWebhook {
+    id: String,
+    kind: String,
+    method: Option<String>,
+    url: Option<String>,
+    headers: Option<std::collections::HashMap<String, String>>,
+    body: Option<String>,
+}
+
+/// Dispatch post-commit `notify` and `webhook` rule effects asynchronously
+/// without blocking the caller (feed refresh or add-feed command).
+pub(crate) fn spawn_post_commit_rule_effects(
+    app: &AppHandle,
+    effects: Vec<crate::db::PostCommitRuleEffect>,
+) {
+    if effects.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let notify_titles: Vec<String> = effects
+            .iter()
+            .filter(|e| e.notify)
+            .map(|e| e.article_title.clone())
+            .collect();
+        if !notify_titles.is_empty() {
+            crate::notify::notify_rule_matches(&app, &notify_titles).await;
+        }
+        dispatch_rule_webhooks(&app, effects).await;
+    });
+}
+
+/// Run rule-triggered custom webhooks outside any SQLite write transaction,
+/// with bounded concurrency and per-request timeouts. Logs redacted warnings
+/// only — never echoes webhook URLs or header credentials.
+pub(crate) async fn dispatch_rule_webhooks(
+    app: &AppHandle,
+    effects: Vec<crate::db::PostCommitRuleEffect>,
+) {
+    let jobs: Vec<(i64, String)> = effects
+        .into_iter()
+        .flat_map(|e| {
+            let article_id = e.article_id;
+            e.webhook_ids
+                .into_iter()
+                .map(move |wid| (article_id, wid))
+        })
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+
+    let raw_blob = {
+        let state = tauri::Manager::state::<AppState>(app);
+        state
+            .db
+            .read(|conn| crate::db::get_setting(conn, "integrations").ok().flatten())
+            .await
+    };
+    let Some(blob_str) = raw_blob else {
+        log::warn!("rule webhooks skipped: integrations setting not configured");
+        return;
+    };
+    let parsed: StoredIntegrationsBlob = match serde_json::from_str(&blob_str) {
+        Ok(p) => p,
+        Err(_) => {
+            log::warn!("rule webhooks skipped: integrations setting JSON is malformed");
+            return;
+        }
+    };
+
+    let mut webhooks_by_id: std::collections::HashMap<String, StoredCustomWebhook> =
+        std::collections::HashMap::new();
+    for item in parsed.customs {
+        if item.kind == "webhook" {
+            webhooks_by_id.insert(item.id.clone(), item);
+        }
+    }
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(RULE_WEBHOOK_CONCURRENCY));
+    let mut set = tokio::task::JoinSet::new();
+    let use_ai_summary = parsed.use_ai_summary;
+
+    for (article_id, webhook_id) in jobs {
+        let Some(wh) = webhooks_by_id.get(&webhook_id) else {
+            log::warn!("rule webhook '{webhook_id}' not found; skipping article {article_id}");
+            continue;
+        };
+        let cfg = IntegrationConfig {
+            method: wh.method.clone(),
+            url: wh.url.clone(),
+            headers: wh.headers.clone(),
+            body: wh.body.clone(),
+            ..Default::default()
+        };
+        let app = app.clone();
+        let sem = std::sync::Arc::clone(&sem);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire().await else {
+                return;
+            };
+            let state = tauri::Manager::state::<AppState>(&app);
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(RULE_WEBHOOK_TIMEOUT_SECS),
+                run_integration_with_state(
+                    &app,
+                    state.inner(),
+                    "webhook".to_string(),
+                    use_ai_summary,
+                    cfg,
+                    article_id,
+                    false,
+                ),
+            )
+            .await;
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    // `integrations::webhook` already redacts URLs and headers from AppError.
+                    log::warn!(
+                        "rule webhook '{webhook_id}' failed for article {article_id}: {e}"
+                    );
+                }
+                Err(_) => {
+                    log::warn!(
+                        "rule webhook '{webhook_id}' timed out after {RULE_WEBHOOK_TIMEOUT_SECS}s for article {article_id}"
+                    );
+                }
+            }
+        });
+    }
+
+    while set.join_next().await.is_some() {}
 }
 
 /// Generate, persist, and store on `article` the AI summary used as the
@@ -216,13 +371,19 @@ struct ArticleContext {
     feed_title: String,
     /// Only resolved for the Obsidian frontmatter (`run_integration` fills it).
     feed_url: Option<String>,
+    /// Saved highlights for this article in reading order (Obsidian export).
+    highlights: Vec<Highlight>,
 }
 
 impl ArticleContext {
     /// Build the context. The Markdown conversion and plain-text derivation
     /// parse the whole body HTML — CPU work done on the blocking pool, the
     /// same treatment `extract_fulltext` gives Readability.
-    async fn build(article: ArticleDetail, feed_url: Option<String>) -> AppResult<Self> {
+    async fn build(
+        article: ArticleDetail,
+        feed_url: Option<String>,
+        highlights: Vec<Highlight>,
+    ) -> AppResult<Self> {
         let url = article
             .url
             .clone()
@@ -251,6 +412,7 @@ impl ArticleContext {
             published_at: article.published_at,
             feed_title: article.feed_title,
             feed_url,
+            highlights,
         })
     }
 
@@ -923,7 +1085,96 @@ fn obsidian_note(ctx: &ArticleContext, use_ai_summary: bool) -> String {
         fm.push_str(&format!("feedUrl: {feed_url}\n"));
     }
     fm.push_str("---\n");
-    format!("{fm}\n# {}\n\n{}", ctx.title, ctx.markdown)
+    let mut note = format!("{fm}\n# {}\n\n{}", ctx.title, ctx.markdown);
+    if !ctx.highlights.is_empty() {
+        note.push_str("\n\n## Highlights\n");
+        for hl in &ctx.highlights {
+            note.push('\n');
+            for line in hl.quote.lines() {
+                note.push_str("> ");
+                note.push_str(line);
+                note.push('\n');
+            }
+            let trimmed_note = hl.note.trim();
+            if !trimmed_note.is_empty() {
+                note.push('\n');
+                note.push_str(trimmed_note);
+                note.push('\n');
+            }
+        }
+    }
+    note
+}
+
+/// Export highlights Markdown into a configured Obsidian vault directory.
+/// Never overwrites an existing file: uses atomic `create_new(true)` writes
+/// and appends a UTC timestamp (and numeric disambiguator if needed) on
+/// filename collision. Returns the final filename written.
+#[tauri::command]
+pub async fn export_highlights_obsidian(
+    vault_path: String,
+    filename: String,
+    content: String,
+) -> AppResult<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        write_obsidian_highlights_file(std::path::Path::new(&vault_path), &filename, &content)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("export highlights task: {e}")))?
+}
+
+fn write_obsidian_highlights_file(
+    vault: &std::path::Path,
+    filename: &str,
+    content: &str,
+) -> AppResult<String> {
+    if vault.as_os_str().is_empty() || !vault.is_dir() {
+        return Err(AppError::other("Obsidian vault path is not a valid directory"));
+    }
+    let raw_stem = filename.strip_suffix(".md").unwrap_or(filename);
+    let sanitized = obsidian_note_stem(raw_stem, "Papr Highlights");
+    // Strip leading dots so a stem can never resolve to `.` or `..` or hidden files.
+    let base = sanitized.trim_start_matches('.');
+    let base = if base.is_empty() {
+        "Papr Highlights"
+    } else {
+        base
+    };
+
+    let try_create = |name: &str| -> std::io::Result<()> {
+        let path = vault.join(name);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, content.as_bytes()))
+    };
+
+    let first_name = format!("{base}.md");
+    match try_create(&first_name) {
+        Ok(()) => return Ok(first_name),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(AppError::other(format!("could not write the note: {e}"))),
+    }
+
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let stamped_name = format!("{base}-{stamp}.md");
+    match try_create(&stamped_name) {
+        Ok(()) => return Ok(stamped_name),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(AppError::other(format!("could not write the note: {e}"))),
+    }
+
+    for n in 2..=100 {
+        let candidate = format!("{base}-{stamp}-{n}.md");
+        match try_create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(AppError::other(format!("could not write the note: {e}"))),
+        }
+    }
+
+    Err(AppError::code("obsidianNoteExists"))
 }
 
 /// A JSON-quoted scalar — YAML accepts JSON string syntax, so this is both a
@@ -1237,6 +1488,7 @@ mod tests {
             published_at: Some("2026-01-02T03:04:05.123Z".into()),
             feed_title: "My Feed \"Q\"".into(),
             feed_url: Some("https://example.com/feed.xml".into()),
+            highlights: Vec::new(),
         };
         let note = obsidian_note(&ctx, true);
         assert!(note.starts_with("---\nurl: https://example.com/a\n"));
@@ -1248,9 +1500,77 @@ mod tests {
         assert!(note.contains("feedTitle: \"My Feed \\\"Q\\\"\"\n"));
         assert!(note.contains("feedUrl: https://example.com/feed.xml\n"));
         assert!(note.contains("\n# A note\n\n"));
+        assert!(!note.contains("## Highlights"));
         // Without the preference the body-derived description is used.
         let note2 = obsidian_note(&ctx, false);
         assert!(note2.contains("description: |-\n  body text\n"));
+    }
+
+    #[test]
+    fn obsidian_note_appends_highlights_and_notes() {
+        let ctx = ArticleContext {
+            title: "Annotated".into(),
+            author: "".into(),
+            url: "https://example.com/b".into(),
+            html: "<p>body</p>".into(),
+            markdown: "body".into(),
+            description: "body".into(),
+            ai_summary: None,
+            published_at: None,
+            feed_title: "Feed".into(),
+            feed_url: None,
+            highlights: vec![
+                Highlight {
+                    id: 1,
+                    article_id: 10,
+                    quote: "First line\nSecond line".into(),
+                    prefix: "".into(),
+                    suffix: "".into(),
+                    text_offset: 0,
+                    color: "yellow".into(),
+                    note: "My reflection".into(),
+                    created_at: "2026-12-19T00:00:00Z".into(),
+                },
+                Highlight {
+                    id: 2,
+                    article_id: 10,
+                    quote: "Just a quote".into(),
+                    prefix: "".into(),
+                    suffix: "".into(),
+                    text_offset: 20,
+                    color: "blue".into(),
+                    note: "   ".into(),
+                    created_at: "2026-12-19T00:01:00Z".into(),
+                },
+            ],
+        };
+        let note = obsidian_note(&ctx, false);
+        assert!(note.contains("\n\n## Highlights\n\n> First line\n> Second line\n\nMy reflection\n"));
+        assert!(note.contains("\n> Just a quote\n"));
+    }
+
+    #[test]
+    fn write_obsidian_highlights_file_never_overwrites_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "papr-hl-obsidian-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let first = write_obsidian_highlights_file(&dir, "Papr Highlights.md", "first").unwrap();
+        assert_eq!(first, "Papr Highlights.md");
+        assert_eq!(std::fs::read_to_string(dir.join(&first)).unwrap(), "first");
+
+        let second = write_obsidian_highlights_file(&dir, "Papr Highlights.md", "second").unwrap();
+        assert_ne!(second, first);
+        assert!(second.starts_with("Papr Highlights-"));
+        assert!(second.ends_with(".md"));
+        // Original file must remain intact.
+        assert_eq!(std::fs::read_to_string(dir.join(&first)).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(dir.join(&second)).unwrap(), "second");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
