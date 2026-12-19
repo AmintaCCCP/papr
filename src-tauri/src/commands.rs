@@ -24,6 +24,7 @@ use crate::state::AppState;
 use crate::translate;
 use papr_core::topics;
 use papr_core::triage;
+use papr_core::youtube;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -1594,7 +1595,7 @@ pub(crate) async fn extract_fulltext_with_state(
     // logged-out landing page: "Log in or sign up", "Relevant people",
     // "What's happening", the footer — which then replaces the real post.
     // Refused here so the desktop app *and* the agent CLI are both protected.
-    let url = state
+    let (url, is_youtube, preferred_lang) = state
         .db
         .read(move |conn| {
             let source_type = db::article_feed_source_type(conn, article_id)?;
@@ -1612,24 +1613,34 @@ pub(crate) async fn extract_fulltext_with_state(
             if detail.article_kind == "ai_merged" || detail.source_type == "ai_dedup" {
                 return Err(AppError::code("noArticleUrl"));
             }
-            detail.url.ok_or_else(|| AppError::code("noArticleUrl"))
+            let is_youtube = source_type.as_deref() == Some(SourceType::Youtube.as_str())
+                || detail.source_type == SourceType::Youtube.as_str();
+            let preferred_lang = db::get_setting(conn, "language").ok().flatten();
+            let url = detail.url.ok_or_else(|| AppError::code("noArticleUrl"))?;
+            Ok::<_, AppError>((url, is_youtube, preferred_lang))
         })
         .await?;
 
     let http = state.http();
-    let (bytes, ct, final_url) = fetch::get(&http, &url).await?;
-    // Decode in the page's declared charset — a non-UTF-8 page (Shift-JIS,
-    // GBK, ISO-8859-1, …) would otherwise become mojibake before Readability.
-    let html = fetch::decode_html(&bytes, ct.as_deref());
-    let lead_image = extraction::lead_image(&html, &final_url);
+    let (extracted, image_url) = if is_youtube {
+        youtube::fetch_and_extract_transcript(&http, &url, preferred_lang.as_deref()).await?
+    } else {
+        let (bytes, ct, final_url) = fetch::get(&http, &url).await?;
+        // Decode in the page's declared charset — a non-UTF-8 page (Shift-JIS,
+        // GBK, ISO-8859-1, …) would otherwise become mojibake before Readability.
+        let html = fetch::decode_html(&bytes, ct.as_deref());
+        let lead_image = extraction::lead_image(&html, &final_url);
 
-    // Readability is not Send — run it on the blocking pool.
-    let extraction_url = final_url.clone();
-    let extracted =
-        tokio::task::spawn_blocking(move || extraction::extract_article(&html, &extraction_url))
-            .await
-            .map_err(|e| AppError::other(format!("extraction task: {e}")))??;
-    let image_url = sanitize::first_image(&extracted).or(lead_image);
+        // Readability is not Send — run it on the blocking pool.
+        let extraction_url = final_url.clone();
+        let extracted = tokio::task::spawn_blocking(move || {
+            extraction::extract_article(&html, &extraction_url)
+        })
+        .await
+        .map_err(|e| AppError::other(format!("extraction task: {e}")))??;
+        let image_url = sanitize::first_image(&extracted).or(lead_image);
+        (extracted, image_url)
+    };
 
     let extracted_for_db = extracted.clone();
     state
@@ -3098,18 +3109,45 @@ pub async fn ai_summarize(
 ) -> AppResult<()> {
     let app_db = app.clone();
     let bypass = bypass_budget_once.unwrap_or(false);
-    let (title, body, resolved, system) = state
+    let (title, mut body, resolved, system, needs_yt_transcript) = state
         .db
         .read(move |conn| {
             let (title, body) = db::article_text(conn, article_id)?;
+            let detail = db::get_article(conn, article_id)?;
+            let needs_yt_transcript = detail.source_type == SourceType::Youtube.as_str()
+                && detail
+                    .extracted_html
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                && detail.url.is_some();
             Ok::<_, AppError>((
                 title,
                 body,
                 resolve_for_ui(&app_db, conn, AiTaskKind::Summary, bypass)?,
                 summary_system_prompt(conn),
+                needs_yt_transcript,
             ))
         })
         .await?;
+    // YouTube items often carry an empty or sparse RSS description; pull the
+    // native caption transcript first so the summary covers what is spoken in
+    // the video. If captions are unavailable, fall back to any existing RSS
+    // body — or surface `youtubeNoCaptions` cleanly when there is no body text.
+    if needs_yt_transcript {
+        match extract_fulltext_with_state(&state, article_id).await {
+            Ok(extracted) => {
+                let transcript_text = sanitize::html_to_text(&extracted);
+                if !transcript_text.trim().is_empty() {
+                    body = transcript_text;
+                }
+            }
+            Err(e) => {
+                if body.trim().is_empty() {
+                    return Err(e);
+                }
+            }
+        }
+    }
     // A title-only item (link-aggregator posts, some podcast/video feeds carry
     // no body text) gives the model nothing to summarize. Without this guard it
     // would invent a "summary" from the bare title alone — and that fabricated
