@@ -1678,6 +1678,11 @@
         return { ok: true, notModified: true };
       }
       bootstrapEtag = res.etag || null;
+      // A fresh bootstrap response means the database changed since the list
+      // was last loaded. A matching query key alone no longer proves the
+      // loaded rows are current (e.g. a local read mutation refreshes
+      // bootstrap directly, then the next poll is a 304): force a list reload.
+      lastLoadedQueryKey = null;
       const data = res.data || {};
       state.folders = data.folders || [];
       state.feeds = data.feeds || [];

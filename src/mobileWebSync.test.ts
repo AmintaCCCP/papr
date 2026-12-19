@@ -150,6 +150,50 @@ function installMockFetch(server: MockServerState) {
         );
       }
 
+      const articleDetailMatch = url.match(/^\/api\/articles\/(\d+)$/);
+      if (articleDetailMatch && method === "GET") {
+        const id = Number(articleDetailMatch[1]);
+        const article = server.articles.find((a) => a.id === id);
+        if (!article) {
+          server.requests.push({ url, method, ifNoneMatch, status: 404 });
+          return new Response(JSON.stringify({ error: "Not found" }), {
+            status: 404,
+          });
+        }
+        server.requests.push({ url, method, ifNoneMatch, status: 200 });
+        return new Response(
+          JSON.stringify({
+            ...article,
+            contentHtml: `<p>${article.summary}</p>`,
+            extractedHtml: "",
+            author: "",
+            aiSummary: "",
+            translatedHtml: null,
+            translatedTitle: null,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      const articleReadMatch = url.match(/^\/api\/articles\/(\d+)\/read$/);
+      if (articleReadMatch && method === "POST") {
+        const id = Number(articleReadMatch[1]);
+        const body = JSON.parse(String(init?.body || "{}"));
+        const article = server.articles.find((a) => a.id === id);
+        if (article) article.isRead = Boolean(body.read);
+        // The unread view the app is showing no longer returns a read article.
+        if (body.read) {
+          server.articles = server.articles.filter((a) => a.id !== id);
+        }
+        server.revision += 1;
+        server.counts.unread = server.articles.filter((a) => !a.isRead).length;
+        server.requests.push({ url, method, ifNoneMatch, status: 200 });
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
       if (url.startsWith("/api/articles") && method === "GET") {
         const parsed = new URL(url, "http://localhost");
         const limit = Number(parsed.searchParams.get("limit") || "40");
@@ -479,5 +523,49 @@ describe("mobile-web revision-gated polling and incremental DOM patching", () =>
       expect(server.requests[0].url).toBe("/api/bootstrap");
       expect(server.requests[0].status).toBe(304);
     }
+  });
+
+  it("reloads the list after a local read mutation refreshed bootstrap directly", async () => {
+    const server = createMockServer(3);
+    bootMobileApp(server);
+    await flushMicrotasks();
+    expect(
+      document.querySelectorAll("#article-list .article-card"),
+    ).toHaveLength(3);
+    server.requests.length = 0;
+
+    // Opening a card marks it read locally, POSTs /read (bumping the server
+    // revision) and then refreshes /api/bootstrap directly. That 200 response
+    // advances the stored bootstrap ETag to the post-write revision.
+    (
+      document.querySelector(
+        '#article-list .article-card[data-id="1"]',
+      ) as HTMLElement
+    ).click();
+    await flushMicrotasks();
+    expect(server.requests.some((r) => r.url === "/api/articles/1/read")).toBe(
+      true,
+    );
+    expect(server.requests.at(-1)?.url).toBe("/api/bootstrap");
+    expect(server.requests.at(-1)?.status).toBe(200);
+
+    // Close the reader and tap manual sync. The bootstrap poll is now 304 (the
+    // list was loaded before the read, so it is stale) and must still refetch
+    // /api/articles instead of trusting the unchanged query key.
+    (document.getElementById("back-btn") as HTMLButtonElement).click();
+    server.requests.length = 0;
+    (document.getElementById("sync-btn") as HTMLButtonElement).click();
+    await flushMicrotasks();
+
+    const listRequests = server.requests.filter((r) =>
+      r.url.startsWith("/api/articles?"),
+    );
+    expect(listRequests).toHaveLength(1);
+    expect(
+      document.querySelectorAll("#article-list .article-card"),
+    ).toHaveLength(2);
+    expect(
+      document.querySelector('#article-list .article-card[data-id="1"]'),
+    ).toBeNull();
   });
 });
