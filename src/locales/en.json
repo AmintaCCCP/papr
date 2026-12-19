@@ -23,7 +23,10 @@
   "crash": {
     "title": "Something went wrong",
     "body": "The app hit an unexpected error.",
-    "reload": "Reload"
+    "reload": "Reload",
+    "paneTitle": "This panel ran into a problem",
+    "paneBody": "The rest of the workspace is unaffected. Try reloading this panel.",
+    "retry": "Retry"
   },
   "tagPicker": {
     "title": "Tag this article",
@@ -280,6 +283,10 @@
     "imageSaveFailed": "Couldn't save the image",
     "imageSaved": "Image saved",
     "loadError": "Couldn't load this article",
+    "imageUnavailable": "Image unavailable",
+    "webviewErrorTitle": "Couldn't open the original page",
+    "webviewErrorBody": "The embedded page view failed to launch. Try again, switch back to Reader View, or open it in your browser.",
+    "webviewSwitchToReader": "Switch to Reader View",
     "emptyStartTitle": "Where should we start?",
     "emptyActionsLabel": "Quick actions",
     "emptySummarizeTimeline": "Summarize this timeline",
@@ -557,6 +564,12 @@
       "mobileWebCopy": "Copy URL",
       "mobileWebCopied": "URL copied",
       "mobileWebScanHint": "Scan with your phone camera or open the URL above in Safari",
+      "mobileWebQrExpiresIn": "QR code expires in {{time}}",
+      "mobileWebQrExpiredOrUsed": "QR code expired or already used",
+      "mobileWebQrRefresh": "Refresh QR code",
+      "mobileWebQrRefreshed": "New QR pairing code generated",
+      "mobileWebQrExpiredHint": "Click Refresh QR code to generate a new 10-minute pairing code without disconnecting paired phones.",
+      "mobileWebManualPairing": "Manual pairing & permanent link",
       "mobileWebToken": "Access token",
       "mobileWebTokenCopied": "Token copied",
       "mobileWebStableLink": "Stable link",

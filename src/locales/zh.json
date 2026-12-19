@@ -23,7 +23,10 @@
   "crash": {
     "title": "出了点问题",
     "body": "应用遇到意外错误。",
-    "reload": "重新加载"
+    "reload": "重新加载",
+    "paneTitle": "此面板遇到问题",
+    "paneBody": "其余工作区不受影响，可尝试重新加载此面板。",
+    "retry": "重试"
   },
   "tagPicker": {
     "title": "为这篇文章打标签",
@@ -280,6 +283,10 @@
     "imageSaveFailed": "图片保存失败",
     "imageSaved": "图片已保存",
     "loadError": "无法加载这篇文章",
+    "imageUnavailable": "图片无法加载",
+    "webviewErrorTitle": "无法打开原网页",
+    "webviewErrorBody": "内置网页视图启动失败。你可以重试、切换回阅读视图，或在浏览器中打开。",
+    "webviewSwitchToReader": "切换回阅读视图",
     "emptyStartTitle": "我们先从哪里开始？",
     "emptyActionsLabel": "快捷操作",
     "emptySummarizeTimeline": "总结当前时间线",
@@ -557,6 +564,12 @@
       "mobileWebCopy": "复制地址",
       "mobileWebCopied": "已复制访问地址",
       "mobileWebScanHint": "使用手机相机扫码或浏览器打开上方地址",
+      "mobileWebQrExpiresIn": "配对二维码将在 {{time}} 后过期",
+      "mobileWebQrExpiredOrUsed": "配对二维码已过期或已使用",
+      "mobileWebQrRefresh": "刷新二维码",
+      "mobileWebQrRefreshed": "已生成新的配对二维码",
+      "mobileWebQrExpiredHint": "点击「刷新二维码」生成新的 10 分钟配对码，不会断开已配对的手机。",
+      "mobileWebManualPairing": "手动配对与固定链接",
       "mobileWebToken": "访问 Token",
       "mobileWebTokenCopied": "已复制 Token",
       "mobileWebStableLink": "固定链接",

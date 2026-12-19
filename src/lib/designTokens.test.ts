@@ -1,0 +1,170 @@
+import { describe, expect, it } from "vitest";
+// @ts-expect-error ESM verification script has no .d.ts declaration
+import * as tokenCheck from "../../scripts/check-design-tokens.mjs";
+
+const baseCss = ":root { --ink: #1A1816; --on-accent: #FFFEFA; }";
+
+describe("check-design-tokens", () => {
+  it("passes on the repository stylesheet and source files", () => {
+    const result = tokenCheck.checkDesignTokens();
+    expect(result.errors).toEqual([]);
+    expect(result.declaredCount).toBeGreaterThan(20);
+  });
+
+  it("flags undefined CSS custom properties and disallowed #fff literals", () => {
+    const result = tokenCheck.analyzeDesignTokens({
+      css: `:root { --ink: #1A1816; --on-accent: #FFFEFA; }\n.btn { color: #fff; border-color: var(--missing-token); }\n`,
+      files: [
+        {
+          rel: "src/components/Sample.tsx",
+          content: `export const x = { color: "var(--also-missing)", background: "#ffffff" };\n`,
+        },
+      ],
+    });
+    expect(
+      result.errors.some((e: string) => e.includes("--missing-token")),
+    ).toBe(true);
+    expect(
+      result.errors.some((e: string) => e.includes("--also-missing")),
+    ).toBe(true);
+    expect(
+      result.errors.some((e: string) => e.includes("hardcoded #fff")),
+    ).toBe(true);
+    expect(
+      result.errors.some((e: string) => e.includes("hardcoded #ffffff")),
+    ).toBe(true);
+  });
+
+  it("allows declared tokens, runtime tokens, and theme block hex definitions", () => {
+    const result = tokenCheck.analyzeDesignTokens({
+      css: `:root { --ink: #1A1816; --on-accent: #FFFEFA; }\n[data-mode="dark"] { --ink: #EBE7E4; }\n.btn { color: var(--on-accent); width: var(--col-sidebar); }\n`,
+      files: [
+        {
+          rel: "src/components/Sample.tsx",
+          content: `export const x = { color: "var(--ink)", borderColor: "var(--tag-c)" };\n`,
+        },
+      ],
+    });
+    expect(result.errors).toEqual([]);
+  });
+
+  it("does not treat BEM selector suffixes as custom property declarations", () => {
+    const result = tokenCheck.analyzeDesignTokens({
+      css: `${baseCss}\n.foo--bar:hover { color: var(--ink); }\n.baz--qux::before { content: ""; }\n`,
+      files: [
+        {
+          rel: "src/components/Sample.tsx",
+          content: `export const x = { color: "var(--bar)", borderColor: "var(--qux)" };\n`,
+        },
+      ],
+    });
+    expect(result.errors).toHaveLength(2);
+    expect(result.errors[0]).toContain("undefined CSS custom property --bar");
+    expect(result.errors[1]).toContain("undefined CSS custom property --qux");
+  });
+
+  it("keeps theme detection working after top-level statements and inside at-rules", () => {
+    const result = tokenCheck.analyzeDesignTokens({
+      css: [
+        '@import "tokens.css";',
+        ":root { --ink: #1A1816; }",
+        "@media (prefers-color-scheme: dark) { :root { --ink: #EBE7E4; } }",
+        ".btn { color: var(--ink); }",
+      ].join("\n"),
+      files: [],
+    });
+    expect(result.errors).toEqual([]);
+  });
+
+  it("checks theme blocks by character range, not whole lines", () => {
+    const result = tokenCheck.analyzeDesignTokens({
+      css: `.bad { color: #fff; } ${baseCss} .also-bad { color: #ffffff; }\n`,
+      files: [],
+    });
+    expect(result.errors).toHaveLength(2);
+    expect(result.errors[0]).toContain("hardcoded #fff");
+    expect(result.errors[1]).toContain("hardcoded #ffffff");
+  });
+
+  it("handles CRLF stylesheets and reports accurate line numbers", () => {
+    const result = tokenCheck.analyzeDesignTokens({
+      css: `:root {\r\n  --ink: #1A1816;\r\n}\r\n.bad {\r\n  color: #fff;\r\n}\r\n`,
+      files: [],
+    });
+    expect(result.errors).toEqual([
+      "src/styles.css:5: hardcoded #fff outside theme definitions (use var(--on-accent) or var(--favicon-surface))",
+    ]);
+  });
+
+  it("ignores comments in CSS and TS/TSX but still scans strings", () => {
+    const result = tokenCheck.analyzeDesignTokens({
+      css: `${baseCss}\n/* var(--css-comment) #fff */\n.bad { color: #123456; }\n`,
+      files: [
+        {
+          rel: "src/components/Sample.tsx",
+          content: [
+            "// var(--line-comment) #fff",
+            "/* var(--block-comment) #ffffff */",
+            'const re = /"/;',
+            "const s = `var(--template-missing)`;",
+            "const x = { color: var(--ts-var) };",
+            "export const X = () => <p>Don't panic</p>;",
+          ].join("\n"),
+        },
+      ],
+    });
+    expect(result.errors).toEqual([
+      "src/styles.css:3: hardcoded hex color #123456 outside theme definitions",
+      "src/components/Sample.tsx:4: undefined CSS custom property --template-missing",
+      "src/components/Sample.tsx:5: undefined CSS custom property --ts-var",
+    ]);
+    expect(result.errors.some((e: string) => e.includes("comment"))).toBe(
+      false,
+    );
+  });
+
+  it("only allows hex values inside ErrorBoundary var() fallbacks", () => {
+    const result = tokenCheck.analyzeDesignTokens({
+      css: baseCss,
+      files: [
+        {
+          rel: "src/components/ErrorBoundary.tsx",
+          content: [
+            'const ok = { color: "var(--ink, #1A1816)" };',
+            'const mixed = { color: "var(--ink, #1A1816)", background: "#222222" };',
+            'const white = { color: "var(--ink, #fff)" };',
+          ].join("\n"),
+        },
+      ],
+    });
+    expect(result.errors).toEqual([
+      "src/components/ErrorBoundary.tsx:2: hardcoded hex color #222222 outside theme definitions",
+      "src/components/ErrorBoundary.tsx:3: hardcoded #fff outside theme definitions (use var(--on-accent) or var(--favicon-surface))",
+    ]);
+  });
+
+  it("only flags valid CSS hex color lengths", () => {
+    const result = tokenCheck.analyzeDesignTokens({
+      css: baseCss,
+      files: [
+        {
+          rel: "src/lib/sample.ts",
+          content: [
+            'const issue = "#12345";',
+            'const issue7 = "#1234567";',
+            'const color = "#abc";',
+            'const rgba = "#abcd";',
+            'const rrggbb = "#abcdef";',
+            'const rrggbbaa = "#abcdef01";',
+          ].join("\n"),
+        },
+      ],
+    });
+    expect(result.errors.map((e: string) => e.split("hardcoded ")[1])).toEqual([
+      "hex color #abc outside theme definitions",
+      "hex color #abcd outside theme definitions",
+      "hex color #abcdef outside theme definitions",
+      "hex color #abcdef01 outside theme definitions",
+    ]);
+  });
+});

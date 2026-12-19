@@ -30,6 +30,8 @@
   --accent: oklch(0.60 0.13 38);
   --accent-soft: oklch(0.94 0.04 50);
   --accent-ink: oklch(0.42 0.10 38);
+  --on-accent: #FFFEFA;
+  --favicon-surface: #FFFEFA;
 
   /* status — one red, one green, one amber; flipped per theme below */
   --danger: oklch(0.52 0.17 28);
@@ -52,6 +54,12 @@
   /* density */
   --row-py: 14px;
   --list-px: 18px;
+  --sb-item-h: 30px;
+  --sb-item-px: 10px;
+  --cp-item-py: 9px;
+  --settings-row-py: 12px;
+  --card-py: 10px;
+  --card-gap: 10px;
 
   /* type — bundled variable woff2 first (see main.tsx), then platform
      fallbacks so a missing/blocked font doesn't drop to a system serif. */
@@ -122,6 +130,8 @@
      surfaces enough to register, without the loud orange block of before. */
   --accent-soft: oklch(0.34 0.045 44); /* #4c3025 */
   --accent-ink: oklch(0.78 0.10 44);
+  --on-accent: #FAF8F4;
+  --favicon-surface: #F6F3EC;
 
   /* Status colours are hoisted to [data-mode="dark"] (shared by all dark
      palettes); only the warm elevation below is Paper-specific. */
@@ -189,6 +199,8 @@
   --shadow-ring: 0 0 0 1px rgba(20, 24, 40, 0.05);
 
   --accent-soft: rgba(0, 122, 255, 0.13); /* fallback; App.tsx sets it inline */
+  --on-accent: #FFFFFF;
+  --favicon-surface: #FFFFFF;
 }
 
 [data-palette="frost"][data-mode="dark"] {
@@ -213,6 +225,8 @@
   --shadow-ring: 0 0 0 1px rgba(0, 0, 0, 0.3);
 
   --accent-soft: rgba(10, 132, 255, 0.20);
+  --on-accent: #FFFFFF;
+  --favicon-surface: #F2F2F5;
 }
 
 /* ══ Contrast palette — high-contrast light / pure-black OLED ══════════════════
@@ -242,6 +256,8 @@
   --shadow-ring: 0 0 0 1px rgba(0, 0, 0, 0.12);
 
   --accent-soft: rgba(0, 87, 217, 0.14);
+  --on-accent: #FFFFFF;
+  --favicon-surface: #FFFFFF;
 }
 
 [data-palette="contrast"][data-mode="dark"] {
@@ -266,6 +282,8 @@
   --shadow-ring: 0 0 0 1px rgba(255, 255, 255, 0.14);
 
   --accent-soft: rgba(10, 132, 255, 0.24);
+  --on-accent: #FFFFFF;
+  --favicon-surface: #FFFFFF;
 }
 
 /* ── Frost + Contrast: macOS-style defined selection (both modes) ───────────
@@ -276,12 +294,12 @@
 [data-palette="frost"] .sb-item.active,
 [data-palette="contrast"] .sb-item.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 [data-palette="frost"] .sb-item.active .sb-ico,
 [data-palette="frost"] .sb-item.active .sb-count,
 [data-palette="contrast"] .sb-item.active .sb-ico,
-[data-palette="contrast"] .sb-item.active .sb-count { color: #fff; }
+[data-palette="contrast"] .sb-item.active .sb-count { color: var(--on-accent); }
 
 [data-palette="frost"] .art.active::before,
 [data-palette="contrast"] .art.active::before {
@@ -292,9 +310,36 @@
   background: var(--accent);
 }
 
-[data-density="compact"] { --row-py: 10px; --list-px: 14px; }
-[data-density="cozy"]    { --row-py: 14px; --list-px: 18px; }
-[data-density="spacious"]{ --row-py: 20px; --list-px: 24px; }
+[data-density="compact"] {
+  --row-py: 10px;
+  --list-px: 14px;
+  --sb-item-h: 26px;
+  --sb-item-px: 8px;
+  --cp-item-py: 6px;
+  --settings-row-py: 8px;
+  --card-py: 6px;
+  --card-gap: 6px;
+}
+[data-density="cozy"] {
+  --row-py: 14px;
+  --list-px: 18px;
+  --sb-item-h: 30px;
+  --sb-item-px: 10px;
+  --cp-item-py: 9px;
+  --settings-row-py: 12px;
+  --card-py: 10px;
+  --card-gap: 10px;
+}
+[data-density="spacious"] {
+  --row-py: 20px;
+  --list-px: 24px;
+  --sb-item-h: 36px;
+  --sb-item-px: 12px;
+  --cp-item-py: 12px;
+  --settings-row-py: 16px;
+  --card-py: 14px;
+  --card-gap: 14px;
+}
 
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
@@ -563,8 +608,8 @@ button { font-family: inherit; }
   display: flex;
   align-items: center;
   gap: 9px;
-  height: 30px;
-  padding: 0 10px;
+  height: var(--sb-item-h);
+  padding: 0 var(--sb-item-px);
   border-radius: 7px;
   font-size: 13px;
   color: var(--ink-2);
@@ -647,13 +692,13 @@ button { font-family: inherit; }
   justify-content: center;
   font-size: 10px;
   font-weight: 700;
-  color: #fff;
+  color: var(--on-accent);
   flex-shrink: 0;
   font-family: var(--ui);
   overflow: hidden;
 }
 /* Favicons assume a light tab backdrop — give the tile one. */
-.sb-feed-avatar.has-icon { background: #fff; }
+.sb-feed-avatar.has-icon { background: var(--favicon-surface); }
 .sb-feed-avatar img {
   width: 100%; height: 100%;
   object-fit: cover;
@@ -1044,7 +1089,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 12px;
   color: var(--muted);
   background: var(--paper);
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--hair);
   flex-shrink: 0;
 }
 .reader-webview-url {
@@ -1067,12 +1112,112 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   text-decoration: underline;
 }
 .reader-webview-host {
+  position: relative;
   flex: 1;
   min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   /* Themed floor, not hard `#fff`: the native webview paints over this, but
      until it does, a white tile flashes in the dark theme (the very flash the
      recent window fixes chased). `--paper` is dark in dark mode, cream in light. */
   background: var(--paper);
+}
+.reader-webview-error {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  background: var(--reader);
+  color: var(--ink);
+}
+.reader-webview-error-card,
+.pane-error-card {
+  width: 100%;
+  max-width: 360px;
+  padding: 22px 24px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--hair-strong);
+  box-shadow: var(--shadow-raise);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.reader-webview-error-title,
+.pane-error-title {
+  font-family: var(--serif);
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.35;
+}
+.reader-webview-error-body,
+.pane-error-body {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.reader-webview-error-actions,
+.pane-error-actions {
+  margin-top: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+.reader-webview-error-btn,
+.pane-error-btn {
+  padding: 6px 13px;
+  font-family: var(--ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  border-radius: 7px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel-2);
+  color: var(--ink);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+.reader-webview-error-btn:hover,
+.pane-error-btn:hover {
+  background: var(--hover);
+}
+.reader-webview-error-btn--primary,
+.pane-error-btn--primary {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+.reader-webview-error-btn--primary:hover,
+.pane-error-btn--primary:hover {
+  filter: brightness(0.97);
+}
+
+/* Scoped pane ErrorBoundary fallback */
+.pane-error {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--reader);
+  color: var(--ink);
+  box-sizing: border-box;
+}
+.pane-error--modal {
+  position: fixed;
+  inset: 0;
+  z-index: 160;
+  background: rgba(20, 18, 16, 0.32);
+  backdrop-filter: blur(8px);
 }
 
 .article {
@@ -1595,7 +1740,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .ai-history-row:hover .ai-history-del,
 .ai-history-row:focus-visible .ai-history-del,
 .ai-history-del:focus-visible { opacity: 1; }
-.ai-history-del:hover { color: var(--danger, #d94343); }
+.ai-history-del:hover { color: var(--danger); }
 
 .ai-starters {
   display: flex;
@@ -1806,8 +1951,8 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 18px;
+  gap: var(--card-gap);
+  padding: var(--card-py) var(--list-px);
   border-bottom: 1px solid var(--hair);
   flex-shrink: 0;
   min-height: 46px;
@@ -1869,7 +2014,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   min-height: 0;
 }
 .briefing-history-head {
-  padding: 10px 12px 6px;
+  padding: var(--card-py) 12px 6px;
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
@@ -1888,7 +2033,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .briefing-history-item {
   position: relative;
-  padding: 8px 26px 8px 10px;
+  padding: var(--card-py) 26px var(--card-py) 10px;
   border-radius: 7px;
   cursor: pointer;
   margin-bottom: 2px;
@@ -1926,7 +2071,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .briefing-history-item:hover .briefing-history-del,
 .briefing-history-item:focus-visible .briefing-history-del,
 .briefing-history-del:focus-visible { opacity: 1; }
-.briefing-history-del:hover { color: var(--danger, #d94343); }
+.briefing-history-del:hover { color: var(--danger); }
 .briefing-content-scroll {
   overflow-y: auto;
   padding: 28px 36px 48px;
@@ -2324,7 +2469,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 9px 12px;
+  padding: var(--cp-item-py) 12px;
   border-radius: 8px;
   cursor: pointer;
   font-size: 13.5px;
@@ -2479,21 +2624,36 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   padding-left: 80px;
 }
 
-/* Toast — a single transient pill. The dwell time is JS-driven (it varies by
-   kind: a confirmation is brief, an error lingers, an undo holds a window),
-   so there is no CSS exit animation that would fight a non-default duration. */
-.toast {
+/* Toast stack — up to 4 stacked transient pills anchored at bottom-center.
+   The dwell time is JS-driven in src/toast.ts (varying by tier and pausing on
+   hover/focus), so there is no CSS exit animation that would fight timers. */
+.toast-stack {
   position: fixed;
   bottom: 24px;
   left: 50%;
   transform: translateX(-50%);
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+  max-width: calc(100vw - 32px);
+}
+.toast-region {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+}
+.toast {
+  pointer-events: auto;
+  margin-top: 8px;
   background: var(--ink);
   color: var(--paper);
   padding: 9px 10px 9px 16px;
   border-radius: 999px;
   font-size: 12.5px;
   font-weight: 500;
-  z-index: 300;
   animation: toast-in .26s cubic-bezier(.22,.61,.36,1);
   display: inline-flex;
   align-items: center;
@@ -2538,6 +2698,10 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .toast-action:hover {
   background: color-mix(in oklch, var(--paper) 27%, transparent);
 }
+.toast-action:focus-visible {
+  outline: 2px solid color-mix(in oklch, var(--paper) 75%, transparent);
+  outline-offset: 2px;
+}
 .toast-dismiss {
   flex-shrink: 0;
   width: 22px;
@@ -2556,9 +2720,13 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   background: color-mix(in oklch, var(--paper) 14%, transparent);
   color: var(--paper);
 }
+.toast-dismiss:focus-visible {
+  outline: 2px solid color-mix(in oklch, var(--paper) 75%, transparent);
+  outline-offset: 1px;
+}
 @keyframes toast-in {
-  from { opacity: 0; transform: translate(-50%, 10px); }
-  to { opacity: 1; transform: translate(-50%, 0); }
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 /* Article transition — kept subtle; no opacity-zero starting frame
@@ -2766,7 +2934,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .settings-row {
   display: flex;
   align-items: center;
-  padding: 12px 0;
+  padding: var(--settings-row-py) 0;
   border-bottom: 1px solid var(--hair);
   gap: 16px;
 }
@@ -2914,7 +3082,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .s-btn.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .s-btn.primary:hover { filter: brightness(0.95); }
 .s-btn.danger { color: var(--danger); border-color: var(--danger-line); }
@@ -2923,7 +3091,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .s-btn.primary.danger {
   background: var(--danger-solid);
   border-color: var(--danger-solid);
-  color: #fff;
+  color: var(--on-accent);
 }
 .s-btn.primary.danger:hover { background: var(--danger-solid); filter: brightness(0.94); }
 
@@ -2986,7 +3154,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: flex; align-items: center; justify-content: center;
   font-size: 14px;
   font-weight: 700;
-  color: #fff;
+  color: var(--on-accent);
   flex-shrink: 0;
 }
 .s-service .info { flex: 1; min-width: 0; }
@@ -3055,7 +3223,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: center;
   justify-content: center;
   margin-bottom: 18px;
-  color: #fff;
+  color: var(--on-accent);
 }
 .s-about .app-name {
   font-family: var(--reader-font);
@@ -3117,12 +3285,34 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 /* Reader hero (the list-thumbnail shown above the body). It lives on
    `.reader-content`, not inside `.article-body`, so the `.article-body img`
    sizing below does not reach it — without its own constraint a large source
-   image renders at natural size and overflows the column (issue #97). */
-.reader-hero {
-  max-width: 100%;
-  height: auto;
+   image renders at natural size and overflows the column (issue #97).
+   Reserve a stable 16/9 frame while loading and on error so article prose
+   below never shifts vertically. */
+.reader-hero-frame {
+  width: 100%;
+  aspect-ratio: 16 / 9;
   border-radius: 8px;
   margin: 0 0 1.2em;
+  overflow: hidden;
+  background: var(--hover);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.reader-hero-frame--broken {
+  border: 1px solid var(--hair);
+}
+.reader-hero-placeholder {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-family: var(--ui);
+  letter-spacing: 0.01em;
+  user-select: none;
+}
+.reader-hero {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
   display: block;
 }
 .article-body img {
@@ -3132,6 +3322,32 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   margin: 1.2em 0;
   display: block;
   cursor: zoom-in;
+}
+/* Images with intrinsic HTML width/height attributes reserve their exact ratio
+   via browser UA aspect-ratio; give them a quiet surface while loading. */
+.article-body img[data-papr-state="loading"] {
+  background: var(--hover);
+}
+/* Unsized body images (missing width or height) reserve a 16/9 frame so prose
+   never jumps while images stream in or settle. `object-fit: contain` keeps
+   full diagrams and tall screenshots uncropped inside the reserved frame. */
+.article-body img:not([width]),
+.article-body img:not([height]) {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: contain;
+  background: var(--hover);
+}
+.article-body img[data-papr-state="loaded"]:not([width]),
+.article-body img[data-papr-state="loaded"]:not([height]) {
+  background: transparent;
+}
+/* Quiet non-collapsing placeholder for images that fail direct load and
+   backend proxy recovery. */
+.article-body img[data-papr-state="error"] {
+  background: var(--hover);
+  border: 1px solid var(--hair);
+  cursor: default;
 }
 
 /* Full-screen image viewer (issue #87) */
@@ -3171,7 +3387,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   justify-content: center;
   border: none;
   cursor: pointer;
-  color: #fff;
+  color: var(--on-accent);
   background: rgba(255, 255, 255, 0.12);
   border-radius: 50%;
   transition: background 0.15s ease;
@@ -3318,11 +3534,11 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .seg-btn {
   flex: 1; font-family: var(--ui); font-size: 12.5px; font-weight: 500;
-  color: var(--ink-soft, var(--ink)); background: transparent;
+  color: var(--muted); background: transparent;
   border: 0; border-radius: 6px; padding: 6px 8px; cursor: pointer;
 }
 .seg-btn.active {
-  color: var(--ink); background: var(--bg, var(--panel));
+  color: var(--ink); background: var(--panel-2);
   box-shadow: 0 1px 2px oklch(0.15 0.03 50 / 0.09);
 }
 
@@ -3529,7 +3745,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .explore-chip:hover { background: var(--hover); }
 .explore-chip.active {
-  color: #fff;
+  color: var(--on-accent);
   background: var(--accent);
   border-color: var(--accent);
 }
@@ -3643,7 +3859,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .explore-chip.active .rsshub-tab-count {
   background: rgba(255, 255, 255, 0.22);
-  color: #fff;
+  color: var(--on-accent);
 }
 .rsshub-filters {
   display: flex;
@@ -3753,7 +3969,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: flex; align-items: flex-start; gap: 7px;
   font-size: 12px; line-height: 1.5; margin: 6px 0; color: var(--muted);
 }
-.rsshub-detail-warn { color: var(--danger, #CC2936); }
+.rsshub-detail-warn { color: var(--danger); }
 .rsshub-form { margin-top: 12px; }
 .rsshub-form h4 {
   margin: 0 0 8px; font-size: 11px; font-weight: 650;
@@ -3900,7 +4116,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   transition: background .12s;
 }
 .player-btn:hover { background: var(--hover); }
-.player-btn.play { background: var(--accent); color: #fff; }
+.player-btn.play { background: var(--accent); color: var(--on-accent); }
 .player-btn.play:hover { filter: brightness(0.95); }
 .player-btn.rate { width: auto; padding: 0 8px; }
 .player-btn:disabled { opacity: 0.4; cursor: default; }
@@ -4025,7 +4241,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .tag-picker-create input:focus { border-color: var(--accent); }
 .tag-picker-create button {
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   border: 0;
   border-radius: 6px;
   width: 30px;
@@ -4058,7 +4274,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   height: 34px;
   border-radius: 50%;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -5729,7 +5945,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  padding: 8px var(--list-px) 0;
+  padding: var(--card-py) var(--list-px) 0;
   font-size: 11.5px;
   color: var(--muted);
 }
@@ -5737,8 +5953,8 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  padding: 8px var(--list-px) 10px;
+  gap: var(--card-gap);
+  padding: var(--card-py) var(--list-px);
   border-bottom: 1px solid var(--hair);
 }
 .topic-filter-bar .s-seg button { padding: 4px 8px; font-size: 11.5px; }
@@ -6033,7 +6249,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: var(--card-gap) 12px;
   margin: 14px 18px 10px;
   flex-shrink: 0;
 }
@@ -6087,7 +6303,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: flex-start;
   gap: 2px 10px;
   width: 100%;
-  padding: 8px 34px 8px 8px;
+  padding: var(--card-py) 34px var(--card-py) 8px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -6360,7 +6576,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   border-radius: 7px;
   border: 1px solid var(--accent);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-family: var(--ui);
   font-size: 14px;
   font-weight: 500;
