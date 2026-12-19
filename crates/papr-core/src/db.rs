@@ -9,7 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use rusqlite_migration::{M, Migrations};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 
 /// Append-only schema migrations. Never edit a shipped migration — add a new one.
@@ -674,6 +675,26 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
             );
             "#,
         ),
+        // v37: block-level translation checkpoint cache. Stores deterministic
+        // source-block-keyed translated HTML fragments (`b0`, `b1`, … for
+        // standard articles; `t0`, `t1`, … for tweet cards) so bilingual mode
+        // interleaves paragraphs accurately and interrupted multi-batch
+        // translations resume from completed blocks.
+        M::up(
+            r#"
+            CREATE TABLE article_translation_blocks (
+                article_id      INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                lang            TEXT    NOT NULL,
+                block_key       TEXT    NOT NULL,
+                source_hash     TEXT    NOT NULL,
+                translated_html TEXT    NOT NULL,
+                updated_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (article_id, lang, block_key)
+            );
+            CREATE INDEX idx_article_translation_blocks_lookup
+                ON article_translation_blocks(article_id, lang);
+            "#,
+        ),
     ])
 });
 
@@ -779,6 +800,58 @@ struct DbPoolInner {
     reader_sem: std::sync::Arc<tokio::sync::Semaphore>,
     readers: std::sync::Mutex<Vec<Connection>>,
     reader_count: usize,
+    write_revision: AtomicU64,
+    db_path: Option<PathBuf>,
+}
+
+/// Computes a fast, zero-SQLite-query fingerprint of a file-backed database
+/// and its WAL/SHM sidecars so external writers (such as `papr-cli`) also
+/// invalidate revision-gated HTTP caches.
+///
+/// Only the main DB file metadata, `-wal` file metadata, and the 48-byte
+/// `WalIndexHdr` (`aHdr[0]`) of `-shm` are hashed. Reader marks live later in
+/// `-shm` (offset 96+), so read-only queries leave this fingerprint unchanged.
+fn external_file_fingerprint(path: &Path) -> u64 {
+    use std::io::Read;
+
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+
+    let mix_meta = |p: &Path, mix: &mut dyn FnMut(&[u8])| {
+        if let Ok(meta) = std::fs::metadata(p) {
+            mix(&meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                    mix(&dur.as_secs().to_le_bytes());
+                    mix(&dur.subsec_nanos().to_le_bytes());
+                }
+            }
+        } else {
+            mix(&[0u8]);
+        }
+    };
+
+    mix_meta(path, &mut mix);
+
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    mix_meta(Path::new(&wal_os), &mut mix);
+
+    let mut shm_os = path.as_os_str().to_os_string();
+    shm_os.push("-shm");
+    if let Ok(mut f) = std::fs::File::open(Path::new(&shm_os)) {
+        let mut hdr = [0u8; 48];
+        if let Ok(n) = f.read(&mut hdr) {
+            mix(&hdr[..n]);
+        }
+    }
+
+    hash
 }
 
 struct ReaderGuard {
@@ -863,11 +936,23 @@ impl DbPool {
         let readers = (0..reader_count)
             .map(|_| open_reader(path))
             .collect::<AppResult<Vec<_>>>()?;
-        Ok(Self::from_connections(writer, readers))
+        Ok(Self::from_connections_with_path(
+            writer,
+            readers,
+            Some(path.to_path_buf()),
+        ))
     }
 
     /// Wrap an already-opened writer and non-empty set of reader connections.
     pub fn from_connections(writer: Connection, readers: Vec<Connection>) -> Self {
+        Self::from_connections_with_path(writer, readers, None)
+    }
+
+    fn from_connections_with_path(
+        writer: Connection,
+        readers: Vec<Connection>,
+        db_path: Option<PathBuf>,
+    ) -> Self {
         assert!(
             !readers.is_empty(),
             "DbPool requires at least one reader connection"
@@ -880,7 +965,27 @@ impl DbPool {
                 reader_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(reader_count)),
                 readers: std::sync::Mutex::new(readers),
                 reader_count,
+                write_revision: AtomicU64::new(1),
+                db_path,
             }),
+        }
+    }
+
+    /// Monotonic write revision counter incremented whenever [`Self::write_mut`]
+    /// commits a SQLite modification (`conn.total_changes()` increases).
+    pub fn revision(&self) -> u64 {
+        self.inner.write_revision.load(Ordering::Acquire)
+    }
+
+    /// Revision token suitable for HTTP `ETag` generation. Combines the
+    /// in-process [`Self::revision`] with a fast file/WAL fingerprint when the
+    /// pool is backed by a file on disk, so external SQLite writes (such as CLI
+    /// mutations) invalidate caches without executing any SQLite query.
+    pub fn revision_token(&self) -> String {
+        let rev = self.revision();
+        match &self.inner.db_path {
+            Some(path) => format!("{rev}-{:016x}", external_file_fingerprint(path)),
+            None => rev.to_string(),
         }
     }
 
@@ -976,7 +1081,12 @@ impl DbPool {
         };
         match tokio::task::spawn_blocking(move || {
             let conn = guard.conn.as_mut().expect("WriterGuard missing connection");
-            f(conn)
+            let changes_before = conn.total_changes();
+            let result = f(conn);
+            if conn.is_autocommit() && conn.total_changes() != changes_before {
+                guard.inner.write_revision.fetch_add(1, Ordering::Release);
+            }
+            result
         })
         .await
         {
@@ -4692,6 +4802,7 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 translated_html: r.get(15)?,
                 translated_lang: r.get(16)?,
                 translated_title: r.get(17)?,
+                translated_blocks: Vec::new(),
                 enclosures: Vec::new(),
                 tags: Vec::new(),
                 article_kind: r.get(18)?,
@@ -4713,6 +4824,9 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
         .collect::<Result<Vec<_>, _>>()?;
     detail.tags = tags_for_article(conn, id)?;
     detail.triage = article_triage_meta(conn, id)?;
+    if let Some(lang) = detail.translated_lang.as_deref() {
+        detail.translated_blocks = get_translation_blocks(conn, id, lang, None)?;
+    }
     // AI-merged digests carry their provenance: the ordered list of original
     // articles (snapshot title/feed/url survive the original's deletion via
     // `ON DELETE SET NULL`), driving the reader's in-app citation jumps.
@@ -4884,6 +4998,108 @@ pub fn set_translation(
         "UPDATE articles SET translated_html = ?2, translated_lang = ?3,
                               translated_title = ?4 WHERE id = ?1",
         params![id, html, lang, title],
+    )?;
+    Ok(())
+}
+
+/// Load cached block-keyed translations for an article and target language.
+/// When `source_hash` is `Some`, only rows matching that source content hash
+/// are returned (preventing stale block checkpoints from being reused after
+/// full-text extraction or feed refresh alters the source body).
+pub fn get_translation_blocks(
+    conn: &Connection,
+    article_id: i64,
+    lang: &str,
+    source_hash: Option<&str>,
+) -> AppResult<Vec<TranslatedBlock>> {
+    let mut rows = Vec::new();
+    match source_hash {
+        Some(hash) => {
+            let mut stmt = conn.prepare(
+                "SELECT block_key, translated_html
+                 FROM article_translation_blocks
+                 WHERE article_id = ?1 AND lang = ?2 AND source_hash = ?3
+                 ORDER BY rowid ASC",
+            )?;
+            let mapped = stmt.query_map(params![article_id, lang, hash], |r| {
+                Ok(TranslatedBlock {
+                    key: r.get(0)?,
+                    html: r.get(1)?,
+                })
+            })?;
+            for item in mapped {
+                rows.push(item?);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                "SELECT block_key, translated_html
+                 FROM article_translation_blocks
+                 WHERE article_id = ?1 AND lang = ?2
+                 ORDER BY rowid ASC",
+            )?;
+            let mapped = stmt.query_map(params![article_id, lang], |r| {
+                Ok(TranslatedBlock {
+                    key: r.get(0)?,
+                    html: r.get(1)?,
+                })
+            })?;
+            for item in mapped {
+                rows.push(item?);
+            }
+        }
+    }
+    Ok(rows)
+}
+
+/// Checkpoint one batch of translated block pairs for `(article_id, lang)` so
+/// an interrupted long-article translation can resume from finished blocks.
+pub fn upsert_translation_blocks(
+    conn: &Connection,
+    article_id: i64,
+    lang: &str,
+    source_hash: &str,
+    blocks: &[TranslatedBlock],
+) -> AppResult<()> {
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    {
+        let mut stmt = tx.prepare(
+            "INSERT INTO article_translation_blocks
+                (article_id, lang, block_key, source_hash, translated_html, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'))
+             ON CONFLICT(article_id, lang, block_key) DO UPDATE SET
+                source_hash = excluded.source_hash,
+                translated_html = excluded.translated_html,
+                updated_at = datetime('now')",
+        )?;
+        for block in blocks {
+            stmt.execute(params![
+                article_id,
+                lang,
+                block.key,
+                source_hash,
+                block.html
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Drop cached block-level translations for `(article_id, lang)` (used when
+/// forcing a fresh re-translation with a different engine or after legacy
+/// cache upgrade).
+pub fn clear_translation_blocks(
+    conn: &Connection,
+    article_id: i64,
+    lang: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "DELETE FROM article_translation_blocks WHERE article_id = ?1 AND lang = ?2",
+        params![article_id, lang],
     )?;
     Ok(())
 }
@@ -9678,9 +9894,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v36 (`html_selector_recipes`);
+        // `to_latest` now includes v37 (`article_translation_blocks`);
         // v29's own tables are asserted below.
-        assert_eq!(version, 36);
+        assert_eq!(version, 37);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -9710,7 +9926,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 36);
+        assert_eq!(version, 37);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -9800,7 +10016,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 36);
+        assert_eq!(version, 37);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -9875,7 +10091,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 36);
+        assert_eq!(version, 37);
 
         let old_index: i64 = conn
             .query_row(
@@ -10038,7 +10254,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 36);
+        assert_eq!(version, 37);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -10059,7 +10275,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 36);
+        assert_eq!(version, 37);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -10099,7 +10315,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 36);
+        assert_eq!(version, 37);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -10389,7 +10605,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 36);
+        assert_eq!(version, 37);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -10400,8 +10616,79 @@ mod tests {
     }
 
     #[test]
+    fn migration_v37_applies_cleanly_from_v36() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 36).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 37);
+        assert!(
+            conn.prepare(
+                "SELECT article_id, lang, block_key, source_hash, translated_html
+                 FROM article_translation_blocks LIMIT 0"
+            )
+            .is_ok(),
+            "v37 creates article_translation_blocks table"
+        );
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_article_translation_blocks_lookup'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1, "v37 creates idx_article_translation_blocks_lookup");
+    }
+
+    #[test]
+    fn translation_blocks_checkpoint_resume_and_clear() {
+        let (conn, article_id) = test_db();
+        let b0 = TranslatedBlock {
+            key: "b0".into(),
+            html: "<p>第一段</p>".into(),
+        };
+        let b1 = TranslatedBlock {
+            key: "b1".into(),
+            html: "<p>第二段</p>".into(),
+        };
+        upsert_translation_blocks(&conn, article_id, "zh", "hash-v1", &[b0.clone()]).unwrap();
+        // Matching source hash returns checkpointed blocks; mismatched hash returns empty.
+        assert_eq!(
+            get_translation_blocks(&conn, article_id, "zh", Some("hash-v1")).unwrap(),
+            vec![b0.clone()]
+        );
+        assert!(
+            get_translation_blocks(&conn, article_id, "zh", Some("hash-v2"))
+                .unwrap()
+                .is_empty()
+        );
+        // Upserting a second batch preserves the first and adds the new block.
+        upsert_translation_blocks(&conn, article_id, "zh", "hash-v1", &[b1.clone()]).unwrap();
+        assert_eq!(
+            get_translation_blocks(&conn, article_id, "zh", Some("hash-v1")).unwrap(),
+            vec![b0.clone(), b1.clone()]
+        );
+        // Setting the article translation makes get_article return translated_blocks.
+        set_translation(&conn, article_id, "<p>第一段</p><p>第二段</p>", "zh", Some("标题"))
+            .unwrap();
+        let detail = get_article(&conn, article_id).unwrap();
+        assert_eq!(detail.translated_blocks, vec![b0, b1]);
+        // Clearing drops only that language's blocks.
+        clear_translation_blocks(&conn, article_id, "zh").unwrap();
+        assert!(get_translation_blocks(&conn, article_id, "zh", None)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37] {
+        for version in [
+            0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+        ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -10412,7 +10699,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(36)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(37)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -10424,27 +10711,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 37 {
+            if version == 38 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 37).unwrap();
+                conn.pragma_update(None, "user_version", 38).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 37 {
+            if version == 38 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    37
+                    38
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    36
+                    37
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -16933,6 +17220,65 @@ mod tests {
             );
             assert!(!plan.contains("SCAN"), "no table scan expected:\n{plan}");
         }
+    }
+
+    #[tokio::test]
+    async fn db_pool_revision_tracks_writes_and_external_wal_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("revision-test.db");
+        let pool = DbPool::open_with_readers(&db_path, 2).unwrap();
+
+        let rev0 = pool.revision();
+        let tok0 = pool.revision_token();
+
+        // Read-only operations must not bump revision or revision_token.
+        let count: i64 = pool
+            .read(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0))
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(count, 0);
+        assert_eq!(pool.revision(), rev0);
+        assert_eq!(pool.revision_token(), tok0);
+
+        // A write_mut that makes no row changes must not bump revision.
+        pool.write_mut(|conn| {
+            let _: i64 = conn
+                .query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0))
+                .unwrap();
+        })
+        .await;
+        assert_eq!(pool.revision(), rev0);
+
+        // A real write through write_mut increments revision and changes token.
+        pool.write_mut(|conn| {
+            create_folder(conn, "Tech").unwrap();
+        })
+        .await;
+        let rev1 = pool.revision();
+        let tok1 = pool.revision_token();
+        assert_eq!(rev1, rev0 + 1);
+        assert_ne!(tok1, tok0);
+
+        // Subsequent reads keep revision and token stable.
+        let folders = pool.read(|conn| list_folders(conn).unwrap()).await;
+        assert_eq!(folders.len(), 1);
+        assert_eq!(pool.revision(), rev1);
+        assert_eq!(pool.revision_token(), tok1);
+
+        // An external SQLite connection (simulating CLI mutation) invalidates
+        // revision_token without requiring any SQLite query on the pool.
+        let ext = Connection::open(&db_path).unwrap();
+        ext.pragma_update(None, "busy_timeout", 5000).unwrap();
+        create_folder(&ext, "External").unwrap();
+        drop(ext);
+
+        let tok2 = pool.revision_token();
+        assert_ne!(
+            tok2, tok1,
+            "external SQLite write must change revision_token"
+        );
     }
 
     #[test]
