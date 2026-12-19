@@ -23,7 +23,10 @@
   "crash": {
     "title": "問題が発生しました",
     "body": "アプリで予期しないエラーが発生しました。",
-    "reload": "再読み込み"
+    "reload": "再読み込み",
+    "paneTitle": "このパネルで問題が発生しました",
+    "paneBody": "他のパネルはそのまま使えます。このパネルの再試行をお試しください。",
+    "retry": "再試行"
   },
   "tagPicker": {
     "title": "この記事にタグを付ける",
@@ -280,6 +283,10 @@
     "imageSaveFailed": "画像を保存できませんでした",
     "imageSaved": "画像を保存しました",
     "loadError": "この記事を読み込めませんでした",
+    "imageUnavailable": "画像を読み込めませんでした",
+    "webviewErrorTitle": "元のページを開けませんでした",
+    "webviewErrorBody": "組み込みページビューの起動に失敗しました。再試行するか、リーダー表示に切り替えるか、ブラウザーで開いてください。",
+    "webviewSwitchToReader": "リーダー表示に切り替え",
     "emptyStartTitle": "まず、何から始めますか？",
     "emptyActionsLabel": "クイック操作",
     "emptySummarizeTimeline": "このタイムラインを要約",
