@@ -9,6 +9,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
+import { useToasts } from "../toast";
 import type { ArticleSummary } from "../types";
 import TriageDrawer from "./TriageDrawer";
 
@@ -161,5 +162,25 @@ describe("TriageDrawer", () => {
       vi.advanceTimersByTime(6100);
     });
     await waitFor(() => expect(h.dismiss).toHaveBeenCalledWith([1, 2]));
+  });
+
+  it("formats structured backend errors on rescue failure without [object Object]", async () => {
+    useToasts.getState().dismiss();
+    h.rescue.mockRejectedValueOnce({
+      code: "database",
+      detail: "database is locked",
+    });
+
+    const { getByText, getAllByText } = renderDrawer();
+    fireEvent.click(getByText(/Low relevance review/));
+    await waitFor(() => expect(getByText("榫卯书桌")).toBeTruthy());
+
+    fireEvent.click(getAllByText("Rescue")[0]);
+    await waitFor(() =>
+      expect(useToasts.getState().current?.tone).toBe("error"),
+    );
+    const toastText = useToasts.getState().current?.text ?? "";
+    expect(toastText).not.toContain("[object Object]");
+    expect(toastText).toContain("database is locked");
   });
 });

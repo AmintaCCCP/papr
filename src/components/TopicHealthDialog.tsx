@@ -325,28 +325,77 @@ export default function TopicHealthDialog({
                   </div>
                 )}
 
-                <label className="integ-field">
-                  <span>{t("topics.sensitivityLabel")}</span>
-                  <input
-                    type="range"
-                    min={0.84}
-                    max={0.9}
-                    step={0.02}
-                    value={threshold ?? 0.86}
-                    disabled={!thresholdReady}
-                    onChange={(e) => setThresholdDraft(Number(e.target.value))}
-                    onMouseUp={(e) =>
-                      commitThreshold(
-                        Number((e.target as HTMLInputElement).value),
-                      )
-                    }
-                    onKeyUp={(e) =>
-                      commitThreshold(
-                        Number((e.target as HTMLInputElement).value),
-                      )
-                    }
-                  />
-                </label>
+                {(() => {
+                  const currentThreshold = threshold ?? 0.86;
+                  const levelKey =
+                    currentThreshold <= 0.845
+                      ? "loose"
+                      : currentThreshold < 0.875
+                        ? "balanced"
+                        : "strict";
+                  const currentLabel =
+                    levelKey === "loose"
+                      ? t("topics.sensitivityLoose")
+                      : levelKey === "balanced"
+                        ? t("topics.sensitivityBalanced")
+                        : t("topics.sensitivityStrict");
+                  return (
+                    <div className="integ-field topic-sensitivity-field">
+                      <label
+                        className="topic-sensitivity-head"
+                        htmlFor="topic-health-sensitivity"
+                      >
+                        <span>{t("topics.sensitivityLabel")}</span>
+                        <span className="topic-sensitivity-value">
+                          {currentLabel} · {currentThreshold.toFixed(2)}
+                        </span>
+                      </label>
+                      <input
+                        id="topic-health-sensitivity"
+                        type="range"
+                        min={0.84}
+                        max={0.9}
+                        step={0.02}
+                        value={currentThreshold}
+                        aria-label={t("topics.sensitivityLabel")}
+                        aria-valuemin={0.84}
+                        aria-valuemax={0.9}
+                        aria-valuenow={currentThreshold}
+                        aria-valuetext={`${currentLabel} (${currentThreshold.toFixed(2)})`}
+                        disabled={!thresholdReady}
+                        onChange={(e) =>
+                          setThresholdDraft(Number(e.target.value))
+                        }
+                        onMouseUp={(e) =>
+                          commitThreshold(
+                            Number((e.target as HTMLInputElement).value),
+                          )
+                        }
+                        onKeyUp={(e) =>
+                          commitThreshold(
+                            Number((e.target as HTMLInputElement).value),
+                          )
+                        }
+                      />
+                      <div
+                        className="topic-sensitivity-scale"
+                        aria-hidden="true"
+                      >
+                        <span className={levelKey === "loose" ? "active" : ""}>
+                          {t("topics.sensitivityLoose")}
+                        </span>
+                        <span
+                          className={levelKey === "balanced" ? "active" : ""}
+                        >
+                          {t("topics.sensitivityBalanced")}
+                        </span>
+                        <span className={levelKey === "strict" ? "active" : ""}>
+                          {t("topics.sensitivityStrict")}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {!data.hasVectorEngine && (
                   <div className="topic-preview-muted">

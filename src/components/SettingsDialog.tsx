@@ -49,9 +49,10 @@ import {
   parseParsers,
   parserReady,
 } from "../lib/parsers";
-import { modCombo, modKey } from "../lib/platform";
+import { modCombo } from "../lib/platform";
 import { qrSvgDataUrl } from "../lib/qrcode";
 import { saveTextFile } from "../lib/save";
+import { formatShortcutKey, SHORTCUT_GROUPS } from "../lib/shortcuts";
 import { checkForUpdates } from "../lib/updater";
 import { type OpenMode, READER_BOUNDS, useUi } from "../store";
 import { reportError, toast } from "../toast";
@@ -3340,60 +3341,21 @@ function CustomEditor({
 /* ── shortcuts ───────────────────────────────────────────── */
 function ShortcutsSection() {
   const { t } = useTranslation();
-  const groups = [
-    {
-      title: t("settings.shortcuts.navigation"),
-      items: [
-        { desc: t("settings.shortcuts.nextArticle"), keys: ["J"] },
-        { desc: t("settings.shortcuts.prevArticle"), keys: ["K"] },
-        { desc: t("settings.shortcuts.openInBrowser"), keys: ["O"] },
-        { desc: t("settings.shortcuts.toggleRead"), keys: ["U"] },
-        { desc: t("settings.shortcuts.exitFocus"), keys: ["Esc"] },
-      ],
-    },
-    {
-      title: t("settings.shortcuts.actions"),
-      items: [
-        { desc: t("settings.shortcuts.star"), keys: ["S"] },
-        { desc: t("settings.shortcuts.readLater"), keys: ["B"] },
-        { desc: t("settings.shortcuts.aiSummary"), keys: ["I"] },
-        { desc: t("settings.shortcuts.markAllRead"), keys: ["⇧", "A"] },
-      ],
-    },
-    {
-      title: t("settings.shortcuts.view"),
-      items: [
-        { desc: t("settings.shortcuts.focusReading"), keys: ["F"] },
-        { desc: t("settings.shortcuts.hideRead"), keys: ["V"] },
-        { desc: t("settings.shortcuts.toggleTheme"), keys: ["⇧", "D"] },
-      ],
-    },
-    {
-      title: t("settings.shortcuts.global"),
-      items: [
-        { desc: t("settings.shortcuts.commandPalette"), keys: [modKey, "K"] },
-        { desc: t("settings.shortcuts.refreshAll"), keys: [modKey, "R"] },
-        { desc: t("settings.shortcuts.addFeed"), keys: ["A"] },
-        { desc: t("settings.shortcuts.openSettings"), keys: [modKey, ","] },
-      ],
-    },
-  ];
   return (
     <>
-      {groups.map((g) => (
-        <div className="settings-group" key={g.title}>
-          <h3 className="settings-group-title">{g.title}</h3>
+      {SHORTCUT_GROUPS.map((g) => (
+        <div className="settings-group" key={g.id}>
+          <h3 className="settings-group-title">{t(g.titleKey)}</h3>
           <div className="s-shortcuts">
-            {g.items.map((it, i) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-              <div className="s-shortcut" key={i}>
-                <span className="desc">{it.desc}</span>
+            {g.items.map((it) => (
+              <div className="s-shortcut" key={it.id}>
+                <span className="desc">{t(it.labelKey)}</span>
                 <span className="keys">
-                  {it.keys.map((k, j) => (
-                    // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                    <span className="s-key" key={j}>
-                      {k}
-                    </span>
+                  {it.keys.map((token, j) => (
+                    // biome-ignore lint/suspicious/noArrayIndexKey: static ordered key tokens
+                    <kbd className="s-key" key={j}>
+                      {formatShortcutKey(token)}
+                    </kbd>
                   ))}
                 </span>
               </div>

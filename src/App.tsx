@@ -49,6 +49,7 @@ const RsshubMarketplaceDialog = lazy(
   () => import("./components/RsshubMarketplaceDialog"),
 );
 const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
+const ShortcutsOverlay = lazy(() => import("./components/ShortcutsOverlay"));
 
 // The accent per (palette, mode), fed to --accent / --accent-soft / --accent-ink.
 // `accent` is the mark, `soft` the active-row/selection wash, `ink` text on that
@@ -156,6 +157,7 @@ export default function App() {
 
   const [refreshing, setRefreshing] = useState(false);
   const [cpOpen, setCpOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [settings, setSettings] = useState<{ open: boolean; section?: string }>(
     {
       open: false,
@@ -182,6 +184,7 @@ export default function App() {
   useEffect(() => {
     setModalOpen(
       cpOpen ||
+        shortcutsOpen ||
         settings.open ||
         addFeed ||
         explore ||
@@ -192,6 +195,7 @@ export default function App() {
     );
   }, [
     cpOpen,
+    shortcutsOpen,
     settings.open,
     addFeed,
     explore,
@@ -769,6 +773,20 @@ export default function App() {
       )
         return;
 
+      if (
+        e.key === "?" &&
+        !e.altKey &&
+        !isComposingKey(e) &&
+        tag !== "SELECT" &&
+        !(e.target as HTMLElement | null)?.isContentEditable &&
+        useUi.getState().topicModalCount === 0 &&
+        !document.querySelector(".lightbox")
+      ) {
+        e.preventDefault();
+        setShortcutsOpen(true);
+        return;
+      }
+
       // Alt+← returns along the reader's in-app citation back stack (the
       // sticky back bar's keyboard twin). Guarded against the image lightbox
       // too — the overlay selector above doesn't include `.lightbox`, and ←
@@ -988,6 +1006,7 @@ export default function App() {
         className="pane-error--modal"
         resetKeys={[
           cpOpen,
+          shortcutsOpen,
           settings.open,
           settings.section,
           addFeed,
@@ -998,6 +1017,7 @@ export default function App() {
         ]}
         onDismiss={() => {
           setCpOpen(false);
+          setShortcutsOpen(false);
           setSettings({ open: false });
           setAddFeed(false);
           setAddFeedUrl(undefined);
@@ -1016,6 +1036,10 @@ export default function App() {
               onNavigateFeed={navigateFeed}
               onNavigateArticle={navigateArticle}
             />
+          )}
+
+          {shortcutsOpen && (
+            <ShortcutsOverlay onClose={() => setShortcutsOpen(false)} />
           )}
 
           {settings.open && (
@@ -1246,6 +1270,7 @@ export function ToastHost() {
           type="button"
           className="toast-dismiss"
           aria-label={t("common.close")}
+          title={t("common.close")}
           onClick={() => dismissToast(item.id, "close")}
         >
           <Icon name="x" size={13} />

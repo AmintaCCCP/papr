@@ -541,6 +541,7 @@ export default function TopicTimelineView({
             type="button"
             onClick={dismissHint}
             aria-label={t("common.close")}
+            title={t("common.close")}
           >
             ×
           </button>
