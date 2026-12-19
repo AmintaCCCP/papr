@@ -272,6 +272,25 @@ export function extractSentencesFromElement(
   return out;
 }
 
+const SKIPPED_BLOCK_RE =
+  /<(script|style|noscript|svg|template|iframe|video|audio|canvas|object|nav|button|select|textarea)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const HTML_TAG_RE = /<[^>]*>/g;
+const HTML_ENTITY_RE = /&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);/gi;
+
+/**
+ * Lightweight, DOMParser-free check for whether an HTML string contains any
+ * speakable letters or numbers. Used to gate the Read Aloud button without
+ * re-parsing the full article DOM on open or across streaming updates.
+ */
+export function hasReadableHtmlText(html: string): boolean {
+  if (!html) return false;
+  const stripped = html
+    .replace(SKIPPED_BLOCK_RE, " ")
+    .replace(HTML_TAG_RE, " ")
+    .replace(HTML_ENTITY_RE, " ");
+  return HAS_SPOKEN_CHARS.test(stripped);
+}
+
 /**
  * Extract ordered spoken sentences from an HTML string (used when the reader
  * body element is not currently mounted, e.g. while in web view).

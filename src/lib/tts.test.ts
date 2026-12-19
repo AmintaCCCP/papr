@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   extractSentencesFromElement,
   extractSentencesFromHtml,
   findSentenceAtPoint,
+  hasReadableHtmlText,
   resolveVoice,
 } from "./tts";
 
@@ -74,6 +75,24 @@ describe("tts sentence extraction", () => {
       expect(hit?.text).toBe("Second paragraph sentence.");
     } finally {
       root.remove();
+    }
+  });
+
+  it("checks readable HTML text without invoking DOMParser", () => {
+    const parseSpy = vi.spyOn(DOMParser.prototype, "parseFromString");
+    try {
+      expect(hasReadableHtmlText("")).toBe(false);
+      expect(hasReadableHtmlText("<p>&nbsp;&amp;...</p>")).toBe(false);
+      expect(
+        hasReadableHtmlText(
+          '<figure><img src="photo.jpg" alt="Ignored alt" /></figure><script>const x = 1;</script><style>.a { color: red; }</style>',
+        ),
+      ).toBe(false);
+      expect(hasReadableHtmlText("<p>Hello world.</p>")).toBe(true);
+      expect(hasReadableHtmlText("<p>第一句话。</p>")).toBe(true);
+      expect(parseSpy).not.toHaveBeenCalled();
+    } finally {
+      parseSpy.mockRestore();
     }
   });
 });

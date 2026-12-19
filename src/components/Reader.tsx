@@ -45,6 +45,7 @@ import {
   extractSentencesFromElement,
   extractSentencesFromHtml,
   findSentenceAtPoint,
+  hasReadableHtmlText,
 } from "../lib/tts";
 import { usePlayer } from "../player";
 import { useUi } from "../store";
@@ -1419,8 +1420,8 @@ function Reader({ onToast }: Props) {
   const ttsLangHint = showTranslation ? targetLang : undefined;
   const ttsBodyKey = preparedBody;
   const hasReadableText = useMemo(
-    () => extractSentencesFromHtml(preparedBody, ttsLangHint).length > 0,
-    [preparedBody, ttsLangHint],
+    () => hasReadableHtmlText(preparedBody),
+    [preparedBody],
   );
   const isTtsForArticle =
     playerTrack?.kind === "tts" &&
