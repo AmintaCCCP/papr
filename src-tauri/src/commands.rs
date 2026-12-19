@@ -83,6 +83,145 @@ pub async fn list_feeds(state: State<'_, AppState>) -> AppResult<Vec<Feed>> {
     state.db.read(db::list_feeds).await
 }
 
+#[derive(Clone, Copy)]
+enum SubscriptionGate {
+    Parser(&'static str),
+    RsshubEngine { installed: bool },
+}
+
+fn check_subscription_gate_on_conn(
+    conn: &rusqlite::Connection,
+    gate: SubscriptionGate,
+    feed_url: &str,
+) -> AppResult<()> {
+    match gate {
+        SubscriptionGate::Parser(id) if !parsers::parser_enabled(conn, id) => {
+            return Err(AppError::code("parserDisabled"));
+        }
+        SubscriptionGate::RsshubEngine { installed: false } => {
+            return Err(AppError::code(rsshub::engine::CODE_ENGINE_MISSING));
+        }
+        _ => {}
+    }
+    if db::find_feed_by_url(conn, feed_url)?.is_some() {
+        return Err(AppError::code("alreadySubscribed"));
+    }
+    Ok(())
+}
+
+async fn check_subscription_gate(
+    db: &db::DbPool,
+    gate: SubscriptionGate,
+    feed_url: &str,
+) -> AppResult<()> {
+    if let SubscriptionGate::RsshubEngine { installed: false } = gate {
+        return Err(AppError::code(rsshub::engine::CODE_ENGINE_MISSING));
+    }
+    let feed_url = feed_url.to_string();
+    db.read(move |conn| check_subscription_gate_on_conn(conn, gate, &feed_url))
+        .await
+}
+
+struct PersistSubscription<'a> {
+    feed_url: String,
+    site_url: Option<String>,
+    title: String,
+    description: Option<String>,
+    favicon_url: Option<String>,
+    source_type: SourceType,
+    folder_id: Option<i64>,
+    articles: &'a [db::NewArticle],
+    check_duplicate: bool,
+    defer_topic_matching: bool,
+}
+
+struct PersistedSubscription {
+    feed: Feed,
+    post_effects: Vec<db::PostCommitRuleEffect>,
+}
+
+fn persist_subscription<F>(
+    conn: &rusqlite::Connection,
+    input: PersistSubscription<'_>,
+    on_before_commit: F,
+) -> AppResult<PersistedSubscription>
+where
+    F: FnOnce(&rusqlite::Transaction<'_>, i64),
+{
+    let tx = conn.unchecked_transaction()?;
+    if input.check_duplicate && db::find_feed_by_url(&tx, &input.feed_url)?.is_some() {
+        return Err(AppError::code("alreadySubscribed"));
+    }
+    let feed_id = db::insert_feed(
+        &tx, &input.feed_url, input.site_url.as_deref(), &input.title,
+        input.description.as_deref(), input.source_type, input.folder_id,
+    )?;
+    if let Some(fav) = &input.favicon_url {
+        db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
+    }
+    let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+    let rules = db::active_rules(&tx).unwrap_or_default();
+
+    let (landed, post_effects) = if input.defer_topic_matching {
+        let (mut landed, mut post_effects) = (Vec::new(), Vec::new());
+        for article in input.articles {
+            let Some(effects) = db::article_precheck(&tx, feed_id, article, dedup, &rules)? else {
+                continue;
+            };
+            if let Some(id) = db::insert_article_with_effects(&tx, feed_id, article, &effects)? {
+                landed.push(id);
+                if let Some(p) = db::PostCommitRuleEffect::from_effects(id, &article.title, &effects) {
+                    post_effects.push(p);
+                }
+            }
+        }
+        (landed, post_effects)
+    } else {
+        let s = db::upsert_articles_in_tx(
+            &tx, feed_id, input.articles, dedup, &rules, db::BatchErrorMode::FailFast,
+        )?;
+        (Vec::new(), s.post_effects)
+    };
+
+    on_before_commit(&tx, feed_id);
+
+    let (unread, last_fetched_at) = if input.defer_topic_matching {
+        tx.commit()?;
+        for id in &landed {
+            let _ = topics::match_single_article_all_topics(conn, *id);
+        }
+        let unread = db::count_feed_unread(conn, feed_id)?;
+        let _ = db::touch_feed(conn, feed_id);
+        (unread, db::feed_last_fetched(conn, feed_id).ok().flatten())
+    } else {
+        let _ = db::touch_feed(&tx, feed_id);
+        let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
+        let unread = db::count_feed_unread(&tx, feed_id)?;
+        tx.commit()?;
+        (unread, last_fetched_at)
+    };
+
+    Ok(PersistedSubscription {
+        feed: Feed {
+            id: feed_id,
+            feed_url: input.feed_url,
+            site_url: input.site_url,
+            title: input.title,
+            description: input.description,
+            favicon_url: input.favicon_url,
+            folder_id: input.folder_id,
+            source_type: input.source_type.as_str().to_string(),
+            last_fetched_at,
+            fetch_error: None,
+            unread_count: unread,
+            refresh_interval_min: None,
+            auto_translate: false,
+            open_mode: None,
+        },
+        post_effects,
+    })
+}
+
 /// Subscribe to a feed. Accepts either a feed URL or a website URL (in which
 /// case we auto-discover the feed). Also recognizes multi-source URLs —
 /// YouTube channels, subreddits, Mastodon profiles — and rewrites them to the
@@ -186,75 +325,25 @@ pub async fn add_feed(
     });
 
     // Step 4: persist.
-    let (feed, post_effects) = state
+    let persisted = state
         .db
-        .write(move |conn| -> AppResult<(Feed, Vec<db::PostCommitRuleEffect>)> {
-            let tx = conn.unchecked_transaction()?;
-            if db::find_feed_by_url(&tx, &feed_url)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url,
-                parsed.site_url.as_deref(),
-                &title,
-                parsed.description.as_deref(),
+        .write(move |conn| {
+            persist_subscription(conn, PersistSubscription {
+                feed_url,
+                site_url: parsed.site_url,
+                title,
+                description: parsed.description,
+                favicon_url: favicon,
                 source_type,
                 folder_id,
-            )?;
-            if let Some(fav) = &favicon {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
-            }
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            let summary = db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &parsed.articles,
-                dedup,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            // Record that the feed was just fetched. `add_feed` fetches the document
-            // here in step 1/2, so without this `last_fetched_at` would stay NULL —
-            // the feed would wrongly read as "never refreshed" until the next
-            // scheduler tick, and the tick would also re-fetch it in full a moment
-            // after this add. (The conditional-GET revalidators are not captured —
-            // `fetch::get` does not surface ETag / Last-Modified — so the next poll
-            // does one full GET before it can store them; that is a single missed
-            // optimisation, not incorrect behaviour, and many feeds send no ETag at
-            // all.)
-            let _ = db::touch_feed(&tx, feed_id);
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            // Count actual unread rows rather than tallying insertions: keeps the
-            // returned `unread_count` aligned with the sidebar's `list_feeds` count
-            // regardless of how filter rules pre-set article state.
-            let unread = db::count_feed_unread(&tx, feed_id)?;
-            tx.commit()?;
-
-            Ok((
-                Feed {
-                    id: feed_id,
-                    feed_url,
-                    site_url: parsed.site_url,
-                    title,
-                    description: parsed.description,
-                    favicon_url: favicon,
-                    folder_id,
-                    source_type: source_type.as_str().to_string(),
-                    last_fetched_at,
-                    fetch_error: None,
-                    unread_count: unread,
-                    refresh_interval_min: None,
-                    auto_translate: false,
-                    open_mode: None,
-                },
-                summary.post_effects,
-            ))
+                articles: &parsed.articles,
+                check_duplicate: true,
+                defer_topic_matching: false,
+            }, |_, _| {})
         })
         .await?;
-    crate::integrations::spawn_post_commit_rule_effects(&app, post_effects);
-    Ok(feed)
+    crate::integrations::spawn_post_commit_rule_effects(&app, persisted.post_effects);
+    Ok(persisted.feed)
 }
 
 /// Preview an HTML page with auto-suggested repeating containers or a
@@ -470,19 +559,7 @@ async fn add_x_feed(
 ) -> AppResult<Feed> {
     // Enabled + duplicate checks come from the read pool; only the persist
     // step below takes the writer.
-    let feed_url_check = feed_url.to_string();
-    state
-        .db
-        .read(move |conn| {
-            if !parsers::parser_enabled(conn, parsers::X) {
-                return Err(AppError::code("parserDisabled"));
-            }
-            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            Ok(())
-        })
-        .await?;
+    check_subscription_gate(&state.db, SubscriptionGate::Parser(parsers::X), feed_url).await?;
     let (auth_token, ct0) = state
         .db
         .read(parsers::x_credentials)
@@ -503,96 +580,30 @@ async fn add_x_feed(
             .map_err(parsers::x::XError::into_app_error)?;
 
     let feed_url_owned = feed_url.to_string();
-    let (feed, post_effects) = state
+    let feed_title = match page.profile.display_name.trim() {
+        "" => handle.clone(),
+        name => name.to_string(),
+    };
+    let articles: Vec<db::NewArticle> = page.tweets.iter().map(parsers::x::tweet_to_article).collect();
+    let persisted = state
         .db
-        .write(move |conn| -> AppResult<(Feed, Vec<db::PostCommitRuleEffect>)> {
-            // The whole ingest is one transaction: the feed row, the article rows and
-            // the parser state (with its enriched-article marks) land together or not
-            // at all. An article-row failure mid-way with only the feed row committed
-            // would leave a half-subscribed feed — re-subscribing it hits
-            // `alreadySubscribed` with zero articles. The state rides in the same
-            // transaction so the marks can never outlive the rows they were made
-            // for; queryId / rest_id caches are pure accelerators but cost nothing to
-            // keep honest here.
-            let tx = conn.unchecked_transaction()?;
-            // 作者显示名（为空时回退到 handle）作为 feed 标题；avatar 作为 favicon
-            //（请求 x.com 同样需要登录 Cookie）。
-            let feed_title = match page.profile.display_name.trim() {
-                "" => handle.clone(),
-                name => name.to_string(),
-            };
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url_owned,
-                Some(&feed_url_owned),
-                &feed_title,
-                page.profile.bio.as_deref(),
-                SourceType::X,
+        .write(move |conn| {
+            persist_subscription(conn, PersistSubscription {
+                site_url: Some(feed_url_owned.clone()),
+                feed_url: feed_url_owned,
+                title: feed_title,
+                description: page.profile.bio,
+                favicon_url: page.profile.avatar,
+                source_type: SourceType::X,
                 folder_id,
-            )?;
-            if let Some(avatar) = &page.profile.avatar {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(avatar))?;
-            }
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            let mut landed = Vec::new();
-            let mut post_effects = Vec::new();
-            for tweet in &page.tweets {
-                let article = parsers::x::tweet_to_article(tweet);
-                let Some(effects) = db::article_precheck(&tx, feed_id, &article, dedup, &rules)?
-                else {
-                    continue;
-                };
-                let new_id = db::insert_article_with_effects(&tx, feed_id, &article, &effects)?;
-                if let Some(article_id) = new_id {
-                    landed.push(article_id);
-                    if let Some(post) =
-                        db::PostCommitRuleEffect::from_effects(article_id, &article.title, &effects)
-                    {
-                        post_effects.push(post);
-                    }
-                }
-            }
-            parser_state.save(&tx);
-            tx.commit()?;
-            // Zero-LLM topic attribution for the rows that just landed, as ingest
-            // does. Best effort: a matching failure must never fail the import.
-            for article_id in &landed {
-                let _ = topics::match_single_article_all_topics(conn, *article_id);
-            }
-            // Count actual unread rows rather than tallying insertions — a filter
-            // rule may pre-mark fetched tweets read, and the returned `unread_count`
-            // must agree with the sidebar's `list_feeds` count (same reasoning as
-            // `add_feed`).
-            let unread = db::count_feed_unread(conn, feed_id)?;
-            // The timeline fetch above is a genuine refresh — record it so the
-            // scheduler does not immediately re-fetch (mirrors `add_feed`).
-            let _ = db::touch_feed(conn, feed_id);
-            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
-
-            Ok((
-                Feed {
-                    id: feed_id,
-                    feed_url: feed_url_owned.clone(),
-                    site_url: Some(feed_url_owned),
-                    title: feed_title,
-                    description: page.profile.bio,
-                    favicon_url: page.profile.avatar,
-                    folder_id,
-                    source_type: SourceType::X.as_str().to_string(),
-                    last_fetched_at,
-                    fetch_error: None,
-                    unread_count: unread,
-                    refresh_interval_min: None,
-                    auto_translate: false,
-                    open_mode: None,
-                },
-                post_effects,
-            ))
+                articles: &articles,
+                check_duplicate: false,
+                defer_topic_matching: true,
+            }, |tx, _| parser_state.save(tx))
         })
         .await?;
-    crate::integrations::spawn_post_commit_rule_effects(app, post_effects);
-    Ok(feed)
+    crate::integrations::spawn_post_commit_rule_effects(app, persisted.post_effects);
+    Ok(persisted.feed)
 }
 
 /// Result of the settings "test connection" probe for one parser.
@@ -656,18 +667,7 @@ async fn add_xiaohongshu_feed(
     feed_url: &str,
     folder_id: Option<i64>,
 ) -> AppResult<Feed> {
-    let feed_url_check = feed_url.to_string();
-    state
-        .db
-        .read(move |conn| {
-            if !parsers::parser_enabled(conn, parsers::XIAOHONGSHU) {
-                return Err(AppError::code("parserDisabled"));
-            }
-            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            Ok(())
-        })
+    check_subscription_gate(&state.db, SubscriptionGate::Parser(parsers::XIAOHONGSHU), feed_url)
         .await?;
     let cookie = state
         .db
@@ -730,62 +730,27 @@ async fn add_xiaohongshu_feed(
     state
         .db
         .write(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            // 昵称 as feed title, bio as description, avatar as favicon — the same
-            // contract the X parser uses.
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url_owned,
-                Some(&feed_url_owned),
-                &page.profile.nickname,
-                page.profile.desc.as_deref(),
-                SourceType::Xiaohongshu,
-                folder_id,
-            )?;
-            if let Some(avatar) = &page.profile.avatar {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(avatar))?;
-            }
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &articles,
-                dedup,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            // Notes beyond the add-time detail cap wait in the parser state's pending
-            // queue under their real feed id; the refresh leg retries them (also
-            // covering any detail fetch that failed above).
-            if !deferred.is_empty() {
-                let mut st = parsers::xiaohongshu::XhsState::load(&tx);
-                for note in deferred {
-                    st.enqueue(feed_id, note);
-                }
-                st.save(&tx);
-            }
-            let unread = db::count_feed_unread(&tx, feed_id)?;
-            let _ = db::touch_feed(&tx, feed_id);
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            tx.commit()?;
-
-            Ok(Feed {
-                id: feed_id,
-                feed_url: feed_url_owned.clone(),
-                site_url: Some(feed_url_owned),
+            persist_subscription(conn, PersistSubscription {
+                site_url: Some(feed_url_owned.clone()),
+                feed_url: feed_url_owned,
                 title: page.profile.nickname,
                 description: page.profile.desc,
                 favicon_url: page.profile.avatar,
+                source_type: SourceType::Xiaohongshu,
                 folder_id,
-                source_type: SourceType::Xiaohongshu.as_str().to_string(),
-                last_fetched_at,
-                fetch_error: None,
-                unread_count: unread,
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
+                articles: &articles,
+                check_duplicate: false,
+                defer_topic_matching: false,
+            }, |tx, feed_id| {
+                if !deferred.is_empty() {
+                    let mut st = parsers::xiaohongshu::XhsState::load(tx);
+                    for note in deferred {
+                        st.enqueue(feed_id, note);
+                    }
+                    st.save(tx);
+                }
             })
+            .map(|p| p.feed)
         })
         .await
 }
@@ -799,18 +764,7 @@ async fn add_kuaishou_feed(
     feed_url: &str,
     folder_id: Option<i64>,
 ) -> AppResult<Feed> {
-    let feed_url_check = feed_url.to_string();
-    state
-        .db
-        .read(move |conn| {
-            if !parsers::parser_enabled(conn, parsers::KUAISHOU) {
-                return Err(AppError::code("parserDisabled"));
-            }
-            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            Ok(())
-        })
+    check_subscription_gate(&state.db, SubscriptionGate::Parser(parsers::KUAISHOU), feed_url)
         .await?;
     let cookie = state
         .db
@@ -836,51 +790,19 @@ async fn add_kuaishou_feed(
     state
         .db
         .write(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            // 昵称 as feed title, bio as description, avatar as favicon.
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url_owned,
-                Some(&feed_url_owned),
-                &page.profile.name,
-                page.profile.bio.as_deref(),
-                SourceType::Kuaishou,
-                folder_id,
-            )?;
-            if let Some(avatar) = &page.profile.avatar {
-                db::update_feed_meta(&tx, feed_id, None, None, None, Some(avatar))?;
-            }
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &articles,
-                dedup,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            let unread = db::count_feed_unread(&tx, feed_id)?;
-            let _ = db::touch_feed(&tx, feed_id);
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            tx.commit()?;
-
-            Ok(Feed {
-                id: feed_id,
-                feed_url: feed_url_owned.clone(),
-                site_url: Some(feed_url_owned),
+            persist_subscription(conn, PersistSubscription {
+                site_url: Some(feed_url_owned.clone()),
+                feed_url: feed_url_owned,
                 title: page.profile.name,
                 description: page.profile.bio,
                 favicon_url: page.profile.avatar,
+                source_type: SourceType::Kuaishou,
                 folder_id,
-                source_type: SourceType::Kuaishou.as_str().to_string(),
-                last_fetched_at,
-                fetch_error: None,
-                unread_count: unread,
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
-            })
+                articles: &articles,
+                check_duplicate: false,
+                defer_topic_matching: false,
+            }, |_, _| {})
+            .map(|p| p.feed)
         })
         .await
 }
@@ -1150,19 +1072,8 @@ async fn add_rsshub_feed(
 ) -> AppResult<Feed> {
     // Engine + duplicate checks come from the read pool; only the persist
     // step takes the writer.
-    if !state.engine.installed() {
-        return Err(AppError::code(rsshub::engine::CODE_ENGINE_MISSING));
-    }
-    let feed_url_check = feed_url.to_string();
-    state
-        .db
-        .read(move |conn| {
-            if db::find_feed_by_url(conn, &feed_url_check)?.is_some() {
-                return Err(AppError::code("alreadySubscribed"));
-            }
-            Ok(())
-        })
-        .await?;
+    let gate = SubscriptionGate::RsshubEngine { installed: state.engine.installed() };
+    check_subscription_gate(&state.db, gate, feed_url).await?;
     let route = rsshub::route_from_url(feed_url)
         .filter(|r| !r.is_empty())
         .ok_or_else(|| AppError::code("rsshubRouteInvalid"))?;
@@ -1213,49 +1124,19 @@ async fn add_rsshub_feed(
     state
         .db
         .write(move |conn| {
-            let tx = conn.unchecked_transaction()?;
-            let feed_id = db::insert_feed(
-                &tx,
-                &feed_url_owned,
-                None,
-                &title,
-                parsed.description.as_deref(),
-                SourceType::Rsshub,
-                folder_id,
-            )?;
-            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
-            let rules = db::active_rules(&tx).unwrap_or_default();
-            db::upsert_articles_in_tx(
-                &tx,
-                feed_id,
-                &parsed.articles,
-                dedup,
-                &rules,
-                db::BatchErrorMode::FailFast,
-            )?;
-            let unread = db::count_feed_unread(&tx, feed_id)?;
-            // The route fetch above is a genuine refresh — record it so the
-            // scheduler does not immediately re-fetch (mirrors `add_feed`).
-            let _ = db::touch_feed(&tx, feed_id);
-            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
-            tx.commit()?;
-
-            Ok(Feed {
-                id: feed_id,
+            persist_subscription(conn, PersistSubscription {
                 feed_url: feed_url_owned,
                 site_url: None,
                 title,
                 description: parsed.description,
                 favicon_url: None,
+                source_type: SourceType::Rsshub,
                 folder_id,
-                source_type: SourceType::Rsshub.as_str().to_string(),
-                last_fetched_at,
-                fetch_error: None,
-                unread_count: unread,
-                refresh_interval_min: None,
-                auto_translate: false,
-                open_mode: None,
-            })
+                articles: &parsed.articles,
+                check_duplicate: false,
+                defer_topic_matching: false,
+            }, |_, _| {})
+            .map(|p| p.feed)
         })
         .await
 }
@@ -8441,5 +8322,102 @@ mod tests {
         assert!(rows[0].is_local);
         assert_eq!(rows[0].estimated_usd, 0.0);
         assert_eq!(db::current_month_cloud_usd(&conn).unwrap(), 0.0);
+    }
+
+    // --- extracted subscription helpers: gate & persistence ---
+
+    fn sample_article(guid: &str, title: &str) -> db::NewArticle {
+        db::NewArticle {
+            guid: guid.into(), url: Some(format!("https://example.com/{guid}")), title: title.into(),
+            author: None, summary: Some(format!("Summary for {title}")), content_html: None,
+            body_text: String::new(), image_url: None, published_at: None, enclosures: Vec::new(),
+        }
+    }
+
+    fn sample_sub<'a>(feed_url: &str, source_type: SourceType, articles: &'a [db::NewArticle]) -> PersistSubscription<'a> {
+        PersistSubscription {
+            feed_url: feed_url.into(), site_url: Some(feed_url.into()), title: "Feed".into(),
+            description: Some("Desc".into()), favicon_url: Some("https://example.com/fav.ico".into()),
+            source_type, folder_id: None, articles, check_duplicate: false, defer_topic_matching: false,
+        }
+    }
+
+    #[test]
+    fn subscription_gate_enforces_readiness_before_duplicate() {
+        let conn = crate::db::open(Path::new(":memory:")).unwrap();
+        let x_url = "https://x.com/alice";
+        db::insert_feed(&conn, x_url, Some(x_url), "Alice", None, SourceType::X, None).unwrap();
+
+        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), x_url).unwrap_err();
+        assert_eq!(err.code_str(), "parserDisabled");
+
+        db::set_setting(&conn, "parsers", r#"{"x":{"enabled":true}}"#).unwrap();
+        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), x_url).unwrap_err();
+        assert_eq!(err.code_str(), "alreadySubscribed");
+        check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), "https://x.com/bob").unwrap();
+
+        let rh_url = "rsshub://github/trending/daily";
+        db::insert_feed(&conn, rh_url, None, "GH", None, SourceType::Rsshub, None).unwrap();
+        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::RsshubEngine { installed: false }, rh_url).unwrap_err();
+        assert_eq!(err.code_str(), rsshub::engine::CODE_ENGINE_MISSING);
+        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::RsshubEngine { installed: true }, rh_url).unwrap_err();
+        assert_eq!(err.code_str(), "alreadySubscribed");
+        check_subscription_gate_on_conn(&conn, SubscriptionGate::RsshubEngine { installed: true }, "rsshub://github/trending/weekly").unwrap();
+    }
+
+    #[test]
+    fn persist_subscription_handles_standard_duplicate_and_rsshub_none_meta() {
+        let conn = crate::db::open(Path::new(":memory:")).unwrap();
+        let articles = vec![sample_article("g1", "Hello"), sample_article("g2", "World")];
+
+        let mut input = sample_sub("https://example.com/feed.xml", SourceType::Rss, &articles);
+        input.check_duplicate = true;
+        let std_feed = persist_subscription(&conn, input, |_, _| {}).unwrap().feed;
+        assert_eq!(std_feed.unread_count, 2);
+        assert!(std_feed.last_fetched_at.is_some());
+        assert_eq!(std_feed.favicon_url.as_deref(), Some("https://example.com/fav.ico"));
+
+        let mut dup_input = sample_sub("https://example.com/feed.xml", SourceType::Rss, &[]);
+        dup_input.check_duplicate = true;
+        assert_eq!(persist_subscription(&conn, dup_input, |_, _| {}).err().unwrap().code_str(), "alreadySubscribed");
+
+        let mut rh_input = sample_sub("rsshub://demo/route", SourceType::Rsshub, &articles[..1]);
+        rh_input.site_url = None;
+        rh_input.favicon_url = None;
+        let rh = persist_subscription(&conn, rh_input, |_, _| {}).unwrap().feed;
+        assert_eq!((rh.site_url, rh.favicon_url, rh.source_type.as_str(), rh.unread_count), (None, None, "rsshub", 1));
+    }
+
+    #[test]
+    fn persist_subscription_runs_hooks_and_deferred_topic_matching() {
+        let conn = crate::db::open(Path::new(":memory:")).unwrap();
+        let articles = vec![sample_article("x1", "Rust async patterns")];
+
+        let mut hook_fid = None;
+        let mut x_input = sample_sub("https://x.com/rustlang", SourceType::X, &articles);
+        x_input.defer_topic_matching = true;
+        let x_feed = persist_subscription(&conn, x_input, |tx, fid| {
+            hook_fid = Some(fid);
+            parsers::x::XState::load(tx).save(tx);
+        })
+        .unwrap()
+        .feed;
+        assert_eq!(hook_fid, Some(x_feed.id));
+        assert_eq!(x_feed.unread_count, 1);
+        assert!(x_feed.last_fetched_at.is_some());
+
+        let xhs_input = sample_sub("https://www.xiaohongshu.com/user/profile/123", SourceType::Xiaohongshu, &articles);
+        let xhs_feed = persist_subscription(&conn, xhs_input, |tx, fid| {
+            let mut st = parsers::xiaohongshu::XhsState::load(tx);
+            st.enqueue(fid, parsers::xiaohongshu::XhsPendingNote {
+                note_id: "n1".into(),
+                xsec_token: None,
+                guid: "xhs:123:n1".into(),
+            });
+            st.save(tx);
+        })
+        .unwrap()
+        .feed;
+        assert_eq!(parsers::xiaohongshu::XhsState::load(&conn).take(xhs_feed.id, 10).len(), 1);
     }
 }
