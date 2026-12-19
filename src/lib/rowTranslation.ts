@@ -7,15 +7,17 @@ import type { ListTranslationJob } from "../listTranslation";
 import type { ArticleSummary } from "../types";
 
 export interface RowTranslation {
-  /** A translated title/snippet is being shown, so the row can offer the
-   *  original text as a hover `title`. */
+  /** A translated title/snippet is being shown. */
   hasTranslation: boolean;
   /** The row's translation is queued or in flight. */
   isTranslating: boolean;
   /** Resolved error message to surface on the row, or null. */
   error: string | null;
-  /** The title to render (translated when available, else the original). */
+  /** The primary title to render (translated when available, else the original). */
   title: string;
+  /** The secondary original title to stack beneath `title` when bilingual list
+   *  titles are enabled and the translated title differs from the original. */
+  originalTitle: string | null;
   /** The snippet to render (translated when available, else the original). */
   snippet: string | null;
 }
@@ -24,23 +26,32 @@ export interface RowTranslation {
  * Decide what one list row should display given its (maybe-absent) translation
  * job and the current list-translation mode. In "off" mode the original title
  * and snippet always win; in "auto" mode a completed job's text replaces them
- * and queued/in-flight/error states are surfaced.
+ * (and exposes `originalTitle` for stacked bilingual display when `bilingual`
+ * is enabled) while queued/in-flight/error states are surfaced.
  */
 export const resolveRowTranslation = (
   source: Pick<ArticleSummary, "title" | "snippet">,
   job: ListTranslationJob | undefined,
   mode: "off" | "auto",
   unknownError: string,
+  bilingual = true,
 ): RowTranslation => {
   const show = mode === "auto";
   const translated = job?.status === "done" && (!!job.title || !!job.snippet);
   const hasTranslation = show && translated;
+  const translatedTitle = hasTranslation ? job?.title?.trim() || "" : "";
+  const showOriginalTitle =
+    hasTranslation &&
+    bilingual &&
+    translatedTitle.length > 0 &&
+    translatedTitle !== source.title.trim();
   return {
     hasTranslation,
     isTranslating:
       show && (job?.status === "queued" || job?.status === "translating"),
     error: show && job?.status === "error" ? job.error || unknownError : null,
-    title: hasTranslation ? job!.title || source.title : source.title,
+    title: translatedTitle || source.title,
+    originalTitle: showOriginalTitle ? source.title : null,
     snippet: hasTranslation ? job!.snippet || source.snippet : source.snippet,
   };
 };

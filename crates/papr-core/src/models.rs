@@ -485,6 +485,15 @@ pub struct MergedSourceRef {
 }
 
 /// The full article shown in the reading pane.
+/// One translated content block aligned to a deterministic source block key
+/// (`b0`, `b1`, … for standard articles; `t0`, `t1`, … for tweet card bodies).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslatedBlock {
+    pub key: String,
+    pub html: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArticleDetail {
@@ -513,6 +522,11 @@ pub struct ArticleDetail {
     /// `translated_html`. `None` on rows cached before title translation —
     /// the reader then keeps the original title.
     pub translated_title: Option<String>,
+    /// Cached block-keyed translation pairs for `translated_lang`, enabling
+    /// block-aligned bilingual display. Empty on legacy rows cached before
+    /// block alignment.
+    #[serde(default)]
+    pub translated_blocks: Vec<TranslatedBlock>,
     pub enclosures: Vec<Enclosure>,
     /// Tags currently attached to this article.
     pub tags: Vec<Tag>,

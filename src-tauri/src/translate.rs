@@ -6,13 +6,14 @@
 
 use crate::ai;
 use crate::error::{AppError, AppResult};
-use ego_tree::NodeId;
+use ego_tree::{NodeId, NodeRef};
 use lol_html::html_content::ContentType;
 use lol_html::{element, rewrite_str, RewriteStrSettings};
 use reqwest::Client;
 use scraper::node::Node;
 use scraper::{ElementRef, Html, Selector};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Generic wrapper tags that carry no readable text of their own. A body that is
@@ -20,6 +21,46 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// shape) is unwrapped so its children can be batched rather than translated as
 /// one oversized block. Unwrapping is repeated for nested wrappers.
 const UNWRAP_TAGS: &[&str] = &["div", "article", "section", "main"];
+
+/// Content block tags that receive deterministic sequential block keys (`b0`,
+/// `b1`, …) for block-aligned bilingual translation.
+const TRANSLATABLE_BLOCK_TAGS: &[&str] = &[
+    "p",
+    "li",
+    "blockquote",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "figcaption",
+];
+
+/// One translatable content block extracted from an article body with its
+/// deterministic sequential key (`b0`, `b1`, …).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexedBlock {
+    pub key: String,
+    pub html: String,
+}
+
+/// One batch of indexed blocks grouped under the engine's byte budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockBatch {
+    pub blocks: Vec<IndexedBlock>,
+}
+
+/// Result of translating one [`BlockBatch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockBatchTranslation {
+    /// Every block in the batch came back aligned to its source key.
+    Aligned(Vec<(String, String)>),
+    /// The LLM dropped, reordered, or merged block markers for this batch;
+    /// carries the marker-stripped raw batch HTML so the caller can sanitize
+    /// and render it cleanly without misaligning subsequent batches.
+    Fallback(String),
+}
 
 /// The human-readable name for a UI/target language code, as used in the
 /// translation instruction. Anything unrecognised falls back to English.
@@ -95,6 +136,310 @@ pub fn translate_system_prompt(target: &str) -> String {
          - Keep images, links, and all other markup intact.\n\
          - Output only the translated HTML fragment: no preamble, no code fences."
     )
+}
+
+/// Build the system prompt instructing the model to translate a batch of
+/// marker-delimited HTML blocks (`<!-- papr-block:b0 --> ... <!-- /papr-block:b0 -->`)
+/// while preserving every marker in exact order for bilingual alignment.
+pub fn translate_blocks_system_prompt(target: &str) -> String {
+    format!(
+        "You are a professional translator. Translate the text content of each \
+         marked HTML block into {target}.\n\n\
+         Rules:\n\
+         - Keep every `<!-- papr-block:KEY -->` and `<!-- /papr-block:KEY -->` \
+           marker verbatim and in the exact same order; never drop, merge, or rename them.\n\
+         - Preserve every HTML tag, attribute, and inline markup inside each block.\n\
+         - Translate only human-readable text; do not translate code or URLs.\n\
+         - Keep images, links, and all other markup intact.\n\
+         - Output only the marked translated HTML blocks: no preamble, no code fences."
+    )
+}
+
+/// Deterministic 64-bit FNV-1a hex hash of the source HTML, used to bind
+/// SQLite block checkpoints to the exact source content they were translated
+/// from.
+pub fn source_content_hash(html: &str) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for byte in html.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:016x}")
+}
+
+/// Unwrap repeated single generic container elements (`UNWRAP_TAGS`), matching
+/// the exact traversal used by both `chunk_blocks` and the frontend bilingual
+/// interleaver.
+fn unwrapped_root_children<'a>(frag: &'a Html) -> Vec<NodeRef<'a, Node>> {
+    let mut nodes: Vec<_> = frag.root_element().children().collect();
+    loop {
+        let elems: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.value().as_element().is_some())
+            .copied()
+            .collect();
+        match elems.as_slice() {
+            [only] => match only.value().as_element() {
+                Some(el) if UNWRAP_TAGS.contains(&el.name()) => {
+                    nodes = only.children().collect();
+                }
+                _ => break,
+            },
+            _ => break,
+        }
+    }
+    nodes
+}
+
+/// True when `node` contains at least one non-whitespace text node outside
+/// `SKIP_TEXT_TAGS` (so bare images, empty paragraphs, and code-only blocks are
+/// skipped).
+fn node_has_translatable_text(node: NodeRef<'_, Node>) -> bool {
+    for child in node.children() {
+        match child.value() {
+            Node::Text(t) => {
+                if !t.trim().is_empty() {
+                    return true;
+                }
+            }
+            Node::Element(el) => {
+                if !SKIP_TEXT_TAGS.contains(&el.name()) && node_has_translatable_text(child) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Walk `nodes` in document order, collecting translatable content blocks
+/// (`TRANSLATABLE_BLOCK_TAGS`) with deterministic sequential keys `b0`, `b1`, …
+/// while skipping `SKIP_TEXT_TAGS` and media/code-only blocks.
+fn collect_indexed_blocks(
+    nodes: &[NodeRef<'_, Node>],
+    next_idx: &mut usize,
+    out: &mut Vec<IndexedBlock>,
+) {
+    for &node in nodes {
+        let Some(el) = node.value().as_element() else {
+            continue;
+        };
+        let tag = el.name();
+        if SKIP_TEXT_TAGS.contains(&tag) {
+            continue;
+        }
+        if TRANSLATABLE_BLOCK_TAGS.contains(&tag) {
+            if node_has_translatable_text(node) {
+                if let Some(el_ref) = ElementRef::wrap(node) {
+                    let key = format!("b{}", *next_idx);
+                    *next_idx += 1;
+                    out.push(IndexedBlock {
+                        key,
+                        html: el_ref.html(),
+                    });
+                }
+            }
+            continue;
+        }
+        let children: Vec<_> = node.children().collect();
+        if !children.is_empty() {
+            collect_indexed_blocks(&children, next_idx, out);
+        }
+    }
+}
+
+/// Extract every translatable content block from `html` with deterministic
+/// sequential keys (`b0`, `b1`, …). Code blocks (`SKIP_TEXT_TAGS`) and
+/// media-only blocks (bare images) are skipped.
+pub fn extract_translatable_blocks(html: &str) -> Vec<IndexedBlock> {
+    let frag = Html::parse_fragment(html);
+    let nodes = unwrapped_root_children(&frag);
+    let mut next_idx = 0usize;
+    let mut out = Vec::new();
+    collect_indexed_blocks(&nodes, &mut next_idx, &mut out);
+    out
+}
+
+/// Group translatable content blocks into batches under `budget` bytes,
+/// preserving deterministic block keys across batches. A single oversized block
+/// sits in its own batch rather than being split.
+pub fn chunk_indexed_blocks(html: &str, budget: usize) -> Vec<BlockBatch> {
+    let blocks = extract_translatable_blocks(html);
+    let mut batches: Vec<BlockBatch> = Vec::new();
+    let mut cur: Vec<IndexedBlock> = Vec::new();
+    let mut cur_bytes = 0usize;
+    for block in blocks {
+        let len = block.html.len();
+        if !cur.is_empty() && cur_bytes + len > budget {
+            batches.push(BlockBatch {
+                blocks: std::mem::take(&mut cur),
+            });
+            cur_bytes = 0;
+        }
+        cur_bytes += len;
+        cur.push(block);
+    }
+    if !cur.is_empty() {
+        batches.push(BlockBatch { blocks: cur });
+    }
+    batches
+}
+
+/// Serialize a batch of indexed blocks with explicit HTML comment markers so an
+/// LLM returns each translated block under its exact source key.
+pub fn format_marked_batch(blocks: &[IndexedBlock]) -> String {
+    let mut out = String::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str("<!-- papr-block:");
+        out.push_str(&block.key);
+        out.push_str(" -->\n");
+        out.push_str(&block.html);
+        out.push_str("\n<!-- /papr-block:");
+        out.push_str(&block.key);
+        out.push_str(" -->");
+    }
+    out
+}
+
+/// Parse an LLM response containing `<!-- papr-block:KEY --> ... <!-- /papr-block:KEY -->`
+/// markers. Returns `None` if any expected key is missing, duplicated,
+/// reordered, or merged so the caller can fall back cleanly for that batch.
+pub fn parse_marked_blocks(raw: &str, expected_keys: &[String]) -> Option<Vec<(String, String)>> {
+    if expected_keys.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut cursor = 0usize;
+    let mut pairs = Vec::with_capacity(expected_keys.len());
+    for key in expected_keys {
+        let open = format!("<!-- papr-block:{key} -->");
+        let close = format!("<!-- /papr-block:{key} -->");
+        let rel_open = raw[cursor..].find(&open)?;
+        let content_start = cursor + rel_open + open.len();
+        let rel_close = raw[content_start..].find(&close)?;
+        let content_end = content_start + rel_close;
+        let inner = raw[content_start..content_end].trim();
+        if inner.is_empty() || inner.contains("<!-- papr-block:") || inner.contains("<!-- /papr-block:") {
+            return None;
+        }
+        pairs.push((key.clone(), inner.to_string()));
+        cursor = content_end + close.len();
+    }
+    // Reject trailing stray block markers that indicate extra/duplicated blocks.
+    if raw[cursor..].contains("<!-- papr-block:") || raw[cursor..].contains("<!-- /papr-block:") {
+        return None;
+    }
+    Some(pairs)
+}
+
+/// Remove any `<!-- papr-block:... -->` / `<!-- /papr-block:... -->` markers
+/// from a raw LLM response before sanitizing a fallback batch.
+pub fn strip_block_markers(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("<!-- ") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        if after.starts_with("<!-- papr-block:") || after.starts_with("<!-- /papr-block:") {
+            if let Some(end) = after.find("-->") {
+                rest = &after[end + 3..];
+                continue;
+            }
+        }
+        out.push_str("<!-- ");
+        rest = &after[5..];
+    }
+    out.push_str(rest);
+    out.trim().to_string()
+}
+
+/// Rebuild a full translated HTML document by splicing translated block HTML
+/// back into `source_html` in exact document order while preserving skipped
+/// code blocks, bare images, figures, and list containers.
+pub fn splice_translated_blocks(source_html: &str, translated: &HashMap<String, String>) -> String {
+    fn render_nodes(
+        nodes: &[NodeRef<'_, Node>],
+        next_idx: &mut usize,
+        translated: &HashMap<String, String>,
+        out: &mut String,
+    ) {
+        for &node in nodes {
+            match node.value() {
+                Node::Text(t) => out.push_str(t),
+                Node::Element(el) => {
+                    let tag = el.name();
+                    if SKIP_TEXT_TAGS.contains(&tag) {
+                        if let Some(el_ref) = ElementRef::wrap(node) {
+                            out.push_str(&el_ref.html());
+                        }
+                        continue;
+                    }
+                    if TRANSLATABLE_BLOCK_TAGS.contains(&tag) {
+                        if node_has_translatable_text(node) {
+                            let key = format!("b{}", *next_idx);
+                            *next_idx += 1;
+                            if let Some(tr) = translated.get(&key) {
+                                // An empty string indicates this block was covered
+                                // by a batch-level fallback attached to a later block.
+                                if !tr.is_empty() {
+                                    out.push_str(tr);
+                                }
+                            } else if let Some(el_ref) = ElementRef::wrap(node) {
+                                out.push_str(&el_ref.html());
+                            }
+                        } else if let Some(el_ref) = ElementRef::wrap(node) {
+                            out.push_str(&el_ref.html());
+                        }
+                        continue;
+                    }
+                    // Container element (e.g. `ul`, `ol`, `figure`, `div`):
+                    // preserve its opening/closing tag and recurse into children.
+                    let children: Vec<_> = node.children().collect();
+                    if children.is_empty() {
+                        if let Some(el_ref) = ElementRef::wrap(node) {
+                            out.push_str(&el_ref.html());
+                        }
+                    } else {
+                        out.push('<');
+                        out.push_str(tag);
+                        for (name, val) in el.attrs() {
+                            out.push(' ');
+                            out.push_str(name);
+                            out.push_str("=\"");
+                            for ch in val.chars() {
+                                match ch {
+                                    '&' => out.push_str("&amp;"),
+                                    '"' => out.push_str("&quot;"),
+                                    '<' => out.push_str("&lt;"),
+                                    '>' => out.push_str("&gt;"),
+                                    _ => out.push(ch),
+                                }
+                            }
+                            out.push('"');
+                        }
+                        out.push('>');
+                        render_nodes(&children, next_idx, translated, out);
+                        out.push_str("</");
+                        out.push_str(tag);
+                        out.push('>');
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let frag = Html::parse_fragment(source_html);
+    let nodes = unwrapped_root_children(&frag);
+    let mut next_idx = 0usize;
+    let mut out = String::new();
+    render_nodes(&nodes, &mut next_idx, translated, &mut out);
+    out
 }
 
 /// Split source body HTML into batches of whole top-level blocks, each at most
@@ -281,6 +626,95 @@ impl Backend {
             _ => Ok((translate_fragment(client, self, batch, target).await?, None)),
         }
     }
+
+    /// Translate one [`BlockBatch`] while preserving source-to-target block
+    /// alignment across all engines (LLM, Google, DeepL, Bing).
+    ///
+    /// Machine-translation engines collect text segments per block, send them
+    /// in a single positional request batch, and rewrite each block's DOM
+    /// independently for guaranteed 1-to-1 alignment. The LLM path wraps each
+    /// block in explicit comment markers and falls back cleanly to
+    /// [`BlockBatchTranslation::Fallback`] if the model drops or merges any
+    /// marker.
+    pub async fn translate_block_batch_usage(
+        &self,
+        client: &Client,
+        block_system: &str,
+        batch: &BlockBatch,
+        target: &str,
+    ) -> AppResult<(BlockBatchTranslation, Option<ai::TokenUsage>)> {
+        match self {
+            Backend::Llm(cfg) => {
+                let marked = format_marked_batch(&batch.blocks);
+                let (text, usage) = ai::complete_chat_usage(
+                    client,
+                    cfg,
+                    block_system,
+                    &marked,
+                    ai::TRANSLATE_MAX_TOKENS,
+                )
+                .await?;
+                let unfenced = strip_code_fence(&text);
+                let expected_keys: Vec<String> =
+                    batch.blocks.iter().map(|b| b.key.clone()).collect();
+                if let Some(pairs) = parse_marked_blocks(&unfenced, &expected_keys) {
+                    Ok((BlockBatchTranslation::Aligned(pairs), Some(usage)))
+                } else {
+                    Ok((
+                        BlockBatchTranslation::Fallback(strip_block_markers(&unfenced)),
+                        Some(usage),
+                    ))
+                }
+            }
+            _ => {
+                let pairs = translate_blocks_mt(client, self, &batch.blocks, target).await?;
+                Ok((BlockBatchTranslation::Aligned(pairs), None))
+            }
+        }
+    }
+}
+
+/// Translate a slice of indexed blocks with a machine-translation engine in a
+/// single segment batch, slicing the returned translations back per block so
+/// every block remains deterministically aligned to its source key.
+async fn translate_blocks_mt(
+    client: &Client,
+    backend: &Backend,
+    blocks: &[IndexedBlock],
+    target: &str,
+) -> AppResult<Vec<(String, String)>> {
+    let (counts, all_cores) = {
+        let mut counts = Vec::with_capacity(blocks.len());
+        let mut all_cores = Vec::new();
+        for block in blocks {
+            let doc = Html::parse_fragment(&block.html);
+            let (_slots, cores) = collect_text(&doc);
+            counts.push(cores.len());
+            all_cores.extend(cores);
+        }
+        (counts, all_cores)
+    };
+    if all_cores.is_empty() {
+        return Ok(blocks
+            .iter()
+            .map(|b| (b.key.clone(), b.html.clone()))
+            .collect());
+    }
+    let translated = translate_segments(client, backend, &all_cores, target).await?;
+    let mut offset = 0usize;
+    let mut out = Vec::with_capacity(blocks.len());
+    for (block, count) in blocks.iter().zip(counts) {
+        let end = (offset + count).min(translated.len());
+        let slice = &translated[offset..end];
+        offset = end;
+        let rewritten = if count == 0 {
+            block.html.clone()
+        } else {
+            rewrite_fragment(&block.html, slice)
+        };
+        out.push((block.key.clone(), rewritten));
+    }
+    Ok(out)
 }
 
 /// One translatable text node: its tree id plus the surrounding whitespace to
@@ -1033,5 +1467,89 @@ mod tests {
         // Blanking the node would silently drop text; surface it as an error.
         assert!(parse_bing_segments(&json!([{"translations": []}]), 1).is_err());
         assert!(parse_bing_segments(&json!([{}]), 1).is_err());
+    }
+
+    // ── deterministic block indexing, markers & splicing ────────────────
+
+    #[test]
+    fn extract_translatable_blocks_assigns_sequential_keys_and_skips_code_and_media() {
+        let html = r#"<div>
+            <h2>Heading</h2>
+            <p>First paragraph.</p>
+            <pre><code>fn main() {}</code></pre>
+            <p><img src="https://example.com/a.png"></p>
+            <p><code>only_code()</code></p>
+            <ul><li>Item one</li><li>Item two</li></ul>
+            <blockquote><p>Quoted text</p></blockquote>
+            <figure><img src="https://example.com/b.png"><figcaption>Figure caption</figcaption></figure>
+        </div>"#;
+        let blocks = extract_translatable_blocks(html);
+        let keys: Vec<&str> = blocks.iter().map(|b| b.key.as_str()).collect();
+        assert_eq!(keys, vec!["b0", "b1", "b2", "b3", "b4", "b5"]);
+        assert!(blocks[0].html.contains("Heading"));
+        assert!(blocks[1].html.contains("First paragraph."));
+        assert!(blocks[2].html.contains("Item one"));
+        assert!(blocks[3].html.contains("Item two"));
+        assert!(blocks[4].html.starts_with("<blockquote"));
+        assert!(blocks[5].html.contains("Figure caption"));
+    }
+
+    #[test]
+    fn chunk_indexed_blocks_groups_under_budget_preserving_keys() {
+        let html = "<p>aaaa</p><p>bbbb</p><p>cccc</p>";
+        let batches = chunk_indexed_blocks(html, 12);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].blocks[0].key, "b0");
+        assert_eq!(batches[1].blocks[0].key, "b1");
+        assert_eq!(batches[2].blocks[0].key, "b2");
+    }
+
+    #[test]
+    fn marked_block_round_trip_and_mismatch_detection() {
+        let blocks = vec![
+            IndexedBlock {
+                key: "b0".into(),
+                html: "<p>One</p>".into(),
+            },
+            IndexedBlock {
+                key: "b1".into(),
+                html: "<p>Two</p>".into(),
+            },
+        ];
+        let expected = vec!["b0".to_string(), "b1".to_string()];
+        let formatted = format_marked_batch(&blocks);
+        let parsed = parse_marked_blocks(&formatted, &expected).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                ("b0".into(), "<p>One</p>".into()),
+                ("b1".into(), "<p>Two</p>".into())
+            ]
+        );
+
+        // Dropped marker → detected as mismatch.
+        let dropped = "<!-- papr-block:b0 --><p>One</p><p>Two</p><!-- /papr-block:b0 -->";
+        assert!(parse_marked_blocks(dropped, &expected).is_none());
+
+        // Merged / reordered markers → detected as mismatch.
+        let reordered =
+            "<!-- papr-block:b1 --><p>Two</p><!-- /papr-block:b1 --><!-- papr-block:b0 --><p>One</p><!-- /papr-block:b0 -->";
+        assert!(parse_marked_blocks(reordered, &expected).is_none());
+
+        // Stripping markers cleans up any stray comments for safe fallback.
+        assert_eq!(strip_block_markers(dropped), "<p>One</p><p>Two</p>");
+    }
+
+    #[test]
+    fn splice_translated_blocks_preserves_code_and_images() {
+        let html = r#"<p>Hello</p><pre><code>x = 1</code></pre><figure><img src="https://e.com/i.png"><figcaption>Cap</figcaption></figure>"#;
+        let mut map = HashMap::new();
+        map.insert("b0".into(), "<p>你好</p>".into());
+        map.insert("b1".into(), "<figcaption>图注</figcaption>".into());
+        let out = splice_translated_blocks(html, &map);
+        assert!(out.contains("<p>你好</p>"), "{out}");
+        assert!(out.contains("<pre><code>x = 1</code></pre>"), "{out}");
+        assert!(out.contains(r#"<img src="https://e.com/i.png">"#), "{out}");
+        assert!(out.contains("<figcaption>图注</figcaption>"), "{out}");
     }
 }
