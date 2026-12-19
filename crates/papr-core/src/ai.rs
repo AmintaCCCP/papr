@@ -439,11 +439,7 @@ pub async fn stream_chat(
     sink: &mut DeltaSink<'_>,
     max_tokens: u32,
 ) -> AppResult<ChatOutcome> {
-    if cfg.provider.is_openai_compatible() {
-        stream_openai(client, cfg, system, user, sink, max_tokens).await
-    } else {
-        stream_anthropic(client, cfg, system, user, sink, max_tokens).await
-    }
+    stream_chat_cancellable(client, cfg, system, user, sink, max_tokens, None).await
 }
 
 /// Stream a single-turn chat completion with wakeable cancellation support
@@ -1151,13 +1147,9 @@ pub async fn complete_chat_usage(
     user: &str,
     max_tokens: u32,
 ) -> AppResult<(String, TokenUsage)> {
-    // A sink that discards deltas; `consume_sse` still accumulates the full text.
+    // A sink that discards deltas; `consume_sse_turn` still accumulates the full text.
     let mut discard = |_: &str| true;
-    let outcome = if cfg.provider.is_openai_compatible() {
-        stream_openai(client, cfg, system, user, &mut discard, max_tokens).await
-    } else {
-        stream_anthropic(client, cfg, system, user, &mut discard, max_tokens).await
-    }?;
+    let outcome = stream_chat(client, cfg, system, user, &mut discard, max_tokens).await?;
     Ok((outcome.text, outcome.usage))
 }
 
@@ -1236,65 +1228,6 @@ pub async fn test_connection(client: &Client, cfg: &AiConfig) -> AppResult<TestO
         latency_ms: started.elapsed().as_millis() as u64,
         reply: reply.trim().chars().take(160).collect(),
     })
-}
-
-async fn stream_anthropic(
-    client: &Client,
-    cfg: &AiConfig,
-    system: &str,
-    user: &str,
-    sink: &mut DeltaSink<'_>,
-    max_tokens: u32,
-) -> AppResult<ChatOutcome> {
-    let body = json!({
-        "model": cfg.model,
-        "max_tokens": max_tokens,
-        "system": system,
-        "stream": true,
-        "messages": [{ "role": "user", "content": user }],
-    });
-    let mut req = client
-        .post(format!("{}/messages", cfg.base_url))
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .timeout(AI_REQUEST_TIMEOUT)
-        .json(&body);
-    if !cfg.api_key.is_empty() {
-        req = req.header("x-api-key", &cfg.api_key);
-    }
-    let resp = req.send().await?;
-    let input_text = format!("{system}\n{user}");
-    consume_sse(resp, sink, Provider::Anthropic, &input_text).await
-}
-
-async fn stream_openai(
-    client: &Client,
-    cfg: &AiConfig,
-    system: &str,
-    user: &str,
-    sink: &mut DeltaSink<'_>,
-    max_tokens: u32,
-) -> AppResult<ChatOutcome> {
-    let body = json!({
-        "model": cfg.model,
-        "max_tokens": max_tokens,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user },
-        ],
-    });
-    let url = format!("{}/chat/completions", openai_chat_base(cfg));
-    let Some(resp) = post_openai_chat(client, &url, body, cfg, None).await? else {
-        return Ok(ChatOutcome {
-            text: String::new(),
-            completed: false,
-            usage: TokenUsage::default(),
-        });
-    };
-    let input_text = format!("{system}\n{user}");
-    consume_sse(resp, sink, Provider::OpenAi, &input_text).await
 }
 
 /// Fold a provider usage frame into the running totals. Anthropic splits the
@@ -1504,118 +1437,6 @@ enum LineOutcome {
     ChannelClosed,
 }
 
-/// Process a single SSE line: pull the `data:` payload, surface any provider
-/// error, and forward a text delta to `channel` (appending it to `full`).
-fn handle_sse_line(
-    line: &str,
-    provider: Provider,
-    full: &mut String,
-    usage: &mut TokenUsage,
-    sink: &mut DeltaSink<'_>,
-) -> AppResult<LineOutcome> {
-    let Some(data) = line.trim().strip_prefix("data:") else {
-        return Ok(LineOutcome::Continue);
-    };
-    let data = data.trim();
-    if data.is_empty() || data == "[DONE]" {
-        return Ok(LineOutcome::Continue);
-    }
-    let Ok(value) = serde_json::from_str::<Value>(data) else {
-        return Ok(LineOutcome::Continue);
-    };
-    // Both providers can deliver an error mid-stream after a 200 OK
-    // (rate limit, overload, content filter). Surface it instead of
-    // ending the generation silently with a truncated summary.
-    if let Some(msg) = extract_error(&value, provider) {
-        return Err(AppError::other(format!("AI stream error: {msg}")));
-    }
-    absorb_usage(&value, provider, usage);
-    if let Some(text) = extract_delta(&value, provider) {
-        full.push_str(&text);
-        // The sink returning `false` means the consumer went away (the desktop
-        // app's webview channel was dropped when the user closed the AI panel).
-        // Stop streaming instead of downloading the rest into a void. The silent
-        // path (translation / CLI) uses a sink that always returns `true`.
-        if !sink(&text) {
-            log::debug!("AI stream sink closed; aborting early");
-            return Ok(LineOutcome::ChannelClosed);
-        }
-    }
-    Ok(LineOutcome::Continue)
-}
-
-/// Drive the Server-Sent-Events response, extracting text deltas per provider.
-async fn consume_sse(
-    resp: reqwest::Response,
-    sink: &mut DeltaSink<'_>,
-    provider: Provider,
-    input_text: &str,
-) -> AppResult<ChatOutcome> {
-    let mut resp = ensure_success(resp, "AI API", None).await?;
-
-    let mut buf: Vec<u8> = Vec::new();
-    let mut full = String::new();
-    // Unseen until a usage frame reports each counter (see USAGE_UNSEEN).
-    let mut usage = TokenUsage {
-        input_tokens: USAGE_UNSEEN,
-        output_tokens: USAGE_UNSEEN,
-        is_estimated: false,
-    };
-
-    while let Some(chunk) = resp.chunk().await? {
-        buf.extend_from_slice(&chunk);
-        // Guard against a provider that never delimits its frames: a buffer
-        // this large is not a genuine SSE event, so fail instead of growing
-        // memory without bound.
-        if buf.len() > MAX_SSE_BUFFER {
-            return Err(AppError::other(
-                "AI stream error: response is not server-sent events",
-            ));
-        }
-        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let raw: Vec<u8> = buf.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&raw);
-            match handle_sse_line(&line, provider, &mut full, &mut usage, &mut *sink)? {
-                LineOutcome::Continue => {}
-                LineOutcome::ChannelClosed => {
-                    finalize_usage(&mut usage, input_text, &full);
-                    return Ok(ChatOutcome {
-                        text: full,
-                        completed: false,
-                        usage,
-                    });
-                }
-            }
-        }
-    }
-    // The stream ended. A standards-compliant provider newline-terminates
-    // every frame, but a custom OpenAI-compatible endpoint (a local LLM
-    // server, which the base-URL override explicitly allows) may close the
-    // connection right after the final `data:` line with no trailing newline.
-    // Without this, that last frame — carrying the closing token(s) of the
-    // response — would be left unprocessed in `buf` and silently dropped.
-    if !buf.is_empty() {
-        let line = String::from_utf8_lossy(&buf);
-        match handle_sse_line(&line, provider, &mut full, &mut usage, &mut *sink)? {
-            LineOutcome::Continue => {}
-            LineOutcome::ChannelClosed => {
-                finalize_usage(&mut usage, input_text, &full);
-                return Ok(ChatOutcome {
-                    text: full,
-                    completed: false,
-                    usage,
-                });
-            }
-        }
-    }
-    finalize_usage(&mut usage, input_text, &full);
-    Ok(ChatOutcome {
-        text: full,
-        completed: true,
-        usage,
-    })
-}
-
 /// Detect a provider error object carried inside an SSE data frame.
 ///
 /// For the OpenAI-compatible path the error must be a non-null object: many
@@ -1626,8 +1447,8 @@ fn extract_error(v: &Value, provider: Provider) -> Option<String> {
     let err = match provider {
         Provider::Anthropic => (v["type"] == "error").then(|| &v["error"]),
         // DeepSeek / Ollama are OpenAI-compatible; in practice they reach
-        // this function tagged as `OpenAi` (see `stream_openai`), but handle
-        // them identically so the match stays exhaustive.
+        // this function tagged as `OpenAi` (see `stream_openai_conversation`),
+        // but handle them identically so the match stays exhaustive.
         Provider::OpenAi | Provider::DeepSeek | Provider::Ollama => {
             v.get("error").filter(|e| e.is_object())
         }
@@ -1641,28 +1462,11 @@ fn extract_error(v: &Value, provider: Provider) -> Option<String> {
     )
 }
 
-fn extract_delta(v: &Value, provider: Provider) -> Option<String> {
-    match provider {
-        Provider::Anthropic => {
-            if v["type"] == "content_block_delta" {
-                v["delta"]["text"].as_str().map(String::from)
-            } else {
-                None
-            }
-        }
-        // DeepSeek / Ollama share the OpenAI SSE shape; see `extract_error`.
-        Provider::OpenAi | Provider::DeepSeek | Provider::Ollama => v["choices"][0]["delta"]
-            ["content"]
-            .as_str()
-            .map(String::from),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        estimate_cost_usd, estimate_tokens, extract_delta, extract_error, finalize_usage,
-        handle_sse_turn_line, settle_usage, Provider, TokenUsage, USAGE_UNSEEN,
+        estimate_cost_usd, estimate_tokens, extract_error, finalize_usage, handle_sse_turn_line,
+        settle_usage, Provider, TokenUsage, USAGE_UNSEEN,
     };
     use serde_json::json;
 
@@ -1729,10 +1533,27 @@ mod tests {
             "error": null,
         });
         assert_eq!(extract_error(&chunk, Provider::OpenAi), None);
-        assert_eq!(
-            extract_delta(&chunk, Provider::OpenAi).as_deref(),
-            Some("hello")
-        );
+        let mut got = Vec::new();
+        let mut full = String::new();
+        let mut partials = Default::default();
+        let mut saw_end = false;
+        let mut truncated = false;
+        let mut usage = TokenUsage::default();
+        let line = format!("data: {chunk}\n");
+        let out = handle_sse_turn_line(
+            &line,
+            Provider::OpenAi,
+            &mut full,
+            &mut partials,
+            &mut saw_end,
+            &mut truncated,
+            &mut usage,
+            &mut recording_sink(&mut got),
+        )
+        .unwrap();
+        assert!(matches!(out, LineOutcome::Continue));
+        assert_eq!(full, "hello");
+        assert_eq!(got, vec!["hello"]);
     }
 
     #[test]
@@ -1775,16 +1596,33 @@ mod tests {
             "delta": { "type": "text_delta", "text": "world" },
         });
         assert_eq!(extract_error(&chunk, Provider::Anthropic), None);
-        assert_eq!(
-            extract_delta(&chunk, Provider::Anthropic).as_deref(),
-            Some("world")
-        );
+        let mut got = Vec::new();
+        let mut full = String::new();
+        let mut partials = Default::default();
+        let mut saw_end = false;
+        let mut truncated = false;
+        let mut usage = TokenUsage::default();
+        let line = format!("data: {chunk}\n");
+        let out = handle_sse_turn_line(
+            &line,
+            Provider::Anthropic,
+            &mut full,
+            &mut partials,
+            &mut saw_end,
+            &mut truncated,
+            &mut usage,
+            &mut recording_sink(&mut got),
+        )
+        .unwrap();
+        assert!(matches!(out, LineOutcome::Continue));
+        assert_eq!(full, "world");
+        assert_eq!(got, vec!["world"]);
     }
 
-    // --- handle_sse_line: per-line parsing, including the final unterminated
+    // --- handle_sse_turn_line: per-line parsing, including the final unterminated
     //     frame a non-compliant endpoint may close the stream on. ---
 
-    use super::{handle_sse_line, LineOutcome};
+    use super::LineOutcome;
 
     /// A recording delta sink standing in for the desktop app's webview channel
     /// — lets the line parser be exercised without any UI.
@@ -1799,12 +1637,18 @@ mod tests {
     fn sse_line_forwards_a_delta() {
         let mut got = Vec::new();
         let mut full = String::new();
+        let mut partials = Default::default();
+        let mut saw_end = false;
+        let mut truncated = false;
         let line = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n";
         let mut usage = TokenUsage::default();
-        let out = handle_sse_line(
+        let out = handle_sse_turn_line(
             line,
             Provider::OpenAi,
             &mut full,
+            &mut partials,
+            &mut saw_end,
+            &mut truncated,
             &mut usage,
             &mut recording_sink(&mut got),
         )
@@ -1818,12 +1662,18 @@ mod tests {
     fn sse_line_ignores_non_data_and_done_lines() {
         let mut got = Vec::new();
         let mut full = String::new();
+        let mut partials = Default::default();
+        let mut saw_end = false;
+        let mut truncated = false;
         for line in [": keep-alive comment\n", "data: [DONE]\n", "\n"] {
             let mut usage = TokenUsage::default();
-            handle_sse_line(
+            handle_sse_turn_line(
                 line,
                 Provider::OpenAi,
                 &mut full,
+                &mut partials,
+                &mut saw_end,
+                &mut truncated,
                 &mut usage,
                 &mut recording_sink(&mut got),
             )
@@ -1831,17 +1681,25 @@ mod tests {
         }
         assert!(full.is_empty());
         assert!(got.is_empty());
+        assert!(saw_end);
+        assert!(!truncated);
     }
 
     #[test]
     fn sse_line_surfaces_a_mid_stream_error() {
         let mut full = String::new();
+        let mut partials = Default::default();
+        let mut saw_end = false;
+        let mut truncated = false;
         let mut usage = TokenUsage::default();
         let line = "data: {\"error\":{\"message\":\"rate limited\"}}\n";
-        let err = handle_sse_line(
+        let err = handle_sse_turn_line(
             line,
             Provider::OpenAi,
             &mut full,
+            &mut partials,
+            &mut saw_end,
+            &mut truncated,
             &mut usage,
             &mut |_: &str| true,
         )
@@ -1853,11 +1711,22 @@ mod tests {
     fn sse_sink_closing_aborts_the_stream() {
         // A sink returning `false` (the consumer went away) must stop the stream.
         let mut full = String::new();
+        let mut partials = Default::default();
+        let mut saw_end = false;
+        let mut truncated = false;
         let line = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n";
         let mut usage = TokenUsage::default();
-        let out =
-            handle_sse_line(line, Provider::OpenAi, &mut full, &mut usage, &mut |_: &str| false)
-                .unwrap();
+        let out = handle_sse_turn_line(
+            line,
+            Provider::OpenAi,
+            &mut full,
+            &mut partials,
+            &mut saw_end,
+            &mut truncated,
+            &mut usage,
+            &mut |_: &str| false,
+        )
+        .unwrap();
         assert!(matches!(out, LineOutcome::ChannelClosed));
     }
 
@@ -1865,16 +1734,23 @@ mod tests {
     fn sse_final_frame_without_trailing_newline_is_not_dropped() {
         // A custom OpenAI-compatible endpoint may close the connection right
         // after the last `data:` line with no trailing `\n`. The closing
-        // token must still be parsed — `handle_sse_line` is fed the leftover
-        // buffer verbatim, exactly as `consume_sse` does after the read loop.
+        // token must still be parsed — `handle_sse_turn_line` is fed the
+        // leftover buffer verbatim, exactly as `consume_sse_turn` does after
+        // the read loop.
         let mut got = Vec::new();
         let mut full = String::new();
+        let mut partials = Default::default();
+        let mut saw_end = false;
+        let mut truncated = false;
         let last = "data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}";
         let mut usage = TokenUsage::default();
-        handle_sse_line(
+        handle_sse_turn_line(
             last,
             Provider::OpenAi,
             &mut full,
+            &mut partials,
+            &mut saw_end,
+            &mut truncated,
             &mut usage,
             &mut recording_sink(&mut got),
         )
@@ -2548,5 +2424,236 @@ mod tests {
         assert_eq!(out.usage.input_tokens, super::estimate_tokens(prompt));
         assert!(out.usage.input_tokens > 0);
         assert_eq!(out.usage.output_tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_openai_completes_forwards_deltas_and_reports_usage() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\" world\"},\"finish_reason\":\"stop\"}]}\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":5}}\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, _log, server) = serve_sequence(vec![("200 OK", sse)]);
+        let cfg = AiConfig::new(
+            Some("openai".into()),
+            Some("k".into()),
+            Some("m".into()),
+            Some(format!("{base}/v1")),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut got = Vec::new();
+        let out = super::stream_chat(
+            &client,
+            &cfg,
+            "sys",
+            "usr",
+            &mut recording_sink(&mut got),
+            128,
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        assert!(out.completed);
+        assert_eq!(out.text, "hello world");
+        assert_eq!(got, vec!["hello", " world"]);
+        assert_eq!(
+            out.usage,
+            TokenUsage {
+                input_tokens: 12,
+                output_tokens: 5,
+                is_estimated: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_chat_anthropic_completes_forwards_deltas_and_reports_usage() {
+        let sse = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":15}}}\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (base, _log, server) = serve_sequence(vec![("200 OK", sse)]);
+        let cfg = AiConfig::new(
+            Some("anthropic".into()),
+            Some("k".into()),
+            Some("claude-sonnet-4-6".into()),
+            Some(base),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut got = Vec::new();
+        let out = super::stream_chat(
+            &client,
+            &cfg,
+            "sys",
+            "usr",
+            &mut recording_sink(&mut got),
+            128,
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+
+        assert!(out.completed);
+        assert_eq!(out.text, "hello");
+        assert_eq!(got, vec!["hello"]);
+        assert_eq!(
+            out.usage,
+            TokenUsage {
+                input_tokens: 15,
+                output_tokens: 4,
+                is_estimated: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_chat_sink_closure_marks_incomplete_and_finalizes_usage() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"part1\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"part2\"},\"finish_reason\":\"stop\"}]}\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, _log, server) = serve_sequence(vec![("200 OK", sse)]);
+        let cfg = AiConfig::new(
+            Some("openai".into()),
+            Some("k".into()),
+            Some("m".into()),
+            Some(format!("{base}/v1")),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut sink = |_: &str| false;
+        let out = super::stream_chat(&client, &cfg, "sys", "user prompt", &mut sink, 128)
+            .await
+            .unwrap();
+        server.join().unwrap();
+
+        assert!(!out.completed);
+        assert_eq!(out.text, "part1");
+        assert!(out.usage.is_estimated);
+        assert_eq!(out.usage.input_tokens, estimate_tokens("sys\nuser prompt"));
+        assert_eq!(out.usage.output_tokens, estimate_tokens("part1"));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_length_truncation_marks_incomplete() {
+        // OpenAI finish_reason="length"
+        let openai_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"cut\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, _log, server) = serve_sequence(vec![("200 OK", openai_sse)]);
+        let cfg = AiConfig::new(
+            Some("openai".into()),
+            Some("k".into()),
+            Some("m".into()),
+            Some(format!("{base}/v1")),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut sink = |_: &str| true;
+        let out = super::stream_chat(&client, &cfg, "sys", "usr", &mut sink, 16)
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert!(!out.completed);
+        assert_eq!(out.text, "cut");
+
+        // Anthropic stop_reason="max_tokens" followed by message_stop
+        let anthropic_sse = concat!(
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"cut\"}}\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (base, _log, server) = serve_sequence(vec![("200 OK", anthropic_sse)]);
+        let cfg = AiConfig::new(
+            Some("anthropic".into()),
+            Some("k".into()),
+            Some("claude-sonnet-4-6".into()),
+            Some(base),
+        )
+        .unwrap();
+        let mut sink = |_: &str| true;
+        let out = super::stream_chat(&client, &cfg, "sys", "usr", &mut sink, 16)
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert!(!out.completed);
+        assert_eq!(out.text, "cut");
+    }
+
+    #[tokio::test]
+    async fn complete_chat_usage_finalizes_reported_estimated_and_truncated_streams() {
+        let reported_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n",
+            "data: [DONE]\n\n",
+        );
+        let estimated_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"est\"},\"finish_reason\":\"stop\"}]}\n",
+            "data: [DONE]\n\n",
+        );
+        let truncated_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"cut\"},\"finish_reason\":\"length\"}]}\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":2}}\n",
+            "data: [DONE]\n\n",
+        );
+        let (base, _log, server) = serve_sequence(vec![
+            ("200 OK", reported_sse),
+            ("200 OK", estimated_sse),
+            ("200 OK", truncated_sse),
+        ]);
+        let cfg = AiConfig::new(
+            Some("openai".into()),
+            Some("k".into()),
+            Some("m".into()),
+            Some(format!("{base}/v1")),
+        )
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (text, usage) = super::complete_chat_usage(&client, &cfg, "sys", "usr", 64)
+            .await
+            .unwrap();
+        assert_eq!(text, "done");
+        assert_eq!(
+            usage,
+            TokenUsage {
+                input_tokens: 10,
+                output_tokens: 3,
+                is_estimated: false,
+            }
+        );
+
+        let (text, usage) = super::complete_chat_usage(&client, &cfg, "sys", "usr", 64)
+            .await
+            .unwrap();
+        assert_eq!(text, "est");
+        assert!(usage.is_estimated);
+        assert_eq!(usage.input_tokens, estimate_tokens("sys\nusr"));
+        assert_eq!(usage.output_tokens, estimate_tokens("est"));
+
+        // Length truncation still returns (text, usage) without failing.
+        let (text, usage) = super::complete_chat_usage(&client, &cfg, "sys", "usr", 16)
+            .await
+            .unwrap();
+        assert_eq!(text, "cut");
+        assert_eq!(
+            usage,
+            TokenUsage {
+                input_tokens: 8,
+                output_tokens: 2,
+                is_estimated: false,
+            }
+        );
+
+        server.join().unwrap();
     }
 }
