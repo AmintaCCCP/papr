@@ -5087,7 +5087,7 @@ pub async fn ai_dedup_articles(
                     Some("ja") => ("引用元の記事", "AI 統合"),
                     _ => ("Sources", "AI Merged"),
                 };
-                let candidates = db::list_dedup_candidates(
+                let candidates = db::list_dedup_stage1_candidates(
                     conn,
                     &query_db,
                     window_hours,
@@ -5259,12 +5259,40 @@ pub async fn ai_dedup_articles(
             return Ok(());
         }
 
+        // Drop the lightweight Stage 1 candidate list after retaining only the
+        // shortlisted scan-time identities, then batch-hydrate full bodies in
+        // one query for shortlisted cluster articles only.
+        let (shortlisted_ids, stage1_identities) =
+            dedup::collect_shortlisted_identities(candidates, &clusters);
+        let hydrated = match state
+            .db
+            .read(move |conn| db::load_dedup_candidates_by_ids(conn, &shortlisted_ids))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let run_id_fail = run_id.clone();
+                state
+                    .db
+                    .write(move |conn| {
+                        let _ = db::finish_dedup_run(conn, &run_id_fail, "failed", 0, 0);
+                    })
+                    .await;
+                return Err(e);
+            }
+        };
+
         // Stage 2: concurrent per-cluster synthesis + atomic commits. `State`
         // is not `'static` and must never enter `JoinSet::spawn` — tasks reach
         // the writer lock through `app.state::<AppState>()` instead.
         let sem = Arc::new(tokio::sync::Semaphore::new(dedup::STAGE2_CONCURRENCY));
         let mut tasks = tokio::task::JoinSet::new();
         for (idx, cluster) in clusters.into_iter().enumerate() {
+            let Some(sources_task) =
+                dedup::resolve_cluster_sources(&cluster, &hydrated, &stage1_identities)
+            else {
+                continue;
+            };
             let index = idx + 1; // 1-based: `{{current}}/{{total}}` in the UI.
             let app_task = app.clone();
             let on_event_task = on_event.clone();
@@ -5278,12 +5306,6 @@ pub async fn ai_dedup_articles(
             let heading_task = references_heading;
             let lang_task = target_lang;
             let feed_title_task = virtual_feed_title;
-            let sources_task: Vec<db::DedupCandidateRow> = cluster
-                .article_ids
-                .iter()
-                .filter_map(|id| candidates.iter().find(|c| c.id == *id))
-                .cloned()
-                .collect();
             let topic = dedup::cluster_topic(&cluster, &sources_task);
             tasks.spawn(async move {
                 let result: AppResult<Option<MergedClusterOutcome>> = async {
