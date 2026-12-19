@@ -277,6 +277,13 @@ function makeLinkClickHandler(
 const BROKEN_IMG_PLACEHOLDER_SRC =
   "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'/%3E";
 
+interface OutlineHeading {
+  index: number;
+  level: number;
+  text: string;
+  el: HTMLHeadingElement;
+}
+
 function Reader({ onToast }: Props) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
@@ -293,6 +300,7 @@ function Reader({ onToast }: Props) {
   const markReadOnScroll = useUi((s) => s.prefs.markReadOnScroll);
   const showReadingTime = useUi((s) => s.prefs.showReadingTime);
   const defaultOpenMode = useUi((s) => s.prefs.defaultOpenMode);
+  const reduceMotion = useUi((s) => s.prefs.reduceMotion);
   // List context + importance ordering — the empty-state quick actions below
   // (Folo-style) act on the timeline the user just navigated to. The same
   // fields drive the list's own rendering (ArticleList / readCurrentItems).
@@ -332,6 +340,15 @@ function Reader({ onToast }: Props) {
   const readerBackStack = useUi((s) => s.readerBackStack);
 
   const [scrolled, setScrolled] = useState(false);
+  const [scrollProgress, setScrollProgress] = useState(0);
+  const [showBackToTop, setShowBackToTop] = useState(false);
+  const [outlineHeadings, setOutlineHeadings] = useState<OutlineHeading[]>([]);
+  const outlineHeadingsRef = useRef<OutlineHeading[]>([]);
+  outlineHeadingsRef.current = outlineHeadings;
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [activeHeadingIdx, setActiveHeadingIdx] = useState(0);
+  const outlineBtnRef = useRef<HTMLButtonElement>(null);
+  const outlinePopoverRef = useRef<HTMLElement>(null);
   // Which body to show when an extraction exists follows the default open
   // mode: "reader" (the default) shows the feed's own content and extraction
   // is opt-in via the toolbar button; "extracted" shows the full text.
@@ -849,6 +866,10 @@ function Reader({ onToast }: Props) {
     setShowTranslation(false);
     setReaderView("reader");
     setScrolled(false);
+    setScrollProgress(0);
+    setShowBackToTop(false);
+    setOutlineOpen(false);
+    setActiveHeadingIdx(0);
     setTagPick(null);
     setHeroStatus("loading");
     setHeroDataUrl(null);
@@ -1302,6 +1323,12 @@ function Reader({ onToast }: Props) {
   const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
   const displayBody =
     proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
+  const bodyHtml = useMemo(
+    () => ({
+      __html: displayBody || `<p><em>${t("reader.noContent")}</em></p>`,
+    }),
+    [displayBody, t],
+  );
   // Whether the body already opens with its own image/video — if so, the hero
   // thumbnail is suppressed to avoid a redundant top image (issue #97).
   const leadsWithMedia = useMemo(
@@ -1474,11 +1501,143 @@ function Reader({ onToast }: Props) {
     }
   }, [markReadOnScroll, a, actions]);
 
-  const onScroll = () => {
+  const syncScrollState = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    setScrolled(el.scrollTop > 8);
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 0) {
+      setScrolled(false);
+      setScrollProgress(0);
+      setShowBackToTop(false);
+    } else {
+      const ratio = Math.min(1, Math.max(0, el.scrollTop / maxScroll));
+      setScrolled(el.scrollTop > 8);
+      setScrollProgress(ratio);
+      setShowBackToTop(el.scrollTop > 400);
+    }
+    const headings = outlineHeadingsRef.current;
+    if (headings.length > 0) {
+      const liveNodes = bodyRef.current?.querySelectorAll<HTMLHeadingElement>(
+        "h1, h2, h3, h4, h5, h6",
+      );
+      const threshold = el.getBoundingClientRect().top + 80;
+      let active = 0;
+      for (const h of headings) {
+        const node = h.el.isConnected ? h.el : liveNodes?.[h.index];
+        if (!node) continue;
+        if (node.getBoundingClientRect().top <= threshold) {
+          active = h.index;
+        } else {
+          break;
+        }
+      }
+      setActiveHeadingIdx(active);
+    }
+  }, []);
+
+  // Extract h1–h6 headings from the rendered article body without mutating any
+  // DOM nodes or text content so HighlightLayer text-node offsets stay intact.
+  useEffect(() => {
+    if (readerView === "web") {
+      outlineHeadingsRef.current = [];
+      setOutlineHeadings((prev) => (prev.length === 0 ? prev : []));
+      setOutlineOpen(false);
+      setActiveHeadingIdx(0);
+      setScrollProgress(0);
+      setShowBackToTop(false);
+      return;
+    }
+    const bodyEl = bodyRef.current;
+    if (!bodyEl || !a?.id || !displayBody) {
+      outlineHeadingsRef.current = [];
+      setOutlineHeadings((prev) => (prev.length === 0 ? prev : []));
+      setOutlineOpen(false);
+      setActiveHeadingIdx(0);
+      return;
+    }
+    const nodes = Array.from(
+      bodyEl.querySelectorAll<HTMLHeadingElement>("h1, h2, h3, h4, h5, h6"),
+    );
+    const extracted: OutlineHeading[] = [];
+    for (const headingEl of nodes) {
+      const text = (headingEl.textContent ?? "").trim();
+      if (!text) continue;
+      const level = Number(headingEl.tagName.slice(1)) || 2;
+      extracted.push({
+        index: extracted.length,
+        level,
+        text,
+        el: headingEl,
+      });
+    }
+    outlineHeadingsRef.current = extracted;
+    setOutlineHeadings((prev) =>
+      prev.length === 0 && extracted.length === 0 ? prev : extracted,
+    );
+    setActiveHeadingIdx(0);
+    if (extracted.length < 2) {
+      setOutlineOpen(false);
+    }
+    syncScrollState();
+  }, [a?.id, displayBody, readerView, syncScrollState]);
+
+  // Dismiss the outline popover on Escape or outside click.
+  useEffect(() => {
+    if (!outlineOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOutlineOpen(false);
+        outlineBtnRef.current?.focus();
+      }
+    };
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        outlinePopoverRef.current?.contains(target) ||
+        outlineBtnRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setOutlineOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onMouseDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onMouseDown);
+    };
+  }, [outlineOpen]);
+
+  const onScroll = () => {
+    syncScrollState();
     markReadIfAtFoot();
+  };
+
+  const scrollToTop = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: 0, behavior: reduceMotion ? "instant" : "smooth" });
+    } else {
+      el.scrollTop = 0;
+    }
+  };
+
+  const jumpToHeading = (heading: OutlineHeading) => {
+    setActiveHeadingIdx(heading.index);
+    const targetEl = heading.el.isConnected
+      ? heading.el
+      : bodyRef.current?.querySelectorAll<HTMLHeadingElement>(
+          "h1, h2, h3, h4, h5, h6",
+        )[heading.index];
+    if (targetEl && typeof targetEl.scrollIntoView === "function") {
+      targetEl.scrollIntoView({
+        behavior: reduceMotion ? "instant" : "smooth",
+        block: "start",
+      });
+    }
   };
 
   // A short article that fits the viewport never fires `scroll`, so check the
@@ -2077,6 +2236,20 @@ function Reader({ onToast }: Props) {
           bodyRef={bodyRef}
           bodyVersion={displayBody}
         />
+        {readerView !== "web" && outlineHeadings.length >= 2 && (
+          <button
+            ref={outlineBtnRef}
+            type="button"
+            className={`tb-btn ${outlineOpen ? "on" : ""}`}
+            title={t("reader.tbOutline")}
+            aria-label={t("reader.tbOutline")}
+            aria-expanded={outlineOpen}
+            aria-controls={outlineOpen ? "reader-outline-popover" : undefined}
+            onClick={() => setOutlineOpen((v) => !v)}
+          >
+            <Icon name="list" size={16} />
+          </button>
+        )}
         <div className="tb-btn spacer" />
         {a.url && (
           <button
@@ -2090,7 +2263,10 @@ function Reader({ onToast }: Props) {
               // Mirror the chat→web direction below: entering the original
               // page view closes the chat pane, so the native child webview
               // never overlaps a still-open conversation.
-              if (next === "web") setAiChatOpen(false);
+              if (next === "web") {
+                setAiChatOpen(false);
+                setOutlineOpen(false);
+              }
               setReaderView(next);
             }}
           >
@@ -2108,7 +2284,61 @@ function Reader({ onToast }: Props) {
             <Icon name="open" size={16} />
           </button>
         )}
+        {readerView !== "web" && (
+          <div
+            className="reader-progress"
+            role="progressbar"
+            aria-label={t("reader.scrollProgress")}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(scrollProgress * 100)}
+          >
+            <div
+              className="reader-progress-fill"
+              style={{ transform: `scaleX(${scrollProgress})` }}
+            />
+          </div>
+        )}
       </div>
+
+      {outlineOpen && readerView !== "web" && outlineHeadings.length >= 2 && (
+        <nav
+          id="reader-outline-popover"
+          ref={outlinePopoverRef}
+          className="reader-outline"
+          aria-label={t("reader.outlineLabel")}
+        >
+          <div className="reader-outline-header">
+            {t("reader.outlineLabel")}
+          </div>
+          <ul className="reader-outline-list">
+            {(() => {
+              const minLevel = Math.min(...outlineHeadings.map((h) => h.level));
+              return outlineHeadings.map((heading) => {
+                const depth = Math.min(
+                  4,
+                  Math.max(0, heading.level - minLevel),
+                );
+                const isActive = heading.index === activeHeadingIdx;
+                return (
+                  <li key={`${heading.index}-${heading.text}`}>
+                    <button
+                      type="button"
+                      className={`reader-outline-item ${isActive ? "active" : ""}`}
+                      data-depth={depth}
+                      aria-current={isActive ? "location" : undefined}
+                      title={heading.text}
+                      onClick={() => jumpToHeading(heading)}
+                    >
+                      {heading.text}
+                    </button>
+                  </li>
+                );
+              });
+            })()}
+          </ul>
+        </nav>
+      )}
 
       {backBar}
 
@@ -2733,10 +2963,7 @@ function Reader({ onToast }: Props) {
               ref={bodyRef}
               onClick={handleBodyClick}
               // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
-              dangerouslySetInnerHTML={{
-                __html:
-                  displayBody || `<p><em>${t("reader.noContent")}</em></p>`,
-              }}
+              dangerouslySetInnerHTML={bodyHtml}
             />
           </article>
           {a && (
@@ -2755,6 +2982,18 @@ function Reader({ onToast }: Props) {
             />
           )}
         </div>
+      )}
+
+      {readerView !== "web" && showBackToTop && (
+        <button
+          type="button"
+          className="reader-back-to-top"
+          title={t("reader.backToTop")}
+          aria-label={t("reader.backToTop")}
+          onClick={scrollToTop}
+        >
+          <Icon name="arrow-up" size={16} />
+        </button>
       )}
 
       {lightbox && (
