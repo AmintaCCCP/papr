@@ -17,12 +17,17 @@ on:
   # skip the build entirely: nothing in dist/bundles depends on them, and each
   # pushed leg is another chance to lose a hosted macOS runner (see retry.yml).
   push:
-    branches: ["**"]
+    # Exclude PR screenshot asset branches alongside tags; GitHub Actions
+    # forbids combining `branches` and `branches-ignore`, so use negation here.
+    branches: ["**", "!stitch/pr-assets"]
     paths-ignore:
       - "**.md"
       - "docs/**"
       - "assets/**"
       - "skills/**"
+      - "crates/papr-cli/**"
+      - "extension/**"
+      - "scripts/check-design-tokens.mjs"
   workflow_dispatch:
     inputs:
       platforms:
@@ -152,19 +157,20 @@ jobs:
       # repo sat at 9.65 GB across 16 entries, so a routine Cargo.lock bump
       # pushed the entry the next build needed out of the budget — 4 of the 6
       # mac arm64 jobs sampled logged "No cache found" and recompiled every
-      # dependency. Drop rust caches nobody has restored for 3 days; a
-      # permission problem only skips the prune, it never fails the build.
+      # dependency. Drop non-main rust caches and any rust cache nobody has
+      # restored for 2 days; a permission problem only skips the prune, it
+      # never fails the build.
       - name: Prune stale Rust caches
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          cutoff=$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          cutoff=$(date -u -d '2 days ago' +%Y-%m-%dT%H:%M:%SZ)
           gh api "repos/$REPO/actions/caches?per_page=100" \
             --jq ".actions_caches[]
                    | select(.key | startswith(\"v0-rust-\"))
-                   | select(.last_accessed_at < \"$cutoff\")
+                   | select(.ref != \"refs/heads/main\" or .last_accessed_at < \"$cutoff\")
                    | \"\(.id) \(.key)\"" |
           while read -r id key; do
             gh api -X DELETE "repos/$REPO/actions/caches/$id" >/dev/null \
@@ -185,6 +191,14 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.platform }}
+    # Fast non-release compilation overrides for PR/commit test packages:
+    # disables single-threaded full-LTO while preserving release bundle paths
+    # for tauri-action. Tagged release.yml builds retain full [profile.release].
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      CARGO_INCREMENTAL: "0"
     steps: &desktop-steps
       - uses: actions/checkout@v5
 
@@ -340,4 +354,9 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.macos) }}
     runs-on: ${{ matrix.platform }}
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+      CARGO_INCREMENTAL: "0"
     steps: *desktop-steps
