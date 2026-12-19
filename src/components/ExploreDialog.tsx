@@ -10,6 +10,7 @@ import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { reportError } from "../toast";
 import FeedAvatar from "./FeedAvatar";
 import Icon from "./Icon";
+import { ListSkeleton, StateView } from "./StateView";
 
 interface Props {
   onClose: () => void;
@@ -141,6 +142,7 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
             className="explore-close"
             onClick={onClose}
             aria-label={t("common.close")}
+            title={t("common.close")}
           >
             <Icon name="x" size={16} />
           </button>
@@ -191,13 +193,46 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
 
         <div className="explore-grid">
           {directory.isLoading && (
-            <div className="discover-empty">{t("explore.loading")}</div>
+            <ListSkeleton
+              rows={6}
+              variant="compact"
+              className="explore-state"
+              ariaLabel={t("explore.loading")}
+            />
           )}
           {directory.isError && (
-            <div className="discover-empty">{t("explore.error")}</div>
+            <StateView
+              variant="error"
+              compact
+              className="explore-state"
+              title={t("explore.error")}
+              action={{
+                label: t("common.retry"),
+                icon: "refresh",
+                onClick: () => void directory.refetch(),
+                disabled: directory.isFetching,
+              }}
+            />
           )}
           {directory.isSuccess && filtered.length === 0 && (
-            <div className="discover-empty">{t("explore.noResults")}</div>
+            <StateView
+              variant="empty"
+              compact
+              icon="search"
+              className="explore-state"
+              title={t("explore.noResults")}
+              action={
+                search.trim() !== "" || category !== null
+                  ? {
+                      label: t("common.clearFilters"),
+                      onClick: () => {
+                        setSearch("");
+                        setCategory(null);
+                      },
+                    }
+                  : undefined
+              }
+            />
           )}
           {filtered.map((r) => {
             const subscribed = subscribedUrls.has(r.feedUrl);

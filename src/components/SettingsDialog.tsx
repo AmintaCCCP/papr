@@ -17,6 +17,7 @@ import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { usePersistedSetting } from "../hooks/usePersistedSetting";
 import { LANGUAGES, type Language, setLanguage } from "../i18n";
 import { errorText } from "../lib/errors";
 import { feedHost } from "../lib/feedMeta";
@@ -50,9 +51,10 @@ import {
   parseParsers,
   parserReady,
 } from "../lib/parsers";
-import { modCombo, modKey } from "../lib/platform";
+import { modCombo } from "../lib/platform";
 import { qrSvgDataUrl } from "../lib/qrcode";
 import { saveTextFile } from "../lib/save";
+import { formatShortcutKey, SHORTCUT_GROUPS } from "../lib/shortcuts";
 import { checkForUpdates } from "../lib/updater";
 import { type OpenMode, READER_BOUNDS, useUi } from "../store";
 import { reportError, toast } from "../toast";
@@ -467,23 +469,16 @@ function SettingFlag({
   fallback?: boolean;
   onChanged?: (v: boolean) => void;
 }) {
-  const [val, setVal] = useState(fallback);
-  useEffect(() => {
-    api
-      .getSetting(settingKey)
-      .then((v) => {
-        if (v != null && v !== "") setVal(v === "1");
-      })
-      .catch(() => {});
-  }, [settingKey]);
-  const change = (v: boolean) => {
-    setVal(v);
-    api.setSetting(settingKey, v ? "1" : "0").catch(() => {});
-    onChanged?.(v);
-  };
+  const { value, commit } = usePersistedSetting<boolean>({
+    settingKey,
+    defaultValue: fallback,
+    parse: (raw) => raw === "1",
+    serialize: (v) => (v ? "1" : "0"),
+    onChanged,
+  });
   return (
     <Row label={label} desc={desc}>
-      <Toggle checked={val} onChange={change} />
+      <Toggle checked={value} onChange={(v) => void commit(v)} />
     </Row>
   );
 }
@@ -1060,7 +1055,15 @@ function SubscriptionsSection({
       .catch((e) => reportError(e));
   };
 
+  const [importingOpml, setImportingOpml] = useState(false);
+  const [exportingOpml, setExportingOpml] = useState(false);
+  const importingOpmlRef = useRef(false);
+  const exportingOpmlRef = useRef(false);
+
   const exportOpml = async () => {
+    if (exportingOpmlRef.current || importingOpmlRef.current) return;
+    exportingOpmlRef.current = true;
+    setExportingOpml(true);
     try {
       const xml = await api.exportOpml();
       const saved = await saveTextFile(xml, "subscriptions.opml", "OPML", [
@@ -1070,10 +1073,23 @@ function SubscriptionsSection({
       if (saved) onToast(t("settings.subscriptions.opmlExported"));
     } catch (e) {
       reportError(e);
+    } finally {
+      exportingOpmlRef.current = false;
+      setExportingOpml(false);
     }
   };
 
-  const importOpml = (file: File) => importOpmlFile(file, qc, t, onToast);
+  const importOpml = async (file: File) => {
+    if (importingOpmlRef.current || exportingOpmlRef.current) return;
+    importingOpmlRef.current = true;
+    setImportingOpml(true);
+    try {
+      await importOpmlFile(file, qc, t, onToast);
+    } finally {
+      importingOpmlRef.current = false;
+      setImportingOpml(false);
+    }
+  };
 
   const unsubscribe = (f: Feed) =>
     api
@@ -1133,14 +1149,24 @@ function SubscriptionsSection({
           <button
             type="button"
             className="s-btn"
+            disabled={importingOpml || exportingOpml}
             onClick={() => fileRef.current?.click()}
           >
             <Icon name="arrow-down" size={12} />{" "}
-            {t("settings.subscriptions.importOpml")}
+            {importingOpml
+              ? t("settings.subscriptions.importingOpml")
+              : t("settings.subscriptions.importOpml")}
           </button>
-          <button type="button" className="s-btn" onClick={exportOpml}>
+          <button
+            type="button"
+            className="s-btn"
+            disabled={exportingOpml || importingOpml}
+            onClick={() => void exportOpml()}
+          >
             <Icon name="arrow-up" size={12} />{" "}
-            {t("settings.subscriptions.export")}
+            {exportingOpml
+              ? t("settings.subscriptions.exportingOpml")
+              : t("settings.subscriptions.export")}
           </button>
           <button type="button" className="s-btn primary" onClick={onAddFeed}>
             <Icon name="plus" size={12} /> {t("common.add")}
@@ -3333,60 +3359,21 @@ function CustomEditor({
 /* ── shortcuts ───────────────────────────────────────────── */
 function ShortcutsSection() {
   const { t } = useTranslation();
-  const groups = [
-    {
-      title: t("settings.shortcuts.navigation"),
-      items: [
-        { desc: t("settings.shortcuts.nextArticle"), keys: ["J"] },
-        { desc: t("settings.shortcuts.prevArticle"), keys: ["K"] },
-        { desc: t("settings.shortcuts.openInBrowser"), keys: ["O"] },
-        { desc: t("settings.shortcuts.toggleRead"), keys: ["U"] },
-        { desc: t("settings.shortcuts.exitFocus"), keys: ["Esc"] },
-      ],
-    },
-    {
-      title: t("settings.shortcuts.actions"),
-      items: [
-        { desc: t("settings.shortcuts.star"), keys: ["S"] },
-        { desc: t("settings.shortcuts.readLater"), keys: ["B"] },
-        { desc: t("settings.shortcuts.aiSummary"), keys: ["I"] },
-        { desc: t("settings.shortcuts.markAllRead"), keys: ["⇧", "A"] },
-      ],
-    },
-    {
-      title: t("settings.shortcuts.view"),
-      items: [
-        { desc: t("settings.shortcuts.focusReading"), keys: ["F"] },
-        { desc: t("settings.shortcuts.hideRead"), keys: ["V"] },
-        { desc: t("settings.shortcuts.toggleTheme"), keys: ["⇧", "D"] },
-      ],
-    },
-    {
-      title: t("settings.shortcuts.global"),
-      items: [
-        { desc: t("settings.shortcuts.commandPalette"), keys: [modKey, "K"] },
-        { desc: t("settings.shortcuts.refreshAll"), keys: [modKey, "R"] },
-        { desc: t("settings.shortcuts.addFeed"), keys: ["A"] },
-        { desc: t("settings.shortcuts.openSettings"), keys: [modKey, ","] },
-      ],
-    },
-  ];
   return (
     <>
-      {groups.map((g) => (
-        <div className="settings-group" key={g.title}>
-          <h3 className="settings-group-title">{g.title}</h3>
+      {SHORTCUT_GROUPS.map((g) => (
+        <div className="settings-group" key={g.id}>
+          <h3 className="settings-group-title">{t(g.titleKey)}</h3>
           <div className="s-shortcuts">
-            {g.items.map((it, i) => (
-              // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-              <div className="s-shortcut" key={i}>
-                <span className="desc">{it.desc}</span>
+            {g.items.map((it) => (
+              <div className="s-shortcut" key={it.id}>
+                <span className="desc">{t(it.labelKey)}</span>
                 <span className="keys">
-                  {it.keys.map((k, j) => (
-                    // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                    <span className="s-key" key={j}>
-                      {k}
-                    </span>
+                  {it.keys.map((token, j) => (
+                    // biome-ignore lint/suspicious/noArrayIndexKey: static ordered key tokens
+                    <kbd className="s-key" key={j}>
+                      {formatShortcutKey(token)}
+                    </kbd>
                   ))}
                 </span>
               </div>
@@ -3469,17 +3456,14 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
     queryKey: ["storage-stats"],
     queryFn: api.storageStats,
   });
-  const [retention, setRetention] = useState("forever");
+  const retentionSetting = usePersistedSetting<string>({
+    settingKey: "retention_days",
+    defaultValue: "forever",
+    parse: (raw) => raw || "forever",
+    serialize: (v) => v,
+  });
+  const retention = retentionSetting.value;
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    api
-      .getSetting("retention_days")
-      .then((v) => {
-        if (v) setRetention(v);
-      })
-      .catch(() => {});
-  }, []);
 
   const cleanup = async () => {
     if (retention === "forever") {
@@ -3547,8 +3531,7 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
             },
           ]}
           onChange={(v) => {
-            setRetention(v);
-            api.setSetting("retention_days", v).catch(() => {});
+            void retentionSetting.commit(v);
           }}
         />
       </Row>
@@ -3587,25 +3570,29 @@ function NetworkGroup({ onToast }: { onToast: (m: string) => void }) {
   const { t } = useTranslation();
   const [proxy, setProxy] = useState("system");
   const [customProxy, setCustomProxy] = useState("");
-  const [concurrency, setConcurrency] = useState(6);
-  const [timeoutSec, setTimeoutSec] = useState(30);
+  const concurrencySetting = usePersistedSetting<number>({
+    settingKey: "net_concurrency",
+    defaultValue: 6,
+    parse: (raw) => clampSetting(raw, 6, 1, 16),
+    serialize: (v) => String(v),
+  });
+  const timeoutSetting = usePersistedSetting<number>({
+    settingKey: "net_timeout_sec",
+    defaultValue: 30,
+    parse: (raw) => clampSetting(raw, 30, 5, 120),
+    serialize: (v) => String(v),
+    afterSave: () => api.applyNetworkSettings(),
+  });
 
   useEffect(() => {
-    Promise.all([
-      api.getSetting("net_proxy"),
-      api.getSetting("net_concurrency"),
-      api.getSetting("net_timeout_sec"),
-    ])
-      .then(([p, c, t]) => {
+    api
+      .getSetting("net_proxy")
+      .then((p) => {
         if (p === "system" || p === "none") setProxy(p);
         else if (p) {
           setProxy("custom");
           setCustomProxy(p);
         }
-        // Clamp to each slider's range (concurrency 1–16, timeout 5–120) so a
-        // stale or corrupt stored value can't show a NaN / out-of-range readout.
-        if (c) setConcurrency(clampSetting(c, 6, 1, 16));
-        if (t) setTimeoutSec(clampSetting(t, 30, 5, 120));
       })
       .catch(() => {});
   }, []);
@@ -3656,29 +3643,22 @@ function NetworkGroup({ onToast }: { onToast: (m: string) => void }) {
         desc={t("settings.advanced.concurrencyDesc")}
       >
         <Slider
-          value={concurrency}
+          value={concurrencySetting.value}
           min={1}
           max={16}
-          onChange={setConcurrency}
-          onCommit={(v) =>
-            api.setSetting("net_concurrency", String(v)).catch(() => {})
-          }
+          onChange={concurrencySetting.setLocal}
+          onCommit={(v) => void concurrencySetting.commit(v)}
         />
       </Row>
       <Row label={t("settings.advanced.timeout")}>
         <Slider
-          value={timeoutSec}
+          value={timeoutSetting.value}
           min={5}
           max={120}
           step={5}
           unit={t("settings.advanced.secondsUnit")}
-          onChange={setTimeoutSec}
-          onCommit={(v) =>
-            api
-              .setSetting("net_timeout_sec", String(v))
-              .then(() => api.applyNetworkSettings())
-              .catch(() => {})
-          }
+          onChange={timeoutSetting.setLocal}
+          onCommit={(v) => void timeoutSetting.commit(v)}
         />
       </Row>
     </div>
