@@ -1383,19 +1383,88 @@ pub const PARSER_SOURCE_TYPES_IN: &str = "('x', 'xiaohongshu', 'kuaishou')";
 pub const NON_HTTP_SOURCE_TYPES: &str =
     "('newsletter', 'x', 'xiaohongshu', 'kuaishou', 'rsshub', 'html_selector', 'ai_dedup')";
 
+#[derive(Clone, Copy)]
+enum RefreshQueryScope {
+    All,
+    Due(i64),
+    Feed(i64),
+    Folder(i64),
+}
+
+fn query_scoped_refresh<T, F>(
+    conn: &Connection,
+    base_sql: &str,
+    has_where: bool,
+    feed_prefix: &str,
+    scope: RefreshQueryScope,
+    map_row: F,
+) -> AppResult<Vec<T>>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    let clause = if has_where { "AND" } else { "WHERE" };
+    let rows = match scope {
+        RefreshQueryScope::All => {
+            let mut stmt = conn.prepare(base_sql)?;
+            let rows = stmt
+                .query_map([], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        }
+        RefreshQueryScope::Due(global_min) => {
+            let sql = format!(
+                "{base_sql} {clause} COALESCE({feed_prefix}refresh_interval_min, ?1) < ?2\n\
+                 AND ( {feed_prefix}last_fetched_at IS NULL\n\
+                       OR (julianday('now') - julianday({feed_prefix}last_fetched_at)) * 1440.0\n\
+                          >= COALESCE({feed_prefix}refresh_interval_min, ?1) )"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![global_min, REFRESH_OFF_MINUTES], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        }
+        RefreshQueryScope::Feed(feed_id) => {
+            let sql = format!("{base_sql} {clause} {feed_prefix}id = ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![feed_id], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        }
+        RefreshQueryScope::Folder(folder_id) => {
+            let sql = format!("{base_sql} {clause} {feed_prefix}folder_id = ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![folder_id], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        }
+    };
+    Ok(rows)
+}
+
+fn map_feed_to_refresh(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedToRefresh> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+}
+
+fn query_http_feeds_to_refresh(
+    conn: &Connection,
+    scope: RefreshQueryScope,
+) -> AppResult<Vec<FeedToRefresh>> {
+    let base_sql = format!(
+        "SELECT id, feed_url, etag, last_modified FROM feeds\n         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES}"
+    );
+    query_scoped_refresh(conn, &base_sql, true, "", scope, map_feed_to_refresh)
+}
+
 /// All feeds that need an HTTP fetch. Newsletter, parser and rsshub sources
 /// are excluded — newsletters are polled over IMAP, parser feeds are fetched
 /// by the parser leg (see `refresh::poll_parsers`) and rsshub routes run
 /// through the local engine (see `refresh::poll_rsshub`); none of their
 /// feed_urls is a plain feed document a conditional GET could parse.
 pub fn feeds_to_refresh(conn: &Connection) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, feed_url, etag, last_modified FROM feeds\n         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES}"
-    ))?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_http_feeds_to_refresh(conn, RefreshQueryScope::All)
 }
 
 /// The "never auto-refresh" sentinel (minutes ≈ one year). The Settings panel
@@ -1410,15 +1479,7 @@ pub const REFRESH_OFF_MINUTES: i64 = 525_600;
 /// by the background scheduler; the manual refresh still fetches every feed via
 /// `feeds_to_refresh`.
 pub fn feeds_due_for_refresh(conn: &Connection, global_min: i64) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, feed_url, etag, last_modified FROM feeds\n         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES}\n           AND COALESCE(refresh_interval_min, ?1) < ?2\n           AND ( last_fetched_at IS NULL\n                 OR (julianday('now') - julianday(last_fetched_at)) * 1440.0\n                    >= COALESCE(refresh_interval_min, ?1) )"
-    ))?;
-    let rows = stmt
-        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_http_feeds_to_refresh(conn, RefreshQueryScope::Due(global_min))
 }
 
 /// Non-parser feeds for a single feed id — the per-feed manual refresh. An
@@ -1426,16 +1487,7 @@ pub fn feeds_due_for_refresh(conn: &Connection, global_min: i64) -> AppResult<Ve
 /// (a newsletter over IMAP, an X timeline via the parser leg, or an rsshub
 /// route via the engine leg).
 pub fn feeds_to_refresh_for_feed(conn: &Connection, feed_id: i64) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES} AND id = ?1"
-    ))?;
-    let rows = stmt
-        .query_map(params![feed_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_http_feeds_to_refresh(conn, RefreshQueryScope::Feed(feed_id))
 }
 
 /// Non-parser feeds in a folder — the per-folder manual refresh.
@@ -1443,16 +1495,7 @@ pub fn feeds_to_refresh_in_folder(
     conn: &Connection,
     folder_id: i64,
 ) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES} AND folder_id = ?1"
-    ))?;
-    let rows = stmt
-        .query_map(params![folder_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_http_feeds_to_refresh(conn, RefreshQueryScope::Folder(folder_id))
 }
 
 /// Set (or clear) a feed's per-feed refresh interval. `None` reverts the feed
@@ -1752,31 +1795,38 @@ pub fn list_newsletter_sources(conn: &Connection) -> AppResult<Vec<NewsletterSou
     Ok(rows)
 }
 
+fn map_newsletter_source(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(i64, crate::ingestion::newsletter::NewsletterConfig)> {
+    use crate::ingestion::newsletter::NewsletterConfig;
+    Ok((
+        r.get::<_, i64>(0)?,
+        NewsletterConfig {
+            host: r.get::<_, String>(1)?,
+            port: r.get::<_, i64>(2)? as u16,
+            username: r.get::<_, String>(3)?,
+            password: r.get::<_, String>(4)?,
+            folder: r.get::<_, String>(5)?,
+        },
+    ))
+}
+
+fn query_newsletter_sources(
+    conn: &Connection,
+    scope: RefreshQueryScope,
+) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
+    const BASE_SQL: &str = "SELECT s.feed_id, s.host, s.port, s.username, s.password, s.folder
+         FROM newsletter_sources s JOIN feeds f ON f.id = s.feed_id";
+    query_scoped_refresh(conn, BASE_SQL, false, "f.", scope, map_newsletter_source)
+}
+
 /// `(feed_id, IMAP config)` for every newsletter source — the work list the
 /// refresh scheduler polls each cycle. Returning a `NewsletterConfig` directly
 /// spares the caller a field-by-field rebuild.
 pub fn newsletter_sources_to_poll(
     conn: &Connection,
 ) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
-    use crate::ingestion::newsletter::NewsletterConfig;
-    let mut stmt = conn.prepare(
-        "SELECT feed_id, host, port, username, password, folder FROM newsletter_sources",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                NewsletterConfig {
-                    host: r.get::<_, String>(1)?,
-                    port: r.get::<_, i64>(2)? as u16,
-                    username: r.get::<_, String>(3)?,
-                    password: r.get::<_, String>(4)?,
-                    folder: r.get::<_, String>(5)?,
-                },
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_newsletter_sources(conn, RefreshQueryScope::All)
 }
 
 /// `(feed_id, IMAP config)` for newsletter sources that are *due* to be polled,
@@ -1786,30 +1836,7 @@ pub fn newsletter_sources_due_to_poll(
     conn: &Connection,
     global_min: i64,
 ) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
-    use crate::ingestion::newsletter::NewsletterConfig;
-    let mut stmt = conn.prepare(
-        "SELECT s.feed_id, s.host, s.port, s.username, s.password, s.folder
-         FROM newsletter_sources s JOIN feeds f ON f.id = s.feed_id
-         WHERE COALESCE(f.refresh_interval_min, ?1) < ?2
-           AND ( f.last_fetched_at IS NULL
-                 OR (julianday('now') - julianday(f.last_fetched_at)) * 1440.0
-                    >= COALESCE(f.refresh_interval_min, ?1) )",
-    )?;
-    let rows = stmt
-        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                NewsletterConfig {
-                    host: r.get::<_, String>(1)?,
-                    port: r.get::<_, i64>(2)? as u16,
-                    username: r.get::<_, String>(3)?,
-                    password: r.get::<_, String>(4)?,
-                    folder: r.get::<_, String>(5)?,
-                },
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_newsletter_sources(conn, RefreshQueryScope::Due(global_min))
 }
 
 /// `(feed_id, IMAP config)` for a single newsletter source — the per-feed
@@ -1818,26 +1845,7 @@ pub fn newsletter_sources_for_feed(
     conn: &Connection,
     feed_id: i64,
 ) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
-    use crate::ingestion::newsletter::NewsletterConfig;
-    let mut stmt = conn.prepare(
-        "SELECT feed_id, host, port, username, password, folder
-         FROM newsletter_sources WHERE feed_id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![feed_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                NewsletterConfig {
-                    host: r.get::<_, String>(1)?,
-                    port: r.get::<_, i64>(2)? as u16,
-                    username: r.get::<_, String>(3)?,
-                    password: r.get::<_, String>(4)?,
-                    folder: r.get::<_, String>(5)?,
-                },
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_newsletter_sources(conn, RefreshQueryScope::Feed(feed_id))
 }
 
 /// `(feed_id, IMAP config)` for the newsletter sources in a folder — the
@@ -1846,27 +1854,7 @@ pub fn newsletter_sources_in_folder(
     conn: &Connection,
     folder_id: i64,
 ) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
-    use crate::ingestion::newsletter::NewsletterConfig;
-    let mut stmt = conn.prepare(
-        "SELECT s.feed_id, s.host, s.port, s.username, s.password, s.folder
-         FROM newsletter_sources s JOIN feeds f ON f.id = s.feed_id
-         WHERE f.folder_id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![folder_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                NewsletterConfig {
-                    host: r.get::<_, String>(1)?,
-                    port: r.get::<_, i64>(2)? as u16,
-                    username: r.get::<_, String>(3)?,
-                    password: r.get::<_, String>(4)?,
-                    folder: r.get::<_, String>(5)?,
-                },
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_newsletter_sources(conn, RefreshQueryScope::Folder(folder_id))
 }
 
 /// Remove a newsletter source. Deleting the `feeds` row cascades to both
@@ -2364,18 +2352,23 @@ pub fn filter_known_or_tombstoned_guids(
     Ok(known)
 }
 
+fn map_parser_feed(r: &rusqlite::Row<'_>) -> rusqlite::Result<ParserFeed> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+}
+
+fn query_parser_feeds(conn: &Connection, scope: RefreshQueryScope) -> AppResult<Vec<ParserFeed>> {
+    let base_sql = format!(
+        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN}"
+    );
+    query_scoped_refresh(conn, &base_sql, true, "", scope, map_parser_feed)
+}
+
 /// `(feed_id, source_type, feed_url)` for every parser feed, the shape the
 /// parser leg of `refresh_core` needs — `source_type` names the parser that
 /// owns the feed and the feed_url carries its handle / profile id. No
 /// revalidators exist: the upstream APIs send no conditional-GET headers.
 pub fn parser_feeds_to_refresh(conn: &Connection) -> AppResult<Vec<ParserFeed>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN}"
-    ))?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_parser_feeds(conn, RefreshQueryScope::All)
 }
 
 /// Parser feeds that are *due*, applying the same per-feed/global interval
@@ -2385,45 +2378,19 @@ pub fn parser_feeds_due_for_refresh(
     conn: &Connection,
     global_min: i64,
 ) -> AppResult<Vec<ParserFeed>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN}
-         AND COALESCE(refresh_interval_min, ?1) < ?2
-         AND ( last_fetched_at IS NULL
-               OR (julianday('now') - julianday(last_fetched_at)) * 1440.0
-                  >= COALESCE(refresh_interval_min, ?1) )"
-    ))?;
-    let rows = stmt
-        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_parser_feeds(conn, RefreshQueryScope::Due(global_min))
 }
 
 /// `(feed_id, source_type, feed_url)` for one parser feed by id — the
 /// per-feed manual refresh. Empty when the id is not a parser feed.
 pub fn parser_feeds_for_feed(conn: &Connection, feed_id: i64) -> AppResult<Vec<ParserFeed>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN} AND id = ?1"
-    ))?;
-    let rows = stmt
-        .query_map(params![feed_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_parser_feeds(conn, RefreshQueryScope::Feed(feed_id))
 }
 
 /// `(feed_id, source_type, feed_url)` for the parser feeds in a folder —
 /// the per-folder manual refresh.
 pub fn parser_feeds_in_folder(conn: &Connection, folder_id: i64) -> AppResult<Vec<ParserFeed>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN} AND folder_id = ?1"
-    ))?;
-    let rows = stmt
-        .query_map(params![folder_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_parser_feeds(conn, RefreshQueryScope::Folder(folder_id))
 }
 
 // ─────────────────────────── rsshub routes ───────────────────────────
@@ -2583,18 +2550,21 @@ pub fn rsshub_enabled_env(conn: &Connection) -> BTreeMap<String, String> {
     merged
 }
 
+fn query_rsshub_feeds(
+    conn: &Connection,
+    scope: RefreshQueryScope,
+) -> AppResult<Vec<FeedToRefresh>> {
+    const BASE_SQL: &str =
+        "SELECT id, feed_url, etag, last_modified FROM feeds WHERE source_type = 'rsshub'";
+    query_scoped_refresh(conn, BASE_SQL, true, "", scope, map_feed_to_refresh)
+}
+
 /// `(feed_id, feed_url, etag, last_modified)` for every rsshub feed —
 /// the shape the engine leg of `refresh_core` needs. Unlike parser feeds the
 /// engine serves real conditional-GET headers, so the revalidators travel
 /// along ([`FeedToRefresh`]).
 pub fn rsshub_feeds_to_refresh(conn: &Connection) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, feed_url, etag, last_modified FROM feeds WHERE source_type = 'rsshub'",
-    )?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_rsshub_feeds(conn, RefreshQueryScope::All)
 }
 
 /// rsshub feeds that are *due*, applying the same per-feed/global interval
@@ -2604,48 +2574,18 @@ pub fn rsshub_feeds_due_for_refresh(
     conn: &Connection,
     global_min: i64,
 ) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, feed_url, etag, last_modified FROM feeds WHERE source_type = 'rsshub'
-         AND COALESCE(refresh_interval_min, ?1) < ?2
-         AND ( last_fetched_at IS NULL
-               OR (julianday('now') - julianday(last_fetched_at)) * 1440.0
-                  >= COALESCE(refresh_interval_min, ?1) )",
-    )?;
-    let rows = stmt
-        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_rsshub_feeds(conn, RefreshQueryScope::Due(global_min))
 }
 
 /// rsshub feeds for a single feed id — the per-feed manual refresh. Empty
 /// when the id is not an rsshub feed.
 pub fn rsshub_feeds_for_feed(conn: &Connection, feed_id: i64) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type = 'rsshub' AND id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![feed_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_rsshub_feeds(conn, RefreshQueryScope::Feed(feed_id))
 }
 
 /// rsshub feeds in a folder — the per-folder manual refresh.
 pub fn rsshub_feeds_in_folder(conn: &Connection, folder_id: i64) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type = 'rsshub' AND folder_id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![folder_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_rsshub_feeds(conn, RefreshQueryScope::Folder(folder_id))
 }
 
 // ─────────────────────────── html_selector_recipes ───────────────────────────
@@ -2754,29 +2694,35 @@ pub fn update_html_selector_feed_recipe(
     Ok(())
 }
 
-/// Every `html_selector` feed paired with its recipe — for `RefreshScope::All`.
-pub fn html_selector_feeds_to_refresh(
+fn map_html_selector_feed(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<HtmlSelectorFeedToRefresh> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        row_to_html_selector_recipe(r, 3)?,
+    ))
+}
+
+fn query_html_selector_feeds(
     conn: &Connection,
+    scope: RefreshQueryScope,
 ) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.etag, f.last_modified,
+    const BASE_SQL: &str = "SELECT f.id, f.etag, f.last_modified,
                 r.target_url, r.item_selector, r.title_selector, r.link_selector,
                 r.summary_selector, r.date_selector, r.image_selector, r.link_attr
            FROM feeds f
            JOIN html_selector_recipes r ON r.feed_id = f.id
-          WHERE f.source_type = 'html_selector'",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                row_to_html_selector_recipe(r, 3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+          WHERE f.source_type = 'html_selector'";
+    query_scoped_refresh(conn, BASE_SQL, true, "f.", scope, map_html_selector_feed)
+}
+
+/// Every `html_selector` feed paired with its recipe — for `RefreshScope::All`.
+pub fn html_selector_feeds_to_refresh(
+    conn: &Connection,
+) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
+    query_html_selector_feeds(conn, RefreshQueryScope::All)
 }
 
 /// `html_selector` feeds due for refresh, using the same per-feed/global
@@ -2785,29 +2731,7 @@ pub fn html_selector_feeds_due_for_refresh(
     conn: &Connection,
     global_min: i64,
 ) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.etag, f.last_modified,
-                r.target_url, r.item_selector, r.title_selector, r.link_selector,
-                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
-           FROM feeds f
-           JOIN html_selector_recipes r ON r.feed_id = f.id
-          WHERE f.source_type = 'html_selector'
-            AND COALESCE(f.refresh_interval_min, ?1) < ?2
-            AND ( f.last_fetched_at IS NULL
-                  OR (julianday('now') - julianday(f.last_fetched_at)) * 1440.0
-                     >= COALESCE(f.refresh_interval_min, ?1) )",
-    )?;
-    let rows = stmt
-        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                row_to_html_selector_recipe(r, 3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_html_selector_feeds(conn, RefreshQueryScope::Due(global_min))
 }
 
 /// Single `html_selector` feed by id — for `RefreshScope::Feed`.
@@ -2815,25 +2739,7 @@ pub fn html_selector_feeds_for_feed(
     conn: &Connection,
     feed_id: i64,
 ) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.etag, f.last_modified,
-                r.target_url, r.item_selector, r.title_selector, r.link_selector,
-                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
-           FROM feeds f
-           JOIN html_selector_recipes r ON r.feed_id = f.id
-          WHERE f.source_type = 'html_selector' AND f.id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![feed_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                row_to_html_selector_recipe(r, 3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_html_selector_feeds(conn, RefreshQueryScope::Feed(feed_id))
 }
 
 /// `html_selector` feeds inside a folder — for `RefreshScope::Folder`.
@@ -2841,25 +2747,7 @@ pub fn html_selector_feeds_in_folder(
     conn: &Connection,
     folder_id: i64,
 ) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.etag, f.last_modified,
-                r.target_url, r.item_selector, r.title_selector, r.link_selector,
-                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
-           FROM feeds f
-           JOIN html_selector_recipes r ON r.feed_id = f.id
-          WHERE f.source_type = 'html_selector' AND f.folder_id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![folder_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                row_to_html_selector_recipe(r, 3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_html_selector_feeds(conn, RefreshQueryScope::Folder(folder_id))
 }
 
 // ─────────────────────────── articles ───────────────────────────
@@ -17639,6 +17527,431 @@ mod tests {
         assert!((timeline[4].1 - 0.0).abs() < 1e-9);
         assert_eq!(timeline[4].2, "milestone");
         assert_eq!(timeline[4].3, None);
+    }
+
+    #[test]
+    fn refresh_queries_cover_all_four_scopes_across_source_families() {
+        use crate::ingestion::newsletter::NewsletterConfig;
+
+        let conn = test_conn();
+        let folder_a = create_folder(&conn, "Folder A").unwrap();
+        let folder_b = create_folder(&conn, "Folder B").unwrap();
+
+        // Insert two feeds per family: one in folder_a, one in folder_b.
+        let http_a = insert_feed(
+            &conn,
+            "https://example.com/a.xml",
+            None,
+            "HTTP A",
+            None,
+            SourceType::Rss,
+            Some(folder_a),
+        )
+        .unwrap();
+        let http_b = insert_feed(
+            &conn,
+            "https://example.com/b.xml",
+            None,
+            "HTTP B",
+            None,
+            SourceType::Rss,
+            Some(folder_b),
+        )
+        .unwrap();
+        set_feed_fetch_state(
+            &conn,
+            http_a,
+            Some("\"etag-a\""),
+            Some("Mon, 01 Jan 2024 00:00:00 GMT"),
+            None,
+        )
+        .unwrap();
+
+        let nl_cfg_a = NewsletterConfig {
+            host: "imap.a.example".into(),
+            port: 993,
+            username: "alice@a.example".into(),
+            password: "secret-a".into(),
+            folder: "INBOX".into(),
+        };
+        let nl_cfg_b = NewsletterConfig {
+            host: "imap.b.example".into(),
+            port: 1993,
+            username: "bob@b.example".into(),
+            password: "secret-b".into(),
+            folder: "Newsletters".into(),
+        };
+        let nl_a = insert_newsletter_source(&conn, "imap://a", "NL A", &nl_cfg_a).unwrap();
+        let nl_b = insert_newsletter_source(&conn, "imap://b", "NL B", &nl_cfg_b).unwrap();
+        move_feed(&conn, nl_a, Some(folder_a)).unwrap();
+        move_feed(&conn, nl_b, Some(folder_b)).unwrap();
+
+        let parser_a = insert_feed(
+            &conn,
+            "https://x.com/alice",
+            None,
+            "Parser A",
+            None,
+            SourceType::X,
+            Some(folder_a),
+        )
+        .unwrap();
+        let parser_b = insert_feed(
+            &conn,
+            "https://x.com/bob",
+            None,
+            "Parser B",
+            None,
+            SourceType::X,
+            Some(folder_b),
+        )
+        .unwrap();
+
+        let rsshub_a = insert_feed(
+            &conn,
+            "rsshub:///github/a",
+            None,
+            "Hub A",
+            None,
+            SourceType::Rsshub,
+            Some(folder_a),
+        )
+        .unwrap();
+        let rsshub_b = insert_feed(
+            &conn,
+            "rsshub:///github/b",
+            None,
+            "Hub B",
+            None,
+            SourceType::Rsshub,
+            Some(folder_b),
+        )
+        .unwrap();
+        set_feed_fetch_state(
+            &conn,
+            rsshub_a,
+            Some("\"hub-etag\""),
+            Some("Tue, 02 Jan 2024 00:00:00 GMT"),
+            None,
+        )
+        .unwrap();
+
+        let html_a = insert_feed(
+            &conn,
+            "https://html.a.example/news",
+            None,
+            "HTML A",
+            None,
+            SourceType::HtmlSelector,
+            Some(folder_a),
+        )
+        .unwrap();
+        let html_b = insert_feed(
+            &conn,
+            "https://html.b.example/news",
+            None,
+            "HTML B",
+            None,
+            SourceType::HtmlSelector,
+            Some(folder_b),
+        )
+        .unwrap();
+        let recipe_a = HtmlSelectorRecipe {
+            target_url: "https://html.a.example/news".into(),
+            item_selector: "article".into(),
+            title_selector: "h2".into(),
+            link_selector: Some("a".into()),
+            summary_selector: None,
+            date_selector: None,
+            image_selector: None,
+            link_attr: None,
+        };
+        let recipe_b = HtmlSelectorRecipe {
+            target_url: "https://html.b.example/news".into(),
+            ..recipe_a.clone()
+        };
+        upsert_html_selector_recipe(&conn, html_a, &recipe_a).unwrap();
+        upsert_html_selector_recipe(&conn, html_b, &recipe_b).unwrap();
+
+        // --- All scope ---
+        let mut http_all: Vec<i64> = feeds_to_refresh(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        http_all.sort();
+        assert_eq!(http_all, vec![http_a, http_b]);
+
+        let mut nl_all = newsletter_sources_to_poll(&conn).unwrap();
+        nl_all.sort_by_key(|(id, _)| *id);
+        assert_eq!(nl_all.len(), 2);
+        assert_eq!(nl_all[0].0, nl_a);
+        assert_eq!(nl_all[0].1.host, "imap.a.example");
+        assert_eq!(nl_all[0].1.port, 993u16);
+        assert_eq!(nl_all[0].1.username, "alice@a.example");
+        assert_eq!(nl_all[0].1.password, "secret-a");
+        assert_eq!(nl_all[0].1.folder, "INBOX");
+        assert_eq!(nl_all[1].0, nl_b);
+        assert_eq!(nl_all[1].1.port, 1993u16);
+
+        let mut parser_all: Vec<i64> = parser_feeds_to_refresh(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        parser_all.sort();
+        assert_eq!(parser_all, vec![parser_a, parser_b]);
+
+        let mut rsshub_all: Vec<i64> = rsshub_feeds_to_refresh(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        rsshub_all.sort();
+        assert_eq!(rsshub_all, vec![rsshub_a, rsshub_b]);
+
+        let mut html_all: Vec<i64> = html_selector_feeds_to_refresh(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        html_all.sort();
+        assert_eq!(html_all, vec![html_a, html_b]);
+
+        // --- Feed scope (matching, cross-family mismatch, unknown id) ---
+        let http_one = feeds_to_refresh_for_feed(&conn, http_a).unwrap();
+        assert_eq!(
+            http_one,
+            vec![(
+                http_a,
+                "https://example.com/a.xml".to_string(),
+                Some("\"etag-a\"".to_string()),
+                Some("Mon, 01 Jan 2024 00:00:00 GMT".to_string()),
+            )]
+        );
+        assert!(feeds_to_refresh_for_feed(&conn, nl_a).unwrap().is_empty());
+        assert!(feeds_to_refresh_for_feed(&conn, 999_999).unwrap().is_empty());
+
+        let nl_one = newsletter_sources_for_feed(&conn, nl_a).unwrap();
+        assert_eq!(nl_one.len(), 1);
+        assert_eq!(nl_one[0].0, nl_a);
+        assert_eq!(nl_one[0].1.port, 993u16);
+        assert!(newsletter_sources_for_feed(&conn, http_a).unwrap().is_empty());
+
+        let parser_one = parser_feeds_for_feed(&conn, parser_a).unwrap();
+        assert_eq!(
+            parser_one,
+            vec![(parser_a, "x".to_string(), "https://x.com/alice".to_string())]
+        );
+        assert!(parser_feeds_for_feed(&conn, http_a).unwrap().is_empty());
+
+        let rsshub_one = rsshub_feeds_for_feed(&conn, rsshub_a).unwrap();
+        assert_eq!(
+            rsshub_one,
+            vec![(
+                rsshub_a,
+                "rsshub:///github/a".to_string(),
+                Some("\"hub-etag\"".to_string()),
+                Some("Tue, 02 Jan 2024 00:00:00 GMT".to_string()),
+            )]
+        );
+        assert!(rsshub_feeds_for_feed(&conn, http_a).unwrap().is_empty());
+
+        let html_one = html_selector_feeds_for_feed(&conn, html_a).unwrap();
+        assert_eq!(html_one.len(), 1);
+        assert_eq!(html_one[0].0, html_a);
+        assert_eq!(html_one[0].3.target_url, "https://html.a.example/news");
+        assert!(html_selector_feeds_for_feed(&conn, http_a).unwrap().is_empty());
+
+        // --- Folder scope ---
+        assert_eq!(
+            feeds_to_refresh_in_folder(&conn, folder_a)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![http_a]
+        );
+        assert_eq!(
+            newsletter_sources_in_folder(&conn, folder_a)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![nl_a]
+        );
+        assert_eq!(
+            parser_feeds_in_folder(&conn, folder_a)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![parser_a]
+        );
+        assert_eq!(
+            rsshub_feeds_in_folder(&conn, folder_a)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![rsshub_a]
+        );
+        assert_eq!(
+            html_selector_feeds_in_folder(&conn, folder_a)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![html_a]
+        );
+
+        // --- Due scope across all families ---
+        // Mark `*_a` feeds as just fetched (not due under 30m global) while
+        // `*_b` feeds still have `last_fetched_at IS NULL` (always due).
+        for id in [http_a, nl_a, parser_a, rsshub_a, html_a] {
+            set_feed_fetch_state(&conn, id, None, None, None).unwrap();
+        }
+        assert_eq!(
+            feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![http_b]
+        );
+        assert_eq!(
+            newsletter_sources_due_to_poll(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![nl_b]
+        );
+        assert_eq!(
+            parser_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![parser_b]
+        );
+        assert_eq!(
+            rsshub_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![rsshub_b]
+        );
+        assert_eq!(
+            html_selector_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![html_b]
+        );
+
+        // Backdate `*_a` feeds 20 minutes and give them a 15-minute override -> due.
+        // Opt `*_b` feeds out with REFRESH_OFF_MINUTES even though last_fetched_at IS NULL -> not due.
+        for id in [http_a, nl_a, parser_a, rsshub_a, html_a] {
+            conn.execute(
+                "UPDATE feeds SET last_fetched_at = datetime('now', '-20 minutes') WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+            set_feed_refresh_interval(&conn, id, Some(15)).unwrap();
+        }
+        for id in [http_b, nl_b, parser_b, rsshub_b, html_b] {
+            set_feed_refresh_interval(&conn, id, Some(REFRESH_OFF_MINUTES)).unwrap();
+        }
+
+        assert_eq!(
+            feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![http_a]
+        );
+        assert_eq!(
+            newsletter_sources_due_to_poll(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![nl_a]
+        );
+        assert_eq!(
+            parser_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![parser_a]
+        );
+        assert_eq!(
+            rsshub_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![rsshub_a]
+        );
+        assert_eq!(
+            html_selector_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![html_a]
+        );
+
+        // Global REFRESH_OFF_MINUTES excludes never-fetched feeds with no per-feed override,
+        // while keeping overdue feeds that explicitly set a shorter per-feed interval.
+        for id in [http_b, nl_b, parser_b, rsshub_b, html_b] {
+            set_feed_refresh_interval(&conn, id, None).unwrap();
+        }
+        assert_eq!(
+            feeds_due_for_refresh(&conn, REFRESH_OFF_MINUTES)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![http_a]
+        );
+        assert_eq!(
+            newsletter_sources_due_to_poll(&conn, REFRESH_OFF_MINUTES)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![nl_a]
+        );
+        assert_eq!(
+            parser_feeds_due_for_refresh(&conn, REFRESH_OFF_MINUTES)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![parser_a]
+        );
+        assert_eq!(
+            rsshub_feeds_due_for_refresh(&conn, REFRESH_OFF_MINUTES)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![rsshub_a]
+        );
+        assert_eq!(
+            html_selector_feeds_due_for_refresh(&conn, REFRESH_OFF_MINUTES)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![html_a]
+        );
     }
 
     #[test]
