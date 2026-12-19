@@ -75,10 +75,24 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
 
   render() {
     if (!this.state.crashed) return this.props.children;
-
     const variant = this.props.variant ?? "root";
+    // Inline styles + i18n only for root fallback — both are available before
+    // React renders, so the fallback stands on its own even if app styles are
+    // implicated. CSS custom properties adapt to all six palette × mode
+    // combinations, while the fallback values inside var(--token, fallback)
+    // keep boot-time crashes legible if styles.css failed to load.
+    const isDark =
+      typeof document !== "undefined" &&
+      (document.documentElement.dataset.mode === "dark" ||
+        (document.documentElement.dataset.mode !== "light" &&
+          typeof window !== "undefined" &&
+          typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-color-scheme: dark)").matches));
 
     if (variant === "pane") {
+      const hairStrong = isDark
+        ? "var(--hair-strong, rgba(246, 240, 238, 0.15))"
+        : "var(--hair-strong, rgba(20, 18, 16, 0.14))";
       return (
         <div
           role="alert"
@@ -88,21 +102,29 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
               : "pane-error"
           }
           style={{
-            background: "var(--reader, #FBF9F3)",
-            color: "var(--ink, #1A1816)",
+            background: isDark
+              ? "var(--reader, #1D1E1F)"
+              : "var(--reader, #FBF9F3)",
+            color: isDark ? "var(--ink, #EBE7E4)" : "var(--ink, #1A1816)",
           }}
         >
           <div
             className="pane-error-card"
             style={{
-              background: "var(--panel, #FBF9F3)",
-              borderColor: "var(--hair-strong, rgba(20, 18, 16, 0.14))",
+              background: isDark
+                ? "var(--panel, #222325)"
+                : "var(--panel, #FBF9F3)",
+              borderColor: hairStrong,
             }}
           >
             <div className="pane-error-title">{i18n.t("crash.paneTitle")}</div>
             <div
               className="pane-error-body"
-              style={{ color: "var(--muted, #7A756C)" }}
+              style={{
+                color: isDark
+                  ? "var(--muted, #9A958E)"
+                  : "var(--muted, #7A756C)",
+              }}
             >
               {i18n.t("crash.paneBody")}
             </div>
@@ -111,9 +133,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
                 type="button"
                 className="pane-error-btn pane-error-btn--primary"
                 onClick={this.handleRetry}
-                style={{
-                  borderColor: "var(--hair-strong, rgba(20, 18, 16, 0.14))",
-                }}
+                style={{ borderColor: hairStrong }}
               >
                 {i18n.t("crash.retry")}
               </button>
@@ -122,9 +142,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
                   type="button"
                   className="pane-error-btn"
                   onClick={this.handleDismiss}
-                  style={{
-                    borderColor: "var(--hair-strong, rgba(20, 18, 16, 0.14))",
-                  }}
+                  style={{ borderColor: hairStrong }}
                 >
                   {i18n.t("common.close")}
                 </button>
@@ -135,8 +153,6 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
       );
     }
 
-    // Root fallback: inline styles with CSS variable fallbacks + i18n only —
-    // both work even if app stylesheets failed to load before boot.
     return (
       <div
         role="alert"
@@ -149,8 +165,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
           alignItems: "center",
           justifyContent: "center",
           gap: 14,
-          background: "var(--reader, #16140f)",
-          color: "var(--ink, #e8e3d8)",
+          background: isDark
+            ? "var(--reader, #1D1E1F)"
+            : "var(--reader, #FBF9F3)",
+          color: isDark ? "var(--ink, #EBE7E4)" : "var(--ink, #1A1816)",
           fontFamily:
             "var(--ui, -apple-system, BlinkMacSystemFont, sans-serif)",
           textAlign: "center",
@@ -176,8 +194,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
             padding: "7px 16px",
             fontSize: 13,
             borderRadius: 7,
-            border: "1px solid var(--hair-strong, rgba(232, 227, 216, 0.2))",
-            background: "var(--panel, #1f1d17)",
+            border: isDark
+              ? "1px solid var(--hair-strong, rgba(246, 240, 238, 0.15))"
+              : "1px solid var(--hair-strong, rgba(20, 18, 16, 0.14))",
+            background: isDark
+              ? "var(--hover, rgba(246, 240, 238, 0.05))"
+              : "var(--hover, rgba(20, 18, 16, 0.04))",
             color: "inherit",
             cursor: "pointer",
           }}

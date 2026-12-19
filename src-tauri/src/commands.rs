@@ -2061,13 +2061,14 @@ pub async fn set_setting(
     key: String,
     value: String,
 ) -> AppResult<()> {
-    let embedding_changed = matches!(
+    let embedding_model_changed = matches!(
         key.as_str(),
         crate::embeddings::SETTING_ENGINE
             | crate::embeddings::SETTING_OLLAMA_MODEL
             | crate::embeddings::SETTING_OLLAMA_URL
-            | crate::embeddings::SETTING_SCOPE_DAYS
     );
+    let embedding_changed =
+        embedding_model_changed || key.as_str() == crate::embeddings::SETTING_SCOPE_DAYS;
     if key == "triage_high_threshold" || key == "triage_low_threshold" {
         // Write and re-score in one transaction: if the recompute fails, the
         // setting must roll back too, or later batches would read a new
@@ -2089,6 +2090,9 @@ pub async fn set_setting(
             .write(move |conn| db::set_setting(conn, &key, &value))
             .await?;
         if embedding_changed {
+            if embedding_model_changed {
+                state.embeddings.clear_vector_cache();
+            }
             // The saved config may now name a different embedding model.
             // Recompute drifted topic centroids with it and rematch in this
             // call, so vector recall does not silently disappear until the
@@ -2222,6 +2226,7 @@ pub async fn search_articles_hybrid(
     // One read transaction so candidate ids, cached vectors, and the hydrated
     // summaries all come from the same snapshot: an id deleted and reused
     // mid-search cannot pair a stale vector with a different article.
+    let embeddings = state.embeddings.clone();
     state
         .db
         .read(move |conn| {
@@ -2236,14 +2241,18 @@ pub async fn search_articles_hybrid(
             } else {
                 search::HYBRID_VECTOR_MIN_SIMILARITY
             };
+            let model_id = settings.model_id();
             let vector_ranks = match query_vec {
-                Some(query_vec) => search::vector_ranks_from_index(
-                    &tx,
-                    &settings.model_id(),
-                    &query_vec,
-                    limit * 2,
-                    min_similarity,
-                )?,
+                Some(query_vec) => embeddings.with_vector_index(&tx, &model_id, |index| {
+                    search::vector_ranks_from_flat_index(
+                        &tx,
+                        &model_id,
+                        index,
+                        &query_vec,
+                        limit * 2,
+                        min_similarity,
+                    )
+                })?,
                 None => Vec::new(),
             };
             let exact = if want_lexical {
@@ -2263,6 +2272,7 @@ pub async fn get_related_articles(
     limit: Option<usize>,
 ) -> AppResult<Vec<RelatedArticle>> {
     let limit = limit.unwrap_or(5).clamp(1, 10);
+    let embeddings = state.embeddings.clone();
     state
         .db
         .read(move |conn| {
@@ -2270,7 +2280,11 @@ pub async fn get_related_articles(
             if settings.engine == "disabled" {
                 return Ok(Vec::new());
             }
-            search::related_articles(conn, &settings.model_id(), article_id, limit)
+            let model_id = settings.model_id();
+            let tx = conn.unchecked_transaction()?;
+            embeddings.with_vector_index(&tx, &model_id, |index| {
+                search::related_articles_with_index(&tx, &model_id, article_id, index, limit)
+            })
         })
         .await
 }

@@ -31,6 +31,9 @@ jobs:
       - name: Lint & format check (biome)
         run: pnpm check
 
+      - name: Check design tokens
+        run: pnpm check:tokens
+
       - name: Build (tsc + vite)
         run: pnpm build
 
