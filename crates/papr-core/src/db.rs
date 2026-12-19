@@ -658,6 +658,22 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
             "ALTER TABLE rules ADD COLUMN expires_at TEXT;
              ALTER TABLE rules ADD COLUMN action_config TEXT;",
         ),
+        // v36: per-feed CSS selector recipes for `html_selector` feeds.
+        M::up(
+            r#"
+            CREATE TABLE html_selector_recipes (
+                feed_id          INTEGER PRIMARY KEY REFERENCES feeds(id) ON DELETE CASCADE,
+                target_url       TEXT NOT NULL,
+                item_selector    TEXT NOT NULL,
+                title_selector   TEXT NOT NULL,
+                link_selector    TEXT,
+                summary_selector TEXT,
+                date_selector    TEXT,
+                image_selector   TEXT,
+                link_attr        TEXT
+            );
+            "#,
+        ),
     ])
 });
 
@@ -1229,10 +1245,11 @@ pub const PARSER_SOURCE_TYPES_IN: &str = "('x', 'xiaohongshu', 'kuaishou')";
 
 /// The `NOT IN (…)` operand list every plain-HTTP query filters with:
 /// newsletters (IMAP leg), the built-in parser source types (parser leg), the
-/// engine-run rsshub sources (engine leg) and the hidden AI-dedup virtual
-/// sources (whose `papr-internal://` URLs are not fetchable documents at all).
+/// engine-run rsshub sources (engine leg), CSS-selector HTML feeds
+/// (`html_selector` leg), and the hidden AI-dedup virtual sources (whose
+/// `papr-internal://` URLs are not fetchable documents at all).
 pub const NON_HTTP_SOURCE_TYPES: &str =
-    "('newsletter', 'x', 'xiaohongshu', 'kuaishou', 'rsshub', 'ai_dedup')";
+    "('newsletter', 'x', 'xiaohongshu', 'kuaishou', 'rsshub', 'html_selector', 'ai_dedup')";
 
 /// All feeds that need an HTTP fetch. Newsletter, parser and rsshub sources
 /// are excluded — newsletters are polled over IMAP, parser feeds are fetched
@@ -2416,6 +2433,220 @@ pub fn rsshub_feeds_in_folder(conn: &Connection, folder_id: i64) -> AppResult<Ve
     let rows = stmt
         .query_map(params![folder_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+// ─────────────────────────── html_selector_recipes ───────────────────────────
+
+/// An `html_selector` feed paired with its conditional-GET revalidators and
+/// stored CSS selector recipe: `(feed_id, etag, last_modified, recipe)`.
+pub type HtmlSelectorFeedToRefresh = (i64, Option<String>, Option<String>, HtmlSelectorRecipe);
+
+fn row_to_html_selector_recipe(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<HtmlSelectorRecipe> {
+    Ok(HtmlSelectorRecipe {
+        target_url: r.get(offset)?,
+        item_selector: r.get(offset + 1)?,
+        title_selector: r.get(offset + 2)?,
+        link_selector: r.get(offset + 3)?,
+        summary_selector: r.get(offset + 4)?,
+        date_selector: r.get(offset + 5)?,
+        image_selector: r.get(offset + 6)?,
+        link_attr: r.get(offset + 7)?,
+    })
+}
+
+/// Insert or replace the CSS selector recipe for an `html_selector` feed.
+pub fn upsert_html_selector_recipe(
+    conn: &Connection,
+    feed_id: i64,
+    recipe: &HtmlSelectorRecipe,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO html_selector_recipes
+            (feed_id, target_url, item_selector, title_selector, link_selector,
+             summary_selector, date_selector, image_selector, link_attr)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(feed_id) DO UPDATE SET
+            target_url       = excluded.target_url,
+            item_selector    = excluded.item_selector,
+            title_selector   = excluded.title_selector,
+            link_selector    = excluded.link_selector,
+            summary_selector = excluded.summary_selector,
+            date_selector    = excluded.date_selector,
+            image_selector   = excluded.image_selector,
+            link_attr        = excluded.link_attr",
+        params![
+            feed_id,
+            recipe.target_url,
+            recipe.item_selector,
+            recipe.title_selector,
+            recipe.link_selector,
+            recipe.summary_selector,
+            recipe.date_selector,
+            recipe.image_selector,
+            recipe.link_attr,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Fetch the persisted CSS selector recipe for a single feed, if any.
+pub fn get_html_selector_recipe(
+    conn: &Connection,
+    feed_id: i64,
+) -> AppResult<Option<HtmlSelectorRecipe>> {
+    Ok(conn
+        .query_row(
+            "SELECT target_url, item_selector, title_selector, link_selector,
+                    summary_selector, date_selector, image_selector, link_attr
+             FROM html_selector_recipes
+             WHERE feed_id = ?1",
+            params![feed_id],
+            |r| row_to_html_selector_recipe(r, 0),
+        )
+        .optional()?)
+}
+
+/// Update an existing `html_selector` feed's recipe, keep its `feed_url` /
+/// `site_url` in sync with `recipe.target_url`, and clear conditional-GET
+/// revalidators + `fetch_error` so the next refresh re-runs extraction.
+pub fn update_html_selector_feed_recipe(
+    conn: &Connection,
+    feed_id: i64,
+    recipe: &HtmlSelectorRecipe,
+) -> AppResult<()> {
+    let feed = feed_by_id(conn, feed_id)?.ok_or_else(|| AppError::code("htmlRecipeNotFound"))?;
+    if feed.source_type != SourceType::HtmlSelector.as_str() {
+        return Err(AppError::code("htmlNotHtmlFeed"));
+    }
+    if feed.feed_url != recipe.target_url {
+        if let Some(other_id) = find_feed_by_url(conn, &recipe.target_url)? {
+            if other_id != feed_id {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+        }
+    }
+    let tx = conn.unchecked_transaction()?;
+    upsert_html_selector_recipe(&tx, feed_id, recipe)?;
+    tx.execute(
+        "UPDATE feeds
+            SET feed_url = ?2,
+                site_url = ?2,
+                etag = NULL,
+                last_modified = NULL,
+                fetch_error = NULL
+          WHERE id = ?1",
+        params![feed_id, recipe.target_url],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Every `html_selector` feed paired with its recipe — for `RefreshScope::All`.
+pub fn html_selector_feeds_to_refresh(
+    conn: &Connection,
+) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.etag, f.last_modified,
+                r.target_url, r.item_selector, r.title_selector, r.link_selector,
+                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
+           FROM feeds f
+           JOIN html_selector_recipes r ON r.feed_id = f.id
+          WHERE f.source_type = 'html_selector'",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                row_to_html_selector_recipe(r, 3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// `html_selector` feeds due for refresh, using the same per-feed/global
+/// interval rules as [`feeds_due_for_refresh`].
+pub fn html_selector_feeds_due_for_refresh(
+    conn: &Connection,
+    global_min: i64,
+) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.etag, f.last_modified,
+                r.target_url, r.item_selector, r.title_selector, r.link_selector,
+                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
+           FROM feeds f
+           JOIN html_selector_recipes r ON r.feed_id = f.id
+          WHERE f.source_type = 'html_selector'
+            AND COALESCE(f.refresh_interval_min, ?1) < ?2
+            AND ( f.last_fetched_at IS NULL
+                  OR (julianday('now') - julianday(f.last_fetched_at)) * 1440.0
+                     >= COALESCE(f.refresh_interval_min, ?1) )",
+    )?;
+    let rows = stmt
+        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                row_to_html_selector_recipe(r, 3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Single `html_selector` feed by id — for `RefreshScope::Feed`.
+pub fn html_selector_feeds_for_feed(
+    conn: &Connection,
+    feed_id: i64,
+) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.etag, f.last_modified,
+                r.target_url, r.item_selector, r.title_selector, r.link_selector,
+                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
+           FROM feeds f
+           JOIN html_selector_recipes r ON r.feed_id = f.id
+          WHERE f.source_type = 'html_selector' AND f.id = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![feed_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                row_to_html_selector_recipe(r, 3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// `html_selector` feeds inside a folder — for `RefreshScope::Folder`.
+pub fn html_selector_feeds_in_folder(
+    conn: &Connection,
+    folder_id: i64,
+) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.etag, f.last_modified,
+                r.target_url, r.item_selector, r.title_selector, r.link_selector,
+                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
+           FROM feeds f
+           JOIN html_selector_recipes r ON r.feed_id = f.id
+          WHERE f.source_type = 'html_selector' AND f.folder_id = ?1",
+    )?;
+    let rows = stmt
+        .query_map(params![folder_id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                row_to_html_selector_recipe(r, 3)?,
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
@@ -9120,9 +9351,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v35 (`expires_at` / `action_config` on rules);
+        // `to_latest` now includes v36 (`html_selector_recipes`);
         // v29's own tables are asserted below.
-        assert_eq!(version, 35);
+        assert_eq!(version, 36);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -9152,7 +9383,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35);
+        assert_eq!(version, 36);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -9242,7 +9473,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35);
+        assert_eq!(version, 36);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -9317,7 +9548,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35);
+        assert_eq!(version, 36);
 
         let old_index: i64 = conn
             .query_row(
@@ -9480,7 +9711,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35);
+        assert_eq!(version, 36);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -9501,7 +9732,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35);
+        assert_eq!(version, 36);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -9541,7 +9772,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 35);
+        assert_eq!(version, 36);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -9823,8 +10054,27 @@ mod tests {
     }
 
     #[test]
+    fn migration_v36_applies_cleanly_from_v35() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 35).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 36);
+        assert!(
+            conn.prepare(
+                "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
+            )
+            .is_ok(),
+            "v36 creates html_selector_recipes table"
+        );
+    }
+
+    #[test]
     fn startup_migrations_preserve_existing_databases() {
-        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36] {
+        for version in [0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
                 std::process::id(),
@@ -9835,7 +10085,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(35)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(36)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -9847,27 +10097,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 36 {
+            if version == 37 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 36).unwrap();
+                conn.pragma_update(None, "user_version", 37).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 36 {
+            if version == 37 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    36
+                    37
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    35
+                    36
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn

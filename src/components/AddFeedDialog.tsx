@@ -5,17 +5,23 @@ import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { errorText } from "../lib/errors";
+import { errorCode, errorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
-import type { DiscoveryResult, FoloListPreview } from "../types";
+import type {
+  DiscoveryResult,
+  FoloListPreview,
+  HtmlPreviewResponse,
+  HtmlSelectorRecipe,
+  HtmlSelectorSuggestion,
+} from "../types";
 import { ExplorePanel } from "./ExploreDialog";
 import Icon from "./Icon";
 import { RsshubMarketplacePanel } from "./RsshubMarketplaceDialog";
 
 /** Which kind of source the unified Add Source dialog is currently showing. */
 export type AddSourceTab =
-  "feed" | "explore" | "rsshub" | "newsletter" | "import";
+  "feed" | "explore" | "rsshub" | "newsletter" | "import" | "webpage";
 
 interface Props {
   onClose: () => void;
@@ -121,6 +127,135 @@ export default function AddFeedDialog({
   const [nlUser, setNlUser] = useState("");
   const [nlPass, setNlPass] = useState("");
   const [nlFolder, setNlFolder] = useState("INBOX");
+
+  // ── web page (HTML selector) tab state ──
+  const [htmlUrl, setHtmlUrl] = useState("");
+  const [htmlTitle, setHtmlTitle] = useState("");
+  const [htmlItemSel, setHtmlItemSel] = useState("");
+  const [htmlTitleSel, setHtmlTitleSel] = useState("");
+  const [htmlLinkSel, setHtmlLinkSel] = useState("");
+  const [htmlLinkAttr, setHtmlLinkAttr] = useState("");
+  const [htmlSummarySel, setHtmlSummarySel] = useState("");
+  const [htmlDateSel, setHtmlDateSel] = useState("");
+  const [htmlImageSel, setHtmlImageSel] = useState("");
+  const [htmlPreview, setHtmlPreview] = useState<HtmlPreviewResponse | null>(
+    null,
+  );
+  const [htmlRecipeDirty, setHtmlRecipeDirty] = useState(false);
+  const htmlReqSeqRef = useRef(0);
+
+  const buildHtmlRecipe = (overrideUrl?: string): HtmlSelectorRecipe => ({
+    targetUrl: (overrideUrl ?? htmlUrl).trim(),
+    itemSelector: htmlItemSel.trim(),
+    titleSelector: htmlTitleSel.trim(),
+    linkSelector: htmlLinkSel.trim() || null,
+    summarySelector: htmlSummarySel.trim() || null,
+    dateSelector: htmlDateSel.trim() || null,
+    imageSelector: htmlImageSel.trim() || null,
+    linkAttr: htmlLinkAttr.trim() || null,
+  });
+
+  const applyHtmlRecipeFields = (recipe: HtmlSelectorRecipe) => {
+    setHtmlUrl(recipe.targetUrl);
+    setHtmlItemSel(recipe.itemSelector);
+    setHtmlTitleSel(recipe.titleSelector);
+    setHtmlLinkSel(recipe.linkSelector ?? "");
+    setHtmlSummarySel(recipe.summarySelector ?? "");
+    setHtmlDateSel(recipe.dateSelector ?? "");
+    setHtmlImageSel(recipe.imageSelector ?? "");
+    setHtmlLinkAttr(recipe.linkAttr ?? "");
+  };
+
+  const previewHtml = useMutation({
+    mutationFn: (req: {
+      url: string;
+      recipe: HtmlSelectorRecipe | null;
+      seq: number;
+    }) =>
+      api
+        .previewHtmlSelectorFeed(req.url, req.recipe)
+        .then((res) => ({ res, seq: req.seq, wasAuto: req.recipe === null })),
+    onSuccess: ({ res, seq, wasAuto }) => {
+      if (htmlReqSeqRef.current !== seq) return;
+      setHtmlPreview(res);
+      setHtmlRecipeDirty(false);
+      if (wasAuto && res.recipe) {
+        applyHtmlRecipeFields(res.recipe);
+      } else if (res.docUrl && !htmlUrl.trim()) {
+        setHtmlUrl(res.docUrl);
+      }
+      if (!htmlTitle.trim() && res.pageTitle) {
+        setHtmlTitle(res.pageTitle);
+      }
+    },
+    onError: (_err, req) => {
+      if (htmlReqSeqRef.current !== req.seq) return;
+      setHtmlPreview(null);
+    },
+  });
+
+  const addHtmlFeed = useMutation({
+    mutationFn: () =>
+      api.addHtmlSelectorFeed(
+        htmlTitle.trim() || null,
+        buildHtmlRecipe(),
+        folderId,
+      ),
+    onSuccess: (feed) => {
+      actions.refreshAfterBulk();
+      onToast(t("addFeed.subscribed", { title: feed.title }));
+      onClose();
+    },
+  });
+
+  const runHtmlPreview = (
+    targetUrl: string,
+    recipe: HtmlSelectorRecipe | null,
+  ) => {
+    const trimmed = targetUrl.trim();
+    if (!trimmed) return;
+    const seq = htmlReqSeqRef.current + 1;
+    htmlReqSeqRef.current = seq;
+    addHtmlFeed.reset();
+    previewHtml.mutate({ url: trimmed, recipe, seq });
+  };
+
+  const openHtmlBuilder = (targetUrl: string) => {
+    setHtmlUrl(targetUrl);
+    setHtmlTitle("");
+    setHtmlItemSel("");
+    setHtmlTitleSel("");
+    setHtmlLinkSel("");
+    setHtmlLinkAttr("");
+    setHtmlSummarySel("");
+    setHtmlDateSel("");
+    setHtmlImageSel("");
+    setHtmlPreview(null);
+    setHtmlRecipeDirty(false);
+    setTab("webpage");
+    runHtmlPreview(targetUrl, null);
+  };
+
+  const applySuggestion = (s: HtmlSelectorSuggestion) => {
+    const nextRecipe: HtmlSelectorRecipe = {
+      targetUrl: (htmlPreview?.docUrl || htmlUrl).trim(),
+      itemSelector: s.itemSelector,
+      titleSelector: s.titleSelector,
+      linkSelector: s.linkSelector,
+      summarySelector: s.summarySelector,
+      dateSelector: s.dateSelector,
+      imageSelector: s.imageSelector,
+      linkAttr: htmlLinkAttr.trim() || null,
+    };
+    applyHtmlRecipeFields(nextRecipe);
+    runHtmlPreview(nextRecipe.targetUrl, nextRecipe);
+  };
+
+  const editHtmlField = (setter: (v: string) => void) => (v: string) => {
+    setter(v);
+    setHtmlRecipeDirty(true);
+    addHtmlFeed.reset();
+  };
 
   const add = useMutation({
     mutationFn: (target: string) => api.addFeed(target, folderId),
@@ -271,6 +406,14 @@ export default function AddFeedDialog({
     } else if (tab === "newsletter") {
       if (nlHost.trim() && nlUser.trim() && nlPass && !addNewsletter.isPending)
         addNewsletter.mutate();
+    } else if (tab === "webpage") {
+      if (htmlCanSubscribe) {
+        addHtmlFeed.mutate();
+      } else if (htmlUrl.trim() && !previewHtml.isPending) {
+        const hasManual =
+          htmlItemSel.trim() !== "" || htmlTitleSel.trim() !== "";
+        runHtmlPreview(htmlUrl, hasManual ? buildHtmlRecipe() : null);
+      }
     }
   };
 
@@ -310,6 +453,16 @@ export default function AddFeedDialog({
 
   const newsletterReady =
     nlHost.trim() !== "" && nlUser.trim() !== "" && nlPass !== "";
+
+  const htmlCanSubscribe =
+    htmlUrl.trim() !== "" &&
+    htmlItemSel.trim() !== "" &&
+    htmlTitleSel.trim() !== "" &&
+    htmlPreview != null &&
+    htmlPreview.totalItems > 0 &&
+    !htmlRecipeDirty &&
+    !previewHtml.isPending &&
+    !addHtmlFeed.isPending;
 
   const showDiscovery = tab === "feed" && debounced.length >= 2;
   const hasResults = grouped.scraped.length > 0 || grouped.byCategory.size > 0;
@@ -389,6 +542,15 @@ export default function AddFeedDialog({
             >
               {t("addFeed.tabImport")}
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "webpage"}
+              className={`seg-btn${tab === "webpage" ? " active" : ""}`}
+              onClick={() => setTab("webpage")}
+            >
+              {t("addFeed.tabWebPage")}
+            </button>
           </div>
         </div>
 
@@ -467,7 +629,18 @@ export default function AddFeedDialog({
               )}
 
               {add.isError && (
-                <div className="modal-error">{errorText(add.error)}</div>
+                <div className="modal-error modal-error-row">
+                  <span>{errorText(add.error)}</span>
+                  {errorCode(add.error) === "noFeedFound" && url.trim() && (
+                    <button
+                      type="button"
+                      className="s-btn modal-error-action"
+                      onClick={() => openHtmlBuilder(url.trim())}
+                    >
+                      {t("addFeed.buildHtmlFeed")}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           </div>
@@ -618,6 +791,293 @@ export default function AddFeedDialog({
               </div>
             </div>
           </div>
+        ) : tab === "webpage" ? (
+          <div className="add-source-form-body">
+            <div className="html-builder">
+              <p className="modal-hint">{t("addFeed.htmlHint")}</p>
+              <div className="html-builder-url-row">
+                <input
+                  className="modal-input"
+                  type="url"
+                  // biome-ignore lint/a11y/noAutofocus: intentional focus management for dialog input
+                  autoFocus
+                  placeholder={t("addFeed.htmlUrlPlaceholder")}
+                  aria-label={t("addFeed.htmlUrlLabel")}
+                  {...NO_AUTOCORRECT}
+                  value={htmlUrl}
+                  onChange={(e) => {
+                    setHtmlUrl(e.target.value);
+                    setHtmlRecipeDirty(true);
+                    addHtmlFeed.reset();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && htmlUrl.trim()) {
+                      e.preventDefault();
+                      const hasRecipe =
+                        htmlItemSel.trim().length > 0 &&
+                        htmlTitleSel.trim().length > 0;
+                      runHtmlPreview(
+                        htmlUrl,
+                        hasRecipe ? buildHtmlRecipe() : null,
+                      );
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="s-btn"
+                  disabled={!htmlUrl.trim() || previewHtml.isPending}
+                  onClick={() => {
+                    const hasRecipe =
+                      htmlItemSel.trim().length > 0 &&
+                      htmlTitleSel.trim().length > 0;
+                    runHtmlPreview(
+                      htmlUrl,
+                      hasRecipe ? buildHtmlRecipe() : null,
+                    );
+                  }}
+                >
+                  {previewHtml.isPending
+                    ? t("addFeed.htmlLoading")
+                    : htmlItemSel.trim() && htmlTitleSel.trim()
+                      ? t("addFeed.htmlRefreshPreview")
+                      : t("addFeed.htmlLoadPage")}
+                </button>
+              </div>
+
+              <div className="html-builder-columns">
+                <div className="html-builder-controls">
+                  <label className="html-field">
+                    <span className="html-field-label">
+                      {t("addFeed.htmlTitleLabel")}
+                    </span>
+                    <input
+                      className="modal-input"
+                      type="text"
+                      placeholder={t("addFeed.htmlTitlePlaceholder")}
+                      {...NO_AUTOCORRECT}
+                      value={htmlTitle}
+                      onChange={(e) => setHtmlTitle(e.target.value)}
+                    />
+                  </label>
+
+                  {htmlPreview && htmlPreview.suggestions.length > 0 && (
+                    <div className="html-suggestions">
+                      <span className="html-field-label">
+                        {t("addFeed.htmlSuggestionsLabel")}
+                      </span>
+                      <div className="html-suggestion-list">
+                        {htmlPreview.suggestions.map((s) => {
+                          const active =
+                            htmlItemSel.trim() === s.itemSelector &&
+                            htmlTitleSel.trim() === s.titleSelector;
+                          return (
+                            <button
+                              key={`${s.itemSelector}::${s.titleSelector}`}
+                              type="button"
+                              className={`html-suggestion-btn${active ? " active" : ""}`}
+                              onClick={() => applySuggestion(s)}
+                            >
+                              {s.itemSelector} ({s.matchCount})
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="html-selector-grid">
+                    <label className="html-field">
+                      <span className="html-field-label">
+                        {t("addFeed.htmlItemSelectorLabel")}
+                      </span>
+                      <input
+                        className="modal-input html-mono-input"
+                        type="text"
+                        placeholder={t("addFeed.htmlItemSelectorPlaceholder")}
+                        {...NO_AUTOCORRECT}
+                        value={htmlItemSel}
+                        onChange={(e) =>
+                          editHtmlField(setHtmlItemSel)(e.target.value)
+                        }
+                      />
+                    </label>
+                    <label className="html-field">
+                      <span className="html-field-label">
+                        {t("addFeed.htmlTitleSelectorLabel")}
+                      </span>
+                      <input
+                        className="modal-input html-mono-input"
+                        type="text"
+                        placeholder={t("addFeed.htmlTitleSelectorPlaceholder")}
+                        {...NO_AUTOCORRECT}
+                        value={htmlTitleSel}
+                        onChange={(e) =>
+                          editHtmlField(setHtmlTitleSel)(e.target.value)
+                        }
+                      />
+                    </label>
+                    <label className="html-field">
+                      <span className="html-field-label">
+                        {t("addFeed.htmlLinkSelectorLabel")}
+                      </span>
+                      <input
+                        className="modal-input html-mono-input"
+                        type="text"
+                        placeholder={t("addFeed.htmlLinkSelectorPlaceholder")}
+                        {...NO_AUTOCORRECT}
+                        value={htmlLinkSel}
+                        onChange={(e) =>
+                          editHtmlField(setHtmlLinkSel)(e.target.value)
+                        }
+                      />
+                    </label>
+                    <label className="html-field">
+                      <span className="html-field-label">
+                        {t("addFeed.htmlLinkAttrLabel")}
+                      </span>
+                      <input
+                        className="modal-input html-mono-input"
+                        type="text"
+                        placeholder={t("addFeed.htmlLinkAttrPlaceholder")}
+                        {...NO_AUTOCORRECT}
+                        value={htmlLinkAttr}
+                        onChange={(e) =>
+                          editHtmlField(setHtmlLinkAttr)(e.target.value)
+                        }
+                      />
+                    </label>
+                    <label className="html-field">
+                      <span className="html-field-label">
+                        {t("addFeed.htmlSummarySelectorLabel")}
+                      </span>
+                      <input
+                        className="modal-input html-mono-input"
+                        type="text"
+                        placeholder={t(
+                          "addFeed.htmlSummarySelectorPlaceholder",
+                        )}
+                        {...NO_AUTOCORRECT}
+                        value={htmlSummarySel}
+                        onChange={(e) =>
+                          editHtmlField(setHtmlSummarySel)(e.target.value)
+                        }
+                      />
+                    </label>
+                    <label className="html-field">
+                      <span className="html-field-label">
+                        {t("addFeed.htmlDateSelectorLabel")}
+                      </span>
+                      <input
+                        className="modal-input html-mono-input"
+                        type="text"
+                        placeholder={t("addFeed.htmlDateSelectorPlaceholder")}
+                        {...NO_AUTOCORRECT}
+                        value={htmlDateSel}
+                        onChange={(e) =>
+                          editHtmlField(setHtmlDateSel)(e.target.value)
+                        }
+                      />
+                    </label>
+                    <label className="html-field html-field-wide">
+                      <span className="html-field-label">
+                        {t("addFeed.htmlImageSelectorLabel")}
+                      </span>
+                      <input
+                        className="modal-input html-mono-input"
+                        type="text"
+                        placeholder={t("addFeed.htmlImageSelectorPlaceholder")}
+                        {...NO_AUTOCORRECT}
+                        value={htmlImageSel}
+                        onChange={(e) =>
+                          editHtmlField(setHtmlImageSel)(e.target.value)
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  {previewHtml.isError && (
+                    <div className="modal-error">
+                      {errorText(previewHtml.error)}
+                    </div>
+                  )}
+                  {addHtmlFeed.isError && (
+                    <div className="modal-error">
+                      {errorText(addHtmlFeed.error)}
+                    </div>
+                  )}
+                </div>
+
+                <div className="html-preview-pane">
+                  <div className="html-preview-head">
+                    <span className="html-preview-heading">
+                      {t("addFeed.htmlPreviewHeading")}
+                    </span>
+                    {htmlPreview && htmlPreview.totalItems > 0 && (
+                      <span className="html-preview-count">
+                        {t("addFeed.htmlPreviewCount", {
+                          shown: Math.min(htmlPreview.samples.length, 5),
+                          total: htmlPreview.totalItems,
+                        })}
+                      </span>
+                    )}
+                  </div>
+
+                  {htmlRecipeDirty && htmlPreview && (
+                    <div className="html-preview-stale">
+                      {t("addFeed.htmlPreviewStale")}
+                    </div>
+                  )}
+
+                  {!htmlPreview ? (
+                    <div className="html-preview-stale">
+                      {previewHtml.isPending
+                        ? t("addFeed.htmlLoading")
+                        : t("addFeed.htmlHint")}
+                    </div>
+                  ) : htmlPreview.samples.length === 0 ? (
+                    <div className="modal-error">
+                      {htmlPreview.suggestions.length === 0 &&
+                      !htmlItemSel.trim()
+                        ? t("addFeed.htmlPreviewNoSuggestions")
+                        : t("addFeed.htmlPreviewZero")}
+                    </div>
+                  ) : (
+                    <div className="html-preview-list">
+                      {htmlPreview.samples.slice(0, 5).map((item, idx) => (
+                        <div
+                          // biome-ignore lint/suspicious/noArrayIndexKey: preview items may share URLs or lack unique IDs
+                          key={`${idx}-${item.url ?? item.title}`}
+                          className="html-preview-item"
+                        >
+                          <div className="html-preview-title">{item.title}</div>
+                          {(item.publishedAt || item.url) && (
+                            <div className="html-preview-meta">
+                              {item.publishedAt && (
+                                <span className="html-preview-date">
+                                  {item.publishedAt}
+                                </span>
+                              )}
+                              {item.url && (
+                                <span className="html-preview-url">
+                                  {item.url}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {item.summary && (
+                            <p className="html-preview-summary">
+                              {item.summary}
+                            </p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="add-source-form-body">
             <div className="add-source-form-inner">
@@ -763,6 +1223,18 @@ export default function AddFeedDialog({
                       : fetchPreview.isPending
                         ? t("addFeed.foloFetching")
                         : t("addFeed.foloFetch")}
+                  </button>
+                ) : tab === "webpage" ? (
+                  <button
+                    type="button"
+                    className="s-btn primary"
+                    onClick={submit}
+                    disabled={!htmlCanSubscribe}
+                  >
+                    <Icon name="plus" size={12} />
+                    {addHtmlFeed.isPending
+                      ? t("addFeed.adding")
+                      : t("addFeed.subscribe")}
                   </button>
                 ) : (
                   <button

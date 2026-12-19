@@ -1189,7 +1189,11 @@ fn tool_list_highlights(path: &Path, args: &Value) -> Result<Value, ToolErr> {
     let conn = open_ro(path)?;
     let items = match article_id {
         Some(id) => db::list_highlights(&conn, id).map_err(db_err)?,
-        None => db::list_all_highlights(&conn).map_err(db_err)?,
+        None => db::list_all_highlights(&conn)
+            .map_err(db_err)?
+            .into_iter()
+            .map(|h| h.highlight)
+            .collect(),
     };
     let rows: Vec<Value> = items
         .iter()

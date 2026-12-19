@@ -8,6 +8,8 @@ import type {
   DiscoveryResult,
   Feed,
   Folder,
+  HtmlPreviewResponse,
+  HtmlSelectorRecipe,
   RsshubCatalog,
   RsshubRouteRow,
 } from "../types";
@@ -143,6 +145,80 @@ const h = vi.hoisted(() => ({
   })),
   embeddingGetStatus: vi.fn(async () => null),
   searchArticlesHybrid: vi.fn(async () => []),
+  previewHtmlSelectorFeed: vi.fn(
+    async (
+      url: string,
+      recipe: HtmlSelectorRecipe | null,
+    ): Promise<HtmlPreviewResponse> => ({
+      docUrl: url,
+      pageTitle: "Quiet Engineering Notes",
+      recipe: recipe ?? {
+        targetUrl: url,
+        itemSelector: "article.post",
+        titleSelector: "h2 a",
+        linkSelector: "h2 a",
+        summarySelector: "p.excerpt",
+        dateSelector: "time",
+        imageSelector: null,
+        linkAttr: null,
+      },
+      suggestions: [
+        {
+          label: "article.post (6)",
+          itemSelector: "article.post",
+          titleSelector: "h2 a",
+          linkSelector: "h2 a",
+          summarySelector: "p.excerpt",
+          dateSelector: "time",
+          imageSelector: null,
+          matchCount: 6,
+        },
+      ],
+      samples: [
+        {
+          title: "Post 1",
+          url: "https://notes.example.com/posts/1",
+          summary: "First summary",
+          publishedAt: "2026-04-01T00:00:00Z",
+          imageUrl: null,
+        },
+        {
+          title: "Post 2",
+          url: "https://notes.example.com/posts/2",
+          summary: "Second summary",
+          publishedAt: "2026-04-02T00:00:00Z",
+          imageUrl: null,
+        },
+      ],
+      totalItems: 6,
+    }),
+  ),
+  addHtmlSelectorFeed: vi.fn(
+    async (
+      title: string | null,
+      recipe: HtmlSelectorRecipe,
+      folderId?: number | null,
+    ): Promise<Feed> => {
+      const feed: Feed = {
+        id: h.feeds.length + 1,
+        title: title ?? "Quiet Engineering Notes",
+        feedUrl: recipe.targetUrl,
+        siteUrl: recipe.targetUrl,
+        description: null,
+        faviconUrl: null,
+        folderId: folderId ?? null,
+        unreadCount: 0,
+        fetchError: null,
+        lastFetchedAt: null,
+        refreshIntervalMin: null,
+        sourceType: "html_selector",
+        openMode: null,
+        autoTranslate: false,
+      };
+      h.feeds = [...h.feeds, feed];
+      return feed;
+    },
+  ),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -164,6 +240,8 @@ vi.mock("../api", async (importOriginal) => {
     engineStatus: h.engineStatus,
     embeddingGetStatus: h.embeddingGetStatus,
     searchArticlesHybrid: h.searchArticlesHybrid,
+    previewHtmlSelectorFeed: h.previewHtmlSelectorFeed,
+    addHtmlSelectorFeed: h.addHtmlSelectorFeed,
   };
 });
 
@@ -466,5 +544,112 @@ describe("CommandPalette discovery actions", () => {
       "rsshub-marketplace",
       "opml",
     ]);
+  });
+});
+
+describe("Web Page (HTML selector) builder in AddFeedDialog", () => {
+  it("offers one-click Build HTML feed fallback on noFeedFound, previews auto-suggested selectors, and subscribes", async () => {
+    h.addFeed.mockRejectedValueOnce({ code: "noFeedFound" });
+
+    const { getByLabelText, getByRole, getByText, onClose, onToast } =
+      renderAddSource({ initialTab: "feed" });
+
+    const urlInput = getByLabelText("Feed or site URL");
+    fireEvent.change(urlInput, {
+      target: { value: "https://notes.example.com/blog" },
+    });
+    fireEvent.click(getByRole("button", { name: "Subscribe" }));
+
+    const fallbackBtn = await waitFor(() =>
+      getByRole("button", { name: "Build HTML feed" }),
+    );
+    fireEvent.click(fallbackBtn);
+
+    await waitFor(() => {
+      expect(h.previewHtmlSelectorFeed).toHaveBeenCalledWith(
+        "https://notes.example.com/blog",
+        null,
+      );
+      expect(getByText("Post 1")).toBeTruthy();
+      expect(getByText("Post 2")).toBeTruthy();
+    });
+
+    const subscribeBtn = getByRole("button", {
+      name: "Subscribe",
+    }) as HTMLButtonElement;
+    expect(subscribeBtn.disabled).toBe(false);
+    fireEvent.click(subscribeBtn);
+
+    await waitFor(() => {
+      expect(h.addHtmlSelectorFeed).toHaveBeenCalledWith(
+        "Quiet Engineering Notes",
+        expect.objectContaining({
+          targetUrl: "https://notes.example.com/blog",
+          itemSelector: "article.post",
+          titleSelector: "h2 a",
+        }),
+        null,
+      );
+      expect(onToast).toHaveBeenCalledWith(
+        "Subscribed to Quiet Engineering Notes",
+      );
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("blocks Subscribe on zero matches or invalid selector until refreshed with valid matches", async () => {
+    h.previewHtmlSelectorFeed.mockResolvedValueOnce({
+      docUrl: "https://notes.example.com/blog",
+      pageTitle: "Quiet Engineering Notes",
+      recipe: {
+        targetUrl: "https://notes.example.com/blog",
+        itemSelector: ".missing",
+        titleSelector: "h2",
+        linkSelector: null,
+        summarySelector: null,
+        dateSelector: null,
+        imageSelector: null,
+        linkAttr: null,
+      },
+      suggestions: [],
+      samples: [],
+      totalItems: 0,
+    });
+
+    const { getByLabelText, getByRole, getByText } = renderAddSource({
+      initialTab: "webpage",
+    });
+
+    fireEvent.change(getByLabelText("Web page URL"), {
+      target: { value: "https://notes.example.com/blog" },
+    });
+    fireEvent.click(getByRole("button", { name: "Load page" }));
+
+    await waitFor(() => {
+      expect(
+        getByText(
+          "No items matched these selectors — adjust the item or title selector and refresh preview.",
+        ),
+      ).toBeTruthy();
+    });
+
+    const subscribeBtn = getByRole("button", {
+      name: "Subscribe",
+    }) as HTMLButtonElement;
+    expect(subscribeBtn.disabled).toBe(true);
+
+    // Fix selector and refresh preview (default mock returns 2 items)
+    fireEvent.change(getByLabelText("Item selector"), {
+      target: { value: "article.post" },
+    });
+    fireEvent.change(getByLabelText("Title selector"), {
+      target: { value: "h2 a" },
+    });
+    fireEvent.click(getByRole("button", { name: "Refresh preview" }));
+
+    await waitFor(() => {
+      expect(getByText("Post 1")).toBeTruthy();
+      expect(subscribeBtn.disabled).toBe(false);
+    });
   });
 });

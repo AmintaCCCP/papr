@@ -17,9 +17,54 @@ export type SourceType =
   | "kuaishou"
   /** An RSSHub route executed by the bundled local engine. */
   | "rsshub"
+  /** A web page scraped via CSS selectors (see ingestion::html_selector). */
+  | "html_selector"
   /** The hidden per-folder / global virtual source that holds AI-deduplicated
    *  merged articles (never listed in the sidebar or refreshed). */
   | "ai_dedup";
+
+/** Persisted CSS selector recipe for an `html_selector` feed. */
+export interface HtmlSelectorRecipe {
+  targetUrl: string;
+  itemSelector: string;
+  titleSelector: string;
+  linkSelector: string | null;
+  summarySelector: string | null;
+  dateSelector: string | null;
+  imageSelector: string | null;
+  linkAttr: string | null;
+}
+
+/** One auto-suggested repeating container candidate for an HTML page. */
+export interface HtmlSelectorSuggestion {
+  label: string;
+  itemSelector: string;
+  titleSelector: string;
+  linkSelector: string | null;
+  summarySelector: string | null;
+  dateSelector: string | null;
+  imageSelector: string | null;
+  matchCount: number;
+}
+
+/** One sample article shown in the HTML selector preview pane (at most 5). */
+export interface HtmlPreviewItem {
+  title: string;
+  url: string | null;
+  summary: string | null;
+  publishedAt: string | null;
+  imageUrl: string | null;
+}
+
+/** Result of previewing an HTML page with auto-suggested or user-supplied CSS selectors. */
+export interface HtmlPreviewResponse {
+  docUrl: string;
+  pageTitle: string;
+  recipe: HtmlSelectorRecipe | null;
+  suggestions: HtmlSelectorSuggestion[];
+  totalItems: number;
+  samples: HtmlPreviewItem[];
+}
 
 /** ── RSSHub route marketplace (mirrors rsshub::catalog + db) ──────────
  *  The wire shape of the bundled catalog snapshot: one entry per namespace,

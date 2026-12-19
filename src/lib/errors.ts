@@ -19,6 +19,11 @@ function isCoded(e: unknown): e is CodedError {
   );
 }
 
+/** Stable backend error code when `e` is a coded `AppError`, else `null`. */
+export function errorCode(e: unknown): string | null {
+  return isCoded(e) ? e.code : null;
+}
+
 /** A user-facing, localised message for any caught error. */
 export function errorText(e: unknown): string {
   if (isCoded(e)) {

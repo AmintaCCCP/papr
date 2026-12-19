@@ -6,6 +6,7 @@
 
 pub mod discovery;
 pub mod fetch;
+pub mod html_selector;
 pub mod newsletter;
 pub mod parse;
 pub mod parsers;
