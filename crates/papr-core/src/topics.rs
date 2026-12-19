@@ -2049,13 +2049,16 @@ pub fn list_articles(
         .into_iter()
         .map(|a| (a.id, a))
         .collect();
+    let mut tags_by_id = db::article_ai_tags_by_ids(&tx, &ids)?;
 
     let mut items = Vec::with_capacity(page.len());
     for m in page {
         let Some(article) = by_id.get(&m.article_id).cloned() else {
             continue;
         };
-        let mut evidence_tags: Vec<TopicEvidenceTag> = db::article_ai_tags(&tx, m.article_id)?
+        let mut evidence_tags: Vec<TopicEvidenceTag> = tags_by_id
+            .remove(&m.article_id)
+            .unwrap_or_default()
             .into_iter()
             .map(|(tag_norm, tag_display)| TopicEvidenceTag {
                 is_seed: seed.contains(&tag_norm),

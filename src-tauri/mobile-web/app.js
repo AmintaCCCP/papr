@@ -117,6 +117,18 @@
       back: "返回",
       toggleRead: "切换已读状态",
       extractFulltext: "提取全文",
+      typography: "阅读排版",
+      typoFont: "字体",
+      typoSerif: "衬线",
+      typoSans: "无衬线",
+      typoMono: "等宽",
+      typoSize: "字号",
+      typoLeading: "行高",
+      typoParagraphGap: "段间距",
+      typoAlign: "对齐方式",
+      typoAlignLeft: "左对齐",
+      typoAlignJustify: "两端对齐",
+      typoReset: "恢复默认",
       justNow: "刚刚",
       minsAgo: "{{n}}分钟前",
       hoursAgo: "{{n}}小时前",
@@ -233,6 +245,18 @@
       back: "Back",
       toggleRead: "Toggle read",
       extractFulltext: "Extract full text",
+      typography: "Reading appearance",
+      typoFont: "Font",
+      typoSerif: "Serif",
+      typoSans: "Sans",
+      typoMono: "Mono",
+      typoSize: "Font size",
+      typoLeading: "Line spacing",
+      typoParagraphGap: "Paragraph spacing",
+      typoAlign: "Alignment",
+      typoAlignLeft: "Left",
+      typoAlignJustify: "Justify",
+      typoReset: "Reset",
       justNow: "now",
       minsAgo: "{{n}}m",
       hoursAgo: "{{n}}h",
@@ -349,6 +373,18 @@
       back: "戻る",
       toggleRead: "既読/未読を切り替え",
       extractFulltext: "全文を取得",
+      typography: "閲覧スタイル",
+      typoFont: "フォント",
+      typoSerif: "明朝体",
+      typoSans: "ゴシック",
+      typoMono: "等幅",
+      typoSize: "文字サイズ",
+      typoLeading: "行間",
+      typoParagraphGap: "段落間隔",
+      typoAlign: "揃え位置",
+      typoAlignLeft: "左揃え",
+      typoAlignJustify: "両端揃え",
+      typoReset: "初期値に戻す",
       justNow: "たった今",
       minsAgo: "{{n}}分前",
       hoursAgo: "{{n}}時間前",
@@ -966,6 +1002,23 @@
     $("more-sheet-cancel").textContent = tr("cancel");
     $("sheet-title").textContent = tr("shareTitle");
     $("sheet-cancel").textContent = tr("cancel");
+    $("typo-sheet-title").textContent = tr("typography");
+    $("typo-font-label").textContent = tr("typoFont");
+    $("typo-size-label").textContent = tr("typoSize");
+    $("typo-leading-label").textContent = tr("typoLeading");
+    $("typo-gap-label").textContent = tr("typoParagraphGap");
+    $("typo-align-label").textContent = tr("typoAlign");
+    $("typo-reset-btn").textContent = tr("typoReset");
+    $("typo-close-btn").textContent = tr("close");
+    document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
+      const f = btn.dataset.font;
+      btn.textContent =
+        f === "sans" ? tr("typoSans") : f === "mono" ? tr("typoMono") : tr("typoSerif");
+    });
+    document.querySelectorAll("#typo-align-pills .typo-pill").forEach((btn) => {
+      btn.textContent =
+        btn.dataset.align === "justify" ? tr("typoAlignJustify") : tr("typoAlignLeft");
+    });
     $("dedup-cancel-btn").textContent = tr("cancel");
     for (const [id, key] of [
       ["drawer-close", "close"],
@@ -976,6 +1029,7 @@
       ["dedup-btn", "dedup"],
       ["briefing-back-btn", "back"],
       ["back-btn", "back"],
+      ["reader-typo-btn", "typography"],
       ["reader-read-btn", "toggleRead"],
       ["reader-fulltext-btn", "extractFulltext"],
       ["reader-prev-btn", "prevArticle"],
@@ -1359,6 +1413,9 @@
         state.lang = data.language;
         saveLang(data.language);
       }
+      if (data.readerTypography && typeof data.readerTypography === "object") {
+        setBootstrapTypography(data.readerTypography);
+      }
       updateStaticLabels();
       renderDrawer();
       $("current-category-title").textContent = currentCategoryLabel();
@@ -1715,12 +1772,153 @@
     }
   }
 
+  const MOBILE_TYPO_KEY = "papr_mobile_typography";
+  const DEFAULT_TYPO = {
+    readerFont: "serif",
+    readerCustomFont: "",
+    readerSize: 17,
+    readerLeading: 165,
+    readerParagraphGap: 105,
+    readerAlign: "left",
+  };
+  let bootstrapTypo = { ...DEFAULT_TYPO };
+  let mobileTypoOverrides = loadMobileTypoOverrides();
+
+  function clampNum(n, min, max, fallback) {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return fallback;
+    return Math.min(max, Math.max(min, v));
+  }
+
+  function normalizeMobileFont(f) {
+    if (f === "sans" || f === "hyperlegible" || f === "system-sans") return "sans";
+    if (f === "mono") return "mono";
+    return "serif";
+  }
+
+  function sanitizeTypoObject(raw, base) {
+    const src = raw && typeof raw === "object" ? raw : {};
+    const b = base || DEFAULT_TYPO;
+    return {
+      readerFont:
+        typeof src.readerFont === "string"
+          ? normalizeMobileFont(src.readerFont)
+          : b.readerFont,
+      readerCustomFont:
+        typeof src.readerCustomFont === "string"
+          ? src.readerCustomFont.replace(/[\x00-\x1f\x7f;{}\\"'`()<>]/g, "").trim().slice(0, 80)
+          : b.readerCustomFont,
+      readerSize: clampNum(src.readerSize, 14, 24, b.readerSize),
+      readerLeading: clampNum(src.readerLeading, 130, 200, b.readerLeading),
+      readerParagraphGap: clampNum(src.readerParagraphGap, 60, 200, b.readerParagraphGap),
+      readerAlign:
+        src.readerAlign === "justify"
+          ? "justify"
+          : src.readerAlign === "left"
+            ? "left"
+            : b.readerAlign,
+    };
+  }
+
+  function loadMobileTypoOverrides() {
+    try {
+      const raw = localStorage.getItem(MOBILE_TYPO_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveMobileTypoOverrides(overrides) {
+    mobileTypoOverrides = overrides;
+    try {
+      if (Object.keys(overrides).length === 0) {
+        localStorage.removeItem(MOBILE_TYPO_KEY);
+      } else {
+        localStorage.setItem(MOBILE_TYPO_KEY, JSON.stringify(overrides));
+      }
+    } catch {}
+  }
+
+  function effectiveTypography() {
+    return sanitizeTypoObject(mobileTypoOverrides, bootstrapTypo);
+  }
+
+  function applyTypography() {
+    const t = effectiveTypography();
+    const root = document.documentElement.style;
+    const stack =
+      t.readerFont === "sans"
+        ? "var(--ui)"
+        : t.readerFont === "mono"
+          ? "var(--mono)"
+          : "var(--serif)";
+    root.setProperty("--reader-font", stack);
+    root.setProperty("--reader-size", `${t.readerSize}px`);
+    root.setProperty("--reader-leading", String(t.readerLeading / 100));
+    root.setProperty("--reader-paragraph-gap", `${(t.readerParagraphGap / 100).toFixed(2)}em`);
+    root.setProperty("--reader-align", t.readerAlign);
+    root.setProperty("--reader-hyphens", t.readerAlign === "justify" ? "auto" : "manual");
+    syncTypographySheetControls(t);
+  }
+
+  function syncTypographySheetControls(t) {
+    const sizeRange = $("typo-size-range");
+    if (!sizeRange) return;
+    sizeRange.value = String(t.readerSize);
+    $("typo-size-val").textContent = `${t.readerSize}px`;
+    $("typo-leading-range").value = String(t.readerLeading);
+    $("typo-leading-val").textContent = `${t.readerLeading}%`;
+    $("typo-gap-range").value = String(t.readerParagraphGap);
+    $("typo-gap-val").textContent = `${(t.readerParagraphGap / 100).toFixed(2)}em`;
+    document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
+      const active = btn.dataset.font === t.readerFont;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    });
+    document.querySelectorAll("#typo-align-pills .typo-pill").forEach((btn) => {
+      const active = btn.dataset.align === t.readerAlign;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    });
+  }
+
+  function setBootstrapTypography(raw) {
+    bootstrapTypo = sanitizeTypoObject(raw, DEFAULT_TYPO);
+    applyTypography();
+  }
+
+  function updateMobileTypography(patch) {
+    saveMobileTypoOverrides({ ...mobileTypoOverrides, ...patch });
+    applyTypography();
+  }
+
+  function resetMobileTypography() {
+    saveMobileTypoOverrides({});
+    applyTypography();
+  }
+
+  function openTypographySheet() {
+    $("more-sheet").classList.add("hidden");
+    $("integration-sheet").classList.add("hidden");
+    $("sheet-backdrop").classList.remove("hidden");
+    $("typography-sheet").classList.remove("hidden");
+    const btn = $("reader-typo-btn");
+    if (btn) btn.setAttribute("aria-expanded", "true");
+    syncTypographySheetControls(effectiveTypography());
+  }
+
   function closeAllSheets() {
     $("sheet-backdrop").classList.add("hidden");
     $("more-sheet").classList.add("hidden");
     $("integration-sheet").classList.add("hidden");
+    $("typography-sheet").classList.add("hidden");
     const moreBtn = $("btn-more");
     if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
+    const typoBtn = $("reader-typo-btn");
+    if (typoBtn) typoBtn.setAttribute("aria-expanded", "false");
   }
 
   async function toggleReadLater() {
@@ -2649,6 +2847,28 @@
     });
 
     $("btn-more").addEventListener("click", openMoreSheet);
+    $("reader-typo-btn").addEventListener("click", openTypographySheet);
+    $("typo-close-btn").addEventListener("click", closeAllSheets);
+    $("typo-reset-btn").addEventListener("click", resetMobileTypography);
+    document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.dataset.font) updateMobileTypography({ readerFont: btn.dataset.font });
+      });
+    });
+    document.querySelectorAll("#typo-align-pills .typo-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.dataset.align) updateMobileTypography({ readerAlign: btn.dataset.align });
+      });
+    });
+    $("typo-size-range").addEventListener("input", (e) => {
+      updateMobileTypography({ readerSize: Number(e.target.value) });
+    });
+    $("typo-leading-range").addEventListener("input", (e) => {
+      updateMobileTypography({ readerLeading: Number(e.target.value) });
+    });
+    $("typo-gap-range").addEventListener("input", (e) => {
+      updateMobileTypography({ readerParagraphGap: Number(e.target.value) });
+    });
     $("sheet-backdrop").addEventListener("click", closeAllSheets);
     $("more-sheet-cancel").addEventListener("click", closeAllSheets);
     $("sheet-cancel").addEventListener("click", closeAllSheets);
@@ -2701,6 +2921,7 @@
 
   async function init() {
     updateStaticLabels();
+    applyTypography();
     bindEvents();
 
     const urlParams = new URLSearchParams(window.location.search);

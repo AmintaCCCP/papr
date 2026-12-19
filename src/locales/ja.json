@@ -22,7 +22,8 @@
     "resetFilters": "フィルターをリセット",
     "clearFilters": "フィルターをクリア",
     "loadingMore": "さらに読み込み中…",
-    "loadMoreError": "続きを読み込めませんでした。"
+    "loadMoreError": "続きを読み込めませんでした。",
+    "skipToContent": "メインコンテンツへスキップ"
   },
   "crash": {
     "title": "問題が発生しました",
@@ -49,7 +50,16 @@
     "speedValue": "再生速度 {{rate}}× — クリックで変更",
     "openArticle": "記事を開く：{{title}}",
     "close": "プレーヤーを閉じる",
-    "loadError": "このエピソードを再生できませんでした"
+    "loadError": "このエピソードを再生できませんでした",
+    "prevSentence": "前の文",
+    "nextSentence": "次の文",
+    "seekSentence": "文へ移動",
+    "sentenceProgress": "{{total}} 文中 {{current}} 文目",
+    "voice": "音声",
+    "voiceDefault": "システムデフォルト",
+    "ttsUnsupported": "この環境では読み上げ機能に対応していません",
+    "ttsNoVoices": "読み上げに利用できるシステム音声が見つかりません",
+    "ttsError": "記事を読み上げられませんでした"
   },
   "smart": {
     "all": "すべての記事",
@@ -373,6 +383,8 @@
     "resizeAiChat": "ドラッグでチャットサイドバーの幅を調整",
     "tbToggleFullText": "全文 / 要約を切り替え",
     "tbExtractFullText": "全文を抽出",
+    "tbReadAloud": "記事を読み上げ",
+    "tbReadAloudPause": "読み上げを一時停止",
     "tbToggleTranscript": "文字起こし / 概要を切り替え",
     "tbExtractTranscript": "文字起こしを抽出",
     "tbTranslate": "記事を翻訳",
@@ -384,6 +396,7 @@
     "tbShare": "共有",
     "tbTags": "タグ",
     "tbFocusMode": "集中モード (F)",
+    "tbTypography": "閲覧スタイル",
     "tbOpenInBrowser": "ブラウザで開く (⌘O)",
     "tbWebView": "元のページをここで開く",
     "tbOutline": "アウトライン",
@@ -531,8 +544,20 @@
       "serif": "明朝体",
       "sans": "ゴシック体",
       "hyperlegible": "高判読性",
+      "mono": "等幅",
+      "systemSerif": "システム明朝",
+      "systemSans": "システムゴシック",
+      "customFont": "カスタム",
+      "customFontLabel": "カスタムフォント名",
+      "customFontPlaceholder": "例: Hiragino Mincho ProN, Georgia",
       "fontSize": "文字サイズ",
       "lineHeight": "行間",
+      "paragraphGap": "段落間隔",
+      "letterSpacing": "文字間隔",
+      "alignment": "揃え位置",
+      "alignLeft": "左揃え",
+      "alignJustify": "両端揃え",
+      "resetTypography": "初期値に戻す",
       "layout": "レイアウト",
       "maxWidth": "本文の最大幅",
       "readingTime": "推定読了時間を表示",
@@ -540,7 +565,12 @@
       "openModeTitle": "表示方法",
       "defaultOpenMode": "記事のデフォルト表示",
       "defaultOpenModeDesc": "記事を開くときのデフォルトの表示方法。フィードごとに上書きできます",
-      "translation": "翻訳"
+      "translation": "翻訳",
+      "readAloud": "読み上げ",
+      "ttsVoice": "音声",
+      "ttsVoiceDesc": "記事の読み上げに使用するシステム音声",
+      "ttsAutoScroll": "読み上げ中の文へ自動スクロール",
+      "ttsAutoScrollDesc": "読み上げ中の文が画面内に収まるようスムーズにスクロールします"
     },
     "triage": {
       "dedupTitle": "スマート重複整理"
@@ -1126,6 +1156,7 @@
     }
   },
   "sidebar": {
+    "navigation": "サイドバーナビゲーション",
     "searchArticles": "記事を検索",
     "library": "ライブラリ",
     "feeds": "フィード",

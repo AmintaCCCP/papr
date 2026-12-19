@@ -1265,12 +1265,15 @@ async fn poll_xiaohongshu_feeds(
             // the refreshed markup (and enclosures) into them.
             let rules_for_tx = Arc::clone(rules);
             db.write(move |conn| {
-                for article in &retried {
-                    let _ = db::refresh_parser_article_with_status(
-                        conn,
-                        feed_id,
-                        article,
-                        &rules_for_tx,
+                if let Err(e) = db::refresh_parser_articles_batch(
+                    conn,
+                    feed_id,
+                    &retried,
+                    &rules_for_tx,
+                    false,
+                ) {
+                    log::warn!(
+                        "xiaohongshu parser: retry batch refresh failed (feed {feed_id}): {e}"
                     );
                 }
             })
@@ -1363,15 +1366,17 @@ async fn poll_xiaohongshu_feeds(
                 total_new += inserted;
                 let rules_for_tx = Arc::clone(rules);
                 db.write(move |conn| {
-                    for article in &fresh {
-                        let _ = db::refresh_parser_article_with_status(
-                            conn,
-                            feed_id,
-                            article,
-                            &rules_for_tx,
+                    if let Err(e) = db::refresh_parser_articles_batch(
+                        conn,
+                        feed_id,
+                        &fresh,
+                        &rules_for_tx,
+                        true,
+                    ) {
+                        log::warn!(
+                            "xiaohongshu parser: fresh batch refresh failed (feed {feed_id}): {e}"
                         );
                     }
-                    let _ = db::touch_feed(conn, feed_id);
                 })
                 .await;
             }
@@ -1471,15 +1476,17 @@ async fn poll_kuaishou_feeds(
                 total_new += inserted;
                 let rules_for_tx = Arc::clone(rules);
                 db.write(move |conn| {
-                    for article in &articles {
-                        let _ = db::refresh_parser_article_with_status(
-                            conn,
-                            feed_id,
-                            article,
-                            &rules_for_tx,
+                    if let Err(e) = db::refresh_parser_articles_batch(
+                        conn,
+                        feed_id,
+                        &articles,
+                        &rules_for_tx,
+                        true,
+                    ) {
+                        log::warn!(
+                            "kuaishou parser: batch refresh failed (feed {feed_id}): {e}"
                         );
                     }
-                    let _ = db::touch_feed(conn, feed_id);
                 })
                 .await;
             }

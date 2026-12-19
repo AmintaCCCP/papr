@@ -1810,6 +1810,84 @@ pub fn refresh_parser_article_with_status_and_matcher(
     refresh_parser_article_with_status_inner(conn, feed_id, a, rules, Some(matcher))
 }
 
+/// Counts returned by [`refresh_parser_articles_in_tx`] and
+/// [`refresh_parser_articles_batch`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BatchParserRefreshSummary {
+    pub updated: usize,
+    pub unchanged: usize,
+    pub not_found: usize,
+    pub failed: usize,
+}
+
+/// Refresh a slice of parser articles inside a caller-owned transaction,
+/// loading [`crate::topics::TopicBatchMatcher`] once for the entire batch
+/// (falling back to [`refresh_parser_article_with_status`] if matcher load
+/// fails). Per-article savepoints isolate failures so one bad item never rolls
+/// back valid siblings.
+pub fn refresh_parser_articles_in_tx(
+    conn: &Connection,
+    feed_id: i64,
+    articles: &[NewArticle],
+    rules: &[Rule],
+) -> BatchParserRefreshSummary {
+    if articles.is_empty() {
+        return BatchParserRefreshSummary::default();
+    }
+    let matcher = match crate::topics::TopicBatchMatcher::load(conn) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            log::warn!("batch parser refresh: topic matcher load failed (feed {feed_id}): {e}");
+            None
+        }
+    };
+    let mut summary = BatchParserRefreshSummary::default();
+    for article in articles {
+        let res = match matcher.as_ref() {
+            Some(m) => {
+                refresh_parser_article_with_status_and_matcher(conn, feed_id, article, rules, m)
+            }
+            None => refresh_parser_article_with_status(conn, feed_id, article, rules),
+        };
+        match res {
+            Ok(ParserRefreshOutcome::Updated) => summary.updated += 1,
+            Ok(ParserRefreshOutcome::Unchanged) => summary.unchanged += 1,
+            Ok(ParserRefreshOutcome::NotFound) => summary.not_found += 1,
+            Err(e) => {
+                log::warn!(
+                    "batch parser refresh: article failed (feed {feed_id}, guid {}): {e}",
+                    article.guid
+                );
+                summary.failed += 1;
+            }
+        }
+    }
+    summary
+}
+
+/// Refresh a slice of parser articles inside a single outer SQLite transaction
+/// with one preloaded [`crate::topics::TopicBatchMatcher`]. When
+/// `touch_feed_after` is `true`, updates the feed's `last_fetched_at` timestamp
+/// inside the same transaction (even when `articles` is empty).
+pub fn refresh_parser_articles_batch(
+    conn: &Connection,
+    feed_id: i64,
+    articles: &[NewArticle],
+    rules: &[Rule],
+    touch_feed_after: bool,
+) -> AppResult<BatchParserRefreshSummary> {
+    if articles.is_empty() && !touch_feed_after {
+        return Ok(BatchParserRefreshSummary::default());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let summary = refresh_parser_articles_in_tx(&tx, feed_id, articles, rules);
+    if touch_feed_after {
+        let _ = touch_feed(&tx, feed_id);
+    }
+    tx.commit()?;
+    Ok(summary)
+}
+
 fn refresh_parser_article_with_status_inner(
     conn: &Connection,
     feed_id: i64,
@@ -2860,6 +2938,101 @@ pub fn upsert_article_with_matcher_collecting(
     matcher: &crate::topics::TopicBatchMatcher,
 ) -> AppResult<(bool, Option<PostCommitRuleEffect>)> {
     upsert_article_inner(conn, feed_id, a, dedup, rules, Some(matcher))
+}
+
+/// Error-handling policy for [`upsert_articles_in_tx`] and
+/// [`upsert_articles_batch`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchErrorMode {
+    /// Abort the batch on the first article error and propagate it.
+    FailFast,
+    /// Rely on `upsert_article_inner`'s per-article savepoint to roll back
+    /// only the failing article, increment `failed`, and continue.
+    BestEffort,
+}
+
+/// Result summary returned by [`upsert_articles_in_tx`] and
+/// [`upsert_articles_batch`].
+#[derive(Debug, Default, Clone)]
+pub struct BatchUpsertSummary {
+    /// Number of genuinely new, unread rows inserted.
+    pub inserted: usize,
+    /// Number of articles that failed in [`BatchErrorMode::BestEffort`] mode.
+    pub failed: usize,
+    /// Post-commit rule effects (`notify` / `webhook`) collected from new rows.
+    pub post_effects: Vec<PostCommitRuleEffect>,
+}
+
+/// Upsert a slice of articles inside a caller-owned transaction, loading
+/// [`crate::topics::TopicBatchMatcher`] once for the entire batch (falling back
+/// to [`upsert_article_collecting`] if matcher load fails).
+pub fn upsert_articles_in_tx(
+    conn: &Connection,
+    feed_id: i64,
+    articles: &[NewArticle],
+    dedup: bool,
+    rules: &[Rule],
+    mode: BatchErrorMode,
+) -> AppResult<BatchUpsertSummary> {
+    if articles.is_empty() {
+        return Ok(BatchUpsertSummary::default());
+    }
+    let matcher = match crate::topics::TopicBatchMatcher::load(conn) {
+        Ok(m) => Some(m),
+        Err(e) => {
+            log::warn!("batch upsert: topic matcher load failed (feed {feed_id}): {e}");
+            None
+        }
+    };
+    let mut summary = BatchUpsertSummary::default();
+    for article in articles {
+        let res = match matcher.as_ref() {
+            Some(m) => {
+                upsert_article_with_matcher_collecting(conn, feed_id, article, dedup, rules, m)
+            }
+            None => upsert_article_collecting(conn, feed_id, article, dedup, rules),
+        };
+        match res {
+            Ok((is_new, post_effect)) => {
+                if is_new {
+                    summary.inserted += 1;
+                }
+                if let Some(effect) = post_effect {
+                    summary.post_effects.push(effect);
+                }
+            }
+            Err(e) => match mode {
+                BatchErrorMode::FailFast => return Err(e),
+                BatchErrorMode::BestEffort => {
+                    log::warn!(
+                        "batch upsert: article failed (feed {feed_id}, guid {}): {e}",
+                        article.guid
+                    );
+                    summary.failed += 1;
+                }
+            },
+        }
+    }
+    Ok(summary)
+}
+
+/// Upsert a slice of articles inside a single outer SQLite transaction with one
+/// preloaded [`crate::topics::TopicBatchMatcher`].
+pub fn upsert_articles_batch(
+    conn: &Connection,
+    feed_id: i64,
+    articles: &[NewArticle],
+    dedup: bool,
+    rules: &[Rule],
+    mode: BatchErrorMode,
+) -> AppResult<BatchUpsertSummary> {
+    if articles.is_empty() {
+        return Ok(BatchUpsertSummary::default());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let summary = upsert_articles_in_tx(&tx, feed_id, articles, dedup, rules, mode)?;
+    tx.commit()?;
+    Ok(summary)
 }
 
 fn upsert_article_inner(
@@ -4212,47 +4385,66 @@ pub fn article_summaries_by_ids(
     conn: &Connection,
     ids: &[i64],
 ) -> AppResult<Vec<ArticleSummary>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen = HashSet::with_capacity(ids.len());
+    let unique_ids: Vec<i64> = ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+
+    let mut by_id: HashMap<i64, ArticleSummary> = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author,
+                    substr(a.body_text,1,{snippet_len}), a.image_url, a.url,
+                    a.published_at, a.is_read, a.is_starred, a.read_later,
+                    a.article_kind,
+                    (SELECT COUNT(*) FROM dedup_merges dm
+                     JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
+                     WHERE dm.merged_article_id = a.id)
+             FROM articles a JOIN feeds f ON f.id = a.feed_id
+             WHERE a.id IN ({placeholders})",
+            snippet_len = PREVIEW_SNIPPET_CHARS,
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(chunk.iter().map(|id| Value::Integer(*id))),
+            |r| {
+                Ok(ArticleSummary {
+                    id: r.get(0)?,
+                    feed_id: r.get(1)?,
+                    feed_title: r.get(2)?,
+                    source_type: r.get(3)?,
+                    title: r.get(4)?,
+                    author: r.get(5)?,
+                    snippet: r.get(6)?,
+                    image_url: r.get(7)?,
+                    url: r.get(8)?,
+                    published_at: r.get(9)?,
+                    is_read: r.get(10)?,
+                    is_starred: r.get(11)?,
+                    read_later: r.get(12)?,
+                    article_kind: r.get(13)?,
+                    merged_source_count: r.get(14)?,
+                    triage: None,
+                })
+            },
+        )?;
+        for row in rows {
+            let summary = row?;
+            by_id.insert(summary.id, summary);
+        }
+    }
+
     let mut out = Vec::with_capacity(ids.len());
     for &id in ids {
-        let summary = conn
-            .query_row(
-                &format!(
-                    "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author,
-                            substr(a.body_text,1,{snippet_len}), a.image_url, a.url,
-                            a.published_at, a.is_read, a.is_starred, a.read_later,
-                            a.article_kind,
-                            (SELECT COUNT(*) FROM dedup_merges dm
-                             JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
-                             WHERE dm.merged_article_id = a.id)
-                     FROM articles a JOIN feeds f ON f.id = a.feed_id
-                     WHERE a.id = ?1",
-                    snippet_len = PREVIEW_SNIPPET_CHARS,
-                ),
-                params![id],
-                |r| {
-                    Ok(ArticleSummary {
-                        id: r.get(0)?,
-                        feed_id: r.get(1)?,
-                        feed_title: r.get(2)?,
-                        source_type: r.get(3)?,
-                        title: r.get(4)?,
-                        author: r.get(5)?,
-                        snippet: r.get(6)?,
-                        image_url: r.get(7)?,
-                        url: r.get(8)?,
-                        published_at: r.get(9)?,
-                        is_read: r.get(10)?,
-                        is_starred: r.get(11)?,
-                        read_later: r.get(12)?,
-                        article_kind: r.get(13)?,
-                        merged_source_count: r.get(14)?,
-                        triage: None,
-                    })
-                },
-            )
-            .optional()?;
-        if let Some(summary) = summary {
-            out.push(summary);
+        if let Some(summary) = by_id.get(&id) {
+            out.push(summary.clone());
         }
     }
     Ok(out)
@@ -7483,6 +7675,52 @@ pub fn article_ai_tags(conn: &Connection, article_id: i64) -> AppResult<Vec<(Str
     Ok(rows)
 }
 
+/// The `(normalized, display)` tags extracted for a set of articles, keyed by
+/// article id and preserving `rowid` extraction order per article.
+pub fn article_ai_tags_by_ids(
+    conn: &Connection,
+    article_ids: &[i64],
+) -> AppResult<HashMap<i64, Vec<(String, String)>>> {
+    if article_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut seen = HashSet::with_capacity(article_ids.len());
+    let unique_ids: Vec<i64> = article_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+
+    let mut out: HashMap<i64, Vec<(String, String)>> = HashMap::with_capacity(unique_ids.len());
+    for chunk in unique_ids.chunks(ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT article_id, tag_norm, tag_display FROM article_ai_tags
+             WHERE article_id IN ({placeholders})
+             ORDER BY article_id, rowid"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params_from_iter(chunk.iter().map(|id| Value::Integer(*id))),
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        for row in rows {
+            let (article_id, tag_norm, tag_display) = row?;
+            out.entry(article_id)
+                .or_default()
+                .push((tag_norm, tag_display));
+        }
+    }
+    Ok(out)
+}
+
 /// Add `delta` to one interest tag. New tags start at `delta`; existing
 /// weights are clamped to `[lo, hi]`. `source = 'learned'` rows decay later,
 /// `manual` rows never do.
@@ -8869,15 +9107,12 @@ pub fn delete_topic_milestone(conn: &Connection, topic_id: i64, article_id: i64)
 /// `(article, score, source, matched_tag, day)` for one timeline row.
 pub type TopicTimelineRow = (ArticleSummary, f64, String, Option<String>, String);
 
-/// One topic timeline's matched articles inside `days`, newest first, with
-/// match explanation. The caller attaches milestones and buckets by day.
-pub fn topic_timeline_rows(
-    conn: &Connection,
-    topic_id: i64,
-    days: i64,
-) -> AppResult<Vec<TopicTimelineRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author,
+const TOPIC_TIMELINE_ROWS_SQL: &str = "WITH topic_candidates(article_id) AS (
+             SELECT article_id FROM topic_articles WHERE topic_id = ?1
+             UNION
+             SELECT article_id FROM topic_milestones WHERE topic_id = ?1
+         )
+         SELECT a.id, a.feed_id, f.title, f.source_type, a.title, a.author,
                 substr(a.body_text,1,280), a.image_url, a.url, a.published_at,
                 a.is_read, a.is_starred, a.read_later, a.article_kind,
                 (SELECT COUNT(*) FROM dedup_merges dm
@@ -8895,7 +9130,8 @@ pub fn topic_timeline_rows(
                      THEN date('now')
                      ELSE COALESCE(substr(COALESCE(a.published_at, a.fetched_at), 1, 10), '')
                 END
-         FROM articles a
+         FROM topic_candidates c
+         JOIN articles a ON a.id = c.article_id
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id
          LEFT JOIN topic_articles ta ON ta.topic_id = ?1 AND ta.article_id = a.id
@@ -8903,8 +9139,16 @@ pub fn topic_timeline_rows(
          WHERE m.id IS NOT NULL
             OR (ta.article_id IS NOT NULL
                 AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', '-' || ?2 || ' days'))
-         ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC",
-    )?;
+         ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC";
+
+/// One topic timeline's matched articles inside `days`, newest first, with
+/// match explanation. The caller attaches milestones and buckets by day.
+pub fn topic_timeline_rows(
+    conn: &Connection,
+    topic_id: i64,
+    days: i64,
+) -> AppResult<Vec<TopicTimelineRow>> {
+    let mut stmt = conn.prepare(TOPIC_TIMELINE_ROWS_SQL)?;
     let rows = stmt
         .query_map(params![topic_id, days], |r| {
             let article = ArticleSummary {
@@ -9062,21 +9306,26 @@ pub struct TopicMatchRow {
     pub sort_time: String,
 }
 
-/// Every article matched to a topic (seed/vector) or pinned as a milestone.
-pub fn topic_match_rows(conn: &Connection, topic_id: i64) -> AppResult<Vec<TopicMatchRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT a.id,
+const TOPIC_MATCH_ROWS_SQL: &str = "WITH topic_candidates(article_id) AS (
+             SELECT article_id FROM topic_articles WHERE topic_id = ?1
+             UNION
+             SELECT article_id FROM topic_milestones WHERE topic_id = ?1
+         )
+         SELECT a.id,
                 COALESCE(ta.match_score, 0.0),
                 COALESCE(ta.match_source, 'milestone'),
                 ta.matched_tag,
                 CASE WHEN m.id IS NULL THEN 0 ELSE 1 END,
                 a.is_read,
                 COALESCE(datetime(COALESCE(a.published_at, a.fetched_at)), '')
-         FROM articles a
+         FROM topic_candidates c
+         JOIN articles a ON a.id = c.article_id
          LEFT JOIN topic_articles ta ON ta.topic_id = ?1 AND ta.article_id = a.id
-         LEFT JOIN topic_milestones m ON m.topic_id = ?1 AND m.article_id = a.id
-         WHERE ta.article_id IS NOT NULL OR m.id IS NOT NULL",
-    )?;
+         LEFT JOIN topic_milestones m ON m.topic_id = ?1 AND m.article_id = a.id";
+
+/// Every article matched to a topic (seed/vector) or pinned as a milestone.
+pub fn topic_match_rows(conn: &Connection, topic_id: i64) -> AppResult<Vec<TopicMatchRow>> {
+    let mut stmt = conn.prepare(TOPIC_MATCH_ROWS_SQL)?;
     let rows = stmt
         .query_map(params![topic_id], |r| {
             Ok(TopicMatchRow {
@@ -16606,5 +16855,343 @@ mod tests {
             );
             assert!(!plan.contains("SCAN"), "no table scan expected:\n{plan}");
         }
+    }
+
+    #[test]
+    fn topic_queries_use_indexed_union_cte_without_scanning_articles() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/topic-plan.xml",
+            None,
+            "Topic Plan Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let topic_id = create_topic(
+            &conn,
+            &TopicWrite {
+                name: "Plan Topic",
+                description: "",
+                color: "#3b82f6",
+                seed_tags: &[],
+                muted_tags: &[],
+                threshold: 0.6,
+                pinned: true,
+            },
+        )
+        .unwrap();
+
+        let assert_plans = |conn: &Connection, label: &str| {
+            let match_plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {TOPIC_MATCH_ROWS_SQL}"))
+                .unwrap()
+                .query_map(params![topic_id], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let match_joined = match_plan.join("\n");
+            assert!(
+                !match_plan
+                    .iter()
+                    .any(|line| line.contains("SCAN a") || line.contains("SCAN articles")),
+                "topic_match_rows ({label}) must not scan articles:\n{match_joined}"
+            );
+            assert!(
+                match_joined.contains("SEARCH topic_articles USING COVERING INDEX")
+                    || match_joined.contains("SEARCH topic_articles USING INDEX"),
+                "topic_match_rows ({label}) must search topic_articles via index:\n{match_joined}"
+            );
+            assert!(
+                match_joined.contains("SEARCH topic_milestones USING COVERING INDEX")
+                    || match_joined.contains("SEARCH topic_milestones USING INDEX"),
+                "topic_match_rows ({label}) must search topic_milestones via index:\n{match_joined}"
+            );
+            assert!(
+                match_joined.contains("SEARCH a USING INTEGER PRIMARY KEY"),
+                "topic_match_rows ({label}) must look up articles by primary key:\n{match_joined}"
+            );
+
+            let timeline_plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {TOPIC_TIMELINE_ROWS_SQL}"))
+                .unwrap()
+                .query_map(params![topic_id, 30i64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            let timeline_joined = timeline_plan.join("\n");
+            assert!(
+                !timeline_plan
+                    .iter()
+                    .any(|line| line.contains("SCAN a") || line.contains("SCAN articles")),
+                "topic_timeline_rows ({label}) must not scan articles:\n{timeline_joined}"
+            );
+            assert!(
+                timeline_joined.contains("SEARCH topic_articles USING COVERING INDEX")
+                    || timeline_joined.contains("SEARCH topic_articles USING INDEX"),
+                "topic_timeline_rows ({label}) must search topic_articles via index:\n{timeline_joined}"
+            );
+            assert!(
+                timeline_joined.contains("SEARCH topic_milestones USING COVERING INDEX")
+                    || timeline_joined.contains("SEARCH topic_milestones USING INDEX"),
+                "topic_timeline_rows ({label}) must search topic_milestones via index:\n{timeline_joined}"
+            );
+            assert!(
+                timeline_joined.contains("SEARCH a USING INTEGER PRIMARY KEY"),
+                "topic_timeline_rows ({label}) must look up articles by primary key:\n{timeline_joined}"
+            );
+        };
+
+        // Check on fresh schema without ANALYZE stats.
+        assert_plans(&conn, "fresh schema");
+
+        // Populate a realistic corpus and run ANALYZE to ensure the planner
+        // still drives from the UNION CTE rather than scanning articles.
+        let tx = conn.unchecked_transaction().unwrap();
+        for i in 0..500 {
+            tx.execute(
+                "INSERT INTO articles(feed_id, guid, title, body_text, published_at, fetched_at)
+                 VALUES (?1, ?2, ?3, 'body', datetime('now', ?4), datetime('now', ?4))",
+                params![feed_id, format!("p-{i}"), format!("Art {i}"), format!("-{i} hours")],
+            )
+            .unwrap();
+            let aid = tx.last_insert_rowid();
+            if i < 10 {
+                tx.execute(
+                    "INSERT INTO topic_articles(topic_id, article_id, match_score, match_source, matched_tag)
+                     VALUES (?1, ?2, 0.9, 'tag', 'rust')",
+                    params![topic_id, aid],
+                )
+                .unwrap();
+            }
+            if i == 0 || i == 250 {
+                tx.execute(
+                    "INSERT INTO topic_milestones(topic_id, article_id, note) VALUES (?1, ?2, 'pin')",
+                    params![topic_id, aid],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        conn.execute_batch("ANALYZE").unwrap();
+
+        assert_plans(&conn, "after ANALYZE");
+    }
+
+    #[test]
+    fn topic_match_and_timeline_rows_preserve_semantics() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/topic-sem.xml",
+            None,
+            "Topic Sem Feed",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        let topic_id = create_topic(
+            &conn,
+            &TopicWrite {
+                name: "Primary Topic",
+                description: "",
+                color: "#3b82f6",
+                seed_tags: &["rust".to_string()],
+                muted_tags: &[],
+                threshold: 0.6,
+                pinned: true,
+            },
+        )
+        .unwrap();
+        let other_topic_id = create_topic(
+            &conn,
+            &TopicWrite {
+                name: "Other Topic",
+                description: "",
+                color: "#ef4444",
+                seed_tags: &[],
+                muted_tags: &[],
+                threshold: 0.6,
+                pinned: false,
+            },
+        )
+        .unwrap();
+
+        let insert_art = |guid: &str, title: &str, pub_expr: Option<&str>, fetch_expr: &str, is_read: bool| -> i64 {
+            match pub_expr {
+                Some(p) => conn
+                    .execute(
+                        &format!(
+                            "INSERT INTO articles(feed_id, guid, title, body_text, published_at, fetched_at, is_read)
+                             VALUES (?1, ?2, ?3, 'body', {p}, {fetch_expr}, ?4)"
+                        ),
+                        params![feed_id, guid, title, is_read as i64],
+                    )
+                    .unwrap(),
+                None => conn
+                    .execute(
+                        &format!(
+                            "INSERT INTO articles(feed_id, guid, title, body_text, published_at, fetched_at, is_read)
+                             VALUES (?1, ?2, ?3, 'body', NULL, {fetch_expr}, ?4)"
+                        ),
+                        params![feed_id, guid, title, is_read as i64],
+                    )
+                    .unwrap(),
+            };
+            conn.last_insert_rowid()
+        };
+
+        // 1. Matched-only, inside 30-day window.
+        let a_matched_recent = insert_art(
+            "m-recent",
+            "Matched Recent",
+            Some("datetime('now', '-2 days')"),
+            "datetime('now', '-2 days')",
+            false,
+        );
+        // 2. Matched-only, outside 30-day window (in topic_match_rows, excluded from 30d timeline).
+        let a_matched_old = insert_art(
+            "m-old",
+            "Matched Old",
+            Some("datetime('now', '-60 days')"),
+            "datetime('now', '-60 days')",
+            true,
+        );
+        // 3. Milestone-only, older than 30-day window (in both, defaults preserved).
+        let a_milestone_old = insert_art(
+            "ms-old",
+            "Milestone Old",
+            Some("datetime('now', '-90 days')"),
+            "datetime('now', '-90 days')",
+            false,
+        );
+        // 4. Both matched and pinned, older than 30-day window (in both, real match metadata preserved, deduplicated).
+        let a_both_old = insert_art(
+            "both-old",
+            "Both Old",
+            Some("datetime('now', '-45 days')"),
+            "datetime('now', '-45 days')",
+            true,
+        );
+        // 5. Future-dated matched article (timeline day bucket clamped to date('now')).
+        let a_future = insert_art(
+            "future",
+            "Future Article",
+            Some("datetime('now', '+5 days')"),
+            "datetime('now')",
+            false,
+        );
+        // 6. Matched article with NULL published_at falling back to fetched_at.
+        let a_null_pub = insert_art(
+            "null-pub",
+            "Null Pub",
+            None,
+            "datetime('now', '-1 day')",
+            false,
+        );
+        // 7. Article belonging only to another topic (must not leak in).
+        let a_other_topic = insert_art(
+            "other",
+            "Other Topic Article",
+            Some("datetime('now', '-1 day')"),
+            "datetime('now', '-1 day')",
+            false,
+        );
+        // 8. Unrelated article.
+        let _a_unrelated = insert_art(
+            "unrelated",
+            "Unrelated",
+            Some("datetime('now', '-1 day')"),
+            "datetime('now', '-1 day')",
+            false,
+        );
+
+        replace_topic_matches(
+            &conn,
+            topic_id,
+            &[
+                (a_matched_recent, 0.88, "tag", Some("rust".to_string())),
+                (a_matched_old, 0.72, "vector", None),
+                (a_both_old, 0.95, "both", Some("sqlite".to_string())),
+                (a_future, 0.80, "tag", Some("rust".to_string())),
+                (a_null_pub, 0.75, "vector", None),
+            ],
+        )
+        .unwrap();
+        replace_topic_matches(
+            &conn,
+            other_topic_id,
+            &[(a_other_topic, 0.99, "tag", Some("other".to_string()))],
+        )
+        .unwrap();
+
+        upsert_topic_milestone(&conn, topic_id, a_milestone_old, "old pin").unwrap();
+        upsert_topic_milestone(&conn, topic_id, a_both_old, "both pin").unwrap();
+        upsert_topic_milestone(&conn, other_topic_id, a_other_topic, "other pin").unwrap();
+
+        // --- Verify topic_match_rows ---
+        let matches = topic_match_rows(&conn, topic_id).unwrap();
+        assert_eq!(matches.len(), 6, "each candidate article must appear exactly once");
+        let by_id: HashMap<i64, &TopicMatchRow> =
+            matches.iter().map(|r| (r.article_id, r)).collect();
+        assert!(!by_id.contains_key(&a_other_topic));
+
+        let m_recent = by_id[&a_matched_recent];
+        assert!((m_recent.match_score - 0.88).abs() < 1e-9);
+        assert_eq!(m_recent.match_source, "tag");
+        assert_eq!(m_recent.matched_tag.as_deref(), Some("rust"));
+        assert!(!m_recent.is_milestone);
+        assert!(!m_recent.is_read);
+
+        let m_ms_only = by_id[&a_milestone_old];
+        assert!((m_ms_only.match_score - 0.0).abs() < 1e-9);
+        assert_eq!(m_ms_only.match_source, "milestone");
+        assert_eq!(m_ms_only.matched_tag, None);
+        assert!(m_ms_only.is_milestone);
+
+        let m_both = by_id[&a_both_old];
+        assert!((m_both.match_score - 0.95).abs() < 1e-9);
+        assert_eq!(m_both.match_source, "both");
+        assert_eq!(m_both.matched_tag.as_deref(), Some("sqlite"));
+        assert!(m_both.is_milestone);
+        assert!(m_both.is_read);
+
+        assert!(by_id.contains_key(&a_matched_old));
+        assert!(by_id.contains_key(&a_future));
+        assert!(by_id.contains_key(&a_null_pub));
+
+        // --- Verify topic_timeline_rows ---
+        let timeline = topic_timeline_rows(&conn, topic_id, 30).unwrap();
+        let timeline_ids: Vec<i64> = timeline.iter().map(|(a, _, _, _, _)| a.id).collect();
+        // Expected order (newest first):
+        // a_future (+5d), a_null_pub (-1d), a_matched_recent (-2d), a_both_old (-45d, pinned), a_milestone_old (-90d, pinned).
+        // a_matched_old (-60d, not pinned) is excluded by the 30-day window.
+        assert_eq!(
+            timeline_ids,
+            vec![
+                a_future,
+                a_null_pub,
+                a_matched_recent,
+                a_both_old,
+                a_milestone_old,
+            ]
+        );
+
+        let today: String = conn
+            .query_row("SELECT date('now')", [], |r| r.get(0))
+            .unwrap();
+        // Future-dated article day bucket is clamped to date('now').
+        assert_eq!(timeline[0].4, today);
+        // Both matched + pinned old milestone keeps real match metadata.
+        assert!((timeline[3].1 - 0.95).abs() < 1e-9);
+        assert_eq!(timeline[3].2, "both");
+        assert_eq!(timeline[3].3.as_deref(), Some("sqlite"));
+        // Milestone-only old article keeps milestone defaults.
+        assert!((timeline[4].1 - 0.0).abs() < 1e-9);
+        assert_eq!(timeline[4].2, "milestone");
+        assert_eq!(timeline[4].3, None);
     }
 }

@@ -181,7 +181,12 @@ export default function WelcomeCanvas({ onOpenExplore, onToast }: Props) {
   };
 
   return (
-    <main className="welcome-canvas" aria-label={t("welcome.title")}>
+    <main
+      className="welcome-canvas"
+      id="main-content"
+      tabIndex={-1}
+      aria-label={t("welcome.title")}
+    >
       {isMac && <div className="welcome-drag-bar" data-tauri-drag-region />}
       <input
         ref={fileRef}

@@ -11,6 +11,7 @@ struct SqlTraceStats {
     total_sql: usize,
     outer_commits: usize,
     tag_df_scans: usize,
+    tag_df_queries: usize,
     topic_queries: usize,
     topic_centroid_queries: usize,
     in_outer_tx: bool,
@@ -48,6 +49,9 @@ fn trace_callback(sql: &str) {
         }
         if trimmed.contains("FROM article_ai_tags GROUP BY tag_norm") {
             s.tag_df_scans += 1;
+            s.tag_df_queries += 1;
+        } else if trimmed.contains("COUNT(DISTINCT article_id) FROM article_ai_tags") {
+            s.tag_df_queries += 1;
         }
         if trimmed.contains("SELECT centroid_blob, centroid_model, centroid_dim FROM topics") {
             s.topic_centroid_queries += 1;
@@ -778,4 +782,274 @@ fn per_article_savepoint_error_isolation() {
         .query_row("SELECT COUNT(*) FROM article_embeddings", [], |r| r.get(0))
         .unwrap();
     assert_eq!(emb_count, 2);
+}
+
+/// Regression test and before/after benchmark verifying that
+/// `db::upsert_articles_batch` and `db::refresh_parser_articles_batch` each
+/// execute exactly 1 outer commit and 2 `article_ai_tags` DF queries total
+/// across a multi-article batch while remaining functionally identical to
+/// unbatched loops.
+#[test]
+fn batch_upsert_and_parser_refresh_sql_trace_regression_and_benchmark() {
+    let dir = tempdir().unwrap();
+    let mut conn_before = db::open(&dir.path().join("before.db")).unwrap();
+    let mut conn_after = db::open(&dir.path().join("after.db")).unwrap();
+    let (feed_before, _, _) = seed_benchmark_db(&conn_before);
+    let (feed_after, _, _) = seed_benchmark_db(&conn_after);
+    assert_eq!(feed_before, feed_after);
+
+    conn_before.trace(Some(trace_callback));
+    conn_after.trace(Some(trace_callback));
+
+    let batch_size = 40usize;
+    let initial_articles: Vec<db::NewArticle> = (0..batch_size)
+        .map(|i| {
+            make_article(
+                &format!("bu-{i}"),
+                &format!("Topic Lane {} initial post {i}", i % 24),
+                "2026-12-15T12:00:00Z",
+            )
+        })
+        .collect();
+
+    // 1a. Unbatched upsert loop (before)
+    reset_stats();
+    let t0 = Instant::now();
+    let mut before_inserted = 0usize;
+    for a in &initial_articles {
+        if db::upsert_article(&conn_before, feed_before, a, false, &[]).unwrap() {
+            before_inserted += 1;
+        }
+    }
+    let upsert_before_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let upsert_before_stats = read_stats();
+    assert_eq!(before_inserted, batch_size);
+
+    // 1b. Shared batch upsert helper (after)
+    reset_stats();
+    let t0 = Instant::now();
+    let upsert_summary = db::upsert_articles_batch(
+        &conn_after,
+        feed_after,
+        &initial_articles,
+        false,
+        &[],
+        db::BatchErrorMode::FailFast,
+    )
+    .unwrap();
+    let upsert_after_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let upsert_after_stats = read_stats();
+    assert_eq!(upsert_summary.inserted, batch_size);
+    assert_eq!(upsert_summary.failed, 0);
+    assert_eq!(
+        snapshot_topic_articles(&conn_before),
+        snapshot_topic_articles(&conn_after),
+        "batched upsert must match unbatched topic attribution identically"
+    );
+
+    // 2. Updated parser articles (changed titles + bodies so every row updates and rematches)
+    let refreshed_articles: Vec<db::NewArticle> = (0..batch_size)
+        .map(|i| {
+            let mut a = make_article(
+                &format!("bu-{i}"),
+                &format!("Topic Lane {} upgraded detail {i}", (i + 1) % 24),
+                "2026-12-15T12:00:00Z",
+            );
+            a.content_html = Some(format!("<p>Full upgraded body content {i}</p>"));
+            a.body_text = format!("Full upgraded body content {i}");
+            a
+        })
+        .collect();
+
+    // 2a. Unbatched parser refresh loop (before)
+    reset_stats();
+    let t0 = Instant::now();
+    let mut before_updated = 0usize;
+    for a in &refreshed_articles {
+        if matches!(
+            db::refresh_parser_article_with_status(&conn_before, feed_before, a, &[]).unwrap(),
+            db::ParserRefreshOutcome::Updated
+        ) {
+            before_updated += 1;
+        }
+    }
+    let _ = db::touch_feed(&conn_before, feed_before);
+    let refresh_before_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let refresh_before_stats = read_stats();
+    assert_eq!(before_updated, batch_size);
+
+    // 2b. Shared batch parser refresh helper with touch_feed in same transaction (after)
+    reset_stats();
+    let t0 = Instant::now();
+    let refresh_summary = db::refresh_parser_articles_batch(
+        &conn_after,
+        feed_after,
+        &refreshed_articles,
+        &[],
+        true,
+    )
+    .unwrap();
+    let refresh_after_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let refresh_after_stats = read_stats();
+    assert_eq!(refresh_summary.updated, batch_size);
+    assert_eq!(refresh_summary.failed, 0);
+    assert!(
+        db::feed_last_fetched(&conn_after, feed_after)
+            .unwrap()
+            .is_some(),
+        "refresh_parser_articles_batch with touch_feed_after=true must set last_fetched_at"
+    );
+    assert_eq!(
+        snapshot_topic_articles(&conn_before),
+        snapshot_topic_articles(&conn_after),
+        "batched parser refresh must match unbatched topic attribution identically"
+    );
+
+    eprintln!("=== BEFORE vs AFTER (BATCH HELPERS, N={batch_size}) ===");
+    eprintln!("UPSERT  BEFORE: {upsert_before_ms:.2} ms | {upsert_before_stats:?}");
+    eprintln!("UPSERT  AFTER : {upsert_after_ms:.2} ms | {upsert_after_stats:?}");
+    eprintln!("REFRESH BEFORE: {refresh_before_ms:.2} ms | {refresh_before_stats:?}");
+    eprintln!("REFRESH AFTER : {refresh_after_ms:.2} ms | {refresh_after_stats:?}");
+
+    // Unbatched paths scale O(M) in commits and O(2*M) in article_ai_tags DF queries
+    assert!(upsert_before_stats.outer_commits >= batch_size);
+    assert_eq!(upsert_before_stats.tag_df_queries, batch_size * 2);
+    assert!(refresh_before_stats.outer_commits >= batch_size);
+    assert_eq!(refresh_before_stats.tag_df_queries, batch_size * 2);
+
+    // Strict regression assertions: 1 outer commit, 2 article_ai_tags DF queries, 1 topic query
+    for (name, st) in [
+        ("upsert_articles_batch", &upsert_after_stats),
+        ("refresh_parser_articles_batch", &refresh_after_stats),
+    ] {
+        assert_eq!(
+            st.outer_commits, 1,
+            "{name} must execute exactly 1 outer commit, got {}",
+            st.outer_commits
+        );
+        assert_eq!(
+            st.tag_df_queries, 2,
+            "{name} must execute exactly 2 article_ai_tags DF queries total, got {}",
+            st.tag_df_queries
+        );
+        assert_eq!(
+            st.tag_df_scans, 1,
+            "{name} must run tag_document_frequencies once, got {}",
+            st.tag_df_scans
+        );
+        assert_eq!(
+            st.topic_queries, 1,
+            "{name} must query topics once, got {}",
+            st.topic_queries
+        );
+        assert_eq!(
+            st.topic_centroid_queries, 0,
+            "{name} must not run per-topic centroid queries, got {}",
+            st.topic_centroid_queries
+        );
+    }
+}
+
+/// Verify BestEffort vs FailFast error handling in `upsert_articles_batch` and
+/// per-article error isolation + empty-batch `touch_feed` in
+/// `refresh_parser_articles_batch`.
+#[test]
+fn batch_upsert_and_parser_refresh_error_modes_and_isolation() {
+    let dir = tempdir().unwrap();
+    let mut conn = db::open(&dir.path().join("modes.db")).unwrap();
+    let (feed_id, _, _) = seed_benchmark_db(&conn);
+
+    conn.execute_batch(
+        "CREATE TRIGGER fail_bad_upsert BEFORE INSERT ON articles
+         WHEN NEW.guid = 'bad-upsert'
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated upsert failure');
+         END;
+         CREATE TRIGGER fail_bad_refresh BEFORE UPDATE ON articles
+         WHEN OLD.guid = 'ok-1' AND NEW.title LIKE 'TriggerFail%'
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated refresh failure');
+         END;",
+    )
+    .unwrap();
+
+    conn.trace(Some(trace_callback));
+
+    // 1. FailFast rolls back the entire transaction on error
+    let fail_fast_batch = vec![
+        make_article("ff-1", "Topic Lane 0 ff1", "2026-12-15T12:00:00Z"),
+        make_article("bad-upsert", "Topic Lane 0 bad", "2026-12-15T12:00:00Z"),
+        make_article("ff-2", "Topic Lane 0 ff2", "2026-12-15T12:00:00Z"),
+    ];
+    let err = db::upsert_articles_batch(
+        &conn,
+        feed_id,
+        &fail_fast_batch,
+        false,
+        &[],
+        db::BatchErrorMode::FailFast,
+    );
+    assert!(err.is_err(), "FailFast must propagate the first article error");
+    let ff_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM articles WHERE guid LIKE 'ff-%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        ff_count, 0,
+        "FailFast must roll back earlier articles in the failed transaction"
+    );
+
+    // 2. BestEffort isolates the bad article via savepoint, counts it, and commits siblings in 1 tx
+    let best_effort_batch = vec![
+        make_article("ok-1", "Topic Lane 1 ok1", "2026-12-15T12:00:00Z"),
+        make_article("bad-upsert", "Topic Lane 1 bad", "2026-12-15T12:00:00Z"),
+        make_article("ok-2", "Topic Lane 2 ok2", "2026-12-15T12:00:00Z"),
+    ];
+    reset_stats();
+    let summary = db::upsert_articles_batch(
+        &conn,
+        feed_id,
+        &best_effort_batch,
+        false,
+        &[],
+        db::BatchErrorMode::BestEffort,
+    )
+    .unwrap();
+    let stats = read_stats();
+    assert_eq!(summary.inserted, 2);
+    assert_eq!(summary.failed, 1);
+    assert_eq!(stats.outer_commits, 1);
+    assert_eq!(stats.tag_df_queries, 2);
+
+    // 3. refresh_parser_articles_batch isolates a failing update and still commits sibling + touch_feed
+    let mut bad_refresh = make_article("ok-1", "TriggerFail title", "2026-12-15T12:00:00Z");
+    bad_refresh.body_text = "Updated body 1".to_string();
+    let mut good_refresh = make_article("ok-2", "Topic Lane 3 updated ok2", "2026-12-15T12:00:00Z");
+    good_refresh.body_text = "Updated body 2".to_string();
+    reset_stats();
+    let refresh_summary = db::refresh_parser_articles_batch(
+        &conn,
+        feed_id,
+        &[bad_refresh, good_refresh],
+        &[],
+        true,
+    )
+    .unwrap();
+    let refresh_stats = read_stats();
+    assert_eq!(refresh_summary.updated, 1);
+    assert_eq!(refresh_summary.failed, 1);
+    assert_eq!(refresh_stats.outer_commits, 1);
+    assert_eq!(refresh_stats.tag_df_queries, 2);
+    assert!(db::feed_last_fetched(&conn, feed_id).unwrap().is_some());
+
+    // 4. Empty slice with touch_feed_after=true skips TopicBatchMatcher::load and still touches feed
+    reset_stats();
+    let empty_summary = db::refresh_parser_articles_batch(&conn, feed_id, &[], &[], true).unwrap();
+    let empty_stats = read_stats();
+    assert_eq!(empty_summary, db::BatchParserRefreshSummary::default());
+    assert_eq!(empty_stats.outer_commits, 1);
+    assert_eq!(empty_stats.tag_df_queries, 0);
 }

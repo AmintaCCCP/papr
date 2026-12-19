@@ -18,6 +18,7 @@ import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { usePersistedSetting } from "../hooks/usePersistedSetting";
+import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { LANGUAGES, type Language, setLanguage } from "../i18n";
 import { errorText } from "../lib/errors";
 import { feedHost } from "../lib/feedMeta";
@@ -70,6 +71,7 @@ import {
 } from "../lib/settingsNav";
 import { formatShortcutKey, SHORTCUT_GROUPS } from "../lib/shortcuts";
 import { checkForUpdates } from "../lib/updater";
+import { usePlayer } from "../player";
 import { type OpenMode, READER_BOUNDS, useUi } from "../store";
 import { reportError, toast } from "../toast";
 import type {
@@ -969,12 +971,24 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
   const qc = useQueryClient();
   const readerFont = useUi((s) => s.readerFont);
   const setReaderFont = useUi((s) => s.setReaderFont);
+  const readerCustomFont = useUi((s) => s.readerCustomFont);
+  const setReaderCustomFont = useUi((s) => s.setReaderCustomFont);
   const readerSize = useUi((s) => s.readerSize);
   const readerLeading = useUi((s) => s.readerLeading);
   const readerWidth = useUi((s) => s.readerWidth);
+  const readerParagraphGap = useUi((s) => s.readerParagraphGap);
+  const readerLetterSpacing = useUi((s) => s.readerLetterSpacing);
+  const readerAlign = useUi((s) => s.readerAlign);
+  const setReaderAlign = useUi((s) => s.setReaderAlign);
   const setReader = useUi((s) => s.setReader);
+  const resetReaderTypography = useUi((s) => s.resetReaderTypography);
   const prefs = useUi((s) => s.prefs);
   const setPref = useUi((s) => s.setPref);
+  const voiceUri = usePlayer((s) => s.voiceUri);
+  const setVoiceUri = usePlayer((s) => s.setVoiceUri);
+  const autoScroll = usePlayer((s) => s.autoScroll);
+  const setAutoScroll = usePlayer((s) => s.setAutoScroll);
+  const { supported: ttsSupported, voices } = useSpeechVoices();
 
   const [translateEngine, setTranslateEngine] = useState("llm");
   const [translateLang, setTranslateLang] = useState("");
@@ -1015,7 +1029,7 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
           label={t("settings.reading.bodyFont")}
           desc={t("settings.reading.bodyFontDesc")}
         >
-          <Segmented
+          <Select
             value={readerFont}
             options={[
               { value: "serif", label: t("settings.reading.serif") },
@@ -1024,10 +1038,31 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
                 value: "hyperlegible",
                 label: t("settings.reading.hyperlegible"),
               },
+              { value: "mono", label: t("settings.reading.mono") },
+              {
+                value: "system-serif",
+                label: t("settings.reading.systemSerif"),
+              },
+              {
+                value: "system-sans",
+                label: t("settings.reading.systemSans"),
+              },
+              { value: "custom", label: t("settings.reading.customFont") },
             ]}
-            onChange={setReaderFont}
+            onChange={(v) => setReaderFont(v as typeof readerFont)}
           />
         </Row>
+        {readerFont === "custom" && (
+          <Row label={t("settings.reading.customFontLabel")}>
+            <input
+              type="text"
+              className="s-input"
+              placeholder={t("settings.reading.customFontPlaceholder")}
+              value={readerCustomFont}
+              onChange={(e) => setReaderCustomFont(e.target.value)}
+            />
+          </Row>
+        )}
         <Row label={t("settings.reading.fontSize")}>
           <Slider
             value={readerSize}
@@ -1046,6 +1081,45 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
             unit="%"
             onChange={(v) => setReader({ readerLeading: v })}
           />
+        </Row>
+        <Row label={t("settings.reading.paragraphGap")}>
+          <Slider
+            value={readerParagraphGap}
+            min={READER_BOUNDS.paragraphGap.min}
+            max={READER_BOUNDS.paragraphGap.max}
+            step={5}
+            unit="%"
+            onChange={(v) => setReader({ readerParagraphGap: v })}
+          />
+        </Row>
+        <Row label={t("settings.reading.letterSpacing")}>
+          <Slider
+            value={readerLetterSpacing}
+            min={READER_BOUNDS.letterSpacing.min}
+            max={READER_BOUNDS.letterSpacing.max}
+            step={1}
+            unit="‰"
+            onChange={(v) => setReader({ readerLetterSpacing: v })}
+          />
+        </Row>
+        <Row label={t("settings.reading.alignment")}>
+          <Segmented
+            value={readerAlign}
+            options={[
+              { value: "left", label: t("settings.reading.alignLeft") },
+              { value: "justify", label: t("settings.reading.alignJustify") },
+            ]}
+            onChange={setReaderAlign}
+          />
+        </Row>
+        <Row label={t("settings.reading.resetTypography")}>
+          <button
+            type="button"
+            className="s-btn"
+            onClick={resetReaderTypography}
+          >
+            {t("settings.reading.resetTypography")}
+          </button>
         </Row>
       </div>
       <div className="settings-group">
@@ -1140,6 +1214,39 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
               );
             }}
           />
+        </Row>
+      </div>
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.reading.readAloud")}
+        </h3>
+        <Row
+          label={t("settings.reading.ttsVoice")}
+          desc={
+            !ttsSupported
+              ? t("player.ttsUnsupported")
+              : voices.length === 0
+                ? t("player.ttsNoVoices")
+                : t("settings.reading.ttsVoiceDesc")
+          }
+        >
+          <Select
+            value={voiceUri}
+            options={[
+              { value: "", label: t("player.voiceDefault") },
+              ...voices.map((v) => ({
+                value: v.voiceURI,
+                label: `${v.name} (${v.lang})`,
+              })),
+            ]}
+            onChange={setVoiceUri}
+          />
+        </Row>
+        <Row
+          label={t("settings.reading.ttsAutoScroll")}
+          desc={t("settings.reading.ttsAutoScrollDesc")}
+        >
+          <Toggle checked={autoScroll} onChange={setAutoScroll} />
         </Row>
       </div>
     </>
@@ -3926,10 +4033,14 @@ function DangerZone({ onToast }: { onToast: (m: string) => void }) {
             "density",
             "viewMode",
             "readerFont",
+            "readerCustomFont",
             "useSerif",
             "readerSize",
             "readerLeading",
             "readerWidth",
+            "readerParagraphGap",
+            "readerLetterSpacing",
+            "readerAlign",
             "collapsedFolders",
           ].includes(k)
         ) {

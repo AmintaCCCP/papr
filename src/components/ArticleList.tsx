@@ -1195,8 +1195,7 @@ function ArticleList({ onToast }: Props) {
     query.kind !== "aiDedup";
 
   return (
-    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-    <div className="list" role="region" aria-labelledby="article-list-title">
+    <section className="list" aria-labelledby="article-list-title">
       <div
         className="list-header"
         {...(isMac && { "data-tauri-drag-region": true })}
@@ -1204,7 +1203,7 @@ function ArticleList({ onToast }: Props) {
         {/* Row 1: what the list is, how many, and the one-off actions. Title and
             count never compete with filters for horizontal room. */}
         <div className="list-head-row">
-          <h1 className="list-title" id="article-list-title">
+          <h2 className="list-title" id="article-list-title">
             {/* Smart views re-translate live; feed/folder/tag keep their own title. */}
             <span className="list-title-text">
               {query.kind === "feed" ||
@@ -1221,7 +1220,7 @@ function ArticleList({ onToast }: Props) {
                   ? t("common.loading")
                   : showCount}
             </span>
-          </h1>
+          </h2>
           <div className="list-head-actions">
             {topicId != null && (
               <span className="topic-list-actions">
@@ -1787,7 +1786,7 @@ function ArticleList({ onToast }: Props) {
           />
         )}
       </Suspense>
-    </div>
+    </section>
   );
 }
 

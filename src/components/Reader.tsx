@@ -32,7 +32,20 @@ import {
   type ParserKey,
 } from "../lib/parsers";
 import { isMac } from "../lib/platform";
+import {
+  enhanceArticleHtml,
+  hasCodeBlocks,
+  hasMathDelimiters,
+} from "../lib/richRender";
 import { tagColor } from "../lib/tagColors";
+import {
+  applyTtsHighlight,
+  clearTtsHighlight,
+  type DomSentence,
+  extractSentencesFromElement,
+  extractSentencesFromHtml,
+  findSentenceAtPoint,
+} from "../lib/tts";
 import { usePlayer } from "../player";
 import { useUi } from "../store";
 import { reportError, toast } from "../toast";
@@ -44,6 +57,7 @@ import Icon from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import Lightbox from "./Lightbox";
 import MutePhrasePopover from "./MutePhrasePopover";
+import ReaderTypographyPopover from "./ReaderTypographyPopover";
 import RelatedArticles from "./RelatedArticles";
 import TagPicker from "./TagPicker";
 import TriageBadge from "./TriageBadge";
@@ -65,6 +79,8 @@ function youtubeId(url: string | null): string | null {
   return m ? m[1] : null;
 }
 
+const IMAGE_PROXY_HOST_RE = /(?:cdnfile|rssfile)\.sspai\.com/i;
+
 function needsImageProxy(src: string): boolean {
   try {
     const host = new URL(src).hostname.toLowerCase();
@@ -74,18 +90,45 @@ function needsImageProxy(src: string): boolean {
   }
 }
 
-/** Plain, entity-decoded text of an HTML body — for the reading-time estimate.
- *  A bare `replace(/<[^>]+>/g, " ")` tag-strip leaves HTML entities intact, so
- *  `Tom &amp; Jerry &mdash; done` would be counted as 5 words / 28 chars when
- *  the real text ("Tom & Jerry — done") is 4 words / 18 chars — inflating the
- *  estimate on entity-heavy articles. Parsing into an inert document decodes
- *  every entity (`&amp;` → `&`, `&mdash;` → `—`) and drops markup cleanly. */
-function bodyPlainText(html: string): string {
-  if (!html) return "";
+interface ParsedBodyMeta {
+  plainText: string;
+  leadsWithMedia: boolean;
+}
+
+const EMPTY_BODY_META: ParsedBodyMeta = {
+  plainText: "",
+  leadsWithMedia: false,
+};
+
+/** Parse an HTML body once into an inert document to extract both:
+ *  - Plain, entity-decoded text (`plainText`) for reading-time estimates and
+ *    the auto-extraction stub threshold. A bare `replace(/<[^>]+>/g, " ")`
+ *    tag-strip leaves HTML entities intact, inflating estimates on entity-heavy
+ *    articles.
+ *  - Whether the body opens with visual media (`leadsWithMedia`: image / video
+ *    / iframe / picture before any non-whitespace text node) so the redundant
+ *    list-thumbnail hero can be suppressed (issue #97). */
+function parseBodyMeta(html: string): ParsedBodyMeta {
+  if (!html) return EMPTY_BODY_META;
   // DOMParser documents are inert — nothing here executes or loads.
-  return (
-    new DOMParser().parseFromString(html, "text/html").body.textContent ?? ""
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const plainText = doc.body.textContent ?? "";
+  let leadsWithMedia = false;
+  const walker = doc.createTreeWalker(
+    doc.body,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
   );
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if ((node.textContent ?? "").trim().length > 0) break;
+    } else if (node instanceof Element) {
+      if (["IMG", "VIDEO", "IFRAME", "PICTURE"].includes(node.tagName)) {
+        leadsWithMedia = true;
+        break;
+      }
+    }
+  }
+  return { plainText, leadsWithMedia };
 }
 
 /** Safeguard for already-stored X/Twitter posts: if an `<a href="https://...">`
@@ -132,32 +175,6 @@ export function urlsMatchIgnoringTrailingSlash(
   const na = norm(a);
   const nb = norm(b);
   return Boolean(na) && na === nb;
-}
-
-/** True when the body opens with its own visual media (image / video / iframe)
- *  before any real text. Such an article already leads with a strong visual, so
- *  prepending the list-thumbnail hero on top of it just shows a second, often
- *  unrelated image — the exact complaint in issue #97, where the body starts
- *  with a `<video>` cover while the feed's `media:thumbnail` is a different png.
- *  Walking in document order (media element before the first non-whitespace text
- *  node) is what the plain `body.includes(imageUrl)` guard can't catch, since
- *  the hero image and the body's lead media are distinct URLs here. */
-function bodyLeadsWithMedia(html: string): boolean {
-  if (!html) return false;
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  const walker = doc.createTreeWalker(
-    doc.body,
-    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
-  );
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (node.nodeType === Node.TEXT_NODE) {
-      if ((node.textContent ?? "").trim().length > 0) return false;
-    } else if (node instanceof Element) {
-      if (["IMG", "VIDEO", "IFRAME", "PICTURE"].includes(node.tagName))
-        return true;
-    }
-  }
-  return false;
 }
 
 /** CJK ideographs + Japanese kana + Korean Hangul — scripts read by the
@@ -410,6 +427,13 @@ function Reader({ onToast }: Props) {
     source: string;
     html: string;
   } | null>(null);
+  const proxiedImageCacheRef = useRef<Map<string, string>>(new Map());
+  const [enhancedBody, setEnhancedBody] = useState<{
+    source: string;
+    html: string;
+  } | null>(null);
+  const [typoOpen, setTypoOpen] = useState(false);
+  const typoBtnRef = useRef<HTMLButtonElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const ytIframeRef = useRef<HTMLIFrameElement>(null);
@@ -652,7 +676,18 @@ function Reader({ onToast }: Props) {
   // effect), so dismissing the card keeps it closed for this article.
   const autoSummarizedRef = useRef<number | null>(null);
   const playTrack = usePlayer((s) => s.play);
-  const playingSrc = usePlayer((s) => (s.playing ? s.track?.src : null));
+  const playerTrack = usePlayer((s) => s.track);
+  const playerPlaying = usePlayer((s) => s.playing);
+  const ttsSentenceIndex = usePlayer((s) => s.sentenceIndex);
+  const ttsAutoScroll = usePlayer((s) => s.autoScroll);
+  const jumpToSentence = usePlayer((s) => s.jumpToSentence);
+  const playingSrc =
+    playerPlaying && playerTrack?.kind === "audio" ? playerTrack.src : null;
+  const ttsSentencesRef = useRef<DomSentence[]>([]);
+  const [ttsDomVersion, setTtsDomVersion] = useState(0);
+  const [ttsOverlayRects, setTtsOverlayRects] = useState<
+    Array<{ top: number; left: number; width: number; height: number }>
+  >([]);
 
   const article = useQuery({
     queryKey: ["article", id],
@@ -859,13 +894,25 @@ function Reader({ onToast }: Props) {
       ? undefined
       : (ruleOpenMode ?? feedOpenMode ?? defaultOpenMode);
 
+  const contentMeta = useMemo(
+    () => parseBodyMeta(a?.contentHtml || ""),
+    [a?.contentHtml],
+  );
+  const extractedMeta = useMemo(
+    () =>
+      a?.extractedHtml && a.extractedHtml === a?.contentHtml
+        ? contentMeta
+        : parseBodyMeta(a?.extractedHtml || ""),
+    [a?.extractedHtml, a?.contentHtml, contentMeta],
+  );
+
   const readMinutes = useMemo(() => {
     return estimateReadMinutes(
-      bodyPlainText(a?.extractedHtml || a?.contentHtml || ""),
+      a?.extractedHtml ? extractedMeta.plainText : contentMeta.plainText,
     );
     // Recompute when the body changes — including after full-text extraction
     // replaces the short feed snippet, which keeps the same article id.
-  }, [a?.extractedHtml, a?.contentHtml]);
+  }, [a?.extractedHtml, extractedMeta.plainText, contentMeta.plainText]);
 
   // Reset scroll + extraction view on article change.
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
@@ -1249,7 +1296,7 @@ function Reader({ onToast }: Props) {
     !isXPost &&
     (feedOpenMode === "extracted" ||
       ruleOpenMode === "extracted" ||
-      bodyPlainText(a.contentHtml || "").trim().length < 800);
+      contentMeta.plainText.trim().length < 800);
   const extractionBlocking =
     extract.isPending ||
     (extractionPlanned && !(extract.isError && extract.variables === a?.id));
@@ -1330,20 +1377,229 @@ function Reader({ onToast }: Props) {
       (translating ? `<p><em>${t("reader.translating")}</em></p>` : baseBody)
     : baseBody;
   const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
-  const displayBody =
+  const rawDisplayBody =
     proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
+  const displayBody =
+    enhancedBody?.source === rawDisplayBody
+      ? enhancedBody.html
+      : rawDisplayBody;
+  const noContentHtml = `<p><em>${t("reader.noContent")}</em></p>`;
+
+  useEffect(() => {
+    if (
+      !rawDisplayBody ||
+      (!hasCodeBlocks(rawDisplayBody) && !hasMathDelimiters(rawDisplayBody))
+    ) {
+      setEnhancedBody(null);
+      return;
+    }
+    let alive = true;
+    enhanceArticleHtml(rawDisplayBody)
+      .then((html) => {
+        if (!alive) return;
+        setEnhancedBody(
+          html === rawDisplayBody ? null : { source: rawDisplayBody, html },
+        );
+      })
+      .catch(() => {
+        if (alive) setEnhancedBody(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [rawDisplayBody]);
+
+  useEffect(() => {
+    if (readerView === "web") setTypoOpen(false);
+  }, [readerView]);
   const bodyHtml = useMemo(
-    () => ({
-      __html: displayBody || `<p><em>${t("reader.noContent")}</em></p>`,
-    }),
-    [displayBody, t],
+    () => ({ __html: displayBody || noContentHtml }),
+    [displayBody, noContentHtml],
   );
+  const ttsLangHint = showTranslation ? targetLang : undefined;
+  const ttsBodyKey = preparedBody;
+  const hasReadableText = useMemo(
+    () => extractSentencesFromHtml(preparedBody, ttsLangHint).length > 0,
+    [preparedBody, ttsLangHint],
+  );
+  const isTtsForArticle =
+    playerTrack?.kind === "tts" &&
+    a != null &&
+    playerTrack.articleId === a.id &&
+    playerTrack.bodyVersion === ttsBodyKey;
+
+  const startOrToggleReadAloud = () => {
+    if (!a || !hasReadableText) return;
+    if (readerView === "web") {
+      setReaderView("reader");
+    }
+    const sentences =
+      readerView === "reader" && bodyRef.current
+        ? extractSentencesFromElement(bodyRef.current, ttsLangHint).map(
+            (s) => s.text,
+          )
+        : extractSentencesFromHtml(preparedBody, ttsLangHint);
+    if (sentences.length === 0) return;
+    playTrack({
+      kind: "tts",
+      articleId: a.id,
+      title: a.title,
+      feedTitle: a.feedTitle,
+      sentences,
+      lang: ttsLangHint,
+      bodyVersion: ttsBodyKey,
+    });
+  };
+
+  const clearTtsOverlay = useCallback(() => {
+    setTtsOverlayRects((prev) => (prev.length === 0 ? prev : []));
+  }, []);
+
+  // Re-index live DOM sentence ranges whenever TTS is active for the open
+  // article and the body DOM updates (e.g. HighlightLayer wrapping or unwrapping
+  // `mark[data-hl]` elements, or image proxying).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: displayBody intentionally triggers re-indexing when body HTML swaps
+  useEffect(() => {
+    if (!isTtsForArticle || readerView !== "reader") {
+      ttsSentencesRef.current = [];
+      clearTtsHighlight();
+      clearTtsOverlay();
+      return;
+    }
+    const el = bodyRef.current;
+    if (!el) return;
+
+    const rebuild = () => {
+      ttsSentencesRef.current = extractSentencesFromElement(el, ttsLangHint);
+      setTtsDomVersion((v) => v + 1);
+    };
+    rebuild();
+
+    let queued = false;
+    const observer = new MutationObserver(() => {
+      if (queued) return;
+      queued = true;
+      queueMicrotask(() => {
+        queued = false;
+        if (bodyRef.current === el) rebuild();
+      });
+    });
+    observer.observe(el, { childList: true, subtree: true });
+
+    return () => {
+      observer.disconnect();
+      clearTtsHighlight();
+      clearTtsOverlay();
+    };
+  }, [isTtsForArticle, readerView, displayBody, ttsLangHint, clearTtsOverlay]);
+
+  // Highlight the active sentence non-destructively (CSS Custom Highlight API
+  // with coordinate-overlay fallback) and smoothly auto-scroll it into view.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: ttsDomVersion re-syncs ranges after HighlightLayer DOM mutations
+  useEffect(() => {
+    if (!isTtsForArticle || readerView !== "reader") {
+      clearTtsHighlight();
+      clearTtsOverlay();
+      return;
+    }
+    const el = bodyRef.current;
+    if (!el) return;
+
+    let sentences = ttsSentencesRef.current;
+    const candidate = sentences[ttsSentenceIndex];
+    if (
+      !candidate ||
+      !candidate.startNode.isConnected ||
+      !candidate.endNode.isConnected
+    ) {
+      sentences = extractSentencesFromElement(el, ttsLangHint);
+      ttsSentencesRef.current = sentences;
+    }
+    const active = sentences[ttsSentenceIndex];
+    if (!active) {
+      clearTtsHighlight();
+      clearTtsOverlay();
+      return;
+    }
+
+    let range: Range;
+    try {
+      range = active.toRange();
+    } catch {
+      clearTtsHighlight();
+      clearTtsOverlay();
+      return;
+    }
+
+    const usedNative = applyTtsHighlight(range);
+    if (usedNative) {
+      clearTtsOverlay();
+    } else if (
+      scrollRef.current &&
+      typeof range.getClientRects === "function"
+    ) {
+      const scroller = scrollRef.current;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const rects = Array.from(range.getClientRects())
+        .filter((r) => r.width > 0 && r.height > 0)
+        .map((r) => ({
+          top: r.top - scrollerRect.top + scroller.scrollTop,
+          left: r.left - scrollerRect.left + scroller.scrollLeft,
+          width: r.width,
+          height: r.height,
+        }));
+      setTtsOverlayRects(rects);
+    }
+
+    if (
+      ttsAutoScroll &&
+      playerPlaying &&
+      scrollRef.current &&
+      typeof range.getBoundingClientRect === "function"
+    ) {
+      const scroller = scrollRef.current;
+      const rect = range.getBoundingClientRect();
+      const sRect = scroller.getBoundingClientRect();
+      if (rect.height > 0 || rect.width > 0) {
+        const margin = 56;
+        if (
+          rect.top < sRect.top + margin ||
+          rect.bottom > sRect.bottom - margin
+        ) {
+          const targetTop =
+            scroller.scrollTop +
+            (rect.top - sRect.top) -
+            Math.max(48, sRect.height * 0.3);
+          scroller.scrollTo({
+            top: Math.max(0, targetTop),
+            behavior: "smooth",
+          });
+        }
+      }
+    }
+  }, [
+    isTtsForArticle,
+    readerView,
+    ttsSentenceIndex,
+    ttsAutoScroll,
+    playerPlaying,
+    ttsDomVersion,
+    ttsLangHint,
+    clearTtsOverlay,
+  ]);
   // Whether the body already opens with its own image/video — if so, the hero
   // thumbnail is suppressed to avoid a redundant top image (issue #97).
-  const leadsWithMedia = useMemo(
-    () => bodyLeadsWithMedia(baseBody),
-    [baseBody],
-  );
+  const leadsWithMedia =
+    !isXPost && showExtracted && a?.extractedHtml
+      ? extractedMeta.leadsWithMedia
+      : contentMeta.leadsWithMedia;
+
+  // Clear cached proxied image data URLs when switching articles so inlined
+  // image strings do not accumulate in memory across articles.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: clear cache strictly when article id changes
+  useEffect(() => {
+    proxiedImageCacheRef.current.clear();
+  }, [a?.id]);
 
   // For hosts that require a Referer (notably 少数派's image CDN), proxy image
   // URLs before injecting the HTML. This avoids relying on WKWebView's image
@@ -1351,7 +1607,7 @@ function Reader({ onToast }: Props) {
   // builds. The fetched bytes are inlined as data: URLs (not blob:) so they
   // survive the webview dropping blob backing data while scrolling.
   useEffect(() => {
-    if (!preparedBody) {
+    if (!preparedBody || !IMAGE_PROXY_HOST_RE.test(preparedBody)) {
       setProxiedBody(null);
       return;
     }
@@ -1365,20 +1621,61 @@ function Reader({ onToast }: Props) {
       return;
     }
 
+    const applyProxiedDataUrl = (
+      img: HTMLImageElement,
+      src: string,
+      dataUrl: string,
+    ) => {
+      img.dataset.paprSrc = src;
+      img.setAttribute("src", dataUrl);
+      img.removeAttribute("srcset");
+      img.removeAttribute("referrerpolicy");
+    };
+
+    const cache = proxiedImageCacheRef.current;
+    const uncached: Array<{
+      img: HTMLImageElement;
+      src: string;
+      referer: string | undefined;
+      cacheKey: string;
+    }> = [];
+
+    for (const img of imgs) {
+      const src = img.getAttribute("src") || "";
+      // Same data-source-url Referer preference as the retry path above —
+      // merged-digest figures need the source article's page as Referer.
+      const referer =
+        img.getAttribute("data-source-url") || a?.url || undefined;
+      const cacheKey = `${referer ?? ""}\0${src}`;
+      const cached = cache.get(cacheKey);
+      if (cached) {
+        applyProxiedDataUrl(img, src, cached);
+      } else {
+        uncached.push({ img, src, referer, cacheKey });
+      }
+    }
+
+    if (uncached.length === 0) {
+      setProxiedBody({ source: preparedBody, html: doc.body.innerHTML });
+      return;
+    }
+
     let alive = true;
+    const inFlight = new Map<string, Promise<string>>();
     Promise.all(
-      imgs.map(async (img) => {
-        const src = img.getAttribute("src") || "";
+      uncached.map(async ({ img, src, referer, cacheKey }) => {
         try {
-          // Same data-source-url Referer preference as the retry path below —
-          // merged-digest figures need the source article's page as Referer.
-          const referer = img.getAttribute("data-source-url") || a?.url;
-          const buf = await api.fetchImage(src, referer);
+          let req = inFlight.get(cacheKey);
+          if (!req) {
+            req = api
+              .fetchImage(src, referer)
+              .then((buf) => imageDataUrl(src, buf));
+            inFlight.set(cacheKey, req);
+          }
+          const dataUrl = await req;
           if (!alive) return;
-          img.dataset.paprSrc = src;
-          img.setAttribute("src", imageDataUrl(src, buf));
-          img.removeAttribute("srcset");
-          img.removeAttribute("referrerpolicy");
+          cache.set(cacheKey, dataUrl);
+          applyProxiedDataUrl(img, src, dataUrl);
         } catch {
           if (!alive) return;
           img.style.display = "none";
@@ -1817,8 +2114,9 @@ function Reader({ onToast }: Props) {
 
   const linkClick = makeLinkClickHandler(a?.url ?? null, handleInternalJump);
   const handleBodyClick = (e: React.MouseEvent) => {
+    const target = e.target as HTMLElement;
     const root = bodyRef.current;
-    const tsBtn = (e.target as HTMLElement).closest(
+    const tsBtn = target.closest(
       "button[data-yt-start]",
     ) as HTMLButtonElement | null;
     if (tsBtn && root?.contains(tsBtn)) {
@@ -1833,9 +2131,7 @@ function Reader({ onToast }: Props) {
         }
       }
     }
-    const img = (e.target as HTMLElement).closest(
-      "img",
-    ) as HTMLImageElement | null;
+    const img = target.closest("img") as HTMLImageElement | null;
     if (img && root?.contains(img)) {
       // Use the src the DOM actually renders — a proxied data: URL when the
       // original hotlink-protected host needed a Referer — and skip hidden /
@@ -1855,6 +2151,37 @@ function Reader({ onToast }: Props) {
         return;
       }
     }
+
+    // Click-to-jump while read-aloud is active for this article: ignore text
+    // selections, links, buttons, media, and user highlight marks so normal
+    // reading interactions stay intact.
+    if (
+      isTtsForArticle &&
+      root &&
+      !target.closest(
+        "a[href], button, input, select, textarea, video, audio, summary, mark[data-hl]",
+      )
+    ) {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) {
+        let sentences = ttsSentencesRef.current;
+        if (sentences.length === 0 || !sentences[0].startNode.isConnected) {
+          sentences = extractSentencesFromElement(root, ttsLangHint);
+          ttsSentencesRef.current = sentences;
+        }
+        const hit = findSentenceAtPoint(
+          sentences,
+          e.clientX,
+          e.clientY,
+          e.target as Node,
+        );
+        if (hit) {
+          jumpToSentence(hit.index);
+          return;
+        }
+      }
+    }
+
     linkClick(e);
   };
 
@@ -1973,14 +2300,13 @@ function Reader({ onToast }: Props) {
       borderRadius: 3,
     };
     return (
-      // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-      <div className="reader" role="main">
+      <main className="reader" id="main-content" tabIndex={-1}>
         {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
         <div className="empty" style={{ flex: 1 }}>
           <div className="glyph">
             <Icon name="rss" size={22} />
           </div>
-          <div className="empty-title">{t("reader.emptyStartTitle")}</div>
+          <h1 className="empty-title">{t("reader.emptyStartTitle")}</h1>
           {hasTimelineArticles && (
             // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
             <div
@@ -2030,7 +2356,7 @@ function Reader({ onToast }: Props) {
             <kbd style={kbd}>K</kbd> {t("reader.emptyHintSuffix")}
           </div>
         </div>
-      </div>
+      </main>
     );
   }
 
@@ -2039,8 +2365,7 @@ function Reader({ onToast }: Props) {
   // to the "select an article" empty state, which would be misleading.
   if (!a) {
     return (
-      // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-      <div className="reader" role="main">
+      <main className="reader" id="main-content" tabIndex={-1}>
         {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
         {backBar}
         {article.isError ? (
@@ -2048,11 +2373,11 @@ function Reader({ onToast }: Props) {
             <div className="glyph">
               <Icon name="alert" size={22} />
             </div>
-            <div>
+            <h1 className="empty-message">
               {readerBackStack.length > 0
                 ? t("dedup.sourceUnavailable")
                 : t("reader.loadError")}
-            </div>
+            </h1>
             <button
               type="button"
               className="empty-retry"
@@ -2065,6 +2390,7 @@ function Reader({ onToast }: Props) {
           </div>
         ) : (
           <div className="reader-scroll">
+            <h1 className="sr-only">{t("common.loading")}</h1>
             <div className="article reader-content" aria-hidden="true">
               <div className="sk-line" style={{ width: "28%" }} />
               <div
@@ -2086,7 +2412,7 @@ function Reader({ onToast }: Props) {
             </div>
           </div>
         )}
-      </div>
+      </main>
     );
   }
 
@@ -2137,8 +2463,7 @@ function Reader({ onToast }: Props) {
   // which would only repeat the handle — is dropped below as well.)
 
   return (
-    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-    <div className="reader" role="main">
+    <main className="reader" id="main-content" tabIndex={-1}>
       <div
         className={`reader-toolbar ${scrolled ? "scrolled" : ""}`}
         {...(isMac && { "data-tauri-drag-region": true })}
@@ -2290,6 +2615,25 @@ function Reader({ onToast }: Props) {
         })}
         <button
           type="button"
+          className={`tb-btn ${isTtsForArticle && playerPlaying ? "on" : ""}`}
+          title={
+            isTtsForArticle && playerPlaying
+              ? t("reader.tbReadAloudPause")
+              : t("reader.tbReadAloud")
+          }
+          aria-label={
+            isTtsForArticle && playerPlaying
+              ? t("reader.tbReadAloudPause")
+              : t("reader.tbReadAloud")
+          }
+          aria-pressed={isTtsForArticle && playerPlaying}
+          disabled={!hasReadableText}
+          onClick={startOrToggleReadAloud}
+        >
+          <Icon name="volume" size={16} />
+        </button>
+        <button
+          type="button"
           className={`tb-btn ${showTranslation ? "on" : ""}`}
           title={t("reader.tbTranslate")}
           aria-label={t("reader.tbTranslate")}
@@ -2336,6 +2680,24 @@ function Reader({ onToast }: Props) {
           </button>
         )}
         <div className="tb-btn spacer" />
+        <button
+          ref={typoBtnRef}
+          type="button"
+          className={`tb-btn tb-aa ${typoOpen ? "on" : ""}`}
+          title={t("reader.tbTypography")}
+          aria-label={t("reader.tbTypography")}
+          aria-haspopup="dialog"
+          aria-expanded={typoOpen}
+          onClick={() => setTypoOpen((v) => !v)}
+        >
+          Aa
+        </button>
+        {typoOpen && (
+          <ReaderTypographyPopover
+            anchorRef={typoBtnRef}
+            onClose={() => setTypoOpen(false)}
+          />
+        )}
         {a.url && (
           <button
             type="button"
@@ -2689,7 +3051,9 @@ function Reader({ onToast }: Props) {
                 {a.feedTitle}
               </button>
             )}
-            {!isXPost && (
+            {isXPost ? (
+              <h1 className="sr-only">{translatedTitle || a.title}</h1>
+            ) : (
               <h1 className="article-title">{translatedTitle || a.title}</h1>
             )}
             {/* An X post's date lives in the card head, so the generic meta line
@@ -2957,6 +3321,7 @@ function Reader({ onToast }: Props) {
                     key={`a${i}`}
                     onClick={() =>
                       playTrack({
+                        kind: "audio",
                         articleId: a.id,
                         title: a.title,
                         feedTitle: a.feedTitle,
@@ -3061,6 +3426,23 @@ function Reader({ onToast }: Props) {
               dangerouslySetInnerHTML={bodyHtml}
             />
           </article>
+          {ttsOverlayRects.length > 0 && (
+            <div className="tts-hl-overlay" aria-hidden="true">
+              {ttsOverlayRects.map((rect, i) => (
+                <div
+                  // biome-ignore lint/suspicious/noArrayIndexKey: transient line-box geometry for active sentence
+                  key={i}
+                  className="tts-hl-rect"
+                  style={{
+                    top: rect.top,
+                    left: rect.left,
+                    width: rect.width,
+                    height: rect.height,
+                  }}
+                />
+              ))}
+            </div>
+          )}
           {a && (
             <RelatedArticles
               articleId={a.id}
@@ -3276,7 +3658,7 @@ function Reader({ onToast }: Props) {
           }
         />
       )}
-    </div>
+    </main>
   );
 }
 

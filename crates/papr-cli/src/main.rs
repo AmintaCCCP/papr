@@ -1718,8 +1718,11 @@ async fn cmd_subscribe(path: &Path, url: &str, folder: Option<i64>) -> Result<St
     let source_type =
         parse::refine_source_type(papr_core::models::SourceType::Rss, &parsed, &feed_url);
     let title = parsed.title.clone().unwrap_or_else(|| feed_url.clone());
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| db_err(e.into()))?;
     let feed_id = db::insert_feed(
-        &conn,
+        &tx,
         &feed_url,
         parsed.site_url.as_deref(),
         &title,
@@ -1729,23 +1732,26 @@ async fn cmd_subscribe(path: &Path, url: &str, folder: Option<i64>) -> Result<St
     )
     .map_err(db_err)?;
 
-    // Initial population: ingest the articles we already parsed.
-    // A failure to load rules is a real DB error — surface it rather than
-    // silently ingesting with no rules applied.
-    let rules = db::active_rules(&conn).map_err(db_err)?;
-    let dedup = db::setting_flag(&conn, "dedup_enabled", false);
-    let mut new_count = 0usize;
-    let mut failed = 0usize;
-    for article in &parsed.articles {
-        // A single malformed item shouldn't abort the whole subscription, but
-        // its failure is counted and reported, not hidden behind a clean total.
-        match db::upsert_article(&conn, feed_id, article, dedup, &rules) {
-            Ok(true) => new_count += 1,
-            Ok(false) => {}
-            Err(_) => failed += 1,
-        }
-    }
-    let _ = db::touch_feed(&conn, feed_id);
+    // Initial population: ingest the articles we already parsed in one batched
+    // transaction with a preloaded TopicBatchMatcher. A failure to load rules
+    // is a real DB error — surface it rather than silently ingesting with no
+    // rules applied. A single malformed item shouldn't abort the whole
+    // subscription, so BestEffort mode isolates and counts per-article errors.
+    let rules = db::active_rules(&tx).map_err(db_err)?;
+    let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+    let summary = db::upsert_articles_in_tx(
+        &tx,
+        feed_id,
+        &parsed.articles,
+        dedup,
+        &rules,
+        db::BatchErrorMode::BestEffort,
+    )
+    .map_err(db_err)?;
+    let new_count = summary.inserted;
+    let failed = summary.failed;
+    let _ = db::touch_feed(&tx, feed_id);
+    tx.commit().map_err(|e| db_err(e.into()))?;
 
     let mut d = Doc::new();
     let mut feed = serde_json::Map::new();
