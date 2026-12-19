@@ -326,6 +326,25 @@ describe("ArticleList (upward pagination scroll compensation)", () => {
     expect(staleAdded).not.toBe(added);
     expect(viewportRow * ROW + staleAdded * ROW).not.toBe(expected);
   });
+
+  it("preserves sub-row offsetInViewport when the user is scrolled partway into the anchor row", async () => {
+    const { el } = await mountAndAwaitTrigger();
+
+    // Scroll partway into row 2 (start = 2 * ROW, offsetInViewport = -37px).
+    const partialOffset = 37;
+    scrollEl(el, 2 * ROW + partialOffset);
+
+    await act(async () => {
+      resolvePrevPage!(pageFor(0));
+    });
+
+    // Anchor row was index 2 (id 63), which moves to index 62 after prepending 60 rows.
+    // Its top edge must remain 37px above the viewport top edge.
+    const expectedScrollTop = (PAGE + 2) * ROW + partialOffset;
+    await waitFor(() => {
+      expect(Math.abs(el.scrollTop - expectedScrollTop)).toBeLessThanOrEqual(2);
+    });
+  });
 });
 
 describe("ArticleList (live-filtered unread pagination and pending refresh)", () => {

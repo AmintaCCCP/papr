@@ -169,7 +169,7 @@ describe("ResizeHandle direct CSS variable drag", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
-    useToasts.setState({ current: null });
+    useToasts.getState().clear();
   });
 
   it("updates CSS var via rAF during pointermove and commits once on pointerup", () => {
@@ -383,15 +383,19 @@ describe("ResizeHandle direct CSS variable drag", () => {
 
     act(() => {
       toastApi.show("Saved!");
+      toastApi.error("Sync failed");
     });
     expect(await findByText("Saved!")).toBeTruthy();
+    expect(await findByText("Sync failed")).toBeTruthy();
     expect(virtualizerSpy.mock.calls.length).toBe(listRendersBefore);
 
     act(() => {
-      const cur = useToasts.getState().current;
-      if (cur) useToasts.getState().dismiss(cur.id);
+      for (const item of useToasts.getState().toasts) {
+        useToasts.getState().dismiss(item.id);
+      }
     });
     expect(queryByText("Saved!")).toBeNull();
+    expect(queryByText("Sync failed")).toBeNull();
     expect(virtualizerSpy.mock.calls.length).toBe(listRendersBefore);
     expect(container.querySelector(".sidebar")).toBe(sidebarEl);
     expect(container.querySelector(".list")).toBe(listEl);

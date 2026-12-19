@@ -54,7 +54,7 @@ vi.mock("../api", async (importOriginal) => {
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
-  useToasts.setState({ current: null });
+  useToasts.getState().clear();
   useUi.setState({
     query: { kind: "all" },
     queryLabel: "All",
@@ -68,7 +68,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
-  useToasts.setState({ current: null });
+  useToasts.getState().clear();
 });
 
 function renderList() {

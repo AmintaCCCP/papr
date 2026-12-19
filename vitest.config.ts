@@ -10,6 +10,7 @@ export default defineConfig({
   test: {
     include: [
       "extension/test/**/*.test.{js,ts}",
+      "src/*.test.{ts,tsx}",
       "src/lib/**/*.test.ts",
       "src/hooks/**/*.test.ts",
       "src/components/**/*.test.tsx",
