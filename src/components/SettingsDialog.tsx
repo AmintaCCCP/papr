@@ -2,8 +2,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getVersion } from "@tauri-apps/api/app";
 import { disable, enable, isEnabled } from "@tauri-apps/plugin-autostart";
 import {
-  cloneElement,
-  isValidElement,
   lazy,
   Suspense,
   useEffect,
@@ -98,6 +96,7 @@ import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import SemanticSettingsSection from "./SemanticSettingsSection";
+import { Row, Segmented, Select, Slider, Toggle } from "./SettingsControls";
 import TriageDedupSettingsSection from "./TriageDedupSettingsSection";
 
 const AiSettingsSection = lazy(() => import("./AiSettingsSection"));
@@ -433,192 +432,6 @@ export default function SettingsDialog({
         </div>
       </div>
     </div>
-  );
-}
-
-/* ── row helpers ─────────────────────────────────────────── */
-function Row({
-  label,
-  desc,
-  children,
-}: {
-  label: string;
-  desc?: string;
-  children: React.ReactNode;
-}) {
-  // Name the row's control with the row label so screen readers don't just
-  // announce a bare "checkbox" / "slider" / "combobox". The control
-  // components forward the injected aria-label to their element.
-  const control = isValidElement(children)
-    ? cloneElement(children as React.ReactElement<{ "aria-label"?: string }>, {
-        "aria-label": label,
-      })
-    : children;
-  return (
-    <div className="settings-row">
-      <div className="settings-row-text">
-        <div className="settings-row-label">{label}</div>
-        {desc && <div className="settings-row-desc">{desc}</div>}
-      </div>
-      <div className="settings-row-control">{control}</div>
-    </div>
-  );
-}
-
-function Toggle({
-  checked,
-  onChange,
-  disabled,
-  "aria-label": ariaLabel,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  disabled?: boolean;
-  "aria-label"?: string;
-}) {
-  return (
-    <input
-      type="checkbox"
-      className="s-toggle"
-      checked={checked}
-      disabled={disabled}
-      aria-label={ariaLabel}
-      onChange={(e) => onChange(e.target.checked)}
-    />
-  );
-}
-
-function Select<T extends string>({
-  value,
-  options,
-  onChange,
-  "aria-label": ariaLabel,
-}: {
-  value: T;
-  options: { value: T; label: string }[];
-  onChange: (v: T) => void;
-  "aria-label"?: string;
-}) {
-  return (
-    <select
-      className="s-select"
-      value={value}
-      aria-label={ariaLabel}
-      onChange={(e) => onChange(e.target.value as T)}
-    >
-      {options.map((o) => (
-        <option key={o.value} value={o.value}>
-          {o.label}
-        </option>
-      ))}
-    </select>
-  );
-}
-
-function Segmented<T extends string>({
-  value,
-  options,
-  onChange,
-  "aria-label": ariaLabel,
-}: {
-  value: T;
-  options: { value: T; label: string }[];
-  onChange: (v: T) => void;
-  "aria-label"?: string;
-}) {
-  return (
-    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-    <div className="s-seg" role="group" aria-label={ariaLabel}>
-      {options.map((o) => (
-        <button
-          type="button"
-          key={o.value}
-          className={value === o.value ? "on" : ""}
-          aria-pressed={value === o.value}
-          onClick={() => onChange(o.value)}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-/** The keys that actually move an `<input type="range">`. `onKeyUp` fires for
- *  every key release while the slider is focused — Tab (which merely lands or
- *  leaves focus), Shift, the modifier keys — so committing on a bare keyup
- *  would run `onCommit` for a key that never changed the value. For the
- *  network-timeout slider that side effect is a full HTTP-client rebuild, so a
- *  user simply Tab-navigating through Settings would trigger one. Restrict the
- *  commit to releases of a value-changing key. */
-const SLIDER_KEYS = new Set([
-  "ArrowLeft",
-  "ArrowRight",
-  "ArrowUp",
-  "ArrowDown",
-  "Home",
-  "End",
-  "PageUp",
-  "PageDown",
-]);
-
-function Slider({
-  value,
-  min,
-  max,
-  step = 1,
-  unit = "",
-  onChange,
-  onCommit,
-  "aria-label": ariaLabel,
-}: {
-  value: number;
-  min: number;
-  max: number;
-  step?: number;
-  unit?: string;
-  /** Fires on every drag tick — for cheap, live updates (e.g. reader preview). */
-  onChange?: (v: number) => void;
-  /** Fires once the drag/keypress settles — for costly side effects (a backend
-   *  write, an HTTP-client rebuild) that must not run ~20× across one drag. */
-  onCommit?: (v: number) => void;
-  "aria-label"?: string;
-}) {
-  const [draft, setDraft] = useState(value);
-  // Follow external changes (async settings load, reset) when not mid-drag.
-  useEffect(() => setDraft(value), [value]);
-  return (
-    <>
-      <input
-        type="range"
-        className="s-slider"
-        min={min}
-        max={max}
-        step={step}
-        value={draft}
-        aria-label={ariaLabel}
-        aria-valuetext={`${draft}${unit}`}
-        onChange={(e) => {
-          const v = Number(e.target.value);
-          setDraft(v);
-          onChange?.(v);
-        }}
-        onPointerUp={(e) =>
-          onCommit?.(Number((e.target as HTMLInputElement).value))
-        }
-        onKeyUp={(e) => {
-          // Only a key that can move the slider commits — a bare keyup from
-          // Tab / Shift / a modifier never changed the value.
-          if (SLIDER_KEYS.has(e.key)) {
-            onCommit?.(Number((e.target as HTMLInputElement).value));
-          }
-        }}
-      />
-      <span className="s-value">
-        {draft}
-        {unit}
-      </span>
-    </>
   );
 }
 
@@ -1213,6 +1026,34 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
                 t("settings.advanced.translateLangLabel"),
               );
             }}
+          />
+        </Row>
+        <Row
+          label={t("settings.reading.translationDisplay")}
+          desc={t("settings.reading.translationDisplayDesc")}
+        >
+          <Segmented
+            value={prefs.translationDisplayMode}
+            options={[
+              {
+                value: "bilingual" as const,
+                label: t("settings.reading.translationDisplayBilingual"),
+              },
+              {
+                value: "translation" as const,
+                label: t("settings.reading.translationDisplayOnly"),
+              },
+            ]}
+            onChange={(v) => setPref({ translationDisplayMode: v })}
+          />
+        </Row>
+        <Row
+          label={t("settings.reading.listBilingualTitles")}
+          desc={t("settings.reading.listBilingualTitlesDesc")}
+        >
+          <Toggle
+            checked={prefs.listBilingualTitles}
+            onChange={(v) => setPref({ listBilingualTitles: v })}
           />
         </Row>
       </div>

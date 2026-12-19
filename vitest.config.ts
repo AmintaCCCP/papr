@@ -16,5 +16,6 @@ export default defineConfig({
       "src/components/**/*.test.tsx",
     ],
     environment: "node",
+    setupFiles: ["./src/test/setup.ts"],
   },
 });

@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { errorText } from "../lib/errors";
 import type { EmbeddingIndexStatus } from "../types";
+import { Row, Segmented, Select } from "./SettingsControls";
 
 /** Dedicated Semantic Search settings section: engine selection, on-demand
  *  offline E5 Small model download/removal, background indexing controls,
@@ -96,165 +97,127 @@ export default function SemanticSettingsSection({
         </p>
       )}
 
-      <div className="settings-row">
-        <div className="settings-row-text">
-          <div className="settings-row-label">
-            {t("settings.ai.semanticEngine")}
-          </div>
-          {!builtinSupported && (
-            <div className="settings-row-desc">
-              {t("settings.ai.semanticUnsupported")}
-            </div>
-          )}
-        </div>
-        <div className="settings-row-control">
-          <select
-            className="s-select"
-            aria-label={t("settings.ai.semanticEngine")}
-            value={engine}
-            onChange={(e) =>
-              run(() =>
-                api
-                  .setSetting("embedding_engine", e.target.value)
-                  .then(() =>
-                    qc.invalidateQueries({ queryKey: ["embedding-status"] }),
-                  ),
-              )
-            }
-          >
-            <option value="builtin">
-              {t("settings.ai.semanticEngineBuiltin")}
-            </option>
-            <option value="ollama">
-              {t("settings.ai.semanticEngineOllama")}
-            </option>
-            <option value="disabled">
-              {t("settings.ai.semanticEngineDisabled")}
-            </option>
-          </select>
-        </div>
-      </div>
+      <Row
+        label={t("settings.ai.semanticEngine")}
+        desc={
+          !builtinSupported ? t("settings.ai.semanticUnsupported") : undefined
+        }
+      >
+        <Select
+          value={engine}
+          options={[
+            { value: "builtin", label: t("settings.ai.semanticEngineBuiltin") },
+            { value: "ollama", label: t("settings.ai.semanticEngineOllama") },
+            {
+              value: "disabled",
+              label: t("settings.ai.semanticEngineDisabled"),
+            },
+          ]}
+          onChange={(v) =>
+            run(() =>
+              api
+                .setSetting("embedding_engine", v)
+                .then(() =>
+                  qc.invalidateQueries({ queryKey: ["embedding-status"] }),
+                ),
+            )
+          }
+        />
+      </Row>
 
       {engine === "builtin" && (builtinSupported || data?.modelReady) && (
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">
-              {t("settings.ai.semanticModelStatus")}
-            </div>
-          </div>
-          <div className="settings-row-control semantic-model-control">
-            {data?.modelReady ? (
-              <>
-                <span className="semantic-model-state">
-                  {t("settings.ai.semanticModelReady")}
-                </span>
-                <button
-                  type="button"
-                  className="s-btn"
-                  onClick={() => run(api.embeddingDeleteModel)}
-                >
-                  {t("settings.ai.semanticDeleteModel")}
-                </button>
-              </>
-            ) : (
+        <Row
+          label={t("settings.ai.semanticModelStatus")}
+          controlClassName="semantic-model-control"
+        >
+          {data?.modelReady ? (
+            <>
+              <span className="semantic-model-state">
+                {t("settings.ai.semanticModelReady")}
+              </span>
               <button
                 type="button"
                 className="s-btn"
-                disabled={data?.downloading}
-                onClick={() => run(api.embeddingDownloadModel)}
+                onClick={() => run(api.embeddingDeleteModel)}
               >
-                {data?.downloading
-                  ? `${t("settings.ai.semanticDownloading")} ${Math.round(data.downloadPct)}%`
-                  : t("settings.ai.semanticDownload")}
+                {t("settings.ai.semanticDeleteModel")}
               </button>
-            )}
-          </div>
-        </div>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="s-btn"
+              disabled={data?.downloading}
+              onClick={() => run(api.embeddingDownloadModel)}
+            >
+              {data?.downloading
+                ? `${t("settings.ai.semanticDownloading")} ${Math.round(data.downloadPct)}%`
+                : t("settings.ai.semanticDownload")}
+            </button>
+          )}
+        </Row>
       )}
 
-      <div className="settings-row semantic-progress-row">
-        <div className="settings-row-text">
-          <div className="settings-row-label">
-            {t("settings.ai.semanticProgressLabel")}
-          </div>
+      <Row
+        label={t("settings.ai.semanticProgressLabel")}
+        className="semantic-progress-row"
+        controlClassName="semantic-progress-control"
+      >
+        <div className="semantic-progress-status" role="status">
+          {data?.lastError
+            ? data.lastError
+            : t("settings.ai.semanticIndexProgress", {
+                indexed: data?.indexedCount ?? 0,
+                total: data?.totalEligible ?? 0,
+                pct,
+              })}
         </div>
-        <div className="settings-row-control semantic-progress-control">
-          <div className="semantic-progress-status" role="status">
-            {data?.lastError
-              ? data.lastError
-              : t("settings.ai.semanticIndexProgress", {
-                  indexed: data?.indexedCount ?? 0,
-                  total: data?.totalEligible ?? 0,
-                  pct,
-                })}
+        {data && data.totalEligible > 0 && (
+          <div className="semantic-progress" aria-hidden="true">
+            <span style={{ width: `${pct}%` }} />
           </div>
-          {data && data.totalEligible > 0 && (
-            <div className="semantic-progress" aria-hidden="true">
-              <span style={{ width: `${pct}%` }} />
-            </div>
-          )}
-          {engine !== "disabled" && (
-            <div className="semantic-actions">
-              <button
-                type="button"
-                className="s-btn"
-                // Without loaded status we cannot know the current pause state,
-                // so toggling would guess (and always "pause").
-                disabled={!data}
-                onClick={() => run(() => api.embeddingSetPaused(!data?.paused))}
-              >
-                {data?.paused
-                  ? t("settings.ai.semanticResume")
-                  : t("settings.ai.semanticPause")}
-              </button>
-              <button
-                type="button"
-                className="s-btn"
-                disabled={!data}
-                onClick={() => run(api.embeddingRebuildIndex)}
-              >
-                {t("settings.ai.semanticRebuild")}
-              </button>
-            </div>
-          )}
-        </div>
-      </div>
+        )}
+        {engine !== "disabled" && (
+          <div className="semantic-actions">
+            <button
+              type="button"
+              className="s-btn"
+              // Without loaded status we cannot know the current pause state,
+              // so toggling would guess (and always "pause").
+              disabled={!data}
+              onClick={() => run(() => api.embeddingSetPaused(!data?.paused))}
+            >
+              {data?.paused
+                ? t("settings.ai.semanticResume")
+                : t("settings.ai.semanticPause")}
+            </button>
+            <button
+              type="button"
+              className="s-btn"
+              disabled={!data}
+              onClick={() => run(api.embeddingRebuildIndex)}
+            >
+              {t("settings.ai.semanticRebuild")}
+            </button>
+          </div>
+        )}
+      </Row>
 
-      <div className="settings-row">
-        <div className="settings-row-text">
-          <div className="settings-row-label">
-            {t("settings.ai.semanticScope")}
-          </div>
-        </div>
-        <div className="settings-row-control">
-          {/* biome-ignore lint/a11y/useSemanticElements: matches Segmented control pattern in SettingsDialog */}
-          <div
-            className="s-seg"
-            role="group"
-            aria-label={t("settings.ai.semanticScope")}
-          >
-            {scopeOptions.map((o) => (
-              <button
-                type="button"
-                key={o.value}
-                className={scopeValue === o.value ? "on" : ""}
-                aria-pressed={scopeValue === o.value}
-                onClick={() =>
-                  run(() =>
-                    api.setSetting("embedding_scope_days", o.value).then(() =>
-                      qc.invalidateQueries({
-                        queryKey: ["setting", "embedding_scope_days"],
-                      }),
-                    ),
-                  )
-                }
-              >
-                {o.label}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
+      <Row label={t("settings.ai.semanticScope")}>
+        <Segmented
+          value={scopeValue}
+          options={scopeOptions}
+          onChange={(v) =>
+            run(() =>
+              api.setSetting("embedding_scope_days", v).then(() =>
+                qc.invalidateQueries({
+                  queryKey: ["setting", "embedding_scope_days"],
+                }),
+              ),
+            )
+          }
+        />
+      </Row>
     </div>
   );
 }

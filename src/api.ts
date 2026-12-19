@@ -28,7 +28,6 @@ import type {
   HybridSearchHit,
   InterestSignal,
   NewsletterInput,
-  NewsletterSource,
   OllamaModelInfo,
   ParserTestResult,
   RefreshProgress,
@@ -339,53 +338,11 @@ export function aiSummarize(
   });
 }
 
-export function aiAsk(
-  question: string,
-  onToken: (e: AiEvent) => void,
-): Promise<void> {
-  const channel = new Channel<AiEvent>();
-  channel.onmessage = onToken;
-  return invoke<void>("ai_ask", { question, onToken: channel });
-}
-
 /** One prior turn of the article-chat conversation (`role` is `"user"` or
  *  `"assistant"`); mirrors the backend's `ChatTurn`. */
 export interface ChatTurn {
   role: "user" | "assistant";
   content: string;
-}
-
-/** Stream an answer to `question` about one article — the reader's AI-chat
- *  sidebar. `history` carries the conversation so far (oldest first); the
- *  answer streams over `onToken` as `{type:"delta"}` events. */
-export function aiArticleChat(
-  articleId: number,
-  history: ChatTurn[],
-  question: string,
-  onToken: (e: AiEvent) => void,
-  bypassBudgetOnce?: boolean,
-): Promise<void> {
-  const channel = new Channel<AiEvent>();
-  channel.onmessage = onToken;
-  return invoke<void>("ai_article_chat", {
-    articleId,
-    history,
-    question,
-    onToken: channel,
-    bypassBudgetOnce: bypassBudgetOnce ?? null,
-  });
-}
-
-export function aiDigest(
-  onToken: (e: AiEvent) => void,
-  bypassBudgetOnce?: boolean,
-): Promise<void> {
-  const channel = new Channel<AiEvent>();
-  channel.onmessage = onToken;
-  return invoke<void>("ai_digest", {
-    onToken: channel,
-    bypassBudgetOnce: bypassBudgetOnce ?? null,
-  });
 }
 
 export function aiGlobalChat(
@@ -414,10 +371,6 @@ export const aiChatAbort = (runId: string) =>
   invoke<void>("ai_chat_abort", { runId });
 export const aiChatListSessions = () =>
   invoke<AiChatSession[]>("ai_chat_list_sessions");
-export const aiChatCreateSession = (id: string, title?: string) =>
-  invoke<AiChatSession>("ai_chat_create_session", { id, title: title ?? null });
-export const aiChatRenameSession = (id: string, title: string) =>
-  invoke<void>("ai_chat_rename_session", { id, title });
 export const aiChatDeleteSession = (id: string) =>
   invoke<void>("ai_chat_delete_session", { id });
 export const aiChatGetMessages = (sessionId: string) =>
@@ -524,6 +477,7 @@ export function aiTranslate(
   engine: string,
   onEvent: (e: TranslateEvent) => void,
   bypassBudgetOnce?: boolean,
+  force?: boolean,
 ): Promise<void> {
   const channel = new Channel<TranslateEvent>();
   channel.onmessage = onEvent;
@@ -533,6 +487,7 @@ export function aiTranslate(
     engine,
     onEvent: channel,
     bypassBudgetOnce: bypassBudgetOnce ?? null,
+    force: force ?? null,
   });
 }
 
@@ -819,10 +774,6 @@ export const exportHighlightsObsidian = (
 // ── newsletter sources (IMAP-polled email newsletters) ──
 export const addNewsletterSource = (input: NewsletterInput) =>
   invoke<Feed>("add_newsletter_source", { input });
-export const listNewsletterSources = () =>
-  invoke<NewsletterSource[]>("list_newsletter_sources");
-export const removeNewsletterSource = (feedId: number) =>
-  invoke<void>("remove_newsletter_source", { feedId });
 
 // ── in-app original-page view (issue #49) ──
 // A native child webview overlaid on the reading area. Bounds are logical
@@ -841,17 +792,6 @@ export const setPageViewBounds = (b: PageViewBounds) =>
 export const setPageViewVisible = (visible: boolean) =>
   invoke<void>("set_page_view_visible", { visible });
 export const closePageView = () => invoke<void>("close_page_view");
-
-export const configureAiProvider = (
-  provider: string,
-  model?: string,
-  baseUrl?: string,
-) =>
-  invoke<[string, string]>("configure_ai_provider", {
-    provider,
-    model,
-    baseUrl,
-  });
 
 // ── integrations ──
 /** What a successful `runIntegration` reports back: a "view it" link when the
@@ -897,7 +837,6 @@ export const updateTopic = (id: number, input: TopicInput) =>
 export const deleteTopic = (id: number) => invoke<void>("delete_topic", { id });
 export const reorderTopics = (ids: number[]) =>
   invoke<void>("reorder_topics", { ids });
-export const topicRematchAll = () => invoke<number>("topic_rematch_all");
 export const topicPreviewMatches = (input: TopicInput) =>
   invoke<TopicPreviewResult>("topic_preview_matches", { input });
 export const topicSuggestTags = (

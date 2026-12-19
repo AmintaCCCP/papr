@@ -134,16 +134,6 @@ export interface RsshubEngineUpdateInfo {
   updateAvailable: boolean;
 }
 
-/** A configured email-newsletter source (mirrors commands::NewsletterSource). */
-export interface NewsletterSource {
-  feedId: number;
-  title: string;
-  host: string;
-  port: number;
-  username: string;
-  folder: string;
-}
-
 /** Payload for add_newsletter_source (mirrors commands::NewsletterInput). */
 export interface NewsletterInput {
   title: string | null;
@@ -413,6 +403,13 @@ export interface MergedSourceRef {
   publishedAt: string | null;
 }
 
+/** One translated content block aligned to a deterministic source block key
+ *  (`b0`, `b1`, … for standard articles; `t0`, `t1`, … for tweet cards). */
+export interface TranslatedBlock {
+  key: string;
+  html: string;
+}
+
 export interface ArticleDetail {
   id: number;
   feedId: number;
@@ -436,6 +433,9 @@ export interface ArticleDetail {
   /** Cached translated title, produced by the same translation run as
    *  `translatedHtml`. `null` on rows cached before title translation. */
   translatedTitle: string | null;
+  /** Cached block-keyed translation pairs for `translatedLang`, enabling
+   *  block-aligned bilingual display. Absent/empty on legacy cached rows. */
+  translatedBlocks?: TranslatedBlock[];
   enclosures: Enclosure[];
   tags: Tag[];
   /** `"standard"` or `"ai_merged"`. */
@@ -604,8 +604,11 @@ export interface AiBriefing {
 export type TranslateEvent =
   | { type: "start"; data: { total: number } }
   | { type: "title"; data: { title: string } }
-  | { type: "batch"; data: { html: string; done: number } }
-  | { type: "done"; data: { html: string } }
+  | {
+      type: "batch";
+      data: { html: string; done: number; blocks?: TranslatedBlock[] };
+    }
+  | { type: "done"; data: { html: string; blocks?: TranslatedBlock[] } }
   | { type: "discarded" };
 
 export type RefreshProgress =

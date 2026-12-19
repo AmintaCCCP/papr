@@ -43,6 +43,7 @@ import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import Icon from "./Icon";
+import { Segmented } from "./SettingsControls";
 import { ListSkeleton, PaginationFooter, StateView } from "./StateView";
 import TriageBadge from "./TriageBadge";
 
@@ -1251,29 +1252,15 @@ function ArticleList({ onToast }: Props) {
         {/* Row 2: toolbar controls and action buttons aligned on one baseline. */}
         <div className="list-toolbar">
           {topicId != null && (
-            // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-            <div
-              className="s-seg"
-              role="group"
+            <Segmented
+              value={topicViewMode}
               aria-label={t("topics.viewList")}
-            >
-              <button
-                type="button"
-                className={topicViewMode === "list" ? "on" : ""}
-                aria-pressed={topicViewMode === "list"}
-                onClick={() => setTopicViewMode("list")}
-              >
-                {t("topics.viewList")}
-              </button>
-              <button
-                type="button"
-                className={topicViewMode === "timeline" ? "on" : ""}
-                aria-pressed={topicViewMode === "timeline"}
-                onClick={() => setTopicViewMode("timeline")}
-              >
-                {t("topics.viewTimeline")}
-              </button>
-            </div>
+              options={[
+                { value: "list", label: t("topics.viewList") },
+                { value: "timeline", label: t("topics.viewTimeline") },
+              ]}
+              onChange={setTopicViewMode}
+            />
           )}
           {/* Filter the generic browse/topic query. One compact select instead of
               four pills: at a narrow pane the pills alone were wider than the
@@ -2036,6 +2023,7 @@ const ArticleListRow = memo(function ArticleListRow({
   onLeaveHover: () => void;
 }) {
   const { t } = useTranslation();
+  const listBilingualTitles = useUi((s) => s.prefs.listBilingualTitles);
   const translationKey = listTranslationKey(a.id, targetLang, translateEngine);
   const liveTranslation = useListTranslation((s) => s.jobs[translationKey]);
   const rt = resolveRowTranslation(
@@ -2043,6 +2031,7 @@ const ArticleListRow = memo(function ArticleListRow({
     liveTranslation,
     listTranslateMode,
     t("error.unknown"),
+    listBilingualTitles,
   );
 
   return (
@@ -2119,12 +2108,17 @@ const ArticleListRow = memo(function ArticleListRow({
         )}
       </div>
       <div className="art-title-row">
-        <h3
-          className="art-title"
-          title={rt.hasTranslation ? a.title : undefined}
-        >
-          {rt.title}
-        </h3>
+        <div className="art-title-stack">
+          <h3
+            className="art-title"
+            title={rt.hasTranslation && !rt.originalTitle ? a.title : undefined}
+          >
+            {rt.title}
+          </h3>
+          {rt.originalTitle && (
+            <p className="art-title-orig">{rt.originalTitle}</p>
+          )}
+        </div>
         <TriageBadge triage={a.triage} variant="row" />
       </div>
       {rt.snippet && (

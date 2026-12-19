@@ -15,6 +15,7 @@ import type {
   TopicEvidenceFilter,
 } from "../types";
 import Icon from "./Icon";
+import { Segmented } from "./SettingsControls";
 import { ListSkeleton, PaginationFooter, StateView } from "./StateView";
 
 const PAGE = 60;
@@ -23,35 +24,6 @@ interface Props {
   topicId: number;
   onOpenHealth?: () => void;
   onRunTriage?: () => void;
-}
-
-function Seg<T extends string>({
-  value,
-  options,
-  onChange,
-  ariaLabel,
-}: {
-  value: T;
-  options: { value: T; label: string }[];
-  onChange: (v: T) => void;
-  ariaLabel?: string;
-}) {
-  return (
-    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-    <div className="s-seg" role="group" aria-label={ariaLabel}>
-      {options.map((o) => (
-        <button
-          type="button"
-          key={o.value}
-          className={value === o.value ? "on" : ""}
-          aria-pressed={value === o.value}
-          onClick={() => onChange(o.value)}
-        >
-          {o.label}
-        </button>
-      ))}
-    </div>
-  );
 }
 
 /** The topic detail list: §9.3 stats bar, two orthogonal filter groups, and a
@@ -220,10 +192,10 @@ export default function TopicDetailList({
         </div>
       )}
       <div className="topic-filter-bar">
-        <Seg
+        <Segmented
           value={evidence}
           onChange={setEvidence}
-          ariaLabel={t("topics.evidenceFilterLabel")}
+          aria-label={t("topics.evidenceFilterLabel")}
           options={[
             { value: "all", label: t("topics.evidenceAll") },
             { value: "tag", label: t("topics.evidenceTag") },
@@ -231,10 +203,10 @@ export default function TopicDetailList({
             { value: "unread", label: t("topics.evidenceUnread") },
           ]}
         />
-        <Seg
+        <Segmented
           value={briefing}
           onChange={setBriefing}
-          ariaLabel={t("topics.briefingFilterLabel")}
+          aria-label={t("topics.briefingFilterLabel")}
           options={[
             { value: "all", label: t("topics.briefingAll") },
             { value: "in_briefing", label: t("topics.briefingIn") },
@@ -390,6 +362,7 @@ const TopicDetailRow = memo(function TopicDetailRow({
   strongestLabel: string;
 }) {
   const { t } = useTranslation();
+  const listBilingualTitles = useUi((s) => s.prefs.listBilingualTitles);
   const a = row.article;
   const ev = row.evidenceTags;
   const translationKey = listTranslationKey(a.id, targetLang, translateEngine);
@@ -399,6 +372,7 @@ const TopicDetailRow = memo(function TopicDetailRow({
     liveTranslation,
     listTranslateMode,
     t("error.unknown"),
+    listBilingualTitles,
   );
 
   return (
@@ -417,12 +391,17 @@ const TopicDetailRow = memo(function TopicDetailRow({
         <span className="art-time">{relTime(a.publishedAt)}</span>
       </div>
       <div className="art-title-row">
-        <h3
-          className="art-title"
-          title={rt.hasTranslation ? a.title : undefined}
-        >
-          {rt.title}
-        </h3>
+        <div className="art-title-stack">
+          <h3
+            className="art-title"
+            title={rt.hasTranslation && !rt.originalTitle ? a.title : undefined}
+          >
+            {rt.title}
+          </h3>
+          {rt.originalTitle && (
+            <p className="art-title-orig">{rt.originalTitle}</p>
+          )}
+        </div>
       </div>
       <div className="topic-evidence-row">
         {ev.slice(0, 3).map((tag) => (
