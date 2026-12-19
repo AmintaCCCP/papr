@@ -2277,21 +2277,6 @@ pub async fn set_setting(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn configure_ai_provider(
-    state: State<'_, AppState>,
-    provider: String,
-    model: Option<String>,
-    base_url: Option<String>,
-) -> AppResult<(String, String)> {
-    state
-        .db
-        .write(move |conn| {
-            db::configure_ai_provider(conn, &provider, model.as_deref(), base_url.as_deref())
-        })
-        .await
-}
-
 // ─────────────────────────── AI ───────────────────────────
 
 /// The built-in article-summary system prompt. Settings shows it as the
@@ -3309,8 +3294,8 @@ pub async fn ai_summarize(
     // A title-only item (link-aggregator posts, some podcast/video feeds carry
     // no body text) gives the model nothing to summarize. Without this guard it
     // would invent a "summary" from the bare title alone — and that fabricated
-    // text would then be persisted to `ai_summary`. Bail out the same way
-    // `ai_ask` / `ai_digest` do when their input is empty.
+    // text would then be persisted to `ai_summary`. Bail out when the input is
+    // empty.
     if body.trim().is_empty() {
         return Err(AppError::code("noArticleBody"));
     }
@@ -3355,72 +3340,6 @@ pub async fn ai_summarize(
 #[tauri::command]
 pub fn default_summary_prompt() -> &'static str {
     DEFAULT_SUMMARY_PROMPT
-}
-
-/// Answer a question using the user's subscribed articles as RAG context.
-/// Retrieval currently uses FTS5 keyword search (semantic search is Phase 5).
-#[tauri::command]
-pub async fn ai_ask(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    question: String,
-    bypass_budget_once: Option<bool>,
-    on_token: Channel<AiEvent>,
-) -> AppResult<()> {
-    let app_db = app.clone();
-    let question_db = question.clone();
-    let bypass = bypass_budget_once.unwrap_or(false);
-    let (resolved, context, lang) = state
-        .db
-        .read(move |conn| {
-            let resolved = resolve_for_ui(&app_db, conn, AiTaskKind::Chat, bypass)?;
-            // RAG retrieval is recall-oriented: match articles that share *any* of
-            // the question's keywords. `list_articles` AND-joins every search word,
-            // which for a natural-language question matches nothing.
-            let hits = db::search_articles_for_rag(conn, &question_db, 6)?;
-            let mut context = String::new();
-            for (id, _title, feed_title) in hits {
-                let (title, body) = db::article_text(conn, id)?;
-                context.push_str(&format!(
-                    "## {} — {}\n{}\n\n",
-                    title,
-                    feed_title,
-                    truncate(&body, 1200)
-                ));
-            }
-            Ok::<_, AppError>((resolved, context, response_language(conn)))
-        })
-        .await?;
-
-    let system = format!(
-        "You answer the user's question using only the provided \
-         articles from their RSS subscriptions. Cite the article \
-         titles you draw from. If the articles do not contain the \
-         answer, say so plainly.{lang}"
-    );
-    let user = if context.trim().is_empty() {
-        format!("No relevant articles were found.\n\nQuestion: {question}")
-    } else {
-        format!("Articles from the user's feeds:\n\n{context}---\n\nQuestion: {question}")
-    };
-
-    let http = state.http();
-    let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
-    match &result {
-        Ok(outcome) => {
-            let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record_pool(&state.db, outcome.usage, status).await;
-        }
-        Err(_) => {
-            stamp
-                .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                .await;
-        }
-    }
-    result?;
-    Ok(())
 }
 
 /// One article the importance sorter rates, as the webview holds it —
@@ -3604,156 +3523,11 @@ pub struct ChatTurn {
     content: String,
 }
 
-/// Stream an answer to a question about ONE article — the reader's AI-chat
-/// sidebar. The full article text rides in the system prompt; the prior turns
-/// of the sidebar conversation fold into the user message (the shared
-/// [`ai::stream_chat`] takes one system + one user turn, and the history is
-/// short — a chat session about a single article).
-#[tauri::command]
-pub async fn ai_article_chat(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    article_id: i64,
-    history: Vec<ChatTurn>,
-    question: String,
-    bypass_budget_once: Option<bool>,
-    on_token: Channel<AiEvent>,
-) -> AppResult<()> {
-    let app_db = app.clone();
-    let bypass = bypass_budget_once.unwrap_or(false);
-    let ((title, body), resolved, lang) = state
-        .db
-        .read(move |conn| {
-            Ok::<_, AppError>((
-                db::article_text(conn, article_id)?,
-                resolve_for_ui(&app_db, conn, AiTaskKind::Chat, bypass)?,
-                response_language(conn),
-            ))
-        })
-        .await?;
-    if body.trim().is_empty() {
-        return Err(AppError::code("noArticleBody"));
-    }
-
-    let system = format!(
-        "You are the reader's AI assistant for one article. Answer the \
-         user's questions grounded in the article below; if the answer is \
-         not in the article, say so plainly. You may also follow the user's \
-         instructions about the article (explain, translate a passage, \
-         extract facts, take a side on its argument). Quote short passages \
-         when they support the answer.\n\n\
-         Article: “{title}”\n\n{}{lang}",
-        truncate(&body, ARTICLE_CHAT_BODY_BUDGET)
-    );
-
-    // Fold the conversation so far into the user turn, transcript-style.
-    // Bounded both ways: only the most recent turns ride along (a long
-    // sidebar session must not grow the request until the provider rejects
-    // it) and each turn's text is truncated.
-    let recent_turns: &[ChatTurn] = if history.len() > CHAT_HISTORY_TURNS {
-        &history[history.len() - CHAT_HISTORY_TURNS..]
-    } else {
-        &history
-    };
-    let mut user = String::new();
-    for turn in recent_turns {
-        let speaker = if turn.role == "assistant" {
-            "Assistant"
-        } else {
-            "User"
-        };
-        user.push_str(&format!("{speaker}: {}\n\n", truncate(&turn.content, 2000)));
-    }
-    user.push_str(&format!(
-        "User: {}",
-        truncate(&question, CHAT_QUESTION_BUDGET)
-    ));
-
-    let http = state.http();
-    let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::CHAT_MAX_TOKENS)
-            .await;
-    match &result {
-        Ok(outcome) => {
-            let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record_pool(&state.db, outcome.usage, status).await;
-        }
-        Err(_) => {
-            stamp
-                .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                .await;
-        }
-    }
-    result?;
-    Ok(())
-}
-
-/// Character budget for the article body embedded in the chat system prompt:
-/// enough for even the longest extracted feed article, small enough to leave
-/// the model room for the conversation itself.
-const ARTICLE_CHAT_BODY_BUDGET: usize = 16_000;
 /// Prior turns folded into a chat request — older ones drop off; the recent
 /// context is what an answer needs.
 const CHAT_HISTORY_TURNS: usize = 20;
 /// Character cap on one chat question.
 const CHAT_QUESTION_BUDGET: usize = 4000;
-
-/// Stream an AI briefing that synthesizes the most recent articles by theme.
-#[tauri::command]
-pub async fn ai_digest(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    bypass_budget_once: Option<bool>,
-    on_token: Channel<AiEvent>,
-) -> AppResult<()> {
-    let app_db = app.clone();
-    let bypass = bypass_budget_once.unwrap_or(false);
-    let (resolved, articles, lang) = state
-        .db
-        .read(move |conn| {
-            Ok::<_, AppError>((
-                resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
-                db::digest_source(conn, 30)?,
-                response_language(conn),
-            ))
-        })
-        .await?;
-    if articles.is_empty() {
-        return Err(AppError::code("noArticles"));
-    }
-
-    let mut corpus = String::new();
-    for (title, feed, text) in &articles {
-        corpus.push_str(&format!("- [{feed}] {title}: {}\n", truncate(text, 400)));
-    }
-
-    let system = format!(
-        "You are the user's personal news briefer. From the recent \
-         articles, write a crisp briefing: group related items into \
-         2-4 themed sections with short headers, lead with what \
-         matters most, and keep it skimmable. Plain prose, no preamble.{lang}"
-    );
-    let user = format!("Recent articles from my feeds:\n\n{corpus}");
-
-    let http = state.http();
-    let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
-    match &result {
-        Ok(outcome) => {
-            let status = if outcome.completed { "ok" } else { "cancelled" };
-            stamp.record_pool(&state.db, outcome.usage, status).await;
-        }
-        Err(_) => {
-            stamp
-                .record_pool(&state.db, ai::TokenUsage::default(), "error")
-                .await;
-        }
-    }
-    result?;
-    Ok(())
-}
 
 // ── Global AI assistant (multi-turn, read-only tools, sessions, briefings) ───
 
@@ -4233,30 +4007,6 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
 #[tauri::command]
 pub async fn ai_chat_list_sessions(state: State<'_, AppState>) -> AppResult<Vec<AiChatSession>> {
     state.db.read(|conn| db::list_ai_sessions(conn, 50)).await
-}
-
-#[tauri::command]
-pub async fn ai_chat_create_session(
-    state: State<'_, AppState>,
-    id: String,
-    title: Option<String>,
-) -> AppResult<AiChatSession> {
-    state
-        .db
-        .write(move |conn| db::create_ai_session(conn, &id, title.as_deref().unwrap_or("")))
-        .await
-}
-
-#[tauri::command]
-pub async fn ai_chat_rename_session(
-    state: State<'_, AppState>,
-    id: String,
-    title: String,
-) -> AppResult<()> {
-    state
-        .db
-        .write(move |conn| db::rename_ai_session(conn, &id, &title))
-        .await
 }
 
 #[tauri::command]
@@ -6521,39 +6271,6 @@ pub async fn reorder_topics(state: State<'_, AppState>, ids: Vec<i64>) -> AppRes
 }
 
 #[tauri::command]
-pub async fn topic_rematch_all(app: AppHandle, state: State<'_, AppState>) -> AppResult<usize> {
-    // A model switch invalidates every cached centroid; heal that first so the
-    // rematch below runs with vectors from the current engine.
-    // Committed on its own, before the rematch below: it stays saved even if
-    // that rematch fails, so its change must still be announced.
-    let (refreshed, _) = refresh_stale_topic_centroids(state.inner()).await?;
-    let outcome = state
-        .db
-        .write(|conn| {
-            // One transaction: a topic failing half-way must not leave the others
-            // rebuilt and the triage scores stale while the command reports an
-            // error and the "topics changed" event is never emitted.
-            let tx = conn.unchecked_transaction()?;
-            let count = topics::rematch_all(&tx)?;
-            triage::recompute_unread_triage_scores(&tx)?;
-            tx.commit()?;
-            Ok::<usize, AppError>(count)
-        })
-        .await;
-    let count = match outcome {
-        Ok(count) => count,
-        Err(e) => {
-            if refreshed > 0 {
-                emit_topics_changed(&app);
-            }
-            return Err(e);
-        }
-    };
-    emit_topics_changed(&app);
-    Ok(count)
-}
-
-#[tauri::command]
 pub async fn topic_preview_matches(
     state: State<'_, AppState>,
     input: TopicInput,
@@ -7055,18 +6772,6 @@ pub async fn rule_actions_for_article(
 
 // ─────────────────────────── newsletter sources ───────────────────────────
 
-/// A configured email-newsletter source, as shown in the UI (no password).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NewsletterSource {
-    feed_id: i64,
-    title: String,
-    host: String,
-    port: u16,
-    username: String,
-    folder: String,
-}
-
 /// Payload for `add_newsletter_source` — the IMAP mailbox to start polling.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -7204,34 +6909,6 @@ pub async fn add_newsletter_source(
         auto_translate: false,
         open_mode: None,
     })
-}
-
-/// Every configured newsletter source (passwords omitted).
-#[tauri::command]
-pub async fn list_newsletter_sources(
-    state: State<'_, AppState>,
-) -> AppResult<Vec<NewsletterSource>> {
-    let rows = state.db.read(db::list_newsletter_sources).await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| NewsletterSource {
-            feed_id: r.feed_id,
-            title: r.title,
-            host: r.host,
-            port: r.port,
-            username: r.username,
-            folder: r.folder,
-        })
-        .collect())
-}
-
-/// Remove a newsletter source and all of its ingested articles.
-#[tauri::command]
-pub async fn remove_newsletter_source(state: State<'_, AppState>, feed_id: i64) -> AppResult<()> {
-    state
-        .db
-        .write(move |conn| db::delete_newsletter_source(conn, feed_id))
-        .await
 }
 
 // ─────────────────────────── highlights (F7) ───────────────────────────
