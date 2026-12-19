@@ -24,9 +24,11 @@ import {
   requiredEnv,
   resolveRouteSite,
 } from "../lib/rsshub";
+import { reportError } from "../toast";
 import type { RsshubRouteRow } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
 import Icon from "./Icon";
+import { ListSkeleton, StateView } from "./StateView";
 
 interface Props {
   onClose: () => void;
@@ -266,12 +268,43 @@ function MarketTab({
       <div className="rsshub-body">
         <div className="rsshub-list" ref={scrollRef}>
           {catalog.isLoading && (
-            <div className="discover-empty">{t("settings.rsshub.loading")}</div>
+            <ListSkeleton
+              rows={6}
+              variant="compact"
+              ariaLabel={t("settings.rsshub.loading")}
+            />
+          )}
+          {catalog.isError && (
+            <StateView
+              variant="error"
+              compact
+              title={t("settings.rsshub.loadError")}
+              action={{
+                label: t("common.retry"),
+                icon: "refresh",
+                onClick: () => void catalog.refetch(),
+                disabled: catalog.isFetching,
+              }}
+            />
           )}
           {catalog.isSuccess && rows.length === 0 && (
-            <div className="discover-empty">
-              {t("settings.rsshub.noResults")}
-            </div>
+            <StateView
+              variant="empty"
+              compact
+              icon="search"
+              title={t("settings.rsshub.noResults")}
+              action={
+                search.trim() !== "" || category !== null
+                  ? {
+                      label: t("common.resetFilters"),
+                      onClick: () => {
+                        setSearch("");
+                        setCategory(null);
+                      },
+                    }
+                  : undefined
+              }
+            />
           )}
           {catalog.isSuccess && rows.length > 0 && (
             <div
@@ -449,7 +482,7 @@ function RouteDetail({
         onToast(t("settings.rsshub.installedToast"));
       }
     },
-    onError: (e) => onToast(errorText(e)),
+    onError: (e) => reportError(e),
   });
 
   const [testing, setTesting] = useState(false);
@@ -673,7 +706,7 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
     mutationFn: (r: RsshubRouteRow) =>
       api.rsshubRouteSetEnabled(r.routePath, !r.enabled),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["rsshub-routes"] }),
-    onError: (e) => onToast(errorText(e)),
+    onError: (e) => reportError(e),
   });
   const remove = useMutation({
     mutationFn: (r: RsshubRouteRow) => api.rsshubRouteUninstall(r.routePath),
@@ -681,7 +714,7 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
       qc.invalidateQueries({ queryKey: ["rsshub-routes"] });
       onToast(t("settings.rsshub.uninstalledToast"));
     },
-    onError: (e) => onToast(errorText(e)),
+    onError: (e) => reportError(e),
   });
 
   const rows = installed.data ?? [];
@@ -690,12 +723,32 @@ function InstalledTab({ onToast }: { onToast: (msg: string) => void }) {
     <div className="rsshub-body">
       <div className="rsshub-list rsshub-installed">
         {installed.isLoading && (
-          <div className="discover-empty">{t("settings.rsshub.loading")}</div>
+          <ListSkeleton
+            rows={4}
+            variant="compact"
+            ariaLabel={t("settings.rsshub.loading")}
+          />
+        )}
+        {installed.isError && (
+          <StateView
+            variant="error"
+            compact
+            title={t("settings.rsshub.installedLoadError")}
+            action={{
+              label: t("common.retry"),
+              icon: "refresh",
+              onClick: () => void installed.refetch(),
+              disabled: installed.isFetching,
+            }}
+          />
         )}
         {installed.isSuccess && rows.length === 0 && (
-          <div className="discover-empty">
-            {t("settings.rsshub.noInstalled")}
-          </div>
+          <StateView
+            variant="empty"
+            compact
+            icon="rss"
+            title={t("settings.rsshub.noInstalled")}
+          />
         )}
         {rows.map((r) => {
           const site = resolveRouteSite(catalog.data, r.routePath);
@@ -834,7 +887,7 @@ function EnvEditorModal({
         onToast(t("settings.rsshub.envSaved"));
         onClose();
       })
-      .catch((e) => onToast(errorText(e)));
+      .catch((e) => reportError(e));
   };
 
   return (

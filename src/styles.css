@@ -6589,6 +6589,153 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font: inherit;
 }
 
+/* ── Shared StateView, ListSkeleton, PaginationFooter ── */
+.state-view {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 36px 24px;
+  color: var(--muted);
+}
+.state-view--framed {
+  width: 100%;
+  max-width: 480px;
+  margin: 64px auto;
+  padding: 44px 36px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+[data-mode="dark"] .state-view--framed {
+  background: rgba(246, 240, 238, 0.025);
+}
+.state-view--compact {
+  padding: 24px 16px;
+  gap: 8px;
+  min-height: 160px;
+}
+.state-view-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted-2);
+  margin-bottom: 2px;
+}
+.state-view--framed .state-view-icon {
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.state-view-title {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 26px;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+.state-view--compact .state-view-title {
+  font-family: var(--ui);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: 0;
+  color: var(--ink-2);
+}
+.state-view-desc {
+  margin: 0;
+  max-width: 360px;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+.state-view--compact .state-view-desc {
+  font-size: 12px;
+  max-width: 280px;
+}
+.state-view-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+.state-view--compact .state-view-actions {
+  margin-top: 4px;
+}
+.state-view-secondary {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 7px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background .12s, color .12s;
+}
+.state-view-secondary:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.state-view-secondary:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.explore-state {
+  grid-column: 1 / -1;
+}
+
+.sk-compact {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hair);
+}
+.sk-article {
+  max-width: var(--reader-width, 680px);
+  margin: 24px auto;
+  padding: 8px 4px;
+}
+.sk-article-title {
+  width: 62%;
+  height: 22px;
+  margin-bottom: 12px;
+}
+.sk-article-meta {
+  width: 34%;
+  height: 10px;
+  margin-bottom: 28px;
+}
+.sk-article-body .sk-line {
+  height: 11px;
+  margin-bottom: 12px;
+}
+
+.pagination-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 14px 12px 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.pagination-footer-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.pagination-footer-msg {
+  color: var(--muted);
+}
+
 /* ── Topic health sensitivity slider labels ────────────────── */
 .topic-sensitivity-field {
   gap: 8px;

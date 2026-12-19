@@ -17,6 +17,7 @@ import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { usePersistedSetting } from "../hooks/usePersistedSetting";
 import { LANGUAGES, type Language, setLanguage } from "../i18n";
 import { errorText } from "../lib/errors";
 import { feedHost } from "../lib/feedMeta";
@@ -625,23 +626,16 @@ function SettingFlag({
   fallback?: boolean;
   onChanged?: (v: boolean) => void;
 }) {
-  const [val, setVal] = useState(fallback);
-  useEffect(() => {
-    api
-      .getSetting(settingKey)
-      .then((v) => {
-        if (v != null && v !== "") setVal(v === "1");
-      })
-      .catch(() => {});
-  }, [settingKey]);
-  const change = (v: boolean) => {
-    setVal(v);
-    api.setSetting(settingKey, v ? "1" : "0").catch(() => {});
-    onChanged?.(v);
-  };
+  const { value, commit } = usePersistedSetting<boolean>({
+    settingKey,
+    defaultValue: fallback,
+    parse: (raw) => raw === "1",
+    serialize: (v) => (v ? "1" : "0"),
+    onChanged,
+  });
   return (
     <Row label={label} desc={desc}>
-      <Toggle checked={val} onChange={change} />
+      <Toggle checked={value} onChange={(v) => void commit(v)} />
     </Row>
   );
 }
@@ -1298,7 +1292,15 @@ function SubscriptionsSection({
       .catch((e) => reportError(e));
   };
 
+  const [importingOpml, setImportingOpml] = useState(false);
+  const [exportingOpml, setExportingOpml] = useState(false);
+  const importingOpmlRef = useRef(false);
+  const exportingOpmlRef = useRef(false);
+
   const exportOpml = async () => {
+    if (exportingOpmlRef.current || importingOpmlRef.current) return;
+    exportingOpmlRef.current = true;
+    setExportingOpml(true);
     try {
       const xml = await api.exportOpml();
       const saved = await saveTextFile(xml, "subscriptions.opml", "OPML", [
@@ -1308,16 +1310,25 @@ function SubscriptionsSection({
       if (saved) onToast(t("settings.subscriptions.opmlExported"));
     } catch (e) {
       reportError(e);
+    } finally {
+      exportingOpmlRef.current = false;
+      setExportingOpml(false);
     }
   };
 
   const importOpml = async (file: File) => {
+    if (importingOpmlRef.current || exportingOpmlRef.current) return;
+    importingOpmlRef.current = true;
+    setImportingOpml(true);
     try {
       const n = await api.importOpml(await file.text());
       await qc.invalidateQueries();
       onToast(t("settings.subscriptions.opmlImported", { count: n }));
     } catch (e) {
       reportError(e);
+    } finally {
+      importingOpmlRef.current = false;
+      setImportingOpml(false);
     }
   };
 
@@ -1379,14 +1390,24 @@ function SubscriptionsSection({
           <button
             type="button"
             className="s-btn"
+            disabled={importingOpml || exportingOpml}
             onClick={() => fileRef.current?.click()}
           >
             <Icon name="arrow-down" size={12} />{" "}
-            {t("settings.subscriptions.importOpml")}
+            {importingOpml
+              ? t("settings.subscriptions.importingOpml")
+              : t("settings.subscriptions.importOpml")}
           </button>
-          <button type="button" className="s-btn" onClick={exportOpml}>
+          <button
+            type="button"
+            className="s-btn"
+            disabled={exportingOpml || importingOpml}
+            onClick={() => void exportOpml()}
+          >
             <Icon name="arrow-up" size={12} />{" "}
-            {t("settings.subscriptions.export")}
+            {exportingOpml
+              ? t("settings.subscriptions.exportingOpml")
+              : t("settings.subscriptions.export")}
           </button>
           <button type="button" className="s-btn primary" onClick={onAddFeed}>
             <Icon name="plus" size={12} /> {t("common.add")}
@@ -3665,17 +3686,14 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
     queryKey: ["storage-stats"],
     queryFn: api.storageStats,
   });
-  const [retention, setRetention] = useState("forever");
+  const retentionSetting = usePersistedSetting<string>({
+    settingKey: "retention_days",
+    defaultValue: "forever",
+    parse: (raw) => raw || "forever",
+    serialize: (v) => v,
+  });
+  const retention = retentionSetting.value;
   const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    api
-      .getSetting("retention_days")
-      .then((v) => {
-        if (v) setRetention(v);
-      })
-      .catch(() => {});
-  }, []);
 
   const cleanup = async () => {
     if (retention === "forever") {
@@ -3743,8 +3761,7 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
             },
           ]}
           onChange={(v) => {
-            setRetention(v);
-            api.setSetting("retention_days", v).catch(() => {});
+            void retentionSetting.commit(v);
           }}
         />
       </Row>
@@ -3783,25 +3800,29 @@ function NetworkGroup({ onToast }: { onToast: (m: string) => void }) {
   const { t } = useTranslation();
   const [proxy, setProxy] = useState("system");
   const [customProxy, setCustomProxy] = useState("");
-  const [concurrency, setConcurrency] = useState(6);
-  const [timeoutSec, setTimeoutSec] = useState(30);
+  const concurrencySetting = usePersistedSetting<number>({
+    settingKey: "net_concurrency",
+    defaultValue: 6,
+    parse: (raw) => clampSetting(raw, 6, 1, 16),
+    serialize: (v) => String(v),
+  });
+  const timeoutSetting = usePersistedSetting<number>({
+    settingKey: "net_timeout_sec",
+    defaultValue: 30,
+    parse: (raw) => clampSetting(raw, 30, 5, 120),
+    serialize: (v) => String(v),
+    afterSave: () => api.applyNetworkSettings(),
+  });
 
   useEffect(() => {
-    Promise.all([
-      api.getSetting("net_proxy"),
-      api.getSetting("net_concurrency"),
-      api.getSetting("net_timeout_sec"),
-    ])
-      .then(([p, c, t]) => {
+    api
+      .getSetting("net_proxy")
+      .then((p) => {
         if (p === "system" || p === "none") setProxy(p);
         else if (p) {
           setProxy("custom");
           setCustomProxy(p);
         }
-        // Clamp to each slider's range (concurrency 1–16, timeout 5–120) so a
-        // stale or corrupt stored value can't show a NaN / out-of-range readout.
-        if (c) setConcurrency(clampSetting(c, 6, 1, 16));
-        if (t) setTimeoutSec(clampSetting(t, 30, 5, 120));
       })
       .catch(() => {});
   }, []);
@@ -3852,29 +3873,22 @@ function NetworkGroup({ onToast }: { onToast: (m: string) => void }) {
         desc={t("settings.advanced.concurrencyDesc")}
       >
         <Slider
-          value={concurrency}
+          value={concurrencySetting.value}
           min={1}
           max={16}
-          onChange={setConcurrency}
-          onCommit={(v) =>
-            api.setSetting("net_concurrency", String(v)).catch(() => {})
-          }
+          onChange={concurrencySetting.setLocal}
+          onCommit={(v) => void concurrencySetting.commit(v)}
         />
       </Row>
       <Row label={t("settings.advanced.timeout")}>
         <Slider
-          value={timeoutSec}
+          value={timeoutSetting.value}
           min={5}
           max={120}
           step={5}
           unit={t("settings.advanced.secondsUnit")}
-          onChange={setTimeoutSec}
-          onCommit={(v) =>
-            api
-              .setSetting("net_timeout_sec", String(v))
-              .then(() => api.applyNetworkSettings())
-              .catch(() => {})
-          }
+          onChange={timeoutSetting.setLocal}
+          onCommit={(v) => void timeoutSetting.commit(v)}
         />
       </Row>
     </div>

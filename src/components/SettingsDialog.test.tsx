@@ -1,8 +1,15 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
+import { useToasts } from "../toast";
 import SettingsDialog from "./SettingsDialog";
 
 const h = vi.hoisted(() => {
@@ -30,6 +37,7 @@ const h = vi.hoisted(() => {
     listFeeds: vi.fn(async () => []),
     getSetting: vi.fn(async (_key: string): Promise<string | null> => null),
     setSetting: vi.fn(async (_key: string, _value: string) => {}),
+    applyNetworkSettings: vi.fn(async () => {}),
     embeddingGetStatus: vi.fn(async () => ({
       engine: "builtin",
       modelId: "builtin:multilingual-e5-small-q8",
@@ -55,9 +63,25 @@ const h = vi.hoisted(() => {
       feedCount: 2,
       cacheBytes: 512,
     })),
+    engineStatus: vi.fn(async () => ({ installed: false, info: null })),
+    rsshubRoutesInstalled: vi.fn(async () => []),
+    importOpml: vi.fn(async () => 4),
+    exportOpml: vi.fn(async () => "<opml/>"),
+    saveTextFile: vi.fn(async () => true),
   };
 });
 
+vi.mock("@tauri-apps/api/app", () => ({
+  getVersion: vi.fn(async () => "0.19.0"),
+}));
+vi.mock("@tauri-apps/plugin-autostart", () => ({
+  isEnabled: vi.fn(async () => false),
+  enable: vi.fn(async () => {}),
+  disable: vi.fn(async () => {}),
+}));
+vi.mock("../lib/save", () => ({
+  saveTextFile: h.saveTextFile,
+}));
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
   return {
@@ -65,21 +89,16 @@ vi.mock("../api", async (importOriginal) => {
     listFeeds: h.listFeeds,
     getSetting: h.getSetting,
     setSetting: h.setSetting,
+    applyNetworkSettings: h.applyNetworkSettings,
     embeddingGetStatus: h.embeddingGetStatus,
     triageListInterestSignals: h.triageListInterestSignals,
     storageStats: h.storageStats,
+    engineStatus: h.engineStatus,
+    rsshubRoutesInstalled: h.rsshubRoutesInstalled,
+    importOpml: h.importOpml,
+    exportOpml: h.exportOpml,
   };
 });
-
-vi.mock("@tauri-apps/api/app", () => ({
-  getVersion: vi.fn(async () => "0.19.0"),
-}));
-
-vi.mock("@tauri-apps/plugin-autostart", () => ({
-  isEnabled: vi.fn(async () => false),
-  enable: vi.fn(async () => {}),
-  disable: vi.fn(async () => {}),
-}));
 
 function renderDialog(initialSection?: string, onClose = vi.fn()) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -97,15 +116,34 @@ function renderDialog(initialSection?: string, onClose = vi.fn()) {
   return { ...result, onClose };
 }
 
-beforeEach(() => {
-  h.listFeeds.mockClear();
-  h.getSetting.mockClear();
-  h.setSetting.mockClear();
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  useToasts.getState().clear();
+  h.listFeeds.mockReset().mockResolvedValue([]);
+  h.getSetting.mockReset().mockResolvedValue(null);
+  h.setSetting.mockReset().mockResolvedValue(undefined);
+  h.applyNetworkSettings.mockReset().mockResolvedValue(undefined);
   h.embeddingGetStatus.mockClear();
   h.triageListInterestSignals.mockClear();
+  h.storageStats.mockReset().mockResolvedValue({
+    dbBytes: 1024,
+    articleCount: 10,
+    feedCount: 2,
+    cacheBytes: 512,
+  });
+  h.engineStatus
+    .mockReset()
+    .mockResolvedValue({ installed: false, info: null });
+  h.rsshubRoutesInstalled.mockReset().mockResolvedValue([]);
+  h.importOpml.mockReset().mockResolvedValue(4);
+  h.exportOpml.mockReset().mockResolvedValue("<opml/>");
+  h.saveTextFile.mockReset().mockResolvedValue(true);
 });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  useToasts.getState().clear();
+});
 
 describe("SettingsDialog", () => {
   it("resolves legacy 'search' deep-link to Semantic Search without crashing", async () => {
@@ -242,5 +280,145 @@ describe("SettingsDialog", () => {
     expect(container.textContent).not.toContain(
       i18n.t("settings.advanced.dedup"),
     );
+  });
+});
+
+describe("SettingsDialog guarded mutations and persisted settings rollback", () => {
+  it("rolls back SettingFlag toggle and raises an error toast when setSetting fails", async () => {
+    h.setSetting.mockRejectedValueOnce(new Error("disk full"));
+
+    const { container } = renderDialog("notifications");
+    const toggle = container.querySelector(
+      'input.s-toggle[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(toggle.checked).toBe(true); // fallback = true on first flag
+
+    fireEvent.click(toggle);
+
+    await waitFor(() => {
+      expect(toggle.checked).toBe(true);
+      expect(useToasts.getState().current?.tone).toBe("error");
+      expect(useToasts.getState().current?.text).toContain("disk full");
+    });
+  });
+
+  it("rolls back retention_days, net_concurrency, and net_timeout_sec on persistence failure", async () => {
+    const { container } = renderDialog("advanced");
+
+    // 1. retention_days select
+    h.setSetting.mockRejectedValueOnce(new Error("retention write failed"));
+    const selects = container.querySelectorAll("select.s-select");
+    const retentionSelect = selects[0] as HTMLSelectElement;
+    expect(retentionSelect.value).toBe("forever");
+
+    fireEvent.change(retentionSelect, { target: { value: "30" } });
+    await waitFor(() => {
+      expect(retentionSelect.value).toBe("forever");
+      expect(useToasts.getState().current?.tone).toBe("error");
+      expect(useToasts.getState().current?.text).toContain(
+        "retention write failed",
+      );
+    });
+
+    // 2. net_concurrency slider
+    useToasts.getState().clear();
+    h.setSetting.mockRejectedValueOnce(new Error("concurrency write failed"));
+    const sliders = container.querySelectorAll('input.s-slider[type="range"]');
+    const concurrencySlider = sliders[0] as HTMLInputElement;
+    expect(concurrencySlider.value).toBe("6");
+
+    fireEvent.change(concurrencySlider, { target: { value: "12" } });
+    fireEvent.pointerUp(concurrencySlider);
+    await waitFor(() => {
+      expect(concurrencySlider.value).toBe("6");
+      expect(useToasts.getState().current?.tone).toBe("error");
+      expect(useToasts.getState().current?.text).toContain(
+        "concurrency write failed",
+      );
+    });
+
+    // 3. net_timeout_sec slider
+    useToasts.getState().clear();
+    h.setSetting.mockRejectedValueOnce(new Error("timeout write failed"));
+    const timeoutSlider = sliders[1] as HTMLInputElement;
+    expect(timeoutSlider.value).toBe("30");
+
+    fireEvent.change(timeoutSlider, { target: { value: "60" } });
+    fireEvent.pointerUp(timeoutSlider);
+    await waitFor(() => {
+      expect(timeoutSlider.value).toBe("30");
+      expect(useToasts.getState().current?.tone).toBe("error");
+      expect(useToasts.getState().current?.text).toContain(
+        "timeout write failed",
+      );
+    });
+  });
+
+  it("disables OPML Import and Export buttons while async operations are in flight", async () => {
+    let resolveExport!: (xml: string) => void;
+    h.exportOpml.mockImplementationOnce(
+      () =>
+        new Promise<string>((res) => {
+          resolveExport = res;
+        }),
+    );
+
+    const { getByRole, container } = renderDialog("subscriptions");
+    const importBtn = getByRole("button", {
+      name: /Import OPML/,
+    }) as HTMLButtonElement;
+    const exportBtn = getByRole("button", {
+      name: /Export/,
+    }) as HTMLButtonElement;
+
+    fireEvent.click(exportBtn);
+    await waitFor(() => {
+      expect(exportBtn.disabled).toBe(true);
+      expect(importBtn.disabled).toBe(true);
+      expect(exportBtn.textContent).toContain("Exporting");
+    });
+
+    // Repeat click while exporting is ignored
+    fireEvent.click(exportBtn);
+    expect(h.exportOpml).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveExport("<opml/>");
+    });
+    await waitFor(() => {
+      expect(exportBtn.disabled).toBe(false);
+      expect(importBtn.disabled).toBe(false);
+    });
+
+    // Now test importOpml pending guard
+    let resolveImport!: (n: number) => void;
+    h.importOpml.mockImplementationOnce(
+      () =>
+        new Promise<number>((res) => {
+          resolveImport = res;
+        }),
+    );
+    const fileInput = container.querySelector(
+      'input[type="file"]',
+    ) as HTMLInputElement;
+    const file = new File(["<opml/>"], "feeds.opml", { type: "text/xml" });
+    Object.defineProperty(file, "text", {
+      value: async () => "<opml/>",
+    });
+
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    await waitFor(() => {
+      expect(importBtn.disabled).toBe(true);
+      expect(exportBtn.disabled).toBe(true);
+      expect(importBtn.textContent).toContain("Importing");
+    });
+
+    await act(async () => {
+      resolveImport(3);
+    });
+    await waitFor(() => {
+      expect(importBtn.disabled).toBe(false);
+      expect(exportBtn.disabled).toBe(false);
+    });
   });
 });
