@@ -5,6 +5,7 @@ import * as api from "../api";
 import { isComposingKey } from "../lib/ime";
 import { reportError } from "../toast";
 import ConfirmDialog from "./ConfirmDialog";
+import { Row, Slider, Toggle } from "./SettingsControls";
 
 /** Dedicated Triage & Dedup settings section: AI triage thresholds,
  *  Interest Profile tag weights, and Smart Deduplication controls
@@ -77,14 +78,18 @@ export default function TriageDedupSettingsSection({
     void qc.invalidateQueries({ queryKey: ["triage-low"] });
   };
 
-  const commitHigh = () => {
-    const safeLow = Math.min(low, Math.max(2, high - 1));
+  const commitHigh = (v: number) => {
+    const nextHigh = Math.min(9, Math.max(6, v));
+    const safeLow = Math.min(low, Math.max(2, nextHigh - 1));
+    if (nextHigh !== high) setHigh(nextHigh);
     if (safeLow !== low) setLow(safeLow);
-    void persist("triage_high_threshold", String(high));
+    void persist("triage_high_threshold", String(nextHigh));
     void persist("triage_low_threshold", String(safeLow));
   };
-  const commitLow = () => {
-    void persist("triage_low_threshold", String(low));
+  const commitLow = (v: number) => {
+    const nextLow = Math.min(high - 1, Math.max(2, v));
+    if (nextLow !== low) setLow(nextLow);
+    void persist("triage_low_threshold", String(nextLow));
   };
 
   const addSignal = async (weight: number) => {
@@ -145,106 +150,56 @@ export default function TriageDedupSettingsSection({
             </button>
           </div>
         )}
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">
-              {t("triage.autoOnRefresh")}
-            </div>
-            <div className="settings-row-desc">
-              {t("triage.autoOnRefreshDesc")}
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="s-toggle"
-              aria-label={t("triage.autoOnRefresh")}
-              checked={auto}
-              disabled={!seeded}
-              onChange={(e) => {
-                const v = e.target.checked;
-                setAuto(v);
-                void persist("triage_auto_on_refresh", v ? "1" : "0");
-              }}
-            />
-          </div>
-        </div>
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">
-              {t("triage.highThreshold")}
-            </div>
-            <div className="settings-row-desc">
-              {t("triage.highThresholdDesc")}
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="range"
-              className="s-slider"
-              aria-label={t("triage.highThreshold")}
-              min={6}
-              max={9}
-              step={0.5}
-              value={high}
-              disabled={!seeded}
-              onChange={(e) => {
-                const next = Math.min(9, Math.max(6, Number(e.target.value)));
-                setHigh(next);
-                if (next - 1 < low) setLow(Math.max(2, next - 1));
-              }}
-              onMouseUp={commitHigh}
-              onTouchEnd={commitHigh}
-              onKeyUp={(e) => {
-                if (
-                  e.key.startsWith("Arrow") ||
-                  e.key === "Home" ||
-                  e.key === "End"
-                ) {
-                  commitHigh();
-                }
-              }}
-            />
-          </div>
-        </div>
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">{t("triage.lowThreshold")}</div>
-            <div className="settings-row-desc">
-              {t("triage.lowThresholdDesc")}
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="range"
-              className="s-slider"
-              aria-label={t("triage.lowThreshold")}
-              min={2}
-              max={5.5}
-              step={0.5}
-              value={low}
-              disabled={!seeded}
-              onChange={(e) => {
-                const next = Math.min(
-                  high - 1,
-                  Math.max(2, Number(e.target.value)),
-                );
-                setLow(next);
-              }}
-              onMouseUp={commitLow}
-              onTouchEnd={commitLow}
-              onKeyUp={(e) => {
-                if (
-                  e.key.startsWith("Arrow") ||
-                  e.key === "Home" ||
-                  e.key === "End"
-                ) {
-                  commitLow();
-                }
-              }}
-            />
-          </div>
-        </div>
+        <Row
+          label={t("triage.autoOnRefresh")}
+          desc={t("triage.autoOnRefreshDesc")}
+        >
+          <Toggle
+            checked={auto}
+            disabled={!seeded}
+            onChange={(v) => {
+              setAuto(v);
+              void persist("triage_auto_on_refresh", v ? "1" : "0");
+            }}
+          />
+        </Row>
+        <Row
+          label={t("triage.highThreshold")}
+          desc={t("triage.highThresholdDesc")}
+        >
+          <Slider
+            value={high}
+            min={6}
+            max={9}
+            step={0.5}
+            disabled={!seeded}
+            showValue={false}
+            onChange={(v) => {
+              const next = Math.min(9, Math.max(6, v));
+              setHigh(next);
+              if (next - 1 < low) setLow(Math.max(2, next - 1));
+            }}
+            onCommit={commitHigh}
+          />
+        </Row>
+        <Row
+          label={t("triage.lowThreshold")}
+          desc={t("triage.lowThresholdDesc")}
+        >
+          <Slider
+            value={low}
+            min={2}
+            max={5.5}
+            step={0.5}
+            disabled={!seeded}
+            showValue={false}
+            onChange={(v) => {
+              const next = Math.min(high - 1, Math.max(2, v));
+              setLow(next);
+            }}
+            onCommit={commitLow}
+          />
+        </Row>
 
         <h4 className="settings-subtitle">
           {t("triage.interestProfileHeading")}
@@ -337,75 +292,54 @@ export default function TriageDedupSettingsSection({
         <h3 className="settings-group-title">
           {t("settings.triage.dedupTitle")}
         </h3>
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">
-              {t("settings.advanced.dedup")}
-            </div>
-            <div className="settings-row-desc">
-              {t("settings.advanced.dedupDesc")}
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              type="checkbox"
-              className="s-toggle"
-              aria-label={t("settings.advanced.dedup")}
-              checked={dedupEnabled}
-              onChange={(e) => {
-                const v = e.target.checked;
-                setDedupEnabled(v);
-                api.setSetting("dedup_enabled", v ? "1" : "0").catch(() => {});
-              }}
-            />
-          </div>
-        </div>
-        <div className="settings-row">
-          <div className="settings-row-text">
-            <div className="settings-row-label">
-              {t("settings.advanced.dedupMaxCandidates")}
-            </div>
-            <div className="settings-row-desc">
-              {t("settings.advanced.dedupMaxCandidatesDesc")}
-            </div>
-          </div>
-          <div className="settings-row-control">
-            <input
-              className="s-text-input"
-              aria-label={t("settings.advanced.dedupMaxCandidates")}
-              type="number"
-              min={10}
-              max={1000}
-              step={1}
-              disabled={!dedupCapLoaded}
-              value={dedupCap}
-              onChange={(e) => {
-                dedupCapEdited.current = true;
-                setDedupCap(e.target.value);
-              }}
-              onBlur={(e) => {
-                if (!dedupCapLoaded || !dedupCapEdited.current) return;
-                const raw = e.currentTarget.valueAsNumber;
-                const n = Number.isFinite(raw)
-                  ? Math.min(1000, Math.max(10, Math.round(raw)))
-                  : 100;
-                const next = String(n);
-                setDedupCap(next);
-                dedupSaveChain.current = dedupSaveChain.current.then(
-                  async () => {
-                    if (next === savedDedupCap.current) return;
-                    const ok = await persist(
-                      "dedup_max_candidates",
-                      next,
-                      t("settings.advanced.dedupMaxCandidates"),
-                    );
-                    if (ok) savedDedupCap.current = next;
-                  },
+        <Row
+          label={t("settings.advanced.dedup")}
+          desc={t("settings.advanced.dedupDesc")}
+        >
+          <Toggle
+            checked={dedupEnabled}
+            onChange={(v) => {
+              setDedupEnabled(v);
+              api.setSetting("dedup_enabled", v ? "1" : "0").catch(() => {});
+            }}
+          />
+        </Row>
+        <Row
+          label={t("settings.advanced.dedupMaxCandidates")}
+          desc={t("settings.advanced.dedupMaxCandidatesDesc")}
+        >
+          <input
+            className="s-text-input"
+            type="number"
+            min={10}
+            max={1000}
+            step={1}
+            disabled={!dedupCapLoaded}
+            value={dedupCap}
+            onChange={(e) => {
+              dedupCapEdited.current = true;
+              setDedupCap(e.target.value);
+            }}
+            onBlur={(e) => {
+              if (!dedupCapLoaded || !dedupCapEdited.current) return;
+              const raw = e.currentTarget.valueAsNumber;
+              const n = Number.isFinite(raw)
+                ? Math.min(1000, Math.max(10, Math.round(raw)))
+                : 100;
+              const next = String(n);
+              setDedupCap(next);
+              dedupSaveChain.current = dedupSaveChain.current.then(async () => {
+                if (next === savedDedupCap.current) return;
+                const ok = await persist(
+                  "dedup_max_candidates",
+                  next,
+                  t("settings.advanced.dedupMaxCandidates"),
                 );
-              }}
-            />
-          </div>
-        </div>
+                if (ok) savedDedupCap.current = next;
+              });
+            }}
+          />
+        </Row>
       </div>
     </>
   );

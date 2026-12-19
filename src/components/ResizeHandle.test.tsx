@@ -13,24 +13,6 @@ import { PANEL_BOUNDS, useUi } from "../store";
 import { toast as toastApi, useToasts } from "../toast";
 import type { ArticleSummary, Feed, Folder } from "../types";
 
-vi.hoisted(() => {
-  if (
-    typeof globalThis.localStorage === "undefined" ||
-    typeof globalThis.localStorage?.getItem !== "function"
-  ) {
-    const store = new Map<string, string>();
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => void store.set(k, String(v)),
-        removeItem: (k: string) => void store.delete(k),
-        clear: () => store.clear(),
-      },
-    });
-  }
-});
-
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async () => () => {}),

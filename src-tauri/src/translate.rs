@@ -591,24 +591,10 @@ pub fn ready(sel: Selection) -> AppResult<Backend> {
 
 impl Backend {
     /// Translate one batch of body HTML into `target`, returning the translated
-    /// HTML fragment (unsanitized — the caller sanitizes uniformly). `system` is
-    /// the LLM instruction prompt, ignored by the machine-translation engines.
-    pub async fn translate_batch(
-        &self,
-        client: &Client,
-        system: &str,
-        batch: &str,
-        target: &str,
-    ) -> AppResult<String> {
-        Ok(self
-            .translate_batch_usage(client, system, batch, target)
-            .await?
-            .0)
-    }
-
-    /// Same as [`Self::translate_batch`], but also returns the LLM's token
-    /// usage so the desktop app can bill it against the monthly budget.
-    /// Machine-translation engines report `None`.
+    /// HTML fragment (unsanitized — the caller sanitizes uniformly) and the
+    /// LLM's token usage so the desktop app can bill it against the monthly
+    /// budget. `system` is the LLM instruction prompt, ignored by the
+    /// machine-translation engines (which report `None` usage).
     pub async fn translate_batch_usage(
         &self,
         client: &Client,

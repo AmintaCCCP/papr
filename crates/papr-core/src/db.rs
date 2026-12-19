@@ -802,6 +802,8 @@ struct DbPoolInner {
     reader_count: usize,
     write_revision: AtomicU64,
     db_path: Option<PathBuf>,
+    #[cfg(test)]
+    writer_acquisitions: std::sync::atomic::AtomicUsize,
 }
 
 /// Computes a fast, zero-SQLite-query fingerprint of a file-backed database
@@ -967,6 +969,8 @@ impl DbPool {
                 reader_count,
                 write_revision: AtomicU64::new(1),
                 db_path,
+                #[cfg(test)]
+                writer_acquisitions: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -997,6 +1001,20 @@ impl DbPool {
     /// Number of reader connections currently idle and ready for checkout.
     pub fn available_readers(&self) -> usize {
         self.inner.reader_sem.available_permits()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writer_acquisitions(&self) -> usize {
+        self.inner
+            .writer_acquisitions
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_writer_acquisitions(&self) {
+        self.inner
+            .writer_acquisitions
+            .store(0, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Run a read-only closure on an idle reader connection inside
@@ -1058,6 +1076,10 @@ impl DbPool {
         F: FnOnce(&mut Connection) -> R + Send + 'static,
         R: Send + 'static,
     {
+        #[cfg(test)]
+        self.inner
+            .writer_acquisitions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let permit = self
             .inner
             .writer_sem
@@ -1361,19 +1383,88 @@ pub const PARSER_SOURCE_TYPES_IN: &str = "('x', 'xiaohongshu', 'kuaishou')";
 pub const NON_HTTP_SOURCE_TYPES: &str =
     "('newsletter', 'x', 'xiaohongshu', 'kuaishou', 'rsshub', 'html_selector', 'ai_dedup')";
 
+#[derive(Clone, Copy)]
+enum RefreshQueryScope {
+    All,
+    Due(i64),
+    Feed(i64),
+    Folder(i64),
+}
+
+fn query_scoped_refresh<T, F>(
+    conn: &Connection,
+    base_sql: &str,
+    has_where: bool,
+    feed_prefix: &str,
+    scope: RefreshQueryScope,
+    map_row: F,
+) -> AppResult<Vec<T>>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    let clause = if has_where { "AND" } else { "WHERE" };
+    let rows = match scope {
+        RefreshQueryScope::All => {
+            let mut stmt = conn.prepare(base_sql)?;
+            let rows = stmt
+                .query_map([], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        }
+        RefreshQueryScope::Due(global_min) => {
+            let sql = format!(
+                "{base_sql} {clause} COALESCE({feed_prefix}refresh_interval_min, ?1) < ?2\n\
+                 AND ( {feed_prefix}last_fetched_at IS NULL\n\
+                       OR (julianday('now') - julianday({feed_prefix}last_fetched_at)) * 1440.0\n\
+                          >= COALESCE({feed_prefix}refresh_interval_min, ?1) )"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![global_min, REFRESH_OFF_MINUTES], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        }
+        RefreshQueryScope::Feed(feed_id) => {
+            let sql = format!("{base_sql} {clause} {feed_prefix}id = ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![feed_id], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        }
+        RefreshQueryScope::Folder(folder_id) => {
+            let sql = format!("{base_sql} {clause} {feed_prefix}folder_id = ?1");
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![folder_id], map_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        }
+    };
+    Ok(rows)
+}
+
+fn map_feed_to_refresh(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedToRefresh> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+}
+
+fn query_http_feeds_to_refresh(
+    conn: &Connection,
+    scope: RefreshQueryScope,
+) -> AppResult<Vec<FeedToRefresh>> {
+    let base_sql = format!(
+        "SELECT id, feed_url, etag, last_modified FROM feeds\n         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES}"
+    );
+    query_scoped_refresh(conn, &base_sql, true, "", scope, map_feed_to_refresh)
+}
+
 /// All feeds that need an HTTP fetch. Newsletter, parser and rsshub sources
 /// are excluded — newsletters are polled over IMAP, parser feeds are fetched
 /// by the parser leg (see `refresh::poll_parsers`) and rsshub routes run
 /// through the local engine (see `refresh::poll_rsshub`); none of their
 /// feed_urls is a plain feed document a conditional GET could parse.
 pub fn feeds_to_refresh(conn: &Connection) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, feed_url, etag, last_modified FROM feeds\n         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES}"
-    ))?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_http_feeds_to_refresh(conn, RefreshQueryScope::All)
 }
 
 /// The "never auto-refresh" sentinel (minutes ≈ one year). The Settings panel
@@ -1388,15 +1479,7 @@ pub const REFRESH_OFF_MINUTES: i64 = 525_600;
 /// by the background scheduler; the manual refresh still fetches every feed via
 /// `feeds_to_refresh`.
 pub fn feeds_due_for_refresh(conn: &Connection, global_min: i64) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, feed_url, etag, last_modified FROM feeds\n         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES}\n           AND COALESCE(refresh_interval_min, ?1) < ?2\n           AND ( last_fetched_at IS NULL\n                 OR (julianday('now') - julianday(last_fetched_at)) * 1440.0\n                    >= COALESCE(refresh_interval_min, ?1) )"
-    ))?;
-    let rows = stmt
-        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_http_feeds_to_refresh(conn, RefreshQueryScope::Due(global_min))
 }
 
 /// Non-parser feeds for a single feed id — the per-feed manual refresh. An
@@ -1404,16 +1487,7 @@ pub fn feeds_due_for_refresh(conn: &Connection, global_min: i64) -> AppResult<Ve
 /// (a newsletter over IMAP, an X timeline via the parser leg, or an rsshub
 /// route via the engine leg).
 pub fn feeds_to_refresh_for_feed(conn: &Connection, feed_id: i64) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES} AND id = ?1"
-    ))?;
-    let rows = stmt
-        .query_map(params![feed_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_http_feeds_to_refresh(conn, RefreshQueryScope::Feed(feed_id))
 }
 
 /// Non-parser feeds in a folder — the per-folder manual refresh.
@@ -1421,16 +1495,7 @@ pub fn feeds_to_refresh_in_folder(
     conn: &Connection,
     folder_id: i64,
 ) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type NOT IN {NON_HTTP_SOURCE_TYPES} AND folder_id = ?1"
-    ))?;
-    let rows = stmt
-        .query_map(params![folder_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_http_feeds_to_refresh(conn, RefreshQueryScope::Folder(folder_id))
 }
 
 /// Set (or clear) a feed's per-feed refresh interval. `None` reverts the feed
@@ -1667,7 +1732,7 @@ pub fn edit_feed_url(
 // ─────────────────────────── newsletter sources ───────────────────────────
 
 /// One configured email-newsletter source: the backing feed plus its IMAP
-/// connection details. Mirrors the `commands::NewsletterSource` payload.
+/// connection details.
 pub struct NewsletterSourceRow {
     pub feed_id: i64,
     pub title: String,
@@ -1730,31 +1795,38 @@ pub fn list_newsletter_sources(conn: &Connection) -> AppResult<Vec<NewsletterSou
     Ok(rows)
 }
 
+fn map_newsletter_source(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(i64, crate::ingestion::newsletter::NewsletterConfig)> {
+    use crate::ingestion::newsletter::NewsletterConfig;
+    Ok((
+        r.get::<_, i64>(0)?,
+        NewsletterConfig {
+            host: r.get::<_, String>(1)?,
+            port: r.get::<_, i64>(2)? as u16,
+            username: r.get::<_, String>(3)?,
+            password: r.get::<_, String>(4)?,
+            folder: r.get::<_, String>(5)?,
+        },
+    ))
+}
+
+fn query_newsletter_sources(
+    conn: &Connection,
+    scope: RefreshQueryScope,
+) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
+    const BASE_SQL: &str = "SELECT s.feed_id, s.host, s.port, s.username, s.password, s.folder
+         FROM newsletter_sources s JOIN feeds f ON f.id = s.feed_id";
+    query_scoped_refresh(conn, BASE_SQL, false, "f.", scope, map_newsletter_source)
+}
+
 /// `(feed_id, IMAP config)` for every newsletter source — the work list the
 /// refresh scheduler polls each cycle. Returning a `NewsletterConfig` directly
 /// spares the caller a field-by-field rebuild.
 pub fn newsletter_sources_to_poll(
     conn: &Connection,
 ) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
-    use crate::ingestion::newsletter::NewsletterConfig;
-    let mut stmt = conn.prepare(
-        "SELECT feed_id, host, port, username, password, folder FROM newsletter_sources",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                NewsletterConfig {
-                    host: r.get::<_, String>(1)?,
-                    port: r.get::<_, i64>(2)? as u16,
-                    username: r.get::<_, String>(3)?,
-                    password: r.get::<_, String>(4)?,
-                    folder: r.get::<_, String>(5)?,
-                },
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_newsletter_sources(conn, RefreshQueryScope::All)
 }
 
 /// `(feed_id, IMAP config)` for newsletter sources that are *due* to be polled,
@@ -1764,30 +1836,7 @@ pub fn newsletter_sources_due_to_poll(
     conn: &Connection,
     global_min: i64,
 ) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
-    use crate::ingestion::newsletter::NewsletterConfig;
-    let mut stmt = conn.prepare(
-        "SELECT s.feed_id, s.host, s.port, s.username, s.password, s.folder
-         FROM newsletter_sources s JOIN feeds f ON f.id = s.feed_id
-         WHERE COALESCE(f.refresh_interval_min, ?1) < ?2
-           AND ( f.last_fetched_at IS NULL
-                 OR (julianday('now') - julianday(f.last_fetched_at)) * 1440.0
-                    >= COALESCE(f.refresh_interval_min, ?1) )",
-    )?;
-    let rows = stmt
-        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                NewsletterConfig {
-                    host: r.get::<_, String>(1)?,
-                    port: r.get::<_, i64>(2)? as u16,
-                    username: r.get::<_, String>(3)?,
-                    password: r.get::<_, String>(4)?,
-                    folder: r.get::<_, String>(5)?,
-                },
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_newsletter_sources(conn, RefreshQueryScope::Due(global_min))
 }
 
 /// `(feed_id, IMAP config)` for a single newsletter source — the per-feed
@@ -1796,26 +1845,7 @@ pub fn newsletter_sources_for_feed(
     conn: &Connection,
     feed_id: i64,
 ) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
-    use crate::ingestion::newsletter::NewsletterConfig;
-    let mut stmt = conn.prepare(
-        "SELECT feed_id, host, port, username, password, folder
-         FROM newsletter_sources WHERE feed_id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![feed_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                NewsletterConfig {
-                    host: r.get::<_, String>(1)?,
-                    port: r.get::<_, i64>(2)? as u16,
-                    username: r.get::<_, String>(3)?,
-                    password: r.get::<_, String>(4)?,
-                    folder: r.get::<_, String>(5)?,
-                },
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_newsletter_sources(conn, RefreshQueryScope::Feed(feed_id))
 }
 
 /// `(feed_id, IMAP config)` for the newsletter sources in a folder — the
@@ -1824,27 +1854,7 @@ pub fn newsletter_sources_in_folder(
     conn: &Connection,
     folder_id: i64,
 ) -> AppResult<Vec<(i64, crate::ingestion::newsletter::NewsletterConfig)>> {
-    use crate::ingestion::newsletter::NewsletterConfig;
-    let mut stmt = conn.prepare(
-        "SELECT s.feed_id, s.host, s.port, s.username, s.password, s.folder
-         FROM newsletter_sources s JOIN feeds f ON f.id = s.feed_id
-         WHERE f.folder_id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![folder_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                NewsletterConfig {
-                    host: r.get::<_, String>(1)?,
-                    port: r.get::<_, i64>(2)? as u16,
-                    username: r.get::<_, String>(3)?,
-                    password: r.get::<_, String>(4)?,
-                    folder: r.get::<_, String>(5)?,
-                },
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_newsletter_sources(conn, RefreshQueryScope::Folder(folder_id))
 }
 
 /// Remove a newsletter source. Deleting the `feeds` row cascades to both
@@ -2342,18 +2352,23 @@ pub fn filter_known_or_tombstoned_guids(
     Ok(known)
 }
 
+fn map_parser_feed(r: &rusqlite::Row<'_>) -> rusqlite::Result<ParserFeed> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+}
+
+fn query_parser_feeds(conn: &Connection, scope: RefreshQueryScope) -> AppResult<Vec<ParserFeed>> {
+    let base_sql = format!(
+        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN}"
+    );
+    query_scoped_refresh(conn, &base_sql, true, "", scope, map_parser_feed)
+}
+
 /// `(feed_id, source_type, feed_url)` for every parser feed, the shape the
 /// parser leg of `refresh_core` needs — `source_type` names the parser that
 /// owns the feed and the feed_url carries its handle / profile id. No
 /// revalidators exist: the upstream APIs send no conditional-GET headers.
 pub fn parser_feeds_to_refresh(conn: &Connection) -> AppResult<Vec<ParserFeed>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN}"
-    ))?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_parser_feeds(conn, RefreshQueryScope::All)
 }
 
 /// Parser feeds that are *due*, applying the same per-feed/global interval
@@ -2363,45 +2378,19 @@ pub fn parser_feeds_due_for_refresh(
     conn: &Connection,
     global_min: i64,
 ) -> AppResult<Vec<ParserFeed>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN}
-         AND COALESCE(refresh_interval_min, ?1) < ?2
-         AND ( last_fetched_at IS NULL
-               OR (julianday('now') - julianday(last_fetched_at)) * 1440.0
-                  >= COALESCE(refresh_interval_min, ?1) )"
-    ))?;
-    let rows = stmt
-        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_parser_feeds(conn, RefreshQueryScope::Due(global_min))
 }
 
 /// `(feed_id, source_type, feed_url)` for one parser feed by id — the
 /// per-feed manual refresh. Empty when the id is not a parser feed.
 pub fn parser_feeds_for_feed(conn: &Connection, feed_id: i64) -> AppResult<Vec<ParserFeed>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN} AND id = ?1"
-    ))?;
-    let rows = stmt
-        .query_map(params![feed_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_parser_feeds(conn, RefreshQueryScope::Feed(feed_id))
 }
 
 /// `(feed_id, source_type, feed_url)` for the parser feeds in a folder —
 /// the per-folder manual refresh.
 pub fn parser_feeds_in_folder(conn: &Connection, folder_id: i64) -> AppResult<Vec<ParserFeed>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, source_type, feed_url FROM feeds WHERE source_type IN {PARSER_SOURCE_TYPES_IN} AND folder_id = ?1"
-    ))?;
-    let rows = stmt
-        .query_map(params![folder_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_parser_feeds(conn, RefreshQueryScope::Folder(folder_id))
 }
 
 // ─────────────────────────── rsshub routes ───────────────────────────
@@ -2561,18 +2550,21 @@ pub fn rsshub_enabled_env(conn: &Connection) -> BTreeMap<String, String> {
     merged
 }
 
+fn query_rsshub_feeds(
+    conn: &Connection,
+    scope: RefreshQueryScope,
+) -> AppResult<Vec<FeedToRefresh>> {
+    const BASE_SQL: &str =
+        "SELECT id, feed_url, etag, last_modified FROM feeds WHERE source_type = 'rsshub'";
+    query_scoped_refresh(conn, BASE_SQL, true, "", scope, map_feed_to_refresh)
+}
+
 /// `(feed_id, feed_url, etag, last_modified)` for every rsshub feed —
 /// the shape the engine leg of `refresh_core` needs. Unlike parser feeds the
 /// engine serves real conditional-GET headers, so the revalidators travel
 /// along ([`FeedToRefresh`]).
 pub fn rsshub_feeds_to_refresh(conn: &Connection) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, feed_url, etag, last_modified FROM feeds WHERE source_type = 'rsshub'",
-    )?;
-    let rows = stmt
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_rsshub_feeds(conn, RefreshQueryScope::All)
 }
 
 /// rsshub feeds that are *due*, applying the same per-feed/global interval
@@ -2582,48 +2574,18 @@ pub fn rsshub_feeds_due_for_refresh(
     conn: &Connection,
     global_min: i64,
 ) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, feed_url, etag, last_modified FROM feeds WHERE source_type = 'rsshub'
-         AND COALESCE(refresh_interval_min, ?1) < ?2
-         AND ( last_fetched_at IS NULL
-               OR (julianday('now') - julianday(last_fetched_at)) * 1440.0
-                  >= COALESCE(refresh_interval_min, ?1) )",
-    )?;
-    let rows = stmt
-        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_rsshub_feeds(conn, RefreshQueryScope::Due(global_min))
 }
 
 /// rsshub feeds for a single feed id — the per-feed manual refresh. Empty
 /// when the id is not an rsshub feed.
 pub fn rsshub_feeds_for_feed(conn: &Connection, feed_id: i64) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type = 'rsshub' AND id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![feed_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_rsshub_feeds(conn, RefreshQueryScope::Feed(feed_id))
 }
 
 /// rsshub feeds in a folder — the per-folder manual refresh.
 pub fn rsshub_feeds_in_folder(conn: &Connection, folder_id: i64) -> AppResult<Vec<FeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, feed_url, etag, last_modified FROM feeds
-         WHERE source_type = 'rsshub' AND folder_id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![folder_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_rsshub_feeds(conn, RefreshQueryScope::Folder(folder_id))
 }
 
 // ─────────────────────────── html_selector_recipes ───────────────────────────
@@ -2732,29 +2694,35 @@ pub fn update_html_selector_feed_recipe(
     Ok(())
 }
 
-/// Every `html_selector` feed paired with its recipe — for `RefreshScope::All`.
-pub fn html_selector_feeds_to_refresh(
+fn map_html_selector_feed(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<HtmlSelectorFeedToRefresh> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        row_to_html_selector_recipe(r, 3)?,
+    ))
+}
+
+fn query_html_selector_feeds(
     conn: &Connection,
+    scope: RefreshQueryScope,
 ) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.etag, f.last_modified,
+    const BASE_SQL: &str = "SELECT f.id, f.etag, f.last_modified,
                 r.target_url, r.item_selector, r.title_selector, r.link_selector,
                 r.summary_selector, r.date_selector, r.image_selector, r.link_attr
            FROM feeds f
            JOIN html_selector_recipes r ON r.feed_id = f.id
-          WHERE f.source_type = 'html_selector'",
-    )?;
-    let rows = stmt
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                row_to_html_selector_recipe(r, 3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+          WHERE f.source_type = 'html_selector'";
+    query_scoped_refresh(conn, BASE_SQL, true, "f.", scope, map_html_selector_feed)
+}
+
+/// Every `html_selector` feed paired with its recipe — for `RefreshScope::All`.
+pub fn html_selector_feeds_to_refresh(
+    conn: &Connection,
+) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
+    query_html_selector_feeds(conn, RefreshQueryScope::All)
 }
 
 /// `html_selector` feeds due for refresh, using the same per-feed/global
@@ -2763,29 +2731,7 @@ pub fn html_selector_feeds_due_for_refresh(
     conn: &Connection,
     global_min: i64,
 ) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.etag, f.last_modified,
-                r.target_url, r.item_selector, r.title_selector, r.link_selector,
-                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
-           FROM feeds f
-           JOIN html_selector_recipes r ON r.feed_id = f.id
-          WHERE f.source_type = 'html_selector'
-            AND COALESCE(f.refresh_interval_min, ?1) < ?2
-            AND ( f.last_fetched_at IS NULL
-                  OR (julianday('now') - julianday(f.last_fetched_at)) * 1440.0
-                     >= COALESCE(f.refresh_interval_min, ?1) )",
-    )?;
-    let rows = stmt
-        .query_map(params![global_min, REFRESH_OFF_MINUTES], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                row_to_html_selector_recipe(r, 3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_html_selector_feeds(conn, RefreshQueryScope::Due(global_min))
 }
 
 /// Single `html_selector` feed by id — for `RefreshScope::Feed`.
@@ -2793,25 +2739,7 @@ pub fn html_selector_feeds_for_feed(
     conn: &Connection,
     feed_id: i64,
 ) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.etag, f.last_modified,
-                r.target_url, r.item_selector, r.title_selector, r.link_selector,
-                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
-           FROM feeds f
-           JOIN html_selector_recipes r ON r.feed_id = f.id
-          WHERE f.source_type = 'html_selector' AND f.id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![feed_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                row_to_html_selector_recipe(r, 3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_html_selector_feeds(conn, RefreshQueryScope::Feed(feed_id))
 }
 
 /// `html_selector` feeds inside a folder — for `RefreshScope::Folder`.
@@ -2819,25 +2747,7 @@ pub fn html_selector_feeds_in_folder(
     conn: &Connection,
     folder_id: i64,
 ) -> AppResult<Vec<HtmlSelectorFeedToRefresh>> {
-    let mut stmt = conn.prepare(
-        "SELECT f.id, f.etag, f.last_modified,
-                r.target_url, r.item_selector, r.title_selector, r.link_selector,
-                r.summary_selector, r.date_selector, r.image_selector, r.link_attr
-           FROM feeds f
-           JOIN html_selector_recipes r ON r.feed_id = f.id
-          WHERE f.source_type = 'html_selector' AND f.folder_id = ?1",
-    )?;
-    let rows = stmt
-        .query_map(params![folder_id], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                row_to_html_selector_recipe(r, 3)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+    query_html_selector_feeds(conn, RefreshQueryScope::Folder(folder_id))
 }
 
 // ─────────────────────────── articles ───────────────────────────
@@ -4033,21 +3943,6 @@ pub fn upsert_article_embeddings_batch_ids(
     })
 }
 
-/// Persist a batch of freshly computed article embeddings in one outer
-/// transaction with a preloaded [`crate::topics::TopicBatchMatcher`].
-///
-/// Each article runs inside its own nested `embedding_and_score` savepoint so a
-/// single failing article never rolls back valid sibling rows in the batch.
-pub fn upsert_article_embeddings_batch(
-    conn: &Connection,
-    model_id: &str,
-    items: &[(i64, usize, String, Vec<u8>)],
-) -> AppResult<usize> {
-    Ok(upsert_article_embeddings_batch_ids(conn, model_id, items)?
-        .ids
-        .len())
-}
-
 fn upsert_article_embedding_inner(
     conn: &Connection,
     article_id: i64,
@@ -4227,33 +4122,6 @@ fn stream_flat_embeddings(
         index.push_raw_blob(article_id, row_dim, blob);
     }
     Ok(index)
-}
-
-/// All stored vectors for one model, decoded and ready for cosine scoring.
-///
-/// Stale rows are not filtered here. Hashing every indexed article costs about
-/// thirty times the load itself and this is the hot path of semantic search,
-/// related articles and the CLI, so callers rank first and drop stale rows
-/// among the candidates that can reach their result with
-/// [`fresh_embedding_ids`].
-pub fn load_all_embeddings_for_model(
-    conn: &Connection,
-    model_id: &str,
-) -> AppResult<Vec<(i64, Vec<f32>)>> {
-    let mut stmt = conn.prepare(
-        "SELECT article_id, vector FROM article_embeddings WHERE model_id = ?1",
-    )?;
-    let rows = stmt.query_map(params![model_id], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (id, blob) = row?;
-        if let Some(vec) = crate::embeddings::decode_f32_le(&blob) {
-            out.push((id, vec));
-        }
-    }
-    Ok(out)
 }
 
 /// SQLite binds at most 32,766 parameters per statement, so `IN (?,?,…)`
@@ -6117,18 +5985,6 @@ pub fn list_all_highlights(conn: &Connection) -> AppResult<Vec<HighlightWithArti
     Ok(rows)
 }
 
-/// Fetch one highlight by id, if it exists.
-#[allow(dead_code)] // exercised by the db tests; kept as a complete CRUD API.
-pub fn get_highlight(conn: &Connection, id: i64) -> AppResult<Option<Highlight>> {
-    Ok(conn
-        .query_row(
-            &format!("SELECT {HIGHLIGHT_COLS} FROM highlights WHERE id = ?1"),
-            params![id],
-            row_to_highlight,
-        )
-        .optional()?)
-}
-
 /// Replace a highlight's note text (an empty string clears it).
 pub fn update_highlight_note(conn: &Connection, id: i64, note: &str) -> AppResult<()> {
     conn.execute(
@@ -6490,36 +6346,6 @@ pub fn export_ai_usage_csv(conn: &Connection, days: i64) -> AppResult<String> {
     Ok(out)
 }
 
-/// The ledger rows for a rolling window, newest first (CLI table + tests).
-pub fn list_ai_usage(conn: &Connection, days: i64) -> AppResult<Vec<AiUsageRecord>> {
-    let sql = format!(
-        "SELECT id, task_kind, tier, provider, model, is_local, input_tokens, output_tokens,
-                estimated_usd, is_estimated, latency_ms, status, created_at
-         FROM ai_usage_logs WHERE {USAGE_WINDOW_SQL} ORDER BY id DESC"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params![days], |r| {
-            Ok(AiUsageRecord {
-                id: r.get(0)?,
-                task_kind: r.get(1)?,
-                tier: r.get(2)?,
-                provider: r.get(3)?,
-                model: r.get(4)?,
-                is_local: r.get::<_, i64>(5)? != 0,
-                input_tokens: r.get(6)?,
-                output_tokens: r.get(7)?,
-                estimated_usd: r.get(8)?,
-                is_estimated: r.get::<_, i64>(9)? != 0,
-                latency_ms: r.get(10)?,
-                status: r.get(11)?,
-                created_at: r.get(12)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
 // ─────────────────────────── storage ───────────────────────────
 
 /// `(database bytes, article count, feed count)` for the storage panel.
@@ -6668,25 +6494,6 @@ pub fn latest_fetch(conn: &Connection) -> AppResult<Option<String>> {
 
 // ─────────────────────────── sync ───────────────────────────
 
-/// Local article id for a given source URL — used to reconcile remote state.
-pub fn article_id_by_url(conn: &Connection, url: &str) -> AppResult<Option<i64>> {
-    Ok(conn
-        .query_row(
-            "SELECT id FROM articles WHERE url = ?1 LIMIT 1",
-            params![url],
-            |r| r.get(0),
-        )
-        .optional()?)
-}
-
-pub fn set_remote_id(conn: &Connection, article_id: i64, remote_id: &str) -> AppResult<()> {
-    conn.execute(
-        "UPDATE articles SET remote_id = ?2 WHERE id = ?1",
-        params![article_id, remote_id],
-    )?;
-    Ok(())
-}
-
 /// Assign `remote_id` for each `(url, remote_id)` pair whose URL matches a
 /// local article, inside a single transaction using prepared statements.
 /// Returns the number of matched articles updated.
@@ -6715,20 +6522,6 @@ where
     }
     tx.commit()?;
     Ok(updated)
-}
-
-/// Apply remote read/starred state to a local article.
-pub fn set_sync_state(
-    conn: &Connection,
-    article_id: i64,
-    read: bool,
-    starred: bool,
-) -> AppResult<()> {
-    conn.execute(
-        "UPDATE articles SET is_read = ?2, is_starred = ?3 WHERE id = ?1",
-        params![article_id, read, starred],
-    )?;
-    Ok(())
 }
 
 /// Resolve a set of feed URLs to the ids of the local feeds that carry them,
@@ -6913,17 +6706,6 @@ pub fn create_ai_session(conn: &Connection, id: &str, title: &str) -> AppResult<
     Ok(row)
 }
 
-pub fn ensure_ai_session(conn: &Connection, id: &str, default_title: &str) -> AppResult<()> {
-    conn.execute(
-        "INSERT INTO ai_chat_sessions(id, title) VALUES (?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET
-           title = CASE WHEN trim(title) = '' THEN excluded.title ELSE title END,
-           updated_at = datetime('now')",
-        params![id, default_title],
-    )?;
-    Ok(())
-}
-
 pub fn rename_ai_session(conn: &Connection, id: &str, title: &str) -> AppResult<()> {
     conn.execute(
         "UPDATE ai_chat_sessions SET title = ?2, updated_at = datetime('now') WHERE id = ?1",
@@ -6958,27 +6740,6 @@ pub fn list_ai_messages(conn: &Connection, session_id: &str) -> AppResult<Vec<Ai
         })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
-}
-
-pub fn append_ai_message(
-    conn: &Connection,
-    session_id: &str,
-    role: &str,
-    content: &str,
-    contexts_json: Option<&str>,
-    tools_json: Option<&str>,
-) -> AppResult<i64> {
-    conn.execute(
-        "INSERT INTO ai_chat_messages(session_id, role, content, contexts_json, tools_json)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![session_id, role, content, contexts_json, tools_json],
-    )?;
-    let msg_id = conn.last_insert_rowid();
-    conn.execute(
-        "UPDATE ai_chat_sessions SET updated_at = datetime('now') WHERE id = ?1",
-        params![session_id],
-    )?;
-    Ok(msg_id)
 }
 
 /// Atomically ensure the session exists and append both the user turn and the
@@ -7776,7 +7537,7 @@ pub fn undo_dedup_run(conn: &Connection, run_id: &str) -> AppResult<UndoDedupRes
 // ─────────────────────────── AI triage (PR-03) ───────────────────────────
 
 /// One article's result ready to persist. `ai_tags` carries display strings;
-/// the normalized lookup rows are passed alongside in `upsert_article_triage`.
+/// the normalized lookup rows are passed alongside in `upsert_article_triage_with_matcher`.
 pub struct NewArticleTriage<'a> {
     pub status: &'a str,
     pub base_score: Option<f64>,
@@ -7787,21 +7548,11 @@ pub struct NewArticleTriage<'a> {
     pub model_used: &'a str,
 }
 
-/// Persist one triage result and replace the article's tag rows, atomically.
-/// Never touches `articles.is_read` — that is the core Anti-FOMO invariant.
-pub fn upsert_article_triage(
-    conn: &Connection,
-    article_id: i64,
-    row: &NewArticleTriage<'_>,
-    tags: &[(String, String)],
-) -> AppResult<()> {
-    upsert_article_triage_inner(conn, article_id, row, tags, None)
-}
-
-/// Batch-friendly variant of [`upsert_article_triage`] that reuses a preloaded
-/// [`crate::topics::TopicBatchMatcher`], updating its in-memory tag document
-/// frequencies as `article_ai_tags` is replaced so `broad_seeds` stays
-/// identical to per-article database scans.
+/// Persist one triage result and replace the article's tag rows, atomically,
+/// reusing a preloaded [`crate::topics::TopicBatchMatcher`] and updating its
+/// in-memory tag document frequencies as `article_ai_tags` is replaced so
+/// `broad_seeds` stays identical to per-article database scans. Never touches
+/// `articles.is_read` — that is the core Anti-FOMO invariant.
 pub fn upsert_article_triage_with_matcher(
     conn: &Connection,
     article_id: i64,
@@ -7809,32 +7560,12 @@ pub fn upsert_article_triage_with_matcher(
     tags: &[(String, String)],
     matcher: &mut crate::topics::TopicBatchMatcher,
 ) -> AppResult<()> {
-    upsert_article_triage_inner(conn, article_id, row, tags, Some(matcher))
-}
-
-fn upsert_article_triage_inner(
-    conn: &Connection,
-    article_id: i64,
-    row: &NewArticleTriage<'_>,
-    tags: &[(String, String)],
-    mut matcher: Option<&mut crate::topics::TopicBatchMatcher>,
-) -> AppResult<()> {
     let tags_json = serde_json::to_string(&row.ai_tags).unwrap_or_else(|_| "[]".into());
-    let old_tags: Option<HashSet<String>> = if matcher.is_some() {
-        Some(
-            article_ai_tags(conn, article_id)?
-                .into_iter()
-                .map(|(norm, _)| norm)
-                .collect(),
-        )
-    } else {
-        None
-    };
-    let new_tags: Option<HashSet<String>> = if matcher.is_some() {
-        Some(tags.iter().map(|(norm, _)| norm.clone()).collect())
-    } else {
-        None
-    };
+    let old_tags: HashSet<String> = article_ai_tags(conn, article_id)?
+        .into_iter()
+        .map(|(norm, _)| norm)
+        .collect();
+    let new_tags: HashSet<String> = tags.iter().map(|(norm, _)| norm.clone()).collect();
     let mut matcher_updated = false;
     let result = savepoint(conn, "upsert_article_triage", || {
         conn.execute(
@@ -7883,24 +7614,13 @@ fn upsert_article_triage_inner(
         // the same savepoint because `apply_triage_results` may already have
         // added the pinned-topic +1.0 to this score: the bonus and the
         // membership that justifies it land together or not at all.
-        match matcher.as_deref_mut() {
-            Some(m) => {
-                if let (Some(old), Some(new)) = (old_tags.as_ref(), new_tags.as_ref()) {
-                    m.replace_article_tags(old, new);
-                    matcher_updated = true;
-                }
-                let _ = m.match_article(conn, article_id)?;
-            }
-            None => {
-                let _ = crate::topics::match_single_article_all_topics(conn, article_id)?;
-            }
-        }
+        matcher.replace_article_tags(&old_tags, &new_tags);
+        matcher_updated = true;
+        let _ = matcher.match_article(conn, article_id)?;
         Ok(())
     });
     if result.is_err() && matcher_updated {
-        if let (Some(m), Some(old), Some(new)) = (matcher, old_tags.as_ref(), new_tags.as_ref()) {
-            m.replace_article_tags(new, old);
-        }
+        matcher.replace_article_tags(&new_tags, &old_tags);
     }
     result
 }
@@ -8736,144 +8456,6 @@ pub fn list_topics_for_matching(conn: &Connection) -> AppResult<Vec<TopicMatchCo
     Ok(rows)
 }
 
-/// One row per lane for the library's topic overview: real 14-day aggregates
-/// on top of `list_topics`. Day buckets match the timeline's
-/// `substr(COALESCE(published_at, fetched_at), 1, 10)` so the heat strip and
-/// the timeline agree on which day an article belongs to.
-pub fn list_topic_overviews(conn: &Connection) -> AppResult<Vec<TopicOverview>> {
-    // One read snapshot for the definition and every aggregate, and one UTC
-    // base day for all of them: evaluated per statement, `date('now')` can
-    // straddle midnight and bucket the same article differently in two reads.
-    let tx = conn.unchecked_transaction()?;
-    let (today, floor): (String, String) = tx.query_row(
-        "SELECT date('now'), date('now', '-13 days')",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let topics = list_topics(&tx)?;
-    if topics.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut daily: HashMap<i64, [i64; 14]> = HashMap::new();
-    let mut stmt = tx.prepare(
-        "SELECT ta.topic_id,
-                CAST(julianday(?1) -
-                     julianday(substr(COALESCE(a.published_at, a.fetched_at), 1, 10))
-                     AS INTEGER) AS ago,
-                COUNT(*)
-           FROM topic_articles ta
-           JOIN articles a ON a.id = ta.article_id
-          WHERE substr(COALESCE(a.published_at, a.fetched_at), 1, 10) >= ?2
-          GROUP BY ta.topic_id, ago",
-    )?;
-    let rows = stmt.query_map(params![today, floor], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
-    })?;
-    for row in rows {
-        let (topic_id, ago, n) = row?;
-        // A future-dated article counts as today rather than falling outside.
-        let idx = 13 - ago.clamp(0, 13);
-        daily.entry(topic_id).or_insert([0; 14])[idx as usize] += n;
-    }
-
-    // Unread high-signal backlog: triage `high` or a pinned milestone.
-    let mut signal: HashMap<i64, i64> = HashMap::new();
-    let mut stmt = tx.prepare(
-        "SELECT ta.topic_id, COUNT(DISTINCT ta.article_id)
-           FROM topic_articles ta
-           JOIN articles a ON a.id = ta.article_id
-           LEFT JOIN article_triage tr ON tr.article_id = ta.article_id
-           LEFT JOIN topic_milestones m
-                  ON m.topic_id = ta.topic_id AND m.article_id = ta.article_id
-          WHERE a.is_read = 0
-            AND substr(COALESCE(a.published_at, a.fetched_at), 1, 10) >= ?1
-            AND (tr.status = 'high' OR m.article_id IS NOT NULL)
-          GROUP BY ta.topic_id",
-    )?;
-    let rows =
-        stmt.query_map(params![floor], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
-    for row in rows {
-        let (topic_id, n) = row?;
-        signal.insert(topic_id, n);
-    }
-
-    let mut top_tags: HashMap<i64, Vec<String>> = HashMap::new();
-    let mut stmt = tx.prepare(
-        "SELECT ta.topic_id, MAX(t.tag_display), COUNT(*) AS n
-           FROM topic_articles ta
-           JOIN articles a ON a.id = ta.article_id
-           JOIN article_ai_tags t ON t.article_id = ta.article_id
-          WHERE substr(COALESCE(a.published_at, a.fetched_at), 1, 10) >= ?1
-          GROUP BY ta.topic_id, t.tag_norm
-          ORDER BY ta.topic_id, n DESC, t.tag_norm",
-    )?;
-    let rows =
-        stmt.query_map(params![floor], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-    for row in rows {
-        let (topic_id, display) = row?;
-        let list = top_tags.entry(topic_id).or_default();
-        if list.len() < 3 {
-            list.push(display);
-        }
-    }
-
-    let mut milestones: HashMap<i64, Vec<TopicOverviewMilestone>> = HashMap::new();
-    let mut stmt = tx.prepare(
-        // Same bucket rule as the counts: a future-dated article is "today".
-        "SELECT m.topic_id, m.article_id, a.title,
-                MIN(substr(COALESCE(a.published_at, a.fetched_at), 1, 10), ?1), m.note
-           FROM topic_milestones m
-           JOIN articles a ON a.id = m.article_id
-          WHERE substr(COALESCE(a.published_at, a.fetched_at), 1, 10) >= ?2
-          ORDER BY m.topic_id, a.id DESC",
-    )?;
-    let rows = stmt.query_map(params![today, floor], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            TopicOverviewMilestone {
-                article_id: r.get(1)?,
-                title: r.get(2)?,
-                date: r.get(3)?,
-                note: r.get(4)?,
-            },
-        ))
-    })?;
-    for row in rows {
-        let (topic_id, milestone) = row?;
-        milestones.entry(topic_id).or_default().push(milestone);
-    }
-
-    let mut out = Vec::with_capacity(topics.len());
-    for topic in topics {
-        let topic_id = topic.id;
-        let counts = daily.remove(&topic_id).unwrap_or([0; 14]);
-        let today_count = counts[13];
-        let recent_3d_count: i64 = counts[10..].iter().sum();
-        let prev_3d_count: i64 = counts[7..10].iter().sum();
-        let delta_pct = (prev_3d_count > 0).then(|| {
-            ((recent_3d_count - prev_3d_count) as f64 / prev_3d_count as f64 * 1000.0).round()
-                / 10.0
-        });
-        let attention_score = crate::topics::attention_score(
-            recent_3d_count,
-            signal.remove(&topic_id).unwrap_or(0),
-        );
-        out.push(TopicOverview {
-            topic,
-            daily_counts_14d: counts.to_vec(),
-            today_count,
-            recent_3d_count,
-            prev_3d_count,
-            delta_pct,
-            attention_score,
-            top_tags: top_tags.remove(&topic_id).unwrap_or_default(),
-            milestones_14d: milestones.remove(&topic_id).unwrap_or_default(),
-        });
-    }
-    Ok(out)
-}
-
 pub fn get_topic(conn: &Connection, id: i64) -> AppResult<Option<Topic>> {
     Ok(conn
         .prepare(&format!("{TOPIC_SELECT} WHERE t.id = ?1"))?
@@ -8985,16 +8567,6 @@ pub fn topic_centroid(conn: &Connection, id: i64) -> AppResult<Option<TopicCentr
         .and_then(|(blob, model, dim)| blob.map(|b| (b, model, dim))))
 }
 
-pub fn set_topic_threshold(conn: &Connection, id: i64, threshold: f64) -> AppResult<()> {
-    conn.execute(
-        "UPDATE topics SET threshold = ?2,
-            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-         WHERE id = ?1",
-        params![id, threshold],
-    )?;
-    Ok(())
-}
-
 /// Run `body` inside a SAVEPOINT, so the steps either all land or none do,
 /// and the wrapper composes inside a caller's transaction (the outer one still
 /// owns the commit there). With no enclosing transaction the RELEASE is the
@@ -9043,32 +8615,6 @@ pub fn replace_topic_matches(
         }
         Ok(())
     })
-}
-
-/// Insert or remove one article's match for one topic (incremental path).
-pub fn upsert_topic_match(
-    conn: &Connection,
-    topic_id: i64,
-    article_id: i64,
-    score: f64,
-    source: &str,
-    tag: Option<&str>,
-) -> AppResult<()> {
-    conn.execute(
-        "INSERT OR REPLACE INTO topic_articles
-            (topic_id, article_id, match_score, match_source, matched_tag, matched_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
-        params![topic_id, article_id, score, source, tag],
-    )?;
-    Ok(())
-}
-
-pub fn delete_topic_match(conn: &Connection, topic_id: i64, article_id: i64) -> AppResult<()> {
-    conn.execute(
-        "DELETE FROM topic_articles WHERE topic_id = ?1 AND article_id = ?2",
-        params![topic_id, article_id],
-    )?;
-    Ok(())
 }
 
 /// Remove one article from every topic's match cache in a single statement.
@@ -9416,10 +8962,10 @@ const TOPIC_TIMELINE_ROWS_SQL: &str = "WITH topic_candidates(article_id) AS (
                 t.ai_tags_json, t.reason, t.user_rescued,
                 COALESCE(ta.match_score, 0.0), COALESCE(ta.match_source, 'milestone'),
                 ta.matched_tag,
-                -- Same bucket rule as `list_topic_overviews`: a future-dated
-                -- article buckets into today instead of a day of its own. A
-                -- milestone stays reachable outside the window through the
-                -- separate WHERE term, so clamping the day never hides one.
+                -- A future-dated article buckets into today instead of a day of
+                -- its own. A milestone stays reachable outside the window
+                -- through the separate WHERE term, so clamping the day never
+                -- hides one.
                 CASE WHEN substr(COALESCE(a.published_at, a.fetched_at), 1, 10) > date('now')
                      THEN date('now')
                      ELSE COALESCE(substr(COALESCE(a.published_at, a.fetched_at), 1, 10), '')
@@ -9687,22 +9233,6 @@ pub fn topic_summary_rows(
     Ok(rows)
 }
 
-/// Distinct `matched_tag` values cached for a topic's current matches. This is
-/// only the tag that won the score for each row — it is NOT pruned against
-/// `article_ai_tags`: a tag kept by the reader after a retriage, or one no
-/// longer present on the matched rows, still comes back here. Callers that
-/// need a live tag must verify it themselves.
-pub fn topic_matched_tag_norms(conn: &Connection, topic_id: i64) -> AppResult<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT matched_tag FROM topic_articles
-         WHERE topic_id = ?1 AND matched_tag IS NOT NULL",
-    )?;
-    let rows = stmt
-        .query_map(params![topic_id], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
 /// A fully-migrated in-memory connection for tests in other modules that
 /// exercise settings-backed behaviour (parsers, sync, …). Test-only: the
 /// migrations and function registration here mirror [`open`]'s setup.
@@ -9876,12 +9406,17 @@ mod tests {
         assert_eq!(none.before, none.after);
         assert_eq!(none.before, write.after);
 
-        // The count-returning wrapper counts written rows only.
+        // Written row count reflects only rows that actually wrote.
         let skipped =
-            upsert_article_embeddings_batch(&conn, "m", &[(b3, 2, hash3, blob.clone())]).unwrap();
+            upsert_article_embeddings_batch_ids(&conn, "m", &[(b3, 2, hash3, blob.clone())])
+                .unwrap()
+                .ids
+                .len();
         assert_eq!(skipped, 0);
-        let rewritten =
-            upsert_article_embeddings_batch(&conn, "m", &[(b2, 2, hash2, blob)]).unwrap();
+        let rewritten = upsert_article_embeddings_batch_ids(&conn, "m", &[(b2, 2, hash2, blob)])
+            .unwrap()
+            .ids
+            .len();
         assert_eq!(rewritten, 1);
     }
 
@@ -10464,136 +9999,6 @@ mod tests {
             tag_norms(suggest_tags(&conn, None, &[], 40).unwrap()),
             vec!["rust"]
         );
-    }
-
-    #[test]
-    fn topic_overviews_report_real_14_day_aggregates() {
-        let conn = test_conn();
-        let feed = insert_feed(
-            &conn,
-            "https://example.com/overview.xml",
-            None,
-            "Overview",
-            None,
-            SourceType::Rss,
-            None,
-        )
-        .unwrap();
-        conn.execute("INSERT INTO topics(name) VALUES ('Rust')", [])
-            .unwrap();
-        let topic = conn.last_insert_rowid();
-        let add = |guid: &str, days_ago: i64, is_read: i64, tags: &[&str]| -> i64 {
-            conn.execute(
-                "INSERT INTO articles(feed_id, guid, title, published_at, is_read)
-                 VALUES (?1, ?2, ?2,
-                         strftime('%Y-%m-%dT%H:%M:%SZ','now','-' || ?3 || ' days'), ?4)",
-                params![feed, guid, days_ago, is_read],
-            )
-            .unwrap();
-            let id = conn.last_insert_rowid();
-            for tag in tags {
-                conn.execute(
-                    "INSERT INTO article_ai_tags(article_id, tag_norm, tag_display)
-                     VALUES (?1, ?2, ?2)",
-                    params![id, tag],
-                )
-                .unwrap();
-            }
-            conn.execute(
-                "INSERT INTO topic_articles(topic_id, article_id, match_score, match_source)
-                 VALUES (?1, ?2, 0.9, 'tag')",
-                params![topic, id],
-            )
-            .unwrap();
-            id
-        };
-
-        let high = add("today-high", 0, 0, &["rust", "sqlite"]);
-        let read_today = add("today-read", 0, 1, &["rust"]);
-        let pinned = add("two-days", 2, 0, &["rust"]);
-        add("five-days", 5, 1, &["sqlite"]);
-        add("old", 20, 0, &["rust"]);
-
-        conn.execute(
-            "INSERT INTO article_triage(article_id, status, base_score, final_score)
-             VALUES (?1, 'high', 0.9, 0.9)",
-            params![high],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO topic_milestones(topic_id, article_id, note) VALUES (?1, ?2, 'note')",
-            params![topic, pinned],
-        )
-        .unwrap();
-        // A future-dated pin is reported as today, the same bucket the counts
-        // put it in.
-        conn.execute(
-            "INSERT INTO articles(feed_id, guid, title, published_at)
-             VALUES (?1, 'future', 'Future',
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '+3 days'))",
-            params![feed],
-        )
-        .unwrap();
-        let future = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO topic_milestones(topic_id, article_id, note)
-             VALUES (?1, ?2, 'future')",
-            params![topic, future],
-        )
-        .unwrap();
-
-        // A second lane whose previous three days are empty: no percentage.
-        conn.execute("INSERT INTO topics(name) VALUES ('Quiet')", [])
-            .unwrap();
-        let quiet = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO topic_articles(topic_id, article_id, match_score, match_source)
-             VALUES (?1, ?2, 0.8, 'vector')",
-            params![quiet, read_today],
-        )
-        .unwrap();
-
-        let rows = list_topic_overviews(&conn).unwrap();
-        assert_eq!(rows.len(), 2);
-        let row = &rows[0];
-        assert_eq!(row.topic.id, topic);
-        // The base topic counts still cover every match, window or not.
-        assert_eq!(row.topic.article_count, 5);
-        assert_eq!(row.daily_counts_14d.len(), 14);
-        assert_eq!(row.daily_counts_14d[13], 2, "today");
-        assert_eq!(row.daily_counts_14d[11], 1, "two days ago");
-        assert_eq!(row.daily_counts_14d[8], 1, "five days ago");
-        assert_eq!(row.daily_counts_14d.iter().sum::<i64>(), 4);
-        assert_eq!(
-            (row.today_count, row.recent_3d_count, row.prev_3d_count),
-            (2, 3, 1)
-        );
-        assert_eq!(row.delta_pct, Some(200.0));
-        // 3 recent matches + 2 unread high-signal articles (triage high, and
-        // the unread pinned milestone) at 0.5 each.
-        assert_eq!(row.attention_score, 4.0);
-        assert_eq!(row.top_tags, vec!["rust", "sqlite"]);
-        assert_eq!(row.milestones_14d.len(), 2);
-        let by_article = |id: i64| {
-            row.milestones_14d
-                .iter()
-                .find(|m| m.article_id == id)
-                .unwrap_or_else(|| panic!("milestone for {id}"))
-        };
-        assert_eq!(by_article(pinned).note, "note");
-        let today: String = conn
-            .query_row("SELECT date('now')", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(by_article(future).date, today);
-
-        let quiet_row = &rows[1];
-        assert_eq!(quiet_row.topic.id, quiet);
-        assert_eq!(
-            (quiet_row.today_count, quiet_row.recent_3d_count, quiet_row.prev_3d_count),
-            (1, 1, 0)
-        );
-        assert_eq!(quiet_row.delta_pct, None, "no previous window to compare");
-        assert_eq!(quiet_row.attention_score, 1.0);
     }
 
     #[test]
@@ -12308,9 +11713,11 @@ mod tests {
         let id = insert_highlight(&conn, &hl(aid, "q", "", "", 0, "yellow", "")).unwrap();
         update_highlight_note(&conn, id, "a thought").unwrap();
         set_highlight_color(&conn, id, "green").unwrap();
-        let h = get_highlight(&conn, id).unwrap().unwrap();
-        assert_eq!(h.note, "a thought");
-        assert_eq!(h.color, "green");
+        let rows = list_highlights(&conn, aid).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id);
+        assert_eq!(rows[0].note, "a thought");
+        assert_eq!(rows[0].color, "green");
     }
 
     #[test]
@@ -12319,7 +11726,6 @@ mod tests {
         let id = insert_highlight(&conn, &hl(aid, "q", "", "", 0, "yellow", "")).unwrap();
         delete_highlight(&conn, id).unwrap();
         assert!(list_highlights(&conn, aid).unwrap().is_empty());
-        assert!(get_highlight(&conn, id).unwrap().is_none());
     }
 
     #[test]
@@ -15979,7 +15385,10 @@ mod tests {
         // A successful clear leaves only the carry: the ledger is empty and the
         // month's spend is unchanged (counted once, not twice).
         assert_eq!(clear_ai_usage_logs(&conn).unwrap(), 1);
-        assert_eq!(list_ai_usage(&conn, 0).unwrap().len(), 0);
+        let usage_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ai_usage_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(usage_count, 0);
         assert!((current_month_cloud_usd(&conn).unwrap() - 5.0).abs() < 1e-9);
 
         // If the DELETE cannot proceed, the carry write must roll back with it:
@@ -16013,7 +15422,10 @@ mod tests {
             .unwrap()
             .unwrap_or_default();
         assert!(clear_ai_usage_logs(&conn).is_err());
-        assert_eq!(list_ai_usage(&conn, 0).unwrap().len(), 1);
+        let usage_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ai_usage_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(usage_count, 1);
         assert_eq!(
             get_setting(&conn, "ai_budget_cleared_month").unwrap().unwrap_or_default(),
             prior_month
@@ -17617,6 +17029,431 @@ mod tests {
         assert!((timeline[4].1 - 0.0).abs() < 1e-9);
         assert_eq!(timeline[4].2, "milestone");
         assert_eq!(timeline[4].3, None);
+    }
+
+    #[test]
+    fn refresh_queries_cover_all_four_scopes_across_source_families() {
+        use crate::ingestion::newsletter::NewsletterConfig;
+
+        let conn = test_conn();
+        let folder_a = create_folder(&conn, "Folder A").unwrap();
+        let folder_b = create_folder(&conn, "Folder B").unwrap();
+
+        // Insert two feeds per family: one in folder_a, one in folder_b.
+        let http_a = insert_feed(
+            &conn,
+            "https://example.com/a.xml",
+            None,
+            "HTTP A",
+            None,
+            SourceType::Rss,
+            Some(folder_a),
+        )
+        .unwrap();
+        let http_b = insert_feed(
+            &conn,
+            "https://example.com/b.xml",
+            None,
+            "HTTP B",
+            None,
+            SourceType::Rss,
+            Some(folder_b),
+        )
+        .unwrap();
+        set_feed_fetch_state(
+            &conn,
+            http_a,
+            Some("\"etag-a\""),
+            Some("Mon, 01 Jan 2024 00:00:00 GMT"),
+            None,
+        )
+        .unwrap();
+
+        let nl_cfg_a = NewsletterConfig {
+            host: "imap.a.example".into(),
+            port: 993,
+            username: "alice@a.example".into(),
+            password: "secret-a".into(),
+            folder: "INBOX".into(),
+        };
+        let nl_cfg_b = NewsletterConfig {
+            host: "imap.b.example".into(),
+            port: 1993,
+            username: "bob@b.example".into(),
+            password: "secret-b".into(),
+            folder: "Newsletters".into(),
+        };
+        let nl_a = insert_newsletter_source(&conn, "imap://a", "NL A", &nl_cfg_a).unwrap();
+        let nl_b = insert_newsletter_source(&conn, "imap://b", "NL B", &nl_cfg_b).unwrap();
+        move_feed(&conn, nl_a, Some(folder_a)).unwrap();
+        move_feed(&conn, nl_b, Some(folder_b)).unwrap();
+
+        let parser_a = insert_feed(
+            &conn,
+            "https://x.com/alice",
+            None,
+            "Parser A",
+            None,
+            SourceType::X,
+            Some(folder_a),
+        )
+        .unwrap();
+        let parser_b = insert_feed(
+            &conn,
+            "https://x.com/bob",
+            None,
+            "Parser B",
+            None,
+            SourceType::X,
+            Some(folder_b),
+        )
+        .unwrap();
+
+        let rsshub_a = insert_feed(
+            &conn,
+            "rsshub:///github/a",
+            None,
+            "Hub A",
+            None,
+            SourceType::Rsshub,
+            Some(folder_a),
+        )
+        .unwrap();
+        let rsshub_b = insert_feed(
+            &conn,
+            "rsshub:///github/b",
+            None,
+            "Hub B",
+            None,
+            SourceType::Rsshub,
+            Some(folder_b),
+        )
+        .unwrap();
+        set_feed_fetch_state(
+            &conn,
+            rsshub_a,
+            Some("\"hub-etag\""),
+            Some("Tue, 02 Jan 2024 00:00:00 GMT"),
+            None,
+        )
+        .unwrap();
+
+        let html_a = insert_feed(
+            &conn,
+            "https://html.a.example/news",
+            None,
+            "HTML A",
+            None,
+            SourceType::HtmlSelector,
+            Some(folder_a),
+        )
+        .unwrap();
+        let html_b = insert_feed(
+            &conn,
+            "https://html.b.example/news",
+            None,
+            "HTML B",
+            None,
+            SourceType::HtmlSelector,
+            Some(folder_b),
+        )
+        .unwrap();
+        let recipe_a = HtmlSelectorRecipe {
+            target_url: "https://html.a.example/news".into(),
+            item_selector: "article".into(),
+            title_selector: "h2".into(),
+            link_selector: Some("a".into()),
+            summary_selector: None,
+            date_selector: None,
+            image_selector: None,
+            link_attr: None,
+        };
+        let recipe_b = HtmlSelectorRecipe {
+            target_url: "https://html.b.example/news".into(),
+            ..recipe_a.clone()
+        };
+        upsert_html_selector_recipe(&conn, html_a, &recipe_a).unwrap();
+        upsert_html_selector_recipe(&conn, html_b, &recipe_b).unwrap();
+
+        // --- All scope ---
+        let mut http_all: Vec<i64> = feeds_to_refresh(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        http_all.sort();
+        assert_eq!(http_all, vec![http_a, http_b]);
+
+        let mut nl_all = newsletter_sources_to_poll(&conn).unwrap();
+        nl_all.sort_by_key(|(id, _)| *id);
+        assert_eq!(nl_all.len(), 2);
+        assert_eq!(nl_all[0].0, nl_a);
+        assert_eq!(nl_all[0].1.host, "imap.a.example");
+        assert_eq!(nl_all[0].1.port, 993u16);
+        assert_eq!(nl_all[0].1.username, "alice@a.example");
+        assert_eq!(nl_all[0].1.password, "secret-a");
+        assert_eq!(nl_all[0].1.folder, "INBOX");
+        assert_eq!(nl_all[1].0, nl_b);
+        assert_eq!(nl_all[1].1.port, 1993u16);
+
+        let mut parser_all: Vec<i64> = parser_feeds_to_refresh(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        parser_all.sort();
+        assert_eq!(parser_all, vec![parser_a, parser_b]);
+
+        let mut rsshub_all: Vec<i64> = rsshub_feeds_to_refresh(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        rsshub_all.sort();
+        assert_eq!(rsshub_all, vec![rsshub_a, rsshub_b]);
+
+        let mut html_all: Vec<i64> = html_selector_feeds_to_refresh(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        html_all.sort();
+        assert_eq!(html_all, vec![html_a, html_b]);
+
+        // --- Feed scope (matching, cross-family mismatch, unknown id) ---
+        let http_one = feeds_to_refresh_for_feed(&conn, http_a).unwrap();
+        assert_eq!(
+            http_one,
+            vec![(
+                http_a,
+                "https://example.com/a.xml".to_string(),
+                Some("\"etag-a\"".to_string()),
+                Some("Mon, 01 Jan 2024 00:00:00 GMT".to_string()),
+            )]
+        );
+        assert!(feeds_to_refresh_for_feed(&conn, nl_a).unwrap().is_empty());
+        assert!(feeds_to_refresh_for_feed(&conn, 999_999).unwrap().is_empty());
+
+        let nl_one = newsletter_sources_for_feed(&conn, nl_a).unwrap();
+        assert_eq!(nl_one.len(), 1);
+        assert_eq!(nl_one[0].0, nl_a);
+        assert_eq!(nl_one[0].1.port, 993u16);
+        assert!(newsletter_sources_for_feed(&conn, http_a).unwrap().is_empty());
+
+        let parser_one = parser_feeds_for_feed(&conn, parser_a).unwrap();
+        assert_eq!(
+            parser_one,
+            vec![(parser_a, "x".to_string(), "https://x.com/alice".to_string())]
+        );
+        assert!(parser_feeds_for_feed(&conn, http_a).unwrap().is_empty());
+
+        let rsshub_one = rsshub_feeds_for_feed(&conn, rsshub_a).unwrap();
+        assert_eq!(
+            rsshub_one,
+            vec![(
+                rsshub_a,
+                "rsshub:///github/a".to_string(),
+                Some("\"hub-etag\"".to_string()),
+                Some("Tue, 02 Jan 2024 00:00:00 GMT".to_string()),
+            )]
+        );
+        assert!(rsshub_feeds_for_feed(&conn, http_a).unwrap().is_empty());
+
+        let html_one = html_selector_feeds_for_feed(&conn, html_a).unwrap();
+        assert_eq!(html_one.len(), 1);
+        assert_eq!(html_one[0].0, html_a);
+        assert_eq!(html_one[0].3.target_url, "https://html.a.example/news");
+        assert!(html_selector_feeds_for_feed(&conn, http_a).unwrap().is_empty());
+
+        // --- Folder scope ---
+        assert_eq!(
+            feeds_to_refresh_in_folder(&conn, folder_a)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![http_a]
+        );
+        assert_eq!(
+            newsletter_sources_in_folder(&conn, folder_a)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![nl_a]
+        );
+        assert_eq!(
+            parser_feeds_in_folder(&conn, folder_a)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![parser_a]
+        );
+        assert_eq!(
+            rsshub_feeds_in_folder(&conn, folder_a)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![rsshub_a]
+        );
+        assert_eq!(
+            html_selector_feeds_in_folder(&conn, folder_a)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![html_a]
+        );
+
+        // --- Due scope across all families ---
+        // Mark `*_a` feeds as just fetched (not due under 30m global) while
+        // `*_b` feeds still have `last_fetched_at IS NULL` (always due).
+        for id in [http_a, nl_a, parser_a, rsshub_a, html_a] {
+            set_feed_fetch_state(&conn, id, None, None, None).unwrap();
+        }
+        assert_eq!(
+            feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![http_b]
+        );
+        assert_eq!(
+            newsletter_sources_due_to_poll(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![nl_b]
+        );
+        assert_eq!(
+            parser_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![parser_b]
+        );
+        assert_eq!(
+            rsshub_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![rsshub_b]
+        );
+        assert_eq!(
+            html_selector_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![html_b]
+        );
+
+        // Backdate `*_a` feeds 20 minutes and give them a 15-minute override -> due.
+        // Opt `*_b` feeds out with REFRESH_OFF_MINUTES even though last_fetched_at IS NULL -> not due.
+        for id in [http_a, nl_a, parser_a, rsshub_a, html_a] {
+            conn.execute(
+                "UPDATE feeds SET last_fetched_at = datetime('now', '-20 minutes') WHERE id = ?1",
+                params![id],
+            )
+            .unwrap();
+            set_feed_refresh_interval(&conn, id, Some(15)).unwrap();
+        }
+        for id in [http_b, nl_b, parser_b, rsshub_b, html_b] {
+            set_feed_refresh_interval(&conn, id, Some(REFRESH_OFF_MINUTES)).unwrap();
+        }
+
+        assert_eq!(
+            feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![http_a]
+        );
+        assert_eq!(
+            newsletter_sources_due_to_poll(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![nl_a]
+        );
+        assert_eq!(
+            parser_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![parser_a]
+        );
+        assert_eq!(
+            rsshub_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![rsshub_a]
+        );
+        assert_eq!(
+            html_selector_feeds_due_for_refresh(&conn, 30)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![html_a]
+        );
+
+        // Global REFRESH_OFF_MINUTES excludes never-fetched feeds with no per-feed override,
+        // while keeping overdue feeds that explicitly set a shorter per-feed interval.
+        for id in [http_b, nl_b, parser_b, rsshub_b, html_b] {
+            set_feed_refresh_interval(&conn, id, None).unwrap();
+        }
+        assert_eq!(
+            feeds_due_for_refresh(&conn, REFRESH_OFF_MINUTES)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![http_a]
+        );
+        assert_eq!(
+            newsletter_sources_due_to_poll(&conn, REFRESH_OFF_MINUTES)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>(),
+            vec![nl_a]
+        );
+        assert_eq!(
+            parser_feeds_due_for_refresh(&conn, REFRESH_OFF_MINUTES)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![parser_a]
+        );
+        assert_eq!(
+            rsshub_feeds_due_for_refresh(&conn, REFRESH_OFF_MINUTES)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![rsshub_a]
+        );
+        assert_eq!(
+            html_selector_feeds_due_for_refresh(&conn, REFRESH_OFF_MINUTES)
+                .unwrap()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect::<Vec<_>>(),
+            vec![html_a]
+        );
     }
 
     #[test]
