@@ -1,14 +1,222 @@
 // Shared article mutations. Both the reading pane and keyboard shortcuts go
 // through this so optimistic cache patching stays consistent everywhere.
 
-import { useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import * as api from "../api";
 import { errorText } from "../lib/errors";
-import type { ArticleSummary } from "../types";
+import type {
+  ArticleDetail,
+  ArticleSummary,
+  Feed,
+  Folder,
+  SmartCounts,
+} from "../types";
 
 type Patch = Partial<
   Pick<ArticleSummary, "isRead" | "isStarred" | "readLater">
 >;
+
+type CachedArticleState = Pick<
+  ArticleSummary,
+  "feedId" | "isRead" | "isStarred" | "readLater"
+>;
+
+/** Trailing idle delay (ms) before reconciling topic / fallback folder caches
+ *  after a burst of read mutations. Matches `scheduleRefresh` in `App.tsx`. */
+export const TOPIC_RECONCILE_DELAY_MS = 500;
+
+interface TrailingInvalidator {
+  timer: ReturnType<typeof setTimeout> | null;
+  includeFolders: boolean;
+}
+
+const trailingInvalidators = new WeakMap<QueryClient, TrailingInvalidator>();
+
+function getTrailingInvalidator(qc: QueryClient): TrailingInvalidator {
+  let entry = trailingInvalidators.get(qc);
+  if (!entry) {
+    entry = { timer: null, includeFolders: false };
+    trailingInvalidators.set(qc, entry);
+  }
+  return entry;
+}
+
+function cancelTrailingInvalidation(qc: QueryClient) {
+  const entry = trailingInvalidators.get(qc);
+  if (!entry) return;
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  entry.includeFolders = false;
+}
+
+function scheduleTrailingInvalidation(
+  qc: QueryClient,
+  opts: { includeFolders?: boolean } = {},
+) {
+  const entry = getTrailingInvalidator(qc);
+  if (opts.includeFolders) {
+    entry.includeFolders = true;
+  }
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+  }
+  entry.timer = setTimeout(() => {
+    const includeFolders = entry.includeFolders;
+    entry.timer = null;
+    entry.includeFolders = false;
+    // Topic lanes and the 14-day timeline carry read-derived counts; coalesce
+    // them to one reconciliation pass after a triage burst settles.
+    void qc.invalidateQueries({ queryKey: ["topics"] });
+    void qc.invalidateQueries({ queryKey: ["topic-timeline"] });
+    if (includeFolders) {
+      void qc.invalidateQueries({ queryKey: ["folders"] });
+    }
+  }, TOPIC_RECONCILE_DELAY_MS);
+}
+
+/** Locate an article's current cached flags and feedId across all article caches. */
+function findCachedArticle(
+  qc: QueryClient,
+  id: number,
+): CachedArticleState | null {
+  const detail = qc.getQueryData<ArticleDetail>(["article", id]);
+  if (detail) {
+    return {
+      feedId: detail.feedId,
+      isRead: detail.isRead,
+      isStarred: detail.isStarred,
+      readLater: detail.readLater,
+    };
+  }
+
+  for (const [, data] of qc.getQueriesData<{ pages?: ArticleSummary[][] }>({
+    queryKey: ["articles"],
+  })) {
+    if (!data?.pages) continue;
+    for (const page of data.pages) {
+      const hit = page.find((x) => x.id === id);
+      if (hit) {
+        return {
+          feedId: hit.feedId,
+          isRead: hit.isRead,
+          isStarred: hit.isStarred,
+          readLater: hit.readLater,
+        };
+      }
+    }
+  }
+
+  for (const key of [["search"], ["cp-search"]] as const) {
+    for (const [, data] of qc.getQueriesData<ArticleSummary[]>({
+      queryKey: key,
+    })) {
+      if (!Array.isArray(data)) continue;
+      const hit = data.find((x) => x.id === id);
+      if (hit) {
+        return {
+          feedId: hit.feedId,
+          isRead: hit.isRead,
+          isStarred: hit.isStarred,
+          readLater: hit.readLater,
+        };
+      }
+    }
+  }
+
+  for (const [, data] of qc.getQueriesData<{
+    pages?: Array<{ items?: Array<{ article?: ArticleSummary }> }>;
+  }>({ queryKey: ["topic-articles"] })) {
+    if (!data?.pages) continue;
+    for (const page of data.pages) {
+      for (const row of page.items ?? []) {
+        if (row.article?.id === id) {
+          return {
+            feedId: row.article.feedId,
+            isRead: row.article.isRead,
+            isStarred: row.article.isStarred,
+            readLater: row.article.readLater,
+          };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/** Apply a clamped delta to a single numeric field in `["counts"]`, returning
+ *  the actual applied delta (`next - prev`) so rollback can invert it cleanly. */
+function applySmartCountDelta(
+  qc: QueryClient,
+  field: "unread" | "starred" | "readLater",
+  delta: number,
+): number {
+  if (delta === 0) return 0;
+  let applied = 0;
+  qc.setQueryData<SmartCounts>(["counts"], (old) => {
+    if (!old) return old;
+    const prev = old[field] ?? 0;
+    const next = Math.max(0, prev + delta);
+    applied = next - prev;
+    if (applied === 0) return old;
+    return { ...old, [field]: next };
+  });
+  return applied;
+}
+
+/** Apply a clamped unread delta to a single feed in `["feeds"]`, returning the
+ *  actual applied delta (`next - prev`). */
+function applyFeedUnreadDelta(
+  qc: QueryClient,
+  feedId: number,
+  delta: number,
+): number {
+  if (delta === 0) return 0;
+  let applied = 0;
+  qc.setQueryData<Feed[]>(["feeds"], (old) => {
+    if (!Array.isArray(old)) return old;
+    let changed = false;
+    const nextList = old.map((feed) => {
+      if (feed.id !== feedId) return feed;
+      const prev = feed.unreadCount ?? 0;
+      const next = Math.max(0, prev + delta);
+      applied = next - prev;
+      if (applied === 0) return feed;
+      changed = true;
+      return { ...feed, unreadCount: next };
+    });
+    return changed ? nextList : old;
+  });
+  return applied;
+}
+
+/** Apply a clamped unread delta to a single folder in `["folders"]`, returning
+ *  the actual applied delta (`next - prev`). */
+function applyFolderUnreadDelta(
+  qc: QueryClient,
+  folderId: number,
+  delta: number,
+): number {
+  if (delta === 0) return 0;
+  let applied = 0;
+  qc.setQueryData<Folder[]>(["folders"], (old) => {
+    if (!Array.isArray(old)) return old;
+    let changed = false;
+    const nextList = old.map((folder) => {
+      if (folder.id !== folderId || folder.unreadCount == null) return folder;
+      const prev = folder.unreadCount;
+      const next = Math.max(0, prev + delta);
+      applied = next - prev;
+      if (applied === 0) return folder;
+      changed = true;
+      return { ...folder, unreadCount: next };
+    });
+    return changed ? nextList : old;
+  });
+  return applied;
+}
 
 /**
  * Shared article mutations. `onError` (when supplied) is called with a
@@ -60,31 +268,16 @@ export function useArticleActions(onError?: (msg: string) => void) {
     });
   };
 
-  const refreshLists = () => {
-    qc.invalidateQueries({ queryKey: ["counts"] });
-    qc.invalidateQueries({ queryKey: ["feeds"] });
-    // Folder rows carry the backend-computed unread total (which sees the
-    // hidden ai_dedup sources) — a single read flips it just as much as the
-    // per-feed counts, so it must go stale here too.
-    qc.invalidateQueries({ queryKey: ["folders"] });
-    // Smart views (Starred / Read Later / Unread) are each their own
-    // ["articles", …] query. The optimistic `patch` above fixes articles
-    // already in a list, but it can't add or remove rows — so a freshly
-    // starred article never appears in the Starred list. Mark every
-    // article/search list stale so it re-fetches with the correct
-    // membership when next opened. `refetchType: "none"` avoids yanking
-    // rows out of the list the user is currently looking at.
-    qc.invalidateQueries({ queryKey: ["articles"], refetchType: "none" });
-    qc.invalidateQueries({ queryKey: ["search"], refetchType: "none" });
-    qc.invalidateQueries({ queryKey: ["cp-search"], refetchType: "none" });
-    // Topic lanes carry their own unread counts; a single read changes them
-    // too, and the backend sends no topic event for a plain mark-read. The
-    // 14-day timeline is topic-derived as well, and a manual read can flip
-    // what it shows.
-    qc.invalidateQueries({ queryKey: ["topics"] });
-    qc.invalidateQueries({ queryKey: ["topic-timeline"] });
-    // The lane detail list's rows and stats are read state too.
-    qc.invalidateQueries({ queryKey: ["topic-articles"], refetchType: "none" });
+  /** Mark open article/search/topic lists stale without actively refetching so
+   *  rows do not shift out from under the user during triage. */
+  const markArticleListsStale = () => {
+    void qc.invalidateQueries({ queryKey: ["articles"], refetchType: "none" });
+    void qc.invalidateQueries({ queryKey: ["search"], refetchType: "none" });
+    void qc.invalidateQueries({ queryKey: ["cp-search"], refetchType: "none" });
+    void qc.invalidateQueries({
+      queryKey: ["topic-articles"],
+      refetchType: "none",
+    });
   };
 
   // The query keys an article-state change can affect. A bare
@@ -92,6 +285,7 @@ export function useArticleActions(onError?: (msg: string) => void) {
   // settings, FreshRSS status, rules, the feed-discovery search), so callers
   // invalidate only these — plus any `extra` keys.
   const refreshArticleKeys = (extra: string[][] = []) => {
+    cancelTrailingInvalidation(qc);
     const keys = [
       ["counts"],
       ["feeds"],
@@ -128,29 +322,97 @@ export function useArticleActions(onError?: (msg: string) => void) {
     refreshAfterBulk,
     refreshAfterFetch,
     async setRead(id: number, read: boolean) {
+      const prev = findCachedArticle(qc, id);
+      const changed = prev != null && prev.isRead !== read;
+      const delta = changed ? (read ? -1 : 1) : 0;
+
+      // Resolve the article's feed before patching so we know whether we can
+      // apply a targeted folder delta or need a debounced folder fallback
+      // (e.g. hidden `ai_dedup` virtual feeds absent from `["feeds"]`).
+      const cachedFeeds = qc.getQueryData<Feed[]>(["feeds"]);
+      const feed =
+        prev != null ? cachedFeeds?.find((f) => f.id === prev.feedId) : null;
+      const folderId = feed?.folderId ?? null;
+      const missingFeedInCache = prev != null && feed == null;
+
+      patch(id, { isRead: read });
+      const appliedCountsDelta = applySmartCountDelta(qc, "unread", delta);
+      const appliedFeedDelta =
+        changed && prev != null && feed != null
+          ? applyFeedUnreadDelta(qc, prev.feedId, delta)
+          : 0;
+      const appliedFolderDelta =
+        changed && folderId != null
+          ? applyFolderUnreadDelta(qc, folderId, delta)
+          : 0;
+
       try {
         await api.markRead(id, read);
-        patch(id, { isRead: read });
-        refreshLists();
+        markArticleListsStale();
+        if (prev == null) {
+          void qc.invalidateQueries({ queryKey: ["counts"] });
+          void qc.invalidateQueries({ queryKey: ["feeds"] });
+          scheduleTrailingInvalidation(qc, { includeFolders: true });
+        } else {
+          scheduleTrailingInvalidation(qc, {
+            includeFolders: missingFeedInCache && changed,
+          });
+        }
       } catch (e) {
+        if (prev != null) {
+          patch(id, { isRead: prev.isRead });
+        }
+        applySmartCountDelta(qc, "unread", -appliedCountsDelta);
+        if (prev != null && appliedFeedDelta !== 0) {
+          applyFeedUnreadDelta(qc, prev.feedId, -appliedFeedDelta);
+        }
+        if (folderId != null && appliedFolderDelta !== 0) {
+          applyFolderUnreadDelta(qc, folderId, -appliedFolderDelta);
+        }
         onError?.(errorText(e));
       }
     },
     async setStarred(id: number, starred: boolean) {
+      const prev = findCachedArticle(qc, id);
+      const changed = prev != null && prev.isStarred !== starred;
+      const delta = changed ? (starred ? 1 : -1) : 0;
+
+      patch(id, { isStarred: starred });
+      const appliedCountsDelta = applySmartCountDelta(qc, "starred", delta);
+
       try {
         await api.markStarred(id, starred);
-        patch(id, { isStarred: starred });
-        refreshLists();
+        markArticleListsStale();
+        if (prev == null) {
+          void qc.invalidateQueries({ queryKey: ["counts"] });
+        }
       } catch (e) {
+        if (prev != null) {
+          patch(id, { isStarred: prev.isStarred });
+        }
+        applySmartCountDelta(qc, "starred", -appliedCountsDelta);
         onError?.(errorText(e));
       }
     },
     async setReadLater(id: number, value: boolean) {
+      const prev = findCachedArticle(qc, id);
+      const changed = prev != null && prev.readLater !== value;
+      const delta = changed ? (value ? 1 : -1) : 0;
+
+      patch(id, { readLater: value });
+      const appliedCountsDelta = applySmartCountDelta(qc, "readLater", delta);
+
       try {
         await api.markReadLater(id, value);
-        patch(id, { readLater: value });
-        refreshLists();
+        markArticleListsStale();
+        if (prev == null) {
+          void qc.invalidateQueries({ queryKey: ["counts"] });
+        }
       } catch (e) {
+        if (prev != null) {
+          patch(id, { readLater: prev.readLater });
+        }
+        applySmartCountDelta(qc, "readLater", -appliedCountsDelta);
         onError?.(errorText(e));
       }
     },

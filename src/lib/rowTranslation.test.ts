@@ -94,7 +94,41 @@ describe("resolveRowTranslation", () => {
       isTranslating: false,
       error: null,
       title: "Original title",
+      originalTitle: null,
       snippet: "Original snippet",
     });
+  });
+
+  it("returns originalTitle alongside translated title when bilingual mode is enabled", () => {
+    const rt = resolveRowTranslation(
+      source,
+      job({ status: "done", title: "译标题", snippet: "译摘要" }),
+      "auto",
+      "unknown",
+      true,
+    );
+    expect(rt.title).toBe("译标题");
+    expect(rt.originalTitle).toBe("Original title");
+  });
+
+  it("omits originalTitle when bilingual mode is disabled or translated title matches original", () => {
+    const disabled = resolveRowTranslation(
+      source,
+      job({ status: "done", title: "译标题", snippet: "译摘要" }),
+      "auto",
+      "unknown",
+      false,
+    );
+    expect(disabled.title).toBe("译标题");
+    expect(disabled.originalTitle).toBeNull();
+
+    const identical = resolveRowTranslation(
+      source,
+      job({ status: "done", title: "Original title", snippet: "译摘要" }),
+      "auto",
+      "unknown",
+      true,
+    );
+    expect(identical.originalTitle).toBeNull();
   });
 });

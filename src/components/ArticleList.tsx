@@ -2036,6 +2036,7 @@ const ArticleListRow = memo(function ArticleListRow({
   onLeaveHover: () => void;
 }) {
   const { t } = useTranslation();
+  const listBilingualTitles = useUi((s) => s.prefs.listBilingualTitles);
   const translationKey = listTranslationKey(a.id, targetLang, translateEngine);
   const liveTranslation = useListTranslation((s) => s.jobs[translationKey]);
   const rt = resolveRowTranslation(
@@ -2043,6 +2044,7 @@ const ArticleListRow = memo(function ArticleListRow({
     liveTranslation,
     listTranslateMode,
     t("error.unknown"),
+    listBilingualTitles,
   );
 
   return (
@@ -2119,12 +2121,17 @@ const ArticleListRow = memo(function ArticleListRow({
         )}
       </div>
       <div className="art-title-row">
-        <h3
-          className="art-title"
-          title={rt.hasTranslation ? a.title : undefined}
-        >
-          {rt.title}
-        </h3>
+        <div className="art-title-stack">
+          <h3
+            className="art-title"
+            title={rt.hasTranslation && !rt.originalTitle ? a.title : undefined}
+          >
+            {rt.title}
+          </h3>
+          {rt.originalTitle && (
+            <p className="art-title-orig">{rt.originalTitle}</p>
+          )}
+        </div>
         <TriageBadge triage={a.triage} variant="row" />
       </div>
       {rt.snippet && (

@@ -15,6 +15,7 @@ import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
 import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
 import { LANGUAGES } from "../i18n";
+import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import { currentListKey, loadedListRows } from "../lib/currentList";
 import { errorText } from "../lib/errors";
 import { fullDate } from "../lib/feedMeta";
@@ -38,8 +39,22 @@ import {
   hasMathDelimiters,
 } from "../lib/richRender";
 import { tagColor } from "../lib/tagColors";
+import {
+  applyTtsHighlight,
+  clearTtsHighlight,
+  type DomSentence,
+  extractSentencesFromElement,
+  extractSentencesFromHtml,
+  findSentenceAtPoint,
+  hasReadableTextInElement,
+  hasReadableTextInHtml,
+} from "../lib/tts";
 import { usePlayer } from "../player";
-import { useUi } from "../store";
+import {
+  type PreferredTranslationMode,
+  type ReaderTranslationMode,
+  useUi,
+} from "../store";
 import { reportError, toast } from "../toast";
 import { useTranslationJobs } from "../translation";
 import type { ArticleDetail } from "../types";
@@ -71,6 +86,8 @@ function youtubeId(url: string | null): string | null {
   return m ? m[1] : null;
 }
 
+const IMAGE_PROXY_HOST_RE = /(?:cdnfile|rssfile)\.sspai\.com/i;
+
 function needsImageProxy(src: string): boolean {
   try {
     const host = new URL(src).hostname.toLowerCase();
@@ -80,18 +97,51 @@ function needsImageProxy(src: string): boolean {
   }
 }
 
-/** Plain, entity-decoded text of an HTML body — for the reading-time estimate.
- *  A bare `replace(/<[^>]+>/g, " ")` tag-strip leaves HTML entities intact, so
- *  `Tom &amp; Jerry &mdash; done` would be counted as 5 words / 28 chars when
- *  the real text ("Tom & Jerry — done") is 4 words / 18 chars — inflating the
- *  estimate on entity-heavy articles. Parsing into an inert document decodes
- *  every entity (`&amp;` → `&`, `&mdash;` → `—`) and drops markup cleanly. */
-function bodyPlainText(html: string): string {
-  if (!html) return "";
+interface ParsedBodyMeta {
+  plainText: string;
+  leadsWithMedia: boolean;
+  hasReadableText: boolean;
+}
+
+const EMPTY_BODY_META: ParsedBodyMeta = {
+  plainText: "",
+  leadsWithMedia: false,
+  hasReadableText: false,
+};
+
+/** Parse an HTML body once into an inert document to extract both:
+ *  - Plain, entity-decoded text (`plainText`) for reading-time estimates and
+ *    the auto-extraction stub threshold. A bare `replace(/<[^>]+>/g, " ")`
+ *    tag-strip leaves HTML entities intact, inflating estimates on entity-heavy
+ *    articles.
+ *  - Whether the body opens with visual media (`leadsWithMedia`: image / video
+ *    / iframe / picture before any non-whitespace text node) so the redundant
+ *    list-thumbnail hero can be suppressed (issue #97). */
+function parseBodyMeta(html: string): ParsedBodyMeta {
+  if (!html) return EMPTY_BODY_META;
   // DOMParser documents are inert — nothing here executes or loads.
-  return (
-    new DOMParser().parseFromString(html, "text/html").body.textContent ?? ""
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  const plainText = doc.body.textContent ?? "";
+  let leadsWithMedia = false;
+  const walker = doc.createTreeWalker(
+    doc.body,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
   );
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if ((node.textContent ?? "").trim().length > 0) break;
+    } else if (node instanceof Element) {
+      if (["IMG", "VIDEO", "IFRAME", "PICTURE"].includes(node.tagName)) {
+        leadsWithMedia = true;
+        break;
+      }
+    }
+  }
+  return {
+    plainText,
+    leadsWithMedia,
+    hasReadableText: hasReadableTextInElement(doc.body),
+  };
 }
 
 /** Safeguard for already-stored X/Twitter posts: if an `<a href="https://...">`
@@ -138,32 +188,6 @@ export function urlsMatchIgnoringTrailingSlash(
   const na = norm(a);
   const nb = norm(b);
   return Boolean(na) && na === nb;
-}
-
-/** True when the body opens with its own visual media (image / video / iframe)
- *  before any real text. Such an article already leads with a strong visual, so
- *  prepending the list-thumbnail hero on top of it just shows a second, often
- *  unrelated image — the exact complaint in issue #97, where the body starts
- *  with a `<video>` cover while the feed's `media:thumbnail` is a different png.
- *  Walking in document order (media element before the first non-whitespace text
- *  node) is what the plain `body.includes(imageUrl)` guard can't catch, since
- *  the hero image and the body's lead media are distinct URLs here. */
-function bodyLeadsWithMedia(html: string): boolean {
-  if (!html) return false;
-  const doc = new DOMParser().parseFromString(html, "text/html");
-  const walker = doc.createTreeWalker(
-    doc.body,
-    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
-  );
-  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    if (node.nodeType === Node.TEXT_NODE) {
-      if ((node.textContent ?? "").trim().length > 0) return false;
-    } else if (node instanceof Element) {
-      if (["IMG", "VIDEO", "IFRAME", "PICTURE"].includes(node.tagName))
-        return true;
-    }
-  }
-  return false;
 }
 
 /** CJK ideographs + Japanese kana + Korean Hangul — scripts read by the
@@ -362,7 +386,11 @@ function Reader({ onToast }: Props) {
   const [showExtracted, setShowExtracted] = useState(
     defaultOpenMode === "extracted",
   );
-  const [showTranslation, setShowTranslation] = useState(false);
+  const preferredTranslationMode = useUi((s) => s.prefs.translationDisplayMode);
+  const setPref = useUi((s) => s.setPref);
+  const [translationMode, setTranslationMode] =
+    useState<ReaderTranslationMode>("original");
+  const isTranslatedView = translationMode !== "original";
   // Reading vs. the article's original web page, shown in an in-app iframe.
   // Sites that set X-Frame-Options / CSP frame-ancestors refuse to load this
   // way — the in-frame hint points those back to "open in browser".
@@ -416,6 +444,7 @@ function Reader({ onToast }: Props) {
     source: string;
     html: string;
   } | null>(null);
+  const proxiedImageCacheRef = useRef<Map<string, string>>(new Map());
   const [enhancedBody, setEnhancedBody] = useState<{
     source: string;
     html: string;
@@ -664,7 +693,18 @@ function Reader({ onToast }: Props) {
   // effect), so dismissing the card keeps it closed for this article.
   const autoSummarizedRef = useRef<number | null>(null);
   const playTrack = usePlayer((s) => s.play);
-  const playingSrc = usePlayer((s) => (s.playing ? s.track?.src : null));
+  const playerTrack = usePlayer((s) => s.track);
+  const playerPlaying = usePlayer((s) => s.playing);
+  const ttsSentenceIndex = usePlayer((s) => s.sentenceIndex);
+  const ttsAutoScroll = usePlayer((s) => s.autoScroll);
+  const jumpToSentence = usePlayer((s) => s.jumpToSentence);
+  const playingSrc =
+    playerPlaying && playerTrack?.kind === "audio" ? playerTrack.src : null;
+  const ttsSentencesRef = useRef<DomSentence[]>([]);
+  const [ttsDomVersion, setTtsDomVersion] = useState(0);
+  const [ttsOverlayRects, setTtsOverlayRects] = useState<
+    Array<{ top: number; left: number; width: number; height: number }>
+  >([]);
 
   const article = useQuery({
     queryKey: ["article", id],
@@ -871,19 +911,31 @@ function Reader({ onToast }: Props) {
       ? undefined
       : (ruleOpenMode ?? feedOpenMode ?? defaultOpenMode);
 
+  const contentMeta = useMemo(
+    () => parseBodyMeta(a?.contentHtml || ""),
+    [a?.contentHtml],
+  );
+  const extractedMeta = useMemo(
+    () =>
+      a?.extractedHtml && a.extractedHtml === a?.contentHtml
+        ? contentMeta
+        : parseBodyMeta(a?.extractedHtml || ""),
+    [a?.extractedHtml, a?.contentHtml, contentMeta],
+  );
+
   const readMinutes = useMemo(() => {
     return estimateReadMinutes(
-      bodyPlainText(a?.extractedHtml || a?.contentHtml || ""),
+      a?.extractedHtml ? extractedMeta.plainText : contentMeta.plainText,
     );
     // Recompute when the body changes — including after full-text extraction
     // replaces the short feed snippet, which keeps the same article id.
-  }, [a?.extractedHtml, a?.contentHtml]);
+  }, [a?.extractedHtml, extractedMeta.plainText, contentMeta.plainText]);
 
   // Reset scroll + extraction view on article change.
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     setShowExtracted(useUi.getState().prefs.defaultOpenMode === "extracted");
-    setShowTranslation(false);
+    setTranslationMode("original");
     setReaderView("reader");
     setScrolled(false);
     setScrollProgress(0);
@@ -1127,7 +1179,7 @@ function Reader({ onToast }: Props) {
     a?.url,
     showExtracted,
     a?.extractedHtml,
-    showTranslation,
+    translationMode,
     a?.translatedHtml,
   ]);
 
@@ -1261,7 +1313,7 @@ function Reader({ onToast }: Props) {
     !isXPost &&
     (feedOpenMode === "extracted" ||
       ruleOpenMode === "extracted" ||
-      bodyPlainText(a.contentHtml || "").trim().length < 800);
+      contentMeta.plainText.trim().length < 800);
   const extractionBlocking =
     extract.isPending ||
     (extractionPlanned && !(extract.isError && extract.variables === a?.id));
@@ -1327,20 +1379,53 @@ function Reader({ onToast }: Props) {
   // heading stays until the job's own title event lands — and when the body
   // comes from the DB cache take the cached title. Rows cached before title
   // translation have neither — the original title shows.
-  const bodyFromJob = !!jobForTarget && (!!jobForTarget.html || translating);
-  const translatedTitle = !showTranslation
+  const bodyFromJob =
+    !!jobForTarget &&
+    (!!jobForTarget.html ||
+      Object.keys(jobForTarget.blocks).length > 0 ||
+      translating);
+  const translatedBlocks = useMemo<Record<string, string>>(() => {
+    if (bodyFromJob) return jobForTarget.blocks;
+    if (cachedValid && a?.translatedBlocks && a.translatedBlocks.length > 0) {
+      const map: Record<string, string> = {};
+      for (const b of a.translatedBlocks) {
+        map[b.key] = b.html;
+      }
+      return map;
+    }
+    return {};
+  }, [bodyFromJob, jobForTarget?.blocks, cachedValid, a?.translatedBlocks]);
+  const hasBlocks = Object.keys(translatedBlocks).length > 0;
+  const translatedTitle = !isTranslatedView
     ? ""
     : bodyFromJob
       ? jobForTarget.title
       : cachedValid
         ? (a?.translatedTitle ?? "")
         : "";
-  const hasTranslation = !!translatedBody;
+  const hasTranslation = !!translatedBody || hasBlocks;
   const showToggle = hasTranslation || translating;
-  const body = showTranslation
-    ? translatedBody ||
-      (translating ? `<p><em>${t("reader.translating")}</em></p>` : baseBody)
-    : baseBody;
+  const isLegacyCachedOnly =
+    translationMode === "bilingual" &&
+    cachedValid &&
+    !hasBlocks &&
+    !translating;
+  const bilingualBody = useMemo(
+    () =>
+      translationMode === "bilingual" && hasBlocks
+        ? interleaveBilingualHtml(baseBody, translatedBlocks)
+        : "",
+    [translationMode, hasBlocks, baseBody, translatedBlocks],
+  );
+  const body =
+    translationMode === "original"
+      ? baseBody
+      : translationMode === "bilingual"
+        ? bilingualBody || (translating ? baseBody : translatedBody || baseBody)
+        : translatedBody ||
+          (translating
+            ? `<p><em>${t("reader.translating")}</em></p>`
+            : baseBody);
   const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
   const rawDisplayBody =
     proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
@@ -1348,6 +1433,7 @@ function Reader({ onToast }: Props) {
     enhancedBody?.source === rawDisplayBody
       ? enhancedBody.html
       : rawDisplayBody;
+  const noContentHtml = `<p><em>${t("reader.noContent")}</em></p>`;
 
   useEffect(() => {
     if (
@@ -1376,19 +1462,206 @@ function Reader({ onToast }: Props) {
   useEffect(() => {
     if (readerView === "web") setTypoOpen(false);
   }, [readerView]);
-
   const bodyHtml = useMemo(
-    () => ({
-      __html: displayBody || `<p><em>${t("reader.noContent")}</em></p>`,
-    }),
-    [displayBody, t],
+    () => ({ __html: displayBody || noContentHtml }),
+    [displayBody, noContentHtml],
   );
+  const ttsLangHint = isTranslatedView ? targetLang : undefined;
+  const ttsBodyKey = preparedBody;
+  const hasReadableText = useMemo(() => {
+    if (!preparedBody) return false;
+    if (a?.contentHtml && preparedBody === a.contentHtml) {
+      return contentMeta.hasReadableText;
+    }
+    if (a?.extractedHtml && preparedBody === a.extractedHtml) {
+      return extractedMeta.hasReadableText;
+    }
+    return hasReadableTextInHtml(preparedBody);
+  }, [
+    preparedBody,
+    a?.contentHtml,
+    a?.extractedHtml,
+    contentMeta.hasReadableText,
+    extractedMeta.hasReadableText,
+  ]);
+  const isTtsForArticle =
+    playerTrack?.kind === "tts" &&
+    a != null &&
+    playerTrack.articleId === a.id &&
+    playerTrack.bodyVersion === ttsBodyKey;
+
+  const startOrToggleReadAloud = () => {
+    if (!a || !hasReadableText) return;
+    if (readerView === "web") {
+      setReaderView("reader");
+    }
+    const sentences =
+      readerView === "reader" && bodyRef.current
+        ? extractSentencesFromElement(bodyRef.current, ttsLangHint).map(
+            (s) => s.text,
+          )
+        : extractSentencesFromHtml(preparedBody, ttsLangHint);
+    if (sentences.length === 0) return;
+    playTrack({
+      kind: "tts",
+      articleId: a.id,
+      title: a.title,
+      feedTitle: a.feedTitle,
+      sentences,
+      lang: ttsLangHint,
+      bodyVersion: ttsBodyKey,
+    });
+  };
+
+  const clearTtsOverlay = useCallback(() => {
+    setTtsOverlayRects((prev) => (prev.length === 0 ? prev : []));
+  }, []);
+
+  // Re-index live DOM sentence ranges whenever TTS is active for the open
+  // article and the body DOM updates (e.g. HighlightLayer wrapping or unwrapping
+  // `mark[data-hl]` elements, or image proxying).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: displayBody intentionally triggers re-indexing when body HTML swaps
+  useEffect(() => {
+    if (!isTtsForArticle || readerView !== "reader") {
+      ttsSentencesRef.current = [];
+      clearTtsHighlight();
+      clearTtsOverlay();
+      return;
+    }
+    const el = bodyRef.current;
+    if (!el) return;
+
+    const rebuild = () => {
+      ttsSentencesRef.current = extractSentencesFromElement(el, ttsLangHint);
+      setTtsDomVersion((v) => v + 1);
+    };
+    rebuild();
+
+    let queued = false;
+    const observer = new MutationObserver(() => {
+      if (queued) return;
+      queued = true;
+      queueMicrotask(() => {
+        queued = false;
+        if (bodyRef.current === el) rebuild();
+      });
+    });
+    observer.observe(el, { childList: true, subtree: true });
+
+    return () => {
+      observer.disconnect();
+      clearTtsHighlight();
+      clearTtsOverlay();
+    };
+  }, [isTtsForArticle, readerView, displayBody, ttsLangHint, clearTtsOverlay]);
+
+  // Highlight the active sentence non-destructively (CSS Custom Highlight API
+  // with coordinate-overlay fallback) and smoothly auto-scroll it into view.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: ttsDomVersion re-syncs ranges after HighlightLayer DOM mutations
+  useEffect(() => {
+    if (!isTtsForArticle || readerView !== "reader") {
+      clearTtsHighlight();
+      clearTtsOverlay();
+      return;
+    }
+    const el = bodyRef.current;
+    if (!el) return;
+
+    let sentences = ttsSentencesRef.current;
+    const candidate = sentences[ttsSentenceIndex];
+    if (
+      !candidate ||
+      !candidate.startNode.isConnected ||
+      !candidate.endNode.isConnected
+    ) {
+      sentences = extractSentencesFromElement(el, ttsLangHint);
+      ttsSentencesRef.current = sentences;
+    }
+    const active = sentences[ttsSentenceIndex];
+    if (!active) {
+      clearTtsHighlight();
+      clearTtsOverlay();
+      return;
+    }
+
+    let range: Range;
+    try {
+      range = active.toRange();
+    } catch {
+      clearTtsHighlight();
+      clearTtsOverlay();
+      return;
+    }
+
+    const usedNative = applyTtsHighlight(range);
+    if (usedNative) {
+      clearTtsOverlay();
+    } else if (
+      scrollRef.current &&
+      typeof range.getClientRects === "function"
+    ) {
+      const scroller = scrollRef.current;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const rects = Array.from(range.getClientRects())
+        .filter((r) => r.width > 0 && r.height > 0)
+        .map((r) => ({
+          top: r.top - scrollerRect.top + scroller.scrollTop,
+          left: r.left - scrollerRect.left + scroller.scrollLeft,
+          width: r.width,
+          height: r.height,
+        }));
+      setTtsOverlayRects(rects);
+    }
+
+    if (
+      ttsAutoScroll &&
+      playerPlaying &&
+      scrollRef.current &&
+      typeof range.getBoundingClientRect === "function"
+    ) {
+      const scroller = scrollRef.current;
+      const rect = range.getBoundingClientRect();
+      const sRect = scroller.getBoundingClientRect();
+      if (rect.height > 0 || rect.width > 0) {
+        const margin = 56;
+        if (
+          rect.top < sRect.top + margin ||
+          rect.bottom > sRect.bottom - margin
+        ) {
+          const targetTop =
+            scroller.scrollTop +
+            (rect.top - sRect.top) -
+            Math.max(48, sRect.height * 0.3);
+          scroller.scrollTo({
+            top: Math.max(0, targetTop),
+            behavior: "smooth",
+          });
+        }
+      }
+    }
+  }, [
+    isTtsForArticle,
+    readerView,
+    ttsSentenceIndex,
+    ttsAutoScroll,
+    playerPlaying,
+    ttsDomVersion,
+    ttsLangHint,
+    clearTtsOverlay,
+  ]);
   // Whether the body already opens with its own image/video — if so, the hero
   // thumbnail is suppressed to avoid a redundant top image (issue #97).
-  const leadsWithMedia = useMemo(
-    () => bodyLeadsWithMedia(baseBody),
-    [baseBody],
-  );
+  const leadsWithMedia =
+    !isXPost && showExtracted && a?.extractedHtml
+      ? extractedMeta.leadsWithMedia
+      : contentMeta.leadsWithMedia;
+
+  // Clear cached proxied image data URLs when switching articles so inlined
+  // image strings do not accumulate in memory across articles.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: clear cache strictly when article id changes
+  useEffect(() => {
+    proxiedImageCacheRef.current.clear();
+  }, [a?.id]);
 
   // For hosts that require a Referer (notably 少数派's image CDN), proxy image
   // URLs before injecting the HTML. This avoids relying on WKWebView's image
@@ -1396,7 +1669,7 @@ function Reader({ onToast }: Props) {
   // builds. The fetched bytes are inlined as data: URLs (not blob:) so they
   // survive the webview dropping blob backing data while scrolling.
   useEffect(() => {
-    if (!preparedBody) {
+    if (!preparedBody || !IMAGE_PROXY_HOST_RE.test(preparedBody)) {
       setProxiedBody(null);
       return;
     }
@@ -1410,20 +1683,61 @@ function Reader({ onToast }: Props) {
       return;
     }
 
+    const applyProxiedDataUrl = (
+      img: HTMLImageElement,
+      src: string,
+      dataUrl: string,
+    ) => {
+      img.dataset.paprSrc = src;
+      img.setAttribute("src", dataUrl);
+      img.removeAttribute("srcset");
+      img.removeAttribute("referrerpolicy");
+    };
+
+    const cache = proxiedImageCacheRef.current;
+    const uncached: Array<{
+      img: HTMLImageElement;
+      src: string;
+      referer: string | undefined;
+      cacheKey: string;
+    }> = [];
+
+    for (const img of imgs) {
+      const src = img.getAttribute("src") || "";
+      // Same data-source-url Referer preference as the retry path above —
+      // merged-digest figures need the source article's page as Referer.
+      const referer =
+        img.getAttribute("data-source-url") || a?.url || undefined;
+      const cacheKey = `${referer ?? ""}\0${src}`;
+      const cached = cache.get(cacheKey);
+      if (cached) {
+        applyProxiedDataUrl(img, src, cached);
+      } else {
+        uncached.push({ img, src, referer, cacheKey });
+      }
+    }
+
+    if (uncached.length === 0) {
+      setProxiedBody({ source: preparedBody, html: doc.body.innerHTML });
+      return;
+    }
+
     let alive = true;
+    const inFlight = new Map<string, Promise<string>>();
     Promise.all(
-      imgs.map(async (img) => {
-        const src = img.getAttribute("src") || "";
+      uncached.map(async ({ img, src, referer, cacheKey }) => {
         try {
-          // Same data-source-url Referer preference as the retry path below —
-          // merged-digest figures need the source article's page as Referer.
-          const referer = img.getAttribute("data-source-url") || a?.url;
-          const buf = await api.fetchImage(src, referer);
+          let req = inFlight.get(cacheKey);
+          if (!req) {
+            req = api
+              .fetchImage(src, referer)
+              .then((buf) => imageDataUrl(src, buf));
+            inFlight.set(cacheKey, req);
+          }
+          const dataUrl = await req;
           if (!alive) return;
-          img.dataset.paprSrc = src;
-          img.setAttribute("src", imageDataUrl(src, buf));
-          img.removeAttribute("srcset");
-          img.removeAttribute("referrerpolicy");
+          cache.set(cacheKey, dataUrl);
+          applyProxiedDataUrl(img, src, dataUrl);
         } catch {
           if (!alive) return;
           img.style.display = "none";
@@ -1450,7 +1764,7 @@ function Reader({ onToast }: Props) {
     } else if (job.status === "error") {
       // The translation failed (a toast already surfaced why) — drop back to the
       // original so the view isn't stuck on an empty "translating…" state.
-      setShowTranslation(false);
+      setTranslationMode("original");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, job?.status]);
@@ -1537,7 +1851,7 @@ function Reader({ onToast }: Props) {
     targetLang,
     engine,
     onStart: startTranslate,
-    onSurface: () => setShowTranslation(true),
+    onSurface: () => setTranslationMode(preferredTranslationMode),
   });
 
   // Mark the current article read once its foot is reached. Also fires for an
@@ -1862,8 +2176,9 @@ function Reader({ onToast }: Props) {
 
   const linkClick = makeLinkClickHandler(a?.url ?? null, handleInternalJump);
   const handleBodyClick = (e: React.MouseEvent) => {
+    const target = e.target as HTMLElement;
     const root = bodyRef.current;
-    const tsBtn = (e.target as HTMLElement).closest(
+    const tsBtn = target.closest(
       "button[data-yt-start]",
     ) as HTMLButtonElement | null;
     if (tsBtn && root?.contains(tsBtn)) {
@@ -1878,9 +2193,7 @@ function Reader({ onToast }: Props) {
         }
       }
     }
-    const img = (e.target as HTMLElement).closest(
-      "img",
-    ) as HTMLImageElement | null;
+    const img = target.closest("img") as HTMLImageElement | null;
     if (img && root?.contains(img)) {
       // Use the src the DOM actually renders — a proxied data: URL when the
       // original hotlink-protected host needed a Referer — and skip hidden /
@@ -1900,6 +2213,37 @@ function Reader({ onToast }: Props) {
         return;
       }
     }
+
+    // Click-to-jump while read-aloud is active for this article: ignore text
+    // selections, links, buttons, media, and user highlight marks so normal
+    // reading interactions stay intact.
+    if (
+      isTtsForArticle &&
+      root &&
+      !target.closest(
+        "a[href], button, input, select, textarea, video, audio, summary, mark[data-hl]",
+      )
+    ) {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) {
+        let sentences = ttsSentencesRef.current;
+        if (sentences.length === 0 || !sentences[0].startNode.isConnected) {
+          sentences = extractSentencesFromElement(root, ttsLangHint);
+          ttsSentencesRef.current = sentences;
+        }
+        const hit = findSentenceAtPoint(
+          sentences,
+          e.clientX,
+          e.clientY,
+          e.target as Node,
+        );
+        if (hit) {
+          jumpToSentence(hit.index);
+          return;
+        }
+      }
+    }
+
     linkClick(e);
   };
 
@@ -2138,13 +2482,20 @@ function Reader({ onToast }: Props) {
   // state are computed above (before the early returns) so the image-proxy and
   // recovery effects can depend on them.
 
-  // Translate into `lang` with `eng` and show the result. Defaults come from
-  // Settings; the toolbar passes temporary overrides here (not persisted). Always
-  // starts a fresh job (the store skips only a duplicate in-flight one).
-  const run = (lang: string, eng: string) => {
+  // Translate into `lang` with `eng` and show the result in the user's
+  // preferred translation mode (`bilingual` or `translation`). Defaults come
+  // from Settings; the toolbar passes temporary overrides here (not persisted).
+  const run = (lang: string, eng: string, force = false) => {
     if (!canTranslate) return;
-    startTranslate(a.id, lang, eng);
-    setShowTranslation(true);
+    startTranslate(a.id, lang, eng, force);
+    setTranslationMode((cur) =>
+      cur === "original" ? preferredTranslationMode : cur,
+    );
+  };
+
+  const selectTranslationMode = (mode: PreferredTranslationMode) => {
+    setTranslationMode(mode);
+    setPref({ translationDisplayMode: mode });
   };
 
   const rescueFromTriage = async () => {
@@ -2333,17 +2684,38 @@ function Reader({ onToast }: Props) {
         })}
         <button
           type="button"
-          className={`tb-btn ${showTranslation ? "on" : ""}`}
+          className={`tb-btn ${isTtsForArticle && playerPlaying ? "on" : ""}`}
+          title={
+            isTtsForArticle && playerPlaying
+              ? t("reader.tbReadAloudPause")
+              : t("reader.tbReadAloud")
+          }
+          aria-label={
+            isTtsForArticle && playerPlaying
+              ? t("reader.tbReadAloudPause")
+              : t("reader.tbReadAloud")
+          }
+          aria-pressed={isTtsForArticle && playerPlaying}
+          disabled={!hasReadableText}
+          onClick={startOrToggleReadAloud}
+        >
+          <Icon name="volume" size={16} />
+        </button>
+        <button
+          type="button"
+          className={`tb-btn ${isTranslatedView ? "on" : ""}`}
           title={t("reader.tbTranslate")}
           aria-label={t("reader.tbTranslate")}
-          aria-pressed={showTranslation}
+          aria-pressed={isTranslatedView}
           disabled={!canTranslate}
           onClick={() =>
-            // One click: translate with the default language + engine, or flip
-            // back to the original. Switch engine/language inline on the toggle.
-            showTranslation
-              ? setShowTranslation(false)
-              : run(targetLang, engine)
+            // One click: translate (or show cached translation) in the user's
+            // preferred mode, or flip back to original.
+            isTranslatedView
+              ? setTranslationMode("original")
+              : cachedValid
+                ? setTranslationMode(preferredTranslationMode)
+                : run(targetLang, engine)
           }
         >
           <Icon name="globe" size={16} />
@@ -2752,6 +3124,13 @@ function Reader({ onToast }: Props) {
             )}
             {isXPost ? (
               <h1 className="sr-only">{translatedTitle || a.title}</h1>
+            ) : translationMode === "bilingual" &&
+              translatedTitle &&
+              translatedTitle.trim() !== a.title.trim() ? (
+              <div className="article-title-bilingual">
+                <h1 className="article-title">{translatedTitle}</h1>
+                <p className="article-title-orig">{a.title}</p>
+              </div>
             ) : (
               <h1 className="article-title">{translatedTitle || a.title}</h1>
             )}
@@ -3020,6 +3399,7 @@ function Reader({ onToast }: Props) {
                     key={`a${i}`}
                     onClick={() =>
                       playTrack({
+                        kind: "audio",
                         articleId: a.id,
                         title: a.title,
                         feedTitle: a.feedTitle,
@@ -3055,22 +3435,32 @@ function Reader({ onToast }: Props) {
                 role="group"
                 aria-label={t("reader.tbTranslate")}
               >
-                <button
-                  type="button"
-                  className={!showTranslation ? "on" : ""}
-                  aria-pressed={!showTranslation}
-                  onClick={() => setShowTranslation(false)}
-                >
-                  {t("reader.original")}
-                </button>
-                <button
-                  type="button"
-                  className={showTranslation ? "on" : ""}
-                  aria-pressed={showTranslation}
-                  onClick={() => setShowTranslation(true)}
-                >
-                  {t("reader.translation")}
-                </button>
+                <div className="tr-seg">
+                  <button
+                    type="button"
+                    className={translationMode === "original" ? "on" : ""}
+                    aria-pressed={translationMode === "original"}
+                    onClick={() => setTranslationMode("original")}
+                  >
+                    {t("reader.original")}
+                  </button>
+                  <button
+                    type="button"
+                    className={translationMode === "bilingual" ? "on" : ""}
+                    aria-pressed={translationMode === "bilingual"}
+                    onClick={() => selectTranslationMode("bilingual")}
+                  >
+                    {t("reader.bilingual")}
+                  </button>
+                  <button
+                    type="button"
+                    className={translationMode === "translation" ? "on" : ""}
+                    aria-pressed={translationMode === "translation"}
+                    onClick={() => selectTranslationMode("translation")}
+                  >
+                    {t("reader.translation")}
+                  </button>
+                </div>
                 {/* Temporary per-article switchers — change engine or language for
                   this translation only, without touching the configured defaults;
                   switching re-translates with the new choice straight away. */}
@@ -3080,7 +3470,7 @@ function Reader({ onToast }: Props) {
                   aria-label={t("reader.translateEngine")}
                   onChange={(e) => {
                     setTmpEngine(e.target.value);
-                    run(targetLang, e.target.value);
+                    run(targetLang, e.target.value, true);
                   }}
                 >
                   <option value="llm">{t("reader.translateEngineLlm")}</option>
@@ -3103,6 +3493,15 @@ function Reader({ onToast }: Props) {
                     </option>
                   ))}
                 </select>
+                {isLegacyCachedOnly && (
+                  <button
+                    type="button"
+                    className="tr-retranslate"
+                    onClick={() => run(targetLang, engine, true)}
+                  >
+                    {t("reader.retranslateBilingual")}
+                  </button>
+                )}
                 {translating && (
                   <span className="tr-progress">
                     {t("reader.translating")}
@@ -3124,6 +3523,23 @@ function Reader({ onToast }: Props) {
               dangerouslySetInnerHTML={bodyHtml}
             />
           </article>
+          {ttsOverlayRects.length > 0 && (
+            <div className="tts-hl-overlay" aria-hidden="true">
+              {ttsOverlayRects.map((rect, i) => (
+                <div
+                  // biome-ignore lint/suspicious/noArrayIndexKey: transient line-box geometry for active sentence
+                  key={i}
+                  className="tts-hl-rect"
+                  style={{
+                    top: rect.top,
+                    left: rect.left,
+                    width: rect.width,
+                    height: rect.height,
+                  }}
+                />
+              ))}
+            </div>
+          )}
           {a && (
             <RelatedArticles
               articleId={a.id}
@@ -3294,13 +3710,15 @@ function Reader({ onToast }: Props) {
                     ? [
                         {
                           icon: "globe",
-                          label: showTranslation
+                          label: isTranslatedView
                             ? t("reader.tbShowOriginal")
                             : t("reader.tbTranslate"),
                           onClick: () =>
-                            showTranslation
-                              ? setShowTranslation(false)
-                              : run(targetLang, engine),
+                            isTranslatedView
+                              ? setTranslationMode("original")
+                              : cachedValid
+                                ? setTranslationMode(preferredTranslationMode)
+                                : run(targetLang, engine),
                         },
                       ]
                     : []),
