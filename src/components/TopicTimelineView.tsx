@@ -16,6 +16,7 @@ import { useUi } from "../store";
 import { reportError } from "../toast";
 import type { TopicTimelineItem } from "../types";
 import Icon from "./Icon";
+import { Segmented } from "./SettingsControls";
 
 interface Props {
   topicId: number;
@@ -441,29 +442,15 @@ export default function TopicTimelineView({
       aria-label={t("topics.viewTimeline")}
     >
       <div className="topic-timeline-bar">
-        {/* biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption */}
-        <div
-          className="s-seg"
-          role="group"
+        <Segmented<14 | 30>
+          value={days}
           aria-label={t("topics.dayStripLabel")}
-        >
-          <button
-            type="button"
-            className={days === 14 ? "on" : ""}
-            aria-pressed={days === 14}
-            onClick={() => onDaysChange(14)}
-          >
-            {t("topics.days14")}
-          </button>
-          <button
-            type="button"
-            className={days === 30 ? "on" : ""}
-            aria-pressed={days === 30}
-            onClick={() => onDaysChange(30)}
-          >
-            {t("topics.days30")}
-          </button>
-        </div>
+          options={[
+            { value: 14, label: t("topics.days14") },
+            { value: 30, label: t("topics.days30") },
+          ]}
+          onChange={onDaysChange}
+        />
         <button
           type="button"
           className="s-btn primary topic-summarize-btn"

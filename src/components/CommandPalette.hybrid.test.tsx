@@ -37,25 +37,6 @@ const hit = (overrides: Partial<HybridSearchHit> = {}): HybridSearchHit => ({
 });
 
 const h = vi.hoisted(() => {
-  if (
-    typeof globalThis.localStorage === "undefined" ||
-    typeof globalThis.localStorage?.getItem !== "function"
-  ) {
-    const store = new Map<string, string>();
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => {
-          store.set(k, String(v));
-        },
-        removeItem: (k: string) => {
-          store.delete(k);
-        },
-        clear: () => store.clear(),
-      },
-    });
-  }
   return {
     searchArticlesHybrid: vi.fn(async () => [] as HybridSearchHit[]),
     listFeeds: vi.fn(async () => []),
