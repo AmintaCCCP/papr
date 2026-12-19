@@ -53,6 +53,12 @@ import {
 } from "../lib/parsers";
 import { modCombo } from "../lib/platform";
 import { qrSvgDataUrl } from "../lib/qrcode";
+import {
+  computeExpiresAt,
+  formatRuleRemaining,
+  isRuleExpired,
+  type RuleDurationPreset,
+} from "../lib/ruleExpiry";
 import { saveTextFile } from "../lib/save";
 import {
   getSettingsSection,
@@ -71,6 +77,7 @@ import type {
   RsshubEngineUpdateInfo,
   Rule,
   RuleAction,
+  RuleActionConfig,
   RuleCondition,
   RuleField,
   RuleOpenAction,
@@ -4007,6 +4014,17 @@ function FiltersSection({
   const { t } = useTranslation();
   const qc = useQueryClient();
   const rules = useQuery({ queryKey: ["rules"], queryFn: api.listRules });
+  const integrationsRaw = useQuery({
+    queryKey: ["setting", "integrations"],
+    queryFn: () => api.getSetting("integrations"),
+  });
+  const webhooks = useMemo(
+    () =>
+      parseIntegrations(integrationsRaw.data ?? null).customs.filter(
+        (c) => c.kind === "webhook",
+      ),
+    [integrationsRaw.data],
+  );
   // `null` = not editing, "new" = the add form, a Rule = editing that rule.
   const [editing, setEditing] = useState<Rule | "new" | null>(null);
 
@@ -4018,16 +4036,18 @@ function FiltersSection({
     qc.invalidateQueries({ queryKey: ["rules"] });
     qc.invalidateQueries({ queryKey: ["ruleActions"] });
   };
-  // Saving a rule also backfills existing articles (star / read / skip), so
-  // refresh the article list, sidebar counts and per-feed counts the backfill
-  // touched — not just the rule list. The editor shows the "saved"/"applied"
-  // toast itself, since only it knows how many articles were affected.
+  // Saving a rule also backfills existing articles (star / read / skip / tag),
+  // so refresh the article list, sidebar counts, tags and per-feed counts the
+  // backfill touched — not just the rule list. The editor shows the
+  // "saved"/"applied" toast itself, since only it knows how many articles were
+  // affected.
   const afterSaved = () => {
     setEditing(null);
     refresh();
     qc.invalidateQueries({ queryKey: ["articles"] });
     qc.invalidateQueries({ queryKey: ["counts"] });
     qc.invalidateQueries({ queryKey: ["feeds"] });
+    qc.invalidateQueries({ queryKey: ["tags"] });
   };
   const feedName = (id: number | null) =>
     id == null
@@ -4045,6 +4065,8 @@ function FiltersSection({
         r.conditions,
         r.action,
         r.rewrites,
+        r.expiresAt,
+        r.actionConfig,
       )
       .then(refresh)
       .catch((e) => reportError(e));
@@ -4058,11 +4080,44 @@ function FiltersSection({
       })
       .catch((e) => reportError(e));
 
+  const actionLabel = (r: Rule) => {
+    const base = t(`settings.filters.action.${r.action}`);
+    if (r.action === "tag" && r.actionConfig?.tagName) {
+      return `${base} #${r.actionConfig.tagName}`;
+    }
+    if (r.action === "webhook" && r.actionConfig?.webhookId) {
+      const wh = webhooks.find((w) => w.id === r.actionConfig?.webhookId);
+      return wh ? `${base} (${wh.name})` : base;
+    }
+    return base;
+  };
+
+  const expiryLabel = (expiresAt: string | null) => {
+    const rem = formatRuleRemaining(expiresAt);
+    if (!rem) return null;
+    if (rem.kind === "expired") {
+      return { text: t("settings.filters.expired"), expired: true };
+    }
+    if (rem.kind === "days") {
+      return {
+        text: t("settings.filters.expiresInDays", { count: rem.count }),
+        expired: false,
+      };
+    }
+    if (rem.kind === "hours") {
+      return {
+        text: t("settings.filters.expiresInHours", { count: rem.count }),
+        expired: false,
+      };
+    }
+    return { text: t("settings.filters.expiresSoon"), expired: false };
+  };
+
   // "标题 包含 … 且 作者 等于 … 或 标题 包含 …" — AND joins a group,
   // OR joins groups, mirroring the When-document's evaluation order.
   const summary = (r: Rule) =>
     [
-      t(`settings.filters.action.${r.action}`),
+      actionLabel(r),
       "·",
       r.conditions
         .map((g) =>
@@ -4117,27 +4172,41 @@ function FiltersSection({
             {t("settings.filters.empty")}
           </div>
         )}
-        {list.map((r) =>
-          editing !== "new" &&
-          typeof editing === "object" &&
-          editing?.id === r.id ? (
-            <RuleEditor
-              key={r.id}
-              rule={r}
-              feeds={feeds}
-              onCancel={() => setEditing(null)}
-              onSaved={afterSaved}
-              onToast={onToast}
-            />
-          ) : (
+        {list.map((r) => {
+          if (
+            editing !== "new" &&
+            typeof editing === "object" &&
+            editing?.id === r.id
+          ) {
+            return (
+              <RuleEditor
+                key={r.id}
+                rule={r}
+                feeds={feeds}
+                onCancel={() => setEditing(null)}
+                onSaved={afterSaved}
+                onToast={onToast}
+              />
+            );
+          }
+          const exp = expiryLabel(r.expiresAt);
+          return (
             <div className="rule-row" key={r.id}>
               <Toggle checked={r.enabled} onChange={() => toggle(r)} />
               <div
                 className="rule-text"
-                style={{ opacity: r.enabled ? 1 : 0.5 }}
+                style={{ opacity: r.enabled && !exp?.expired ? 1 : 0.5 }}
               >
                 <div className="rule-name">
-                  {r.name || t("settings.filters.untitled")}
+                  <span>{r.name || t("settings.filters.untitled")}</span>
+                  {exp && (
+                    <span
+                      className={`rule-expiry-badge ${exp.expired ? "expired" : ""}`}
+                    >
+                      <Icon name="clock" size={10} />
+                      {exp.text}
+                    </span>
+                  )}
                 </div>
                 <div className="rule-summary">{summary(r)}</div>
               </div>
@@ -4160,8 +4229,8 @@ function FiltersSection({
                 </button>
               </div>
             </div>
-          ),
-        )}
+          );
+        })}
       </div>
     </>
   );
@@ -4197,6 +4266,30 @@ function RuleEditor({
   );
   const [scope, setScope] = useState(
     rule?.feedId == null ? "" : String(rule.feedId),
+  );
+  const [duration, setDuration] = useState<RuleDurationPreset | "keep">(
+    rule?.expiresAt ? "keep" : "forever",
+  );
+  const [tagName, setTagName] = useState(rule?.actionConfig?.tagName ?? "");
+  const [webhookId, setWebhookId] = useState(
+    rule?.actionConfig?.webhookId ?? "",
+  );
+  const tagsQuery = useQuery({
+    queryKey: ["tags"],
+    queryFn: api.listTags,
+    enabled: action === "tag",
+  });
+  const integrationsQuery = useQuery({
+    queryKey: ["setting", "integrations"],
+    queryFn: () => api.getSetting("integrations"),
+    enabled: action === "webhook",
+  });
+  const webhookOptions = useMemo(
+    () =>
+      parseIntegrations(integrationsQuery.data ?? null).customs.filter(
+        (c) => c.kind === "webhook",
+      ),
+    [integrationsQuery.data],
   );
   const [busy, setBusy] = useState(false);
   const [preview, setPreview] = useState<RulePreview | null>(null);
@@ -4295,6 +4388,23 @@ function RuleEditor({
 
   // Save the rule, then backfill the existing articles it matches. Split out
   // from `save` so the `skip` confirmation can resume here after the user agrees.
+  const nextExpiresAt =
+    duration === "keep"
+      ? (rule?.expiresAt ?? null)
+      : computeExpiresAt(duration);
+  const nextActionConfig: RuleActionConfig | null =
+    action === "tag"
+      ? { tagName: tagName.trim() }
+      : action === "webhook"
+        ? { webhookId }
+        : null;
+  const shouldBackfill =
+    willApply &&
+    !isRuleExpired(nextExpiresAt) &&
+    action !== "notify" &&
+    action !== "webhook" &&
+    !RULE_OPEN_ACTIONS.includes(action as RuleOpenAction);
+
   const persist = async () => {
     setBusy(true);
     const feedId = scope === "" ? null : Number(scope);
@@ -4309,12 +4419,28 @@ function RuleEditor({
           draft,
           action,
           pairs,
+          nextExpiresAt,
+          nextActionConfig,
         );
       } else {
-        await api.createRule(name, feedId, draft, action, pairs);
+        await api.createRule(
+          name,
+          feedId,
+          draft,
+          action,
+          pairs,
+          nextExpiresAt,
+          nextActionConfig,
+        );
       }
-      const applied = willApply
-        ? await api.applyRuleToExisting(feedId, draft, action, pairs)
+      const applied = shouldBackfill
+        ? await api.applyRuleToExisting(
+            feedId,
+            draft,
+            action,
+            pairs,
+            nextActionConfig,
+          )
         : 0;
       onToast(
         applied > 0
@@ -4337,9 +4463,17 @@ function RuleEditor({
       onToast(t("settings.filters.needRewrite"));
       return;
     }
+    if (action === "tag" && tagName.trim() === "") {
+      onToast(t("settings.filters.needTag"));
+      return;
+    }
+    if (action === "webhook" && webhookId.trim() === "") {
+      onToast(t("settings.filters.needWebhook"));
+      return;
+    }
     // `skip` deletes the existing articles it matches — confirm first, showing
     // the exact count fetched fresh (not the debounced preview, which may lag).
-    if (willApply && action === "skip") {
+    if (shouldBackfill && action === "skip") {
       setBusy(true);
       const feedId = scope === "" ? null : Number(scope);
       try {
@@ -4472,7 +4606,83 @@ function RuleEditor({
             ]}
           />
         </label>
+        {/* biome-ignore lint/a11y/noLabelWithoutControl: pre-existing accessibility pattern preserved during Biome adoption */}
+        <label>
+          {t("settings.filters.durationLabel")}
+          <Select
+            value={duration}
+            onChange={(v) => setDuration(v as RuleDurationPreset | "keep")}
+            options={[
+              ...(rule?.expiresAt
+                ? [
+                    {
+                      value: "keep",
+                      label: t("settings.filters.duration.keep"),
+                    },
+                  ]
+                : []),
+              {
+                value: "forever",
+                label: t("settings.filters.duration.forever"),
+              },
+              { value: "1d", label: t("settings.filters.duration.1d") },
+              { value: "1w", label: t("settings.filters.duration.1w") },
+              { value: "1m", label: t("settings.filters.duration.1m") },
+            ]}
+          />
+        </label>
       </div>
+      {action === "tag" && (
+        <div className="rule-action-config">
+          <label>
+            {t("settings.filters.tagLabel")}
+            <input
+              className="rule-input"
+              list="papr-rule-tag-suggestions"
+              {...NO_AUTOCORRECT}
+              value={tagName}
+              onChange={(e) => setTagName(e.target.value)}
+              placeholder={t("settings.filters.tagPlaceholder")}
+            />
+          </label>
+          <datalist id="papr-rule-tag-suggestions">
+            {(tagsQuery.data ?? []).map((tag) => (
+              <option key={tag.id} value={tag.name} />
+            ))}
+          </datalist>
+        </div>
+      )}
+      {action === "webhook" && (
+        <div className="rule-action-config">
+          {webhookOptions.length > 0 ? (
+            /* biome-ignore lint/a11y/noLabelWithoutControl: custom Select control */
+            <label>
+              {t("settings.filters.webhookLabel")}
+              <Select
+                value={webhookId}
+                onChange={setWebhookId}
+                options={[
+                  {
+                    value: "",
+                    label: t("settings.filters.webhookPlaceholder"),
+                  },
+                  ...webhookOptions.map((w) => ({
+                    value: w.id,
+                    label: w.name,
+                  })),
+                ]}
+              />
+            </label>
+          ) : (
+            <p className="rule-rewrites-hint">
+              {t("settings.filters.webhookEmptyHint")}
+            </p>
+          )}
+        </div>
+      )}
+      {action === "notify" && (
+        <p className="rule-rewrites-hint">{t("settings.filters.notifyHint")}</p>
+      )}
       {RULE_OPEN_ACTIONS.includes(action as RuleOpenAction) && (
         <p className="rule-rewrites-hint">
           {t("settings.filters.openActionsHint")}

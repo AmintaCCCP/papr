@@ -802,7 +802,7 @@ export default function App() {
       // the summary card instead of just the overlay.
       if (
         document.querySelector(
-          ".cp-backdrop, .settings-backdrop, .modal-backdrop, .ctx-menu, .tag-picker, .hl-popover, .hl-toolbar",
+          ".cp-backdrop, .settings-backdrop, .modal-backdrop, .ctx-menu, .tag-picker, .hl-popover, .hl-toolbar, .mute-popover",
         )
       )
         return;

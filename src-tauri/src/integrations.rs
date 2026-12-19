@@ -128,6 +128,157 @@ pub(crate) async fn run_integration_with_state(
     Ok(RunOutcome { url })
 }
 
+/// Bounded concurrency and per-request timeout for rule-triggered webhooks so
+/// slow or unreachable endpoints never stall feed refresh or starve resources.
+const RULE_WEBHOOK_CONCURRENCY: usize = 4;
+const RULE_WEBHOOK_TIMEOUT_SECS: u64 = 15;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredIntegrationsBlob {
+    #[serde(default)]
+    use_ai_summary: bool,
+    #[serde(default)]
+    customs: Vec<StoredCustomWebhook>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredCustomWebhook {
+    id: String,
+    kind: String,
+    method: Option<String>,
+    url: Option<String>,
+    headers: Option<std::collections::HashMap<String, String>>,
+    body: Option<String>,
+}
+
+/// Dispatch post-commit `notify` and `webhook` rule effects asynchronously
+/// without blocking the caller (feed refresh or add-feed command).
+pub(crate) fn spawn_post_commit_rule_effects(
+    app: &AppHandle,
+    effects: Vec<crate::db::PostCommitRuleEffect>,
+) {
+    if effects.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let notify_titles: Vec<String> = effects
+            .iter()
+            .filter(|e| e.notify)
+            .map(|e| e.article_title.clone())
+            .collect();
+        if !notify_titles.is_empty() {
+            crate::notify::notify_rule_matches(&app, &notify_titles).await;
+        }
+        dispatch_rule_webhooks(&app, effects).await;
+    });
+}
+
+/// Run rule-triggered custom webhooks outside any SQLite write transaction,
+/// with bounded concurrency and per-request timeouts. Logs redacted warnings
+/// only — never echoes webhook URLs or header credentials.
+pub(crate) async fn dispatch_rule_webhooks(
+    app: &AppHandle,
+    effects: Vec<crate::db::PostCommitRuleEffect>,
+) {
+    let jobs: Vec<(i64, String)> = effects
+        .into_iter()
+        .flat_map(|e| {
+            let article_id = e.article_id;
+            e.webhook_ids
+                .into_iter()
+                .map(move |wid| (article_id, wid))
+        })
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+
+    let raw_blob = {
+        let state = tauri::Manager::state::<AppState>(app);
+        state
+            .db
+            .read(|conn| crate::db::get_setting(conn, "integrations").ok().flatten())
+            .await
+    };
+    let Some(blob_str) = raw_blob else {
+        log::warn!("rule webhooks skipped: integrations setting not configured");
+        return;
+    };
+    let parsed: StoredIntegrationsBlob = match serde_json::from_str(&blob_str) {
+        Ok(p) => p,
+        Err(_) => {
+            log::warn!("rule webhooks skipped: integrations setting JSON is malformed");
+            return;
+        }
+    };
+
+    let mut webhooks_by_id: std::collections::HashMap<String, StoredCustomWebhook> =
+        std::collections::HashMap::new();
+    for item in parsed.customs {
+        if item.kind == "webhook" {
+            webhooks_by_id.insert(item.id.clone(), item);
+        }
+    }
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(RULE_WEBHOOK_CONCURRENCY));
+    let mut set = tokio::task::JoinSet::new();
+    let use_ai_summary = parsed.use_ai_summary;
+
+    for (article_id, webhook_id) in jobs {
+        let Some(wh) = webhooks_by_id.get(&webhook_id) else {
+            log::warn!("rule webhook '{webhook_id}' not found; skipping article {article_id}");
+            continue;
+        };
+        let cfg = IntegrationConfig {
+            method: wh.method.clone(),
+            url: wh.url.clone(),
+            headers: wh.headers.clone(),
+            body: wh.body.clone(),
+            ..Default::default()
+        };
+        let app = app.clone();
+        let sem = std::sync::Arc::clone(&sem);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire().await else {
+                return;
+            };
+            let state = tauri::Manager::state::<AppState>(&app);
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(RULE_WEBHOOK_TIMEOUT_SECS),
+                run_integration_with_state(
+                    &app,
+                    state.inner(),
+                    "webhook".to_string(),
+                    use_ai_summary,
+                    cfg,
+                    article_id,
+                    false,
+                ),
+            )
+            .await;
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    // `integrations::webhook` already redacts URLs and headers from AppError.
+                    log::warn!(
+                        "rule webhook '{webhook_id}' failed for article {article_id}: {e}"
+                    );
+                }
+                Err(_) => {
+                    log::warn!(
+                        "rule webhook '{webhook_id}' timed out after {RULE_WEBHOOK_TIMEOUT_SECS}s for article {article_id}"
+                    );
+                }
+            }
+        });
+    }
+
+    while set.join_next().await.is_some() {}
+}
+
 /// Generate, persist, and store on `article` the AI summary used as the
 /// description when the "AI summary as description" preference is on and the
 /// article has none yet. Shares the reader's summary prompt
