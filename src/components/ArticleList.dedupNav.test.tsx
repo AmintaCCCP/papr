@@ -17,24 +17,6 @@ import ArticleList from "./ArticleList";
 // The dedup banner's prev/next stepper: after a run, the open article is one of
 // the run's merged digests and the two buttons walk them in creation order.
 
-vi.hoisted(() => {
-  if (
-    typeof globalThis.localStorage === "undefined" ||
-    typeof globalThis.localStorage?.getItem !== "function"
-  ) {
-    const store = new Map<string, string>();
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => void store.set(k, String(v)),
-        removeItem: (k: string) => void store.delete(k),
-        clear: () => store.clear(),
-      },
-    });
-  }
-});
-
 const h = vi.hoisted(() => ({
   getSetting: vi.fn(async () => null),
   listFeeds: vi.fn(async () => []),
