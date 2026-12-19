@@ -5122,16 +5122,17 @@ pub fn apply_rule_to_existing(
     }
 }
 
-/// (total unread, starred, read-later, ai-merged) counts for the sidebar smart folders.
-pub fn smart_counts(conn: &Connection) -> AppResult<(i64, i64, i64, i64)> {
+/// (total unread, starred, read-later, ai-merged, highlights) counts for the sidebar smart folders.
+pub fn smart_counts(conn: &Connection) -> AppResult<(i64, i64, i64, i64, i64)> {
     Ok(conn.query_row(
         "SELECT
             (SELECT COUNT(*) FROM articles WHERE is_read = 0),
             (SELECT COUNT(*) FROM articles WHERE is_starred = 1),
             (SELECT COUNT(*) FROM articles WHERE read_later = 1),
-            (SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged')",
+            (SELECT COUNT(*) FROM articles WHERE article_kind = 'ai_merged'),
+            (SELECT COUNT(*) FROM highlights)",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?)
 }
 
@@ -5198,13 +5199,30 @@ pub fn list_highlights(conn: &Connection, article_id: i64) -> AppResult<Vec<High
     Ok(rows)
 }
 
-/// Every highlight across all articles — used by the Highlights browser.
-pub fn list_all_highlights(conn: &Connection) -> AppResult<Vec<Highlight>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {HIGHLIGHT_COLS} FROM highlights ORDER BY created_at DESC, id DESC"
-    ))?;
+/// Every highlight across all articles joined with article & feed metadata —
+/// used by the Highlights browser so it loads in one query.
+pub fn list_all_highlights(conn: &Connection) -> AppResult<Vec<HighlightWithArticle>> {
+    let mut stmt = conn.prepare(
+        "SELECT h.id, h.article_id, h.quote, h.prefix, h.suffix, h.text_offset,
+                h.color, h.note, h.created_at,
+                COALESCE(a.title, ''), a.url, COALESCE(a.feed_id, 0),
+                COALESCE(f.title, ''), a.published_at
+         FROM highlights h
+         LEFT JOIN articles a ON a.id = h.article_id
+         LEFT JOIN feeds f ON f.id = a.feed_id
+         ORDER BY h.created_at DESC, h.id DESC",
+    )?;
     let rows = stmt
-        .query_map([], row_to_highlight)?
+        .query_map([], |r| {
+            Ok(HighlightWithArticle {
+                highlight: row_to_highlight(r)?,
+                article_title: r.get(9)?,
+                article_url: r.get(10)?,
+                feed_id: r.get(11)?,
+                feed_title: r.get(12)?,
+                published_at: r.get(13)?,
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
@@ -9170,12 +9188,12 @@ mod tests {
         assert_eq!(smart_counts(&conn).unwrap(), v31_smart);
         // Sanity-check the actual counts (folder 1 includes 1 standard unread +
         // 1 hidden ai_dedup unread = 2; empty folder = 0; smart counts =
-        // (3 unread, 2 starred, 2 read_later, 2 ai_merged)).
+        // (3 unread, 2 starred, 2 read_later, 2 ai_merged, 0 highlights)).
         let folders = list_folders(&conn).unwrap();
         assert_eq!(folders.len(), 2);
         assert_eq!(folders[0].unread_count, 2);
         assert_eq!(folders[1].unread_count, 0);
-        assert_eq!(v31_smart, (3, 2, 2, 2));
+        assert_eq!(v31_smart, (3, 2, 2, 2, 0));
     }
 
     #[test]
@@ -11256,7 +11274,15 @@ mod tests {
         let (conn, aid) = test_db();
         insert_highlight(&conn, &hl(aid, "one", "", "", 0, "yellow", "")).unwrap();
         insert_highlight(&conn, &hl(aid, "two", "", "", 5, "green", "noted")).unwrap();
-        assert_eq!(list_all_highlights(&conn).unwrap().len(), 2);
+        let all = list_all_highlights(&conn).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].highlight.quote, "two");
+        assert_eq!(all[0].highlight.note, "noted");
+        assert!(!all[0].article_title.is_empty());
+        assert!(all[0].feed_id > 0);
+        assert!(!all[0].feed_title.is_empty());
+        let (_, _, _, _, hl_count) = smart_counts(&conn).unwrap();
+        assert_eq!(hl_count, 2);
     }
 
     // ── FTS query building ───────────────────────────────────────────

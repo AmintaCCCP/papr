@@ -415,6 +415,20 @@ pub struct Highlight {
     pub created_at: String,
 }
 
+/// A highlight joined with its parent article and feed metadata for the
+/// global Highlights library view.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HighlightWithArticle {
+    #[serde(flatten)]
+    pub highlight: Highlight,
+    pub article_title: String,
+    pub article_url: Option<String>,
+    pub feed_id: i64,
+    pub feed_title: String,
+    pub published_at: Option<String>,
+}
+
 /// Filters for the article list. Mirrors the sidebar selection in the UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind", content = "value")]

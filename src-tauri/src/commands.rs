@@ -1563,16 +1563,19 @@ pub struct SmartCounts {
     starred: i64,
     read_later: i64,
     ai_dedup: i64,
+    highlights: i64,
 }
 
 #[tauri::command]
 pub async fn smart_counts(state: State<'_, AppState>) -> AppResult<SmartCounts> {
-    let (unread, starred, read_later, ai_dedup) = state.db.read(db::smart_counts).await?;
+    let (unread, starred, read_later, ai_dedup, highlights) =
+        state.db.read(db::smart_counts).await?;
     Ok(SmartCounts {
         unread,
         starred,
         read_later,
         ai_dedup,
+        highlights,
     })
 }
 
@@ -3817,11 +3820,12 @@ fn execute_readonly_tool(
                 Err(e) => return (format!("Error reading tags: {e}"), "error".into()),
             };
             let counts = match db::smart_counts(conn) {
-                Ok((unread, starred, read_later, ai_dedup)) => serde_json::json!({
+                Ok((unread, starred, read_later, ai_dedup, highlights)) => serde_json::json!({
                     "unread": unread,
                     "starred": starred,
                     "readLater": read_later,
                     "aiDedup": ai_dedup,
+                    "highlights": highlights,
                 }),
                 Err(e) => return (format!("Error reading counts: {e}"), "error".into()),
             };
@@ -6852,7 +6856,9 @@ pub async fn list_highlights(
 
 /// Every highlight across all articles — for the Highlights browser.
 #[tauri::command]
-pub async fn list_all_highlights(state: State<'_, AppState>) -> AppResult<Vec<Highlight>> {
+pub async fn list_all_highlights(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<HighlightWithArticle>> {
     state.db.read(db::list_all_highlights).await
 }
 

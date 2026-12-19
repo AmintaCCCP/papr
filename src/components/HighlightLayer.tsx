@@ -9,7 +9,7 @@
 // `lib/highlightDom.ts`. This component is the glue that calls them and the
 // `create_highlight` / export Tauri commands.
 
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { captureContext } from "../lib/anchor";
@@ -20,18 +20,30 @@ import {
   plainText,
   selectionAnchor,
 } from "../lib/highlightDom";
+import {
+  defaultHighlightsFilename,
+  formatHighlightsMarkdown,
+} from "../lib/highlightExport";
 import { isComposingKey } from "../lib/ime";
+import { parseIntegrations } from "../lib/integrations";
+import { saveTextFile } from "../lib/save";
 import { clampAxis } from "../lib/viewport";
 import { useUi } from "../store";
 import { reportError, withUndo } from "../toast";
-import type { Highlight } from "../types";
+import type { Highlight, HighlightWithArticle } from "../types";
 import Icon from "./Icon";
 
 interface Props {
   /** The article whose body is highlighted. */
   articleId: number;
-  /** The article's title, attached when the user clicks "Ask AI" on a selection. */
+  /** The article's title, attached when the user clicks "Ask AI" on a selection
+   *  or exports the article's highlights. */
   articleTitle?: string;
+  /** Optional metadata for per-article Markdown / Obsidian highlight export. */
+  articleUrl?: string | null;
+  feedTitle?: string;
+  publishedAt?: string | null;
+  onToast?: (msg: string) => void;
   /** Ref to the rendered article-body div the highlights are applied into. */
   bodyRef: React.RefObject<HTMLDivElement | null>;
   /** The rendered body HTML — changes whenever the Reader swaps the body
@@ -55,13 +67,33 @@ interface PendingSelection {
 export default function HighlightLayer({
   articleId,
   articleTitle = "",
+  articleUrl = null,
+  feedTitle = "",
+  publishedAt = null,
+  onToast,
   bodyRef,
   bodyVersion,
 }: Props) {
   const { t } = useTranslation();
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [toolbar, setToolbar] = useState<ToolbarPos | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [obsidianVaultPath, setObsidianVaultPath] = useState("");
+  const exportWrapRef = useRef<HTMLDivElement>(null);
   const pendingRef = useRef<PendingSelection | null>(null);
+  const highlightsRevision = useUi((s) => s.highlightsRevision);
+  const bumpHighlights = useUi((s) => s.bumpHighlights);
+  const pendingHighlightScroll = useUi((s) => s.pendingHighlightScroll);
+  const consumePendingHighlightScroll = useUi(
+    (s) => s.consumePendingHighlightScroll,
+  );
+  const pendingDeletedIds = useUi((s) => s.pendingDeletedHighlightIds);
+
+  const visibleHighlights = useMemo(() => {
+    if (pendingDeletedIds.length === 0) return highlights;
+    const hidden = new Set(pendingDeletedIds);
+    return highlights.filter((h) => !hidden.has(h.id));
+  }, [highlights, pendingDeletedIds]);
   // The highlight whose edit popover is open (plus any same-range peers on a
   // merged mark), and where to anchor it. Stores ids (not snapshots) so the
   // popover always reflects live highlight data.
@@ -78,7 +110,7 @@ export default function HighlightLayer({
   // also tears the popover down.
   const editingGroup = editing
     ? editing.groupIds
-        .map((id) => highlights.find((h) => h.id === id))
+        .map((id) => visibleHighlights.find((h) => h.id === id))
         .filter((h): h is Highlight => Boolean(h))
     : [];
   const editingHl = editing
@@ -94,13 +126,49 @@ export default function HighlightLayer({
       .then(setHighlights)
       .catch(() => setHighlights([]));
   };
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reload when article changes
   useEffect(() => {
     setHighlights([]);
     reload();
     setEditing(null);
+    setExportOpen(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [articleId]);
+
+  // Stay in sync when HighlightsView edits, recolours, or deletes a highlight.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional revision sync
+  useEffect(() => {
+    if (highlightsRevision === 0) return;
+    reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [highlightsRevision]);
+
+  // Dismiss per-article export menu on outside click or Escape, and lazily
+  // read Obsidian vault path when opened.
+  useEffect(() => {
+    if (!exportOpen) return;
+    api
+      .getSetting("integrations")
+      .then((raw) => {
+        const parsed = parseIntegrations(raw);
+        setObsidianVaultPath(parsed.builtins.obsidian.vaultPath?.trim() ?? "");
+      })
+      .catch(() => setObsidianVaultPath(""));
+    const onDown = (e: MouseEvent) => {
+      if (!exportWrapRef.current?.contains(e.target as Node)) {
+        setExportOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isComposingKey(e)) setExportOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [exportOpen]);
 
   // Re-apply highlights to the body whenever the highlight set or the body
   // HTML changes. `bodyVersion` flips when the Reader swaps the body markup.
@@ -123,8 +191,8 @@ export default function HighlightLayer({
       // Suspend observation while we mutate so our own <mark> edits do not
       // re-trigger the callback (which would loop).
       obs?.disconnect();
-      if (highlights.length === 0) clearHighlights(el);
-      else applyHighlights(el, highlights);
+      if (visibleHighlights.length === 0) clearHighlights(el);
+      else applyHighlights(el, visibleHighlights);
       obs?.observe(el, { childList: true, subtree: true });
     };
 
@@ -132,7 +200,48 @@ export default function HighlightLayer({
     apply();
     return () => obs?.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [highlights, bodyVersion]);
+  }, [visibleHighlights, bodyVersion]);
+
+  // Scroll to and pulse a highlight mark when opened from the Highlights view.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: bodyVersion triggers scroll after body DOM swap
+  useEffect(() => {
+    if (
+      !pendingHighlightScroll ||
+      pendingHighlightScroll.articleId !== articleId
+    ) {
+      return;
+    }
+    const el = bodyRef.current;
+    if (!el || visibleHighlights.length === 0) return;
+    const targetId = String(pendingHighlightScroll.highlightId);
+    const marks = Array.from(el.querySelectorAll<HTMLElement>("mark[data-hl]"));
+    const match = marks.find((m) => {
+      if (m.dataset.hl === targetId) return true;
+      if (m.dataset.hlIds) {
+        return m.dataset.hlIds.split(",").includes(targetId);
+      }
+      return false;
+    });
+    if (!match) return;
+    consumePendingHighlightScroll();
+    match.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    match.classList.remove("hl-mark-pulse");
+    // Force reflow so re-clicking the same highlight re-triggers the pulse.
+    void match.offsetWidth;
+    match.classList.add("hl-mark-pulse");
+    const tm = window.setTimeout(
+      () => match.classList.remove("hl-mark-pulse"),
+      1400,
+    );
+    return () => window.clearTimeout(tm);
+  }, [
+    articleId,
+    bodyRef,
+    bodyVersion,
+    visibleHighlights,
+    pendingHighlightScroll,
+    consumePendingHighlightScroll,
+  ]);
 
   // Show the colour toolbar when the user finishes a selection in the body.
   useEffect(() => {
@@ -180,7 +289,7 @@ export default function HighlightLayer({
         if (
           Number.isFinite(id) &&
           !groupIds.includes(id) &&
-          highlights.some((h) => h.id === id)
+          visibleHighlights.some((h) => h.id === id)
         ) {
           groupIds.push(id);
         }
@@ -190,14 +299,14 @@ export default function HighlightLayer({
       // open the first noted member by default while still exposing all peers.
       const initialId =
         groupIds.find((id) =>
-          highlights.find((h) => h.id === id)?.note.trim(),
+          visibleHighlights.find((h) => h.id === id)?.note.trim(),
         ) ?? groupIds[0];
       const r = mark.getBoundingClientRect();
       setEditing({ hlId: initialId, groupIds, x: r.left, y: r.bottom + 6 });
     };
     el.addEventListener("click", onClick, true);
     return () => el.removeEventListener("click", onClick, true);
-  }, [bodyRef, highlights]);
+  }, [bodyRef, visibleHighlights]);
 
   const createHighlight = async (color: string) => {
     const el = bodyRef.current;
@@ -222,6 +331,7 @@ export default function HighlightLayer({
       setToolbar(null);
       pendingRef.current = null;
       reload();
+      bumpHighlights();
     } catch (e) {
       reportError(e);
     }
@@ -235,13 +345,85 @@ export default function HighlightLayer({
       text: t("highlights.deleted"),
       apply: () => setHighlights((prev) => prev.filter((h) => h.id !== hl.id)),
       commit: () => {
-        api.deleteHighlight(hl.id).catch(reportError);
+        api
+          .deleteHighlight(hl.id)
+          .then(() => bumpHighlights())
+          .catch(reportError);
       },
       revert: () =>
         setHighlights((prev) =>
           [...prev, hl].sort((a, b) => a.textOffset - b.textOffset),
         ),
     });
+  };
+
+  const buildArticleMarkdown = () => {
+    const items: HighlightWithArticle[] = visibleHighlights.map((h) => ({
+      ...h,
+      articleTitle,
+      articleUrl,
+      feedId: 0,
+      feedTitle,
+      publishedAt,
+    }));
+    return formatHighlightsMarkdown(items, {
+      title: articleTitle || undefined,
+      singleArticle: true,
+    });
+  };
+
+  const handleCopyArticleHighlights = async () => {
+    setExportOpen(false);
+    try {
+      await navigator.clipboard.writeText(buildArticleMarkdown());
+      onToast?.(
+        t("highlights.exportCopied", { count: visibleHighlights.length }),
+      );
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const handleSaveArticleHighlights = async () => {
+    setExportOpen(false);
+    try {
+      const saved = await saveTextFile(
+        buildArticleMarkdown(),
+        defaultHighlightsFilename({ articleTitle }),
+        "Markdown",
+        ["md"],
+      );
+      if (saved) {
+        onToast?.(
+          t("highlights.exportSaved", { count: visibleHighlights.length }),
+        );
+      }
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const handleObsidianArticleHighlights = async () => {
+    setExportOpen(false);
+    if (!obsidianVaultPath) {
+      onToast?.(t("highlights.obsidianNoVault"));
+      return;
+    }
+    try {
+      const file = await api.exportHighlightsObsidian(
+        obsidianVaultPath,
+        defaultHighlightsFilename({ articleTitle }),
+        buildArticleMarkdown(),
+      );
+      onToast?.(
+        t("highlights.exportObsidianDone", {
+          count: visibleHighlights.length,
+          file,
+        }),
+      );
+    } catch (e) {
+      reportError(e);
+    }
   };
 
   const askAiSelection = () => {
@@ -257,6 +439,71 @@ export default function HighlightLayer({
 
   return (
     <>
+      {visibleHighlights.length > 0 && (
+        <div className="hl-export-wrap" ref={exportWrapRef}>
+          <button
+            type="button"
+            className={`tb-btn${exportOpen ? " on" : ""}`}
+            title={t("highlights.exportArticleTitle", {
+              count: visibleHighlights.length,
+            })}
+            aria-label={t("highlights.exportArticleTitle", {
+              count: visibleHighlights.length,
+            })}
+            aria-expanded={exportOpen}
+            aria-haspopup="menu"
+            onClick={() => setExportOpen((o) => !o)}
+          >
+            <Icon name="highlighter" size={16} />
+          </button>
+          {exportOpen && (
+            <div
+              className="ctx-menu hl-export-menu"
+              role="menu"
+              aria-label={t("highlights.exportMenuLabel")}
+            >
+              <div className="hl-export-head">
+                {t("highlights.exportCount", {
+                  count: visibleHighlights.length,
+                })}
+              </div>
+              <button
+                type="button"
+                className="ctx-item"
+                role="menuitem"
+                onClick={() => void handleCopyArticleHighlights()}
+              >
+                <Icon name="copy" size={13} />
+                <span>{t("highlights.exportCopy")}</span>
+              </button>
+              <button
+                type="button"
+                className="ctx-item"
+                role="menuitem"
+                onClick={() => void handleSaveArticleHighlights()}
+              >
+                <Icon name="download" size={13} />
+                <span>{t("highlights.exportSave")}</span>
+              </button>
+              <button
+                type="button"
+                className="ctx-item"
+                role="menuitem"
+                disabled={!obsidianVaultPath}
+                title={
+                  obsidianVaultPath
+                    ? obsidianVaultPath
+                    : t("highlights.obsidianNoVault")
+                }
+                onClick={() => void handleObsidianArticleHighlights()}
+              >
+                <Icon name="gem" size={13} />
+                <span>{t("highlights.exportObsidian")}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       {toolbar && (
         <SelectionToolbar
           pos={toolbar}
@@ -276,7 +523,10 @@ export default function HighlightLayer({
             setEditing((prev) => (prev ? { ...prev, hlId: id } : null))
           }
           onClose={() => setEditing(null)}
-          onChanged={reload}
+          onChanged={() => {
+            reload();
+            bumpHighlights();
+          }}
           onDelete={deleteHighlight}
         />
       )}

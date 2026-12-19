@@ -50,6 +50,7 @@ const AIBriefingView = lazy(() => import("./components/AIBriefingView"));
 const AIChatPanel = lazy(() => import("./components/AIChatPanel"));
 const CommandPalette = lazy(() => import("./components/CommandPalette"));
 const EditFeedDialog = lazy(() => import("./components/EditFeedDialog"));
+const HighlightsView = lazy(() => import("./components/HighlightsView"));
 const PromptDialog = lazy(() => import("./components/PromptDialog"));
 const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
 const ShortcutsOverlay = lazy(() => import("./components/ShortcutsOverlay"));
@@ -155,6 +156,8 @@ export default function App() {
     setAiChatMounted(true);
   }
   const briefingOpen = useUi((s) => s.briefingOpen);
+  const highlightsOpen = useUi((s) => s.highlightsOpen);
+  const highlightsRevision = useUi((s) => s.highlightsRevision);
   const feedsQuery = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
   const isZeroFeed = feedsQuery.isSuccess && feedsQuery.data.length === 0;
   const reduceMotion = useUi((s) => s.prefs.reduceMotion);
@@ -612,15 +615,23 @@ export default function App() {
     }
   };
 
+  // Keep Sidebar highlight count in sync whenever HighlightLayer or
+  // HighlightsView creates, edits, or deletes a highlight.
+  useEffect(() => {
+    if (highlightsRevision === 0) return;
+    void qc.invalidateQueries({ queryKey: ["counts"] });
+  }, [highlightsRevision, qc]);
+
   // ── command-palette actions ──
   const handleCommand = (action: CommandAction) => {
-    // ArticleList owns the triage listener events. If the briefing view
-    // replaced it, close the briefing and deliver the command on the next
-    // tick, once ArticleList has mounted — otherwise it silently does nothing.
+    // ArticleList owns the triage listener events. If the briefing or
+    // highlights view replaced it, close it and deliver the command on the
+    // next tick, once ArticleList has mounted — otherwise it silently does nothing.
     const dispatchToList = (name: string) => {
       const st = useUi.getState();
-      if (st.briefingOpen) {
+      if (st.briefingOpen || st.highlightsOpen) {
         st.setBriefingOpen(false);
+        st.setHighlightsOpen(false);
         window.setTimeout(() => window.dispatchEvent(new Event(name)), 0);
       } else {
         window.dispatchEvent(new Event(name));
@@ -841,6 +852,20 @@ export default function App() {
         return;
       }
 
+      if (st.highlightsOpen) {
+        if (e.key.toLowerCase() === "escape" && !isComposingKey(e)) {
+          st.setFocusMode(false);
+          st.setAiOpen(false);
+        } else if (e.key.toLowerCase() === "d" && e.shiftKey) {
+          e.preventDefault();
+          st.setMode(resolveMode(st.mode) === "dark" ? "light" : "dark");
+        } else if (e.key.toLowerCase() === "f") {
+          e.preventDefault();
+          st.setFocusMode(!st.focusMode);
+        }
+        return;
+      }
+
       const items = readCurrentItems(qc);
       const idx = items.findIndex((a) => a.id === st.selectedArticleId);
       const sel = idx >= 0 ? items[idx] : undefined;
@@ -974,9 +999,17 @@ export default function App() {
             </ErrorBoundary>
           ) : (
             <>
-              <ArticleListBoundary briefingOpen={briefingOpen}>
-                <ArticleList onToast={showToast} />
-              </ArticleListBoundary>
+              {highlightsOpen ? (
+                <ErrorBoundary variant="pane" resetKeys={[highlightsOpen]}>
+                  <Suspense fallback={null}>
+                    <HighlightsView onToast={showToast} />
+                  </Suspense>
+                </ErrorBoundary>
+              ) : (
+                <ArticleListBoundary briefingOpen={briefingOpen}>
+                  <ArticleList onToast={showToast} />
+                </ArticleListBoundary>
+              )}
               <ReaderBoundary briefingOpen={briefingOpen}>
                 <Reader onToast={showToast} />
               </ReaderBoundary>

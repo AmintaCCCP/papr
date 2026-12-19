@@ -389,6 +389,7 @@ export interface SmartCounts {
   starred: number;
   readLater: number;
   aiDedup: number;
+  highlights?: number;
 }
 
 /** A user highlight / annotation (mirrors models::Highlight). */
@@ -402,6 +403,15 @@ export interface Highlight {
   color: string;
   note: string;
   createdAt: string;
+}
+
+/** A highlight joined with parent article & feed metadata (mirrors models::HighlightWithArticle). */
+export interface HighlightWithArticle extends Highlight {
+  articleTitle: string;
+  articleUrl: string | null;
+  feedId: number;
+  feedTitle: string;
+  publishedAt: string | null;
 }
 
 /** The list filter pill. `all` folds low-score rows into the drawer. */
