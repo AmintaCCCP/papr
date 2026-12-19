@@ -296,6 +296,7 @@ function ArticleList({ onToast }: Props) {
           useToasts.getState().push({
             text: t("triage.noAiConfigured"),
             tone: "default",
+            priority: "high",
             duration: 8000,
             action: {
               label: t("triage.openAiSettings"),
