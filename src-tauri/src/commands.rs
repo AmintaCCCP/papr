@@ -1742,10 +1742,9 @@ fn enqueue_if_connected(conn: &rusqlite::Connection, id: i64, field: &str, value
 }
 
 /// Refresh the two unread surfaces — the Dock badge and the menu-bar tray —
-/// after an operation that changed the unread count.
+/// immediately after a bulk operation that changed the unread count.
 async fn refresh_unread_surfaces(app: &AppHandle) {
-    crate::notify::update_badge(app).await;
-    crate::tray::refresh(app).await;
+    app.state::<AppState>().flush_unread_surfaces(app).await;
 }
 
 #[tauri::command]
@@ -1760,8 +1759,8 @@ pub async fn mark_read(app: AppHandle, id: i64, read: bool) -> AppResult<()> {
                 Ok::<(), AppError>(())
             })
             .await?;
+        state.schedule_unread_surfaces(app.clone());
     }
-    refresh_unread_surfaces(&app).await;
     Ok(())
 }
 
@@ -6322,7 +6321,7 @@ pub async fn freshrss_sync(app: AppHandle) -> AppResult<usize> {
 /// Rebuild the tray menu — used after a language change.
 #[tauri::command]
 pub async fn refresh_tray(app: AppHandle) -> AppResult<()> {
-    crate::tray::refresh(&app).await;
+    app.state::<AppState>().flush_unread_surfaces(&app).await;
     Ok(())
 }
 

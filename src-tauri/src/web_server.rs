@@ -1281,8 +1281,7 @@ async fn dedup_run_web(
                     // The new digest exists: refresh the desktop list and the
                     // unread surfaces so it streams into view.
                     let _ = app_task.emit("feeds-updated", 0);
-                    crate::notify::update_badge(&app_task).await;
-                    crate::tray::refresh(&app_task).await;
+                    state_task.flush_unread_surfaces(&app_task).await;
                     dedup_patch_job(&state_task, &run_id_task, |job| {
                         job.done_clusters += 1;
                         job.merged_clusters += 1;
