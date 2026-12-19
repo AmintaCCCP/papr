@@ -22,7 +22,8 @@
     "resetFilters": "Reset filters",
     "clearFilters": "Clear filters",
     "loadingMore": "Loading more…",
-    "loadMoreError": "Couldn’t load more items."
+    "loadMoreError": "Couldn’t load more items.",
+    "skipToContent": "Skip to main content"
   },
   "crash": {
     "title": "Something went wrong",
@@ -1139,6 +1140,7 @@
     }
   },
   "sidebar": {
+    "navigation": "Sidebar navigation",
     "searchArticles": "Search articles",
     "library": "Library",
     "feeds": "Feeds",
