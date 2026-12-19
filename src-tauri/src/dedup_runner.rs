@@ -402,8 +402,21 @@ pub(crate) async fn run_dedup_job(
 
     // ── Stage 1: batched cross-lingual LLM verification ──────────────────────
     let http = state.http();
-    let by_id: HashMap<i64, &db::DedupCandidateRow> =
-        candidates.iter().map(|c| (c.id, c)).collect();
+    // PR #95 two-phase split, adapted onto the Stage 0.5 architecture:
+    // Stage 0.5 planning needs full candidate features (body-text tokens,
+    // URLs, timestamps — see `plan_stage1_batches`), so the full rows are
+    // required up to that point. For Stage 1 we keep only the lightweight
+    // `DedupStage1Candidate` projection (bounded 512-char lead, scan-time
+    // identity) and drop the full rows; Stage 2 re-hydrates just the
+    // shortlisted cluster ids afterwards.
+    let stage1_by_id: HashMap<i64, db::DedupStage1Candidate> = candidates
+        .iter()
+        .map(|c| {
+            let projected = db::DedupStage1Candidate::from(c);
+            (projected.id, projected)
+        })
+        .collect();
+    drop(candidates);
     let mut batch_clusters: Vec<Vec<dedup::ValidatedCluster>> =
         Vec::with_capacity(plan.batches.len());
     let mut first_resolved = Some(first_stage1_resolved);
@@ -421,10 +434,10 @@ pub(crate) async fn run_dedup_job(
             return Ok(());
         }
 
-        let batch_sources: Vec<db::DedupCandidateRow> = batch
+        let batch_sources: Vec<db::DedupStage1Candidate> = batch
             .article_ids
             .iter()
-            .filter_map(|id| by_id.get(id).copied().cloned())
+            .filter_map(|id| stage1_by_id.get(id).cloned())
             .collect();
         if batch_sources.len() < 2 {
             continue;
@@ -537,6 +550,10 @@ pub(crate) async fn run_dedup_job(
     }
 
     let clusters = dedup::merge_validated_clusters(batch_clusters);
+    // Stage 1 is over: retain only the shortlisted scan-time identities and
+    // drop the lightweight projection before Stage 2 hydration.
+    let (shortlisted_ids, stage1_identities) =
+        dedup::collect_shortlisted_identities(stage1_by_id.into_values().collect(), &clusters);
     let total = clusters.len();
     let total_sources: usize = clusters.iter().map(|c| c.article_ids.len()).sum();
     sink.on_clusters_found(&state, &run_id, total, total_sources);
@@ -550,6 +567,29 @@ pub(crate) async fn run_dedup_job(
         sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, false, None, false);
         return Ok(());
     }
+
+    // ── Stage 2 hydration ────────────────────────────────────────────────────
+    // The full Stage 0 rows were dropped after the Stage 1 projection; load
+    // only the shortlisted cluster ids in one batched query. Each hydrated row
+    // is revalidated against its Stage 1 scan-time identity in
+    // `resolve_cluster_sources` before Stage 2 synthesis.
+    let hydrated = match state
+        .db
+        .read(move |conn| db::load_dedup_candidates_by_ids(conn, &shortlisted_ids))
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            let run_id_fail = run_id.clone();
+            state
+                .db
+                .write(move |conn| {
+                    let _ = db::finish_dedup_run(conn, &run_id_fail, "failed", 0, 0);
+                })
+                .await;
+            return Err(e);
+        }
+    };
 
     // ── Stage 2: concurrent per-cluster synthesis + atomic commits ───────────
     let sem = Arc::new(tokio::sync::Semaphore::new(dedup::STAGE2_CONCURRENCY));
@@ -568,11 +608,16 @@ pub(crate) async fn run_dedup_job(
         let heading_task = references_heading;
         let lang_task = target_lang;
         let feed_title_task = virtual_feed_title;
-        let sources_task: Vec<db::DedupCandidateRow> = cluster
-            .article_ids
-            .iter()
-            .filter_map(|id| by_id.get(id).copied().cloned())
-            .collect();
+        // Stage 2 only ever sees hydrated rows for the shortlisted ids. Every
+        // row must still match its Stage 1 scan-time identity
+        // `(id, guid, feed_id, feed_url)`; a missing or drifted row (deleted,
+        // marked read, or id recycled mid-run) skips the whole cluster.
+        let Some(sources_task) =
+            dedup::resolve_cluster_sources(&cluster, &hydrated, &stage1_identities)
+        else {
+            sink.on_cluster_skipped(&state, &run_id);
+            continue;
+        };
         let topic = dedup::cluster_topic(&cluster, &sources_task);
         tasks.spawn(async move {
             let result: AppResult<Option<(i64, String, Vec<i64>)>> = async {

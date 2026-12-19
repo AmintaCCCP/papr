@@ -28,7 +28,7 @@
 //! and the offline harness's latency/RSS.
 
 use crate::ai::DEDUP_CLUSTER_MAX_TOKENS;
-use crate::db::DedupCandidateRow;
+use crate::db::{DedupCandidateRow, DedupStage1Candidate};
 use crate::dedup::{
     PreclusterConfig, ValidatedCluster, build_stage1_batch_prompt, build_stage1_user_prompt,
     merge_validated_clusters, plan_stage1_batches, stage1_batch_max_tokens,
@@ -1394,7 +1394,9 @@ pub fn evaluate_baseline(dataset: &[EvalArticle]) -> EvalReport {
     let rows: Vec<DedupCandidateRow> = dataset.iter().map(|a| a.row.clone()).collect();
     let by_id: HashMap<i64, &EvalArticle> = dataset.iter().map(|a| (a.row.id, a)).collect();
 
-    let prompt = build_stage1_user_prompt(&rows);
+    let projected: Vec<DedupStage1Candidate> =
+        rows.iter().map(DedupStage1Candidate::from).collect();
+    let prompt = build_stage1_user_prompt(&projected);
     let input_tokens = estimate_tokens(&prompt);
     let all_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
     let (clusters, output_tokens, truncated) = simulate_stage1_batch(&all_ids, &by_id, true);
@@ -1463,7 +1465,11 @@ pub fn evaluate_hybrid(
             .iter()
             .filter_map(|id| row_by_id.get(id).copied().cloned())
             .collect();
-        let prompt = build_stage1_batch_prompt(&batch_rows, batch.lead_chars);
+        let projected_batch: Vec<DedupStage1Candidate> = batch_rows
+            .iter()
+            .map(DedupStage1Candidate::from)
+            .collect();
+        let prompt = build_stage1_batch_prompt(&projected_batch, batch.lead_chars);
         input_tokens += estimate_tokens(&prompt);
         let (clusters, out_toks, truncated) =
             simulate_stage1_batch(&batch.article_ids, &by_id, false);
