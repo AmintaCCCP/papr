@@ -4515,18 +4515,16 @@ pub async fn dedup_undo_run(
 // ─────────────────────────── AI dedup & merge ───────────────────────────
 
 /// Merge similar unread articles in the current view into AI-synthesised
-/// long-form digests, streaming live progress over `on_event`:
+/// long-form digests, streaming live progress over `on_event`.
 ///
-/// Stage 0 (Rust): collect the newest `window_hours` (default 72, clamped
-/// 12..=168) unread *standard* articles, capped at the `dedup_max_candidates`
-/// setting (default 100, clamped 10..=1000). Stage 1 (LLM):
-/// strictly-same-event clustering from titles/leads only. Stage 2 (LLM,
-/// 2 concurrent): per-cluster lossless synthesis, committed per cluster in an
-/// atomic transaction — a cancelled or failed run keeps every cluster already
-/// landed, and untouched originals stay unread.
+/// Delegates Stage 0, Stage 0.5 (calibrated vector + lexical pre-clustering),
+/// Stage 1 (batched cross-lingual clustering), and Stage 2 (concurrent
+/// synthesis + atomic commits) to [`crate::ai_pipelines::run_dedup`] (backed
+/// by [`crate::dedup_runner::run_dedup_job`]), shared with the LAN mobile web
+/// endpoint.
 ///
 /// Single-flight via `AppState.dedup_running` (RAII-released); cancellable via
-/// `ai_chat_abort(run_id)`; `Starred`/`ReadLater` scopes are refused outright.
+/// `ai_chat_abort(run_id)`; `Starred`/`ReadLater`/`AiDedup` scopes are refused.
 #[tauri::command]
 pub async fn ai_dedup_articles(
     app: AppHandle,
