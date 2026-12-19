@@ -5215,10 +5215,19 @@ pub enum TranslateEvent {
     /// streaming in.
     Title { title: String },
     /// One freshly translated, sanitized batch of HTML, plus how many batches
-    /// have completed so far.
-    Batch { html: String, done: usize },
-    /// The full sanitized translation, sent once on completion.
-    Done { html: String },
+    /// have completed so far and the block-keyed translation pairs produced by
+    /// this batch.
+    Batch {
+        html: String,
+        done: usize,
+        blocks: Vec<papr_core::models::TranslatedBlock>,
+    },
+    /// The full sanitized translation, sent once on completion, along with all
+    /// block-keyed translation pairs.
+    Done {
+        html: String,
+        blocks: Vec<papr_core::models::TranslatedBlock>,
+    },
     /// The article's source text or title changed while translation was in
     /// flight, so the stale result was discarded.
     Discarded,
@@ -5408,9 +5417,11 @@ pub async fn ai_translate(
     lang: String,
     engine: String,
     bypass_budget_once: Option<bool>,
+    force: Option<bool>,
     on_event: Channel<TranslateEvent>,
 ) -> AppResult<()> {
     let bypass = bypass_budget_once.unwrap_or(false);
+    let force_retranslate = force.unwrap_or(false);
     let app_db = app.clone();
     let engine_db = engine.clone();
     let (source_html, article_title, sel, stamp, target) = state
@@ -5440,6 +5451,30 @@ pub async fn ai_translate(
         return Err(AppError::code("noArticleBody"));
     }
 
+    let source_hash = translate::source_content_hash(&source_html);
+    if force_retranslate {
+        let target_clear = target.clone();
+        state
+            .db
+            .write(move |conn| db::clear_translation_blocks(conn, article_id, &target_clear))
+            .await?;
+    }
+    let cached_blocks: std::collections::HashMap<String, String> = if force_retranslate {
+        std::collections::HashMap::new()
+    } else {
+        let target_load = target.clone();
+        let hash_load = source_hash.clone();
+        state
+            .db
+            .read(move |conn| {
+                db::get_translation_blocks(conn, article_id, &target_load, Some(&hash_load))
+            })
+            .await?
+            .into_iter()
+            .map(|b| (b.key, b.html))
+            .collect()
+    };
+
     let http = state.http();
     // Resolve the chosen engine into its backend before the loop, so a bad
     // engine choice surfaces before any progress is reported rather than
@@ -5454,19 +5489,37 @@ pub async fn ai_translate(
     // sending it would both waste the request and yield a translated author
     // name — and the card markup must survive, which whole-batch translation
     // cannot guarantee (the model's output is re-sanitized into plain blocks).
-    // Everything else splits by an engine-specific budget so a short article
-    // translates in one request and a long one is chunked to fit the engine's
-    // per-call limits.
+    // Everything else splits into deterministic indexed content blocks so
+    // bilingual mode aligns every paragraph and interrupted runs resume from
+    // SQLite checkpoints.
     let is_card = translate::is_tweet_card(&source_html);
-    let batches = if is_card {
+    let card_batches = if is_card {
         translate::tweet_body_batches(&source_html)
     } else {
-        translate::chunk_blocks(&source_html, translate::chunk_budget(&engine))
+        Vec::new()
     };
-    let total = batches.len();
+    let indexed_batches = if is_card {
+        Vec::new()
+    } else {
+        translate::chunk_indexed_blocks(&source_html, translate::chunk_budget(&engine))
+    };
+    let legacy_batches = if !is_card && indexed_batches.is_empty() {
+        translate::chunk_blocks(&source_html, translate::chunk_budget(&engine))
+    } else {
+        Vec::new()
+    };
+    let total = if is_card {
+        card_batches.len()
+    } else if !indexed_batches.is_empty() {
+        indexed_batches.len()
+    } else {
+        legacy_batches.len()
+    };
     let _ = on_event.send(TranslateEvent::Start { total });
 
-    let system = translate::translate_system_prompt(translate::language_name(&target));
+    let target_name = translate::language_name(&target);
+    let system = translate::translate_system_prompt(target_name);
+    let block_system = translate::translate_blocks_system_prompt(target_name);
 
     // Translate the title alongside the body: a one-line `<h1>` fragment goes
     // through the same engine, prompt and sanitizer as the preview
@@ -5519,75 +5572,247 @@ pub async fn ai_translate(
             title: title.clone(),
         });
     }
+
+    let mut all_blocks: Vec<papr_core::models::TranslatedBlock> = Vec::new();
+    let mut block_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let mut full = String::new();
     // Translated tweet bodies, in document order, for the splice below.
     let mut bodies: Vec<String> = Vec::new();
-    for (i, batch) in batches.iter().enumerate() {
-        // The cap is checked once before the title, then again before every
-        // batch: a long article is many cloud calls and must not run past the
-        // limit just because the first one fit.
-        let exceeded = {
-            let stamp_check = stamp.clone();
-            let action = state
-                .db
-                .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass))
-                .await;
-            apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
-        };
-        if let Some((used, limit)) = exceeded {
-            emit_budget_status(&app, &blocked_budget_status(used, limit));
-            return Err(AppError::code("aiBudgetExceeded"));
-        }
-        let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
-        let (raw, usage) = match backend
-            .translate_batch_usage(&http, &system, batch, &target)
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                if let Some(s) = &batch_stamp {
-                    s.record_pool(&state.db, ai::TokenUsage::default(), "error")
+
+    if is_card {
+        for (i, batch) in card_batches.iter().enumerate() {
+            let key = format!("t{i}");
+            let clean = if let Some(cached) = cached_blocks.get(&key) {
+                cached.clone()
+            } else {
+                let exceeded = {
+                    let stamp_check = stamp.clone();
+                    let action = state
+                        .db
+                        .read(move |conn| {
+                            translation_budget_action(conn, stamp_check.as_ref(), bypass)
+                        })
                         .await;
+                    apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
+                };
+                if let Some((used, limit)) = exceeded {
+                    emit_budget_status(&app, &blocked_budget_status(used, limit));
+                    return Err(AppError::code("aiBudgetExceeded"));
                 }
-                return Err(e);
+                let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
+                let (raw, usage) = match backend
+                    .translate_batch_usage(&http, &system, batch, &target)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(s) = &batch_stamp {
+                            s.record_pool(&state.db, ai::TokenUsage::default(), "error")
+                                .await;
+                        }
+                        return Err(e);
+                    }
+                };
+                if let (Some(s), Some(u)) = (&batch_stamp, usage) {
+                    s.record_pool(&state.db, u, "ok").await;
+                }
+                let sanitized = sanitize::sanitize_parser(raw.trim(), None);
+                let checkpoint = vec![papr_core::models::TranslatedBlock {
+                    key: key.clone(),
+                    html: sanitized.clone(),
+                }];
+                let target_cp = target.clone();
+                let hash_cp = source_hash.clone();
+                state
+                    .db
+                    .write(move |conn| {
+                        db::upsert_translation_blocks(
+                            conn,
+                            article_id,
+                            &target_cp,
+                            &hash_cp,
+                            &checkpoint,
+                        )
+                    })
+                    .await?;
+                sanitized
+            };
+            bodies.push(clean.clone());
+            let pair = papr_core::models::TranslatedBlock {
+                key: key.clone(),
+                html: clean,
+            };
+            block_map.insert(key, pair.html.clone());
+            all_blocks.push(pair.clone());
+            let _ = on_event.send(TranslateEvent::Batch {
+                html: String::new(),
+                done: i + 1,
+                blocks: vec![pair],
+            });
+        }
+    } else if !indexed_batches.is_empty() {
+        for (i, batch) in indexed_batches.iter().enumerate() {
+            let all_cached = batch
+                .blocks
+                .iter()
+                .all(|b| cached_blocks.contains_key(&b.key));
+            let batch_pairs: Vec<papr_core::models::TranslatedBlock> = if all_cached {
+                batch
+                    .blocks
+                    .iter()
+                    .map(|b| papr_core::models::TranslatedBlock {
+                        key: b.key.clone(),
+                        html: cached_blocks.get(&b.key).cloned().unwrap_or_default(),
+                    })
+                    .collect()
+            } else {
+                // Check budget before each uncached batch.
+                let exceeded = {
+                    let stamp_check = stamp.clone();
+                    let action = state
+                        .db
+                        .read(move |conn| {
+                            translation_budget_action(conn, stamp_check.as_ref(), bypass)
+                        })
+                        .await;
+                    apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
+                };
+                if let Some((used, limit)) = exceeded {
+                    emit_budget_status(&app, &blocked_budget_status(used, limit));
+                    return Err(AppError::code("aiBudgetExceeded"));
+                }
+                let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
+                let (result, usage) = match backend
+                    .translate_block_batch_usage(&http, &block_system, batch, &target)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(s) = &batch_stamp {
+                            s.record_pool(&state.db, ai::TokenUsage::default(), "error")
+                                .await;
+                        }
+                        return Err(e);
+                    }
+                };
+                if let (Some(s), Some(u)) = (&batch_stamp, usage) {
+                    s.record_pool(&state.db, u, "ok").await;
+                }
+                let pairs: Vec<papr_core::models::TranslatedBlock> = match result {
+                    translate::BlockBatchTranslation::Aligned(raw_pairs) => raw_pairs
+                        .into_iter()
+                        .map(|(key, raw_html)| papr_core::models::TranslatedBlock {
+                            key,
+                            html: sanitize::sanitize(raw_html.trim(), None),
+                        })
+                        .collect(),
+                    translate::BlockBatchTranslation::Fallback(raw_batch) => {
+                        // LLM dropped or merged block markers for this batch:
+                        // sanitize the batch safely and attach it to the batch's
+                        // last key (marking earlier keys in the batch empty) so
+                        // subsequent batches stay aligned and checkpoints still
+                        // record this batch as complete.
+                        log::warn!(
+                            "ai_translate: block marker mismatch on article {article_id} batch {i}; falling back to batch-level rendering"
+                        );
+                        let clean_batch = sanitize::sanitize(raw_batch.trim(), None);
+                        let last_idx = batch.blocks.len().saturating_sub(1);
+                        batch
+                            .blocks
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, b)| papr_core::models::TranslatedBlock {
+                                key: b.key.clone(),
+                                html: if idx == last_idx {
+                                    clean_batch.clone()
+                                } else {
+                                    String::new()
+                                },
+                            })
+                            .collect()
+                    }
+                };
+                let pairs_cp = pairs.clone();
+                let target_cp = target.clone();
+                let hash_cp = source_hash.clone();
+                state
+                    .db
+                    .write(move |conn| {
+                        db::upsert_translation_blocks(
+                            conn,
+                            article_id,
+                            &target_cp,
+                            &hash_cp,
+                            &pairs_cp,
+                        )
+                    })
+                    .await?;
+                pairs
+            };
+
+            let mut batch_html = String::new();
+            for pair in &batch_pairs {
+                if !pair.html.is_empty() {
+                    batch_html.push_str(&pair.html);
+                    batch_html.push('\n');
+                }
+                block_map.insert(pair.key.clone(), pair.html.clone());
+                all_blocks.push(pair.clone());
             }
-        };
-        if let (Some(s), Some(u)) = (&batch_stamp, usage) {
-            s.record_pool(&state.db, u, "ok").await;
+            let _ = on_event.send(TranslateEvent::Batch {
+                html: batch_html,
+                done: i + 1,
+                blocks: batch_pairs,
+            });
         }
-        // Engine output (LLM or machine translation) is untrusted, so each batch
-        // passes through a sanitizer before it reaches the webview or the
-        // database. Source URLs are already absolute (sanitized at ingestion),
-        // so no base is needed. A card body keeps the class-aware policy so the
-        // spliced result still renders inside the card.
-        let clean = if is_card {
-            sanitize::sanitize_parser(raw.trim(), None)
-        } else {
-            sanitize::sanitize(raw.trim(), None)
-        };
-        if is_card {
-            bodies.push(clean);
-            continue;
+    } else {
+        for (i, batch) in legacy_batches.iter().enumerate() {
+            let exceeded = {
+                let stamp_check = stamp.clone();
+                let action = state
+                    .db
+                    .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass))
+                    .await;
+                apply_translation_budget_action(action, &mut backend, &mut stamp, Some(&app))
+            };
+            if let Some((used, limit)) = exceeded {
+                emit_budget_status(&app, &blocked_budget_status(used, limit));
+                return Err(AppError::code("aiBudgetExceeded"));
+            }
+            let batch_stamp = stamp.as_ref().map(UsageStamp::restart);
+            let (raw, usage) = match backend
+                .translate_batch_usage(&http, &system, batch, &target)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(s) = &batch_stamp {
+                        s.record_pool(&state.db, ai::TokenUsage::default(), "error")
+                            .await;
+                    }
+                    return Err(e);
+                }
+            };
+            if let (Some(s), Some(u)) = (&batch_stamp, usage) {
+                s.record_pool(&state.db, u, "ok").await;
+            }
+            let clean = sanitize::sanitize(raw.trim(), None);
+            full.push_str(&clean);
+            full.push('\n');
+            let _ = on_event.send(TranslateEvent::Batch {
+                html: clean,
+                done: i + 1,
+                blocks: Vec::new(),
+            });
         }
-        full.push_str(&clean);
-        full.push('\n');
-        let _ = on_event.send(TranslateEvent::Batch {
-            html: clean,
-            done: i + 1,
-        });
     }
 
     let final_html = if is_card {
         // Reassemble around the source card: the head, wrappers and classes
-        // come from our renderer, only the bodies are engine output. No
-        // incremental Batch events on this path — a card is one or two short
-        // bodies, and a partial splice could not be rendered as a card anyway.
-        let spliced = translate::splice_tweet_bodies(&source_html, &bodies);
-        let _ = on_event.send(TranslateEvent::Batch {
-            html: String::new(),
-            done: total,
-        });
-        spliced
+        // come from our renderer, only the bodies are engine output.
+        translate::splice_tweet_bodies(&source_html, &bodies)
+    } else if !indexed_batches.is_empty() {
+        translate::splice_translated_blocks(&source_html, &block_map)
     } else {
         full.trim().to_string()
     };
@@ -5624,7 +5849,10 @@ pub async fn ai_translate(
             })
             .await?;
         if saved {
-            let _ = on_event.send(TranslateEvent::Done { html: final_html });
+            let _ = on_event.send(TranslateEvent::Done {
+                html: final_html,
+                blocks: all_blocks,
+            });
         } else {
             log::info!(
                 "ai_translate: original text or title for article {article_id} changed in background; discarding stale translation"
@@ -5632,7 +5860,10 @@ pub async fn ai_translate(
             let _ = on_event.send(TranslateEvent::Discarded);
         }
     } else {
-        let _ = on_event.send(TranslateEvent::Done { html: final_html });
+        let _ = on_event.send(TranslateEvent::Done {
+            html: final_html,
+            blocks: all_blocks,
+        });
     }
     Ok(())
 }

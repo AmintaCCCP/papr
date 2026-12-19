@@ -390,6 +390,7 @@ const TopicDetailRow = memo(function TopicDetailRow({
   strongestLabel: string;
 }) {
   const { t } = useTranslation();
+  const listBilingualTitles = useUi((s) => s.prefs.listBilingualTitles);
   const a = row.article;
   const ev = row.evidenceTags;
   const translationKey = listTranslationKey(a.id, targetLang, translateEngine);
@@ -399,6 +400,7 @@ const TopicDetailRow = memo(function TopicDetailRow({
     liveTranslation,
     listTranslateMode,
     t("error.unknown"),
+    listBilingualTitles,
   );
 
   return (
@@ -417,12 +419,17 @@ const TopicDetailRow = memo(function TopicDetailRow({
         <span className="art-time">{relTime(a.publishedAt)}</span>
       </div>
       <div className="art-title-row">
-        <h3
-          className="art-title"
-          title={rt.hasTranslation ? a.title : undefined}
-        >
-          {rt.title}
-        </h3>
+        <div className="art-title-stack">
+          <h3
+            className="art-title"
+            title={rt.hasTranslation && !rt.originalTitle ? a.title : undefined}
+          >
+            {rt.title}
+          </h3>
+          {rt.originalTitle && (
+            <p className="art-title-orig">{rt.originalTitle}</p>
+          )}
+        </div>
       </div>
       <div className="topic-evidence-row">
         {ev.slice(0, 3).map((tag) => (

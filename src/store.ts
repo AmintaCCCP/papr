@@ -98,6 +98,15 @@ function clamp(n: number, min: number, max: number): number {
 export type OpenMode = "reader" | "extracted" | "web";
 export const OPEN_MODES: readonly OpenMode[] = ["reader", "extracted", "web"];
 
+/** Reader translation display mode: original text only, block-aligned
+ *  bilingual view, or translation-only view. */
+export type ReaderTranslationMode = "original" | "bilingual" | "translation";
+/** Preferred active translation display mode remembered when enabling
+ *  translation in the reader. */
+export type PreferredTranslationMode = "bilingual" | "translation";
+export const PREFERRED_TRANSLATION_MODES: readonly PreferredTranslationMode[] =
+  ["bilingual", "translation"];
+
 /** Behavioural preferences driven by the Settings panel. */
 export interface Prefs {
   showSidebarCounts: boolean;
@@ -118,6 +127,11 @@ export interface Prefs {
   searchMode: SearchMode;
   /** Reader's "related articles" strip starts collapsed. */
   relatedCollapsed: boolean;
+  /** Preferred display mode when reader translation is active. */
+  translationDisplayMode: PreferredTranslationMode;
+  /** Show stacked translated + original titles in article and topic lists
+   *  when list translation is active. */
+  listBilingualTitles: boolean;
 }
 
 const ls = {
@@ -420,6 +434,8 @@ const PREF_KEYS: (keyof Prefs)[] = [
   "autoSummarize",
   "searchMode",
   "relatedCollapsed",
+  "translationDisplayMode",
+  "listBilingualTitles",
 ];
 
 /** Mirror the active palette + mode into the backend settings table so the Rust
@@ -490,6 +506,12 @@ function loadPrefs(): Prefs {
       "hybrid",
     ),
     relatedCollapsed: ls.bool("pref.relatedCollapsed", false),
+    translationDisplayMode: ls.oneOf<PreferredTranslationMode>(
+      "pref.translationDisplayMode",
+      PREFERRED_TRANSLATION_MODES,
+      "bilingual",
+    ),
+    listBilingualTitles: ls.bool("pref.listBilingualTitles", true),
   };
 }
 

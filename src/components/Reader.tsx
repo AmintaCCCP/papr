@@ -15,6 +15,7 @@ import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
 import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
 import { LANGUAGES } from "../i18n";
+import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import { currentListKey, loadedListRows } from "../lib/currentList";
 import { errorText } from "../lib/errors";
 import { fullDate } from "../lib/feedMeta";
@@ -34,7 +35,11 @@ import {
 import { isMac } from "../lib/platform";
 import { tagColor } from "../lib/tagColors";
 import { usePlayer } from "../player";
-import { useUi } from "../store";
+import {
+  type PreferredTranslationMode,
+  type ReaderTranslationMode,
+  useUi,
+} from "../store";
 import { reportError, toast } from "../toast";
 import { useTranslationJobs } from "../translation";
 import type { ArticleDetail } from "../types";
@@ -338,7 +343,11 @@ function Reader({ onToast }: Props) {
   const [showExtracted, setShowExtracted] = useState(
     defaultOpenMode === "extracted",
   );
-  const [showTranslation, setShowTranslation] = useState(false);
+  const preferredTranslationMode = useUi((s) => s.prefs.translationDisplayMode);
+  const setPref = useUi((s) => s.setPref);
+  const [translationMode, setTranslationMode] =
+    useState<ReaderTranslationMode>("original");
+  const isTranslatedView = translationMode !== "original";
   // Reading vs. the article's original web page, shown in an in-app iframe.
   // Sites that set X-Frame-Options / CSP frame-ancestors refuse to load this
   // way — the in-frame hint points those back to "open in browser".
@@ -846,7 +855,7 @@ function Reader({ onToast }: Props) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
     setShowExtracted(useUi.getState().prefs.defaultOpenMode === "extracted");
-    setShowTranslation(false);
+    setTranslationMode("original");
     setReaderView("reader");
     setScrolled(false);
     setTagPick(null);
@@ -1085,7 +1094,7 @@ function Reader({ onToast }: Props) {
     a?.url,
     showExtracted,
     a?.extractedHtml,
-    showTranslation,
+    translationMode,
     a?.translatedHtml,
   ]);
 
@@ -1285,20 +1294,53 @@ function Reader({ onToast }: Props) {
   // heading stays until the job's own title event lands — and when the body
   // comes from the DB cache take the cached title. Rows cached before title
   // translation have neither — the original title shows.
-  const bodyFromJob = !!jobForTarget && (!!jobForTarget.html || translating);
-  const translatedTitle = !showTranslation
+  const bodyFromJob =
+    !!jobForTarget &&
+    (!!jobForTarget.html ||
+      Object.keys(jobForTarget.blocks).length > 0 ||
+      translating);
+  const translatedBlocks = useMemo<Record<string, string>>(() => {
+    if (bodyFromJob) return jobForTarget.blocks;
+    if (cachedValid && a?.translatedBlocks && a.translatedBlocks.length > 0) {
+      const map: Record<string, string> = {};
+      for (const b of a.translatedBlocks) {
+        map[b.key] = b.html;
+      }
+      return map;
+    }
+    return {};
+  }, [bodyFromJob, jobForTarget?.blocks, cachedValid, a?.translatedBlocks]);
+  const hasBlocks = Object.keys(translatedBlocks).length > 0;
+  const translatedTitle = !isTranslatedView
     ? ""
     : bodyFromJob
       ? jobForTarget.title
       : cachedValid
         ? (a?.translatedTitle ?? "")
         : "";
-  const hasTranslation = !!translatedBody;
+  const hasTranslation = !!translatedBody || hasBlocks;
   const showToggle = hasTranslation || translating;
-  const body = showTranslation
-    ? translatedBody ||
-      (translating ? `<p><em>${t("reader.translating")}</em></p>` : baseBody)
-    : baseBody;
+  const isLegacyCachedOnly =
+    translationMode === "bilingual" &&
+    cachedValid &&
+    !hasBlocks &&
+    !translating;
+  const bilingualBody = useMemo(
+    () =>
+      translationMode === "bilingual" && hasBlocks
+        ? interleaveBilingualHtml(baseBody, translatedBlocks)
+        : "",
+    [translationMode, hasBlocks, baseBody, translatedBlocks],
+  );
+  const body =
+    translationMode === "original"
+      ? baseBody
+      : translationMode === "bilingual"
+        ? bilingualBody || (translating ? baseBody : translatedBody || baseBody)
+        : translatedBody ||
+          (translating
+            ? `<p><em>${t("reader.translating")}</em></p>`
+            : baseBody);
   const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
   const displayBody =
     proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
@@ -1369,7 +1411,7 @@ function Reader({ onToast }: Props) {
     } else if (job.status === "error") {
       // The translation failed (a toast already surfaced why) — drop back to the
       // original so the view isn't stuck on an empty "translating…" state.
-      setShowTranslation(false);
+      setTranslationMode("original");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, job?.status]);
@@ -1456,7 +1498,7 @@ function Reader({ onToast }: Props) {
     targetLang,
     engine,
     onStart: startTranslate,
-    onSurface: () => setShowTranslation(true),
+    onSurface: () => setTranslationMode(preferredTranslationMode),
   });
 
   // Mark the current article read once its foot is reached. Also fires for an
@@ -1865,13 +1907,20 @@ function Reader({ onToast }: Props) {
   // state are computed above (before the early returns) so the image-proxy and
   // recovery effects can depend on them.
 
-  // Translate into `lang` with `eng` and show the result. Defaults come from
-  // Settings; the toolbar passes temporary overrides here (not persisted). Always
-  // starts a fresh job (the store skips only a duplicate in-flight one).
-  const run = (lang: string, eng: string) => {
+  // Translate into `lang` with `eng` and show the result in the user's
+  // preferred translation mode (`bilingual` or `translation`). Defaults come
+  // from Settings; the toolbar passes temporary overrides here (not persisted).
+  const run = (lang: string, eng: string, force = false) => {
     if (!canTranslate) return;
-    startTranslate(a.id, lang, eng);
-    setShowTranslation(true);
+    startTranslate(a.id, lang, eng, force);
+    setTranslationMode((cur) =>
+      cur === "original" ? preferredTranslationMode : cur,
+    );
+  };
+
+  const selectTranslationMode = (mode: PreferredTranslationMode) => {
+    setTranslationMode(mode);
+    setPref({ translationDisplayMode: mode });
   };
 
   const rescueFromTriage = async () => {
@@ -2053,17 +2102,19 @@ function Reader({ onToast }: Props) {
         })}
         <button
           type="button"
-          className={`tb-btn ${showTranslation ? "on" : ""}`}
+          className={`tb-btn ${isTranslatedView ? "on" : ""}`}
           title={t("reader.tbTranslate")}
           aria-label={t("reader.tbTranslate")}
-          aria-pressed={showTranslation}
+          aria-pressed={isTranslatedView}
           disabled={!canTranslate}
           onClick={() =>
-            // One click: translate with the default language + engine, or flip
-            // back to the original. Switch engine/language inline on the toggle.
-            showTranslation
-              ? setShowTranslation(false)
-              : run(targetLang, engine)
+            // One click: translate (or show cached translation) in the user's
+            // preferred mode, or flip back to original.
+            isTranslatedView
+              ? setTranslationMode("original")
+              : cachedValid
+                ? setTranslationMode(preferredTranslationMode)
+                : run(targetLang, engine)
           }
         >
           <Icon name="globe" size={16} />
@@ -2374,9 +2425,17 @@ function Reader({ onToast }: Props) {
                 {a.feedTitle}
               </button>
             )}
-            {!isXPost && (
-              <h1 className="article-title">{translatedTitle || a.title}</h1>
-            )}
+            {!isXPost &&
+              (translationMode === "bilingual" &&
+              translatedTitle &&
+              translatedTitle.trim() !== a.title.trim() ? (
+                <div className="article-title-bilingual">
+                  <h1 className="article-title">{translatedTitle}</h1>
+                  <p className="article-title-orig">{a.title}</p>
+                </div>
+              ) : (
+                <h1 className="article-title">{translatedTitle || a.title}</h1>
+              ))}
             {/* An X post's date lives in the card head, so the generic meta line
               would print it twice — it only surfaces here while a full-text
               extraction is in flight. */}
@@ -2667,22 +2726,32 @@ function Reader({ onToast }: Props) {
                 role="group"
                 aria-label={t("reader.tbTranslate")}
               >
-                <button
-                  type="button"
-                  className={!showTranslation ? "on" : ""}
-                  aria-pressed={!showTranslation}
-                  onClick={() => setShowTranslation(false)}
-                >
-                  {t("reader.original")}
-                </button>
-                <button
-                  type="button"
-                  className={showTranslation ? "on" : ""}
-                  aria-pressed={showTranslation}
-                  onClick={() => setShowTranslation(true)}
-                >
-                  {t("reader.translation")}
-                </button>
+                <div className="tr-seg">
+                  <button
+                    type="button"
+                    className={translationMode === "original" ? "on" : ""}
+                    aria-pressed={translationMode === "original"}
+                    onClick={() => setTranslationMode("original")}
+                  >
+                    {t("reader.original")}
+                  </button>
+                  <button
+                    type="button"
+                    className={translationMode === "bilingual" ? "on" : ""}
+                    aria-pressed={translationMode === "bilingual"}
+                    onClick={() => selectTranslationMode("bilingual")}
+                  >
+                    {t("reader.bilingual")}
+                  </button>
+                  <button
+                    type="button"
+                    className={translationMode === "translation" ? "on" : ""}
+                    aria-pressed={translationMode === "translation"}
+                    onClick={() => selectTranslationMode("translation")}
+                  >
+                    {t("reader.translation")}
+                  </button>
+                </div>
                 {/* Temporary per-article switchers — change engine or language for
                   this translation only, without touching the configured defaults;
                   switching re-translates with the new choice straight away. */}
@@ -2692,7 +2761,7 @@ function Reader({ onToast }: Props) {
                   aria-label={t("reader.translateEngine")}
                   onChange={(e) => {
                     setTmpEngine(e.target.value);
-                    run(targetLang, e.target.value);
+                    run(targetLang, e.target.value, true);
                   }}
                 >
                   <option value="llm">{t("reader.translateEngineLlm")}</option>
@@ -2715,6 +2784,15 @@ function Reader({ onToast }: Props) {
                     </option>
                   ))}
                 </select>
+                {isLegacyCachedOnly && (
+                  <button
+                    type="button"
+                    className="tr-retranslate"
+                    onClick={() => run(targetLang, engine, true)}
+                  >
+                    {t("reader.retranslateBilingual")}
+                  </button>
+                )}
                 {translating && (
                   <span className="tr-progress">
                     {t("reader.translating")}
@@ -2887,13 +2965,15 @@ function Reader({ onToast }: Props) {
                     ? [
                         {
                           icon: "globe",
-                          label: showTranslation
+                          label: isTranslatedView
                             ? t("reader.tbShowOriginal")
                             : t("reader.tbTranslate"),
                           onClick: () =>
-                            showTranslation
-                              ? setShowTranslation(false)
-                              : run(targetLang, engine),
+                            isTranslatedView
+                              ? setTranslationMode("original")
+                              : cachedValid
+                                ? setTranslationMode(preferredTranslationMode)
+                                : run(targetLang, engine),
                         },
                       ]
                     : []),

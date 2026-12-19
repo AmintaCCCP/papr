@@ -1134,6 +1134,34 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
             }}
           />
         </Row>
+        <Row
+          label={t("settings.reading.translationDisplay")}
+          desc={t("settings.reading.translationDisplayDesc")}
+        >
+          <Segmented
+            value={prefs.translationDisplayMode}
+            options={[
+              {
+                value: "bilingual" as const,
+                label: t("settings.reading.translationDisplayBilingual"),
+              },
+              {
+                value: "translation" as const,
+                label: t("settings.reading.translationDisplayOnly"),
+              },
+            ]}
+            onChange={(v) => setPref({ translationDisplayMode: v })}
+          />
+        </Row>
+        <Row
+          label={t("settings.reading.listBilingualTitles")}
+          desc={t("settings.reading.listBilingualTitlesDesc")}
+        >
+          <Toggle
+            checked={prefs.listBilingualTitles}
+            onChange={(v) => setPref({ listBilingualTitles: v })}
+          />
+        </Row>
       </div>
     </>
   );

@@ -336,7 +336,9 @@
     "tbTranslate": "記事を翻訳",
     "tbShowOriginal": "原文を表示",
     "original": "原文",
+    "bilingual": "対訳",
     "translation": "訳文",
+    "retranslateBilingual": "対訳用に再翻訳",
     "translating": "翻訳中…",
     "tbCopyLink": "リンクをコピー",
     "tbShare": "共有",
@@ -494,7 +496,13 @@
       "openModeTitle": "表示方法",
       "defaultOpenMode": "記事のデフォルト表示",
       "defaultOpenModeDesc": "記事を開くときのデフォルトの表示方法。フィードごとに上書きできます",
-      "translation": "翻訳"
+      "translation": "翻訳",
+      "translationDisplay": "リーダー翻訳の表示形式",
+      "translationDisplayDesc": "記事の翻訳をオンにしたときの既定レイアウト",
+      "translationDisplayBilingual": "対訳",
+      "translationDisplayOnly": "訳文のみ",
+      "listBilingualTitles": "リストの対訳タイトル",
+      "listBilingualTitlesDesc": "リスト翻訳がオンのとき、訳文タイトルの下に原文タイトルを表示します"
     },
     "triage": {
       "dedupTitle": "スマート重複整理"

@@ -8,6 +8,7 @@ import { create } from "zustand";
 import * as api from "./api";
 import { useUi } from "./store";
 import { reportError } from "./toast";
+import type { TranslatedBlock } from "./types";
 
 export type JobStatus = "translating" | "done" | "error";
 
@@ -19,6 +20,9 @@ export interface TranslationJob {
   total: number;
   /** Accumulated translated HTML, grown as batches arrive. */
   html: string;
+  /** Streaming map of deterministic block key (`b0`/`t0`, …) → sanitized
+   *  translated HTML fragment, updated per batch for live bilingual rendering. */
+  blocks: Record<string, string>;
   /** Translated article title, set once before the body batches. */
   title: string;
   /** The target language code this job was started for. */
@@ -32,13 +36,29 @@ export interface TranslationJob {
   token: number;
 }
 
+function mergeBlocks(
+  prev: Record<string, string>,
+  incoming?: TranslatedBlock[],
+): Record<string, string> {
+  if (!incoming || incoming.length === 0) return prev;
+  const next = { ...prev };
+  for (const b of incoming) {
+    next[b.key] = b.html;
+  }
+  return next;
+}
+
 interface TranslationState {
   jobs: Record<number, TranslationJob>;
   /** Start a background translation for an article into `lang` with `engine`. A
-   *  no-op if an identical job (same language and engine) is already running; any
-   *  other in-flight or finished job is replaced (e.g. to retry, switch language,
-   *  or switch engine). */
-  translate: (articleId: number, lang: string, engine: string) => void;
+   *  no-op if an identical job (same language and engine) is already running
+   *  and `force` is false; any other in-flight or finished job is replaced. */
+  translate: (
+    articleId: number,
+    lang: string,
+    engine: string,
+    force?: boolean,
+  ) => void;
   /** Drop a job (e.g. after its cached result has been read back from the DB). */
   clear: (articleId: number) => void;
 }
@@ -62,12 +82,11 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
   return {
     jobs: {},
 
-    translate: (articleId, lang, engine) => {
+    translate: (articleId, lang, engine, force = false) => {
       const cur = get().jobs[articleId];
-      // An identical job already streaming — leave it alone. A job for a
-      // different language/engine (or a finished one) is replaced below so the
-      // new choice takes effect.
+      // An identical job already streaming — leave it alone unless forced.
       if (
+        !force &&
         cur?.status === "translating" &&
         cur.lang === lang &&
         cur.engine === engine
@@ -82,6 +101,7 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
             done: 0,
             total: 0,
             html: "",
+            blocks: {},
             title: "",
             lang,
             engine,
@@ -91,51 +111,57 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
       }));
 
       let settled = false;
-      api
-        .aiTranslate(
-          articleId,
-          lang,
-          engine,
-          (e) => {
-            if (e.type === "start") {
-              patchIfCurrent(articleId, token, (j) => ({
-                ...j,
-                total: e.data.total,
-              }));
-            } else if (e.type === "title") {
-              patchIfCurrent(articleId, token, (j) => ({
-                ...j,
-                title: e.data.title,
-              }));
-            } else if (e.type === "batch") {
-              patchIfCurrent(articleId, token, (j) => ({
-                ...j,
-                done: e.data.done,
-                html: j.html + e.data.html,
-              }));
-            } else if (e.type === "done") {
-              settled = true;
-              patchIfCurrent(articleId, token, (j) => ({
-                ...j,
-                html: e.data.html,
-                status: "done",
-              }));
-            } else if (e.type === "discarded") {
-              settled = true;
-              patchIfCurrent(articleId, token, (j) => ({
-                ...j,
-                html: "",
-                title: "",
-                status: "error",
-              }));
-            }
-          },
-          // Only the LLM engine passes the budget gate, so only it may claim
-          // the banner's one-shot bypass; google/bing/deepl would burn it
-          // without ever needing it.
-          !["google", "bing", "deepl"].includes(engine) &&
-            useUi.getState().takeBudgetBypass(),
-        )
+      const onEvent = (
+        e: Parameters<typeof api.aiTranslate>[3] extends (e: infer E) => void
+          ? E
+          : never,
+      ) => {
+        if (e.type === "start") {
+          patchIfCurrent(articleId, token, (j) => ({
+            ...j,
+            total: e.data.total,
+          }));
+        } else if (e.type === "title") {
+          patchIfCurrent(articleId, token, (j) => ({
+            ...j,
+            title: e.data.title,
+          }));
+        } else if (e.type === "batch") {
+          patchIfCurrent(articleId, token, (j) => ({
+            ...j,
+            done: e.data.done,
+            html: j.html + e.data.html,
+            blocks: mergeBlocks(j.blocks, e.data.blocks),
+          }));
+        } else if (e.type === "done") {
+          settled = true;
+          patchIfCurrent(articleId, token, (j) => ({
+            ...j,
+            html: e.data.html,
+            blocks: mergeBlocks(j.blocks, e.data.blocks),
+            status: "done",
+          }));
+        } else if (e.type === "discarded") {
+          settled = true;
+          patchIfCurrent(articleId, token, (j) => ({
+            ...j,
+            html: "",
+            blocks: {},
+            title: "",
+            status: "error",
+          }));
+        }
+      };
+      // Only the LLM engine passes the budget gate, so only it may claim
+      // the banner's one-shot bypass; google/bing/deepl would burn it
+      // without ever needing it.
+      const bypass =
+        !["google", "bing", "deepl"].includes(engine) &&
+        useUi.getState().takeBudgetBypass();
+      const req = force
+        ? api.aiTranslate(articleId, lang, engine, onEvent, bypass, true)
+        : api.aiTranslate(articleId, lang, engine, onEvent, bypass);
+      req
         .then(() => {
           // Only a `done` event marks the translation complete. If the command
           // returned without emitting `done` (e.g. discarded or aborted), clear
@@ -143,7 +169,7 @@ export const useTranslationJobs = create<TranslationState>((set, get) => {
           if (!settled) {
             patchIfCurrent(articleId, token, (j) =>
               j.status === "translating"
-                ? { ...j, html: "", title: "", status: "error" }
+                ? { ...j, html: "", blocks: {}, title: "", status: "error" }
                 : j,
             );
           }

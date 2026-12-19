@@ -336,7 +336,9 @@
     "tbTranslate": "Translate article",
     "tbShowOriginal": "Show original",
     "original": "Original",
+    "bilingual": "Bilingual",
     "translation": "Translation",
+    "retranslateBilingual": "Re-translate for bilingual",
     "translating": "Translating…",
     "tbCopyLink": "Copy link",
     "tbShare": "Share",
@@ -494,7 +496,13 @@
       "openModeTitle": "Open mode",
       "defaultOpenMode": "Open articles as",
       "defaultOpenModeDesc": "How articles open by default — individual feeds can override this in Subscriptions",
-      "translation": "Translation"
+      "translation": "Translation",
+      "translationDisplay": "Reader translation display",
+      "translationDisplayDesc": "Default layout when turning on article translation",
+      "translationDisplayBilingual": "Bilingual",
+      "translationDisplayOnly": "Translation",
+      "listBilingualTitles": "Bilingual list titles",
+      "listBilingualTitlesDesc": "Show the original title beneath the translated title in article and topic lists"
     },
     "triage": {
       "dedupTitle": "Smart deduplication"
