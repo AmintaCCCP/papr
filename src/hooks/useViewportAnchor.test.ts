@@ -3,35 +3,10 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { act, cleanup, render } from "@testing-library/react";
 import { createElement, StrictMode, useMemo, useRef, useState } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { scrollCompensation } from "../lib/currentList";
 import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
 import { useViewportAnchor, type ViewportAnchor } from "./useViewportAnchor";
-
-// scrollCompensation pulls the store chain (currentList → store → i18n), and
-// i18n reads localStorage at import time, which this jsdom build does not
-// ship — shim it before the imports run (same guard as currentList.test.ts).
-vi.hoisted(() => {
-  if (
-    typeof globalThis.localStorage === "undefined" ||
-    typeof globalThis.localStorage?.getItem !== "function"
-  ) {
-    const store = new Map<string, string>();
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => {
-          store.set(k, String(v));
-        },
-        removeItem: (k: string) => {
-          store.delete(k);
-        },
-        clear: () => store.clear(),
-      },
-    });
-  }
-});
 
 // Uniform 100px rows, so an offset maps straight to a row index: scrollTop
 // 0 → index 0, 200 → index 2. The virtualizer never measures real layout in

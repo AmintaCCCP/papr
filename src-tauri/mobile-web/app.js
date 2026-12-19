@@ -553,7 +553,23 @@
       return "";
     }
   }
+  let bootstrapEtag = null;
+  let lastLoadedQueryKey = null;
+  let syncInFlight = null;
+  let lastSyncAt = 0;
+  const VISIBILITY_SYNC_COOLDOWN_MS = 5000;
+
+  function currentQueryKey() {
+    return JSON.stringify([
+      state.query.kind,
+      state.query.value,
+      state.unreadOnly,
+      state.search.trim(),
+    ]);
+  }
+
   function setToken(t) {
+    bootstrapEtag = null;
     try {
       if (t) localStorage.setItem(TOKEN_KEY, t);
       else localStorage.removeItem(TOKEN_KEY);
@@ -802,6 +818,8 @@
       timeoutMs = DEFAULT_TIMEOUT_MS,
       silentAuth = false,
       _authRetry = false,
+      ifNoneMatch = null,
+      returnMeta = false,
       ...fetchOptions
     } = options;
     const tok = getToken();
@@ -811,6 +829,9 @@
     };
     if (tok) {
       headers.Authorization = `Bearer ${tok}`;
+    }
+    if (ifNoneMatch) {
+      headers["If-None-Match"] = ifNoneMatch;
     }
     let res;
     try {
@@ -832,6 +853,7 @@
     setConnectionState("online");
 
     if (res.status === 401) {
+      bootstrapEtag = null;
       if (silentAuth || _authRetry) {
         state.authNeeded = true;
         throw makeApiError("Unauthorized", {
@@ -854,6 +876,15 @@
     }
 
     state.authNeeded = false;
+    const etag =
+      res.headers && typeof res.headers.get === "function"
+        ? res.headers.get("etag")
+        : null;
+    if (res.status === 304) {
+      return returnMeta
+        ? { notModified: true, etag: etag || ifNoneMatch, data: null }
+        : null;
+    }
     const text = await res.text();
     let data = null;
     try {
@@ -868,7 +899,7 @@
         code,
       });
     }
-    return data;
+    return returnMeta ? { notModified: false, etag, data } : data;
   }
 
   function escapeHtml(s) {
@@ -1068,32 +1099,168 @@
     return "Papr";
   }
 
-  function renderFeedItem(feed, isChild) {
-    const q = state.query;
-    const act = q.kind === "feed" && q.value === feed.id ? "active" : "";
-    return `<button type="button" class="nav-item${isChild ? " is-child" : ""} ${act}" data-kind="feed" data-value="${feed.id}">
-      <span class="nav-item-label">${escapeHtml(feed.title)}</span>
-      <span class="nav-count">${feed.unreadCount || ""}</span>
-    </button>`;
+  function reconcileChildren(parent, desiredNodes) {
+    const desiredSet = new Set(desiredNodes);
+    for (let i = parent.children.length - 1; i >= 0; i -= 1) {
+      const child = parent.children[i];
+      if (!desiredSet.has(child)) {
+        child.remove();
+      }
+    }
+    for (let i = 0; i < desiredNodes.length; i += 1) {
+      const node = desiredNodes[i];
+      if (parent.children[i] !== node) {
+        parent.insertBefore(node, parent.children[i] || null);
+      }
+    }
   }
 
-  function bindNavItemClicks(root) {
-    root.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const kind = btn.getAttribute("data-kind");
-        if (!kind) return;
-        const rawVal = btn.getAttribute("data-value");
-        state.query = { kind, value: rawVal ? Number(rawVal) : null };
-        hideBriefing();
-        closeDrawer();
-        loadArticles(true);
-      });
-    });
-    root.querySelectorAll('[data-nav="briefing"]').forEach((btn) => {
-      // Wrap: the click event must not land in openBriefing's `fromHistory`
-      // slot, or the history entry (and system back) is skipped.
-      btn.addEventListener("click", () => openBriefing());
-    });
+  function setTextIfChanged(el, text) {
+    if (el.textContent !== text) el.textContent = text;
+  }
+
+  function createNavButton(kind, value, extraClass) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = extraClass ? `nav-item ${extraClass}` : "nav-item";
+    if (kind) btn.setAttribute("data-kind", kind);
+    if (value != null) btn.setAttribute("data-value", String(value));
+    const labelEl = document.createElement("span");
+    labelEl.className = "nav-item-label";
+    const countEl = document.createElement("span");
+    countEl.className = "nav-count";
+    btn.appendChild(labelEl);
+    btn.appendChild(countEl);
+    return btn;
+  }
+
+  function patchNavButton(btn, label, count, isActive) {
+    btn.classList.toggle("active", Boolean(isActive));
+    const labelEl = btn.querySelector(".nav-item-label");
+    if (labelEl) setTextIfChanged(labelEl, label);
+    const countEl = btn.querySelector(".nav-count");
+    if (countEl) setTextIfChanged(countEl, count ? String(count) : "");
+  }
+
+  function createFolderToggleEl(folderId) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "nav-folder-toggle";
+    btn.setAttribute("data-folder-id", String(folderId));
+    btn.innerHTML =
+      '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>';
+    return btn;
+  }
+
+  function createFolderSpacerEl() {
+    const span = document.createElement("span");
+    span.className = "nav-folder-spacer";
+    span.setAttribute("aria-hidden", "true");
+    return span;
+  }
+
+  function patchFolderGroupEl(groupEl, folder, folderFeeds, isCollapsed, isActive) {
+    const hasFeeds = folderFeeds.length > 0;
+    const unread = folderFeeds.reduce((sum, f) => sum + (f.unreadCount || 0), 0);
+
+    let rowEl = groupEl.querySelector(":scope > .nav-folder-row");
+    if (!rowEl) {
+      rowEl = document.createElement("div");
+      rowEl.className = "nav-folder-row";
+      groupEl.appendChild(rowEl);
+    }
+    rowEl.classList.toggle("active", isActive);
+
+    const firstEl = rowEl.firstElementChild;
+    if (hasFeeds) {
+      let toggleBtn =
+        firstEl && firstEl.classList.contains("nav-folder-toggle") ? firstEl : null;
+      if (!toggleBtn) {
+        toggleBtn = createFolderToggleEl(folder.id);
+        if (firstEl && firstEl.classList.contains("nav-folder-spacer")) {
+          rowEl.replaceChild(toggleBtn, firstEl);
+        } else {
+          rowEl.insertBefore(toggleBtn, rowEl.firstChild);
+        }
+      }
+      toggleBtn.classList.toggle("is-collapsed", isCollapsed);
+      const expanded = String(!isCollapsed);
+      if (toggleBtn.getAttribute("aria-expanded") !== expanded) {
+        toggleBtn.setAttribute("aria-expanded", expanded);
+      }
+      const toggleLabel = isCollapsed ? tr("expandFolder") : tr("collapseFolder");
+      if (toggleBtn.getAttribute("aria-label") !== toggleLabel) {
+        toggleBtn.setAttribute("aria-label", toggleLabel);
+      }
+    } else if (!firstEl || !firstEl.classList.contains("nav-folder-spacer")) {
+      const spacer = createFolderSpacerEl();
+      if (firstEl && firstEl.classList.contains("nav-folder-toggle")) {
+        rowEl.replaceChild(spacer, firstEl);
+      } else {
+        rowEl.insertBefore(spacer, rowEl.firstChild);
+      }
+    }
+
+    let folderBtn = rowEl.querySelector(":scope > .nav-folder-btn");
+    if (!folderBtn) {
+      folderBtn = createNavButton("folder", folder.id, "nav-folder-btn");
+      rowEl.appendChild(folderBtn);
+    }
+    patchNavButton(folderBtn, `📁 ${folder.name}`, unread, isActive);
+
+    let childrenEl = groupEl.querySelector(":scope > .nav-folder-children");
+    if (hasFeeds) {
+      if (!childrenEl) {
+        childrenEl = document.createElement("div");
+        childrenEl.className = "nav-folder-children";
+        groupEl.appendChild(childrenEl);
+      }
+      childrenEl.classList.toggle("hidden", isCollapsed);
+      if (isCollapsed) {
+        if (childrenEl.childElementCount > 0) childrenEl.textContent = "";
+      } else {
+        const existingFeeds = new Map();
+        for (const child of childrenEl.children) {
+          const val = child.getAttribute("data-value");
+          if (val != null) existingFeeds.set(val, child);
+        }
+        const desiredFeeds = [];
+        const q = state.query;
+        for (const feed of folderFeeds) {
+          const key = String(feed.id);
+          let itemEl = existingFeeds.get(key);
+          if (!itemEl) {
+            itemEl = createNavButton("feed", feed.id, "is-child");
+          }
+          patchNavButton(
+            itemEl,
+            feed.title,
+            feed.unreadCount,
+            q.kind === "feed" && q.value === feed.id,
+          );
+          desiredFeeds.push(itemEl);
+        }
+        reconcileChildren(childrenEl, desiredFeeds);
+      }
+    } else if (childrenEl) {
+      childrenEl.remove();
+    }
+  }
+
+  function drawerChildKey(el) {
+    const section = el.getAttribute("data-section");
+    if (section) return `section:${section}`;
+    const folderId = el.getAttribute("data-folder-id");
+    if (folderId != null && el.classList.contains("nav-folder-group")) {
+      return `folder:${folderId}`;
+    }
+    const nav = el.getAttribute("data-nav");
+    if (nav) return `nav:${nav}`;
+    const kind = el.getAttribute("data-kind");
+    const val = el.getAttribute("data-value");
+    if (kind === "feed" && val != null) return `feed:${val}`;
+    if (kind) return `smart:${kind}`;
+    return null;
   }
 
   function renderDrawer() {
@@ -1101,9 +1268,15 @@
     const prevScrollTop = box.scrollTop;
     const q = state.query;
     const isAct = (kind, value = null) =>
-      q.kind === kind && (value === null || q.value === value) ? "active" : "";
+      q.kind === kind && (value === null || q.value === value);
 
-    let html = "";
+    const existing = new Map();
+    for (const child of box.children) {
+      const k = drawerChildKey(child);
+      if (k) existing.set(k, child);
+    }
+
+    const desired = [];
     const smart = [
       { kind: "unread", label: tr("unread"), count: state.counts.unread },
       { kind: "all", label: tr("all"), count: "" },
@@ -1112,103 +1285,198 @@
       { kind: "aiDedup", label: tr("dedup"), count: state.counts.aiDedup },
     ];
     for (const s of smart) {
-      html += `<button type="button" class="nav-item ${isAct(s.kind)}" data-kind="${s.kind}">
-        <span class="nav-item-label">${escapeHtml(s.label)}</span>
-        <span class="nav-count">${s.count || ""}</span>
-      </button>`;
+      const key = `smart:${s.kind}`;
+      let btn = existing.get(key);
+      if (!btn) btn = createNavButton(s.kind, null, "");
+      patchNavButton(btn, s.label, s.count, isAct(s.kind));
+      desired.push(btn);
     }
-    html += `<button type="button" class="nav-item ${state.briefingOpen ? "active" : ""}" data-nav="briefing">
-      <span class="nav-item-label">${escapeHtml(tr("briefing"))}</span>
-      <span class="nav-count"></span>
-    </button>`;
+
+    let briefingBtn = existing.get("nav:briefing");
+    if (!briefingBtn) {
+      briefingBtn = createNavButton(null, null, "");
+      briefingBtn.setAttribute("data-nav", "briefing");
+    }
+    patchNavButton(briefingBtn, tr("briefing"), "", state.briefingOpen);
+    desired.push(briefingBtn);
 
     if (state.folders.length > 0) {
-      html += `<div class="nav-section-title">${escapeHtml(tr("folders"))}</div>`;
+      let titleEl = existing.get("section:folders");
+      if (!titleEl) {
+        titleEl = document.createElement("div");
+        titleEl.className = "nav-section-title";
+        titleEl.setAttribute("data-section", "folders");
+      }
+      setTextIfChanged(titleEl, tr("folders"));
+      desired.push(titleEl);
+
       for (const folder of state.folders) {
         const folderFeeds = state.feeds.filter((f) => f.folderId === folder.id);
         const hasFeeds = folderFeeds.length > 0;
         const isCollapsed = hasFeeds && Boolean(state.collapsedFolders[String(folder.id)]);
-        const unread = folderFeeds.reduce((sum, f) => sum + (f.unreadCount || 0), 0);
-        const folderAct = isAct("folder", folder.id);
-
-        html += `<div class="nav-folder-group" data-folder-id="${folder.id}">`;
-        html += `<div class="nav-folder-row ${folderAct}">`;
-        if (hasFeeds) {
-          const toggleLabel = isCollapsed ? tr("expandFolder") : tr("collapseFolder");
-          html += `<button type="button" class="nav-folder-toggle${isCollapsed ? " is-collapsed" : ""}" data-folder-id="${folder.id}" aria-expanded="${!isCollapsed}" aria-label="${escapeHtml(toggleLabel)}">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <polyline points="6 9 12 15 18 9" />
-            </svg>
-          </button>`;
-        } else {
-          html += `<span class="nav-folder-spacer" aria-hidden="true"></span>`;
+        const key = `folder:${folder.id}`;
+        let groupEl = existing.get(key);
+        if (!groupEl) {
+          groupEl = document.createElement("div");
+          groupEl.className = "nav-folder-group";
+          groupEl.setAttribute("data-folder-id", String(folder.id));
         }
-        html += `<button type="button" class="nav-item nav-folder-btn ${folderAct}" data-kind="folder" data-value="${folder.id}">
-            <span class="nav-item-label">📁 ${escapeHtml(folder.name)}</span>
-            <span class="nav-count">${unread || ""}</span>
-          </button>`;
-        html += `</div>`;
-        if (hasFeeds) {
-          html += `<div class="nav-folder-children${isCollapsed ? " hidden" : ""}">`;
-          if (!isCollapsed) {
-            for (const feed of folderFeeds) {
-              html += renderFeedItem(feed, true);
-            }
-          }
-          html += `</div>`;
-        }
-        html += `</div>`;
+        patchFolderGroupEl(
+          groupEl,
+          folder,
+          folderFeeds,
+          isCollapsed,
+          isAct("folder", folder.id),
+        );
+        desired.push(groupEl);
       }
     }
 
     const ungrouped = state.feeds.filter((f) => f.folderId == null);
     if (ungrouped.length > 0) {
-      html += `<div class="nav-section-title">${escapeHtml(tr("feeds"))}</div>`;
+      let titleEl = existing.get("section:feeds");
+      if (!titleEl) {
+        titleEl = document.createElement("div");
+        titleEl.className = "nav-section-title";
+        titleEl.setAttribute("data-section", "feeds");
+      }
+      setTextIfChanged(titleEl, tr("feeds"));
+      desired.push(titleEl);
+
       for (const feed of ungrouped) {
-        html += renderFeedItem(feed, false);
+        const key = `feed:${feed.id}`;
+        let itemEl = existing.get(key);
+        if (!itemEl) itemEl = createNavButton("feed", feed.id, "");
+        patchNavButton(itemEl, feed.title, feed.unreadCount, isAct("feed", feed.id));
+        desired.push(itemEl);
       }
     }
 
-    box.innerHTML = html;
+    reconcileChildren(box, desired);
     box.scrollTop = prevScrollTop;
-    bindNavItemClicks(box);
+  }
 
-    box.querySelectorAll(".nav-folder-toggle").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const fid = btn.getAttribute("data-folder-id");
-        const nextCollapsed = !Boolean(state.collapsedFolders[fid]);
-        if (nextCollapsed) {
-          state.collapsedFolders[fid] = true;
-        } else {
-          delete state.collapsedFolders[fid];
+  function createBookmarkBadgeEl() {
+    const span = document.createElement("span");
+    span.className = "article-bookmark-badge";
+    const label = tr("readLater");
+    span.title = label;
+    span.setAttribute("aria-label", label);
+    span.innerHTML =
+      '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 3a2 2 0 0 0-2 2v16l8-4.5L20 21V5a2 2 0 0 0-2-2H6z" /></svg>';
+    return span;
+  }
+
+  function createArticleCardEl(a) {
+    const card = document.createElement("div");
+    card.className = "article-card";
+    card.setAttribute("data-id", String(a.id));
+
+    const body = document.createElement("div");
+    body.className = "article-card-body";
+
+    const meta = document.createElement("div");
+    meta.className = "article-meta-row";
+
+    const dot = document.createElement("span");
+    dot.className = "unread-dot";
+    meta.appendChild(dot);
+
+    const feedLabel = document.createElement("span");
+    feedLabel.className = "article-feed-label";
+    meta.appendChild(feedLabel);
+
+    const timeEl = document.createElement("span");
+    timeEl.className = "article-time";
+    meta.appendChild(timeEl);
+
+    body.appendChild(meta);
+
+    const titleEl = document.createElement("h3");
+    titleEl.className = "article-title";
+    body.appendChild(titleEl);
+
+    card.appendChild(body);
+    patchArticleCardEl(card, a);
+    return card;
+  }
+
+  function patchArticleCardEl(card, a) {
+    card.classList.toggle("is-read", Boolean(a.isRead));
+
+    const body = card.querySelector(":scope > .article-card-body");
+    const meta = body && body.querySelector(":scope > .article-meta-row");
+    if (meta) {
+      const feedEl = meta.querySelector(".article-feed-label");
+      if (feedEl) setTextIfChanged(feedEl, a.feedTitle || "");
+
+      const timeEl = meta.querySelector(".article-time");
+      let starEl = meta.querySelector(".article-star-badge");
+      let bookmarkEl = meta.querySelector(".article-bookmark-badge");
+
+      if (a.isStarred) {
+        if (!starEl) {
+          starEl = document.createElement("span");
+          starEl.className = "article-star-badge";
+          starEl.setAttribute("aria-hidden", "true");
+          starEl.textContent = "★";
+          meta.insertBefore(starEl, bookmarkEl || timeEl);
         }
-        saveCollapsedFolders();
-        btn.classList.toggle("is-collapsed", nextCollapsed);
-        btn.setAttribute("aria-expanded", String(!nextCollapsed));
-        btn.setAttribute(
-          "aria-label",
-          nextCollapsed ? tr("expandFolder") : tr("collapseFolder"),
-        );
-        const group = btn.closest(".nav-folder-group");
-        const childrenEl = group && group.querySelector(".nav-folder-children");
-        if (childrenEl) {
-          if (nextCollapsed) {
-            childrenEl.innerHTML = "";
-            childrenEl.classList.add("hidden");
-          } else {
-            const folderFeeds = state.feeds.filter(
-              (f) => f.folderId != null && String(f.folderId) === fid,
-            );
-            childrenEl.innerHTML = folderFeeds
-              .map((f) => renderFeedItem(f, true))
-              .join("");
-            childrenEl.classList.remove("hidden");
-            bindNavItemClicks(childrenEl);
+      } else if (starEl) {
+        starEl.remove();
+      }
+
+      if (a.readLater) {
+        const label = tr("readLater");
+        if (!bookmarkEl) {
+          bookmarkEl = createBookmarkBadgeEl();
+          meta.insertBefore(bookmarkEl, timeEl);
+        } else {
+          if (bookmarkEl.title !== label) bookmarkEl.title = label;
+          if (bookmarkEl.getAttribute("aria-label") !== label) {
+            bookmarkEl.setAttribute("aria-label", label);
           }
         }
-      });
-    });
+      } else if (bookmarkEl) {
+        bookmarkEl.remove();
+      }
+
+      if (timeEl) setTextIfChanged(timeEl, relTime(a.publishedAt || a.fetchedAt));
+    }
+
+    if (body) {
+      const titleEl = body.querySelector(".article-title");
+      if (titleEl) setTextIfChanged(titleEl, a.title || tr("untitled"));
+
+      let excerptEl = body.querySelector(".article-excerpt");
+      if (a.summary) {
+        if (!excerptEl) {
+          excerptEl = document.createElement("p");
+          excerptEl.className = "article-excerpt";
+          body.appendChild(excerptEl);
+        }
+        setTextIfChanged(excerptEl, a.summary);
+      } else if (excerptEl) {
+        excerptEl.remove();
+      }
+    }
+
+    const nextSrc = a.imageUrl ? proxyImageUrl(a.imageUrl, a.url) : "";
+    let thumbEl = card.querySelector(":scope > .article-thumb");
+    if (nextSrc) {
+      if (!thumbEl) {
+        thumbEl = document.createElement("img");
+        thumbEl.className = "article-thumb";
+        thumbEl.alt = "";
+        thumbEl.setAttribute("loading", "lazy");
+        thumbEl.setAttribute("src", nextSrc);
+        card.appendChild(thumbEl);
+      } else if (thumbEl.getAttribute("src") !== nextSrc) {
+        thumbEl.setAttribute("src", nextSrc);
+      }
+    } else if (thumbEl) {
+      thumbEl.remove();
+    }
   }
 
   function renderArticleList() {
@@ -1228,9 +1496,10 @@
 
     const listEl = $("article-list");
     if (state.loadingList && state.articles.length === 0) {
-      let skeletons = "";
-      for (let i = 0; i < 6; i += 1) {
-        skeletons += `<div class="skeleton-card" aria-hidden="true">
+      if (listEl.dataset.mode !== "skeleton") {
+        let skeletons = "";
+        for (let i = 0; i < 6; i += 1) {
+          skeletons += `<div class="skeleton-card" aria-hidden="true">
           <div class="skeleton-body">
             <div class="skeleton-line is-meta"></div>
             <div class="skeleton-line is-title"></div>
@@ -1238,11 +1507,14 @@
           </div>
           ${i % 2 === 0 ? '<div class="skeleton-thumb"></div>' : ""}
         </div>`;
+        }
+        listEl.dataset.mode = "skeleton";
+        listEl.innerHTML = skeletons;
       }
-      listEl.innerHTML = skeletons;
       return;
     }
     if (state.authNeeded && state.articles.length === 0) {
+      listEl.dataset.mode = "auth";
       listEl.innerHTML = `<div class="state-card">
         <h3 class="state-card-title">${escapeHtml(tr("pairNeededTitle"))}</h3>
         <p class="state-card-desc">${escapeHtml(tr("pairNeededDesc"))}</p>
@@ -1250,19 +1522,10 @@
           <button type="button" id="list-pair-btn" class="state-card-btn">${escapeHtml(tr("pairOpenBtn"))}</button>
         </div>
       </div>`;
-      const pairBtn = $("list-pair-btn");
-      if (pairBtn) {
-        pairBtn.addEventListener("click", async () => {
-          const ok = await requestPairing("unauthorized");
-          if (ok) {
-            await loadBootstrap(false);
-            await loadArticles(true);
-          }
-        });
-      }
       return;
     }
     if (state.listError && state.articles.length === 0) {
+      listEl.dataset.mode = "error";
       listEl.innerHTML = `<div class="state-card">
         <h3 class="state-card-title">${escapeHtml(tr("listLoadErrorTitle"))}</h3>
         <p class="state-card-desc">${escapeHtml(state.listError)}</p>
@@ -1270,55 +1533,60 @@
           <button type="button" id="list-retry-btn" class="state-card-btn">${escapeHtml(tr("retry"))}</button>
         </div>
       </div>`;
-      const retryBtn = $("list-retry-btn");
-      if (retryBtn) {
-        retryBtn.addEventListener("click", () => reconnectNow());
-      }
       return;
     }
     if (state.articles.length === 0 && !state.loadingList) {
+      listEl.dataset.mode = "empty";
       listEl.innerHTML = `<div class="empty-state">${escapeHtml(tr("empty"))}</div>`;
       return;
     }
 
-    let html = "";
+    if (listEl.dataset.mode !== "list") {
+      listEl.textContent = "";
+      listEl.dataset.mode = "list";
+    }
+
+    const existingCards = new Map();
+    let existingFooter = null;
+    for (const child of listEl.children) {
+      if (child.classList.contains("article-card")) {
+        const id = child.getAttribute("data-id");
+        if (id != null) existingCards.set(id, child);
+      } else if (child.classList.contains("list-footer")) {
+        existingFooter = child;
+      }
+    }
+
+    const desired = [];
     for (const a of state.articles) {
-      const thumb = a.imageUrl
-        ? `<img class="article-thumb" src="${escapeHtml(proxyImageUrl(a.imageUrl, a.url))}" alt="" loading="lazy" />`
-        : "";
-      html += `<div class="article-card ${a.isRead ? "is-read" : ""}" data-id="${a.id}">
-        <div class="article-card-body">
-          <div class="article-meta-row">
-            <span class="unread-dot"></span>
-            <span class="article-feed-label">${escapeHtml(a.feedTitle || "")}</span>
-            ${a.isStarred ? '<span class="article-star-badge" aria-hidden="true">★</span>' : ""}
-            ${a.readLater ? `<span class="article-bookmark-badge" title="${escapeHtml(tr("readLater"))}" aria-label="${escapeHtml(tr("readLater"))}"><svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 3a2 2 0 0 0-2 2v16l8-4.5L20 21V5a2 2 0 0 0-2-2H6z" /></svg></span>` : ""}
-            <span class="article-time">${escapeHtml(relTime(a.publishedAt || a.fetchedAt))}</span>
-          </div>
-          <h3 class="article-title">${escapeHtml(a.title || tr("untitled"))}</h3>
-          ${a.summary ? `<p class="article-excerpt">${escapeHtml(a.summary)}</p>` : ""}
-        </div>
-        ${thumb}
-      </div>`;
+      const key = String(a.id);
+      let card = existingCards.get(key);
+      if (card) {
+        patchArticleCardEl(card, a);
+      } else {
+        card = createArticleCardEl(a);
+      }
+      desired.push(card);
     }
 
     if (state.hasMore) {
-      html += `<div class="list-footer">
-        <button id="load-more-btn" class="load-more-btn">${escapeHtml(tr("loadMore"))}</button>
-      </div>`;
+      let footer = existingFooter;
+      if (!footer) {
+        footer = document.createElement("div");
+        footer.className = "list-footer";
+        const moreBtn = document.createElement("button");
+        moreBtn.id = "load-more-btn";
+        moreBtn.className = "load-more-btn";
+        moreBtn.textContent = tr("loadMore");
+        footer.appendChild(moreBtn);
+      } else {
+        const moreBtn = footer.querySelector("#load-more-btn");
+        if (moreBtn) setTextIfChanged(moreBtn, tr("loadMore"));
+      }
+      desired.push(footer);
     }
 
-    listEl.innerHTML = html;
-    listEl.querySelectorAll(".article-card").forEach((card) => {
-      card.addEventListener("click", () => {
-        const id = Number(card.getAttribute("data-id"));
-        openArticle(id);
-      });
-    });
-    const moreBtn = $("load-more-btn");
-    if (moreBtn) {
-      moreBtn.addEventListener("click", () => loadArticles(false));
-    }
+    reconcileChildren(listEl, desired);
   }
 
   function renderReader() {
@@ -1400,7 +1668,22 @@
 
   async function loadBootstrap(silent = false) {
     try {
-      const data = await apiFetch("/api/bootstrap", { silentAuth: silent });
+      const res = await apiFetch("/api/bootstrap", {
+        silentAuth: silent,
+        ifNoneMatch: bootstrapEtag,
+        returnMeta: true,
+      });
+      if (res.notModified) {
+        if (res.etag) bootstrapEtag = res.etag;
+        return { ok: true, notModified: true };
+      }
+      bootstrapEtag = res.etag || null;
+      // A fresh bootstrap response means the database changed since the list
+      // was last loaded. A matching query key alone no longer proves the
+      // loaded rows are current (e.g. a local read mutation refreshes
+      // bootstrap directly, then the next poll is a 304): force a list reload.
+      lastLoadedQueryKey = null;
+      const data = res.data || {};
       state.folders = data.folders || [];
       state.feeds = data.feeds || [];
       state.counts =
@@ -1419,10 +1702,10 @@
       updateStaticLabels();
       renderDrawer();
       $("current-category-title").textContent = currentCategoryLabel();
-      return true;
+      return { ok: true, notModified: false };
     } catch (e) {
       if (!silent && !e.authCancelled && !e.isNetwork) showToast(formatApiError(e));
-      return false;
+      return { ok: false, notModified: false };
     }
   }
 
@@ -1481,6 +1764,7 @@
     }
     const offset = reset ? 0 : state.articles.filter(matchesCurrentQuery).length;
     const count = reset && preserveScroll ? Math.max(40, state.articles.length) : 40;
+    const queryKey = currentQueryKey();
 
     try {
       const rows = await fetchArticles(count, offset, silent);
@@ -1489,6 +1773,7 @@
       if (reset) {
         const prevScroll = $("article-list").scrollTop;
         state.articles = rows;
+        lastLoadedQueryKey = queryKey;
         $("article-list").scrollTop = preserveScroll ? prevScroll : 0;
       } else {
         const seen = new Set(state.articles.map((a) => a.id));
@@ -1508,6 +1793,7 @@
           const msg = formatApiError(e);
           if (state.articles.length === 0) {
             state.listError = msg;
+            lastLoadedQueryKey = null;
           } else if (!silent) {
             showToast(msg);
           }
@@ -2074,17 +2360,37 @@
   }
 
   async function syncNow(silent = false, preserveScroll = false) {
+    if (syncInFlight) {
+      const ok = await syncInFlight;
+      if (!silent && ok) showToast(tr("synced"));
+      return ok;
+    }
     const btn = $("sync-btn");
     btn.classList.add("spinning");
-    try {
-      const bootOk = await loadBootstrap(silent);
-      if (state.authNeeded) return false;
-      const listOk = await loadArticles(true, preserveScroll, silent);
-      if (!silent && bootOk && listOk) showToast(tr("synced"));
-      return bootOk && listOk;
-    } finally {
-      btn.classList.remove("spinning");
-    }
+    const task = (async () => {
+      try {
+        const boot = await loadBootstrap(silent);
+        if (state.authNeeded) return false;
+        const queryUnchanged =
+          lastLoadedQueryKey !== null &&
+          lastLoadedQueryKey === currentQueryKey() &&
+          !state.listError;
+        if (boot.ok && boot.notModified && queryUnchanged) {
+          lastSyncAt = Date.now();
+          if (!silent) showToast(tr("synced"));
+          return true;
+        }
+        const listOk = await loadArticles(true, preserveScroll, silent);
+        lastSyncAt = Date.now();
+        if (!silent && boot.ok && listOk) showToast(tr("synced"));
+        return boot.ok && listOk;
+      } finally {
+        syncInFlight = null;
+        btn.classList.remove("spinning");
+      }
+    })();
+    syncInFlight = task;
+    return task;
   }
 
   let reconnectingInFlight = false;
@@ -2093,13 +2399,20 @@
     reconnectingInFlight = true;
     setConnectionState("reconnecting");
     try {
-      const bootOk = await loadBootstrap(true);
+      const boot = await loadBootstrap(true);
       if (state.authNeeded) return;
-      if (!bootOk) {
+      if (!boot.ok) {
         if (state.connection !== "offline") setConnectionState("offline");
         return;
       }
-      await loadArticles(true, state.articles.length > 0, true);
+      const queryUnchanged =
+        lastLoadedQueryKey !== null &&
+        lastLoadedQueryKey === currentQueryKey() &&
+        !state.listError;
+      if (!boot.notModified || !queryUnchanged) {
+        await loadArticles(true, state.articles.length > 0, true);
+      }
+      lastSyncAt = Date.now();
       if (
         $("reader-view").classList.contains("active") &&
         state.readerError &&
@@ -2537,6 +2850,73 @@
     $("drawer-close").addEventListener("click", closeDrawer);
     $("drawer-backdrop").addEventListener("click", closeDrawer);
 
+    // Delegated navigation and folder-collapse clicks on the drawer container.
+    $("drawer-content").addEventListener("click", (e) => {
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const toggleBtn = target.closest(".nav-folder-toggle");
+      if (toggleBtn) {
+        e.stopPropagation();
+        const fid = toggleBtn.getAttribute("data-folder-id");
+        const nextCollapsed = !Boolean(state.collapsedFolders[fid]);
+        if (nextCollapsed) {
+          state.collapsedFolders[fid] = true;
+        } else {
+          delete state.collapsedFolders[fid];
+        }
+        saveCollapsedFolders();
+        renderDrawer();
+        return;
+      }
+      const briefingBtn = target.closest('[data-nav="briefing"]');
+      if (briefingBtn) {
+        // Wrap: the click event must not land in openBriefing's `fromHistory`
+        // slot, or the history entry (and system back) is skipped.
+        openBriefing();
+        return;
+      }
+      const navBtn = target.closest(".nav-item");
+      if (navBtn) {
+        const kind = navBtn.getAttribute("data-kind");
+        if (!kind) return;
+        const rawVal = navBtn.getAttribute("data-value");
+        state.query = { kind, value: rawVal ? Number(rawVal) : null };
+        hideBriefing();
+        closeDrawer();
+        loadArticles(true);
+      }
+    });
+
+    // Delegated clicks on the article list container (cards, load-more, state cards).
+    $("article-list").addEventListener("click", async (e) => {
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const pairBtn = target.closest("#list-pair-btn");
+      if (pairBtn) {
+        const ok = await requestPairing("unauthorized");
+        if (ok) {
+          await loadBootstrap(false);
+          await loadArticles(true);
+        }
+        return;
+      }
+      const retryBtn = target.closest("#list-retry-btn");
+      if (retryBtn) {
+        reconnectNow();
+        return;
+      }
+      const moreBtn = target.closest("#load-more-btn");
+      if (moreBtn) {
+        loadArticles(false);
+        return;
+      }
+      const card = target.closest(".article-card");
+      if (card) {
+        const id = Number(card.getAttribute("data-id"));
+        if (!Number.isNaN(id)) openArticle(id);
+      }
+    });
+
     $("unread-filter-btn").addEventListener("click", () => {
       state.unreadOnly = !state.unreadOnly;
       loadArticles(true);
@@ -2906,6 +3286,7 @@
     // Sync with PC when returning to app/tab or periodically while visible.
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible" && !state.authNeeded) {
+        if (Date.now() - lastSyncAt < VISIBILITY_SYNC_COOLDOWN_MS) return;
         syncNow(true, true);
       }
     });
@@ -3020,6 +3401,7 @@
       return;
     }
     await loadArticles(true);
+    lastSyncAt = Date.now();
     // A reload while reading leaves history.state naming the article; reopen
     // it now that the list (and the API token) are ready.
     restoreReader();

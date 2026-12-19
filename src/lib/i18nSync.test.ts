@@ -1,9 +1,55 @@
+// @ts-expect-error @types/node is not installed in tsconfig.json
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import en from "../locales/en.json";
 import ja from "../locales/ja.json";
 import zh from "../locales/zh.json";
 
 const namespaces = Object.keys(en);
+
+const REPO_ROOT = new URL("../../", import.meta.url);
+const SKIP_DIRS = new Set(["locales", "target", "node_modules", "dist"]);
+const SOURCE_FILE_RE = /\.(ts|tsx|js|jsx|rs)$/;
+const TEST_FILE_RE = /\.test\.(ts|tsx|js|jsx)$/;
+
+/**
+ * Dynamic translation key patterns looked up via template literals at runtime
+ * (e.g. `error.${code}`, `ai.tool.${name}`, `settings.filters.${field}`).
+ */
+const DYNAMIC_KEY_PATTERNS: readonly RegExp[] = [
+  /^ai\.tool\./,
+  /^briefing\.days/,
+  /^commandPalette\.mode/,
+  /^error\./,
+  /^highlights\.color\./,
+  /^settings\.ai\.task\./,
+  /^settings\.filters\./,
+  /^settings\.integrations\.field\./,
+  /^settings\.integrations\..+Hint$/,
+  /^settings\.parsers\.field\./,
+];
+
+interface DirEntry {
+  name: string;
+  isDirectory(): boolean;
+}
+
+function collectSourceCorpus(dirUrl: URL): string {
+  const chunks: string[] = [];
+  const entries = readdirSync(dirUrl, { withFileTypes: true }) as DirEntry[];
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      chunks.push(collectSourceCorpus(new URL(`${entry.name}/`, dirUrl)));
+    } else if (
+      SOURCE_FILE_RE.test(entry.name) &&
+      !TEST_FILE_RE.test(entry.name)
+    ) {
+      chunks.push(readFileSync(new URL(entry.name, dirUrl), "utf8") as string);
+    }
+  }
+  return chunks.join("\n");
+}
 
 function collectKeys(obj: unknown, prefix = ""): string[] {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return [];
@@ -74,5 +120,20 @@ describe("locale key parity", () => {
         expect(text, `${bundle.name} matched ${pattern}`).not.toMatch(pattern);
       }
     }
+  });
+
+  it("every translation key in en.json is referenced in src/ or src-tauri/", () => {
+    const corpus = [
+      collectSourceCorpus(new URL("src/", REPO_ROOT)),
+      collectSourceCorpus(new URL("src-tauri/", REPO_ROOT)),
+    ].join("\n");
+
+    const unused = collectKeys(en).filter(
+      (key) =>
+        !DYNAMIC_KEY_PATTERNS.some((pattern) => pattern.test(key)) &&
+        !corpus.includes(key),
+    );
+
+    expect(unused, `Unused translation keys: ${unused.join(", ")}`).toEqual([]);
   });
 });

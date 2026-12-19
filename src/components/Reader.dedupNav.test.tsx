@@ -21,30 +21,7 @@ import Reader from "./Reader";
 // "unread only" filter stays untouched (the cited original is read by then, so
 // the list's auto-toggle must NOT fire).
 
-// Runs before every import: jsdom's localStorage may be shadowed by node's
-// (disabled) experimental global, and the i18n + prefs modules read it at
-// module-init time.
 const h = vi.hoisted(() => {
-  if (
-    typeof globalThis.localStorage === "undefined" ||
-    typeof globalThis.localStorage?.getItem !== "function"
-  ) {
-    const store = new Map<string, string>();
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => {
-          store.set(k, String(v));
-        },
-        removeItem: (k: string) => {
-          store.delete(k);
-        },
-        clear: () => store.clear(),
-      },
-    });
-  }
-
   // The AI-merged digest: no source URL, hidden ai_dedup virtual source, a
   // body citation link to the original article, one merged source.
   const mergedArticle = {
