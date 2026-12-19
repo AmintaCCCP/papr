@@ -246,4 +246,40 @@ describe("TopicTimelineView", () => {
     expect(mounted).toBeGreaterThan(0);
     expect(mounted).toBeLessThan(300);
   });
+
+  it("places .topic-timeline-row and .topic-pin-btn.icon-btn-sm as siblings in .topic-timeline-head", async () => {
+    h.timeline.mockResolvedValue(days);
+    const onOpen = vi.fn();
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container, findByText } = render(
+      <QueryClientProvider client={qc}>
+        <TopicTimelineView
+          topicId={4}
+          topicName="Agents"
+          days={14}
+          onDaysChange={() => {}}
+          onOpenArticle={onOpen}
+        />
+      </QueryClientProvider>,
+    );
+
+    await findByText("Agent frameworks");
+    const head = container.querySelector(".topic-timeline-head");
+    expect(head).not.toBeNull();
+    const rowBtn = head?.querySelector("button.topic-timeline-row");
+    const pinBtn = head?.querySelector("button.topic-pin-btn.icon-btn-sm");
+    expect(rowBtn).not.toBeNull();
+    expect(pinBtn).not.toBeNull();
+    expect(rowBtn?.parentElement).toBe(head);
+    expect(pinBtn?.parentElement).toBe(head);
+    expect(rowBtn?.contains(pinBtn as Node)).toBe(false);
+
+    // Clicking pin opens the milestone editor without opening the article.
+    fireEvent.click(pinBtn as HTMLButtonElement);
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(container.querySelector(".topic-milestone-editor")).not.toBeNull();
+  });
 });

@@ -896,6 +896,7 @@ function Sidebar({
               <span className="sb-section-actions">
                 <button
                   type="button"
+                  className="icon-btn-sm"
                   onClick={() => setTopicEditor({})}
                   title={t("topics.createNew")}
                   aria-label={t("topics.createNew")}
@@ -925,7 +926,7 @@ function Sidebar({
             <span className="sb-section-actions">
               <button
                 type="button"
-                className={unreadOnly ? "active" : ""}
+                className={unreadOnly ? "icon-btn-sm active" : "icon-btn-sm"}
                 onClick={() => setPref({ sidebarUnreadOnly: !unreadOnly })}
                 title={t("sidebar.unreadOnly")}
                 aria-label={t("sidebar.unreadOnly")}
@@ -935,6 +936,7 @@ function Sidebar({
               </button>
               <button
                 type="button"
+                className="icon-btn-sm"
                 onClick={createFolder}
                 title={t("app.newFolderTitle")}
                 aria-label={t("app.newFolderTitle")}
@@ -943,6 +945,7 @@ function Sidebar({
               </button>
               <button
                 type="button"
+                className="icon-btn-sm"
                 onClick={onAddFeed}
                 title={t("sidebar.addFeed")}
                 aria-label={t("sidebar.addFeed")}
@@ -1124,6 +1127,7 @@ function Sidebar({
               <span>{t("sidebar.tags")}</span>
               <button
                 type="button"
+                className="icon-btn-sm"
                 onClick={createTag}
                 title={t("sidebar.newTagTitle")}
                 aria-label={t("sidebar.newTagTitle")}

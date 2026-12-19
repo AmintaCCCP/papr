@@ -80,35 +80,37 @@ const TimelineRow = memo(function TimelineRow({
         article.isRead ? "is-read" : ""
       } ${active ? "active" : ""}`}
     >
-      <button
-        type="button"
-        className="topic-timeline-row"
-        title={article.title}
-        onClick={() => onOpen(article.id)}
-        onFocus={() => onFocusArticle(article.id)}
-        onBlur={onBlurOpen}
-      >
-        <span className="topic-timeline-title">{article.title}</span>
-        <span className="topic-timeline-meta">
-          <span>{article.feedTitle}</span>
-          <span className={`topic-match-source source-${item.matchSource}`}>
-            {Math.round(item.matchScore * 100)}%
-            {item.matchedTag ? ` · #${item.matchedTag}` : ""}
+      <div className="topic-timeline-head">
+        <button
+          type="button"
+          className="topic-timeline-row"
+          title={article.title}
+          onClick={() => onOpen(article.id)}
+          onFocus={() => onFocusArticle(article.id)}
+          onBlur={onBlurOpen}
+        >
+          <span className="topic-timeline-title">{article.title}</span>
+          <span className="topic-timeline-meta">
+            <span>{article.feedTitle}</span>
+            <span className={`topic-match-source source-${item.matchSource}`}>
+              {Math.round(item.matchScore * 100)}%
+              {item.matchedTag ? ` · #${item.matchedTag}` : ""}
+            </span>
           </span>
-        </span>
-      </button>
-      <button
-        type="button"
-        className={`topic-pin-btn ${pinned ? "is-pinned" : ""}`}
-        aria-pressed={pinned}
-        title={pinned ? t("topics.unpinMilestone") : t("topics.pinMilestone")}
-        aria-label={
-          pinned ? t("topics.unpinMilestone") : t("topics.pinMilestone")
-        }
-        onClick={() => (pinned ? onUnpin(item) : onStartPin(item))}
-      >
-        <Icon name="pin" size={12} />
-      </button>
+        </button>
+        <button
+          type="button"
+          className={`topic-pin-btn icon-btn-sm ${pinned ? "is-pinned" : ""}`}
+          aria-pressed={pinned}
+          title={pinned ? t("topics.unpinMilestone") : t("topics.pinMilestone")}
+          aria-label={
+            pinned ? t("topics.unpinMilestone") : t("topics.pinMilestone")
+          }
+          onClick={() => (pinned ? onUnpin(item) : onStartPin(item))}
+        >
+          <Icon name="pin" size={12} />
+        </button>
+      </div>
       {pinned && item.milestone?.note && (
         <p className="topic-milestone-note">{item.milestone.note}</p>
       )}
