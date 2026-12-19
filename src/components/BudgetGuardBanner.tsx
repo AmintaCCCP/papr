@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { dispatchOpenSettings } from "../lib/settingsNav";
 import { useUi } from "../store";
 import type { BudgetStatus } from "../types";
 import Icon from "./Icon";
@@ -45,10 +46,7 @@ export default function BudgetGuardBanner() {
 
   // App owns the settings dialog; a window event keeps this component from
   // reaching into its local state.
-  const openSettings = () =>
-    window.dispatchEvent(
-      new CustomEvent("papr:open-settings", { detail: "ai" }),
-    );
+  const openSettings = () => dispatchOpenSettings("ai");
 
   const limit = `$${banner.limitUsd.toFixed(2)}`;
   const used = `$${banner.usedUsd.toFixed(2)}`;

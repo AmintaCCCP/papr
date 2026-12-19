@@ -53,6 +53,14 @@ import {
 import { modCombo } from "../lib/platform";
 import { qrSvgDataUrl } from "../lib/qrcode";
 import { saveTextFile } from "../lib/save";
+import {
+  getSettingsSection,
+  matchesSettingsFilter,
+  resolveSettingsSection,
+  SETTINGS_GROUPS,
+  SETTINGS_SECTIONS,
+  type SettingsSectionId,
+} from "../lib/settingsNav";
 import { formatShortcutKey, SHORTCUT_GROUPS } from "../lib/shortcuts";
 import { checkForUpdates } from "../lib/updater";
 import { type OpenMode, READER_BOUNDS, useUi } from "../store";
@@ -79,6 +87,8 @@ import ConfirmDialog from "./ConfirmDialog";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
+import SemanticSettingsSection from "./SemanticSettingsSection";
+import TriageDedupSettingsSection from "./TriageDedupSettingsSection";
 
 const AiSettingsSection = lazy(() => import("./AiSettingsSection"));
 
@@ -91,29 +101,6 @@ interface Props {
    *  top-level dialogs). */
   onOpenMarketplace: () => void;
 }
-
-// `labelKey` holds an i18n key — resolved with t() at render time. Nav icons
-// stay monochrome (quiet ink, accent only on the active row) — one accent,
-// used rarely, never a decorative rainbow of per-section colours.
-const SECTIONS: { id: string; labelKey: string; icon: IconName }[] = [
-  { id: "general", labelKey: "settings.nav.general", icon: "settings" },
-  { id: "appearance", labelKey: "settings.nav.appearance", icon: "globe" },
-  { id: "reading", labelKey: "settings.nav.reading", icon: "eye" },
-  { id: "ai", labelKey: "settings.nav.ai", icon: "sparkle" },
-  { id: "subscriptions", labelKey: "settings.nav.subscriptions", icon: "rss" },
-  { id: "filters", labelKey: "settings.nav.filters", icon: "mute" },
-  { id: "sync", labelKey: "settings.nav.sync", icon: "refresh" },
-  { id: "integrations", labelKey: "settings.nav.integrations", icon: "link" },
-  { id: "parsers", labelKey: "settings.nav.parsers", icon: "flask" },
-  { id: "shortcuts", labelKey: "settings.nav.shortcuts", icon: "command" },
-  {
-    id: "notifications",
-    labelKey: "settings.nav.notifications",
-    icon: "inbox",
-  },
-  { id: "advanced", labelKey: "settings.nav.advanced", icon: "sort" },
-  { id: "about", labelKey: "settings.nav.about", icon: "sparkle" },
-];
 
 /** The app version read from the Tauri bundle config at runtime, cached so the
  *  one IPC round-trip is shared between the sidebar footer and the About pane.
@@ -143,45 +130,136 @@ export default function SettingsDialog({
   onOpenMarketplace,
 }: Props) {
   const { t } = useTranslation();
-  const [section, setSection] = useState(initialSection ?? "general");
+  const [section, setSection] = useState<SettingsSectionId>(() =>
+    resolveSettingsSection(initialSection),
+  );
+  const [filter, setFilter] = useState("");
   const feeds = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
   const windowRef = useRef<HTMLDivElement>(null);
+  const filterRef = useRef<HTMLInputElement>(null);
+  const tabRefs = useRef<Map<SettingsSectionId, HTMLButtonElement>>(new Map());
   const version = useAppVersion();
   useFocusTrap(windowRef);
 
-  // Escape closes the dialog from anywhere inside it. `isComposingKey`
-  // skips the Escape that only cancels an IME candidate window; a nested
-  // modal (parser credentials / a confirm) renders its own backdrop inside
-  // this window — while one is up it owns Escape, so the outer close
-  // stands down rather than tearing down both layers at once.
+  // Follow external deep-link changes even if Settings is already open.
+  useEffect(() => {
+    if (initialSection !== undefined) {
+      setSection(resolveSettingsSection(initialSection));
+    }
+  }, [initialSection]);
+
+  // Escape closes the dialog from anywhere inside it; "/" focuses the sidebar
+  // filter when focus is not inside a text field. `isComposingKey` skips keys
+  // belonging to an active IME composition.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      if (windowRef.current?.querySelector(".modal-backdrop")) return;
-      e.preventDefault();
-      onClose();
+      if (isComposingKey(e) || e.defaultPrevented) return;
+      if (e.key === "Escape") {
+        if (windowRef.current?.querySelector(".modal-backdrop")) return;
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (
+        e.key === "/" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !windowRef.current?.querySelector(".modal-backdrop")
+      ) {
+        const target = e.target as HTMLElement | null;
+        const tag = target?.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target?.isContentEditable
+        ) {
+          return;
+        }
+        e.preventDefault();
+        filterRef.current?.focus();
+      }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
   }, [onClose]);
 
-  const cur = SECTIONS.find((s) => s.id === section)!;
+  const cur = getSettingsSection(section);
   const feedCount = feeds.data?.length ?? 0;
 
-  const subs: Record<string, string> = {
-    general: t("settings.sub.general"),
-    appearance: t("settings.sub.appearance"),
-    reading: t("settings.sub.reading"),
-    ai: t("settings.sub.ai"),
-    subscriptions: t("settings.sub.subscriptions", { count: feedCount }),
-    filters: t("settings.sub.filters"),
-    sync: t("settings.sub.sync"),
-    integrations: t("settings.sub.integrations"),
-    parsers: t("settings.sub.parsers"),
-    shortcuts: t("settings.sub.shortcuts"),
-    notifications: t("settings.sub.notifications"),
-    advanced: t("settings.sub.advanced"),
-    about: t("settings.sub.about"),
+  const subs: Record<SettingsSectionId, string> = useMemo(
+    () => ({
+      general: t("settings.sub.general"),
+      appearance: t("settings.sub.appearance"),
+      reading: t("settings.sub.reading"),
+      subscriptions: t("settings.sub.subscriptions", { count: feedCount }),
+      filters: t("settings.sub.filters"),
+      triage: t("settings.sub.triage"),
+      ai: t("settings.sub.ai"),
+      semantic: t("settings.sub.semantic"),
+      sync: t("settings.sub.sync"),
+      integrations: t("settings.sub.integrations"),
+      parsers: t("settings.sub.parsers"),
+      shortcuts: t("settings.sub.shortcuts"),
+      notifications: t("settings.sub.notifications"),
+      advanced: t("settings.sub.advanced"),
+      about: t("settings.sub.about"),
+    }),
+    [t, feedCount],
+  );
+
+  const groupedSections = useMemo(
+    () =>
+      SETTINGS_GROUPS.map((group) => ({
+        group,
+        sections: SETTINGS_SECTIONS.filter(
+          (s) =>
+            s.group === group.id &&
+            matchesSettingsFilter(s, filter, t(s.labelKey), subs[s.id]),
+        ),
+      })).filter((g) => g.sections.length > 0),
+    [filter, subs, t],
+  );
+
+  const visibleSections = useMemo(
+    () => groupedSections.flatMap((g) => g.sections),
+    [groupedSections],
+  );
+
+  // Keep at least one visible tab focusable via Tab even when filtering hides
+  // the currently active section.
+  const activeTabInView = visibleSections.some((s) => s.id === section);
+  const focusableTabId = activeTabInView ? section : visibleSections[0]?.id;
+
+  const focusTab = (id: SettingsSectionId) => {
+    setSection(id);
+    tabRefs.current.get(id)?.focus();
+  };
+
+  const handleTabKeyDown = (
+    e: React.KeyboardEvent<HTMLButtonElement>,
+    id: SettingsSectionId,
+  ) => {
+    if (isComposingKey(e.nativeEvent) || visibleSections.length === 0) return;
+    const idx = visibleSections.findIndex((s) => s.id === id);
+    if (idx === -1) return;
+
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowDown") {
+      nextIdx = (idx + 1) % visibleSections.length;
+    } else if (e.key === "ArrowUp") {
+      nextIdx = (idx - 1 + visibleSections.length) % visibleSections.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = visibleSections.length - 1;
+    }
+
+    if (nextIdx !== null) {
+      e.preventDefault();
+      focusTab(visibleSections[nextIdx].id);
+    }
   };
 
   return (
@@ -197,25 +275,93 @@ export default function SettingsDialog({
       >
         <div className="settings-sidebar">
           <div className="settings-sidebar-title">
-            {t("settings.title")}
+            <span>{t("settings.title")}</span>
             <span className="badge">{modCombo(",")}</span>
           </div>
-          {SECTIONS.map((s) => (
-            // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
-            // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
-            <div
-              key={s.id}
-              id={`settings-nav-${s.id}`}
-              className={`settings-nav-item ${section === s.id ? "active" : ""}`}
-              onClick={() => setSection(s.id)}
-            >
-              <span className="nav-ico">
-                <Icon name={s.icon} size={15} />
+          <div className="settings-filter">
+            <input
+              ref={filterRef}
+              type="text"
+              className="settings-filter-input"
+              value={filter}
+              placeholder={t("settings.filterPlaceholder")}
+              aria-label={t("settings.filterPlaceholder")}
+              {...NO_AUTOCORRECT}
+              onChange={(e) => setFilter(e.target.value)}
+              onKeyDown={(e) => {
+                if (isComposingKey(e.nativeEvent)) return;
+                if (e.key === "ArrowDown" && visibleSections.length > 0) {
+                  e.preventDefault();
+                  focusTab(visibleSections[0].id);
+                } else if (e.key === "Enter" && visibleSections.length > 0) {
+                  e.preventDefault();
+                  focusTab(visibleSections[0].id);
+                }
+              }}
+            />
+            {filter ? (
+              <button
+                type="button"
+                className="settings-filter-clear"
+                aria-label={t("common.clear")}
+                onClick={() => {
+                  setFilter("");
+                  filterRef.current?.focus();
+                }}
+              >
+                <Icon name="x" size={12} />
+              </button>
+            ) : (
+              <span className="settings-filter-hint" aria-hidden="true">
+                /
               </span>
-              {t(s.labelKey)}
-            </div>
-          ))}
-          <div className="settings-nav-spacer" />
+            )}
+          </div>
+          <div
+            className="settings-nav-list"
+            role="tablist"
+            aria-orientation="vertical"
+            aria-label={t("settings.title")}
+          >
+            {groupedSections.map(({ group, sections }) => (
+              <div className="settings-nav-group" key={group.id}>
+                <div className="settings-nav-group-title" aria-hidden="true">
+                  {t(group.labelKey)}
+                </div>
+                {sections.map((s) => {
+                  const selected = section === s.id;
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      role="tab"
+                      id={`settings-nav-${s.id}`}
+                      aria-selected={selected}
+                      aria-controls={`settings-panel-${s.id}`}
+                      tabIndex={focusableTabId === s.id ? 0 : -1}
+                      ref={(el) => {
+                        if (el) tabRefs.current.set(s.id, el);
+                        else tabRefs.current.delete(s.id);
+                      }}
+                      className={`settings-nav-item ${selected ? "active" : ""}`}
+                      onClick={() => setSection(s.id)}
+                      onKeyDown={(e) => handleTabKeyDown(e, s.id)}
+                    >
+                      <span className="nav-ico">
+                        <Icon name={s.icon} size={15} />
+                      </span>
+                      <span className="nav-label">{t(s.labelKey)}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+            {groupedSections.length === 0 && (
+              <div className="settings-nav-empty">
+                {t("settings.filterEmpty")}
+              </div>
+            )}
+          </div>
           <div className="settings-version">Papr{version && ` ${version}`}</div>
         </div>
 
@@ -229,18 +375,30 @@ export default function SettingsDialog({
             className="settings-close"
             onClick={onClose}
             title={t("settings.closeTitle")}
+            aria-label={t("settings.closeTitle")}
           >
             <Icon name="x" size={15} />
           </button>
 
-          <div className="settings-scroll">
+          <div
+            className="settings-scroll"
+            role="tabpanel"
+            id={`settings-panel-${section}`}
+            aria-labelledby={`settings-nav-${section}`}
+          >
             {section === "general" && <GeneralSection />}
             {section === "appearance" && <AppearanceSection />}
-            {section === "reading" && <ReadingSection />}
+            {section === "reading" && <ReadingSection onToast={onToast} />}
+            {section === "triage" && (
+              <TriageDedupSettingsSection onToast={onToast} />
+            )}
             {section === "ai" && (
               <Suspense fallback={null}>
                 <AiSettingsSection onToast={onToast} />
               </Suspense>
+            )}
+            {section === "semantic" && (
+              <SemanticSettingsSection onToast={onToast} />
             )}
             {section === "subscriptions" && (
               <SubscriptionsSection
@@ -798,8 +956,9 @@ function AppearanceSection() {
 }
 
 /* ── reading ─────────────────────────────────────────────── */
-function ReadingSection() {
-  const { t } = useTranslation();
+function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
+  const { t, i18n } = useTranslation();
+  const qc = useQueryClient();
   const readerFont = useUi((s) => s.readerFont);
   const setReaderFont = useUi((s) => s.setReaderFont);
   const readerSize = useUi((s) => s.readerSize);
@@ -808,6 +967,38 @@ function ReadingSection() {
   const setReader = useUi((s) => s.setReader);
   const prefs = useUi((s) => s.prefs);
   const setPref = useUi((s) => s.setPref);
+
+  const [translateEngine, setTranslateEngine] = useState("llm");
+  const [translateLang, setTranslateLang] = useState("");
+
+  useEffect(() => {
+    Promise.all([
+      api.getSetting("translate_engine"),
+      api.getSetting("translate_target_lang"),
+    ])
+      .then(([eng, tl]) => {
+        if (
+          eng === "google" ||
+          eng === "deepl" ||
+          eng === "bing" ||
+          eng === "llm"
+        ) {
+          setTranslateEngine(eng);
+        }
+        if (tl) setTranslateLang(tl);
+      })
+      .catch(reportError);
+  }, []);
+
+  const saveTranslationSetting = (key: string, value: string, label: string) =>
+    api
+      .setSetting(key, value)
+      .then(() => {
+        onToast(t("settings.advanced.aiSaved", { label }));
+        return qc.invalidateQueries({ queryKey: ["setting", key] });
+      })
+      .catch(reportError);
+
   return (
     <>
       <div className="settings-group">
@@ -893,6 +1084,53 @@ function ReadingSection() {
               { value: "web", label: t("settings.subscriptions.openWeb") },
             ]}
             onChange={(v) => setPref({ defaultOpenMode: v as OpenMode })}
+          />
+        </Row>
+      </div>
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.reading.translation")}
+        </h3>
+        <Row
+          label={t("settings.advanced.translateEngine")}
+          desc={t("settings.advanced.translateEngineDesc")}
+        >
+          <Select
+            value={translateEngine}
+            options={[
+              {
+                value: "llm",
+                label: t("settings.advanced.translateEngineLlm"),
+              },
+              { value: "google", label: "Google" },
+              { value: "deepl", label: "DeepL" },
+              { value: "bing", label: "Bing" },
+            ]}
+            onChange={(v) => {
+              setTranslateEngine(v);
+              void saveTranslationSetting(
+                "translate_engine",
+                v,
+                t("settings.advanced.translateEngineLabel"),
+              );
+            }}
+          />
+        </Row>
+        <Row
+          label={t("settings.advanced.translateLang")}
+          desc={t("settings.advanced.translateLangDesc")}
+        >
+          <Select
+            value={translateLang || i18n.language}
+            options={LANGUAGES.map((l) => ({ value: l.code, label: l.label }))}
+            onChange={(v) => {
+              setTranslateLang(v as Language);
+              void saveTranslationSetting(
+                "translate_target_lang",
+                v,
+                t("settings.advanced.translateLangLabel"),
+              );
+            }}
           />
         </Row>
       </div>
@@ -3431,21 +3669,10 @@ function NotificationsSection() {
 
 /* ── advanced ────────────────────────────────────────────── */
 function AdvancedSection({ onToast }: { onToast: (m: string) => void }) {
-  const { t } = useTranslation();
   return (
     <>
       <StorageGroup onToast={onToast} />
       <NetworkGroup onToast={onToast} />
-      <div className="settings-group">
-        <h3 className="settings-group-title">
-          {t("settings.advanced.experimental")}
-        </h3>
-        <SettingFlag
-          settingKey="dedup_enabled"
-          label={t("settings.advanced.dedup")}
-          desc={t("settings.advanced.dedupDesc")}
-        />
-      </div>
       <DangerZone onToast={onToast} />
     </>
   );

@@ -13,6 +13,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { dispatchOpenSettings } from "../lib/settingsNav";
 import { TAG_PALETTE } from "../lib/tagColors";
 import { useUi } from "../store";
 import { reportError } from "../toast";
@@ -672,11 +673,7 @@ export default function TopicEditorDialog({
                       // Close this dialog, then let its host open Settings: the
                       // two must never hold a focus trap at once.
                       onClose();
-                      window.dispatchEvent(
-                        new CustomEvent("papr:open-settings", {
-                          detail: "search",
-                        }),
-                      );
+                      dispatchOpenSettings("semantic");
                     }}
                   >
                     {t("topics.enableVectorCta")}
