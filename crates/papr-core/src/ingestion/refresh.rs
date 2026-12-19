@@ -179,6 +179,36 @@ enum Outcome {
     Failed(String),
 }
 
+async fn spawn_blocking_parse<F, R>(f: F) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    #[cfg(test)]
+    {
+        tokio::task::spawn_blocking(move || {
+            let before = crate::sanitize::test_counters::snapshot();
+            let out = f();
+            let after = crate::sanitize::test_counters::snapshot();
+            let delta = crate::sanitize::test_counters::Counts {
+                sanitize: after.sanitize.saturating_sub(before.sanitize),
+                html_to_text: after.html_to_text.saturating_sub(before.html_to_text),
+                first_image: after.first_image.saturating_sub(before.first_image),
+            };
+            (out, delta)
+        })
+        .await
+        .map(|(out, delta)| {
+            crate::sanitize::test_counters::merge(delta);
+            out
+        })
+    }
+    #[cfg(not(test))]
+    {
+        tokio::task::spawn_blocking(f).await
+    }
+}
+
 async fn fetch_one(
     client: &reqwest::Client,
     url: &str,
@@ -192,26 +222,31 @@ async fn fetch_one(
             doc_url,
             etag,
             last_modified,
-        }) => match parse::parse_feed_raw(&bytes, &doc_url) {
-            Ok(raw_feed) => Outcome::Updated {
-                raw_feed: Box::new(raw_feed),
-                doc_url,
-                etag,
-                last_modified,
-            },
-            Err(e) => Outcome::Failed(e.to_string()),
-        },
+        }) => {
+            let parse_doc_url = doc_url.clone();
+            match spawn_blocking_parse(move || parse::parse_feed_raw(&bytes, &parse_doc_url)).await
+            {
+                Ok(Ok(raw_feed)) => Outcome::Updated {
+                    raw_feed: Box::new(raw_feed),
+                    doc_url,
+                    etag,
+                    last_modified,
+                },
+                Ok(Err(e)) => Outcome::Failed(e.to_string()),
+                Err(e) => Outcome::Failed(format!("feed parse task failed: {e}")),
+            }
+        }
         Err(e) => Outcome::Failed(e.to_string()),
     }
 }
 
 /// Look up known/tombstoned GUIDs under the DB read lock, release the lock,
-/// and materialize only unseen entries from `raw_feed`.
-async fn materialize_unseen_feed(
+/// and materialize only unseen entries from `raw_feed` on a blocking worker.
+async fn try_materialize_unseen_feed(
     db: &DbPool,
     feed_id: i64,
     raw_feed: parse::RawParsedFeed,
-) -> parse::ParsedFeed {
+) -> Result<parse::ParsedFeed, String> {
     let candidates = raw_feed.candidate_guids();
     let known = if candidates.is_empty() {
         std::collections::HashSet::new()
@@ -221,11 +256,25 @@ async fn materialize_unseen_feed(
         })
         .await
     };
-    raw_feed.materialize(&known)
+    spawn_blocking_parse(move || raw_feed.materialize(&known))
+        .await
+        .map_err(|e| format!("feed materialize task failed: {e}"))
+}
+
+#[cfg(test)]
+async fn materialize_unseen_feed(
+    db: &DbPool,
+    feed_id: i64,
+    raw_feed: parse::RawParsedFeed,
+) -> parse::ParsedFeed {
+    try_materialize_unseen_feed(db, feed_id, raw_feed)
+        .await
+        .expect("feed materialize task failed")
 }
 
 /// Pre-filter fetched RFC822 newsletter messages by GUID against SQLite, then
-/// parse/sanitize only unseen messages outside the DB lock and upsert them.
+/// parse/sanitize only unseen messages outside the DB lock on a blocking worker
+/// and upsert them.
 async fn ingest_newsletter_messages(
     db: &DbPool,
     feed_id: i64,
@@ -252,15 +301,31 @@ async fn ingest_newsletter_messages(
         })
         .await
     };
-    // Parse only unseen messages *outside* the DB lock — `email_to_article`
-    // sanitizes HTML and is CPU-bound, so running it under the lock would
-    // starve concurrent queries.
-    let articles: Vec<_> = candidates
+    // Parse only unseen messages *outside* the DB lock and off Tokio async
+    // workers — `email_to_article` sanitizes HTML and is CPU-bound.
+    let unseen_messages: Vec<Vec<u8>> = candidates
         .into_iter()
         .filter(|(_, guid)| !known.contains(guid))
-        .filter_map(|(idx, _)| newsletter::email_to_article(&messages[idx]))
-        .map(|p| p.article)
+        .map(|(idx, _)| messages[idx].clone())
         .collect();
+    if unseen_messages.is_empty() {
+        return 0;
+    }
+    let articles: Vec<db::NewArticle> = match spawn_blocking_parse(move || {
+        unseen_messages
+            .iter()
+            .filter_map(|raw| newsletter::email_to_article(raw))
+            .map(|p| p.article)
+            .collect()
+    })
+    .await
+    {
+        Ok(articles) => articles,
+        Err(e) => {
+            log::warn!("newsletter parse task failed (feed {feed_id}): {e}");
+            return 0;
+        }
+    };
     upsert_articles(
         db,
         feed_id,
@@ -271,6 +336,13 @@ async fn ingest_newsletter_messages(
         post_effects,
     )
     .await
+}
+
+fn is_feed_url_stale(conn: &Connection, feed_id: i64, expected_url: &str) -> bool {
+    db::feed_url_by_id(conn, feed_id)
+        .ok()
+        .flatten()
+        .is_none_or(|current| current != expected_url)
 }
 
 /// Refresh the sources selected by `scope`: fetch with bounded concurrency,
@@ -297,6 +369,7 @@ pub async fn refresh_core(
         concurrency,
         dedup,
         rules,
+        retention_due,
     ) = db
         .read(move |conn| -> AppResult<_> {
             // One read snapshot for the feed sets, settings and rules: readers
@@ -349,6 +422,15 @@ pub async fn refresh_core(
                 db::setting_parsed::<i64>(conn, "net_concurrency", 6).clamp(1, 16) as usize;
             let dedup = db::setting_flag(conn, "dedup_enabled", false);
             let rules: Arc<[crate::models::Rule]> = db::active_rules(conn).unwrap_or_default().into();
+            let retention_due = db::get_setting(conn, "retention_days")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<i64>().ok())
+                .is_some_and(|_| {
+                    let now = chrono::Utc::now().timestamp();
+                    let last_run = db::setting_parsed::<i64>(conn, "retention_last_run", 0);
+                    now - last_run >= 86_400
+                });
             Ok((
                 feeds,
                 newsletters,
@@ -358,6 +440,7 @@ pub async fn refresh_core(
                 concurrency,
                 dedup,
                 rules,
+                retention_due,
             ))
         })
         .await?;
@@ -402,45 +485,63 @@ pub async fn refresh_core(
         let Ok((feed_id, feed_url, outcome)) = joined else {
             continue;
         };
+        let mut new_here = 0usize;
+        let mut error: Option<String> = None;
+
         // Edit-guard: a feed re-pointed while this fetch was in flight (the
         // edit-feed dialog) must not receive the old URL's outcome — every
         // write below keys on `feed_id` alone, so a stale result would
         // overwrite the new address's articles, metadata and revalidators
-        // with the old document's. Re-read the address under the same write
-        // lock the outcome is applied through; a mismatch (or a row that has
-        // since been deleted) drops the result as if the feed never answered.
-        let stale = db
-            .write(move |conn| {
-                db::feed_url_by_id(conn, feed_id)
-                    .ok()
-                    .flatten()
-                    .is_none_or(|current| current != feed_url)
-            })
-            .await;
-        if stale {
-            on_event(RefreshProgress::FeedDone {
-                feed_id,
-                new_articles: 0,
-                error: None,
-            });
-            continue;
-        }
-        let mut new_here = 0usize;
-        let mut error: Option<String> = None;
-
+        // with the old document's. Re-verify `feeds.feed_url` atomically
+        // inside the outcome's write transaction (with a cheap `db.read`
+        // pre-check before materializing `Updated` feeds).
         match outcome {
             Outcome::NotModified => {
-                db.write(move |conn| {
-                    let _ = db::touch_feed(conn, feed_id);
-                })
-                .await;
+                let stale = db
+                    .write_mut(move |conn| {
+                        let Ok(tx) = conn.transaction() else {
+                            return false;
+                        };
+                        if is_feed_url_stale(&tx, feed_id, &feed_url) {
+                            return true;
+                        }
+                        let _ = db::touch_feed(&tx, feed_id);
+                        let _ = tx.commit();
+                        false
+                    })
+                    .await;
+                if stale {
+                    on_event(RefreshProgress::FeedDone {
+                        feed_id,
+                        new_articles: 0,
+                        error: None,
+                    });
+                    continue;
+                }
             }
             Outcome::Failed(e) => {
                 let err_msg = e.clone();
-                db.write(move |conn| {
-                    let _ = db::set_feed_error(conn, feed_id, &err_msg);
-                })
-                .await;
+                let stale = db
+                    .write_mut(move |conn| {
+                        let Ok(tx) = conn.transaction() else {
+                            return false;
+                        };
+                        if is_feed_url_stale(&tx, feed_id, &feed_url) {
+                            return true;
+                        }
+                        let _ = db::set_feed_error(&tx, feed_id, &err_msg);
+                        let _ = tx.commit();
+                        false
+                    })
+                    .await;
+                if stale {
+                    on_event(RefreshProgress::FeedDone {
+                        feed_id,
+                        new_articles: 0,
+                        error: None,
+                    });
+                    continue;
+                }
                 error = Some(e);
             }
             Outcome::Updated {
@@ -449,17 +550,53 @@ pub async fn refresh_core(
                 etag,
                 last_modified,
             } => {
-                let parsed = materialize_unseen_feed(db, feed_id, *raw_feed).await;
-                new_here += upsert_articles(
-                    db,
-                    feed_id,
-                    &parsed.articles,
-                    dedup,
-                    &rules,
-                    "rss",
-                    &mut post_commit_effects,
-                )
-                .await;
+                let url_for_precheck = feed_url.clone();
+                let stale_precheck = db
+                    .read(move |conn| is_feed_url_stale(conn, feed_id, &url_for_precheck))
+                    .await;
+                if stale_precheck {
+                    on_event(RefreshProgress::FeedDone {
+                        feed_id,
+                        new_articles: 0,
+                        error: None,
+                    });
+                    continue;
+                }
+
+                let parsed = match try_materialize_unseen_feed(db, feed_id, *raw_feed).await {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        let err_msg = e.clone();
+                        let stale = db
+                            .write_mut(move |conn| {
+                                let Ok(tx) = conn.transaction() else {
+                                    return false;
+                                };
+                                if is_feed_url_stale(&tx, feed_id, &feed_url) {
+                                    return true;
+                                }
+                                let _ = db::set_feed_error(&tx, feed_id, &err_msg);
+                                let _ = tx.commit();
+                                false
+                            })
+                            .await;
+                        if stale {
+                            on_event(RefreshProgress::FeedDone {
+                                feed_id,
+                                new_articles: 0,
+                                error: None,
+                            });
+                            continue;
+                        }
+                        on_event(RefreshProgress::FeedDone {
+                            feed_id,
+                            new_articles: 0,
+                            error: Some(e),
+                        });
+                        continue;
+                    }
+                };
+
                 // Promote a still-generic `'rss'` feed to its real kind now that
                 // the parsed document reveals it (audio enclosures → podcast,
                 // `/@user.rss` → mastodon). Classified against the document's
@@ -467,25 +604,130 @@ pub async fn refresh_core(
                 // at — not the address the fetch was launched from. A no-op for
                 // an already classified feed.
                 let refined = parse::refine_source_type(SourceType::Rss, &parsed, &doc_url);
-                db.write(move |conn| {
-                    let _ = db::update_feed_meta(
-                        conn,
+
+                // Keep the 64-article chunk limit for large feeds so one huge
+                // feed never starves concurrent SQLite readers/writers. When
+                // unseen articles fit in one chunk (<= 64, including 0), all
+                // article upserts + feed metadata + fetch state + source-type
+                // refinement commit inside a single `write_mut` transaction.
+                let mut articles = parsed.articles;
+                let mut aborted_stale = false;
+                while articles.len() > 64 {
+                    let tail = articles.split_off(64);
+                    let chunk = std::mem::replace(&mut articles, tail);
+                    let rules = Arc::clone(&rules);
+                    let url_for_chunk = feed_url.clone();
+                    let (stale, chunk_new, chunk_effects) = db
+                        .write_mut(move |conn| {
+                            let tx = match conn.transaction() {
+                                Ok(tx) => tx,
+                                Err(e) => {
+                                    log::warn!("rss chunk transaction start failed (feed {feed_id}): {e}");
+                                    return (false, 0, Vec::new());
+                                }
+                            };
+                            if is_feed_url_stale(&tx, feed_id, &url_for_chunk) {
+                                return (true, 0, Vec::new());
+                            }
+                            let summary = db::upsert_articles_in_tx(
+                                &tx,
+                                feed_id,
+                                &chunk,
+                                dedup,
+                                &rules,
+                                db::BatchErrorMode::BestEffort,
+                            )
+                            .unwrap_or_default();
+                            match tx.commit() {
+                                Ok(()) => (false, summary.inserted, summary.post_effects),
+                                Err(e) => {
+                                    log::warn!("rss chunk commit failed (feed {feed_id}): {e}");
+                                    (false, 0, Vec::new())
+                                }
+                            }
+                        })
+                        .await;
+                    if stale {
+                        aborted_stale = true;
+                        break;
+                    }
+                    new_here += chunk_new;
+                    post_commit_effects.extend(chunk_effects);
+                }
+                if aborted_stale {
+                    on_event(RefreshProgress::FeedDone {
                         feed_id,
-                        parsed.title.as_deref(),
-                        parsed.site_url.as_deref(),
-                        parsed.description.as_deref(),
-                        parsed.icon.as_deref(),
-                    );
-                    let _ = db::set_feed_fetch_state(
-                        conn,
+                        new_articles: 0,
+                        error: None,
+                    });
+                    continue;
+                }
+
+                let rules = Arc::clone(&rules);
+                let title = parsed.title;
+                let site_url = parsed.site_url;
+                let description = parsed.description;
+                let icon = parsed.icon;
+                let (stale, final_new, final_effects) = db
+                    .write_mut(move |conn| {
+                        let tx = match conn.transaction() {
+                            Ok(tx) => tx,
+                            Err(e) => {
+                                log::warn!("rss feed commit transaction start failed (feed {feed_id}): {e}");
+                                return (false, 0, Vec::new());
+                            }
+                        };
+                        if is_feed_url_stale(&tx, feed_id, &feed_url) {
+                            return (true, 0, Vec::new());
+                        }
+                        let summary = if articles.is_empty() {
+                            db::BatchUpsertSummary::default()
+                        } else {
+                            db::upsert_articles_in_tx(
+                                &tx,
+                                feed_id,
+                                &articles,
+                                dedup,
+                                &rules,
+                                db::BatchErrorMode::BestEffort,
+                            )
+                            .unwrap_or_default()
+                        };
+                        let _ = db::update_feed_meta(
+                            &tx,
+                            feed_id,
+                            title.as_deref(),
+                            site_url.as_deref(),
+                            description.as_deref(),
+                            icon.as_deref(),
+                        );
+                        let _ = db::set_feed_fetch_state(
+                            &tx,
+                            feed_id,
+                            etag.as_deref(),
+                            last_modified.as_deref(),
+                            None,
+                        );
+                        let _ = db::refine_feed_source_type(&tx, feed_id, refined);
+                        match tx.commit() {
+                            Ok(()) => (false, summary.inserted, summary.post_effects),
+                            Err(e) => {
+                                log::warn!("rss feed commit failed (feed {feed_id}): {e}");
+                                (false, 0, Vec::new())
+                            }
+                        }
+                    })
+                    .await;
+                if stale {
+                    on_event(RefreshProgress::FeedDone {
                         feed_id,
-                        etag.as_deref(),
-                        last_modified.as_deref(),
-                        None,
-                    );
-                    let _ = db::refine_feed_source_type(conn, feed_id, refined);
-                })
-                .await;
+                        new_articles: 0,
+                        error: None,
+                    });
+                    continue;
+                }
+                new_here += final_new;
+                post_commit_effects.extend(final_effects);
             }
         }
 
@@ -534,26 +776,29 @@ pub async fn refresh_core(
 
     // Retention: drop old read articles when a finite window is configured. The
     // DELETE scans the whole table, so throttle it to once per day rather than
-    // running on every refresh cycle.
-    db.write(|conn| {
-        let retention = db::get_setting(conn, "retention_days").ok().flatten();
-        if let Some(days) = retention.and_then(|v| v.parse::<i64>().ok()) {
-            let now = chrono::Utc::now().timestamp();
-            let last_run = db::setting_parsed::<i64>(conn, "retention_last_run", 0);
-            if now - last_run >= 86_400 {
-                match db::cleanup_old_articles(conn, days) {
-                    Ok(removed) => {
-                        if removed > 0 {
-                            log::info!("retention: removed {removed} old articles");
+    // running on every refresh cycle. Skip acquiring the writer lock altogether
+    // when the initial read snapshot showed retention is unset or not yet due.
+    if retention_due {
+        db.write(|conn| {
+            let retention = db::get_setting(conn, "retention_days").ok().flatten();
+            if let Some(days) = retention.and_then(|v| v.parse::<i64>().ok()) {
+                let now = chrono::Utc::now().timestamp();
+                let last_run = db::setting_parsed::<i64>(conn, "retention_last_run", 0);
+                if now - last_run >= 86_400 {
+                    match db::cleanup_old_articles(conn, days) {
+                        Ok(removed) => {
+                            if removed > 0 {
+                                log::info!("retention: removed {removed} old articles");
+                            }
+                            let _ = db::set_setting(conn, "retention_last_run", &now.to_string());
                         }
-                        let _ = db::set_setting(conn, "retention_last_run", &now.to_string());
+                        Err(e) => log::warn!("retention cleanup failed: {e}"),
                     }
-                    Err(e) => log::warn!("retention cleanup failed: {e}"),
                 }
             }
-        }
-    })
-    .await;
+        })
+        .await;
+    }
 
     on_event(RefreshProgress::Finished {
         new_articles: total_new,
@@ -615,17 +860,25 @@ async fn poll_html_selectors(
                     etag,
                     last_modified,
                 }) => {
-                    let html = fetch::decode_html(&bytes, None);
-                    match html_selector::extract_articles(&html, &doc_url, &recipe) {
-                        Ok(extracted) if extracted.articles.is_empty() => {
+                    let recipe_for_parse = recipe.clone();
+                    match spawn_blocking_parse(move || {
+                        let html = fetch::decode_html(&bytes, None);
+                        html_selector::extract_articles(&html, &doc_url, &recipe_for_parse)
+                    })
+                    .await
+                    {
+                        Ok(Ok(extracted)) if extracted.articles.is_empty() => {
                             HtmlOutcome::Failed("htmlNoItemsMatched".to_string())
                         }
-                        Ok(extracted) => HtmlOutcome::Updated {
+                        Ok(Ok(extracted)) => HtmlOutcome::Updated {
                             articles: extracted.articles,
                             etag,
                             last_modified,
                         },
-                        Err(e) => HtmlOutcome::Failed(e.to_string()),
+                        Ok(Err(e)) => HtmlOutcome::Failed(e.to_string()),
+                        Err(e) => {
+                            HtmlOutcome::Failed(format!("html_selector parse task failed: {e}"))
+                        }
                     }
                 }
                 Err(e) => HtmlOutcome::Failed(e.to_string()),
@@ -1673,17 +1926,28 @@ async fn poll_rsshub(
                     doc_url,
                     etag,
                     last_modified,
-                }) => match parse::parse_feed_raw(&bytes, &doc_url) {
-                    Ok(raw_feed) => Outcome::Updated {
-                        raw_feed: Box::new(raw_feed),
-                        doc_url,
-                        etag,
-                        last_modified,
-                    },
-                    // The document came back but is not a feed: a login page,
-                    // a rate-limit notice, an HTML error from the route.
-                    Err(_) => Outcome::Failed(rsshub::engine::CODE_ROUTE_FETCH.to_string()),
-                },
+                }) => {
+                    let parse_doc_url = doc_url.clone();
+                    match spawn_blocking_parse(move || {
+                        parse::parse_feed_raw(&bytes, &parse_doc_url)
+                    })
+                    .await
+                    {
+                        Ok(Ok(raw_feed)) => Outcome::Updated {
+                            raw_feed: Box::new(raw_feed),
+                            doc_url,
+                            etag,
+                            last_modified,
+                        },
+                        // The document came back but is not a feed: a login page,
+                        // a rate-limit notice, an HTML error from the route.
+                        Ok(Err(_)) => Outcome::Failed(rsshub::engine::CODE_ROUTE_FETCH.to_string()),
+                        Err(e) => {
+                            log::warn!("rsshub parse task failed (feed {feed_id}): {e}");
+                            Outcome::Failed(rsshub::engine::CODE_ROUTE_FETCH.to_string())
+                        }
+                    }
+                }
                 Err(_) => Outcome::Failed(rsshub::engine::CODE_ROUTE_FETCH.to_string()),
             };
             (feed_id, url, outcome)
@@ -1714,35 +1978,90 @@ async fn poll_rsshub(
                 etag,
                 last_modified,
             } => {
-                let parsed = materialize_unseen_feed(db, feed_id, *raw_feed).await;
-                total_new += upsert_articles(
-                    db,
-                    feed_id,
-                    &parsed.articles,
-                    dedup,
-                    rules,
-                    "rsshub",
-                    post_effects,
-                )
-                .await;
-                db.write(move |conn| {
-                    let _ = db::update_feed_meta(
-                        conn,
+                let parsed = match try_materialize_unseen_feed(db, feed_id, *raw_feed).await {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        log::warn!("rsshub materialize task failed (feed {feed_id}): {e}");
+                        db.write(move |conn| {
+                            let _ =
+                                db::set_feed_error(conn, feed_id, rsshub::engine::CODE_ROUTE_FETCH);
+                        })
+                        .await;
+                        continue;
+                    }
+                };
+                let mut articles = parsed.articles;
+                if articles.len() > 64 {
+                    let final_len = ((articles.len() - 1) % 64) + 1;
+                    let split_at = articles.len() - final_len;
+                    let final_chunk = articles.split_off(split_at);
+                    total_new += upsert_articles(
+                        db,
                         feed_id,
-                        parsed.title.as_deref(),
-                        parsed.site_url.as_deref(),
-                        parsed.description.as_deref(),
-                        parsed.icon.as_deref(),
-                    );
-                    let _ = db::set_feed_fetch_state(
-                        conn,
-                        feed_id,
-                        etag.as_deref(),
-                        last_modified.as_deref(),
-                        None,
-                    );
-                })
-                .await;
+                        &articles,
+                        dedup,
+                        rules,
+                        "rsshub",
+                        post_effects,
+                    )
+                    .await;
+                    articles = final_chunk;
+                }
+                let rules = Arc::clone(rules);
+                let title = parsed.title;
+                let site_url = parsed.site_url;
+                let description = parsed.description;
+                let icon = parsed.icon;
+                let (final_new, final_effects) = db
+                    .write_mut(move |conn| {
+                        let tx = match conn.transaction() {
+                            Ok(tx) => tx,
+                            Err(e) => {
+                                log::warn!(
+                                    "rsshub feed commit transaction start failed (feed {feed_id}): {e}"
+                                );
+                                return (0, Vec::new());
+                            }
+                        };
+                        let summary = if articles.is_empty() {
+                            db::BatchUpsertSummary::default()
+                        } else {
+                            db::upsert_articles_in_tx(
+                                &tx,
+                                feed_id,
+                                &articles,
+                                dedup,
+                                &rules,
+                                db::BatchErrorMode::BestEffort,
+                            )
+                            .unwrap_or_default()
+                        };
+                        let _ = db::update_feed_meta(
+                            &tx,
+                            feed_id,
+                            title.as_deref(),
+                            site_url.as_deref(),
+                            description.as_deref(),
+                            icon.as_deref(),
+                        );
+                        let _ = db::set_feed_fetch_state(
+                            &tx,
+                            feed_id,
+                            etag.as_deref(),
+                            last_modified.as_deref(),
+                            None,
+                        );
+                        match tx.commit() {
+                            Ok(()) => (summary.inserted, summary.post_effects),
+                            Err(e) => {
+                                log::warn!("rsshub feed commit failed (feed {feed_id}): {e}");
+                                (0, Vec::new())
+                            }
+                        }
+                    })
+                    .await;
+                total_new += final_new;
+                post_effects.extend(final_effects);
             }
         }
     }
@@ -2335,5 +2654,661 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         assert!(hits.load(Ordering::SeqCst) >= 3);
         server.abort();
+    }
+
+    #[test]
+    fn benchmark_refresh_core_100_feeds_writer_locks_wal_commits_and_probe_jitter() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        static TRACE_STATE: Mutex<(bool, bool, usize, usize)> = Mutex::new((false, false, 0, 0));
+
+        fn reset_trace_state() {
+            let mut s = TRACE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *s = (false, false, 0, 0);
+        }
+
+        fn snapshot_trace_state() -> (usize, usize) {
+            let s = TRACE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            (s.2, s.3)
+        }
+
+        fn trace_writer_sql(sql: &str) {
+            let trimmed = sql.trim();
+            let upper = trimmed.to_ascii_uppercase();
+            let mut s = TRACE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if upper.starts_with("BEGIN") {
+                s.0 = true;
+                s.1 = false;
+            } else if upper.starts_with("COMMIT") || upper.starts_with("END") {
+                if s.1 {
+                    s.2 += 1;
+                }
+                s.0 = false;
+                s.1 = false;
+            } else if upper.starts_with("ROLLBACK") {
+                s.0 = false;
+                s.1 = false;
+            } else if upper.starts_with("UPDATE FEEDS SET")
+                && (upper.contains("TITLE")
+                    || upper.contains("ETAG")
+                    || upper.contains("SOURCE_TYPE"))
+            {
+                if s.0 {
+                    s.1 = true;
+                } else {
+                    s.2 += 1;
+                }
+            } else if upper.starts_with("SELECT FEED_URL FROM FEEDS") && !s.0 {
+                s.3 += 1;
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            // Build a moderately heavy RSS payload (~45 KB HTML across 8 items)
+            // so XML parsing + ammonia sanitization + html_to_text exercise CPU.
+            let mut items_xml = String::new();
+            let para = "<p>Lorem ipsum dolor sit amet, <b>consectetur</b> <a href=\"/rel/path\">adipiscing elit</a>. \
+                <img data-src=\"/img/pic.jpg\" alt=\"pic\"/><script>alert(1)</script> \
+                Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.</p>";
+            let body_html: String = (0..25).map(|_| para).collect();
+            for item_idx in 0..8 {
+                items_xml.push_str(&format!(
+                    "<item><guid>item-{item_idx}</guid><title>Article {item_idx}</title>\
+                     <link>https://bench.example.com/p/{item_idx}</link>\
+                     <description><![CDATA[{body_html}]]></description></item>\n"
+                ));
+            }
+            let updated_body = Arc::new(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <rss version=\"2.0\"><channel><title>Bench Feed</title>\
+                 <link>https://bench.example.com</link><description>Bench</description>\
+                 {items_xml}</channel></rss>"
+            ));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_bg = Arc::clone(&updated_body);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let body = Arc::clone(&body_bg);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        if first_line.contains("/notmod/") {
+                            let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if first_line.contains("/fail/") {
+                            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nETag: \"v2\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("bench_100.db");
+            let mut writer = db::open(&db_path).unwrap();
+            let readers = (0..db::READ_POOL_SIZE)
+                .map(|_| db::open_reader(&db_path).unwrap())
+                .collect::<Vec<_>>();
+
+            // Seed 100 feeds: 50 updated, 40 not modified, 10 failed.
+            {
+                let tx = writer.transaction().unwrap();
+                db::set_setting(&tx, "net_concurrency", "16").unwrap();
+                for i in 0..50 {
+                    let url = format!("http://{addr}/updated/{i}.xml");
+                    db::insert_feed(&tx, &url, None, &format!("Updated {i}"), None, SourceType::Rss, None)
+                        .unwrap();
+                }
+                for i in 0..40 {
+                    let url = format!("http://{addr}/notmod/{i}.xml");
+                    let fid = db::insert_feed(&tx, &url, None, &format!("NotMod {i}"), None, SourceType::Rss, None)
+                        .unwrap();
+                    db::set_feed_fetch_state(&tx, fid, Some("\"v1\""), None, None).unwrap();
+                }
+                for i in 0..10 {
+                    let url = format!("http://{addr}/fail/{i}.xml");
+                    db::insert_feed(&tx, &url, None, &format!("Fail {i}"), None, SourceType::Rss, None)
+                        .unwrap();
+                }
+                tx.commit().unwrap();
+            }
+
+            reset_trace_state();
+            writer.trace(Some(trace_writer_sql));
+            let db = DbPool::from_connections(writer, readers);
+            db.reset_writer_acquisitions();
+
+            let stop_probe = Arc::new(AtomicBool::new(false));
+            let stop_probe_bg = Arc::clone(&stop_probe);
+            let probe = tokio::spawn(async move {
+                let mut jitters_us = Vec::new();
+                while !stop_probe_bg.load(Ordering::Relaxed) {
+                    let t0 = std::time::Instant::now();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let elapsed = t0.elapsed();
+                    let jitter = elapsed.saturating_sub(Duration::from_millis(5));
+                    jitters_us.push(jitter.as_micros() as u64);
+                }
+                jitters_us
+            });
+
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let t_start = std::time::Instant::now();
+            let summary = refresh_core(&db, &client, None, RefreshScope::All, |_| {})
+                .await
+                .unwrap();
+            let elapsed_ms = t_start.elapsed().as_millis();
+
+            stop_probe.store(true, Ordering::Relaxed);
+            let mut jitters_us = probe.await.unwrap();
+            jitters_us.sort_unstable();
+            let max_jitter_ms = jitters_us.last().copied().unwrap_or(0) as f64 / 1000.0;
+            let p95_idx = (jitters_us.len() * 95) / 100;
+            let p95_jitter_ms = jitters_us
+                .get(p95_idx.min(jitters_us.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(0) as f64
+                / 1000.0;
+
+            let writer_acqs = db.writer_acquisitions();
+            let (meta_wal_commits, standalone_url_reads) = snapshot_trace_state();
+            eprintln!(
+                "BENCH_100_FEEDS: elapsed_ms={elapsed_ms}, new_articles={}, writer_acquisitions={writer_acqs}, meta_wal_commits={meta_wal_commits}, standalone_url_reads={standalone_url_reads}, probe_samples={}, probe_p95_jitter_ms={p95_jitter_ms:.2}, probe_max_jitter_ms={max_jitter_ms:.2}",
+                summary.new_articles,
+                jitters_us.len(),
+            );
+
+            assert_eq!(summary.new_articles, 50 * 8);
+            assert!(
+                writer_acqs <= 100,
+                "expected at most 100 DbPool writer acquisitions for 100 small feeds, got {writer_acqs}"
+            );
+            assert_eq!(
+                meta_wal_commits, 50,
+                "expected exactly 50 metadata WAL commits (1 per updated feed), got {meta_wal_commits}"
+            );
+            assert_eq!(
+                standalone_url_reads, 0,
+                "expected 0 standalone read-only feed_url_by_id queries on writer, got {standalone_url_reads}"
+            );
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn refresh_core_offloads_parsing_and_does_not_block_async_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Run on a single-threaded Tokio runtime: if XML parsing, HTML DOM
+        // parsing, or ammonia sanitization ran synchronously on the async
+        // worker, the concurrent ping task would stall for the full parse
+        // duration (~hundreds of ms in debug builds).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let para = "<p>Rich <b>HTML</b> with <a href=\"/post\">link</a> and \
+                <img data-src=\"/img.png\"/><script>bad()</script> content.</p>";
+            let large_html: String = (0..60).map(|_| para).collect();
+
+            let mut rss_items = String::new();
+            let mut html_entries = String::new();
+            for i in 0..30 {
+                rss_items.push_str(&format!(
+                    "<item><guid>rss-{i}</guid><title>RSS {i}</title>\
+                     <link>https://probe.example.com/r/{i}</link>\
+                     <description><![CDATA[{large_html}]]></description></item>\n"
+                ));
+                html_entries.push_str(&format!(
+                    "<article class=\"entry\"><h2><a href=\"/h/{i}\">HTML {i}</a></h2>\
+                     <div class=\"summary\">{large_html}</div></article>\n"
+                ));
+            }
+            let rss_body = Arc::new(format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                 <rss version=\"2.0\"><channel><title>Heavy RSS</title>\
+                 <link>https://probe.example.com</link>{rss_items}</channel></rss>"
+            ));
+            let html_body = Arc::new(format!(
+                "<!doctype html><html><head><title>Heavy HTML</title></head><body>\
+                 {html_entries}</body></html>"
+            ));
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let rss_bg = Arc::clone(&rss_body);
+            let html_bg = Arc::clone(&html_body);
+            let server = tokio::spawn(async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let rss = Arc::clone(&rss_bg);
+                    let html = Arc::clone(&html_bg);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let first_line = req.lines().next().unwrap_or("");
+                        if first_line.contains("/html") {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                html.len(),
+                                html
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                rss.len(),
+                                rss
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    });
+                }
+            });
+
+            let dir = tempfile::tempdir().unwrap();
+            let db = DbPool::open(&dir.path().join("nonblock_probe.db")).unwrap();
+            let rss_url = format!("http://{addr}/rss.xml");
+            let html_url = format!("http://{addr}/html");
+            db.write({
+                let rss_url = rss_url.clone();
+                let html_url = html_url.clone();
+                move |conn| {
+                    db::insert_feed(
+                        conn,
+                        &rss_url,
+                        None,
+                        "Heavy RSS",
+                        None,
+                        SourceType::Rss,
+                        None,
+                    )
+                    .unwrap();
+                    let hid = db::insert_feed(
+                        conn,
+                        &html_url,
+                        Some(&html_url),
+                        "Heavy HTML",
+                        None,
+                        SourceType::HtmlSelector,
+                        None,
+                    )
+                    .unwrap();
+                    db::upsert_html_selector_recipe(
+                        conn,
+                        hid,
+                        &HtmlSelectorRecipe {
+                            target_url: html_url,
+                            item_selector: "article.entry".into(),
+                            title_selector: "h2 a".into(),
+                            link_selector: Some("h2 a".into()),
+                            summary_selector: Some("div.summary".into()),
+                            date_selector: None,
+                            image_selector: None,
+                            link_attr: None,
+                        },
+                    )
+                    .unwrap();
+                }
+            })
+            .await;
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let ping_task = tokio::spawn(async move {
+                let mut ticks = 0usize;
+                let mut max_tick = Duration::ZERO;
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let t0 = std::time::Instant::now();
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    let dt = t0.elapsed();
+                    if dt > max_tick {
+                        max_tick = dt;
+                    }
+                    ticks += 1;
+                }
+                (ticks, max_tick)
+            });
+
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let t_refresh = std::time::Instant::now();
+            let summary = refresh_core(&db, &client, None, RefreshScope::All, |_| {})
+                .await
+                .unwrap();
+            let refresh_elapsed = t_refresh.elapsed();
+
+            stop.store(true, Ordering::Relaxed);
+            let (ticks, max_tick) = ping_task.await.unwrap();
+
+            assert_eq!(summary.new_articles, 60);
+            assert!(
+                ticks >= 5,
+                "concurrent async ping task should tick repeatedly during heavy refresh (got {ticks} ticks in {:?})",
+                refresh_elapsed
+            );
+            assert!(
+                max_tick < Duration::from_millis(200),
+                "async worker stalled for {:?} during refresh (total {:?}); parsing may be running synchronously on Tokio worker",
+                max_tick,
+                refresh_elapsed
+            );
+            server.abort();
+        });
+    }
+
+    #[tokio::test]
+    async fn refresh_core_edit_guard_drops_stale_not_modified_failed_and_updated_outcomes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let arrived = Arc::new(AtomicUsize::new(0));
+        let all_arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let arrived_bg = Arc::clone(&arrived);
+        let all_arrived_bg = Arc::clone(&all_arrived);
+        let release_bg = Arc::clone(&release);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let arrived = Arc::clone(&arrived_bg);
+                let all_arrived = Arc::clone(&all_arrived_bg);
+                let release = Arc::clone(&release_bg);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("").to_string();
+
+                    if arrived.fetch_add(1, Ordering::SeqCst) + 1 == 6 {
+                        all_arrived.notify_one();
+                    }
+                    release.notified().await;
+
+                    if first_line.contains("/notmod-") {
+                        let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"old\"\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.contains("/fail-") {
+                        let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Stale Title</title><link>https://stale.example.com</link>
+<item><guid>stale-1</guid><title>Stale Article</title><link>https://stale.example.com/1</link><description>Old</description></item>
+</channel></rss>"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nETag: \"stale-etag\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("edit_guard.db")).unwrap();
+
+        let (nm_edit, nm_del, fail_edit, fail_del, upd_edit, upd_del) = db
+            .write(move |conn| {
+                db::set_setting(conn, "net_concurrency", "6").unwrap();
+                let nm_edit = db::insert_feed(
+                    conn,
+                    &format!("http://{addr}/notmod-edit.xml"),
+                    None,
+                    "NM Edit",
+                    None,
+                    SourceType::Rss,
+                    None,
+                )
+                .unwrap();
+                let nm_del = db::insert_feed(
+                    conn,
+                    &format!("http://{addr}/notmod-del.xml"),
+                    None,
+                    "NM Del",
+                    None,
+                    SourceType::Rss,
+                    None,
+                )
+                .unwrap();
+                let fail_edit = db::insert_feed(
+                    conn,
+                    &format!("http://{addr}/fail-edit.xml"),
+                    None,
+                    "Fail Edit",
+                    None,
+                    SourceType::Rss,
+                    None,
+                )
+                .unwrap();
+                let fail_del = db::insert_feed(
+                    conn,
+                    &format!("http://{addr}/fail-del.xml"),
+                    None,
+                    "Fail Del",
+                    None,
+                    SourceType::Rss,
+                    None,
+                )
+                .unwrap();
+                let upd_edit = db::insert_feed(
+                    conn,
+                    &format!("http://{addr}/upd-edit.xml"),
+                    None,
+                    "Upd Edit",
+                    None,
+                    SourceType::Rss,
+                    None,
+                )
+                .unwrap();
+                let upd_del = db::insert_feed(
+                    conn,
+                    &format!("http://{addr}/upd-del.xml"),
+                    None,
+                    "Upd Del",
+                    None,
+                    SourceType::Rss,
+                    None,
+                )
+                .unwrap();
+                (nm_edit, nm_del, fail_edit, fail_del, upd_edit, upd_del)
+            })
+            .await;
+
+        let db_bg = db.clone();
+        let mutator = tokio::spawn(async move {
+            all_arrived.notified().await;
+            db_bg
+                .write(move |conn| {
+                    conn.execute(
+                        "UPDATE feeds SET feed_url = 'https://new.example.com/nm.xml' WHERE id = ?1",
+                        rusqlite::params![nm_edit],
+                    )
+                    .unwrap();
+                    db::delete_feed(conn, nm_del).unwrap();
+
+                    conn.execute(
+                        "UPDATE feeds SET feed_url = 'https://new.example.com/fail.xml' WHERE id = ?1",
+                        rusqlite::params![fail_edit],
+                    )
+                    .unwrap();
+                    db::delete_feed(conn, fail_del).unwrap();
+
+                    conn.execute(
+                        "UPDATE feeds SET feed_url = 'https://new.example.com/upd.xml' WHERE id = ?1",
+                        rusqlite::params![upd_edit],
+                    )
+                    .unwrap();
+                    db::delete_feed(conn, upd_del).unwrap();
+                })
+                .await;
+            release.notify_waiters();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut feed_done_events: Vec<(i64, usize, Option<String>)> = Vec::new();
+        let summary = refresh_core(&db, &client, None, RefreshScope::All, |ev| {
+            if let RefreshProgress::FeedDone {
+                feed_id,
+                new_articles,
+                error,
+            } = ev
+            {
+                feed_done_events.push((feed_id, new_articles, error));
+            }
+        })
+        .await
+        .unwrap();
+        mutator.await.unwrap();
+
+        assert_eq!(summary.new_articles, 0);
+        assert_eq!(feed_done_events.len(), 6);
+        for (fid, new_articles, error) in &feed_done_events {
+            assert_eq!(
+                *new_articles, 0,
+                "stale feed {fid} must emit 0 new articles"
+            );
+            assert_eq!(
+                *error, None,
+                "stale feed {fid} must emit error: None even for Failed outcomes"
+            );
+        }
+
+        db.read(move |conn| {
+            let f_nm = db::feed_by_id(conn, nm_edit).unwrap().unwrap();
+            assert_eq!(f_nm.feed_url, "https://new.example.com/nm.xml");
+            assert_eq!(
+                f_nm.last_fetched_at, None,
+                "stale NotModified must not touch edited feed"
+            );
+            assert!(db::feed_by_id(conn, nm_del).unwrap().is_none());
+
+            let f_fail = db::feed_by_id(conn, fail_edit).unwrap().unwrap();
+            assert_eq!(f_fail.feed_url, "https://new.example.com/fail.xml");
+            assert_eq!(
+                f_fail.fetch_error, None,
+                "stale Failed must not record fetch_error on edited feed"
+            );
+            assert_eq!(f_fail.last_fetched_at, None);
+            assert!(db::feed_by_id(conn, fail_del).unwrap().is_none());
+
+            let f_upd = db::feed_by_id(conn, upd_edit).unwrap().unwrap();
+            assert_eq!(f_upd.feed_url, "https://new.example.com/upd.xml");
+            assert_eq!(
+                f_upd.title, "Upd Edit",
+                "stale Updated must not overwrite edited feed title"
+            );
+            assert_eq!(f_upd.last_fetched_at, None);
+            assert_eq!(f_upd.unread_count, 0);
+            assert!(db::feed_by_id(conn, upd_del).unwrap().is_none());
+
+            let total_articles: i64 = conn
+                .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(total_articles, 0, "no stale articles may be inserted");
+        })
+        .await;
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn refresh_core_chunks_large_feeds_above_64_articles() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut items = String::new();
+        for i in 0..70 {
+            items.push_str(&format!(
+                "<item><guid>big-{i}</guid><title>Item {i}</title>\
+                 <link>https://big.example.com/{i}</link>\
+                 <description>Body {i}</description></item>\n"
+            ));
+        }
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <rss version=\"2.0\"><channel><title>Big Feed</title>\
+             <link>https://big.example.com</link>{items}</channel></rss>"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nETag: \"big-v1\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("big_feed.db")).unwrap();
+        let url = format!("http://{addr}/big.xml");
+        let feed_id = db
+            .write(move |conn| {
+                db::insert_feed(conn, &url, None, "Init", None, SourceType::Rss, None).unwrap()
+            })
+            .await;
+
+        db.reset_writer_acquisitions();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let summary = refresh_core(&db, &client, None, RefreshScope::Feed(feed_id), |_| {})
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(summary.new_articles, 70);
+        // 70 articles = 1 leading chunk of 64 + 1 final chunk of 6 coalesced with metadata = 2 writer acquisitions.
+        assert_eq!(db.writer_acquisitions(), 2);
+        let feed = db
+            .read(move |conn| db::feed_by_id(conn, feed_id).unwrap().unwrap())
+            .await;
+        assert_eq!(feed.title, "Big Feed");
+        assert_eq!(feed.unread_count, 70);
+        assert_eq!(feed.fetch_error, None);
     }
 }
