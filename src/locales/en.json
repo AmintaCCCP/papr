@@ -1062,6 +1062,7 @@
     "feeds": "Feeds",
     "addFeed": "Add feed",
     "emptyHint": "No feeds yet. Click + to add one.",
+    "emptyCaption": "No feeds subscribed yet.",
     "unreadOnly": "Show unread only",
     "allReadHint": "No unread feeds — all caught up.",
     "feedError": "Update failed",
@@ -1412,5 +1413,17 @@
     "milestoneSaved": "Milestone pinned",
     "milestoneRemoved": "Milestone removed",
     "detailFilteredEmptyHint": "Active filters match zero articles in this topic."
+  },
+  "welcome": {
+    "title": "Start your reading desk",
+    "subtitle": "Add a site, pick from {{count}} curated feeds, or import your OPML file. Everything stays local.",
+    "subtitleFallback": "Add a site, pick from curated feeds, or import your OPML file. Everything stays local.",
+    "urlPlaceholder": "Paste a site or RSS URL…",
+    "addFeed": "Add feed",
+    "starterPicks": "Starter picks",
+    "subscribe": "Subscribe",
+    "browseAll": "Browse all {{count}} curated feeds",
+    "browseAllFallback": "Browse all curated feeds",
+    "movingHint": "Moving from another reader?"
   }
 }

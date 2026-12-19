@@ -1062,6 +1062,7 @@
     "feeds": "订阅源",
     "addFeed": "添加订阅源",
     "emptyHint": "还没有订阅源。点击 + 添加一个。",
+    "emptyCaption": "尚未订阅任何来源。",
     "unreadOnly": "仅显示未读",
     "allReadHint": "没有未读的订阅源 — 已全部读完。",
     "feedError": "更新失败",
@@ -1412,5 +1413,17 @@
     "milestoneSaved": "已钉选为关键线索",
     "milestoneRemoved": "已取消钉选",
     "detailFilteredEmptyHint": "当前筛选条件下没有匹配的文章。"
+  },
+  "welcome": {
+    "title": "布置你的阅读桌",
+    "subtitle": "添加一个网站、从 {{count}} 个精选订阅源中挑选，或导入你的 OPML 文件。一切都留在本地。",
+    "subtitleFallback": "添加一个网站、从精选订阅源中挑选，或导入你的 OPML 文件。一切都留在本地。",
+    "urlPlaceholder": "粘贴网站或 RSS 地址…",
+    "addFeed": "添加订阅",
+    "starterPicks": "入门精选",
+    "subscribe": "订阅",
+    "browseAll": "浏览全部 {{count}} 个精选订阅源",
+    "browseAllFallback": "浏览全部精选订阅源",
+    "movingHint": "从其他阅读器迁移？"
   }
 }
