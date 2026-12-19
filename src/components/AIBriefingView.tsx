@@ -371,39 +371,33 @@ export default function AIBriefingView() {
               {list.map((b) => {
                 const isSel = !streaming && activeBriefing?.id === b.id;
                 return (
-                  // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
                   <div
                     key={b.id}
                     className={`briefing-history-item ${isSel ? "active" : ""}`}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => setSelectedId(b.id)}
-                    onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget) return;
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        setSelectedId(b.id);
-                      }
-                    }}
                   >
-                    <div className="briefing-history-title">{b.title}</div>
-                    <div className="briefing-history-meta">
-                      <span>{b.createdAt.slice(0, 16)}</span>
-                      <span>·</span>
-                      <span>
-                        {t("briefing.articleCount", { count: b.articleCount })}
-                      </span>
-                    </div>
                     <button
                       type="button"
-                      className="briefing-history-del"
+                      className="briefing-history-select"
+                      onClick={() => setSelectedId(b.id)}
+                    >
+                      <span className="briefing-history-title">{b.title}</span>
+                      <span className="briefing-history-meta">
+                        <span>{b.createdAt.slice(0, 16)}</span>
+                        <span>·</span>
+                        <span>
+                          {t("briefing.articleCount", {
+                            count: b.articleCount,
+                          })}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="briefing-history-del icon-btn-sm"
                       title={t("common.delete")}
                       aria-label={t("common.delete")}
                       disabled={pendingDeleteIds.has(b.id)}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        remove(b.id);
-                      }}
+                      onClick={() => remove(b.id)}
                     >
                       <Icon name="trash" size={12} />
                     </button>
