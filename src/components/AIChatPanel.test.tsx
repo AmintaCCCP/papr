@@ -835,4 +835,57 @@ describe("AIChatPanel (Global)", () => {
       useToasts.getState().clear();
     }
   });
+
+  it("renders history rows as sibling select and icon-btn-sm delete buttons without nested interactive roles", async () => {
+    await i18n.changeLanguage("en");
+    useToasts.getState().clear();
+    h.aiChatListSessions.mockResolvedValue([
+      {
+        id: "sess-a",
+        title: "First Session",
+        createdAt: "2026-12-16 08:00:00",
+        updatedAt: "2026-12-16 08:00:00",
+      },
+      {
+        id: "sess-b",
+        title: "Second Session",
+        createdAt: "2026-12-16 09:00:00",
+        updatedAt: "2026-12-16 09:00:00",
+      },
+    ]);
+    h.aiChatGetMessages.mockReset().mockResolvedValue([]);
+
+    const { container, findByText, getByTitle } = renderPanel(true);
+    fireEvent.click(getByTitle(i18n.t("ai.history")));
+    await findByText("First Session");
+
+    const rows = container.querySelectorAll(".ai-history-row");
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      expect(row.getAttribute("role")).toBeNull();
+      const selectBtn = row.querySelector("button.ai-history-select");
+      const delBtn = row.querySelector("button.ai-history-del.icon-btn-sm");
+      expect(selectBtn).not.toBeNull();
+      expect(delBtn).not.toBeNull();
+      expect(selectBtn?.contains(delBtn)).toBe(false);
+      expect(delBtn?.closest('[role="button"]')).toBeNull();
+    }
+
+    // Clicking delete does not fire loadSession (aiChatGetMessages).
+    const firstDel = rows[0].querySelector(
+      "button.ai-history-del",
+    ) as HTMLButtonElement;
+    fireEvent.click(firstDel);
+    expect(h.aiChatGetMessages).not.toHaveBeenCalled();
+
+    // Clicking the sibling select button loads that session.
+    const secondSelect = container.querySelector(
+      ".ai-history-row button.ai-history-select",
+    ) as HTMLButtonElement;
+    fireEvent.click(secondSelect);
+    await waitFor(() =>
+      expect(h.aiChatGetMessages).toHaveBeenCalledWith("sess-b"),
+    );
+    useToasts.getState().clear();
+  });
 });

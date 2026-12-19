@@ -12,6 +12,13 @@ describe("imageBytes", () => {
     expect(Array.from(imageBytes(input))).toEqual([1, 2, 3]);
   });
 
+  it("wraps empty ArrayBuffer responses without throwing", () => {
+    const input = new ArrayBuffer(0);
+    const out = imageBytes(input);
+    expect(out).toBeInstanceOf(Uint8Array);
+    expect(out.byteLength).toBe(0);
+  });
+
   it("converts number-array IPC responses without stringifying", () => {
     expect(Array.from(imageBytes([0xff, 0xd8, 0xff]))).toEqual([
       0xff, 0xd8, 0xff,

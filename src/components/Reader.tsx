@@ -2018,14 +2018,13 @@ function Reader({ onToast }: Props) {
       borderRadius: 3,
     };
     return (
-      // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-      <div className="reader" role="main">
+      <main className="reader" id="main-content" tabIndex={-1}>
         {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
         <div className="empty" style={{ flex: 1 }}>
           <div className="glyph">
             <Icon name="rss" size={22} />
           </div>
-          <div className="empty-title">{t("reader.emptyStartTitle")}</div>
+          <h1 className="empty-title">{t("reader.emptyStartTitle")}</h1>
           {hasTimelineArticles && (
             // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
             <div
@@ -2075,7 +2074,7 @@ function Reader({ onToast }: Props) {
             <kbd style={kbd}>K</kbd> {t("reader.emptyHintSuffix")}
           </div>
         </div>
-      </div>
+      </main>
     );
   }
 
@@ -2084,8 +2083,7 @@ function Reader({ onToast }: Props) {
   // to the "select an article" empty state, which would be misleading.
   if (!a) {
     return (
-      // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-      <div className="reader" role="main">
+      <main className="reader" id="main-content" tabIndex={-1}>
         {isMac && <div className="reader-toolbar" data-tauri-drag-region />}
         {backBar}
         {article.isError ? (
@@ -2093,11 +2091,11 @@ function Reader({ onToast }: Props) {
             <div className="glyph">
               <Icon name="alert" size={22} />
             </div>
-            <div>
+            <h1 className="empty-message">
               {readerBackStack.length > 0
                 ? t("dedup.sourceUnavailable")
                 : t("reader.loadError")}
-            </div>
+            </h1>
             <button
               type="button"
               className="empty-retry"
@@ -2110,6 +2108,7 @@ function Reader({ onToast }: Props) {
           </div>
         ) : (
           <div className="reader-scroll">
+            <h1 className="sr-only">{t("common.loading")}</h1>
             <div className="article reader-content" aria-hidden="true">
               <div className="sk-line" style={{ width: "28%" }} />
               <div
@@ -2131,7 +2130,7 @@ function Reader({ onToast }: Props) {
             </div>
           </div>
         )}
-      </div>
+      </main>
     );
   }
 
@@ -2182,8 +2181,7 @@ function Reader({ onToast }: Props) {
   // which would only repeat the handle — is dropped below as well.)
 
   return (
-    // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-    <div className="reader" role="main">
+    <main className="reader" id="main-content" tabIndex={-1}>
       <div
         className={`reader-toolbar ${scrolled ? "scrolled" : ""}`}
         {...(isMac && { "data-tauri-drag-region": true })}
@@ -2752,7 +2750,9 @@ function Reader({ onToast }: Props) {
                 {a.feedTitle}
               </button>
             )}
-            {!isXPost && (
+            {isXPost ? (
+              <h1 className="sr-only">{translatedTitle || a.title}</h1>
+            ) : (
               <h1 className="article-title">{translatedTitle || a.title}</h1>
             )}
             {/* An X post's date lives in the card head, so the generic meta line
@@ -3339,7 +3339,7 @@ function Reader({ onToast }: Props) {
           }
         />
       )}
-    </div>
+    </main>
   );
 }
 

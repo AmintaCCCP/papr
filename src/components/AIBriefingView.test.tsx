@@ -512,4 +512,61 @@ describe("AIBriefingView", () => {
       useToasts.getState().clear();
     }
   });
+
+  it("renders briefing history items as sibling select and icon-btn-sm delete buttons without nested interactive roles", async () => {
+    await i18n.changeLanguage("en");
+    useToasts.getState().clear();
+    const list: AiBriefing[] = [
+      {
+        id: 10,
+        title: "Morning Digest",
+        scopeLabel: "All",
+        days: 1,
+        content: "Morning body",
+        articleCount: 4,
+        createdAt: "2026-12-16 08:00:00",
+      },
+      {
+        id: 11,
+        title: "Evening Digest",
+        scopeLabel: "All",
+        days: 1,
+        content: "Evening body",
+        articleCount: 6,
+        createdAt: "2026-12-16 18:00:00",
+      },
+    ];
+    h.aiListBriefings.mockResolvedValue(list);
+
+    const { container, findByText } = renderBriefingView();
+    await findByText("Morning body");
+
+    const items = container.querySelectorAll(".briefing-history-item");
+    expect(items).toHaveLength(2);
+    for (const item of items) {
+      expect(item.getAttribute("role")).toBeNull();
+      const selectBtn = item.querySelector("button.briefing-history-select");
+      const delBtn = item.querySelector(
+        "button.briefing-history-del.icon-btn-sm",
+      );
+      expect(selectBtn).not.toBeNull();
+      expect(delBtn).not.toBeNull();
+      expect(selectBtn?.contains(delBtn)).toBe(false);
+      expect(delBtn?.closest('[role="button"]')).toBeNull();
+    }
+
+    // Clicking the second item's select button switches active briefing.
+    fireEvent.click(
+      items[1].querySelector("button.briefing-history-select") as HTMLElement,
+    );
+    await findByText("Evening body");
+
+    // Deleting the first item does not switch selection back to the first item.
+    fireEvent.click(
+      items[0].querySelector("button.briefing-history-del") as HTMLElement,
+    );
+    expect(container.textContent).toContain("Evening body");
+    expect(container.textContent).not.toContain("Morning body");
+    useToasts.getState().clear();
+  });
 });

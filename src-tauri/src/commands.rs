@@ -29,7 +29,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, Runtime, State, ipc::Channel};
+use tauri::{
+    ipc::{Channel, Response},
+    AppHandle, Emitter, Manager, Runtime, State,
+};
 use tauri_plugin_dialog::DialogExt;
 use url::Url;
 
@@ -186,11 +189,12 @@ pub async fn add_feed(
     let (feed, post_effects) = state
         .db
         .write(move |conn| -> AppResult<(Feed, Vec<db::PostCommitRuleEffect>)> {
-            if db::find_feed_by_url(conn, &feed_url)?.is_some() {
+            let tx = conn.unchecked_transaction()?;
+            if db::find_feed_by_url(&tx, &feed_url)?.is_some() {
                 return Err(AppError::code("alreadySubscribed"));
             }
             let feed_id = db::insert_feed(
-                conn,
+                &tx,
                 &feed_url,
                 parsed.site_url.as_deref(),
                 &title,
@@ -199,18 +203,18 @@ pub async fn add_feed(
                 folder_id,
             )?;
             if let Some(fav) = &favicon {
-                db::update_feed_meta(conn, feed_id, None, None, None, Some(fav))?;
+                db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
             }
-            let dedup = db::setting_flag(conn, "dedup_enabled", false);
-            let rules = db::active_rules(conn).unwrap_or_default();
-            let mut post_effects = Vec::new();
-            for article in &parsed.articles {
-                let (_, post_effect) =
-                    db::upsert_article_collecting(conn, feed_id, article, dedup, &rules)?;
-                if let Some(effect) = post_effect {
-                    post_effects.push(effect);
-                }
-            }
+            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+            let rules = db::active_rules(&tx).unwrap_or_default();
+            let summary = db::upsert_articles_in_tx(
+                &tx,
+                feed_id,
+                &parsed.articles,
+                dedup,
+                &rules,
+                db::BatchErrorMode::FailFast,
+            )?;
             // Record that the feed was just fetched. `add_feed` fetches the document
             // here in step 1/2, so without this `last_fetched_at` would stay NULL —
             // the feed would wrongly read as "never refreshed" until the next
@@ -220,12 +224,13 @@ pub async fn add_feed(
             // does one full GET before it can store them; that is a single missed
             // optimisation, not incorrect behaviour, and many feeds send no ETag at
             // all.)
-            let _ = db::touch_feed(conn, feed_id);
-            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
+            let _ = db::touch_feed(&tx, feed_id);
+            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
             // Count actual unread rows rather than tallying insertions: keeps the
             // returned `unread_count` aligned with the sidebar's `list_feeds` count
             // regardless of how filter rules pre-set article state.
-            let unread = db::count_feed_unread(conn, feed_id)?;
+            let unread = db::count_feed_unread(&tx, feed_id)?;
+            tx.commit()?;
 
             Ok((
                 Feed {
@@ -244,7 +249,7 @@ pub async fn add_feed(
                     auto_translate: false,
                     open_mode: None,
                 },
-                post_effects,
+                summary.post_effects,
             ))
         })
         .await?;
@@ -346,11 +351,12 @@ pub async fn add_html_selector_feed(
     state
         .db
         .write(move |conn| {
-            if db::find_feed_by_url(conn, &feed_url)?.is_some() {
+            let tx = conn.unchecked_transaction()?;
+            if db::find_feed_by_url(&tx, &feed_url)?.is_some() {
                 return Err(AppError::code("alreadySubscribed"));
             }
             let feed_id = db::insert_feed(
-                conn,
+                &tx,
                 &feed_url,
                 site_url.as_deref(),
                 &feed_title,
@@ -358,24 +364,30 @@ pub async fn add_html_selector_feed(
                 SourceType::HtmlSelector,
                 folder_id,
             )?;
-            db::upsert_html_selector_recipe(conn, feed_id, &normalized)?;
+            db::upsert_html_selector_recipe(&tx, feed_id, &normalized)?;
             if let Some(fav) = &favicon {
-                db::update_feed_meta(conn, feed_id, None, None, None, Some(fav))?;
+                db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
             }
-            let dedup = db::setting_flag(conn, "dedup_enabled", false);
-            let rules = db::active_rules(conn).unwrap_or_default();
-            for article in &extracted.articles {
-                db::upsert_article(conn, feed_id, article, dedup, &rules)?;
-            }
+            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+            let rules = db::active_rules(&tx).unwrap_or_default();
+            db::upsert_articles_in_tx(
+                &tx,
+                feed_id,
+                &extracted.articles,
+                dedup,
+                &rules,
+                db::BatchErrorMode::FailFast,
+            )?;
             db::set_feed_fetch_state(
-                conn,
+                &tx,
                 feed_id,
                 etag.as_deref(),
                 last_modified.as_deref(),
                 None,
             )?;
-            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
-            let unread = db::count_feed_unread(conn, feed_id)?;
+            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
+            let unread = db::count_feed_unread(&tx, feed_id)?;
+            tx.commit()?;
 
             Ok(Feed {
                 id: feed_id,
@@ -718,10 +730,11 @@ async fn add_xiaohongshu_feed(
     state
         .db
         .write(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             // 昵称 as feed title, bio as description, avatar as favicon — the same
             // contract the X parser uses.
             let feed_id = db::insert_feed(
-                conn,
+                &tx,
                 &feed_url_owned,
                 Some(&feed_url_owned),
                 &page.profile.nickname,
@@ -730,26 +743,32 @@ async fn add_xiaohongshu_feed(
                 folder_id,
             )?;
             if let Some(avatar) = &page.profile.avatar {
-                db::update_feed_meta(conn, feed_id, None, None, None, Some(avatar))?;
+                db::update_feed_meta(&tx, feed_id, None, None, None, Some(avatar))?;
             }
-            let dedup = db::setting_flag(conn, "dedup_enabled", false);
-            let rules = db::active_rules(conn).unwrap_or_default();
-            for article in &articles {
-                db::upsert_article(conn, feed_id, article, dedup, &rules)?;
-            }
+            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+            let rules = db::active_rules(&tx).unwrap_or_default();
+            db::upsert_articles_in_tx(
+                &tx,
+                feed_id,
+                &articles,
+                dedup,
+                &rules,
+                db::BatchErrorMode::FailFast,
+            )?;
             // Notes beyond the add-time detail cap wait in the parser state's pending
             // queue under their real feed id; the refresh leg retries them (also
             // covering any detail fetch that failed above).
             if !deferred.is_empty() {
-                let mut st = parsers::xiaohongshu::XhsState::load(conn);
+                let mut st = parsers::xiaohongshu::XhsState::load(&tx);
                 for note in deferred {
                     st.enqueue(feed_id, note);
                 }
-                st.save(conn);
+                st.save(&tx);
             }
-            let unread = db::count_feed_unread(conn, feed_id)?;
-            let _ = db::touch_feed(conn, feed_id);
-            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
+            let unread = db::count_feed_unread(&tx, feed_id)?;
+            let _ = db::touch_feed(&tx, feed_id);
+            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
+            tx.commit()?;
 
             Ok(Feed {
                 id: feed_id,
@@ -806,12 +825,21 @@ async fn add_kuaishou_feed(
         .map_err(parsers::kuaishou::KsError::into_app_error)?;
 
     let feed_url_owned = feed_url.to_string();
+    // Newest-first page, no publish times: write oldest-first so the newest
+    // work lands last (highest rowid) and stays on top of the list.
+    let articles: Vec<db::NewArticle> = page
+        .photos
+        .iter()
+        .rev()
+        .map(|photo| parsers::kuaishou::photo_to_article(photo, &feed_url_owned))
+        .collect();
     state
         .db
         .write(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             // 昵称 as feed title, bio as description, avatar as favicon.
             let feed_id = db::insert_feed(
-                conn,
+                &tx,
                 &feed_url_owned,
                 Some(&feed_url_owned),
                 &page.profile.name,
@@ -820,19 +848,22 @@ async fn add_kuaishou_feed(
                 folder_id,
             )?;
             if let Some(avatar) = &page.profile.avatar {
-                db::update_feed_meta(conn, feed_id, None, None, None, Some(avatar))?;
+                db::update_feed_meta(&tx, feed_id, None, None, None, Some(avatar))?;
             }
-            let dedup = db::setting_flag(conn, "dedup_enabled", false);
-            let rules = db::active_rules(conn).unwrap_or_default();
-            // Newest-first page, no publish times: write oldest-first so the newest
-            // work lands last (highest rowid) and stays on top of the list.
-            for photo in page.photos.iter().rev() {
-                let article = parsers::kuaishou::photo_to_article(photo, &feed_url_owned);
-                db::upsert_article(conn, feed_id, &article, dedup, &rules)?;
-            }
-            let unread = db::count_feed_unread(conn, feed_id)?;
-            let _ = db::touch_feed(conn, feed_id);
-            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
+            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+            let rules = db::active_rules(&tx).unwrap_or_default();
+            db::upsert_articles_in_tx(
+                &tx,
+                feed_id,
+                &articles,
+                dedup,
+                &rules,
+                db::BatchErrorMode::FailFast,
+            )?;
+            let unread = db::count_feed_unread(&tx, feed_id)?;
+            let _ = db::touch_feed(&tx, feed_id);
+            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
+            tx.commit()?;
 
             Ok(Feed {
                 id: feed_id,
@@ -1182,8 +1213,9 @@ async fn add_rsshub_feed(
     state
         .db
         .write(move |conn| {
+            let tx = conn.unchecked_transaction()?;
             let feed_id = db::insert_feed(
-                conn,
+                &tx,
                 &feed_url_owned,
                 None,
                 &title,
@@ -1191,16 +1223,22 @@ async fn add_rsshub_feed(
                 SourceType::Rsshub,
                 folder_id,
             )?;
-            let dedup = db::setting_flag(conn, "dedup_enabled", false);
-            let rules = db::active_rules(conn).unwrap_or_default();
-            for article in &parsed.articles {
-                db::upsert_article(conn, feed_id, article, dedup, &rules)?;
-            }
-            let unread = db::count_feed_unread(conn, feed_id)?;
+            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+            let rules = db::active_rules(&tx).unwrap_or_default();
+            db::upsert_articles_in_tx(
+                &tx,
+                feed_id,
+                &parsed.articles,
+                dedup,
+                &rules,
+                db::BatchErrorMode::FailFast,
+            )?;
+            let unread = db::count_feed_unread(&tx, feed_id)?;
             // The route fetch above is a genuine refresh — record it so the
             // scheduler does not immediately re-fetch (mirrors `add_feed`).
-            let _ = db::touch_feed(conn, feed_id);
-            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
+            let _ = db::touch_feed(&tx, feed_id);
+            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
+            tx.commit()?;
 
             Ok(Feed {
                 id: feed_id,
@@ -1967,6 +2005,10 @@ pub(crate) async fn fetch_image_bytes(
     Err(last_err)
 }
 
+fn image_bytes_response(bytes: Vec<u8>) -> Response {
+    Response::new(bytes)
+}
+
 /// Fetch an image's bytes for the webview — the retry path for images the
 /// webview itself failed to load. See [`fetch_image_bytes`] for why the fetch
 /// lives in Rust.
@@ -1975,9 +2017,10 @@ pub async fn fetch_image(
     state: State<'_, AppState>,
     url: String,
     page_url: Option<String>,
-) -> AppResult<Vec<u8>> {
+) -> AppResult<Response> {
     let http = state.http();
-    fetch_image_bytes(&http, &url, page_url.as_deref()).await
+    let bytes = fetch_image_bytes(&http, &url, page_url.as_deref()).await?;
+    Ok(image_bytes_response(bytes))
 }
 
 /// The reader's "Save image" action. Fetches the bytes through the same
@@ -6997,32 +7040,39 @@ pub async fn add_newsletter_source(
     };
 
     // Persist the source, then ingest the messages just fetched.
+    let articles: Vec<db::NewArticle> = messages
+        .iter()
+        .filter_map(|raw| newsletter::email_to_article(raw).map(|parsed| parsed.article))
+        .collect();
     let feed_url_db = feed_url.clone();
     let title_db = title.clone();
     let (feed_id, unread, last_fetched_at) = state
         .db
         .write(move |conn| -> AppResult<(i64, i64, Option<String>)> {
-            let feed_id = db::insert_newsletter_source(conn, &feed_url_db, &title_db, &cfg)?;
-            let rules = db::active_rules(conn).unwrap_or_default();
-            // `upsert_article` returns `true` only for genuinely new *unread* rows, so
+            let tx = conn.unchecked_transaction()?;
+            let feed_id = db::insert_newsletter_source(&tx, &feed_url_db, &title_db, &cfg)?;
+            let rules = db::active_rules(&tx).unwrap_or_default();
+            // `summary.inserted` counts only genuinely new *unread* rows, so
             // articles a `read` rule pre-marked read are correctly excluded from the
             // returned `unread_count` (matching the sidebar's `list_feeds` count).
-            let mut unread = 0i64;
-            for raw in &messages {
-                if let Some(parsed) = newsletter::email_to_article(raw) {
-                    if db::upsert_article(conn, feed_id, &parsed.article, false, &rules)? {
-                        unread += 1;
-                    }
-                }
-            }
+            let summary = db::upsert_articles_in_tx(
+                &tx,
+                feed_id,
+                &articles,
+                false,
+                &rules,
+                db::BatchErrorMode::FailFast,
+            )?;
+            let unread = summary.inserted as i64;
             // Record that the mailbox was just polled. The IMAP fetch above is a
             // genuine, successful refresh of this source — without this the feed's
             // `last_fetched_at` stays NULL and the sidebar reads it as "never
             // refreshed" until the next scheduler tick (up to the refresh interval
             // away). Mirrors `touch_feed` in `scheduler::poll_newsletters` for the
             // background poll, and the same handling `add_feed` applies.
-            let _ = db::touch_feed(conn, feed_id);
-            let last_fetched_at = db::feed_last_fetched(conn, feed_id).ok().flatten();
+            let _ = db::touch_feed(&tx, feed_id);
+            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
+            tx.commit()?;
             Ok((feed_id, unread, last_fetched_at))
         })
         .await?;
@@ -7917,6 +7967,42 @@ mod tests {
         // Article link identical to the image origin would be a wasted retry.
         let got = referer_candidates("https://ex.com/a.png", Some("https://ex.com/"));
         assert_eq!(got, vec![None, Some("https://ex.com/".to_string())]);
+    }
+
+    #[test]
+    fn image_bytes_response_uses_raw_binary_ipc_body() {
+        use tauri::ipc::IpcResponse;
+
+        let png_bytes = vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        let response = image_bytes_response(png_bytes.clone());
+        match response.body().unwrap() {
+            tauri::ipc::InvokeResponseBody::Raw(body) => assert_eq!(body, png_bytes),
+            tauri::ipc::InvokeResponseBody::Json(json) => {
+                panic!("expected raw binary IPC response, got JSON: {json}")
+            }
+        }
+    }
+
+    #[test]
+    fn image_bytes_response_handles_empty_payload() {
+        use tauri::ipc::IpcResponse;
+
+        let response = image_bytes_response(Vec::new());
+        match response.body().unwrap() {
+            tauri::ipc::InvokeResponseBody::Raw(body) => assert!(body.is_empty()),
+            tauri::ipc::InvokeResponseBody::Json(json) => {
+                panic!("expected raw binary IPC response, got JSON: {json}")
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_image_bytes_rejects_non_http_url() {
+        let http = reqwest::Client::new();
+        let err = fetch_image_bytes(&http, "javascript:alert(1)", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code_str(), "badImageUrl");
     }
 
     // --- AI routing & budget gate ---

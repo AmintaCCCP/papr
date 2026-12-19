@@ -702,34 +702,26 @@ function AIChatPanel({
           ) : (
             <div className="ai-history-list">
               {(sessions.data ?? []).map((s) => (
-                // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
                 <div
                   key={s.id}
                   className={`ai-history-row ${activeSessionId === s.id ? "active" : ""}`}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => void loadSession(s.id)}
-                  onKeyDown={(e) => {
-                    if (e.target !== e.currentTarget) return;
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      void loadSession(s.id);
-                    }
-                  }}
                 >
-                  <span className="ai-history-title">
-                    {s.title || t("ai.untitledSession")}
-                  </span>
                   <button
                     type="button"
-                    className="ai-history-del"
+                    className="ai-history-select"
+                    onClick={() => void loadSession(s.id)}
+                  >
+                    <span className="ai-history-title">
+                      {s.title || t("ai.untitledSession")}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ai-history-del icon-btn-sm"
                     title={t("common.delete")}
                     aria-label={t("common.delete")}
                     disabled={pendingDeleteIds.has(s.id)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      deleteSession(s.id);
-                    }}
+                    onClick={() => deleteSession(s.id)}
                   >
                     <Icon name="trash" size={12} />
                   </button>
