@@ -6,6 +6,7 @@
 //! pre-computed aggregates, definitive empty states, idempotent mutations, and
 //! structured errors (also on stdout). Diagnostics go to stderr.
 
+mod mcp;
 mod setup;
 mod toon;
 
@@ -30,27 +31,59 @@ const DESCRIPTION: &str = "Read, search and triage your Papr RSS feeds from the 
 
 /// Body truncation budget for a single `read`, and the tighter one when reading
 /// several articles at once (keeping a batch affordable in tokens).
-const READ_TRUNCATE: usize = 1500;
-const BATCH_TRUNCATE: usize = 600;
+pub(crate) const READ_TRUNCATE: usize = 1500;
+pub(crate) const BATCH_TRUNCATE: usize = 600;
 /// Default rows for `list` / `search`.
-const LIST_LIMIT: i64 = 30;
-const SEARCH_LIMIT: i64 = 20;
+pub(crate) const LIST_LIMIT: i64 = 30;
+pub(crate) const SEARCH_LIMIT: i64 = 20;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let is_mcp = matches!(cli.cmd, Some(Cmd::Mcp { .. }));
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(rt) => rt,
         Err(e) => {
-            print!(
-                "{}",
-                render_error(&AxiError::runtime(format!("runtime: {e}")))
-            );
+            if is_mcp {
+                eprintln!("papr mcp: runtime error: {e}");
+            } else {
+                print!(
+                    "{}",
+                    render_error(&AxiError::runtime(format!("runtime: {e}")))
+                );
+            }
             return ExitCode::FAILURE;
         }
     };
+    if let Some(Cmd::Mcp {
+        read_only: _,
+        allow_writes,
+    }) = cli.cmd
+    {
+        let path = match db_path(&cli) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("papr mcp: {}", err.message);
+                for h in &err.help {
+                    eprintln!("  hint: {h}");
+                }
+                return err.exit_code();
+            }
+        };
+        let config = mcp::McpConfig {
+            db_path: path,
+            read_only: !allow_writes,
+        };
+        return match rt.block_on(mcp::run_stdio(config)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("papr mcp: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match rt.block_on(run(cli)) {
         Ok(body) => {
             print!("{body}");
@@ -238,12 +271,40 @@ enum Cmd {
         #[command(subcommand)]
         cmd: AdminCmd,
     },
-    /// Register a SessionStart integration so agents see your unread state at
-    /// the start of every conversation (Claude Code / Codex / OpenCode).
+    /// Register SessionStart hooks (Claude Code / Codex / OpenCode) and MCP
+    /// client configs (Claude Desktop / Cursor / Windsurf).
     Setup {
-        /// Which agent host to wire up.
-        #[arg(long, default_value = "all", value_parser = ["all", "claude", "codex", "opencode"])]
+        /// Which agent host or MCP client to wire up.
+        #[arg(
+            long,
+            default_value = "all",
+            value_parser = [
+                "all",
+                "claude",
+                "codex",
+                "opencode",
+                "mcp",
+                "claude-desktop",
+                "cursor",
+                "windsurf"
+            ]
+        )]
         app: String,
+        /// Print a copyable MCP client JSON snippet instead of writing config files.
+        #[arg(long)]
+        print: bool,
+        /// Configure MCP clients with `--allow-writes` instead of `--read-only`.
+        #[arg(long)]
+        allow_writes: bool,
+    },
+    /// Run a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+    Mcp {
+        /// Disable write tools (default). Write tool calls are omitted and rejected.
+        #[arg(long, conflicts_with = "allow_writes")]
+        read_only: bool,
+        /// Enable write tools (marking articles, creating highlights, tagging, refreshing).
+        #[arg(long, conflicts_with = "read_only")]
+        allow_writes: bool,
     },
     /// FreshRSS / GReader sync (status / connect / disconnect / run).
     Sync {
@@ -652,8 +713,13 @@ async fn run(cli: Cli) -> Result<String, AxiError> {
     // `setup` writes agent config files, never the database — dispatch it
     // before resolving the DB path so it still works in environments without
     // HOME/APPDATA (where `db_path` would otherwise fail first).
-    if let Some(Cmd::Setup { app }) = &cli.cmd {
-        return setup::run(app);
+    if let Some(Cmd::Setup {
+        app,
+        print,
+        allow_writes,
+    }) = &cli.cmd
+    {
+        return setup::run(app, *print, *allow_writes, cli.db.as_deref());
     }
     let path = db_path(&cli)?;
     match cli.cmd {
@@ -695,6 +761,7 @@ async fn run(cli: Cli) -> Result<String, AxiError> {
         Some(Cmd::Ai { cmd }) => cmd_ai(&path, cmd).await,
         Some(Cmd::Admin { cmd }) => cmd_admin(&path, cmd),
         Some(Cmd::Setup { .. }) => unreachable!("setup is dispatched before db_path"),
+        Some(Cmd::Mcp { .. }) => unreachable!("mcp is dispatched directly in main"),
         Some(Cmd::Sync { cmd }) => cmd_sync(&path, cmd.unwrap_or(SyncCmd::Status)).await,
     }
 }
@@ -729,12 +796,12 @@ fn filter_query(f: &FilterArgs) -> ArticleQuery {
 
 /// A SQLite `LIMIT` of a negative value means "no limit" and zero returns
 /// nothing — both footguns for an agent that mistyped a flag. Clamp to `>= 1`.
-fn clamp_limit(n: i64) -> i64 {
+pub(crate) fn clamp_limit(n: i64) -> i64 {
     n.max(1)
 }
 
 /// Pagination offsets below zero are meaningless; clamp to `>= 0`.
-fn clamp_offset(n: i64) -> i64 {
+pub(crate) fn clamp_offset(n: i64) -> i64 {
     n.max(0)
 }
 
@@ -1400,7 +1467,7 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
 }
 
 /// The model directory shared with the desktop app.
-fn models_dir() -> PathBuf {
+pub(crate) fn models_dir() -> PathBuf {
     app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join(APP_IDENTIFIER)
@@ -2929,7 +2996,7 @@ fn summary_flags(a: &papr_core::models::ArticleSummary) -> String {
     v.join(".")
 }
 
-fn detail_flags(a: &papr_core::models::ArticleDetail) -> String {
+pub(crate) fn detail_flags(a: &papr_core::models::ArticleDetail) -> String {
     let mut v = vec![if a.is_read { "read" } else { "unread" }];
     if a.is_starred {
         v.push("star");
@@ -2982,7 +3049,7 @@ fn scope_label(query: &ArticleQuery, unread_only: bool) -> String {
 
 /// A count(*) mirroring a list query + the unread filter, so the list header can
 /// state a definitive total instead of forcing the agent to paginate to find out.
-fn count_articles(
+pub(crate) fn count_articles(
     conn: &Connection,
     query: &ArticleQuery,
     unread_only: bool,
@@ -3069,7 +3136,7 @@ fn replay_filters(args: &ListArgs) -> String {
 }
 
 /// Truncate on a char boundary, returning `(shown, total_chars, was_truncated)`.
-fn truncate(text: &str, budget: usize) -> (String, usize, bool) {
+pub(crate) fn truncate(text: &str, budget: usize) -> (String, usize, bool) {
     let total = text.chars().count();
     if total <= budget {
         return (text.to_string(), total, false);
@@ -3099,7 +3166,7 @@ fn short_date(published: Option<&str>) -> String {
 
 // ───────────────────────────── infrastructure ─────────────────────────────
 
-fn http_client() -> Result<reqwest::Client, AxiError> {
+pub(crate) fn http_client() -> Result<reqwest::Client, AxiError> {
     use std::time::Duration;
     reqwest::Client::builder()
         // The same browser UA the desktop feed client sends (`fetch::USER_AGENT`):
@@ -3120,19 +3187,19 @@ fn http_client() -> Result<reqwest::Client, AxiError> {
         .map_err(|e| AxiError::runtime(format!("http client: {e}")))
 }
 
-fn open_ro(path: &Path) -> Result<Connection, AxiError> {
+pub(crate) fn open_ro(path: &Path) -> Result<Connection, AxiError> {
     ensure_db(path)?;
     db::open_reader(path).map_err(db_err)
 }
 
-fn open_rw(path: &Path) -> Result<Connection, AxiError> {
+pub(crate) fn open_rw(path: &Path) -> Result<Connection, AxiError> {
     ensure_db(path)?;
     db::open(path).map_err(db_err)
 }
 
 /// Whether a schema-v28 table exists. `open_ro` never migrates, so a reader may
 /// be pointed at a database written by an older release.
-fn table_exists(conn: &Connection, name: &str) -> bool {
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         params![name],
@@ -3142,7 +3209,7 @@ fn table_exists(conn: &Connection, name: &str) -> bool {
     .unwrap_or(false)
 }
 
-fn ensure_db(path: &Path) -> Result<(), AxiError> {
+pub(crate) fn ensure_db(path: &Path) -> Result<(), AxiError> {
     if path.exists() {
         return Ok(());
     }
@@ -3258,7 +3325,7 @@ impl AxiError {
 
 /// Translate a database/core error into a runtime AxiError, discarding noisy
 /// internals — the agent gets actionable meaning, not a stack trace.
-fn db_err(e: papr_core::error::AppError) -> AxiError {
+pub(crate) fn db_err(e: papr_core::error::AppError) -> AxiError {
     AxiError::runtime(format!("{e}"))
 }
 
