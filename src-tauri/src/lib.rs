@@ -443,6 +443,7 @@ pub fn run() {
             commands::engine_uninstall_browser,
             commands::engine_uninstall,
             integrations::run_integration,
+            integrations::export_highlights_obsidian,
             page_view::open_page_view,
             page_view::set_page_view_bounds,
             page_view::set_page_view_visible,

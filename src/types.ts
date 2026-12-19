@@ -267,13 +267,16 @@ export type RuleField = "title" | "author" | "content" | "any" | "url";
 export type RuleOperator =
   "contains" | "not_contains" | "eq" | "not_eq" | "regex";
 /** What a rule does when it fires. Ingestion-time actions act once as the
- *  article lands (`skip` / `read` / `star` / `rewrite`); open-time actions are
- *  reader behaviours resolved when a matching article is opened — see
- *  RULE_OPEN_ACTIONS below. */
+ *  article lands (`skip` / `read` / `star` / `tag` / `notify` / `webhook` /
+ *  `rewrite`); open-time actions are reader behaviours resolved when a
+ *  matching article is opened — see RULE_OPEN_ACTIONS below. */
 export type RuleAction =
   | "skip"
   | "read"
   | "star"
+  | "tag"
+  | "notify"
+  | "webhook"
   | "rewrite"
   | "translate"
   | "summarize"
@@ -312,6 +315,9 @@ export const RULE_ACTIONS: RuleAction[] = [
   "skip",
   "read",
   "star",
+  "tag",
+  "notify",
+  "webhook",
   "rewrite",
   "translate",
   "summarize",
@@ -333,6 +339,13 @@ export interface RuleRewrite {
   to: string;
 }
 
+/** Action-specific configuration for `tag` and `webhook` rules.
+ *  Mirrors models::RuleActionConfig. */
+export interface RuleActionConfig {
+  tagName?: string;
+  webhookId?: string;
+}
+
 /** Dry-run result for a draft filter rule (see preview_rule command). */
 export interface RulePreview {
   count: number;
@@ -350,6 +363,10 @@ export interface Rule {
   action: RuleAction;
   /** Literal replacements, only used when `action` is "rewrite". */
   rewrites: RuleRewrite[];
+  /** Optional UTC RFC3339 expiration timestamp (`null` = permanent). */
+  expiresAt: string | null;
+  /** Optional action-specific target (`tag` / `webhook`). */
+  actionConfig: RuleActionConfig | null;
   position: number;
 }
 
@@ -434,6 +451,7 @@ export interface SmartCounts {
   starred: number;
   readLater: number;
   aiDedup: number;
+  highlights?: number;
 }
 
 /** A user highlight / annotation (mirrors models::Highlight). */
@@ -447,6 +465,15 @@ export interface Highlight {
   color: string;
   note: string;
   createdAt: string;
+}
+
+/** A highlight joined with parent article & feed metadata (mirrors models::HighlightWithArticle). */
+export interface HighlightWithArticle extends Highlight {
+  articleTitle: string;
+  articleUrl: string | null;
+  feedId: number;
+  feedTitle: string;
+  publishedAt: string | null;
 }
 
 /** The list filter pill. `all` folds low-score rows into the drawer. */

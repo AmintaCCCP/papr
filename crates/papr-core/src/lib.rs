@@ -25,3 +25,4 @@ pub mod search;
 pub mod sync;
 pub mod topics;
 pub mod triage;
+pub mod youtube;
