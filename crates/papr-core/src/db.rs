@@ -9,7 +9,8 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use rusqlite_migration::{M, Migrations};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 
 /// Append-only schema migrations. Never edit a shipped migration — add a new one.
@@ -799,6 +800,58 @@ struct DbPoolInner {
     reader_sem: std::sync::Arc<tokio::sync::Semaphore>,
     readers: std::sync::Mutex<Vec<Connection>>,
     reader_count: usize,
+    write_revision: AtomicU64,
+    db_path: Option<PathBuf>,
+}
+
+/// Computes a fast, zero-SQLite-query fingerprint of a file-backed database
+/// and its WAL/SHM sidecars so external writers (such as `papr-cli`) also
+/// invalidate revision-gated HTTP caches.
+///
+/// Only the main DB file metadata, `-wal` file metadata, and the 48-byte
+/// `WalIndexHdr` (`aHdr[0]`) of `-shm` are hashed. Reader marks live later in
+/// `-shm` (offset 96+), so read-only queries leave this fingerprint unchanged.
+fn external_file_fingerprint(path: &Path) -> u64 {
+    use std::io::Read;
+
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+
+    let mix_meta = |p: &Path, mix: &mut dyn FnMut(&[u8])| {
+        if let Ok(meta) = std::fs::metadata(p) {
+            mix(&meta.len().to_le_bytes());
+            if let Ok(mtime) = meta.modified() {
+                if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                    mix(&dur.as_secs().to_le_bytes());
+                    mix(&dur.subsec_nanos().to_le_bytes());
+                }
+            }
+        } else {
+            mix(&[0u8]);
+        }
+    };
+
+    mix_meta(path, &mut mix);
+
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    mix_meta(Path::new(&wal_os), &mut mix);
+
+    let mut shm_os = path.as_os_str().to_os_string();
+    shm_os.push("-shm");
+    if let Ok(mut f) = std::fs::File::open(Path::new(&shm_os)) {
+        let mut hdr = [0u8; 48];
+        if let Ok(n) = f.read(&mut hdr) {
+            mix(&hdr[..n]);
+        }
+    }
+
+    hash
 }
 
 struct ReaderGuard {
@@ -883,11 +936,23 @@ impl DbPool {
         let readers = (0..reader_count)
             .map(|_| open_reader(path))
             .collect::<AppResult<Vec<_>>>()?;
-        Ok(Self::from_connections(writer, readers))
+        Ok(Self::from_connections_with_path(
+            writer,
+            readers,
+            Some(path.to_path_buf()),
+        ))
     }
 
     /// Wrap an already-opened writer and non-empty set of reader connections.
     pub fn from_connections(writer: Connection, readers: Vec<Connection>) -> Self {
+        Self::from_connections_with_path(writer, readers, None)
+    }
+
+    fn from_connections_with_path(
+        writer: Connection,
+        readers: Vec<Connection>,
+        db_path: Option<PathBuf>,
+    ) -> Self {
         assert!(
             !readers.is_empty(),
             "DbPool requires at least one reader connection"
@@ -900,7 +965,27 @@ impl DbPool {
                 reader_sem: std::sync::Arc::new(tokio::sync::Semaphore::new(reader_count)),
                 readers: std::sync::Mutex::new(readers),
                 reader_count,
+                write_revision: AtomicU64::new(1),
+                db_path,
             }),
+        }
+    }
+
+    /// Monotonic write revision counter incremented whenever [`Self::write_mut`]
+    /// commits a SQLite modification (`conn.total_changes()` increases).
+    pub fn revision(&self) -> u64 {
+        self.inner.write_revision.load(Ordering::Acquire)
+    }
+
+    /// Revision token suitable for HTTP `ETag` generation. Combines the
+    /// in-process [`Self::revision`] with a fast file/WAL fingerprint when the
+    /// pool is backed by a file on disk, so external SQLite writes (such as CLI
+    /// mutations) invalidate caches without executing any SQLite query.
+    pub fn revision_token(&self) -> String {
+        let rev = self.revision();
+        match &self.inner.db_path {
+            Some(path) => format!("{rev}-{:016x}", external_file_fingerprint(path)),
+            None => rev.to_string(),
         }
     }
 
@@ -996,7 +1081,12 @@ impl DbPool {
         };
         match tokio::task::spawn_blocking(move || {
             let conn = guard.conn.as_mut().expect("WriterGuard missing connection");
-            f(conn)
+            let changes_before = conn.total_changes();
+            let result = f(conn);
+            if conn.is_autocommit() && conn.total_changes() != changes_before {
+                guard.inner.write_revision.fetch_add(1, Ordering::Release);
+            }
+            result
         })
         .await
         {
@@ -17052,6 +17142,65 @@ mod tests {
             );
             assert!(!plan.contains("SCAN"), "no table scan expected:\n{plan}");
         }
+    }
+
+    #[tokio::test]
+    async fn db_pool_revision_tracks_writes_and_external_wal_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("revision-test.db");
+        let pool = DbPool::open_with_readers(&db_path, 2).unwrap();
+
+        let rev0 = pool.revision();
+        let tok0 = pool.revision_token();
+
+        // Read-only operations must not bump revision or revision_token.
+        let count: i64 = pool
+            .read(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0))
+                    .unwrap()
+            })
+            .await;
+        assert_eq!(count, 0);
+        assert_eq!(pool.revision(), rev0);
+        assert_eq!(pool.revision_token(), tok0);
+
+        // A write_mut that makes no row changes must not bump revision.
+        pool.write_mut(|conn| {
+            let _: i64 = conn
+                .query_row("SELECT COUNT(*) FROM folders", [], |r| r.get(0))
+                .unwrap();
+        })
+        .await;
+        assert_eq!(pool.revision(), rev0);
+
+        // A real write through write_mut increments revision and changes token.
+        pool.write_mut(|conn| {
+            create_folder(conn, "Tech").unwrap();
+        })
+        .await;
+        let rev1 = pool.revision();
+        let tok1 = pool.revision_token();
+        assert_eq!(rev1, rev0 + 1);
+        assert_ne!(tok1, tok0);
+
+        // Subsequent reads keep revision and token stable.
+        let folders = pool.read(|conn| list_folders(conn).unwrap()).await;
+        assert_eq!(folders.len(), 1);
+        assert_eq!(pool.revision(), rev1);
+        assert_eq!(pool.revision_token(), tok1);
+
+        // An external SQLite connection (simulating CLI mutation) invalidates
+        // revision_token without requiring any SQLite query on the pool.
+        let ext = Connection::open(&db_path).unwrap();
+        ext.pragma_update(None, "busy_timeout", 5000).unwrap();
+        create_folder(&ext, "External").unwrap();
+        drop(ext);
+
+        let tok2 = pool.revision_token();
+        assert_ne!(
+            tok2, tok1,
+            "external SQLite write must change revision_token"
+        );
     }
 
     #[test]
