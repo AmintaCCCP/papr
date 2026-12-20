@@ -15,6 +15,7 @@ import type {
   HtmlPreviewResponse,
   HtmlSelectorRecipe,
   HtmlSelectorSuggestion,
+  PodcastSearchResult,
 } from "../types";
 import { ExplorePanel } from "./ExploreDialog";
 import Icon from "./Icon";
@@ -22,7 +23,13 @@ import { RsshubMarketplacePanel } from "./RsshubMarketplaceDialog";
 
 /** Which kind of source the unified Add Source dialog is currently showing. */
 export type AddSourceTab =
-  "feed" | "explore" | "rsshub" | "newsletter" | "import" | "webpage";
+  | "feed"
+  | "podcasts"
+  | "explore"
+  | "rsshub"
+  | "newsletter"
+  | "import"
+  | "webpage";
 
 interface Props {
   onClose: () => void;
@@ -100,6 +107,24 @@ export default function AddFeedDialog({
     queryFn: () => api.searchFeedDirectory(debounced, i18n.language),
     // Only search once there's a meaningful query; the scrape can be slow.
     enabled: tab === "feed" && debounced.length >= 2,
+    staleTime: 60_000,
+  });
+
+  // ── podcast discovery tab state (iTunes Search API) ──
+  const [podcastQuery, setPodcastQuery] = useState("");
+  const [debouncedPodcast, setDebouncedPodcast] = useState("");
+  useEffect(() => {
+    const handle = window.setTimeout(
+      () => setDebouncedPodcast(podcastQuery.trim()),
+      280,
+    );
+    return () => window.clearTimeout(handle);
+  }, [podcastQuery]);
+
+  const podcastSearch = useQuery({
+    queryKey: ["podcast-search", debouncedPodcast, i18n.language],
+    queryFn: () => api.searchPodcasts(debouncedPodcast, i18n.language),
+    enabled: tab === "podcasts" && debouncedPodcast.length >= 2,
     staleTime: 60_000,
   });
 
@@ -563,6 +588,15 @@ export default function AddFeedDialog({
             >
               {t("addFeed.tabWebPage")}
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "podcasts"}
+              className={`seg-btn${tab === "podcasts" ? " active" : ""}`}
+              onClick={() => setTab("podcasts")}
+            >
+              {t("addFeed.tabPodcasts")}
+            </button>
           </div>
         </div>
 
@@ -652,6 +686,72 @@ export default function AddFeedDialog({
                       {t("addFeed.buildHtmlFeed")}
                     </button>
                   )}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : tab === "podcasts" ? (
+          <div className="add-source-form-body">
+            <div className="add-source-form-inner">
+              <p className="modal-hint">{t("addFeed.podcastHint")}</p>
+              <input
+                className="modal-input"
+                type="text"
+                // biome-ignore lint/a11y/noAutofocus: intentional focus management for podcast search input
+                autoFocus
+                placeholder={t("addFeed.podcastPlaceholder")}
+                aria-label={t("addFeed.podcastSearchLabel")}
+                {...NO_AUTOCORRECT}
+                value={podcastQuery}
+                onChange={(e) => setPodcastQuery(e.target.value)}
+              />
+
+              {debouncedPodcast.length >= 2 && (
+                <div
+                  className="discover-results podcast-search-results"
+                  role="listbox"
+                >
+                  {podcastSearch.isLoading && (
+                    <div className="discover-empty">
+                      {t("addFeed.podcastSearching")}
+                    </div>
+                  )}
+                  {!podcastSearch.isLoading && podcastSearch.isError && (
+                    <div className="discover-empty">
+                      {t("addFeed.podcastError")}
+                    </div>
+                  )}
+                  {!podcastSearch.isLoading &&
+                    !podcastSearch.isError &&
+                    (podcastSearch.data?.length ?? 0) === 0 && (
+                      <div className="discover-empty">
+                        {t("addFeed.podcastNoResults")}
+                      </div>
+                    )}
+                  {(podcastSearch.data ?? []).map((p) => (
+                    <PodcastResultRow
+                      key={p.feedUrl}
+                      result={p}
+                      disabled={add.isPending}
+                      onSubscribe={() => {
+                        if (!add.isPending) add.mutate(p.feedUrl);
+                      }}
+                      addLabel={t("addFeed.discoverAdd")}
+                      episodesLabel={
+                        p.trackCount != null
+                          ? t("addFeed.podcastEpisodes", {
+                              count: p.trackCount,
+                            })
+                          : null
+                      }
+                    />
+                  ))}
+                </div>
+              )}
+
+              {add.isError && (
+                <div className="modal-error" style={{ marginTop: 8 }}>
+                  {errorText(add.error)}
                 </div>
               )}
             </div>
@@ -1191,7 +1291,7 @@ export default function AddFeedDialog({
           )}
 
           <div className="add-source-footer-actions">
-            {tab === "explore" || tab === "rsshub" ? (
+            {tab === "explore" || tab === "rsshub" || tab === "podcasts" ? (
               <button type="button" className="s-btn" onClick={onClose}>
                 {t("common.done")}
               </button>
@@ -1292,6 +1392,64 @@ function DiscoverRow({
         )}
         {!result.description && (
           <span className="discover-desc discover-url">{result.feedUrl}</span>
+        )}
+      </div>
+      <button
+        type="button"
+        className="s-btn discover-add"
+        onClick={onSubscribe}
+        disabled={disabled}
+        aria-label={`${addLabel} — ${result.title}`}
+      >
+        <Icon name="plus" size={11} />
+        {addLabel}
+      </button>
+    </div>
+  );
+}
+
+/** One podcast search result row with artwork, author, episode count, and subscribe button. */
+function PodcastResultRow({
+  result,
+  disabled,
+  onSubscribe,
+  addLabel,
+  episodesLabel,
+}: {
+  result: PodcastSearchResult;
+  disabled: boolean;
+  onSubscribe: () => void;
+  addLabel: string;
+  episodesLabel: string | null;
+}) {
+  const metaParts = [result.author, result.description, episodesLabel].filter(
+    Boolean,
+  );
+  return (
+    // biome-ignore lint/a11y/useFocusableInteractive: matches DiscoverRow listbox option semantics
+    <div
+      className="discover-row podcast-result-row"
+      role="option"
+      aria-selected={false}
+    >
+      {result.artworkUrl ? (
+        <img
+          className="podcast-result-art"
+          src={result.artworkUrl}
+          alt=""
+          width={40}
+          height={40}
+          loading="lazy"
+        />
+      ) : (
+        <span className="podcast-result-art podcast-result-art-fallback">
+          <Icon name="headphones" size={16} />
+        </span>
+      )}
+      <div className="discover-text">
+        <span className="discover-title">{result.title}</span>
+        {metaParts.length > 0 && (
+          <span className="discover-desc">{metaParts.join(" · ")}</span>
         )}
       </div>
       <button

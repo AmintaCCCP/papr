@@ -36,6 +36,13 @@ import {
 } from "../lib/parsers";
 import { isMac } from "../lib/platform";
 import {
+  formatDurationBadge,
+  formatTimestamp,
+  linkifyTimestampsInHtml,
+  parseChaptersFromShowNotes,
+  parseTranscriptCuesFromHtml,
+} from "../lib/podcast";
+import {
   enhanceArticleHtml,
   hasCodeBlocks,
   hasMathDelimiters,
@@ -52,8 +59,9 @@ import {
   hasReadableTextInElement,
   hasReadableTextInHtml,
 } from "../lib/tts";
-import { usePlayer } from "../player";
+import { type AudioTrack, usePlayer } from "../player";
 import {
+  type PodcastTab,
   type PreferredTranslationMode,
   type ReaderTranslationMode,
   useUi,
@@ -67,6 +75,8 @@ import Icon from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
 import Lightbox from "./Lightbox";
 import MutePhrasePopover from "./MutePhrasePopover";
+import PodcastStudyPanel from "./PodcastStudyPanel";
+import PodcastTranscriptView from "./PodcastTranscriptView";
 import ReaderTypographyPopover from "./ReaderTypographyPopover";
 import RelatedArticles from "./RelatedArticles";
 import TagPicker from "./TagPicker";
@@ -725,8 +735,12 @@ function Reader({ onToast }: Props) {
   // effect), so dismissing the card keeps it closed for this article.
   const autoSummarizedRef = useRef<number | null>(null);
   const playTrack = usePlayer((s) => s.play);
+  const playAndSeek = usePlayer((s) => s.playAndSeek);
+  const enqueueTrack = usePlayer((s) => s.enqueue);
   const playerTrack = usePlayer((s) => s.track);
   const playerPlaying = usePlayer((s) => s.playing);
+  const playerQueue = usePlayer((s) => s.queue);
+  const playerCurrentTime = usePlayer((s) => s.currentTime);
   const ttsSentenceIndex = usePlayer((s) => s.sentenceIndex);
   const ttsAutoScroll = usePlayer((s) => s.autoScroll);
   const jumpToSentence = usePlayer((s) => s.jumpToSentence);
@@ -1573,10 +1587,159 @@ function Reader({ onToast }: Props) {
   useEffect(() => {
     if (readerView === "web") setTypoOpen(false);
   }, [readerView]);
-  const bodyHtml = useMemo(
-    () => ({ __html: displayBody || noContentHtml }),
-    [displayBody, noContentHtml],
+
+  const audioEnclosures = useMemo(
+    () => (a?.enclosures ?? []).filter((e) => e.mimeType?.startsWith("audio")),
+    [a?.enclosures],
   );
+  const primaryAudioTrack = useMemo<AudioTrack | null>(() => {
+    if (!a || audioEnclosures.length === 0) return null;
+    return {
+      kind: "audio",
+      articleId: a.id,
+      feedId: a.feedId,
+      title: a.title,
+      feedTitle: a.feedTitle,
+      src: audioEnclosures[0].url,
+      artwork: a.imageUrl,
+      durationSecs: a.durationSecs ?? null,
+    };
+  }, [a, audioEnclosures]);
+  const podcastCues = useMemo(
+    () => parseTranscriptCuesFromHtml(a?.extractedHtml),
+    [a?.extractedHtml],
+  );
+  const hasPodcastTranscript = podcastCues.length > 0;
+  const canLoadPodcastTranscript =
+    Boolean(a?.transcriptUrl) && !hasPodcastTranscript;
+  const podcastChapters = useMemo(
+    () => (primaryAudioTrack ? parseChaptersFromShowNotes(a?.contentHtml) : []),
+    [primaryAudioTrack, a?.contentHtml],
+  );
+  const prefs = useUi((s) => s.prefs);
+  const [podcastView, setPodcastView] = useState<PodcastTab>("shownotes");
+  const [chaptersOpen, setChaptersOpen] = useState(false);
+  const chaptersWrapRef = useRef<HTMLDivElement>(null);
+  const podcastAutoTranslatedRef = useRef<number | null>(null);
+  const podcastSubtitleInitRef = useRef<number | null>(null);
+
+  // Reset podcast sub-view & chapters popover when switching articles,
+  // honoring the user's Podcast Settings (`podcastDefaultTab` + `podcastStudyTabsEnabled`).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: id intentionally triggers per-article reset
+  useEffect(() => {
+    setChaptersOpen(false);
+    const preferred = prefs.podcastDefaultTab;
+    const studyEnabled = prefs.podcastStudyTabsEnabled;
+    if (
+      studyEnabled &&
+      (preferred === "guide" || preferred === "deepread") &&
+      primaryAudioTrack
+    ) {
+      setPodcastView(preferred);
+    } else if (preferred === "shownotes") {
+      setPodcastView("shownotes");
+    } else if (hasPodcastTranscript) {
+      setPodcastView("transcript");
+    } else {
+      setPodcastView("shownotes");
+    }
+  }, [
+    id,
+    hasPodcastTranscript,
+    primaryAudioTrack,
+    prefs.podcastDefaultTab,
+    prefs.podcastStudyTabsEnabled,
+  ]);
+
+  // Apply default podcast subtitle display mode & optional auto-translate once
+  // per episode when a transcript is present.
+  useEffect(() => {
+    if (!a || !hasPodcastTranscript) return;
+    if (podcastSubtitleInitRef.current !== a.id) {
+      podcastSubtitleInitRef.current = a.id;
+      if (prefs.podcastSubtitleMode !== "original" && hasTranslation) {
+        setTranslationMode(prefs.podcastSubtitleMode);
+      }
+    }
+    if (
+      prefs.podcastAutoTranslate &&
+      podcastAutoTranslatedRef.current !== a.id &&
+      !hasTranslation &&
+      !translating &&
+      !extractionBlocking
+    ) {
+      podcastAutoTranslatedRef.current = a.id;
+      startTranslate(a.id, targetLang, engine, false);
+      setTranslationMode(
+        prefs.podcastSubtitleMode === "original"
+          ? "bilingual"
+          : prefs.podcastSubtitleMode,
+      );
+    }
+  }, [
+    a,
+    hasPodcastTranscript,
+    hasTranslation,
+    translating,
+    extractionBlocking,
+    prefs.podcastSubtitleMode,
+    prefs.podcastAutoTranslate,
+    targetLang,
+    engine,
+    startTranslate,
+  ]);
+
+  useEffect(() => {
+    if (!chaptersOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (
+        chaptersWrapRef.current &&
+        !chaptersWrapRef.current.contains(e.target as Node)
+      ) {
+        setChaptersOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setChaptersOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [chaptersOpen]);
+
+  const loadPodcastTranscript = useMutation({
+    mutationFn: (articleId: number) => api.fetchPodcastTranscript(articleId),
+    onSuccess: (_res, articleId) => {
+      void qc.invalidateQueries({ queryKey: ["article", articleId] });
+      if (useUi.getState().selectedArticleId !== articleId) return;
+      setShowExtracted(true);
+      setPodcastView("transcript");
+    },
+    onError: (err) => {
+      onToast(errorText(err));
+    },
+  });
+
+  const bodyHtml = useMemo(() => {
+    const raw = displayBody || noContentHtml;
+    if (
+      primaryAudioTrack &&
+      displayBody &&
+      !(hasPodcastTranscript && podcastView === "transcript")
+    ) {
+      return { __html: linkifyTimestampsInHtml(raw) };
+    }
+    return { __html: raw };
+  }, [
+    displayBody,
+    noContentHtml,
+    primaryAudioTrack,
+    hasPodcastTranscript,
+    podcastView,
+  ]);
   const hasBilingualBlocksInBody =
     translationMode === "bilingual" &&
     /class\s*=\s*["'][^"']*\bpapr-bilingual-tr\b/.test(bilingualBody);
@@ -2544,6 +2707,23 @@ function Reader({ onToast }: Props) {
         }
       }
     }
+    const podTsBtn = target.closest(
+      "button[data-podcast-start]",
+    ) as HTMLButtonElement | null;
+    if (podTsBtn && root?.contains(podTsBtn) && primaryAudioTrack) {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) {
+        const raw = podTsBtn.dataset.podcastStart ?? "";
+        if (/^\d+$/.test(raw)) {
+          const seconds = Number.parseInt(raw, 10);
+          if (Number.isFinite(seconds) && seconds >= 0) {
+            e.preventDefault();
+            playAndSeek(primaryAudioTrack, seconds);
+            return;
+          }
+        }
+      }
+    }
     const img = target.closest("img") as HTMLImageElement | null;
     if (img && root?.contains(img)) {
       // Use the src the DOM actually renders — a proxied data: URL when the
@@ -2851,6 +3031,17 @@ function Reader({ onToast }: Props) {
   const selectTranslationMode = (mode: PreferredTranslationMode) => {
     setTranslationMode(mode);
     setPref({ translationDisplayMode: mode });
+  };
+
+  const selectPodcastSubtitleMode = (mode: ReaderTranslationMode) => {
+    if (mode === "original") {
+      setTranslationMode("original");
+      return;
+    }
+    setTranslationMode(mode);
+    if (!hasTranslation && !translating && canTranslate) {
+      startTranslate(a.id, targetLang, engine, false);
+    }
   };
 
   const rescueFromTriage = async () => {
@@ -3861,25 +4052,30 @@ function Reader({ onToast }: Props) {
               )
             )}
 
-            {a.enclosures
-              .filter((e) => e.mimeType?.startsWith("audio"))
-              .map((e, i) => {
-                const isPlaying = playingSrc === e.url;
-                return (
+            {audioEnclosures.map((e, i) => {
+              const isPlaying = playingSrc === e.url;
+              const trackForEnclosure: AudioTrack = {
+                kind: "audio",
+                articleId: a.id,
+                feedId: a.feedId,
+                title: a.title,
+                feedTitle: a.feedTitle,
+                src: e.url,
+                artwork: a.imageUrl,
+                durationSecs: a.durationSecs ?? null,
+              };
+              const isQueued = playerQueue.some((q) => q.articleId === a.id);
+              const durBadge =
+                i === 0 ? formatDurationBadge(a.durationSecs) : null;
+              const isThisEpisodePlaying =
+                playerTrack?.kind === "audio" && playerTrack.articleId === a.id;
+              return (
+                // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
+                <div className="episode-bar" key={`a${i}`}>
                   <button
                     type="button"
                     className={`episode ${isPlaying ? "playing" : ""}`}
-                    // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                    key={`a${i}`}
-                    onClick={() =>
-                      playTrack({
-                        kind: "audio",
-                        articleId: a.id,
-                        title: a.title,
-                        feedTitle: a.feedTitle,
-                        src: e.url,
-                      })
-                    }
+                    onClick={() => playTrack(trackForEnclosure)}
                   >
                     <span className="episode-play">
                       <Icon name={isPlaying ? "pause" : "play"} size={15} />
@@ -3889,9 +4085,178 @@ function Reader({ onToast }: Props) {
                         ? t("reader.episodePlaying")
                         : t("reader.episodePlay")}
                     </span>
+                    {durBadge && (
+                      <span className="episode-duration">{durBadge}</span>
+                    )}
                   </button>
-                );
-              })}
+
+                  <div className="episode-bar-actions">
+                    <button
+                      type="button"
+                      className={`episode-action-btn${isQueued ? " active" : ""}`}
+                      onClick={() => {
+                        enqueueTrack(trackForEnclosure);
+                        onToast(t("reader.podcastQueued"));
+                      }}
+                      title={t("reader.podcastAddQueue")}
+                    >
+                      <Icon name={isQueued ? "check" : "plus"} size={12} />
+                      <span>
+                        {isQueued
+                          ? t("reader.podcastInQueue")
+                          : t("reader.podcastQueue")}
+                      </span>
+                    </button>
+
+                    {i === 0 && podcastChapters.length >= 2 && (
+                      <div
+                        className="podcast-chapters-wrap"
+                        ref={chaptersWrapRef}
+                      >
+                        <button
+                          type="button"
+                          className={`episode-action-btn${chaptersOpen ? " active" : ""}`}
+                          onClick={() => setChaptersOpen((v) => !v)}
+                          aria-expanded={chaptersOpen}
+                        >
+                          <Icon name="list" size={12} />
+                          <span>
+                            {t("reader.podcastChapters", {
+                              count: podcastChapters.length,
+                            })}
+                          </span>
+                        </button>
+                        {chaptersOpen && (
+                          <div
+                            className="podcast-chapters-popover"
+                            role="menu"
+                            aria-label={t("reader.podcastChaptersLabel")}
+                          >
+                            <div className="podcast-chapters-header">
+                              {t("reader.podcastChaptersLabel")}
+                            </div>
+                            <ul className="podcast-chapters-list">
+                              {podcastChapters.map((ch, idx) => {
+                                const nextStart =
+                                  idx + 1 < podcastChapters.length
+                                    ? podcastChapters[idx + 1].startSec
+                                    : Number.POSITIVE_INFINITY;
+                                const isCurrent =
+                                  isThisEpisodePlaying &&
+                                  playerCurrentTime >= ch.startSec &&
+                                  playerCurrentTime < nextStart;
+                                return (
+                                  <li key={ch.startSec}>
+                                    <button
+                                      type="button"
+                                      role="menuitem"
+                                      className={`podcast-chapter-item${isCurrent ? " is-active" : ""}`}
+                                      onClick={() => {
+                                        playAndSeek(
+                                          trackForEnclosure,
+                                          ch.startSec,
+                                        );
+                                        setChaptersOpen(false);
+                                      }}
+                                    >
+                                      <span className="podcast-chapter-ts">
+                                        {formatTimestamp(ch.startSec)}
+                                      </span>
+                                      <span className="podcast-chapter-title">
+                                        {ch.title}
+                                      </span>
+                                    </button>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {i === 0 &&
+                      (hasPodcastTranscript ||
+                        prefs.podcastStudyTabsEnabled) && (
+                        <div
+                          className="podcast-view-seg"
+                          role="tablist"
+                          aria-label={t("reader.podcastViewMode")}
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={podcastView === "shownotes"}
+                            className={podcastView === "shownotes" ? "on" : ""}
+                            onClick={() => {
+                              setPodcastView("shownotes");
+                              setShowExtracted(false);
+                            }}
+                          >
+                            {t("reader.podcastShowNotes")}
+                          </button>
+                          {hasPodcastTranscript && (
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={podcastView === "transcript"}
+                              className={
+                                podcastView === "transcript" ? "on" : ""
+                              }
+                              onClick={() => {
+                                setPodcastView("transcript");
+                                setShowExtracted(true);
+                              }}
+                            >
+                              {t("reader.podcastTranscript")}
+                            </button>
+                          )}
+                          {prefs.podcastStudyTabsEnabled && (
+                            <>
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={podcastView === "guide"}
+                                className={podcastView === "guide" ? "on" : ""}
+                                onClick={() => setPodcastView("guide")}
+                              >
+                                {t("reader.podcastGuide")}
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={podcastView === "deepread"}
+                                className={
+                                  podcastView === "deepread" ? "on" : ""
+                                }
+                                onClick={() => setPodcastView("deepread")}
+                              >
+                                {t("reader.podcastDeepRead")}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
+
+                    {i === 0 && canLoadPodcastTranscript && (
+                      <button
+                        type="button"
+                        className="episode-action-btn"
+                        disabled={loadPodcastTranscript.isPending}
+                        onClick={() => loadPodcastTranscript.mutate(a.id)}
+                      >
+                        <Icon name="text" size={12} />
+                        <span>
+                          {loadPodcastTranscript.isPending
+                            ? t("reader.podcastLoadingTranscript")
+                            : t("reader.podcastLoadTranscript")}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
             {a.enclosures
               .filter((e) => e.mimeType?.startsWith("video"))
               .map((e, i) => (
@@ -3902,100 +4267,145 @@ function Reader({ onToast }: Props) {
                 </div>
               ))}
 
-            {showToggle && (
-              // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
-              <div
-                className="tr-toggle"
-                role="group"
-                aria-label={t("reader.tbTranslate")}
-              >
-                <div className="tr-seg">
-                  <button
-                    type="button"
-                    className={translationMode === "original" ? "on" : ""}
-                    aria-pressed={translationMode === "original"}
-                    onClick={() => setTranslationMode("original")}
-                  >
-                    {t("reader.original")}
-                  </button>
-                  <button
-                    type="button"
-                    className={translationMode === "bilingual" ? "on" : ""}
-                    aria-pressed={translationMode === "bilingual"}
-                    onClick={() => selectTranslationMode("bilingual")}
-                  >
-                    {t("reader.bilingual")}
-                  </button>
-                  <button
-                    type="button"
-                    className={translationMode === "translation" ? "on" : ""}
-                    aria-pressed={translationMode === "translation"}
-                    onClick={() => selectTranslationMode("translation")}
-                  >
-                    {t("reader.translation")}
-                  </button>
-                </div>
-                {/* Temporary per-article switchers — change engine or language for
+            {showToggle &&
+              !(hasPodcastTranscript && podcastView === "transcript") &&
+              podcastView !== "guide" &&
+              podcastView !== "deepread" && (
+                // biome-ignore lint/a11y/useSemanticElements: pre-existing accessibility pattern preserved during Biome adoption
+                <div
+                  className="tr-toggle"
+                  role="group"
+                  aria-label={t("reader.tbTranslate")}
+                >
+                  <div className="tr-seg">
+                    <button
+                      type="button"
+                      className={translationMode === "original" ? "on" : ""}
+                      aria-pressed={translationMode === "original"}
+                      onClick={() => setTranslationMode("original")}
+                    >
+                      {t("reader.original")}
+                    </button>
+                    <button
+                      type="button"
+                      className={translationMode === "bilingual" ? "on" : ""}
+                      aria-pressed={translationMode === "bilingual"}
+                      onClick={() => selectTranslationMode("bilingual")}
+                    >
+                      {t("reader.bilingual")}
+                    </button>
+                    <button
+                      type="button"
+                      className={translationMode === "translation" ? "on" : ""}
+                      aria-pressed={translationMode === "translation"}
+                      onClick={() => selectTranslationMode("translation")}
+                    >
+                      {t("reader.translation")}
+                    </button>
+                  </div>
+                  {/* Temporary per-article switchers — change engine or language for
                   this translation only, without touching the configured defaults;
                   switching re-translates with the new choice straight away. */}
-                <select
-                  className="s-select tr-sel"
-                  value={engine}
-                  aria-label={t("reader.translateEngine")}
-                  onChange={(e) => {
-                    setTmpEngine(e.target.value);
-                    run(targetLang, e.target.value, true);
-                  }}
-                >
-                  <option value="llm">{t("reader.translateEngineLlm")}</option>
-                  <option value="google">Google</option>
-                  <option value="deepl">DeepL</option>
-                  <option value="bing">Bing</option>
-                </select>
-                <select
-                  className="s-select tr-sel"
-                  value={targetLang}
-                  aria-label={t("reader.translateTitle")}
-                  onChange={(e) => {
-                    setTmpLang(e.target.value);
-                    run(e.target.value, engine);
-                  }}
-                >
-                  {LANGUAGES.map((l) => (
-                    <option key={l.code} value={l.code}>
-                      {l.label}
-                    </option>
-                  ))}
-                </select>
-                {isLegacyCachedOnly && (
-                  <button
-                    type="button"
-                    className="tr-retranslate"
-                    onClick={() => run(targetLang, engine, true)}
+                  <select
+                    className="s-select tr-sel"
+                    value={engine}
+                    aria-label={t("reader.translateEngine")}
+                    onChange={(e) => {
+                      setTmpEngine(e.target.value);
+                      run(targetLang, e.target.value, true);
+                    }}
                   >
-                    {t("reader.retranslateBilingual")}
-                  </button>
-                )}
-                {translating && (
-                  <span className="tr-progress">
-                    {t("reader.translating")}
-                    {jobForTarget &&
-                      jobForTarget.total > 0 &&
-                      ` ${jobForTarget.done}/${jobForTarget.total}`}
-                  </span>
-                )}
-              </div>
-            )}
+                    <option value="llm">
+                      {t("reader.translateEngineLlm")}
+                    </option>
+                    <option value="google">Google</option>
+                    <option value="deepl">DeepL</option>
+                    <option value="bing">Bing</option>
+                  </select>
+                  <select
+                    className="s-select tr-sel"
+                    value={targetLang}
+                    aria-label={t("reader.translateTitle")}
+                    onChange={(e) => {
+                      setTmpLang(e.target.value);
+                      run(e.target.value, engine);
+                    }}
+                  >
+                    {LANGUAGES.map((l) => (
+                      <option key={l.code} value={l.code}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                  {isLegacyCachedOnly && (
+                    <button
+                      type="button"
+                      className="tr-retranslate"
+                      onClick={() => run(targetLang, engine, true)}
+                    >
+                      {t("reader.retranslateBilingual")}
+                    </button>
+                  )}
+                  {translating && (
+                    <span className="tr-progress">
+                      {t("reader.translating")}
+                      {jobForTarget &&
+                        jobForTarget.total > 0 &&
+                        ` ${jobForTarget.done}/${jobForTarget.total}`}
+                    </span>
+                  )}
+                </div>
+              )}
 
-            {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
-            {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
-            <div
-              className="article-body"
-              ref={bodyRef}
-              onClick={handleBodyClick}
-              // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
-              dangerouslySetInnerHTML={bodyHtml}
-            />
+            {primaryAudioTrack &&
+            prefs.podcastStudyTabsEnabled &&
+            (podcastView === "guide" || podcastView === "deepread") ? (
+              <div
+                className="article-body podcast-study-body-wrap"
+                ref={bodyRef}
+              >
+                <PodcastStudyPanel
+                  key={`${a.id}-${podcastView}`}
+                  kind={podcastView}
+                  article={a}
+                  audioTrack={primaryAudioTrack}
+                  showInlineTimestamps={prefs.podcastShowInlineTimestamps}
+                />
+              </div>
+            ) : hasPodcastTranscript && podcastView === "transcript" ? (
+              <div
+                className="article-body podcast-transcript-body"
+                ref={bodyRef}
+              >
+                <PodcastTranscriptView
+                  articleId={a.id}
+                  articleTitle={a.title}
+                  cues={podcastCues}
+                  audioTrack={primaryAudioTrack}
+                  translationMode={translationMode}
+                  translatedBlocks={translatedBlocks}
+                  translating={translating}
+                  translationProgress={
+                    jobForTarget
+                      ? { done: jobForTarget.done, total: jobForTarget.total }
+                      : null
+                  }
+                  onSelectTranslationMode={selectPodcastSubtitleMode}
+                  autoFollowDefault={prefs.podcastAutoFollow}
+                  scrollContainerRef={scrollRef}
+                />
+              </div>
+            ) : (
+              /* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */
+              /* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */
+              <div
+                className="article-body"
+                ref={bodyRef}
+                onClick={handleBodyClick}
+                // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
+                dangerouslySetInnerHTML={bodyHtml}
+              />
+            )}
           </article>
           {ttsOverlayRects.length > 0 && (
             <div className="tts-hl-overlay" aria-hidden="true">

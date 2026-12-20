@@ -87,6 +87,7 @@ fn seed_db(prefix: &str) -> SeededDb {
             image_url: None,
             published_at: Some("2026-06-20T10:00:00Z".into()),
             enclosures: vec![],
+            ..Default::default()
         },
         false,
         &[],
@@ -107,6 +108,7 @@ fn seed_db(prefix: &str) -> SeededDb {
             image_url: None,
             published_at: Some("2026-06-19T09:00:00Z".into()),
             enclosures: vec![],
+            ..Default::default()
         },
         false,
         &[],
