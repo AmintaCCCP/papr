@@ -284,7 +284,13 @@
     "actionTriageFilterUntriaged": "分诊筛选：未分诊",
     "actionTriageFilterLow": "分诊筛选：低分待审",
     "actionTriageToggleDrawer": "展开/收起低分待审抽屉",
-    "actionTriageRescue": "救回所选低分文章"
+    "actionTriageRescue": "救回所选低分文章",
+    "actionOpenHighlights": "打开高亮笔记库",
+    "actionReadAloud": "朗读当前文章",
+    "actionToggleOutline": "切换文章目录",
+    "actionToggleTypography": "阅读排版设置",
+    "actionToggleTranslate": "切换翻译 / 双语对照",
+    "actionKeyboardShortcuts": "键盘快捷键"
   },
   "ai": {
     "title": "AI 助手",
@@ -973,6 +979,7 @@
       "refreshAll": "刷新所有订阅源",
       "addFeed": "添加订阅源",
       "openSettings": "设置",
+      "keyboardShortcuts": "键盘快捷键",
       "overlayTitle": "键盘快捷键",
       "overlayHint": "按 ? 或 Esc 关闭"
     },

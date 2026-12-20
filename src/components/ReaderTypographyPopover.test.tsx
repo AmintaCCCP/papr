@@ -186,9 +186,17 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     expect(useUi.getState().readerSize).toBe(READER_DEFAULTS.readerSize);
     expect(useUi.getState().readerAlign).toBe(READER_DEFAULTS.readerAlign);
 
-    // Escape closes popover
+    // Popover carries the shared overlay contract attribute
+    expect(dialog.getAttribute("data-papr-overlay")).toBe("popover");
+
+    // IME Escape does not close popover
+    fireEvent.keyDown(document, { key: "Escape", isComposing: true });
+    expect(screen.getByRole("dialog")).toBeTruthy();
+
+    // Escape closes popover and restores focus to the Aa trigger button
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(aaBtn);
 
     // Reopen and close via outside click
     fireEvent.click(aaBtn);

@@ -5,6 +5,7 @@ import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isComposingKey } from "../lib/ime";
+import { registerOverlayEscape } from "../lib/overlay";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { useUi } from "../store";
 import { reportError } from "../toast";
@@ -70,13 +71,17 @@ export default function TopicHealthDialog({
   // Escape closes the dialog wherever focus sits inside it; an IME candidate
   // cancel (isComposingKey) must not.
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(onClose);
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
       e.preventDefault();
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      unregisterEscape();
+    };
   }, [onClose]);
 
   const refreshAll = async () => {
@@ -159,7 +164,11 @@ export default function TopicHealthDialog({
   const pct = (n: number) => (total > 0 ? Math.round((n / total) * 100) : 0);
 
   return (
-    <div className="settings-backdrop" {...backdropProps}>
+    <div
+      className="settings-backdrop"
+      data-papr-overlay="modal"
+      {...backdropProps}
+    >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="settings-window topic-health-window"
