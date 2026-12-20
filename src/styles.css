@@ -1994,6 +1994,29 @@ button.art:focus-visible {
   min-width: 30px;
   padding: 0 7px;
 }
+.tb-btn.tb-yt-signin {
+  width: auto;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink-2);
+  font-family: var(--ui);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.tb-btn.tb-yt-signin:hover,
+.tb-btn.tb-yt-signin:focus-visible {
+  background: var(--hover);
+  color: var(--ink);
+}
+.tb-btn.tb-yt-signin.is-signed-in {
+  border-color: var(--hair);
+  background: transparent;
+  color: var(--muted);
+}
 .reader-typo-pop {
   position: fixed;
   z-index: 90;
@@ -2453,21 +2476,23 @@ button.art:focus-visible {
 }
 .reader-yt-bar-util {
   appearance: none;
-  border: 0;
-  background: transparent;
-  padding: 3px 7px;
+  border: 1px solid var(--hair-strong);
+  background: var(--reader);
+  padding: 3px 9px;
   border-radius: 5px;
   font-family: var(--ui);
   font-size: 12px;
   font-weight: 500;
-  color: var(--muted);
+  color: var(--ink-2);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  white-space: nowrap;
   transition:
     color 120ms ease,
-    background-color 120ms ease;
+    background-color 120ms ease,
+    border-color 120ms ease;
 }
 .reader-yt-bar-util-icon {
   width: 24px;
@@ -2478,6 +2503,7 @@ button.art:focus-visible {
 .reader-yt-bar-util:focus-visible {
   color: var(--ink);
   background: var(--hover);
+  border-color: var(--muted-2);
   outline: none;
 }
 .reader-yt-bar-action {

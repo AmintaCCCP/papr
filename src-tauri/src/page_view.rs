@@ -19,14 +19,34 @@
 //! Built on Tauri's `unstable` child-webview API; see `Cargo.toml`.
 
 use tauri::{
-    webview::WebviewBuilder, AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl,
+    webview::{NewWindowResponse, WebviewBuilder},
+    AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl,
 };
+use tauri_plugin_opener::OpenerExt;
 
 /// Label of the single, reused original-page child webview.
 const LABEL: &str = "page-view";
 
 fn parse_url(url: &str) -> Result<url::Url, String> {
     url.parse().map_err(|_| format!("invalid url: {url}"))
+}
+
+/// Reload the original-page child webview if it is currently showing a YouTube
+/// page (e.g. after completing sign-in in `yt-signin`).
+pub(crate) fn reload_if_youtube(app: &AppHandle) {
+    let Some(view) = app.get_webview(LABEL) else {
+        return;
+    };
+    let is_yt = view
+        .url()
+        .ok()
+        .and_then(|u| u.host_str().map(crate::yt_embed::is_youtube_host))
+        .unwrap_or(false);
+    if is_yt {
+        if let Err(err) = view.reload() {
+            log::debug!("Failed to reload YouTube page-view: {err}");
+        }
+    }
 }
 
 /// Show the original page at `url` over the given reading-area rectangle.
@@ -55,7 +75,26 @@ pub async fn open_page_view(
     // `get_window` / `add_child` are part of the `unstable` feature. The main
     // WebviewWindow's underlying Window shares its "main" label.
     let window = app.get_window("main").ok_or("main window not found")?;
-    let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(parsed));
+    let app_popup = app.clone();
+    let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(parsed))
+        .user_agent(crate::yt_embed::youtube_browser_user_agent())
+        .on_new_window(move |popup_url, _features| {
+            if crate::yt_embed::is_youtube_interactive_signin_url(&popup_url) {
+                let app_task = app_popup.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) =
+                        crate::yt_embed::open_youtube_signin_window(&app_task, Some(popup_url))
+                    {
+                        log::warn!("Failed to open YouTube sign-in window from page-view: {err}");
+                    }
+                });
+            } else if matches!(popup_url.scheme(), "http" | "https") {
+                let _ = app_popup
+                    .opener()
+                    .open_url(popup_url.as_str(), None::<&str>);
+            }
+            NewWindowResponse::Deny
+        });
     window
         .add_child(builder, position, size)
         .map_err(|e| e.to_string())?;

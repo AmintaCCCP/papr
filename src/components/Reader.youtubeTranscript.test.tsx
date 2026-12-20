@@ -854,13 +854,19 @@ describe("Reader YouTube jump-to-time transcript", () => {
       return btn as HTMLButtonElement;
     });
 
+    // Sticky top toolbar also exposes Sign in so it is always visible above the fold.
+    const toolbarSignInBtn =
+      container.querySelector<HTMLButtonElement>(".tb-yt-signin");
+    expect(toolbarSignInBtn).not.toBeNull();
+    expect(toolbarSignInBtn?.textContent).toBe("Sign in");
+
     fireEvent.click(signInBtn);
     await waitFor(() => {
       expect(h.openYoutubeSignin).toHaveBeenCalledTimes(1);
     });
 
     const reloadBtn = container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Reload video player"]',
+      '.reader-yt-bar button[aria-label="Reload video player"]',
     )!;
     fireEvent.click(reloadBtn);
     await waitFor(() => {
@@ -882,10 +888,52 @@ describe("Reader YouTube jump-to-time transcript", () => {
         ".reader-yt-bar .reader-yt-bar-util",
       );
       expect(btn?.textContent).toBe("YouTube account");
+      expect(
+        container.querySelector<HTMLButtonElement>(".tb-yt-signin")
+          ?.textContent,
+      ).toBe("YouTube account");
       expect(onToast).toHaveBeenCalledWith(
         "Signed in to YouTube — video reloaded",
       );
     });
+  });
+
+  it("exposes YouTube sign-in and reload controls in web view for YouTube URLs", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    h.getArticle.mockResolvedValue({
+      ...h.youtubeArticleWithTranscript,
+      sourceType: "rss" as const,
+    });
+    h.getYoutubeAuthStatus.mockResolvedValue(false);
+    useUi.setState({ selectedArticleId: 501 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const webToggleBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Open original page here"]',
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    expect(container.querySelector(".tb-yt-signin")).not.toBeNull();
+
+    fireEvent.click(webToggleBtn);
+
+    const webSignInBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-webview-bar .reader-yt-bar-util",
+      );
+      expect(btn).not.toBeNull();
+      expect(btn?.textContent).toBe("Sign in");
+      return btn as HTMLButtonElement;
+    });
+
+    fireEvent.click(webSignInBtn);
+    await waitFor(() => {
+      expect(h.openYoutubeSignin).toHaveBeenCalledTimes(1);
+    });
+    useUi.setState({ readerView: "reader" });
   });
 
   it("does not render desktop-only YouTube sign-in/reload controls outside Tauri", async () => {
@@ -898,5 +946,6 @@ describe("Reader YouTube jump-to-time transcript", () => {
       expect(container.querySelector(".reader-yt-bar")).not.toBeNull();
     });
     expect(container.querySelector(".reader-yt-bar-util")).toBeNull();
+    expect(container.querySelector(".tb-yt-signin")).toBeNull();
   });
 });
