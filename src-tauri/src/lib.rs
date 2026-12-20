@@ -413,6 +413,8 @@ pub fn run() {
             commands::delete_rule,
             commands::preview_rule,
             commands::apply_rule_to_existing,
+            commands::mark_rule_matches_read,
+            commands::mark_articles_read,
             commands::rule_actions_for_article,
             commands::add_newsletter_source,
             commands::create_highlight,

@@ -345,7 +345,10 @@
     "mutePopoverTitle": "屏蔽关键词",
     "muteScopeAll": "全部订阅源",
     "muteScopeFeed": "当前订阅源",
+    "muteBackfillUnread": "同时立即隐藏匹配的未读文章",
     "mutedPhraseToast": "已屏蔽「{{phrase}}」",
+    "mutedPhraseHiddenToast": "已屏蔽「{{phrase}}」· 隐藏 {{count}} 篇未读",
+    "manageFilters": "管理过滤规则",
     "ctxOpenLink": "打开链接",
     "ctxCopyLink": "复制链接地址",
     "ctxCopyArticleLink": "复制文章链接",
@@ -654,6 +657,7 @@
       "webhookLabel": "Webhook",
       "webhookPlaceholder": "选择 Webhook",
       "webhookEmptyHint": "尚未配置自定义 Webhook，请前往「设置 → 集成」添加。",
+      "configureWebhookInIntegrations": "前往集成配置 Webhook",
       "needWebhook": "请选择要触发的 Webhook",
       "notifyHint": "有匹配的新文章到达时发送桌面通知（遵循通知开关与夜间免打扰设置）。",
       "preview": {

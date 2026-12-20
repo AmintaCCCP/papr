@@ -1344,7 +1344,19 @@ export function ToastHost() {
           {item.action.label}
         </button>
       )}
-      {(item.tone === "error" || item.action) && (
+      {item.secondaryAction && (
+        <button
+          type="button"
+          className="toast-action toast-action-secondary"
+          onClick={() => {
+            item.secondaryAction?.run();
+            dismissToast(item.id, "action");
+          }}
+        >
+          {item.secondaryAction.label}
+        </button>
+      )}
+      {(item.tone === "error" || item.action || item.secondaryAction) && (
         <button
           type="button"
           className="toast-dismiss"

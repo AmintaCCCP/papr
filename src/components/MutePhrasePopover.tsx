@@ -9,7 +9,15 @@ import {
 } from "../lib/ruleExpiry";
 import { clampAxis } from "../lib/viewport";
 import { reportError } from "../toast";
+import type { RuleCondition } from "../types";
 import Icon from "./Icon";
+
+export interface MutePhraseResult {
+  phrase: string;
+  ruleId: number;
+  affectedArticleIds: number[];
+  backfilled: boolean;
+}
 
 interface Props {
   phrase: string;
@@ -18,7 +26,7 @@ interface Props {
   feedId: number | null;
   feedTitle: string;
   onClose: () => void;
-  onMuted: (phrase: string) => void;
+  onMuted: (result: MutePhraseResult) => void;
 }
 
 /** Compact Editorial Quiet popover for 2-click timed phrase muting from the
@@ -37,6 +45,7 @@ export default function MutePhrasePopover({
   const ref = useRef<HTMLDivElement>(null);
   const [place, setPlace] = useState({ left: x, top: y });
   const [onlyThisFeed, setOnlyThisFeed] = useState(false);
+  const [backfillUnread, setBackfillUnread] = useState(true);
   const [busy, setBusy] = useState(false);
 
   useLayoutEffect(() => {
@@ -75,10 +84,14 @@ export default function MutePhrasePopover({
     if (!trimmed) return;
     setBusy(true);
     try {
-      await api.createRule(
+      const scopeFeedId = onlyThisFeed && feedId != null ? feedId : null;
+      const conditions: RuleCondition[][] = [
+        [{ field: "any", operator: "contains", value: trimmed }],
+      ];
+      const ruleId = await api.createRule(
         trimmed.slice(0, 60),
-        onlyThisFeed && feedId != null ? feedId : null,
-        [[{ field: "any", operator: "contains", value: trimmed }]],
+        scopeFeedId,
+        conditions,
         "skip",
         [],
         computeExpiresAt(preset),
@@ -86,7 +99,23 @@ export default function MutePhrasePopover({
       );
       qc.invalidateQueries({ queryKey: ["rules"] });
       qc.invalidateQueries({ queryKey: ["ruleActions"] });
-      onMuted(trimmed);
+
+      let affectedArticleIds: number[] = [];
+      if (backfillUnread) {
+        affectedArticleIds = await api.markRuleMatchesRead(
+          scopeFeedId,
+          conditions,
+        );
+        qc.invalidateQueries({ queryKey: ["articles"] });
+        qc.invalidateQueries({ queryKey: ["counts"] });
+        qc.invalidateQueries({ queryKey: ["feeds"] });
+      }
+      onMuted({
+        phrase: trimmed,
+        ruleId,
+        affectedArticleIds,
+        backfilled: backfillUnread,
+      });
       onClose();
     } catch (e) {
       reportError(e);
@@ -142,6 +171,15 @@ export default function MutePhrasePopover({
           </button>
         </div>
       )}
+      <label className="mute-popover-backfill">
+        <input
+          type="checkbox"
+          checked={backfillUnread}
+          disabled={busy}
+          onChange={(e) => setBackfillUnread(e.target.checked)}
+        />
+        <span>{t("reader.muteBackfillUnread")}</span>
+      </label>
       <div className="mute-popover-presets">
         {RULE_DURATION_PRESETS.map((preset) => (
           <button

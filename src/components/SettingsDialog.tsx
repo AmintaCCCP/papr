@@ -417,7 +417,11 @@ export default function SettingsDialog({
               />
             )}
             {section === "filters" && (
-              <FiltersSection feeds={feeds.data ?? []} onToast={onToast} />
+              <FiltersSection
+                feeds={feeds.data ?? []}
+                onToast={onToast}
+                onOpenIntegrations={() => setSection("integrations")}
+              />
             )}
             {section === "sync" && <SyncSection onToast={onToast} />}
             {section === "integrations" && <IntegrationsSection />}
@@ -3959,9 +3963,11 @@ function DangerZone({ onToast }: { onToast: (m: string) => void }) {
 function FiltersSection({
   feeds,
   onToast,
+  onOpenIntegrations,
 }: {
   feeds: Feed[];
   onToast: (m: string) => void;
+  onOpenIntegrations: () => void;
 }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -4113,6 +4119,7 @@ function FiltersSection({
           onCancel={() => setEditing(null)}
           onSaved={afterSaved}
           onToast={onToast}
+          onOpenIntegrations={onOpenIntegrations}
         />
       )}
 
@@ -4138,6 +4145,7 @@ function FiltersSection({
                 onCancel={() => setEditing(null)}
                 onSaved={afterSaved}
                 onToast={onToast}
+                onOpenIntegrations={onOpenIntegrations}
               />
             );
           }
@@ -4194,12 +4202,14 @@ function RuleEditor({
   onCancel,
   onSaved,
   onToast,
+  onOpenIntegrations,
 }: {
   rule: Rule | null;
   feeds: Feed[];
   onCancel: () => void;
   onSaved: () => void;
   onToast: (m: string) => void;
+  onOpenIntegrations?: () => void;
 }) {
   const { t } = useTranslation();
   const [name, setName] = useState(rule?.name ?? "");
@@ -4626,9 +4636,20 @@ function RuleEditor({
               />
             </label>
           ) : (
-            <p className="rule-rewrites-hint">
-              {t("settings.filters.webhookEmptyHint")}
-            </p>
+            <div className="rule-webhook-empty">
+              <p className="rule-rewrites-hint">
+                {t("settings.filters.webhookEmptyHint")}
+              </p>
+              {onOpenIntegrations && (
+                <button
+                  type="button"
+                  className="s-btn"
+                  onClick={onOpenIntegrations}
+                >
+                  {t("settings.filters.configureWebhookInIntegrations")}
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}

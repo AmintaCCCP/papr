@@ -15,6 +15,8 @@ import SettingsDialog from "./SettingsDialog";
 const h = vi.hoisted(() => {
   return {
     listFeeds: vi.fn(async () => []),
+    listRules: vi.fn(async () => []),
+    listTags: vi.fn(async () => []),
     getSetting: vi.fn(async (_key: string): Promise<string | null> => null),
     setSetting: vi.fn(async (_key: string, _value: string) => {}),
     applyNetworkSettings: vi.fn(async () => {}),
@@ -67,6 +69,8 @@ vi.mock("../api", async (importOriginal) => {
   return {
     ...actual,
     listFeeds: h.listFeeds,
+    listRules: h.listRules,
+    listTags: h.listTags,
     getSetting: h.getSetting,
     setSetting: h.setSetting,
     applyNetworkSettings: h.applyNetworkSettings,
@@ -399,6 +403,34 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     await waitFor(() => {
       expect(importBtn.disabled).toBe(false);
       expect(exportBtn.disabled).toBe(false);
+    });
+  });
+
+  it("jumps from RuleEditor empty webhook state directly to Integrations", async () => {
+    const { container, getByRole, findByRole, getByLabelText } =
+      renderDialog("filters");
+
+    const newRuleBtn = await findByRole("button", { name: /New rule/i });
+    fireEvent.click(newRuleBtn);
+
+    // Select the "webhook" action on the native Action <select>.
+    const actionSelect = getByLabelText(
+      i18n.t("settings.filters.thenLabel"),
+    ) as HTMLSelectElement;
+    fireEvent.change(actionSelect, { target: { value: "webhook" } });
+
+    const jumpBtn = getByRole("button", {
+      name: "Configure webhook in Integrations",
+    });
+    expect(jumpBtn).toBeTruthy();
+
+    fireEvent.click(jumpBtn);
+
+    await waitFor(() => {
+      const integrationsTab = container.querySelector(
+        "#settings-nav-integrations",
+      );
+      expect(integrationsTab?.getAttribute("aria-selected")).toBe("true");
     });
   });
 });

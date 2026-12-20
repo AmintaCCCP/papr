@@ -345,7 +345,10 @@
     "mutePopoverTitle": "語句をミュート",
     "muteScopeAll": "すべてのフィード",
     "muteScopeFeed": "このフィード",
+    "muteBackfillUnread": "一致する未読記事も今すぐ非表示にする",
     "mutedPhraseToast": "「{{phrase}}」をミュートしました",
+    "mutedPhraseHiddenToast": "「{{phrase}}」をミュート · 未読 {{count}} 件を非表示",
+    "manageFilters": "フィルターを管理",
     "ctxOpenLink": "リンクを開く",
     "ctxCopyLink": "リンクのアドレスをコピー",
     "ctxCopyArticleLink": "記事のリンクをコピー",
@@ -654,6 +657,7 @@
       "webhookLabel": "Webhook",
       "webhookPlaceholder": "Webhook を選択",
       "webhookEmptyHint": "カスタム Webhook が未設定です。「設定 → 連携」から追加してください。",
+      "configureWebhookInIntegrations": "連携で Webhook を設定",
       "needWebhook": "このルールの Webhook を選択してください",
       "notifyHint": "一致する新着記事が届いたときにデスクトップ通知を送ります（通知設定とおやすみモードに従います）。",
       "preview": {
