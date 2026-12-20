@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isComposingKey } from "../lib/ime";
+import { registerOverlayEscape } from "../lib/overlay";
 
 interface Props {
   title: string;
@@ -38,13 +39,17 @@ export default function ConfirmDialog({
   // `isComposingKey` guard skips the Escape that only cancels an IME
   // candidate window — a stray close must not read as confirmation either.
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(onClose);
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
       e.preventDefault();
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      unregisterEscape();
+    };
   }, [onClose]);
 
   const confirm = () => {

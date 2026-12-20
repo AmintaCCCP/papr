@@ -26,6 +26,7 @@ import {
 } from "../lib/highlightExport";
 import { isComposingKey } from "../lib/ime";
 import { parseIntegrations } from "../lib/integrations";
+import { registerOverlayEscape } from "../lib/overlay";
 import { saveTextFile } from "../lib/save";
 import { clampAxis } from "../lib/viewport";
 import { useUi } from "../store";
@@ -150,6 +151,7 @@ export default function HighlightLayer({
   // read Obsidian vault path when opened.
   useEffect(() => {
     if (!exportOpen) return;
+    const unregisterEscape = registerOverlayEscape(() => setExportOpen(false));
     api
       .getSetting("integrations")
       .then((raw) => {
@@ -170,6 +172,7 @@ export default function HighlightLayer({
     return () => {
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
+      unregisterEscape();
     };
   }, [exportOpen]);
 
@@ -581,9 +584,13 @@ function SelectionToolbar({
 
   // A scroll or an outside click ends the selection toolbar.
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(onDismiss);
     const onScroll = () => onDismiss();
     window.addEventListener("scroll", onScroll, true);
-    return () => window.removeEventListener("scroll", onScroll, true);
+    return () => {
+      window.removeEventListener("scroll", onScroll, true);
+      unregisterEscape();
+    };
   }, [onDismiss]);
 
   return (
@@ -679,6 +686,7 @@ function HighlightPopover({
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(onClose);
     const onDown = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) save();
     };
@@ -695,6 +703,7 @@ function HighlightPopover({
       window.clearTimeout(tm);
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
+      unregisterEscape();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

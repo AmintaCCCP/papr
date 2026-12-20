@@ -8,6 +8,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorCode, errorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { registerOverlayEscape } from "../lib/overlay";
 import type {
   DiscoveryResult,
   FoloListPreview,
@@ -441,6 +442,10 @@ export default function AddFeedDialog({
   // `.modal-backdrop` inside this dialog — while one is up it owns Escape, so
   // the outer close stands down rather than tearing down both layers at once.
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(() => {
+      if (dialogRef.current?.querySelector(".modal-backdrop")) return;
+      onClose();
+    });
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
       if (dialogRef.current?.querySelector(".modal-backdrop")) return;
@@ -448,7 +453,10 @@ export default function AddFeedDialog({
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      unregisterEscape();
+    };
   }, [onClose]);
 
   const newsletterReady =

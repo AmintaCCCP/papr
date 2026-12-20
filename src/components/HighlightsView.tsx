@@ -14,6 +14,7 @@ import {
 } from "../lib/highlightExport";
 import { isComposingKey } from "../lib/ime";
 import { parseIntegrations } from "../lib/integrations";
+import { registerOverlayEscape } from "../lib/overlay";
 import { isMac } from "../lib/platform";
 import { saveTextFile } from "../lib/save";
 import { useUi } from "../store";
@@ -90,6 +91,7 @@ export default function HighlightsView({ onToast }: Props) {
   // Dismiss export dropdown on outside click or Escape.
   useEffect(() => {
     if (!exportOpen) return;
+    const unregisterEscape = registerOverlayEscape(() => setExportOpen(false));
     const onDown = (e: MouseEvent) => {
       if (!exportWrapRef.current?.contains(e.target as Node)) {
         setExportOpen(false);
@@ -103,6 +105,7 @@ export default function HighlightsView({ onToast }: Props) {
     return () => {
       document.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
+      unregisterEscape();
     };
   }, [exportOpen]);
 

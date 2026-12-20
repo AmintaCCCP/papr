@@ -7,6 +7,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { feedHost, relTime } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { registerOverlayEscape } from "../lib/overlay";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { formatShortcutKeys, type ShortcutKeyToken } from "../lib/shortcuts";
 import { useUi } from "../store";
@@ -406,6 +407,13 @@ export default function CommandPalette({
   // instead of inline at the JSX site (a conditional hook call would crash
   // React the moment `open` flips).
   const backdropProps = useBackdropClose(onClose);
+
+  // The palette is a modal overlay: Escape must close the topmost overlay via
+  // the shared LIFO stack (its React onKeyDown only covers focus inside it).
+  useEffect(() => {
+    if (!open) return;
+    return registerOverlayEscape(onClose);
+  }, [open, onClose]);
 
   if (!open) return null;
 

@@ -9,6 +9,7 @@ import { useTranslation } from "react-i18next";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isComposingKey } from "../lib/ime";
+import { registerOverlayEscape } from "../lib/overlay";
 import { formatShortcutKey, SHORTCUT_GROUPS } from "../lib/shortcuts";
 import Icon from "./Icon";
 
@@ -23,6 +24,7 @@ export default function ShortcutsOverlay({ onClose }: Props) {
   const backdropProps = useBackdropClose(onClose);
 
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(onClose);
     const onKey = (e: KeyboardEvent) => {
       if (isComposingKey(e) || e.defaultPrevented) return;
       if (
@@ -35,7 +37,10 @@ export default function ShortcutsOverlay({ onClose }: Props) {
       }
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      unregisterEscape();
+    };
   }, [onClose]);
 
   return (
