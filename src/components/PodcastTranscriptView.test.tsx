@@ -132,4 +132,56 @@ describe("PodcastTranscriptView", () => {
     expect(screen.getByText("欢迎回到播客。")).toBeTruthy();
     expect(screen.getByText("今天我们讨论同步文字稿和章节。")).toBeTruthy();
   });
+
+  it("switches subtitle modes via header toggle and searches across translated text", () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    const onSelectMode = vi.fn();
+    const translatedBlocks = {
+      b0: '<p class="podcast-cue"><button class="podcast-ts">0:00</button><span class="podcast-speaker">Alice</span><span class="podcast-cue-text">欢迎回到播客。</span></p>',
+      b1: "<p>今天我们讨论同步双语字幕。</p>",
+    };
+
+    const { rerender } = render(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={cues}
+          audioTrack={track}
+          translationMode="bilingual"
+          translatedBlocks={translatedBlocks}
+          onSelectTranslationMode={onSelectMode}
+          scrollContainerRef={scrollRef}
+        />
+      </div>,
+    );
+
+    // Header toggle has Original / Bilingual / Translation buttons
+    const translationBtn = screen.getByRole("button", {
+      name: /^Translation$/i,
+    });
+    fireEvent.click(translationBtn);
+    expect(onSelectMode).toHaveBeenCalledWith("translation");
+
+    // In-transcript search matches translated Chinese text too
+    const search = screen.getByRole("searchbox");
+    fireEvent.change(search, { target: { value: "双语字幕" } });
+    expect(screen.getByText("1/1")).toBeTruthy();
+
+    // Translation-only mode renders translated text cleanly without original text
+    rerender(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={cues}
+          audioTrack={track}
+          translationMode="translation"
+          translatedBlocks={translatedBlocks}
+          onSelectTranslationMode={onSelectMode}
+          scrollContainerRef={scrollRef}
+        />
+      </div>,
+    );
+    expect(screen.getByText("欢迎回到播客。")).toBeTruthy();
+    expect(screen.queryByText("Welcome back to the podcast.")).toBeNull();
+  });
 });

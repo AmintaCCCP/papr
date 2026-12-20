@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import { type AudioTrack, usePlayer } from "../player";
+import { useUi } from "../store";
 import PlayerBar from "./PlayerBar";
 
 vi.mock("../api", () => ({
@@ -110,5 +111,21 @@ describe("PlayerBar podcast features", () => {
     expect(screen.getByText("Audio Transcripts at Scale")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /remove from queue/i }));
     expect(usePlayer.getState().queue).toHaveLength(0);
+  });
+
+  it("stops on episode end when podcastAutoPlayNext preference is disabled", () => {
+    useUi.getState().setPref({ podcastAutoPlayNext: false });
+    usePlayer.getState().enqueue(ep2);
+    usePlayer.getState().play(ep1);
+
+    const { container } = render(<PlayerBar />);
+    const audio = container.querySelector("audio") as HTMLAudioElement;
+    fireEvent.ended(audio);
+
+    expect(usePlayer.getState().playing).toBe(false);
+    expect(usePlayer.getState().track?.articleId).toBe(201);
+    expect(usePlayer.getState().queue).toHaveLength(1);
+    // Restore default for subsequent tests.
+    useUi.getState().setPref({ podcastAutoPlayNext: true });
   });
 });

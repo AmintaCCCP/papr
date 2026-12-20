@@ -696,12 +696,16 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
             "#,
         ),
         // v38: Podcasting 2.0 episode metadata (`<itunes:duration>` and
-        // `<podcast:transcript url="..." type="...">`). Nullable additive
-        // columns so existing databases migrate cleanly with zero backfill.
+        // `<podcast:transcript url="..." type="...">`) plus cached AI podcast
+        // study artifacts (`podcast_guide` / `podcast_deep_read`). Nullable
+        // additive columns so existing databases migrate cleanly with zero
+        // backfill.
         M::up(
             "ALTER TABLE articles ADD COLUMN duration_secs INTEGER;
              ALTER TABLE articles ADD COLUMN transcript_url TEXT;
-             ALTER TABLE articles ADD COLUMN transcript_type TEXT;",
+             ALTER TABLE articles ADD COLUMN transcript_type TEXT;
+             ALTER TABLE articles ADD COLUMN podcast_guide TEXT;
+             ALTER TABLE articles ADD COLUMN podcast_deep_read TEXT;",
         ),
     ])
 });
@@ -4665,7 +4669,8 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 a.content_html, a.extracted_html, a.image_url, a.published_at,
                 a.is_read, a.is_starred, a.read_later, a.ai_summary,
                 a.translated_html, a.translated_lang, a.translated_title,
-                a.article_kind, a.duration_secs, a.transcript_url, a.transcript_type
+                a.article_kind, a.duration_secs, a.transcript_url, a.transcript_type,
+                a.podcast_guide, a.podcast_deep_read
          FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?1",
         params![id],
         |r| {
@@ -4697,6 +4702,8 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 duration_secs: r.get(19)?,
                 transcript_url: r.get(20)?,
                 transcript_type: r.get(21)?,
+                podcast_guide: r.get(22)?,
+                podcast_deep_read: r.get(23)?,
             })
         },
     )?;
@@ -4877,6 +4884,24 @@ pub fn set_ai_summary(conn: &Connection, id: i64, summary: &str) -> AppResult<()
     conn.execute(
         "UPDATE articles SET ai_summary = ?2 WHERE id = ?1",
         params![id, summary],
+    )?;
+    Ok(())
+}
+
+/// Cache the AI-generated Episode Guide (导读) Markdown on an article row.
+pub fn set_podcast_guide(conn: &Connection, id: i64, guide: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE articles SET podcast_guide = ?2 WHERE id = ?1",
+        params![id, guide],
+    )?;
+    Ok(())
+}
+
+/// Cache the AI-generated Deep Read (精读) Markdown on an article row.
+pub fn set_podcast_deep_read(conn: &Connection, id: i64, deep_read: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE articles SET podcast_deep_read = ?2 WHERE id = ?1",
+        params![id, deep_read],
     )?;
     Ok(())
 }
@@ -10355,11 +10380,41 @@ mod tests {
         assert_eq!(version, 38);
         assert!(
             conn.prepare(
-                "SELECT duration_secs, transcript_url, transcript_type
+                "SELECT duration_secs, transcript_url, transcript_type,
+                        podcast_guide, podcast_deep_read
                  FROM articles LIMIT 0"
             )
             .is_ok(),
-            "v38 adds podcast duration and transcript columns to articles"
+            "v38 adds podcast duration, transcript, and study cache columns to articles"
+        );
+    }
+
+    #[test]
+    fn podcast_guide_and_deep_read_persist_and_overwrite() {
+        let (conn, article_id) = test_db();
+        let initial = get_article(&conn, article_id).unwrap();
+        assert_eq!(initial.podcast_guide, None);
+        assert_eq!(initial.podcast_deep_read, None);
+
+        set_podcast_guide(&conn, article_id, "## Takeaway\nGreat episode [01:20]").unwrap();
+        set_podcast_deep_read(&conn, article_id, "# Deep Dive\nFull analysis [03:45]").unwrap();
+
+        let loaded = get_article(&conn, article_id).unwrap();
+        assert_eq!(
+            loaded.podcast_guide.as_deref(),
+            Some("## Takeaway\nGreat episode [01:20]")
+        );
+        assert_eq!(
+            loaded.podcast_deep_read.as_deref(),
+            Some("# Deep Dive\nFull analysis [03:45]")
+        );
+
+        set_podcast_guide(&conn, article_id, "## Updated Guide").unwrap();
+        let updated = get_article(&conn, article_id).unwrap();
+        assert_eq!(updated.podcast_guide.as_deref(), Some("## Updated Guide"));
+        assert_eq!(
+            updated.podcast_deep_read.as_deref(),
+            Some("# Deep Dive\nFull analysis [03:45]")
         );
     }
 

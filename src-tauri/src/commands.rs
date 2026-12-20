@@ -3450,6 +3450,171 @@ pub async fn ai_summarize(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum PodcastStudyKind {
+    Guide,
+    DeepRead,
+}
+
+fn podcast_study_system_prompt(kind: PodcastStudyKind, ui_lang: &str) -> String {
+    let lang_directive = match ui_lang {
+        "zh" => "Write the entire response in natural, editorial Simplified Chinese.",
+        "ja" => "Write the entire response in natural, editorial Japanese.",
+        _ => "Write the entire response in natural, editorial English (or match the episode's primary language when clearly appropriate).",
+    };
+    match kind {
+        PodcastStudyKind::Guide => format!(
+            "You are an editorial podcast guide writer. Based ONLY on the provided episode show notes and timestamped transcript, produce a concise, high-signal Episode Guide in Markdown.\n\
+             {lang_directive}\n\
+             Use this exact section structure:\n\
+             1. **One-Sentence Takeaway** — one crisp sentence capturing the core thesis.\n\
+             2. **Timeline & Chapters** — chronological bullet points, each starting with a clickable timestamp like `[mm:ss]` or `[hh:mm:ss]` taken from the transcript/show notes, followed by the topic title and a 1-sentence summary.\n\
+             3. **Key Arguments & Insights** — 3–6 bullet points highlighting the strongest ideas, referencing `[mm:ss]` timestamps where relevant.\n\
+             4. **Notable Quotes** — 2–4 memorable quotes or closely paraphrased lines with `[mm:ss]` timestamps.\n\
+             Never invent timestamps that do not appear in or closely correspond to the provided transcript/show notes."
+        ),
+        PodcastStudyKind::DeepRead => format!(
+            "You are an editorial long-form essayist turning a podcast conversation into a publication-grade Deep Read article in Markdown.\n\
+             {lang_directive}\n\
+             Requirements:\n\
+             - Synthesize the episode into a cohesive, deeply readable long-form article with a compelling title (`# ...`), a brief lead paragraph, thematic `##` section headings, and well-crafted prose (avoid dumping raw Q&A transcript lines).\n\
+             - Preserve inline clickable `[mm:ss]` or `[hh:mm:ss]` timestamp references naturally at the end of key claims, stories, or quotes so readers can jump straight back to that moment in the audio.\n\
+             - Include a brief **Key Takeaways & Further Questions** section at the end.\n\
+             - Stay strictly grounded in the provided transcript and show notes; do not fabricate facts or timestamps."
+        ),
+    }
+}
+
+async fn run_podcast_study_generation(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+    kind: PodcastStudyKind,
+    bypass_budget_once: Option<bool>,
+    on_token: Channel<AiEvent>,
+) -> AppResult<()> {
+    let app_db = app.clone();
+    let bypass = bypass_budget_once.unwrap_or(false);
+    let (mut detail, resolved, ui_lang) = state
+        .db
+        .read(move |conn| {
+            let detail = db::get_article(conn, article_id)?;
+            let resolved = resolve_for_ui(&app_db, conn, AiTaskKind::Summary, bypass)?;
+            let ui_lang = db::get_setting(conn, "language")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| "en".to_string());
+            Ok::<_, AppError>((detail, resolved, ui_lang))
+        })
+        .await?;
+
+    // If the episode declares a <podcast:transcript> URL that hasn't been fetched
+    // yet, pull and cache it first so the Guide / Deep Read is grounded in the
+    // full timestamped transcript rather than sparse show notes alone.
+    let needs_transcript = detail.transcript_url.is_some()
+        && detail
+            .extracted_html
+            .as_deref()
+            .is_none_or(|s| !s.contains("podcast-transcript"));
+    if needs_transcript {
+        if let Ok(html) = extract_fulltext_with_state(&state, article_id).await {
+            if !html.trim().is_empty() {
+                detail.extracted_html = Some(html);
+            }
+        }
+    }
+
+    let max_ctx_chars = match kind {
+        PodcastStudyKind::Guide => 28_000,
+        PodcastStudyKind::DeepRead => 40_000,
+    };
+    let context = papr_core::podcast::format_podcast_study_context(
+        &detail.title,
+        &detail.feed_title,
+        detail.content_html.as_deref(),
+        detail.extracted_html.as_deref(),
+        max_ctx_chars,
+    );
+    if context.trim().is_empty() {
+        return Err(AppError::code("noArticleBody"));
+    }
+
+    let system = podcast_study_system_prompt(kind, &ui_lang);
+    let max_tokens = match kind {
+        PodcastStudyKind::Guide => ai::MAX_TOKENS,
+        PodcastStudyKind::DeepRead => 4096,
+    };
+
+    let http = state.http();
+    let stamp = UsageStamp::new(&resolved);
+    let result =
+        stream_to_channel(&http, &resolved.cfg, &system, &context, &on_token, max_tokens).await;
+    let outcome = match result {
+        Ok(outcome) => {
+            let status = if outcome.completed { "ok" } else { "cancelled" };
+            stamp.record_pool(&state.db, outcome.usage, status).await;
+            outcome
+        }
+        Err(e) => {
+            stamp
+                .record_pool(&state.db, ai::TokenUsage::default(), "error")
+                .await;
+            return Err(e);
+        }
+    };
+    if outcome.completed && !outcome.text.trim().is_empty() {
+        let text = outcome.text.trim().to_string();
+        state
+            .db
+            .write(move |conn| match kind {
+                PodcastStudyKind::Guide => db::set_podcast_guide(conn, article_id, &text),
+                PodcastStudyKind::DeepRead => db::set_podcast_deep_read(conn, article_id, &text),
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Stream and cache a structured AI Episode Guide (导读) for a podcast episode.
+#[tauri::command]
+pub async fn ai_podcast_guide(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+    bypass_budget_once: Option<bool>,
+    on_token: Channel<AiEvent>,
+) -> AppResult<()> {
+    run_podcast_study_generation(
+        app,
+        state,
+        article_id,
+        PodcastStudyKind::Guide,
+        bypass_budget_once,
+        on_token,
+    )
+    .await
+}
+
+/// Stream and cache an editorial long-form Deep Read (精读) article for a podcast episode.
+#[tauri::command]
+pub async fn ai_podcast_deep_read(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+    bypass_budget_once: Option<bool>,
+    on_token: Channel<AiEvent>,
+) -> AppResult<()> {
+    run_podcast_study_generation(
+        app,
+        state,
+        article_id,
+        PodcastStudyKind::DeepRead,
+        bypass_budget_once,
+        on_token,
+    )
+    .await
+}
+
 /// The built-in summary prompt for the settings UI — the prompt editor shows
 /// it as the placeholder so the user can see and start from the default.
 #[tauri::command]

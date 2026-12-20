@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import * as api from "../api";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { cancelSpeech, resolveVoice } from "../lib/tts";
 import { type AudioTrack, PLAYBACK_RATES, usePlayer } from "../player";
@@ -597,8 +598,64 @@ export default function PlayerBar() {
               setPlaying(false);
               return;
             }
-            if (playNextFromQueue()) {
-              return;
+            const autoPlayNext = useUi.getState().prefs.podcastAutoPlayNext;
+            if (autoPlayNext) {
+              if (playNextFromQueue()) {
+                return;
+              }
+              if (track.feedId != null) {
+                const finishedId = track.articleId;
+                const feedId = track.feedId;
+                setPlaying(false);
+                void api
+                  .listArticles(
+                    { kind: "feed", value: feedId },
+                    false,
+                    null,
+                    false,
+                    40,
+                    0,
+                  )
+                  .then(async (items) => {
+                    if (!Array.isArray(items) || items.length < 2) return;
+                    const idx = items.findIndex((it) => it.id === finishedId);
+                    const nextSummary =
+                      idx >= 0 && idx + 1 < items.length
+                        ? items[idx + 1]
+                        : idx > 0
+                          ? items[idx - 1]
+                          : null;
+                    if (!nextSummary) return;
+                    const detail = await api.getArticle(nextSummary.id);
+                    const audio = detail.enclosures.find(
+                      (enc) =>
+                        enc.mimeType?.startsWith("audio") ||
+                        /\.(mp3|m4a|ogg|opus|wav|aac)(\?|$)/i.test(enc.url),
+                    );
+                    if (!audio) return;
+                    // Only start if user hasn't manually switched tracks in the meantime.
+                    const cur = usePlayer.getState().track;
+                    if (
+                      cur &&
+                      cur.kind === "audio" &&
+                      cur.articleId !== finishedId
+                    ) {
+                      return;
+                    }
+                    usePlayer.getState().play({
+                      kind: "audio",
+                      articleId: detail.id,
+                      feedId: detail.feedId,
+                      title: detail.title,
+                      feedTitle: detail.feedTitle,
+                      src: audio.url,
+                      artwork: detail.imageUrl,
+                      durationSecs: detail.durationSecs ?? null,
+                    });
+                  })
+                  .catch(() => {});
+                return;
+              }
             }
           }
           setPlaying(false);

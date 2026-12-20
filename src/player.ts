@@ -11,6 +11,8 @@ export interface AudioTrack {
   kind: "audio";
   /** The article the audio belongs to — lets the player deep-link back. */
   articleId: number;
+  /** Optional feed ID so auto-play next can advance within the same podcast. */
+  feedId?: number;
   title: string;
   feedTitle: string;
   src: string;

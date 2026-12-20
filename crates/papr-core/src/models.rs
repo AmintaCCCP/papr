@@ -549,6 +549,12 @@ pub struct ArticleDetail {
     /// Optional MIME type declared on `<podcast:transcript>`.
     #[serde(default)]
     pub transcript_type: Option<String>,
+    /// Cached AI-generated Episode Guide (导读) Markdown for podcast episodes.
+    #[serde(default)]
+    pub podcast_guide: Option<String>,
+    /// Cached AI-generated Intensive / Deep Read (精读) Markdown for podcast episodes.
+    #[serde(default)]
+    pub podcast_deep_read: Option<String>,
 }
 
 /// One podcast returned by the iTunes Search API.

@@ -9933,4 +9933,251 @@ mark.hl-mark-pulse {
   line-height: 1.45;
 }
 
+/* ── Podcast Bilingual Subtitles, Guide (导读), Deep Read (精读) & Selection Bar ── */
+
+.podcast-transcript-shell {
+  position: relative;
+}
+
+.podcast-subtitle-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.podcast-subtitle-seg {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--control-border);
+  border-radius: 7px;
+  background: var(--panel);
+  padding: 2px;
+  gap: 2px;
+}
+
+.podcast-subtitle-seg > button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.podcast-subtitle-seg > button:hover {
+  color: var(--ink);
+}
+
+.podcast-subtitle-seg > button.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.podcast-subtitle-progress {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.podcast-study-body-wrap {
+  margin-top: 8px;
+}
+
+.podcast-study-panel {
+  position: relative;
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  background: var(--panel);
+  padding: 16px 20px 20px;
+}
+
+.podcast-study-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--hair);
+}
+
+.podcast-study-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.podcast-study-title {
+  font-family: var(--ui);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: 0.01em;
+}
+
+.podcast-study-status {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.podcast-study-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.podcast-study-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--ink-2);
+  font-family: var(--ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+}
+
+.podcast-study-action-btn:hover:not(:disabled) {
+  border-color: var(--hair-strong);
+  color: var(--ink);
+  background: var(--panel-2);
+}
+
+.podcast-study-action-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.podcast-study-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 28px 16px;
+  color: var(--muted);
+}
+
+.podcast-study-empty-text {
+  margin: 0;
+  max-width: 440px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-2);
+}
+
+.podcast-study-empty-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.podcast-study-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 7px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-family: var(--ui);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 120ms ease;
+}
+
+.podcast-study-cta:hover {
+  opacity: 0.92;
+}
+
+.podcast-study-loading-label {
+  margin-left: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.podcast-study-prose {
+  color: var(--ink);
+  line-height: 1.72;
+}
+
+.podcast-study-prose.is-deepread {
+  font-family: var(--reader-font, var(--serif));
+  font-size: var(--reader-size, 17px);
+  line-height: var(--reader-leading, 1.72);
+}
+
+.podcast-study-prose h1,
+.podcast-study-prose h2,
+.podcast-study-prose h3 {
+  color: var(--ink);
+  margin-top: 1.25em;
+  margin-bottom: 0.45em;
+}
+
+.podcast-study-prose h1:first-child,
+.podcast-study-prose h2:first-child {
+  margin-top: 0;
+}
+
+.podcast-study-prose blockquote {
+  border-left: 2px solid var(--accent);
+  margin: 0.9em 0;
+  padding: 4px 0 4px 14px;
+  color: var(--ink-2);
+}
+
+.podcast-selection-bar {
+  position: absolute;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--hair-strong);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: var(--shadow-pop);
+}
+
+.podcast-selection-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.podcast-selection-btn:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+
 

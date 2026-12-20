@@ -1234,9 +1234,132 @@ pub async fn fetch_and_parse_transcript(
     Ok((html, grouped))
 }
 
+/// Build grounded plain-text context for AI Episode Guide (导读) and Deep Read (精读)
+/// prompts by combining episode metadata, show notes, and `[mm:ss]`-stamped
+/// transcript lines. Truncates safely on UTF-8 char boundaries at `max_chars`.
+pub fn format_podcast_study_context(
+    title: &str,
+    feed_title: &str,
+    show_notes_html: Option<&str>,
+    transcript_html: Option<&str>,
+    max_chars: usize,
+) -> String {
+    let mut sections = Vec::new();
+    if !feed_title.trim().is_empty() {
+        sections.push(format!("Podcast: {}", feed_title.trim()));
+    }
+    if !title.trim().is_empty() {
+        sections.push(format!("Episode: {}", title.trim()));
+    }
+
+    if let Some(notes) = show_notes_html
+        .map(sanitize::html_to_text)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let trimmed: String = notes.trim().chars().take(4_000).collect();
+        sections.push(format!("Show Notes:\n{trimmed}"));
+    }
+
+    if let Some(tr_html) = transcript_html.filter(|s| !s.trim().is_empty()) {
+        let transcript_text = if tr_html.contains("podcast-transcript") {
+            let doc = scraper::Html::parse_fragment(tr_html);
+            let cue_sel = scraper::Selector::parse("p.podcast-cue").ok();
+            let ts_sel = scraper::Selector::parse(".podcast-ts").ok();
+            let spk_sel = scraper::Selector::parse(".podcast-speaker").ok();
+            let txt_sel = scraper::Selector::parse(".podcast-cue-text").ok();
+            let mut lines = Vec::new();
+            if let Some(cue_sel) = cue_sel {
+                for p in doc.select(&cue_sel) {
+                    let ts = ts_sel
+                        .as_ref()
+                        .and_then(|s| p.select(s).next())
+                        .map(|el| el.text().collect::<String>())
+                        .unwrap_or_default();
+                    let ts = ts.trim();
+                    let speaker = spk_sel
+                        .as_ref()
+                        .and_then(|s| p.select(s).next())
+                        .map(|el| el.text().collect::<String>())
+                        .unwrap_or_default();
+                    let speaker = speaker.trim();
+                    let body = txt_sel
+                        .as_ref()
+                        .and_then(|s| p.select(s).next())
+                        .map(|el| el.text().collect::<String>())
+                        .unwrap_or_else(|| p.text().collect::<String>());
+                    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if body.is_empty() {
+                        continue;
+                    }
+                    let mut line = String::new();
+                    if !ts.is_empty() {
+                        line.push('[');
+                        line.push_str(ts);
+                        line.push_str("] ");
+                    }
+                    if !speaker.is_empty() {
+                        line.push_str(speaker);
+                        line.push_str(": ");
+                    }
+                    line.push_str(&body);
+                    lines.push(line);
+                }
+            }
+            if lines.is_empty() {
+                sanitize::html_to_text(tr_html)
+            } else {
+                lines.join("\n")
+            }
+        } else {
+            sanitize::html_to_text(tr_html)
+        };
+        if !transcript_text.trim().is_empty() {
+            sections.push(format!("Transcript:\n{}", transcript_text.trim()));
+        }
+    }
+
+    let joined = sections.join("\n\n");
+    if max_chars == 0 || joined.chars().count() <= max_chars {
+        joined
+    } else {
+        joined.chars().take(max_chars).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_study_context_with_timestamps_and_show_notes() {
+        let cues = vec![
+            PodcastTranscriptCue {
+                start_sec: 15.0,
+                end_sec: 45.0,
+                speaker: Some("Host".into()),
+                text: "Welcome to the show.".into(),
+            },
+            PodcastTranscriptCue {
+                start_sec: 95.0,
+                end_sec: 130.0,
+                speaker: Some("Guest".into()),
+                text: "Thanks for having me.".into(),
+            },
+        ];
+        let tr_html = render_transcript_html(&cues);
+        let ctx = format_podcast_study_context(
+            "Episode 42",
+            "Tech Talk",
+            Some("<p>Show notes overview</p>"),
+            Some(&tr_html),
+            10_000,
+        );
+        assert!(ctx.contains("Podcast: Tech Talk"));
+        assert!(ctx.contains("Episode: Episode 42"));
+        assert!(ctx.contains("Show Notes:\nShow notes overview"));
+        assert!(ctx.contains("[0:15] Host: Welcome to the show."));
+        assert!(ctx.contains("[1:35] Guest: Thanks for having me."));
+    }
 
     #[test]
     fn normalizes_all_podcast_schemes() {

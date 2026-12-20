@@ -79,5 +79,17 @@ describe("settingsNav", () => {
     expect(
       matchesSettingsFilter(reading, "zzzz-no-match", "Reading", "Body font"),
     ).toBe(false);
+
+    const podcast = getSettingsSection("podcast");
+    expect(podcast.group).toBe("reading");
+    expect(
+      matchesSettingsFilter(podcast, "bilingual", "Podcast & Listen", ""),
+    ).toBe(true);
+    expect(
+      matchesSettingsFilter(podcast, "deep read", "Podcast & Listen", ""),
+    ).toBe(true);
+    expect(
+      matchesSettingsFilter(podcast, "guided reading", "Podcast & Listen", ""),
+    ).toBe(true);
   });
 });

@@ -338,3 +338,72 @@ export function linkifyTimestampsInHtml(html: string): string {
     return html;
   }
 }
+
+/**
+ * Extract clean plain text from a cached translated block HTML fragment for a
+ * podcast cue, stripping any duplicated `.podcast-ts` timestamp button or
+ * `.podcast-speaker` badge that the translation engine preserved from the
+ * original `<p class="podcast-cue">` markup.
+ */
+export function extractTranslatedCueText(
+  translatedHtml: string | null | undefined,
+): string {
+  if (!translatedHtml?.trim()) return "";
+  if (!/[<>]/.test(translatedHtml)) {
+    return translatedHtml.replace(/\s+/g, " ").trim();
+  }
+  try {
+    const doc = new DOMParser().parseFromString(translatedHtml, "text/html");
+    for (const rm of Array.from(
+      doc.body.querySelectorAll(".podcast-ts, .podcast-speaker, button"),
+    )) {
+      rm.remove();
+    }
+    const textEl = doc.body.querySelector(".podcast-cue-text, .podcast-text");
+    const raw = textEl ? textEl.textContent : doc.body.textContent;
+    return (raw ?? "").replace(/\s+/g, " ").trim();
+  } catch {
+    return translatedHtml
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+}
+
+const BRACKETED_TS_RE = /\s*[[(（](?:\d{1,2}:)?\d{1,2}:\d{2}[\])）]\s*/g;
+
+/**
+ * Remove inline bracketed `[mm:ss]` / `(hh:mm:ss)` timestamps from rendered
+ * Guided Reading / Deep Read HTML when the user disables inline timestamps.
+ */
+export function stripInlineTimestampsInHtml(html: string): string {
+  if (!html || !/\d:\d{2}/.test(html)) return html;
+  try {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    let changed = false;
+    const walk = (node: Node) => {
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const el = node as Element;
+        if (SKIP_LINKIFY_TAGS.has(el.tagName.toUpperCase())) return;
+        for (const child of Array.from(el.childNodes)) walk(child);
+        return;
+      }
+      if (node.nodeType !== Node.TEXT_NODE) return;
+      const text = node.textContent ?? "";
+      if (!/\d:\d{2}/.test(text)) return;
+      const replaced = text.replace(BRACKETED_TS_RE, (m) => {
+        const leadingSpace = /^\s/.test(m);
+        const trailingSpace = /\s$/.test(m);
+        return leadingSpace && trailingSpace ? " " : "";
+      });
+      if (replaced !== text) {
+        node.textContent = replaced;
+        changed = true;
+      }
+    };
+    walk(doc.body);
+    return changed ? doc.body.innerHTML : html;
+  } catch {
+    return html;
+  }
+}

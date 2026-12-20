@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import {
+  extractTranslatedCueText,
   findActiveCueIndex,
   formatDurationBadge,
   formatTimestamp,
@@ -8,6 +9,7 @@ import {
   parseChaptersFromShowNotes,
   parseTimestampSeconds,
   parseTranscriptCuesFromHtml,
+  stripInlineTimestampsInHtml,
 } from "./podcast";
 
 describe("podcast utilities", () => {
@@ -104,5 +106,22 @@ describe("podcast utilities", () => {
     );
     expect(out).toContain('<a href="https://example.com/12:34">12:34</a>');
     expect(out).toContain("<code>03:45</code>");
+  });
+
+  it("extracts clean translated cue text without duplicating timestamps or speakers", () => {
+    const html =
+      '<p class="podcast-cue"><button class="podcast-ts">0:15</button> <span class="podcast-speaker">Alice</span> <span class="podcast-cue-text">欢迎来到节目。</span></p>';
+    expect(extractTranslatedCueText(html)).toBe("欢迎来到节目。");
+    expect(extractTranslatedCueText("纯文本译文")).toBe("纯文本译文");
+    expect(extractTranslatedCueText("")).toBe("");
+  });
+
+  it("strips inline bracketed timestamps when disabled", () => {
+    const html =
+      "<p>Core thesis [01:23] explained in detail (1:02:03) with <code>[03:45]</code> kept.</p>";
+    const out = stripInlineTimestampsInHtml(html);
+    expect(out).not.toContain("[01:23]");
+    expect(out).not.toContain("(1:02:03)");
+    expect(out).toContain("<code>[03:45]</code>");
   });
 });

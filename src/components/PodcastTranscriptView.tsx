@@ -1,17 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
-import { findActiveCueIndex, formatTimestamp } from "../lib/podcast";
+import {
+  extractTranslatedCueText,
+  findActiveCueIndex,
+  formatTimestamp,
+} from "../lib/podcast";
 import { type AudioTrack, usePlayer } from "../player";
+import type { ReaderTranslationMode } from "../store";
 import type { PodcastTranscriptCue } from "../types";
 import Icon from "./Icon";
+import PodcastSelectionBar from "./PodcastSelectionBar";
 
 interface Props {
   articleId: number;
+  articleTitle?: string;
   cues: PodcastTranscriptCue[];
   audioTrack: AudioTrack | null;
-  translationMode: "original" | "bilingual" | "translation";
+  translationMode: ReaderTranslationMode;
   translatedBlocks: Record<string, string>;
+  translating?: boolean;
+  translationProgress?: { done: number; total: number } | null;
+  onSelectTranslationMode?: (mode: ReaderTranslationMode) => void;
+  autoFollowDefault?: boolean;
   scrollContainerRef: React.RefObject<HTMLElement | null>;
 }
 
@@ -55,14 +66,20 @@ function renderHighlightedText(
  * Syncs active cue highlighting with `usePlayer.currentTime`, supports
  * click-to-seek without breaking text selection, auto-scrolls with manual
  * scroll pause + "Back to playing" pill, speaker turn badges, in-transcript
- * search, and block-aligned bilingual translation display.
+ * search across original and translated text, inline Original / Bilingual /
+ * Translation-only subtitle toggle, and selection-based AI study actions.
  */
 export default function PodcastTranscriptView({
   articleId,
+  articleTitle = "",
   cues,
   audioTrack,
   translationMode,
   translatedBlocks,
+  translating = false,
+  translationProgress = null,
+  onSelectTranslationMode,
+  autoFollowDefault = true,
   scrollContainerRef,
 }: Props) {
   const { t } = useTranslation();
@@ -79,12 +96,27 @@ export default function PodcastTranscriptView({
     [isThisEpisode, cues, currentTime],
   );
 
-  const [followPlaying, setFollowPlaying] = useState(true);
+  const [followPlaying, setFollowPlaying] = useState(autoFollowDefault);
   const [searchQuery, setSearchQuery] = useState("");
   const [matchCursor, setMatchCursor] = useState(0);
 
+  const shellRef = useRef<HTMLDivElement>(null);
   const cueRefs = useRef<Array<HTMLDivElement | null>>([]);
   const lastAutoScrollRef = useRef(0);
+
+  useEffect(() => {
+    setFollowPlaying(autoFollowDefault);
+  }, [autoFollowDefault]);
+
+  // Pre-extract clean translated cue text once per cue so rendering and search
+  // both stay fast and never duplicate timestamp/speaker badges.
+  const translatedTexts = useMemo(
+    () =>
+      cues.map((_, idx) =>
+        extractTranslatedCueText(translatedBlocks[`b${idx}`]),
+      ),
+    [cues, translatedBlocks],
+  );
 
   const trimmedQuery = searchQuery.trim().toLowerCase();
   const matchingCueIndices = useMemo(() => {
@@ -92,15 +124,17 @@ export default function PodcastTranscriptView({
     const hits: number[] = [];
     for (let i = 0; i < cues.length; i++) {
       const cue = cues[i];
+      const trText = translatedTexts[i];
       if (
         cue.text.toLowerCase().includes(trimmedQuery) ||
-        (cue.speaker?.toLowerCase().includes(trimmedQuery) ?? false)
+        (cue.speaker?.toLowerCase().includes(trimmedQuery) ?? false) ||
+        (trText ? trText.toLowerCase().includes(trimmedQuery) : false)
       ) {
         hits.push(i);
       }
     }
     return hits;
-  }, [cues, trimmedQuery]);
+  }, [cues, translatedTexts, trimmedQuery]);
 
   const currentMatchCueIndex =
     matchingCueIndices.length > 0
@@ -177,7 +211,7 @@ export default function PodcastTranscriptView({
   };
 
   return (
-    <div className="podcast-transcript-shell">
+    <div className="podcast-transcript-shell" ref={shellRef}>
       <div className="podcast-transcript-toolbar">
         <div className="podcast-transcript-search">
           <Icon name="search" size={13} />
@@ -238,6 +272,43 @@ export default function PodcastTranscriptView({
             </>
           )}
         </div>
+
+        {onSelectTranslationMode && (
+          <div className="podcast-subtitle-controls">
+            {/* biome-ignore lint/a11y/useSemanticElements: segmented toggle group matches existing Reader tr-toggle pattern */}
+            <div
+              className="podcast-subtitle-seg"
+              role="group"
+              aria-label={t("reader.podcastSubtitleMode")}
+            >
+              {(["original", "bilingual", "translation"] as const).map(
+                (mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className={translationMode === mode ? "on" : ""}
+                    aria-pressed={translationMode === mode}
+                    onClick={() => onSelectTranslationMode(mode)}
+                  >
+                    {mode === "original"
+                      ? t("reader.original")
+                      : mode === "bilingual"
+                        ? t("reader.bilingual")
+                        : t("reader.translation")}
+                  </button>
+                ),
+              )}
+            </div>
+            {translating && (
+              <span className="podcast-subtitle-progress">
+                {t("reader.translating")}
+                {translationProgress &&
+                  translationProgress.total > 0 &&
+                  ` ${translationProgress.done}/${translationProgress.total}`}
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="podcast-transcript-list">
@@ -248,7 +319,7 @@ export default function PodcastTranscriptView({
           const showSpeaker = Boolean(
             cue.speaker && cue.speaker !== prevSpeaker,
           );
-          const translatedHtml = translatedBlocks[`b${idx}`];
+          const translatedText = translatedTexts[idx];
 
           return (
             // biome-ignore lint/a11y/useKeyWithClickEvents: inner timestamp button provides keyboard access while paragraph click preserves text selection
@@ -260,6 +331,7 @@ export default function PodcastTranscriptView({
               }}
               className={`podcast-cue-row${isActive ? " is-active" : ""}${isCurrentMatch ? " is-match" : ""}`}
               data-cue-index={idx}
+              data-cue-start={Math.floor(cue.startSec)}
               onClick={() => handleCueClick(cue.startSec)}
             >
               <button
@@ -285,12 +357,14 @@ export default function PodcastTranscriptView({
                     )}
                   </span>
                 )}
-                {translationMode === "translation" && translatedHtml ? (
-                  <div
-                    className="podcast-cue-text"
-                    // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized cached translation HTML
-                    dangerouslySetInnerHTML={{ __html: translatedHtml }}
-                  />
+                {translationMode === "translation" && translatedText ? (
+                  <p className="podcast-cue-text">
+                    {renderHighlightedText(
+                      translatedText,
+                      searchQuery,
+                      isCurrentMatch,
+                    )}
+                  </p>
                 ) : (
                   <>
                     <p className="podcast-cue-text">
@@ -300,12 +374,14 @@ export default function PodcastTranscriptView({
                         isCurrentMatch,
                       )}
                     </p>
-                    {translationMode === "bilingual" && translatedHtml && (
-                      <div
-                        className="podcast-cue-tr"
-                        // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized cached translation HTML
-                        dangerouslySetInnerHTML={{ __html: translatedHtml }}
-                      />
+                    {translationMode === "bilingual" && translatedText && (
+                      <p className="podcast-cue-tr">
+                        {renderHighlightedText(
+                          translatedText,
+                          searchQuery,
+                          isCurrentMatch,
+                        )}
+                      </p>
                     )}
                   </>
                 )}
@@ -325,6 +401,13 @@ export default function PodcastTranscriptView({
           {t("reader.podcastBackToPlaying")}
         </button>
       )}
+
+      <PodcastSelectionBar
+        containerRef={shellRef}
+        articleId={articleId}
+        articleTitle={articleTitle}
+        audioTrack={audioTrack}
+      />
     </div>
   );
 }

@@ -182,7 +182,7 @@ describe("SettingsDialog", () => {
     ]);
 
     const tabs = getAllByRole("tab");
-    expect(tabs.length).toBe(15);
+    expect(tabs.length).toBe(16);
     for (const tab of tabs) {
       expect(tab.tagName).toBe("BUTTON");
     }

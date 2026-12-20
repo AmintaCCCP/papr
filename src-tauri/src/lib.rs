@@ -341,6 +341,8 @@ pub fn run() {
             commands::ai_clear_usage_logs,
             commands::ai_export_usage_csv,
             commands::ai_summarize,
+            commands::ai_podcast_guide,
+            commands::ai_podcast_deep_read,
             commands::default_summary_prompt,
             commands::ai_global_chat,
             commands::ai_chat_abort,

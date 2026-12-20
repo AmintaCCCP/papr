@@ -478,6 +478,8 @@ export interface ArticleDetail {
   transcriptUrl?: string | null;
   /** MIME type of `<podcast:transcript>`, if present. */
   transcriptType?: string | null;
+  podcastGuide?: string | null;
+  podcastDeepRead?: string | null;
 }
 
 export interface SmartCounts {

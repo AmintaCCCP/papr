@@ -351,6 +351,36 @@ export function aiSummarize(
   });
 }
 
+/** Stream and cache an AI-generated Episode Guide (导读) for a podcast episode. */
+export function aiPodcastGuide(
+  articleId: number,
+  onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
+): Promise<void> {
+  const channel = new Channel<AiEvent>();
+  channel.onmessage = onToken;
+  return invoke<void>("ai_podcast_guide", {
+    articleId,
+    onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
+}
+
+/** Stream and cache an AI-generated Intensive / Deep Read (精读) article for a podcast episode. */
+export function aiPodcastDeepRead(
+  articleId: number,
+  onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
+): Promise<void> {
+  const channel = new Channel<AiEvent>();
+  channel.onmessage = onToken;
+  return invoke<void>("ai_podcast_deep_read", {
+    articleId,
+    onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
+}
+
 /** One prior turn of the article-chat conversation (`role` is `"user"` or
  *  `"assistant"`); mirrors the backend's `ChatTurn`. */
 export interface ChatTurn {
