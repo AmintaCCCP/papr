@@ -58,10 +58,14 @@ const QWEN3_ESTIMATED_BYTES: u64 = (QWEN3_ASR_SIZE_MB as u64) * 1_048_576;
 const ASR_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Per-chunk read timeout in streaming downloads (triggers automatic retry + resume).
 const ASR_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Socket-level read idle timeout on the dedicated download client.
-const ASR_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(60);
-/// Maximum automatic retry attempts per URL on transient errors.
+/// Timeout for receiving response headers on download GET / HEAD requests.
+const ASR_DOWNLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Request timeout for cloud ASR transcription chunks.
+const CLOUD_ASR_TIMEOUT: Duration = Duration::from_secs(180);
+/// Maximum consecutive retry attempts per URL without forward progress.
 const ASR_DOWNLOAD_MAX_ATTEMPTS: usize = 4;
+/// Overall attempt cap per URL even when forward progress is made across disconnects.
+const ASR_DOWNLOAD_MAX_TOTAL_ATTEMPTS: usize = ASR_DOWNLOAD_MAX_ATTEMPTS * 8;
 /// Base delay for exponential retry backoff (1s -> 2s -> 4s).
 const ASR_DOWNLOAD_BASE_BACKOFF: Duration = Duration::from_secs(1);
 /// Minimum interval between progress event emissions.
@@ -626,20 +630,20 @@ pub fn delete_local_asr_assets(models_dir: &Path) -> AppResult<PodcastAsrStatus>
 
 // ─────────────────────── Streaming Downloads ───────────────────────
 
-/// Build a dedicated HTTP client for large binary/model/audio downloads:
+/// Build a dedicated HTTP client for large binary/model/audio downloads and ASR calls:
 /// - Disables transparent gzip/brotli decompression so `Content-Length` and
 ///   HTTP `Range` byte offsets are exact and binary streams never fail
 ///   decompression mid-transfer.
-/// - Uses a connect timeout + per-read idle timeout instead of a short total
-///   request timeout that aborts multi-hundred-MB downloads.
+/// - Uses a connect timeout without a short client-wide read/total timeout;
+///   download requests enforce their own per-request and per-chunk timeouts so
+///   slow cloud ASR calls keep their full 180s request timeout.
 /// - Honours Papr's `net_proxy` setting (`"system"`, `"none"`, or proxy URL).
 pub fn build_asr_download_client(proxy: &str) -> Client {
     let mut builder = Client::builder()
         .use_rustls_tls()
         .no_gzip()
         .no_brotli()
-        .connect_timeout(ASR_DOWNLOAD_CONNECT_TIMEOUT)
-        .read_timeout(ASR_CLIENT_READ_TIMEOUT);
+        .connect_timeout(ASR_DOWNLOAD_CONNECT_TIMEOUT);
     match proxy {
         "system" | "" => {}
         "none" => builder = builder.no_proxy(),
@@ -704,7 +708,9 @@ fn parse_unsatisfiable_content_range(value: &str) -> Option<u64> {
 struct DownloadOptions {
     max_bytes: Option<u64>,
     max_attempts: usize,
+    max_total_attempts: usize,
     base_backoff: Duration,
+    request_timeout: Duration,
     chunk_read_timeout: Duration,
 }
 
@@ -713,7 +719,9 @@ impl Default for DownloadOptions {
         Self {
             max_bytes: None,
             max_attempts: ASR_DOWNLOAD_MAX_ATTEMPTS,
+            max_total_attempts: ASR_DOWNLOAD_MAX_TOTAL_ATTEMPTS,
             base_backoff: ASR_DOWNLOAD_BASE_BACKOFF,
+            request_timeout: ASR_DOWNLOAD_REQUEST_TIMEOUT,
             chunk_read_timeout: ASR_DOWNLOAD_READ_TIMEOUT,
         }
     }
@@ -728,10 +736,14 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
 async fn probe_remote_content_length(
     client: &Client,
     url: &str,
+    request_timeout: Duration,
     cancel: &CancelSignal,
 ) -> Option<u64> {
     let resp = tokio::select! {
-        r = client.head(url).header(reqwest::header::ACCEPT_ENCODING, "identity").send() => r.ok()?,
+        r = tokio::time::timeout(
+            request_timeout,
+            client.head(url).header(reqwest::header::ACCEPT_ENCODING, "identity").send(),
+        ) => r.ok()?.ok()?,
         _ = cancel.cancelled() => return None,
     };
     if !resp.status().is_success() {
@@ -757,8 +769,10 @@ async fn download_file_resumable(
             .map_err(|e| AppError::other(format!("create download dir: {e}")))?;
     }
     let part = part_path_for(dest);
-    let max_attempts = opts.max_attempts.max(1);
-    let mut attempts_used = 0usize;
+    let max_consecutive_failures = opts.max_attempts.max(1);
+    let max_total_attempts = opts.max_total_attempts.max(max_consecutive_failures);
+    let mut consecutive_failures = 0usize;
+    let mut total_attempts = 0usize;
     let mut clean_resets_used = 0usize;
 
     loop {
@@ -785,21 +799,27 @@ async fn download_file_resumable(
         }
 
         let resp_res = tokio::select! {
-            r = req.send() => r,
+            r = tokio::time::timeout(opts.request_timeout, req.send()) => match r {
+                Ok(Ok(resp)) => Ok(resp),
+                Ok(Err(e)) => Err(format!("download request: {e}")),
+                Err(_) => Err("download request: response timed out".to_string()),
+            },
             _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
         };
 
         let mut resp = match resp_res {
             Ok(r) => r,
-            Err(e) => {
-                let last_err = format!("download request: {e}");
-                attempts_used += 1;
-                if attempts_used >= max_attempts {
+            Err(last_err) => {
+                consecutive_failures += 1;
+                total_attempts += 1;
+                if consecutive_failures >= max_consecutive_failures
+                    || total_attempts >= max_total_attempts
+                {
                     return Err(AppError::other(last_err));
                 }
                 let backoff = opts
                     .base_backoff
-                    .saturating_mul(1u32 << (attempts_used - 1).min(4));
+                    .saturating_mul(1u32 << (consecutive_failures - 1).min(4));
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => continue,
                     _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
@@ -817,8 +837,13 @@ async fn download_file_resumable(
                     .and_then(parse_unsatisfiable_content_range);
                 let remote_total = match header_total {
                     Some(total) => Some(total),
-                    None => probe_remote_content_length(client, url, cancel).await,
+                    None => {
+                        probe_remote_content_length(client, url, opts.request_timeout, cancel).await
+                    }
                 };
+                if cancel.is_cancelled() {
+                    return Err(AppError::code("asrCancelled"));
+                }
                 if remote_total == Some(existing_len)
                     && opts.max_bytes.is_none_or(|limit| existing_len <= limit)
                 {
@@ -898,13 +923,16 @@ async fn download_file_resumable(
                 (file, 0u64, total)
             } else if is_retryable_status(status) {
                 let last_err = format!("download failed: HTTP {status}");
-                attempts_used += 1;
-                if attempts_used >= max_attempts {
+                consecutive_failures += 1;
+                total_attempts += 1;
+                if consecutive_failures >= max_consecutive_failures
+                    || total_attempts >= max_total_attempts
+                {
                     return Err(AppError::other(last_err));
                 }
                 let backoff = opts
                     .base_backoff
-                    .saturating_mul(1u32 << (attempts_used - 1).min(4));
+                    .saturating_mul(1u32 << (consecutive_failures - 1).min(4));
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => continue,
                     _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
@@ -957,14 +985,23 @@ async fn download_file_resumable(
             .map_err(|e| AppError::other(format!("flush download: {e}")))?;
         drop(file);
 
+        let made_progress = downloaded > existing_len;
+
         if let Some(err_msg) = stream_err {
-            attempts_used += 1;
-            if attempts_used >= max_attempts {
+            total_attempts += 1;
+            if made_progress {
+                consecutive_failures = 0;
+            } else {
+                consecutive_failures += 1;
+            }
+            if consecutive_failures >= max_consecutive_failures
+                || total_attempts >= max_total_attempts
+            {
                 return Err(AppError::other(err_msg));
             }
             let backoff = opts
                 .base_backoff
-                .saturating_mul(1u32 << (attempts_used - 1).min(4));
+                .saturating_mul(1u32 << consecutive_failures.saturating_sub(1).min(4));
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => continue,
                 _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
@@ -976,13 +1013,20 @@ async fn download_file_resumable(
                 // Premature EOF: preserve .part and retry from `downloaded`.
                 let last_err =
                     format!("download stream ended early ({downloaded} / {expected} bytes)");
-                attempts_used += 1;
-                if attempts_used >= max_attempts {
+                total_attempts += 1;
+                if made_progress {
+                    consecutive_failures = 0;
+                } else {
+                    consecutive_failures += 1;
+                }
+                if consecutive_failures >= max_consecutive_failures
+                    || total_attempts >= max_total_attempts
+                {
                     return Err(AppError::other(last_err));
                 }
                 let backoff = opts
                     .base_backoff
-                    .saturating_mul(1u32 << (attempts_used - 1).min(4));
+                    .saturating_mul(1u32 << consecutive_failures.saturating_sub(1).min(4));
                 tokio::select! {
                     _ = tokio::time::sleep(backoff) => continue,
                     _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
@@ -991,8 +1035,11 @@ async fn download_file_resumable(
             if downloaded > expected {
                 let _ = tokio::fs::remove_file(&part).await;
                 let last_err = format!("download size mismatch ({downloaded} > {expected} bytes)");
-                attempts_used += 1;
-                if attempts_used >= max_attempts {
+                consecutive_failures += 1;
+                total_attempts += 1;
+                if consecutive_failures >= max_consecutive_failures
+                    || total_attempts >= max_total_attempts
+                {
                     return Err(AppError::other(last_err));
                 }
                 continue;
@@ -1103,18 +1150,26 @@ impl DownloadProgressTracker {
                 *slot = t;
             }
         }
-        let total = self.total_bytes().max(1);
-        let raw_bytes = self
-            .completed_bytes
-            .saturating_add(current_file_downloaded)
-            .min(total);
-        let raw_ratio = (raw_bytes as f64 / total as f64).clamp(0.0, 1.0);
+        let known_total = self.total_bytes();
+        let (ratio, bytes, total, is_complete) = if known_total == 0 {
+            let raw_bytes = self.completed_bytes.saturating_add(current_file_downloaded);
+            let bytes = raw_bytes.max(self.high_water_bytes);
+            self.high_water_bytes = bytes;
+            (0.0, bytes, 0, false)
+        } else {
+            let raw_bytes = self
+                .completed_bytes
+                .saturating_add(current_file_downloaded)
+                .min(known_total);
+            let raw_ratio = (raw_bytes as f64 / known_total as f64).clamp(0.0, 1.0);
 
-        // Enforce monotonic progress within the session.
-        let bytes = raw_bytes.max(self.high_water_bytes).min(total);
-        let ratio = raw_ratio.max(self.high_water_ratio).clamp(0.0, 1.0);
-        self.high_water_bytes = bytes;
-        self.high_water_ratio = ratio;
+            // Enforce monotonic progress within the session.
+            let bytes = raw_bytes.max(self.high_water_bytes).min(known_total);
+            let ratio = raw_ratio.max(self.high_water_ratio).clamp(0.0, 1.0);
+            self.high_water_bytes = bytes;
+            self.high_water_ratio = ratio;
+            (ratio, bytes, known_total, ratio >= 1.0)
+        };
 
         let now = Instant::now();
         let stage_changed = self.last_stage != stage;
@@ -1124,7 +1179,7 @@ impl DownloadProgressTracker {
             .is_none_or(|t| now.duration_since(t) >= self.throttle_interval);
         let bytes_delta = bytes.saturating_sub(self.last_emit_bytes) >= self.throttle_bytes;
 
-        if force || is_first || stage_changed || ratio >= 1.0 || time_elapsed || bytes_delta {
+        if force || is_first || stage_changed || is_complete || time_elapsed || bytes_delta {
             self.last_emit_at = Some(now);
             self.last_emit_bytes = bytes;
             self.last_stage = stage.to_string();
@@ -2403,7 +2458,7 @@ pub async fn recognize_cloud_chunk(
                         "show_utterances": true
                     }
                 }))
-                .timeout(Duration::from_secs(180));
+                .timeout(CLOUD_ASR_TIMEOUT);
             tokio::select! {
                 r = req.send() => r,
                 _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
@@ -2436,7 +2491,7 @@ pub async fn recognize_cloud_chunk(
                 let req = client
                     .post(&endpoint)
                     .multipart(form.part("file", part))
-                    .timeout(Duration::from_secs(180));
+                    .timeout(CLOUD_ASR_TIMEOUT);
                 let req = if key.is_empty() {
                     req
                 } else {
@@ -3049,7 +3104,9 @@ mod tests {
         DownloadOptions {
             max_bytes: Some(10 * 1024 * 1024),
             max_attempts: 4,
+            max_total_attempts: 32,
             base_backoff: Duration::from_millis(20),
+            request_timeout: Duration::from_secs(5),
             chunk_read_timeout: Duration::from_secs(5),
         }
     }
@@ -3389,5 +3446,165 @@ mod tests {
             );
         }
         assert!((emitted.last().unwrap().1 - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn download_progress_tracker_handles_unknown_total_chunked_streams() {
+        let mut tracker = DownloadProgressTracker::new(vec![0]);
+
+        // Initial chunked progress without Content-Length must not clamp bytes to 1 or latch ratio to 1.0.
+        assert_eq!(
+            tracker.record("downloading_audio", 10_000, None, false),
+            Some((0.0, 10_000, 0))
+        );
+
+        // Small immediate delta below throttle threshold should be throttled (not bypassed by ratio >= 1.0).
+        assert_eq!(
+            tracker.record("downloading_audio", 20_000, None, false),
+            None
+        );
+
+        // Forced emission preserves monotonic high_water_bytes and keeps ratio at 0.0 / total at 0.
+        assert_eq!(
+            tracker.record("downloading_audio", 15_000, None, true),
+            Some((0.0, 20_000, 0))
+        );
+
+        // Byte delta >= PROGRESS_THROTTLE_BYTES triggers an emission while still reporting ratio 0.0.
+        let next_bytes = 20_000 + PROGRESS_THROTTLE_BYTES;
+        assert_eq!(
+            tracker.record("downloading_audio", next_bytes, None, false),
+            Some((0.0, next_bytes, 0))
+        );
+
+        // Once total becomes known, ratio must compute normally (proving high_water_ratio was not latched to 1.0).
+        let known_total = next_bytes * 2;
+        let (ratio, done, total) = tracker
+            .record("downloading_audio", next_bytes, Some(known_total), true)
+            .expect("forced emission");
+        assert_eq!(done, next_bytes);
+        assert_eq!(total, known_total);
+        assert!(
+            (ratio - 0.5).abs() < 1e-9,
+            "expected ratio ~0.5 once total is known, got {ratio}"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_416_cancel_during_head_probe_preserves_part_file() {
+        let existing_bytes = b"already-downloaded-prefix-bytes".to_vec();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = Arc::new(CancelSignal::new());
+        let cancel_srv = Arc::clone(&cancel);
+
+        let server = tokio::spawn(async move {
+            // Request 1: GET with Range -> 416 without Content-Range so client sends HEAD probe.
+            let (mut sock1, _) = listener.accept().await.unwrap();
+            let req1 = read_http_request(&mut sock1).await;
+            assert!(req1.starts_with("GET "));
+            let header =
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock1.write_all(header.as_bytes()).await.unwrap();
+            sock1.shutdown().await.unwrap();
+
+            // Request 2: HEAD probe -> cancel while HEAD is in flight and hold socket open briefly.
+            let (mut sock2, _) = listener.accept().await.unwrap();
+            let req2 = read_http_request(&mut sock2).await;
+            assert!(req2.starts_with("HEAD "));
+            cancel_srv.cancel();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.gguf");
+        let part = part_path_for(&dest);
+        std::fs::write(&part, &existing_bytes).unwrap();
+
+        let client = build_asr_download_client("none");
+        let err = download_file_resumable(
+            &client,
+            &format!("http://{addr}/model.gguf"),
+            &dest,
+            test_download_opts(),
+            &cancel,
+            |_, _| {},
+        )
+        .await
+        .expect_err("expected cancellation error");
+        server.await.unwrap();
+
+        assert!(
+            matches!(err, AppError::Coded("asrCancelled")),
+            "expected asrCancelled, got {err:?}"
+        );
+        assert!(part.exists(), ".part file must be preserved on cancel");
+        assert_eq!(std::fs::read(&part).unwrap(), existing_bytes);
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn download_survives_more_than_four_disconnects_when_making_progress() {
+        let payload: Vec<u8> = (0..14_000u32).map(|i| ((i * 17) % 251) as u8).collect();
+        let total = payload.len();
+        let chunk_step = 2_000usize; // 7 attempts = 6 mid-stream disconnects (> max_attempts=4).
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+        let request_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let request_count_srv = Arc::clone(&request_count);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                let attempt_idx =
+                    request_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let start = extract_range_start(&req).unwrap_or(0) as usize;
+                let send_end = (start + chunk_step).min(total);
+                let end = total - 1;
+                if start == 0 {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                } else {
+                    let remaining = total - start;
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {remaining}\r\nConnection: close\r\n\r\n"
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                }
+                sock.write_all(&payload_srv[start..send_end]).await.unwrap();
+                sock.flush().await.unwrap();
+                if send_end >= total || attempt_idx > 16 {
+                    let _ = sock.shutdown().await;
+                    break;
+                }
+                // Drop socket early to simulate a mid-stream disconnect after forward progress.
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("large-model.gguf");
+        let client = build_asr_download_client("none");
+        let cancel = CancelSignal::new();
+
+        download_file_resumable(
+            &client,
+            &format!("http://{addr}/large-model.gguf"),
+            &dest,
+            test_download_opts(),
+            &cancel,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 7);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(!part_path_for(&dest).exists());
     }
 }
