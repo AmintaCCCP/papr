@@ -60,6 +60,13 @@ toon-format = { version = "0.5", default-features = false }
 ort = { version = "=2.0.0-rc.15", features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-31"] }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 async-trait = "0.1"
+# Shared local HTTP server stack (used by papr-core's MCP Streamable HTTP
+# server and src-tauri's LAN mobile web server).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
 
 # The desktop bundle is size-optimized and stripped; the agent CLI inherits the
 # same release profile (one static binary to drop on an agent's PATH).

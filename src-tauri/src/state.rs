@@ -8,6 +8,7 @@ use papr_core::ingestion::rsshub::engine::EngineManager;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -250,6 +251,10 @@ pub struct AppState {
     /// with idle-first reader checkout so Tokio workers never block on SQLite
     /// and fast UI/LAN reads never stall behind slow scans.
     pub db: DbPool,
+    /// On-disk path to `papr.db`, used by the embedded MCP HTTP server.
+    pub db_path: PathBuf,
+    /// On-disk directory for offline embedding model files.
+    pub models_dir: PathBuf,
     /// Shared HTTP client (connection pooling) for all feed fetching. Held
     /// behind an `RwLock` so the network settings (proxy, timeout) can rebuild
     /// it without an app restart. The lock is only ever held to clone the
@@ -286,6 +291,10 @@ pub struct AppState {
     pub web_server: std::sync::Mutex<Option<crate::web_server::WebServerHandle>>,
     /// Serializes web server start/stop operations so rapid restarts never race.
     pub web_server_lock: Mutex<()>,
+    /// Running local MCP Streamable HTTP server handle, if started.
+    pub mcp_server: std::sync::Mutex<Option<crate::mcp_server::McpHttpServerHandle>>,
+    /// Serializes MCP HTTP server start/stop operations.
+    pub mcp_server_lock: Mutex<()>,
     /// Offline embedding engine + model download/status. Shared with the
     /// background indexer and every search/related command.
     pub embeddings: Arc<EmbeddingManager>,
@@ -298,12 +307,16 @@ impl AppState {
     /// Build the shared state.
     pub fn new(
         db: DbPool,
+        db_path: PathBuf,
+        models_dir: PathBuf,
         http: Client,
         engine: Arc<EngineManager>,
         embeddings: Arc<EmbeddingManager>,
     ) -> Self {
         Self {
             db,
+            db_path,
+            models_dir,
             http: RwLock::new(http),
             refresh_lock: Mutex::new(()),
             engine,
@@ -313,6 +326,8 @@ impl AppState {
             dedup_web_job: std::sync::Mutex::new(None),
             web_server: std::sync::Mutex::new(None),
             web_server_lock: Mutex::new(()),
+            mcp_server: std::sync::Mutex::new(None),
+            mcp_server_lock: Mutex::new(()),
             embeddings,
             unread_surfaces: Arc::new(UnreadSurfaceCoordinator::default()),
         }

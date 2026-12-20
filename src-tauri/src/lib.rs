@@ -6,7 +6,7 @@
 // `papr-core` (shared with the agent CLI). Re-export them under their original
 // crate paths so the rest of the app keeps referring to `crate::db`,
 // `crate::ingestion`, etc. unchanged.
-pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp_setup, models, opml, sanitize, search, sync, topics, triage};
+pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp, mcp_setup, models, opml, sanitize, search, sync, topics, triage};
 
 mod ai_pipelines;
 mod backing;
@@ -15,6 +15,7 @@ mod dedup_runner;
 // Article integrations — Cubox / Readwise / Instapaper / Outline / Readeck /
 // Zotero / Obsidian plus custom webhook + URL-scheme senders.
 mod integrations;
+mod mcp_server;
 mod notify;
 mod page_view;
 // The tauri-coupled refresh scheduler (progress channels, AppHandle) — built on
@@ -141,13 +142,21 @@ pub fn run() {
             let dark_shade = db::get_setting(&conn, "dark_shade").ok().flatten();
 
             // Offline embedding engine: model files live next to the database.
+            let models_dir = app.path().app_data_dir()?.join("models");
             let embeddings = std::sync::Arc::new(embeddings::EmbeddingManager::new(
-                app.path().app_data_dir()?.join("models"),
+                models_dir.clone(),
                 http.clone(),
             ));
 
             let pool = db::DbPool::from_connections(conn, readers);
-            app.manage(AppState::new(pool, http, engine, embeddings));
+            app.manage(AppState::new(
+                pool,
+                db_path.clone(),
+                models_dir,
+                http,
+                engine,
+                embeddings,
+            ));
 
             // ── papr:// deep links (feature F6) ───────────────────────
             // Registered after `app.manage` so the handler can always reach
@@ -254,6 +263,22 @@ pub fn run() {
                 if enabled {
                     if let Err(e) = web_server::start_server_locked(&web_handle, port).await {
                         log::warn!("auto-start mobile web server failed: {e}");
+                    }
+                }
+            });
+
+            // ── Local MCP HTTP server (if previously enabled in Settings) ──
+            let mcp_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = mcp_handle.state::<AppState>();
+                let _op = state.mcp_server_lock.lock().await;
+                let (enabled, port, allow_writes) =
+                    state.db.read(mcp_server::read_saved_config).await;
+                if enabled {
+                    if let Err(e) =
+                        mcp_server::start_server_locked(&mcp_handle, port, allow_writes).await
+                    {
+                        log::warn!("auto-start MCP HTTP server failed: {e}");
                     }
                 }
             });
@@ -439,6 +464,9 @@ pub fn run() {
             commands::mcp_get_status,
             commands::mcp_connect_client,
             commands::mcp_get_config_snippet,
+            mcp_server::mcp_http_status,
+            mcp_server::mcp_http_start,
+            mcp_server::mcp_http_stop,
             integrations::run_integration,
             integrations::export_highlights_obsidian,
             page_view::open_page_view,
@@ -457,6 +485,7 @@ pub fn run() {
             // killed, or it would outlive the app holding its port and memory.
             if matches!(event, tauri::RunEvent::Exit) {
                 web_server::stop_server_sync(app_handle);
+                mcp_server::stop_server_sync(app_handle);
                 let engine = app_handle.state::<AppState>().engine.clone();
                 tauri::async_runtime::block_on(engine.shutdown());
             }

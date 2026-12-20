@@ -957,3 +957,11 @@ export interface McpConnectResult {
   detail: string;
   status: McpSetupStatus;
 }
+
+export interface McpHttpServerStatus {
+  running: boolean;
+  host: string;
+  port: number;
+  url: string;
+  allowWrites: boolean;
+}

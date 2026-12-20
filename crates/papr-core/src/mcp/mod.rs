@@ -1,69 +1,85 @@
-//! `papr mcp` — Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+//! Model Context Protocol (MCP) JSON-RPC 2.0 server shared by `papr-cli` and
+//! the Papr desktop app.
 //!
-//! Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout so external AI clients
-//! (Claude Desktop, Cursor, Windsurf, etc.) can query and optionally manage the
-//! local Papr SQLite library without a background daemon or TCP port.
+//! Supports both:
+//! - **stdio** transport (newline-delimited JSON-RPC 2.0 on stdin/stdout), and
+//! - **Streamable HTTP** transport (`http` submodule, `/mcp` endpoint with
+//!   optional SSE streaming and localhost DNS-rebinding protection).
 //!
 //! Guardrails:
-//! - Stdout carries **only** valid JSON-RPC 2.0 frames (one JSON object per line).
-//! - All diagnostics and refresh progress go strictly to stderr.
+//! - In stdio mode, stdout carries **only** valid JSON-RPC 2.0 frames (one JSON
+//!   object per line); all diagnostics and refresh progress go strictly to stderr.
 //! - Read-only mode omits write tools from `tools/list`, rejects write tool calls
 //!   with JSON-RPC error `-32001`, and only ever opens `PRAGMA query_only = true`
 //!   SQLite connections.
 //! - Short-lived per-call SQLite connections with WAL + `busy_timeout = 5000`
 //!   coexist cleanly with a running Papr desktop app.
 
-use crate::{
-    clamp_limit, clamp_offset, count_articles, db_err, detail_flags, http_client, models_dir,
-    open_ro, open_rw, table_exists, truncate, AxiError, BATCH_TRUNCATE, LIST_LIMIT, READ_TRUNCATE,
-    SEARCH_LIMIT,
-};
-use papr_core::db;
-use papr_core::embeddings::{EmbeddingManager, EmbeddingSettings};
-use papr_core::ingestion::refresh;
-use papr_core::models::{AiBriefing, ArticleQuery, TriageFilter};
-use papr_core::search::{self, SearchMode};
-use papr_core::topics;
-use rusqlite::{params, OptionalExtension};
+pub mod http;
+
+use crate::db;
+use crate::embeddings::{EmbeddingManager, EmbeddingSettings};
+use crate::error::{AppError, AppResult};
+use crate::ingestion::{fetch, refresh};
+use crate::models::{AiBriefing, ArticleDetail, ArticleQuery, TriageFilter};
+use crate::search::{self, SearchMode};
+use crate::topics;
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
+const READ_TRUNCATE: usize = 1500;
+const BATCH_TRUNCATE: usize = 600;
+const LIST_LIMIT: i64 = 30;
+const SEARCH_LIMIT: i64 = 20;
+
 const PROTOCOL_VERSION: &str = "2025-03-26";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 
-const JSONRPC_PARSE_ERROR: i64 = -32700;
-const JSONRPC_INVALID_REQUEST: i64 = -32600;
+pub(crate) const JSONRPC_PARSE_ERROR: i64 = -32700;
+pub(crate) const JSONRPC_INVALID_REQUEST: i64 = -32600;
 const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 const JSONRPC_INVALID_PARAMS: i64 = -32602;
 const JSONRPC_READ_ONLY_DENIED: i64 = -32001;
 const JSONRPC_RESOURCE_NOT_FOUND: i64 = -32002;
 
-/// Server runtime configuration for `papr mcp`.
+/// Server runtime configuration for Papr's MCP server.
 #[derive(Clone, Debug)]
 pub struct McpConfig {
     pub db_path: PathBuf,
+    pub models_dir: PathBuf,
     pub read_only: bool,
 }
 
 /// Session-scoped runtime state shared across all JSON-RPC requests in one
-/// `papr mcp` session.
+/// MCP server instance.
 ///
 /// `EmbeddingManager` is initialized lazily on the first semantic search or
 /// related-articles call that actually needs embeddings, so sessions that only
 /// run lexical search or metadata tools never touch ONNX files, build an HTTP
 /// client, or open a vector loader connection.
-struct McpState {
-    config: McpConfig,
+pub(crate) struct McpState {
+    pub(crate) config: McpConfig,
     embeddings: Mutex<Option<Arc<EmbeddingManager>>>,
 }
 
 impl McpState {
-    fn new(config: McpConfig) -> Self {
+    pub(crate) fn new(config: McpConfig) -> Self {
         Self {
             config,
             embeddings: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn with_embeddings(
+        config: McpConfig,
+        embeddings: Option<Arc<EmbeddingManager>>,
+    ) -> Self {
+        Self {
+            config,
+            embeddings: Mutex::new(embeddings),
         }
     }
 
@@ -75,7 +91,10 @@ impl McpState {
         if let Some(ref mgr) = *slot {
             return Ok(Arc::clone(mgr));
         }
-        let mgr = Arc::new(EmbeddingManager::new(models_dir(), http_client()?));
+        let mgr = Arc::new(EmbeddingManager::new(
+            self.config.models_dir.clone(),
+            http_client()?,
+        ));
         *slot = Some(Arc::clone(&mgr));
         Ok(mgr)
     }
@@ -162,7 +181,11 @@ async fn handle_raw_message(state: &McpState, raw: &str) -> Option<Value> {
             ));
         }
     };
+    handle_value_message(state, &msg).await
+}
 
+/// Dispatch one parsed JSON-RPC 2.0 message value. Returns `None` for notifications.
+pub(crate) async fn handle_value_message(state: &McpState, msg: &Value) -> Option<Value> {
     let Some(obj) = msg.as_object() else {
         return Some(jsonrpc_error(
             Value::Null,
@@ -238,7 +261,7 @@ fn jsonrpc_ok(id: Value, result: Value) -> Value {
     })
 }
 
-fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+pub(crate) fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -667,14 +690,129 @@ enum ToolErr {
     Runtime(String),
 }
 
-impl From<AxiError> for ToolErr {
-    fn from(e: AxiError) -> Self {
-        if e.help.is_empty() {
-            Self::Runtime(e.message)
-        } else {
-            Self::Runtime(format!("{} ({})", e.message, e.help.join("; ")))
-        }
+fn db_err(e: AppError) -> ToolErr {
+    ToolErr::Runtime(e.to_string())
+}
+
+fn clamp_limit(n: i64) -> i64 {
+    n.max(1)
+}
+
+fn clamp_offset(n: i64) -> i64 {
+    n.max(0)
+}
+
+fn detail_flags(a: &ArticleDetail) -> String {
+    let mut v = vec![if a.is_read { "read" } else { "unread" }];
+    if a.is_starred {
+        v.push("star");
     }
+    if a.read_later {
+        v.push("later");
+    }
+    v.join(".")
+}
+
+fn truncate(text: &str, budget: usize) -> (String, usize, bool) {
+    let total = text.chars().count();
+    if total <= budget {
+        return (text.to_string(), total, false);
+    }
+    let shown: String = text.chars().take(budget).collect();
+    (shown, total, true)
+}
+
+fn ensure_db(path: &Path) -> Result<(), ToolErr> {
+    if path.exists() {
+        return Ok(());
+    }
+    Err(ToolErr::Runtime(format!(
+        "no Papr database at {}",
+        path.display()
+    )))
+}
+
+fn open_ro(path: &Path) -> Result<Connection, ToolErr> {
+    ensure_db(path)?;
+    db::open_reader(path).map_err(db_err)
+}
+
+fn open_rw(path: &Path) -> Result<Connection, ToolErr> {
+    ensure_db(path)?;
+    db::open(path).map_err(db_err)
+}
+
+fn table_exists(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![name],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n != 0)
+    .unwrap_or(false)
+}
+
+fn http_client() -> Result<reqwest::Client, ToolErr> {
+    use std::time::Duration;
+    reqwest::Client::builder()
+        .user_agent(fetch::USER_AGENT)
+        .use_rustls_tls()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|e| ToolErr::Runtime(format!("http client: {e}")))
+}
+
+fn count_articles(conn: &Connection, query: &ArticleQuery, unread_only: bool) -> AppResult<i64> {
+    let unread = if unread_only { " AND is_read = 0" } else { "" };
+    let (sql, param): (String, Option<i64>) = match query {
+        ArticleQuery::All | ArticleQuery::Unread => (
+            format!("SELECT count(*) FROM articles WHERE 1=1{unread}"),
+            None,
+        ),
+        ArticleQuery::Starred => (
+            format!("SELECT count(*) FROM articles WHERE is_starred = 1{unread}"),
+            None,
+        ),
+        ArticleQuery::ReadLater => (
+            format!("SELECT count(*) FROM articles WHERE read_later = 1{unread}"),
+            None,
+        ),
+        ArticleQuery::Feed(id) => (
+            format!("SELECT count(*) FROM articles WHERE feed_id = ?1{unread}"),
+            Some(*id),
+        ),
+        ArticleQuery::Folder(id) => (
+            format!(
+                "SELECT count(*) FROM articles WHERE feed_id IN \
+                 (SELECT id FROM feeds WHERE folder_id = ?1){unread}"
+            ),
+            Some(*id),
+        ),
+        ArticleQuery::Tag(id) => (
+            format!(
+                "SELECT count(*) FROM articles WHERE id IN \
+                 (SELECT article_id FROM article_tags WHERE tag_id = ?1){unread}"
+            ),
+            Some(*id),
+        ),
+        ArticleQuery::Topic(id) => (
+            format!(
+                "SELECT count(*) FROM articles WHERE id IN \
+                 (SELECT article_id FROM topic_articles WHERE topic_id = ?1){unread}"
+            ),
+            Some(*id),
+        ),
+        ArticleQuery::AiDedup => (
+            format!("SELECT count(*) FROM articles WHERE article_kind = 'ai_merged'{unread}"),
+            None,
+        ),
+    };
+    let count = match param {
+        Some(p) => conn.query_row(&sql, [p], |r| r.get::<_, i64>(0))?,
+        None => conn.query_row(&sql, [], |r| r.get::<_, i64>(0))?,
+    };
+    Ok(count)
 }
 
 fn tool_ok(payload: Value) -> Value {
@@ -741,7 +879,7 @@ fn tool_list_feeds(path: &Path) -> Result<Value, ToolErr> {
     }))
 }
 
-fn feed_json(f: &papr_core::models::Feed) -> Value {
+fn feed_json(f: &crate::models::Feed) -> Value {
     json!({
         "id": f.id,
         "title": f.title,
@@ -1277,7 +1415,7 @@ fn tool_get_briefing(path: &Path, args: &Value) -> Result<Value, ToolErr> {
 fn tool_list_highlights(path: &Path, args: &Value) -> Result<Value, ToolErr> {
     let article_id = opt_i64(args, "article_id")?;
     let conn = open_ro(path)?;
-    let items: Vec<papr_core::models::Highlight> = match article_id {
+    let items: Vec<crate::models::Highlight> = match article_id {
         Some(id) => db::list_highlights(&conn, id).map_err(db_err)?,
         None => db::list_all_highlights(&conn)
             .map_err(db_err)?
@@ -1499,7 +1637,7 @@ async fn tool_refresh_feeds(path: &Path, args: &Value) -> Result<Value, ToolErr>
         ));
     }
 
-    crate::ensure_db(path)?;
+    ensure_db(path)?;
     let pool = db::DbPool::open(path).map_err(db_err)?;
     let client = http_client()?;
     let (scope, label) = match (feed_id, folder_id) {
@@ -1509,7 +1647,7 @@ async fn tool_refresh_feeds(path: &Path, args: &Value) -> Result<Value, ToolErr>
     };
 
     let summary = refresh::refresh_core(&pool, &client, None, scope, |event| {
-        use papr_core::models::RefreshProgress::*;
+        use crate::models::RefreshProgress::*;
         match event {
             Started { total } => eprintln!("papr mcp: refreshing {total} feed(s)..."),
             FeedDone {
@@ -1735,7 +1873,7 @@ fn opt_i64_array(args: &Value, key: &str) -> Result<Option<Vec<i64>>, ToolErr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use papr_core::embeddings;
+    use crate::embeddings;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use tokio::io::AsyncWriteExt;
@@ -1927,7 +2065,7 @@ mod tests {
                 Some("https://example.com"),
                 "Rust Weekly",
                 None,
-                papr_core::models::SourceType::Rss,
+                crate::models::SourceType::Rss,
                 None,
             )
             .unwrap();
@@ -1954,6 +2092,7 @@ mod tests {
 
         let state = McpState::new(McpConfig {
             db_path,
+            models_dir: dir.path.join("models"),
             read_only: true,
         });
         assert!(state.embeddings_if_initialized().is_none());
@@ -2008,6 +2147,7 @@ mod tests {
 
         let state = McpState::new(McpConfig {
             db_path: db_path.clone(),
+            models_dir: dir.path.join("models"),
             read_only: true,
         });
 
@@ -2164,6 +2304,7 @@ mod tests {
 
         let state = McpState::new(McpConfig {
             db_path: db_path.clone(),
+            models_dir: dir.path.join("models"),
             read_only: true,
         });
 
@@ -2270,6 +2411,7 @@ mod tests {
 
         let config = McpConfig {
             db_path,
+            models_dir: dir.path.join("models"),
             read_only: true,
         };
 

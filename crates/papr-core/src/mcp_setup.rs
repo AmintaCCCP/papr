@@ -267,6 +267,35 @@ pub fn mcp_config_snippet_pretty(
     serde_json::to_string_pretty(&snippet).map_err(|e| format!("serialize mcp config: {e}"))
 }
 
+/// Format the canonical local MCP Streamable HTTP endpoint URL.
+pub fn mcp_http_url(host: &str, port: u16) -> String {
+    crate::mcp::http::format_endpoint_url(host, port)
+}
+
+/// Build the `mcpServers.papr` JSON entry for a Streamable HTTP MCP client.
+pub fn mcp_http_server_entry(url: &str) -> Value {
+    json!({
+        "type": "http",
+        "url": url,
+    })
+}
+
+/// Build the copyable `{ "mcpServers": { "papr": { "type": "http", "url": ... } } }`
+/// JSON object for connecting MCP clients over Streamable HTTP.
+pub fn mcp_http_config_snippet(url: &str) -> Value {
+    json!({
+        "mcpServers": {
+            "papr": mcp_http_server_entry(url)
+        }
+    })
+}
+
+/// Format the copyable Streamable HTTP MCP JSON snippet as pretty-printed JSON.
+pub fn mcp_http_config_snippet_pretty(url: &str) -> Result<String, String> {
+    let snippet = mcp_http_config_snippet(url);
+    serde_json::to_string_pretty(&snippet).map_err(|e| format!("serialize mcp http config: {e}"))
+}
+
 // ─────────────────────────── Binary Detection ───────────────────────────
 
 fn cli_binary_name() -> &'static str {
@@ -1489,5 +1518,29 @@ mod tests {
             Some(bin_dir.as_os_str()),
             Some(&cli)
         ));
+    }
+
+    #[test]
+    fn http_snippet_and_url_generation() {
+        let url = mcp_http_url("127.0.0.1", 14321);
+        assert_eq!(url, "http://127.0.0.1:14321/mcp");
+        assert_eq!(mcp_http_url("::1", 14321), "http://[::1]:14321/mcp");
+
+        let snippet = mcp_http_config_snippet(&url);
+        assert_eq!(
+            snippet,
+            json!({
+                "mcpServers": {
+                    "papr": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:14321/mcp"
+                    }
+                }
+            })
+        );
+
+        let pretty = mcp_http_config_snippet_pretty(&url).unwrap();
+        assert!(pretty.contains("\"type\": \"http\""));
+        assert!(pretty.contains("\"url\": \"http://127.0.0.1:14321/mcp\""));
     }
 }
