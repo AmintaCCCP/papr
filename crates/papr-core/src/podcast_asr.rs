@@ -748,8 +748,8 @@ fn extract_tar_gz_safely(file: std::fs::File, dest: &Path) -> AppResult<()> {
         .entries()
         .map_err(|e| AppError::other(format!("read crispasr tar.gz: {e}")))?;
     for entry in entries {
-        let mut entry = entry
-            .map_err(|e| AppError::other(format!("read crispasr tar.gz entry: {e}")))?;
+        let mut entry =
+            entry.map_err(|e| AppError::other(format!("read crispasr tar.gz entry: {e}")))?;
         let entry_type = entry.header().entry_type();
         if !entry_type.is_file() && !entry_type.is_dir() {
             return Err(AppError::other(
@@ -1235,7 +1235,7 @@ async fn transcode_with_ffmpeg(
     let mut stderr_lines = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
     let mut last_err = String::new();
     let status = loop {
-                if cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             let _ = child.kill().await;
             let _ = child.wait().await;
             return Err(AppError::code("asrCancelled"));
