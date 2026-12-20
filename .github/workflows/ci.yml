@@ -73,10 +73,13 @@ jobs:
 
           while IFS= read -r file; do
             case "$file" in
-              "" | *.md | docs/* | assets/* | skills/* | LICENSE)
+              "" | docs/* | assets/* | skills/* | LICENSE)
                 continue
                 ;;
             esac
+            if [[ "$file" != */* && "$file" == *.md ]]; then
+              continue
+            fi
 
             case "$file" in
               .github/workflows/ci.yml)
@@ -95,6 +98,10 @@ jobs:
                 frontend=true
                 ;;
               Cargo.toml | Cargo.lock | crates/* | src-tauri/*)
+                rust=true
+                ;;
+              *)
+                frontend=true
                 rust=true
                 ;;
             esac
