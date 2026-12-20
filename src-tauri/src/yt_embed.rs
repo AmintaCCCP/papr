@@ -16,9 +16,10 @@
 //! child webview has `http://localhost:<port>` as its true top-level origin,
 //! sends `Referer: http://localhost:<port>/` with matching `origin` and
 //! `widget_referrer` parameters, has zero Tauri IPC capabilities (capabilities
-//! are scoped strictly to `windows: ["main"]`), enforces a strict CSP and
-//! loopback-only `Host` check, and exposes `window.__paprYtSeek(seconds)` for
-//! transcript jump-to-time via `seek_youtube_view`.
+//! are scoped strictly to `webviews: ["main"]`, not the whole window), enforces
+//! a strict CSP and loopback-only `Host` check, and exposes
+//! `window.__paprYtSeek(seconds)` for transcript jump-to-time via
+//! `seek_youtube_view`.
 
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -39,13 +40,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 
 /// Label of the single, reused native child webview hosting the YouTube player.
-/// Not listed in `capabilities/default.json` (which is scoped to `["main"]`),
-/// so remote content cannot invoke any Tauri IPC commands.
+/// Not listed in `capabilities/default.json` (which is scoped to
+/// `webviews: ["main"]`), so remote content cannot invoke any Tauri IPC
+/// commands.
 const YT_WEBVIEW_LABEL: &str = "yt-player";
 const MAX_CONNECTIONS: usize = 16;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const YOUTUBE_EMBED_HOST: &str = "https://www.youtube.com";
-const BRIDGE_CSP: &str = "default-src 'none'; frame-src https://www.youtube.com; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+const BRIDGE_CSP: &str = "default-src 'none'; frame-src https://www.youtube.com; frame-ancestors 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
 pub struct YoutubeEmbedHandle {
     pub port: u16,
@@ -172,6 +174,22 @@ html, body, iframe {{
     sendToPlayer(JSON.stringify({{ event: "command", func: "seekTo", args: [clamped, true] }}));
     sendToPlayer(JSON.stringify({{ event: "command", func: "playVideo", args: [] }}));
   }};
+
+  // A transcript seek can arrive before this script has installed
+  // `__paprYtSeek` (or while navigation is committing). Apply the latest
+  // queued seek once the wrapper is ready.
+  var pendingSeek = window.__paprYtPendingSeek;
+  if (pendingSeek == null) {{
+    try {{
+      var storedSeek = sessionStorage.getItem("paprYtPendingSeek");
+      if (storedSeek !== null) pendingSeek = Number(storedSeek);
+    }} catch (_) {{}}
+  }}
+  window.__paprYtPendingSeek = null;
+  try {{ sessionStorage.removeItem("paprYtPendingSeek"); }} catch (_) {{}}
+  if (typeof pendingSeek === "number" && Number.isFinite(pendingSeek)) {{
+    window.__paprYtSeek(pendingSeek);
+  }}
 
   window.addEventListener("message", function (event) {{
     if (event.source !== window.parent) return;
@@ -411,6 +429,9 @@ pub async fn open_youtube_view(
     let should_show = visible && width >= 1.0 && height >= 1.0;
 
     let view = if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
+        let _ = view.eval(
+            "try { sessionStorage.removeItem('paprYtPendingSeek'); } catch (_) {} window.__paprYtPendingSeek = null;",
+        );
         view.navigate(parsed)
             .map_err(|e| AppError::other(e.to_string()))?;
         view.set_position(position)
@@ -486,7 +507,7 @@ pub async fn seek_youtube_view(app: AppHandle, seconds: f64) -> AppResult<()> {
     let clamped = seconds.max(0.0);
     if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
         view.eval(format!(
-            "if (typeof window.__paprYtSeek === 'function') window.__paprYtSeek({clamped});"
+            "(function (s) {{ if (typeof window.__paprYtSeek === 'function') {{ window.__paprYtSeek(s); }} else {{ window.__paprYtPendingSeek = s; try {{ sessionStorage.setItem('paprYtPendingSeek', String(s)); }} catch (_) {{}} }} }})({clamped});"
         ))
         .map_err(|e| AppError::other(e.to_string()))?;
     }
@@ -584,6 +605,8 @@ mod tests {
         ));
         assert!(html.contains(r#"referrerpolicy="origin""#));
         assert!(html.contains("window.__paprYtSeek"));
+        assert!(html.contains("window.__paprYtPendingSeek"));
+        assert!(BRIDGE_CSP.contains("frame-ancestors 'none'"));
         assert!(html.contains("seekTo"));
         assert!(html.contains("playVideo"));
     }

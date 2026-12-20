@@ -423,6 +423,7 @@
     "ytMiniPlaying": "正在播放 {{time}}",
     "ytMiniReturnTop": "返回顶部",
     "ytMiniDismiss": "隐藏迷你播放器",
+    "ytPlayerFailed": "无法启动视频播放器",
     "tbTranslate": "翻译文章",
     "tbShowOriginal": "显示原文",
     "original": "原文",

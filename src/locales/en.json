@@ -423,6 +423,7 @@
     "ytMiniPlaying": "Playing {{time}}",
     "ytMiniReturnTop": "Return to top",
     "ytMiniDismiss": "Hide mini-player",
+    "ytPlayerFailed": "Could not start the video player",
     "tbTranslate": "Translate article",
     "tbShowOriginal": "Show original",
     "original": "Original",

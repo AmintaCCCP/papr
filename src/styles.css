@@ -2382,6 +2382,23 @@ button.art:focus-visible {
   margin: 0;
   background: var(--panel);
 }
+.reader-yt-frame-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  border: 1px solid var(--hair);
+  color: var(--muted);
+  font-family: var(--ui);
+  font-size: 13px;
+  text-align: center;
+}
+.reader-yt-frame-error .reader-yt-bar-action {
+  margin: 0;
+  color: var(--accent-ink);
+}
 .reader-yt-slot:not(.is-docked) .reader-yt-frame {
   height: 100%;
 }
