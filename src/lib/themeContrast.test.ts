@@ -22,6 +22,7 @@ type PaletteName = "paper" | "frost" | "contrast";
 type ModeName = "light" | "dark";
 
 const WCAG_TEXT_AA = 4.5;
+const WCAG_TEXT_AAA = 7.0;
 const WCAG_NON_TEXT_AA = 3.0;
 const DARK_INVERTED_MIN = 6.0;
 
@@ -374,7 +375,7 @@ describe("Desktop theme tokens (WCAG 2.2 AA)", () => {
         "--success",
         "--warn",
       ] as const;
-      const borderTokens = ["--hair", "--hair-strong"] as const;
+      const controlBorderTokens = ["--control-border"] as const;
 
       const checks: ContrastCheck[] = [];
 
@@ -394,7 +395,7 @@ describe("Desktop theme tokens (WCAG 2.2 AA)", () => {
           bgBase: t[surface],
           min: WCAG_TEXT_AA,
         });
-        for (const border of borderTokens) {
+        for (const border of controlBorderTokens) {
           checks.push({
             label: `${palette}/${mode} ${border} on ${surface}`,
             fg: t[border],
@@ -448,6 +449,26 @@ describe("Desktop theme tokens (WCAG 2.2 AA)", () => {
             min: WCAG_TEXT_AA,
           },
         );
+      }
+
+      // Article highlight washes composited over --reader
+      const highlightBgTokens = [
+        "--hl-yellow-bg",
+        "--hl-green-bg",
+        "--hl-blue-bg",
+        "--hl-pink-bg",
+        "--hl-purple-bg",
+      ] as const;
+      const highlightMin =
+        palette === "contrast" ? WCAG_TEXT_AAA : WCAG_TEXT_AA;
+      for (const hlToken of highlightBgTokens) {
+        checks.push({
+          label: `${palette}/${mode} --ink on ${hlToken} (--reader)`,
+          fg: t["--ink"],
+          bg: t[hlToken],
+          bgBase: t["--reader"],
+          min: highlightMin,
+        });
       }
 
       assertContrastChecks(checks);
@@ -556,26 +577,26 @@ describe("Mobile PWA theme tokens (WCAG 2.2 AA)", () => {
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/light --border on --bg",
-        fg: t["--border"],
+        label: "mobile/light --control-border on --bg",
+        fg: t["--control-border"],
         bg: t["--bg"],
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/light --border on --bg-paper",
-        fg: t["--border"],
+        label: "mobile/light --control-border on --bg-paper",
+        fg: t["--control-border"],
         bg: t["--bg-paper"],
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/light --border-strong on --bg",
-        fg: t["--border-strong"],
-        bg: t["--bg"],
+        label: "mobile/light --control-border on --bg-elevated",
+        fg: t["--control-border"],
+        bg: t["--bg-elevated"],
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/light --border-strong on --bg-surface",
-        fg: t["--border-strong"],
+        label: "mobile/light --control-border on --bg-surface",
+        fg: t["--control-border"],
         bg: t["--bg-surface"],
         min: WCAG_NON_TEXT_AA,
       },
@@ -664,20 +685,20 @@ describe("Mobile PWA theme tokens (WCAG 2.2 AA)", () => {
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/dark --border on --bg",
-        fg: t["--border"],
+        label: "mobile/dark --control-border on --bg",
+        fg: t["--control-border"],
         bg: t["--bg"],
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/dark --border on --bg-surface",
-        fg: t["--border"],
-        bg: t["--bg-surface"],
+        label: "mobile/dark --control-border on --bg-elevated",
+        fg: t["--control-border"],
+        bg: t["--bg-elevated"],
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/dark --border-strong on --bg-surface",
-        fg: t["--border-strong"],
+        label: "mobile/dark --control-border on --bg-surface",
+        fg: t["--control-border"],
         bg: t["--bg-surface"],
         min: WCAG_NON_TEXT_AA,
       },
@@ -716,12 +737,6 @@ describe("Extension popup & boot splash tokens (WCAG 2.2 AA)", () => {
         fg: btnColor,
         bg: t["--accent"],
         min: WCAG_TEXT_AA,
-      },
-      {
-        label: "extension --hair on --paper",
-        fg: t["--hair"],
-        bg: t["--paper"],
-        min: WCAG_NON_TEXT_AA,
       },
     ]);
   });

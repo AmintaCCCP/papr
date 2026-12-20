@@ -21,8 +21,11 @@
   --ink-2: #3A3733;
   --muted: #68635B;
   --muted-2: #736E65;
-  --hair: rgba(20, 18, 16, 0.48);
-  --hair-strong: rgba(20, 18, 16, 0.56);
+  --hair: rgba(20, 18, 16, 0.08);
+  --hair-strong: rgba(20, 18, 16, 0.14);
+  --control-border: rgba(20, 18, 16, 0.48);
+  --scrollbar-thumb: rgba(20, 18, 16, 0.18);
+  --scrollbar-thumb-hover: rgba(20, 18, 16, 0.32);
   --hover: rgba(20, 18, 16, 0.04);
   --selected: rgba(20, 18, 16, 0.06);
 
@@ -45,6 +48,13 @@
   --danger-solid: oklch(0.53 0.18 28);
   /* the toast pill inverts per theme, so its alert icon must invert too */
   --toast-alert: oklch(0.72 0.16 30);
+
+  /* article highlight washes — light mode */
+  --hl-yellow-bg: oklch(0.92 0.13 95 / 0.55);
+  --hl-green-bg: oklch(0.90 0.12 150 / 0.55);
+  --hl-blue-bg: oklch(0.90 0.09 240 / 0.55);
+  --hl-pink-bg: oklch(0.90 0.10 350 / 0.55);
+  --hl-purple-bg: oklch(0.89 0.10 305 / 0.55);
 
   /* warm-tinted elevation — a paper UI casts warm shadows, never neutral black */
   --shadow-raise: 0 1px 2px oklch(0.15 0.03 50 / 0.18);
@@ -103,6 +113,13 @@
   --warn: oklch(0.70 0.16 40);
   --toast-alert: oklch(0.50 0.17 28);
 
+  /* article highlight washes — dark mode (WCAG AA on Paper/Frost, AAA on Contrast) */
+  --hl-yellow-bg: oklch(0.54 0.13 95 / 0.45);
+  --hl-green-bg: oklch(0.52 0.12 150 / 0.45);
+  --hl-blue-bg: oklch(0.52 0.10 240 / 0.45);
+  --hl-pink-bg: oklch(0.52 0.11 350 / 0.45);
+  --hl-purple-bg: oklch(0.50 0.11 305 / 0.45);
+
   /* syntax highlighting — Editorial Quiet, dark */
   --hljs-comment: oklch(0.58 0.012 55);
   --hljs-keyword: oklch(0.74 0.12 42);
@@ -148,8 +165,11 @@
   --muted-2: oklch(0.630 0.006 44);
   /* Hairlines do real work here — they're what makes the stepped panes read as
      crisp divisions rather than a soft blur, so they're a touch stronger. */
-  --hair: rgba(246, 240, 238, 0.36);
-  --hair-strong: rgba(246, 240, 238, 0.46);
+  --hair: rgba(246, 240, 238, 0.09);
+  --hair-strong: rgba(246, 240, 238, 0.15);
+  --control-border: rgba(246, 240, 238, 0.36);
+  --scrollbar-thumb: rgba(246, 240, 238, 0.20);
+  --scrollbar-thumb-hover: rgba(246, 240, 238, 0.34);
   --hover: rgba(246, 240, 238, 0.05);
   --selected: rgba(246, 240, 238, 0.07);
 
@@ -216,8 +236,11 @@
   --ink-2: #3A3A3C;
   --muted: #636368;
   --muted-2: #6C6C72;
-  --hair: rgba(60, 60, 67, 0.58);   /* cool-grey separators, macOS style */
-  --hair-strong: rgba(60, 60, 67, 0.62);
+  --hair: rgba(60, 60, 67, 0.11);   /* cool-grey separators, macOS style */
+  --hair-strong: rgba(60, 60, 67, 0.18);
+  --control-border: rgba(60, 60, 67, 0.58);
+  --scrollbar-thumb: rgba(60, 60, 67, 0.20);
+  --scrollbar-thumb-hover: rgba(60, 60, 67, 0.36);
   --hover: rgba(60, 60, 67, 0.05);
   --selected: rgba(0, 122, 255, 0.12);
 
@@ -244,8 +267,11 @@
   --ink-2: #B9BDC5;
   --muted: #8E939D;
   --muted-2: #888D97;
-  --hair: rgba(220, 226, 235, 0.42);
-  --hair-strong: rgba(220, 226, 235, 0.52);
+  --hair: rgba(220, 226, 235, 0.09);
+  --hair-strong: rgba(220, 226, 235, 0.15);
+  --control-border: rgba(220, 226, 235, 0.42);
+  --scrollbar-thumb: rgba(220, 226, 235, 0.20);
+  --scrollbar-thumb-hover: rgba(220, 226, 235, 0.36);
   --hover: rgba(220, 226, 235, 0.05);
   --selected: rgba(10, 132, 255, 0.22);
 
@@ -277,6 +303,9 @@
   --muted-2: #757575;
   --hair: rgba(0, 0, 0, 0.42);      /* strong, defined dividers */
   --hair-strong: rgba(0, 0, 0, 0.56);
+  --control-border: rgba(0, 0, 0, 0.42);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.34);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.52);
   --hover: rgba(0, 0, 0, 0.06);
   --selected: rgba(0, 87, 217, 0.14);
 
@@ -303,6 +332,9 @@
   --muted-2: #8A8A8A;
   --hair: rgba(255, 255, 255, 0.36);
   --hair-strong: rgba(255, 255, 255, 0.46);
+  --control-border: rgba(255, 255, 255, 0.36);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.34);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.52);
   --hover: rgba(255, 255, 255, 0.08);
   --selected: rgba(10, 132, 255, 0.30);
 
@@ -397,15 +429,46 @@ body {
 
 button { font-family: inherit; }
 
-/* Scrollbars. macOS draws the overlay scrollbar natively; its light/dark
-   variant follows `color-scheme` (set per theme on :root above), which is what
-   keeps it from showing a pale bar in the dark theme. `scrollbar-width` thins
-   it where the platform honours that. */
+/* Scrollbars — thin, transparent track, invisible at rest, revealed smoothly
+   while actively scrolling (`.is-scrolling`, toggled by src/lib/scrollActivity.ts)
+   or when hovering the thumb. Standard `scrollbar-width` / `scrollbar-color`
+   stay guarded inside `@supports not selector(::-webkit-scrollbar)` so Chromium
+   and WebKit honour the custom `::-webkit-scrollbar` auto-hide rules while
+   Firefox still receives a thin fallback. */
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 999px;
+  transition: background-color 0.2s ease;
+}
+.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+}
+*::-webkit-scrollbar-thumb:hover,
+.is-scrolling::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+  .is-scrolling {
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+
 .sidebar-scroll,
 .list-scroll,
 .reader-scroll,
 .settings-scroll {
-  scrollbar-width: thin;
   /* Isolate each pane's layout + paint from the others. During a live window
      resize this caps the reflow/raster WebKit must redo to the pane that
      actually changed width, so content catches up to the frame faster and the
@@ -573,7 +636,7 @@ button { font-family: inherit; }
   height: 28px;
   border-radius: 7px;
   background: var(--paper);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   display: flex;
   align-items: center;
   padding: 0 8px;
@@ -585,7 +648,7 @@ button { font-family: inherit; }
   white-space: nowrap;
   flex-shrink: 0;
 }
-.sidebar-search:hover { border-color: var(--hair-strong); }
+.sidebar-search:hover { border-color: var(--control-border); }
 .sidebar-search kbd {
   margin-left: auto;
   font-family: var(--mono);
@@ -749,7 +812,7 @@ button { font-family: inherit; }
   height: 32px;
   padding: 0 9px;
   border-radius: 8px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink-2);
   font-size: 12.5px;
@@ -764,7 +827,7 @@ button { font-family: inherit; }
 }
 .sb-ai-toggle:hover {
   background: var(--hover);
-  border-color: var(--hair-strong);
+  border-color: var(--control-border);
   color: var(--ink);
 }
 .sb-ai-toggle:focus-visible {
@@ -1222,7 +1285,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   width: 34px;
   height: 34px;
   border-radius: 999px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--muted);
   box-shadow: var(--shadow-raise);
@@ -1344,7 +1407,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 12.5px;
   font-weight: 500;
   border-radius: 7px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink);
   cursor: pointer;
@@ -1459,7 +1522,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: center;
 }
 .tr-seg button {
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   font-family: inherit;
   font-size: 12px;
@@ -1484,7 +1547,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-weight: 500;
 }
 .tr-retranslate {
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   background: transparent;
   font-family: inherit;
@@ -1750,7 +1813,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   gap: 5px;
 }
 .reader-typo-font-btn {
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   border-radius: 7px;
@@ -1775,7 +1838,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .reader-typo-custom-input {
   width: 100%;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink);
   border-radius: 7px;
@@ -1798,7 +1861,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   gap: 5px;
 }
 .reader-typo-align-btn {
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   border-radius: 7px;
@@ -1909,7 +1972,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-weight: 600;
 }
 .article-body .yt-cue-text {
-  font-family: var(--serif);
+  font-family: var(--reader-font);
   color: var(--ink);
   min-width: 0;
 }
@@ -2290,7 +2353,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   text-align: left;
   padding: 8px 11px;
   border-radius: 8px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink);
   font-size: 12px;
@@ -2395,7 +2458,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   gap: 3px;
   padding: 2px 7px;
   border-radius: 6px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: transparent;
   color: var(--muted);
   font-size: 11px;
@@ -2416,7 +2479,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .ai-ctx-picker-input {
   width: 100%;
   border: none;
-  border-bottom: 1px solid var(--hair);
+  border-bottom: 1px solid var(--control-border);
   background: transparent;
   padding: 7px 10px;
   font-size: 12px;
@@ -2446,7 +2509,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .ai-chat-composer .send.stop {
   background: var(--panel-2);
   color: var(--ink);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
 }
 
 /* Selection toolbar Ask AI button */
@@ -2513,7 +2576,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .briefing-days {
   display: inline-flex;
   background: var(--panel-2);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   padding: 2px;
 }
@@ -2856,7 +2919,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .ai-chat-composer textarea {
   flex: 1;
   resize: none;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   border-radius: 10px;
   background: var(--reader);
   color: var(--ink);
@@ -2910,7 +2973,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 [data-mode="dark"] .empty .glyph { background: rgba(246, 240, 238, 0.05); }
 .empty-retry {
   background: var(--panel);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   color: var(--ink-2);
   font-size: 12px;
   cursor: pointer;
@@ -3000,7 +3063,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: center;
   gap: 10px;
   padding: 16px 18px;
-  border-bottom: 1px solid var(--hair);
+  border-bottom: 1px solid var(--control-border);
 }
 .cp-input svg { color: var(--muted); flex-shrink: 0; }
 .cp-input input {
@@ -3404,7 +3467,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   height: 30px;
   padding: 0 26px 0 10px;
   border-radius: 7px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink);
   font-family: inherit;
@@ -3624,7 +3687,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .s-toggle {
   appearance: none;
   width: 36px; height: 20px;
-  background: var(--hair-strong);
+  background: var(--control-border);
   border-radius: 999px;
   position: relative;
   border: 0;
@@ -3651,7 +3714,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 12.5px;
   color: var(--ink);
   background: var(--panel);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   padding: 5px 28px 5px 10px;
   cursor: pointer;
@@ -3697,7 +3760,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .s-seg {
   display: inline-flex;
   background: var(--panel);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   padding: 2px;
 }
@@ -3726,7 +3789,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-weight: 500;
   color: var(--ink);
   background: var(--panel);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   padding: 6px 12px;
   cursor: pointer;
@@ -4178,7 +4241,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .modal-input {
   width: 100%; height: 36px;
   background: var(--panel); color: var(--ink);
-  border: 1px solid var(--hair-strong); border-radius: 8px;
+  border: 1px solid var(--control-border); border-radius: 8px;
   padding: 0 11px; font-family: var(--ui); font-size: 13.5px;
   outline: 0; margin-bottom: 10px;
 }
@@ -4209,7 +4272,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
    control reusing the modal's panel / hairline tokens. */
 .seg {
   display: flex; gap: 2px; padding: 2px;
-  background: var(--panel); border: 1px solid var(--hair-strong);
+  background: var(--panel); border: 1px solid var(--control-border);
   border-radius: 8px;
 }
 .seg-btn {
@@ -4394,7 +4457,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   padding: 0 12px;
   height: 38px;
   background: var(--panel);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 9px;
   color: var(--muted);
 }
@@ -4422,7 +4485,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-weight: 500;
   color: var(--muted);
   background: var(--panel);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 999px;
   cursor: pointer;
 }
@@ -4649,7 +4712,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 11.5px;
   padding: 4px 9px;
   border-radius: 6px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink-2);
   cursor: pointer;
@@ -4963,7 +5026,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .rsshub-field input {
   width: 100%; margin-top: 4px;
   padding: 6px 9px; border-radius: 7px;
-  border: 1px solid var(--hair-strong); background: var(--panel);
+  border: 1px solid var(--control-border); background: var(--panel);
   font-family: inherit; font-size: 12.5px; color: var(--ink); outline: 0;
   box-sizing: border-box;
 }
@@ -4981,7 +5044,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .rsshub-env-row { display: flex; gap: 8px; margin-bottom: 8px; }
 .rsshub-env-row input {
   flex: 1; min-width: 0; padding: 6px 9px; border-radius: 7px;
-  border: 1px solid var(--hair-strong); background: var(--panel);
+  border: 1px solid var(--control-border); background: var(--panel);
   font-family: var(--mono); font-size: 12px; color: var(--ink); outline: 0;
 }
 .rsshub-env-row input:focus { border-color: var(--accent); }
@@ -4991,7 +5054,8 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
    for the OS-level setting (macOS "Reduce Motion" etc.). */
 [data-reduce-motion="true"] *,
 [data-reduce-motion="true"] *::before,
-[data-reduce-motion="true"] *::after {
+[data-reduce-motion="true"] *::after,
+[data-reduce-motion="true"] *::-webkit-scrollbar-thumb {
   animation-duration: 0.001ms !important;
   animation-iteration-count: 1 !important;
   transition-duration: 0.001ms !important;
@@ -4999,7 +5063,8 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
-  *::after {
+  *::after,
+  *::-webkit-scrollbar-thumb {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
@@ -5012,7 +5077,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 12px;
   color: var(--ink);
   background: var(--panel);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   padding: 5px 10px;
   outline: 0;
@@ -5182,7 +5247,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   height: 28px;
   padding: 0 24px 0 8px;
   border-radius: 7px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   font-family: inherit;
@@ -5196,7 +5261,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   background-size: 4px 4px;
   background-repeat: no-repeat;
 }
-.player-voice:hover { border-color: var(--hair-strong); }
+.player-voice:hover { border-color: var(--control-border); }
 .player-voice:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* Non-destructive active sentence highlight for Web Speech read-aloud. */
@@ -5300,7 +5365,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   min-width: 0;
   font-family: inherit;
   font-size: 12.5px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   padding: 5px 8px;
   background: var(--panel);
@@ -5437,7 +5502,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .rule-input {
   font-family: inherit;
   font-size: 13px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   padding: 8px 10px;
   background: var(--paper);
@@ -5583,7 +5648,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: inline-flex; align-items: center; gap: 5px;
   padding: 5px 12px;
   border-radius: 999px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--paper);
   color: var(--muted);
   font-family: inherit;
@@ -5668,8 +5733,26 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 /* Persisted highlight marks laid over the article body. */
 .article-body mark[data-hl] {
   color: inherit;
+  background-color: var(--hl-yellow-bg);
+  border-radius: 2px;
+  cursor: pointer;
   padding: 0.05em 0;
   transition: filter 0.12s ease;
+}
+.article-body mark[data-hl][data-hl-color="yellow"] {
+  background-color: var(--hl-yellow-bg);
+}
+.article-body mark[data-hl][data-hl-color="green"] {
+  background-color: var(--hl-green-bg);
+}
+.article-body mark[data-hl][data-hl-color="blue"] {
+  background-color: var(--hl-blue-bg);
+}
+.article-body mark[data-hl][data-hl-color="pink"] {
+  background-color: var(--hl-pink-bg);
+}
+.article-body mark[data-hl][data-hl-color="purple"] {
+  background-color: var(--hl-purple-bg);
 }
 .article-body mark[data-hl]:hover { filter: brightness(0.94); }
 /* A highlight carrying a note gets a small dotted underline affordance. */
@@ -5799,7 +5882,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .mute-preset-btn {
   background: var(--panel);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   padding: 6px 8px;
   font: inherit;
@@ -5843,7 +5926,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   max-width: 100%;
   padding: 3px 8px;
   border-radius: 999px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   font: inherit;
@@ -5896,7 +5979,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   padding: 8px 10px;
   font: inherit;
   font-size: 13px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   background: var(--panel);
   color: var(--ink);
@@ -5999,7 +6082,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   height: 24px;
   padding: 0 7px 0 5px;
   border-radius: 6px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--muted);
   font-family: inherit;
@@ -6051,7 +6134,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   height: 24px;
   padding: 0 7px;
   border-radius: 6px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   font-family: inherit;
@@ -6104,7 +6187,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   flex-shrink: 0;
   padding: 2px 7px;
   border-radius: 4px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--paper);
   color: var(--ink);
   font-size: 11px;
@@ -6183,7 +6266,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .reader-merged-undo {
   padding: 3px 9px;
   border-radius: 4px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--paper);
   color: var(--ink);
   font-size: 12px;
@@ -6235,7 +6318,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .article-body .ai-dedup-source-link {
   color: var(--ink);
   text-decoration: underline;
-  text-decoration-color: var(--hair-strong);
+  text-decoration-color: var(--control-border);
   text-underline-offset: 3px;
 }
 .article-body .ai-dedup-source-link:hover {
@@ -6263,7 +6346,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 8px;
   background: var(--paper);
   color: var(--ink-2);
@@ -6473,7 +6556,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: inline-flex;
   gap: 2px;
   padding: 2px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   border-radius: 999px;
   background: var(--panel);
   flex-shrink: 0;
@@ -7141,7 +7224,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: center;
   gap: 1px;
   padding: 4px 0 7px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   border-radius: 4px;
   background: var(--hover);
   color: var(--ink-2);
@@ -7151,7 +7234,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   cursor: pointer;
   font-variant-numeric: tabular-nums;
 }
-.topic-daystrip-cell:hover { border-color: var(--hair-strong); color: var(--ink-2); }
+.topic-daystrip-cell:hover { border-color: var(--control-border); color: var(--ink-2); }
 .topic-daystrip-cell::after {
   content: "";
   position: absolute;
@@ -7173,7 +7256,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 /* Today, when it is not the selected day, gets a neutral border — the accent
    stays a single-selection signal. */
-.topic-daystrip-cell.is-today:not(.on) { border-color: var(--hair-strong); }
+.topic-daystrip-cell.is-today:not(.on) { border-color: var(--control-border); }
 .topic-daystrip-date { white-space: nowrap; }
 /* An empty day keeps a legible "0" and recedes by weight, not by contrast. */
 .topic-daystrip-count { font-weight: 600; color: var(--ink); }
@@ -7442,7 +7525,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   margin-right: auto;
 }
 .topic-health-tag-actions button {
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 999px;
   background: transparent;
   color: var(--ink);
@@ -7625,7 +7708,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 /* Revealed on hover/focus only, seated in a sibling flex slot beside the row. */
 .topic-pin-btn {
   margin-top: calc(var(--card-py) - 2px);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   background: var(--panel-2);
   color: var(--muted);
@@ -7655,7 +7738,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .topic-milestone-editor input {
   flex: 1;
   padding: 5px 8px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   background: var(--panel-2);
   color: var(--ink);
@@ -7719,7 +7802,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .topic-pin-bar input {
   flex: 1;
   padding: 5px 8px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   background: var(--panel-2);
   color: var(--ink);
@@ -7756,7 +7839,6 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  scrollbar-width: thin;
   contain: layout paint;
 }
 .welcome-drag-bar {
@@ -7802,7 +7884,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   height: 40px;
   padding: 0 14px;
   border-radius: 7px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink);
   font-family: var(--ui);
@@ -7974,7 +8056,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .welcome-opml-btn {
   padding: 6px 13px;
   border-radius: 7px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--reader);
   color: var(--ink);
   font-family: var(--ui);
@@ -8354,11 +8436,11 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   padding: 5px 8px;
   border-radius: 6px;
   background: var(--panel);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   color: var(--muted);
 }
 .hl-lib-search:focus-within {
-  border-color: var(--hair-strong);
+  border-color: var(--control-border);
   color: var(--ink);
 }
 .hl-lib-search input {
@@ -8396,7 +8478,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   margin: 0;
   border-radius: 6px;
   background: var(--panel);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   padding: 2px;
   gap: 2px;
 }
@@ -8433,7 +8515,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   padding: 0;
 }
 .hl-lib-pill {
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: transparent;
   color: var(--muted);
   font-family: var(--ui);
@@ -8450,7 +8532,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .hl-lib-pill.active {
   background: var(--selected);
-  border-color: var(--hair-strong);
+  border-color: var(--control-border);
   color: var(--ink);
 }
 .hl-lib-color-dot {
@@ -8472,7 +8554,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .hl-lib-feed-select {
   max-width: 160px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   background: var(--panel);
   color: var(--ink-2);
