@@ -7,6 +7,14 @@
 
 export const TTS_HIGHLIGHT_NAME = "papr-tts-sentence";
 
+export type BilingualTtsFilter = "translated" | "source" | "all";
+
+export interface ExtractSentencesOptions {
+  /** How to filter interleaved `.papr-bilingual-tr` blocks when present.
+   *  Defaults to `"translated"` so bilingual views speak only translated blocks. */
+  bilingualFilter?: BilingualTtsFilter;
+}
+
 export interface DomSentence {
   index: number;
   text: string;
@@ -225,10 +233,20 @@ function flushBlockRuns(
 export function extractSentencesFromElement(
   root: HTMLElement,
   lang?: string,
+  options?: ExtractSentencesOptions,
 ): DomSentence[] {
   const out: DomSentence[] = [];
   let segments: TextRunSegment[] = [];
   let rawText = "";
+
+  const requestedFilter = options?.bilingualFilter ?? "translated";
+  const hasBilingualBlocks =
+    requestedFilter !== "all" &&
+    (root.classList.contains("papr-bilingual-tr") ||
+      root.querySelector(".papr-bilingual-tr") !== null);
+  const activeFilter: BilingualTtsFilter = hasBilingualBlocks
+    ? requestedFilter
+    : "all";
 
   const flush = () => {
     flushBlockRuns(segments, rawText, lang, out);
@@ -236,8 +254,9 @@ export function extractSentencesFromElement(
     rawText = "";
   };
 
-  const walk = (node: Node) => {
+  const walk = (node: Node, inTranslated: boolean) => {
     if (node.nodeType === Node.TEXT_NODE) {
+      if (activeFilter === "translated" && !inTranslated) return;
       const textNode = node as Text;
       const val = textNode.data;
       if (val.length > 0) {
@@ -252,22 +271,32 @@ export function extractSentencesFromElement(
     const el = node as Element;
     if (el !== root && isSkippedElement(el)) return;
 
+    const isBilingualTr = el.classList.contains("papr-bilingual-tr");
+    if (activeFilter === "source" && isBilingualTr) return;
+    const nextInTranslated = inTranslated || isBilingualTr;
+
     if (el.tagName === "BR") {
-      flush();
+      if (activeFilter !== "translated" || nextInTranslated) {
+        flush();
+      }
       return;
     }
 
     const isBlock = el !== root && BLOCK_TAGS.has(el.tagName);
-    if (isBlock) flush();
-
-    for (let child = el.firstChild; child; child = child.nextSibling) {
-      walk(child);
+    if (isBlock && (activeFilter !== "translated" || nextInTranslated)) {
+      flush();
     }
 
-    if (isBlock) flush();
+    for (let child = el.firstChild; child; child = child.nextSibling) {
+      walk(child, nextInTranslated);
+    }
+
+    if (isBlock && (activeFilter !== "translated" || nextInTranslated)) {
+      flush();
+    }
   };
 
-  walk(root);
+  walk(root, root.classList.contains("papr-bilingual-tr"));
   flush();
   return out;
 }
@@ -332,10 +361,13 @@ export function hasReadableTextInHtml(html: string): boolean {
 export function extractSentencesFromHtml(
   html: string,
   lang?: string,
+  options?: ExtractSentencesOptions,
 ): string[] {
   if (!html || !html.trim()) return [];
   const doc = new DOMParser().parseFromString(html, "text/html");
-  return extractSentencesFromElement(doc.body, lang).map((s) => s.text);
+  return extractSentencesFromElement(doc.body, lang, options).map(
+    (s) => s.text,
+  );
 }
 
 /** Resolve a viewport click `(x, y)` to a DOM `(node, offset)` pair. */

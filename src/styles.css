@@ -1386,6 +1386,34 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   background: rgba(20, 18, 16, 0.32);
   backdrop-filter: blur(8px);
 }
+.pane-error--player {
+  height: auto;
+  flex-shrink: 0;
+  padding: 8px 16px;
+  background: var(--panel);
+  border-top: 1px solid var(--hair);
+}
+.pane-error--player .pane-error-card {
+  max-width: none;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  text-align: left;
+  padding: 8px 14px;
+  gap: 12px;
+  box-shadow: none;
+}
+.pane-error--player .pane-error-title {
+  font-family: var(--ui);
+  font-size: 13px;
+}
+.pane-error--player .pane-error-body {
+  font-size: 12px;
+}
+.pane-error--player .pane-error-actions {
+  margin-top: 0;
+  flex-shrink: 0;
+}
 
 .article {
   max-width: 680px;

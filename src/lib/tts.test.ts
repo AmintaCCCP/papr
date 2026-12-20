@@ -97,6 +97,77 @@ describe("tts sentence extraction", () => {
     expect(hasReadableTextInHtml("<p>Translated batch 1</p>")).toBe(true);
     expect(hasReadableTextInHtml("<p>第一句话。</p>")).toBe(true);
   });
+
+  it("extracts only .papr-bilingual-tr blocks by default in bilingual articles without mutating marks, and supports source/all filters", () => {
+    const root = document.createElement("div");
+    root.innerHTML = `
+      <p>First English paragraph.</p>
+      <div class="papr-bilingual-tr" data-bilingual-key="b0"><p>第一段<mark data-hl="9">中文</mark>内容。</p></div>
+      <ul>
+        <li>
+          Source list item.
+          <div class="papr-bilingual-tr papr-bilingual-li" data-bilingual-key="b1">翻译后的列表项。</div>
+        </li>
+      </ul>
+      <div style="display: none">
+        <div class="papr-bilingual-tr" data-bilingual-key="b2"><p>隐藏的翻译。</p></div>
+      </div>
+    `;
+    document.body.appendChild(root);
+    try {
+      const beforeHtml = root.innerHTML;
+      const translated = extractSentencesFromElement(root, "zh");
+      expect(translated.map((s) => s.text)).toEqual([
+        "第一段中文内容。",
+        "翻译后的列表项。",
+      ]);
+      expect(translated[0].toRange().toString()).toBe("第一段中文内容。");
+      expect(translated[1].toRange().toString()).toBe("翻译后的列表项。");
+      expect(root.innerHTML).toBe(beforeHtml);
+      expect(root.querySelectorAll("mark[data-hl='9']").length).toBe(1);
+
+      const sourceOnly = extractSentencesFromElement(root, "en", {
+        bilingualFilter: "source",
+      });
+      expect(sourceOnly.map((s) => s.text)).toEqual([
+        "First English paragraph.",
+        "Source list item.",
+      ]);
+
+      const allBlocks = extractSentencesFromElement(root, "zh", {
+        bilingualFilter: "all",
+      });
+      expect(allBlocks.map((s) => s.text)).toEqual([
+        "First English paragraph.",
+        "第一段中文内容。",
+        "Source list item.",
+        "翻译后的列表项。",
+      ]);
+    } finally {
+      root.remove();
+    }
+  });
+
+  it("extracts only translated tweet blocks from bilingual tweet cards", () => {
+    const html = `
+      <div class="x-tweet">
+        <div class="x-tweet-head">
+          <span class="x-author"><strong>Jack</strong><span class="x-handle">@jack</span></span>
+        </div>
+        <div class="x-tweet-body">
+          Hello from X. Second line.
+          <div class="papr-bilingual-tr papr-bilingual-tweet-tr" data-bilingual-key="t0">来自 X 的问候。第二行。</div>
+        </div>
+      </div>
+    `;
+    expect(extractSentencesFromHtml(html, "zh")).toEqual([
+      "来自 X 的问候。",
+      "第二行。",
+    ]);
+    expect(
+      extractSentencesFromHtml(html, "en", { bilingualFilter: "source" }),
+    ).toEqual(["Jack@jack", "Hello from X.", "Second line."]);
+  });
 });
 
 describe("resolveVoice", () => {

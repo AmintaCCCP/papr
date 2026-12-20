@@ -1466,7 +1466,22 @@ function Reader({ onToast }: Props) {
     () => ({ __html: displayBody || noContentHtml }),
     [displayBody, noContentHtml],
   );
-  const ttsLangHint = isTranslatedView ? targetLang : undefined;
+  const hasBilingualBlocksInBody =
+    translationMode === "bilingual" &&
+    bilingualBody.includes("papr-bilingual-tr");
+  const isShowingTranslatedBody =
+    translationMode === "bilingual"
+      ? hasBilingualBlocksInBody || (!translating && Boolean(translatedBody))
+      : translationMode === "translation" && Boolean(translatedBody);
+  const ttsLangHint = isShowingTranslatedBody ? targetLang : undefined;
+  const ttsExtractOptions = useMemo(
+    () => ({
+      bilingualFilter: hasBilingualBlocksInBody
+        ? ("translated" as const)
+        : ("all" as const),
+    }),
+    [hasBilingualBlocksInBody],
+  );
   const ttsBodyKey = preparedBody;
   const hasReadableText = useMemo(() => {
     if (!preparedBody) return false;
@@ -1490,6 +1505,21 @@ function Reader({ onToast }: Props) {
     playerTrack.articleId === a.id &&
     playerTrack.bodyVersion === ttsBodyKey;
 
+  const activeArticleId = a?.id ?? null;
+  // Stop stale TTS playback when the open article's visible body changes
+  // (e.g. Original / Bilingual / Translation / Extracted Full Text) while
+  // leaving podcast tracks and other articles' TTS sessions untouched.
+  useEffect(() => {
+    if (
+      playerTrack?.kind === "tts" &&
+      activeArticleId !== null &&
+      playerTrack.articleId === activeArticleId &&
+      playerTrack.bodyVersion !== ttsBodyKey
+    ) {
+      usePlayer.getState().close();
+    }
+  }, [playerTrack, activeArticleId, ttsBodyKey]);
+
   const startOrToggleReadAloud = () => {
     if (!a || !hasReadableText) return;
     if (readerView === "web") {
@@ -1497,10 +1527,16 @@ function Reader({ onToast }: Props) {
     }
     const sentences =
       readerView === "reader" && bodyRef.current
-        ? extractSentencesFromElement(bodyRef.current, ttsLangHint).map(
-            (s) => s.text,
-          )
-        : extractSentencesFromHtml(preparedBody, ttsLangHint);
+        ? extractSentencesFromElement(
+            bodyRef.current,
+            ttsLangHint,
+            ttsExtractOptions,
+          ).map((s) => s.text)
+        : extractSentencesFromHtml(
+            preparedBody,
+            ttsLangHint,
+            ttsExtractOptions,
+          );
     if (sentences.length === 0) return;
     playTrack({
       kind: "tts",
@@ -1532,7 +1568,11 @@ function Reader({ onToast }: Props) {
     if (!el) return;
 
     const rebuild = () => {
-      ttsSentencesRef.current = extractSentencesFromElement(el, ttsLangHint);
+      ttsSentencesRef.current = extractSentencesFromElement(
+        el,
+        ttsLangHint,
+        ttsExtractOptions,
+      );
       setTtsDomVersion((v) => v + 1);
     };
     rebuild();
@@ -1553,7 +1593,14 @@ function Reader({ onToast }: Props) {
       clearTtsHighlight();
       clearTtsOverlay();
     };
-  }, [isTtsForArticle, readerView, displayBody, ttsLangHint, clearTtsOverlay]);
+  }, [
+    isTtsForArticle,
+    readerView,
+    displayBody,
+    ttsLangHint,
+    ttsExtractOptions,
+    clearTtsOverlay,
+  ]);
 
   // Highlight the active sentence non-destructively (CSS Custom Highlight API
   // with coordinate-overlay fallback) and smoothly auto-scroll it into view.
@@ -1574,7 +1621,11 @@ function Reader({ onToast }: Props) {
       !candidate.startNode.isConnected ||
       !candidate.endNode.isConnected
     ) {
-      sentences = extractSentencesFromElement(el, ttsLangHint);
+      sentences = extractSentencesFromElement(
+        el,
+        ttsLangHint,
+        ttsExtractOptions,
+      );
       ttsSentencesRef.current = sentences;
     }
     const active = sentences[ttsSentenceIndex];
@@ -1647,6 +1698,7 @@ function Reader({ onToast }: Props) {
     playerPlaying,
     ttsDomVersion,
     ttsLangHint,
+    ttsExtractOptions,
     clearTtsOverlay,
   ]);
   // Whether the body already opens with its own image/video — if so, the hero
@@ -2228,7 +2280,11 @@ function Reader({ onToast }: Props) {
       if (!sel || sel.isCollapsed) {
         let sentences = ttsSentencesRef.current;
         if (sentences.length === 0 || !sentences[0].startNode.isConnected) {
-          sentences = extractSentencesFromElement(root, ttsLangHint);
+          sentences = extractSentencesFromElement(
+            root,
+            ttsLangHint,
+            ttsExtractOptions,
+          );
           ttsSentencesRef.current = sentences;
         }
         const hit = findSentenceAtPoint(
