@@ -29,6 +29,7 @@ import type {
   InterestSignal,
   McpClientId,
   McpConnectResult,
+  McpHttpServerStatus,
   McpSetupStatus,
   NewsletterInput,
   OllamaModelInfo,
@@ -961,3 +962,8 @@ export const mcpConnectClient = (client: McpClientId, allowWrites: boolean) =>
   invoke<McpConnectResult>("mcp_connect_client", { client, allowWrites });
 export const mcpGetConfigSnippet = (allowWrites: boolean) =>
   invoke<string>("mcp_get_config_snippet", { allowWrites });
+export const mcpHttpStatus = () =>
+  invoke<McpHttpServerStatus>("mcp_http_status");
+export const mcpHttpStart = (port: number | null, allowWrites: boolean) =>
+  invoke<McpHttpServerStatus>("mcp_http_start", { port, allowWrites });
+export const mcpHttpStop = () => invoke<McpHttpServerStatus>("mcp_http_stop");

@@ -6,7 +6,6 @@
 //! pre-computed aggregates, definitive empty states, idempotent mutations, and
 //! structured errors (also on stdout). Diagnostics go to stderr.
 
-mod mcp;
 mod setup;
 mod toon;
 
@@ -60,6 +59,9 @@ fn main() -> ExitCode {
     if let Some(Cmd::Mcp {
         read_only: _,
         allow_writes,
+        ref transport,
+        ref host,
+        port,
     }) = cli.cmd
     {
         let path = match db_path(&cli) {
@@ -72,11 +74,34 @@ fn main() -> ExitCode {
                 return err.exit_code();
             }
         };
-        let config = mcp::McpConfig {
+        let config = papr_core::mcp::McpConfig {
             db_path: path,
+            models_dir: models_dir(),
             read_only: !allow_writes,
         };
-        return match rt.block_on(mcp::run_stdio(config)) {
+        let res = match transport.as_str() {
+            "stdio" => rt.block_on(papr_core::mcp::run_stdio(config)),
+            "http" => {
+                let http_cfg = papr_core::mcp::http::McpHttpConfig {
+                    host: host.clone(),
+                    port,
+                };
+                let mode_label = if allow_writes {
+                    "allow-writes"
+                } else {
+                    "read-only"
+                };
+                rt.block_on(papr_core::mcp::http::run_http(config, http_cfg, |url| {
+                    use std::io::Write;
+                    println!("Papr MCP HTTP server listening on {url} ({mode_label})");
+                    let _ = std::io::stdout().flush();
+                }))
+            }
+            other => Err(format!(
+                "unsupported transport `{other}` (expected stdio|http)"
+            )),
+        };
+        return match res {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("papr mcp: {e}");
@@ -297,7 +322,7 @@ enum Cmd {
         #[arg(long)]
         allow_writes: bool,
     },
-    /// Run a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.
+    /// Run a Model Context Protocol (MCP) JSON-RPC 2.0 server (stdio or Streamable HTTP).
     Mcp {
         /// Disable write tools (default). Write tool calls are omitted and rejected.
         #[arg(long, conflicts_with = "allow_writes")]
@@ -305,6 +330,15 @@ enum Cmd {
         /// Enable write tools (marking articles, creating highlights, tagging, refreshing).
         #[arg(long, conflicts_with = "read_only")]
         allow_writes: bool,
+        /// Transport mode: stdio (default) or http (Streamable HTTP on /mcp).
+        #[arg(long, default_value = "stdio", value_parser = ["stdio", "http"])]
+        transport: String,
+        /// Bind host when --transport http is used (defaults to loopback 127.0.0.1).
+        #[arg(long, default_value = papr_core::mcp::http::DEFAULT_HTTP_HOST)]
+        host: String,
+        /// TCP port when --transport http is used.
+        #[arg(long, default_value_t = papr_core::mcp::http::DEFAULT_HTTP_PORT)]
+        port: u16,
     },
     /// FreshRSS / GReader sync (status / connect / disconnect / run).
     Sync {

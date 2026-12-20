@@ -3,8 +3,15 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { errorText } from "../lib/errors";
-import type { McpClientId, McpClientStatus, McpSetupStatus } from "../types";
+import type {
+  McpClientId,
+  McpClientStatus,
+  McpHttpServerStatus,
+  McpSetupStatus,
+} from "../types";
 import Icon from "./Icon";
+
+const DEFAULT_MCP_HTTP_PORT = 14321;
 
 const CLIENT_ORDER: McpClientId[] = [
   "claude-desktop",
@@ -30,6 +37,21 @@ function buildFallbackSnippet(cliPath: string | null, allowWrites: boolean) {
   );
 }
 
+function buildHttpSnippet(url: string) {
+  return JSON.stringify(
+    {
+      mcpServers: {
+        papr: {
+          type: "http",
+          url,
+        },
+      },
+    },
+    null,
+    2,
+  );
+}
+
 export default function McpClientsGroup() {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -39,18 +61,29 @@ export default function McpClientsGroup() {
   // silently flip read-only ↔ allow-writes).
   const [modeTouched, setModeTouched] = useState(false);
   const [jsonExpanded, setJsonExpanded] = useState(false);
+  const [snippetTransport, setSnippetTransport] = useState<"stdio" | "http">(
+    "stdio",
+  );
   const [copied, setCopied] = useState(false);
+  const [urlCopied, setUrlCopied] = useState(false);
+  const [portInput, setPortInput] = useState(String(DEFAULT_MCP_HTTP_PORT));
+  const [portTouched, setPortTouched] = useState(false);
+  const [httpBusy, setHttpBusy] = useState(false);
   const [busyClient, setBusyClient] = useState<McpClientId | null>(null);
   const [feedback, setFeedback] = useState<{
     kind: "success" | "error";
     message: string;
   } | null>(null);
   const copyTimer = useRef<number | null>(null);
+  const urlCopyTimer = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimer.current !== null) {
         window.clearTimeout(copyTimer.current);
+      }
+      if (urlCopyTimer.current !== null) {
+        window.clearTimeout(urlCopyTimer.current);
       }
     };
   }, []);
@@ -60,10 +93,30 @@ export default function McpClientsGroup() {
     queryFn: api.mcpGetStatus,
   });
 
+  const httpStatusQ = useQuery({
+    queryKey: ["mcp-http-status"],
+    queryFn: api.mcpHttpStatus,
+  });
+
   const snippetQ = useQuery({
     queryKey: ["mcp-snippet", allowWrites],
     queryFn: () => api.mcpGetConfigSnippet(allowWrites),
   });
+
+  const httpStatus = httpStatusQ.data;
+  useEffect(() => {
+    if (httpStatus && !portTouched) {
+      setPortInput(String(httpStatus.port));
+    }
+  }, [httpStatus, portTouched]);
+  // Restore the HTTP server's saved access mode until the user changes the
+  // toggle (otherwise a relaunch shows Read-only while the server runs with
+  // Allow writes).
+  useEffect(() => {
+    if (httpStatus && !modeTouched) {
+      setAllowWrites(httpStatus.allowWrites);
+    }
+  }, [httpStatus, modeTouched]);
 
   const clientLabel = (id: McpClientId): string => {
     switch (id) {
@@ -147,8 +200,43 @@ export default function McpClientsGroup() {
   const status = statusQ.data;
   const cliDetected = status?.cliDetected ?? false;
   const cliPath = status?.cliPath ?? null;
-  const snippetText =
+  const httpRunning = httpStatus?.running ?? false;
+  const parsedPort = Number.parseInt(portInput, 10);
+  const previewPort =
+    Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535
+      ? parsedPort
+      : (httpStatus?.port ?? DEFAULT_MCP_HTTP_PORT);
+  const httpEndpointUrl =
+    httpRunning && httpStatus?.url
+      ? httpStatus.url
+      : `http://127.0.0.1:${previewPort}/mcp`;
+  const stdioSnippetText =
     snippetQ.data ?? buildFallbackSnippet(cliPath, allowWrites);
+  const snippetText =
+    snippetTransport === "http"
+      ? buildHttpSnippet(httpEndpointUrl)
+      : stdioSnippetText;
+
+  const handleSelectMode = async (writes: boolean) => {
+    setAllowWrites(writes);
+    setModeTouched(true);
+    if (!httpRunning) return;
+    // A running HTTP server snapshots its access mode; restart it on the same
+    // port so the new choice takes effect (and is persisted).
+    setFeedback(null);
+    setHttpBusy(true);
+    try {
+      const next = await api.mcpHttpStart(
+        httpStatus?.port ?? previewPort,
+        writes,
+      );
+      qc.setQueryData<McpHttpServerStatus>(["mcp-http-status"], next);
+    } catch (err) {
+      setFeedback({ kind: "error", message: errorText(err) });
+    } finally {
+      setHttpBusy(false);
+    }
+  };
 
   const clients = status?.clients ?? [];
   const orderedClients =
@@ -157,6 +245,59 @@ export default function McpClientsGroup() {
           (a, b) => CLIENT_ORDER.indexOf(a.id) - CLIENT_ORDER.indexOf(b.id),
         )
       : [];
+
+  const handleToggleHttpServer = async () => {
+    setFeedback(null);
+    if (httpRunning) {
+      setHttpBusy(true);
+      try {
+        const next = await api.mcpHttpStop();
+        qc.setQueryData<McpHttpServerStatus>(["mcp-http-status"], next);
+      } catch (err) {
+        setFeedback({ kind: "error", message: errorText(err) });
+      } finally {
+        setHttpBusy(false);
+      }
+      return;
+    }
+
+    const port = Number.parseInt(portInput, 10);
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      setFeedback({
+        kind: "error",
+        message: t("settings.integrations.mcp.httpInvalidPort"),
+      });
+      return;
+    }
+
+    setHttpBusy(true);
+    try {
+      const next = await api.mcpHttpStart(port, allowWrites);
+      qc.setQueryData<McpHttpServerStatus>(["mcp-http-status"], next);
+      setPortInput(String(next.port));
+      setPortTouched(false);
+    } catch (err) {
+      setFeedback({ kind: "error", message: errorText(err) });
+    } finally {
+      setHttpBusy(false);
+    }
+  };
+
+  const handleCopyHttpUrl = async () => {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error(t("settings.integrations.mcp.copyFailed"));
+      }
+      await navigator.clipboard.writeText(httpEndpointUrl);
+      setUrlCopied(true);
+      if (urlCopyTimer.current !== null) {
+        window.clearTimeout(urlCopyTimer.current);
+      }
+      urlCopyTimer.current = window.setTimeout(() => setUrlCopied(false), 1600);
+    } catch (err) {
+      setFeedback({ kind: "error", message: errorText(err) });
+    }
+  };
 
   const handleCopyJson = async () => {
     try {
@@ -192,6 +333,7 @@ export default function McpClientsGroup() {
           aria-label={t("settings.integrations.mcp.refresh")}
           onClick={() => {
             void qc.invalidateQueries({ queryKey: ["mcp-status"] });
+            void qc.invalidateQueries({ queryKey: ["mcp-http-status"] });
             void qc.invalidateQueries({ queryKey: ["mcp-snippet"] });
           }}
         >
@@ -243,8 +385,7 @@ export default function McpClientsGroup() {
             className={!allowWrites ? "on" : undefined}
             aria-pressed={!allowWrites}
             onClick={() => {
-              setAllowWrites(false);
-              setModeTouched(true);
+              void handleSelectMode(false);
             }}
           >
             {t("settings.integrations.mcp.modeReadOnly")}
@@ -254,8 +395,7 @@ export default function McpClientsGroup() {
             className={allowWrites ? "on" : undefined}
             aria-pressed={allowWrites}
             onClick={() => {
-              setAllowWrites(true);
-              setModeTouched(true);
+              void handleSelectMode(true);
             }}
           >
             {t("settings.integrations.mcp.modeAllowWrites")}
@@ -275,6 +415,91 @@ export default function McpClientsGroup() {
           <span>{feedback.message}</span>
         </div>
       )}
+
+      {/* Local Streamable HTTP MCP server card */}
+      <div className="mcp-http-card" data-testid="mcp-http-card">
+        <div className="mcp-http-head">
+          <div className="mcp-http-info">
+            <div className="mcp-http-title-row">
+              <span className="mcp-http-title">
+                {t("settings.integrations.mcp.httpTitle")}
+              </span>
+              <span
+                className={`mcp-badge ${httpRunning ? "configured" : "not-configured"}`}
+              >
+                {httpRunning && (
+                  <span className="mcp-badge-dot" aria-hidden="true" />
+                )}
+                {httpRunning
+                  ? `${t("settings.integrations.mcp.httpStatusRunning")} · ${
+                      httpStatus?.allowWrites
+                        ? t("settings.integrations.mcp.modeAllowWrites")
+                        : t("settings.integrations.mcp.modeReadOnly")
+                    }`
+                  : t("settings.integrations.mcp.httpStatusStopped")}
+              </span>
+            </div>
+            <p className="mcp-http-desc">
+              {t("settings.integrations.mcp.httpDesc")}
+            </p>
+          </div>
+
+          <div className="mcp-http-controls">
+            <label className="mcp-http-port-label">
+              <span>{t("settings.integrations.mcp.httpPort")}</span>
+              <input
+                className="modal-input mcp-http-port-input"
+                type="number"
+                min={1024}
+                max={65535}
+                disabled={httpRunning || httpBusy}
+                value={portInput}
+                onChange={(e) => {
+                  setPortInput(e.target.value);
+                  setPortTouched(true);
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              className={httpRunning ? "s-btn" : "s-btn primary"}
+              disabled={httpBusy}
+              onClick={() => void handleToggleHttpServer()}
+            >
+              {httpBusy
+                ? httpRunning
+                  ? t("settings.integrations.mcp.httpStopping")
+                  : t("settings.integrations.mcp.httpStarting")
+                : httpRunning
+                  ? t("settings.integrations.mcp.httpStop")
+                  : t("settings.integrations.mcp.httpStart")}
+            </button>
+          </div>
+        </div>
+
+        {httpRunning && (
+          <div className="mcp-http-url-row">
+            <span
+              className="mcp-http-url"
+              title={t("settings.integrations.mcp.httpEndpointLabel")}
+            >
+              {httpEndpointUrl}
+            </span>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => void handleCopyHttpUrl()}
+            >
+              <Icon name={urlCopied ? "check" : "copy"} size={13} />
+              <span>
+                {urlCopied
+                  ? t("settings.integrations.mcp.copied")
+                  : t("settings.integrations.mcp.httpCopyUrl")}
+              </span>
+            </button>
+          </div>
+        )}
+      </div>
 
       {/* Bordered list of 6 AI clients */}
       <div className="mcp-client-list">
@@ -351,7 +576,34 @@ export default function McpClientsGroup() {
 
         {jsonExpanded && (
           <div className="mcp-json-body">
-            {snippetQ.isError && !snippetQ.data ? (
+            <div className="mcp-json-toolbar">
+              <fieldset
+                className="s-seg mcp-json-transport-seg"
+                aria-label={t(
+                  "settings.integrations.mcp.snippetTransportLabel",
+                )}
+              >
+                <button
+                  type="button"
+                  className={snippetTransport === "stdio" ? "on" : undefined}
+                  aria-pressed={snippetTransport === "stdio"}
+                  onClick={() => setSnippetTransport("stdio")}
+                >
+                  {t("settings.integrations.mcp.snippetStdio")}
+                </button>
+                <button
+                  type="button"
+                  className={snippetTransport === "http" ? "on" : undefined}
+                  aria-pressed={snippetTransport === "http"}
+                  onClick={() => setSnippetTransport("http")}
+                >
+                  {t("settings.integrations.mcp.snippetHttp")}
+                </button>
+              </fieldset>
+            </div>
+            {snippetTransport === "stdio" &&
+            snippetQ.isError &&
+            !snippetQ.data ? (
               <div className="mcp-feedback error" role="alert">
                 <Icon name="alert" size={14} />
                 <span>
@@ -377,7 +629,9 @@ export default function McpClientsGroup() {
               </div>
             )}
             <p className="mcp-restart-note">
-              {t("settings.integrations.mcp.restartNote")}
+              {snippetTransport === "http"
+                ? t("settings.integrations.mcp.httpNote")
+                : t("settings.integrations.mcp.restartNote")}
             </p>
           </div>
         )}
