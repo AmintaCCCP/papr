@@ -695,6 +695,18 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 ON article_translation_blocks(article_id, lang);
             "#,
         ),
+        // v38: Podcasting 2.0 episode metadata (`<itunes:duration>` and
+        // `<podcast:transcript url="..." type="...">`) plus cached AI podcast
+        // study artifacts (`podcast_guide` / `podcast_deep_read`). Nullable
+        // additive columns so existing databases migrate cleanly with zero
+        // backfill.
+        M::up(
+            "ALTER TABLE articles ADD COLUMN duration_secs INTEGER;
+             ALTER TABLE articles ADD COLUMN transcript_url TEXT;
+             ALTER TABLE articles ADD COLUMN transcript_type TEXT;
+             ALTER TABLE articles ADD COLUMN podcast_guide TEXT;
+             ALTER TABLE articles ADD COLUMN podcast_deep_read TEXT;",
+        ),
     ])
 });
 
@@ -2740,7 +2752,7 @@ pub fn html_selector_feeds_in_folder(
 // ─────────────────────────── articles ───────────────────────────
 
 /// A parsed article ready for insertion.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NewArticle {
     pub guid: String,
     pub url: Option<String>,
@@ -2752,6 +2764,9 @@ pub struct NewArticle {
     pub image_url: Option<String>,
     pub published_at: Option<String>,
     pub enclosures: Vec<Enclosure>,
+    pub duration_secs: Option<i64>,
+    pub transcript_url: Option<String>,
+    pub transcript_type: Option<String>,
 }
 
 /// True if `rule` (scoped to `feed_id`) matches the incoming article `a`.
@@ -3267,8 +3282,9 @@ fn insert_article_row_with_raw_body(
     let n = tx.execute(
         "INSERT INTO articles
             (feed_id, guid, url, title, author, summary, content_html, body_text,
-             image_url, published_at, is_read, is_starred, raw_body_text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             image_url, published_at, is_read, is_starred, raw_body_text,
+             duration_secs, transcript_url, transcript_type)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(feed_id, guid) DO NOTHING",
         params![
             feed_id,
@@ -3283,10 +3299,30 @@ fn insert_article_row_with_raw_body(
             a.published_at,
             start_read,
             start_starred,
-            raw_body_text
+            raw_body_text,
+            a.duration_secs,
+            a.transcript_url,
+            a.transcript_type
         ],
     )?;
     if n == 0 {
+        // Duplicate (feed_id, guid): backfill podcast metadata that this
+        // already-stored row may predate (or that the feed only just added).
+        // Keeps read/star state and everything else untouched.
+        tx.execute(
+            "UPDATE articles
+                SET duration_secs = COALESCE(duration_secs, ?3),
+                    transcript_url = COALESCE(transcript_url, ?4),
+                    transcript_type = COALESCE(transcript_type, ?5)
+              WHERE feed_id = ?1 AND guid = ?2",
+            params![
+                feed_id,
+                a.guid,
+                a.duration_secs,
+                a.transcript_url,
+                a.transcript_type
+            ],
+        )?;
         return Ok(None);
     }
     let id = tx.last_insert_rowid();
@@ -3614,7 +3650,7 @@ fn list_articles_impl(
                  JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
                  WHERE dm.merged_article_id = a.id),
                 t.status, t.base_score, t.interest_delta, t.final_score,
-                t.ai_tags_json, t.reason, t.user_rescued
+                t.ai_tags_json, t.reason, t.user_rescued, a.duration_secs
          FROM articles a
          JOIN feeds f ON f.id = a.feed_id
          LEFT JOIN article_triage t ON t.article_id = a.id ",
@@ -3668,6 +3704,7 @@ fn list_articles_impl(
                 article_kind: r.get(13)?,
                 merged_source_count: r.get(14)?,
                 triage: triage_meta_from_row(r, 15)?,
+                duration_secs: r.get(22)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -4447,7 +4484,8 @@ pub fn article_summaries_by_ids(conn: &Connection, ids: &[i64]) -> AppResult<Vec
                     a.article_kind,
                     (SELECT COUNT(*) FROM dedup_merges dm
                      JOIN dedup_merge_sources dms ON dms.merge_id = dm.id
-                     WHERE dm.merged_article_id = a.id)
+                     WHERE dm.merged_article_id = a.id),
+                    a.duration_secs
              FROM articles a JOIN feeds f ON f.id = a.feed_id
              WHERE a.id IN ({placeholders})",
             snippet_len = PREVIEW_SNIPPET_CHARS,
@@ -4473,6 +4511,7 @@ pub fn article_summaries_by_ids(conn: &Connection, ids: &[i64]) -> AppResult<Vec
                     article_kind: r.get(13)?,
                     merged_source_count: r.get(14)?,
                     triage: None,
+                    duration_secs: r.get(15)?,
                 })
             },
         )?;
@@ -4632,7 +4671,8 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 a.content_html, a.extracted_html, a.image_url, a.published_at,
                 a.is_read, a.is_starred, a.read_later, a.ai_summary,
                 a.translated_html, a.translated_lang, a.translated_title,
-                a.article_kind
+                a.article_kind, a.duration_secs, a.transcript_url, a.transcript_type,
+                a.podcast_guide, a.podcast_deep_read
          FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?1",
         params![id],
         |r| {
@@ -4661,6 +4701,11 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 article_kind: r.get(18)?,
                 merged_sources: Vec::new(),
                 triage: None,
+                duration_secs: r.get(19)?,
+                transcript_url: r.get(20)?,
+                transcript_type: r.get(21)?,
+                podcast_guide: r.get(22)?,
+                podcast_deep_read: r.get(23)?,
             })
         },
     )?;
@@ -4841,6 +4886,24 @@ pub fn set_ai_summary(conn: &Connection, id: i64, summary: &str) -> AppResult<()
     conn.execute(
         "UPDATE articles SET ai_summary = ?2 WHERE id = ?1",
         params![id, summary],
+    )?;
+    Ok(())
+}
+
+/// Cache the AI-generated Episode Guide (导读) Markdown on an article row.
+pub fn set_podcast_guide(conn: &Connection, id: i64, guide: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE articles SET podcast_guide = ?2 WHERE id = ?1",
+        params![id, guide],
+    )?;
+    Ok(())
+}
+
+/// Cache the AI-generated Deep Read (精读) Markdown on an article row.
+pub fn set_podcast_deep_read(conn: &Connection, id: i64, deep_read: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE articles SET podcast_deep_read = ?2 WHERE id = ?1",
+        params![id, deep_read],
     )?;
     Ok(())
 }
@@ -9307,7 +9370,8 @@ const TOPIC_TIMELINE_ROWS_SQL: &str = "WITH topic_candidates(article_id) AS (
                 CASE WHEN substr(COALESCE(a.published_at, a.fetched_at), 1, 10) > date('now')
                      THEN date('now')
                      ELSE COALESCE(substr(COALESCE(a.published_at, a.fetched_at), 1, 10), '')
-                END
+                END,
+                a.duration_secs
          FROM topic_candidates c
          JOIN articles a ON a.id = c.article_id
          JOIN feeds f ON f.id = a.feed_id
@@ -9346,6 +9410,7 @@ pub fn topic_timeline_rows(
                 article_kind: r.get(13)?,
                 merged_source_count: r.get(14)?,
                 triage: triage_meta_from_row(r, 15)?,
+                duration_secs: r.get(26)?,
             };
             Ok((
                 article,
@@ -9766,7 +9831,7 @@ mod tests {
             .unwrap();
         // `to_latest` now includes v37 (`article_translation_blocks`);
         // v29's own tables are asserted below.
-        assert_eq!(version, 37);
+        assert_eq!(version, 38);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -9796,7 +9861,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37);
+        assert_eq!(version, 38);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -9883,7 +9948,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37);
+        assert_eq!(version, 38);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -9964,7 +10029,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37);
+        assert_eq!(version, 38);
 
         let old_index: i64 = conn
             .query_row(
@@ -10127,7 +10192,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37);
+        assert_eq!(version, 38);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -10148,7 +10213,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37);
+        assert_eq!(version, 38);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -10188,7 +10253,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37);
+        assert_eq!(version, 38);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -10375,7 +10440,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37);
+        assert_eq!(version, 38);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -10394,7 +10459,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 37);
+        assert_eq!(version, 38);
         assert!(
             conn.prepare(
                 "SELECT article_id, lang, block_key, source_hash, translated_html
@@ -10412,6 +10477,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(idx, 1, "v37 creates idx_article_translation_blocks_lookup");
+    }
+
+    #[test]
+    fn migration_v38_applies_cleanly_from_v37() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 37).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 38);
+        assert!(
+            conn.prepare(
+                "SELECT duration_secs, transcript_url, transcript_type,
+                        podcast_guide, podcast_deep_read
+                 FROM articles LIMIT 0"
+            )
+            .is_ok(),
+            "v38 adds podcast duration, transcript, and study cache columns to articles"
+        );
+    }
+
+    #[test]
+    fn podcast_guide_and_deep_read_persist_and_overwrite() {
+        let (conn, article_id) = test_db();
+        let initial = get_article(&conn, article_id).unwrap();
+        assert_eq!(initial.podcast_guide, None);
+        assert_eq!(initial.podcast_deep_read, None);
+
+        set_podcast_guide(&conn, article_id, "## Takeaway\nGreat episode [01:20]").unwrap();
+        set_podcast_deep_read(&conn, article_id, "# Deep Dive\nFull analysis [03:45]").unwrap();
+
+        let loaded = get_article(&conn, article_id).unwrap();
+        assert_eq!(
+            loaded.podcast_guide.as_deref(),
+            Some("## Takeaway\nGreat episode [01:20]")
+        );
+        assert_eq!(
+            loaded.podcast_deep_read.as_deref(),
+            Some("# Deep Dive\nFull analysis [03:45]")
+        );
+
+        set_podcast_guide(&conn, article_id, "## Updated Guide").unwrap();
+        let updated = get_article(&conn, article_id).unwrap();
+        assert_eq!(updated.podcast_guide.as_deref(), Some("## Updated Guide"));
+        assert_eq!(
+            updated.podcast_deep_read.as_deref(),
+            Some("# Deep Dive\nFull analysis [03:45]")
+        );
     }
 
     #[test]
@@ -10477,7 +10592,7 @@ mod tests {
     #[test]
     fn startup_migrations_preserve_existing_databases() {
         for version in [
-            0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+            0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -10489,7 +10604,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(37)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(38)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -10501,27 +10616,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 38 {
+            if version == 39 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 38).unwrap();
+                conn.pragma_update(None, "user_version", 39).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 38 {
+            if version == 39 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    38
+                    39
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    37
+                    38
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -10626,6 +10741,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         upsert_article(&conn, feed_id, &article, false, &[]).unwrap();
         let article_id: i64 = conn
@@ -10919,6 +11035,7 @@ mod tests {
             image_url: None,
             published_at: Some("2026-09-13T06:20:00+00:00".into()),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &article, false, &[]).unwrap());
         let id: i64 = conn
@@ -11031,6 +11148,7 @@ mod tests {
             image_url: None,
             published_at: Some("2026-11-12T05:52:51+00:00".into()),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &article, false, &[]).unwrap());
 
@@ -11096,6 +11214,7 @@ mod tests {
             image_url: Some("https://pbs.twimg.com/media/cover.jpg".into()),
             published_at: Some("2026-09-13T07:20:00+00:00".into()),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &full, false, &[]).unwrap());
 
@@ -11162,6 +11281,7 @@ mod tests {
             image_url: None,
             published_at: Some("2026-09-13T07:20:00+00:00".into()),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &full, false, &[]).unwrap());
         conn.execute(
@@ -11252,6 +11372,7 @@ mod tests {
             image_url: None,
             published_at: Some("2026-09-13T07:20:00+00:00".into()),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &full, false, std::slice::from_ref(&rule)).unwrap());
         assert_eq!(get_article(&conn, 1).unwrap().title, "Jack R.");
@@ -11319,6 +11440,7 @@ mod tests {
             image_url: None,
             published_at: Some("2026-09-13T07:20:00+00:00".into()),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &full, false, std::slice::from_ref(&rule)).unwrap());
         let stored = get_article(&conn, 1).unwrap();
@@ -11392,6 +11514,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(
             &conn,
@@ -11440,6 +11563,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(
             &conn,
@@ -11490,6 +11614,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &full, false, &[]).unwrap());
         let conditions = one("content", "contains", "[REDACTED]");
@@ -11563,6 +11688,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &full, false, &[]).unwrap());
         let id: i64 = conn
@@ -11636,6 +11762,7 @@ mod tests {
             image_url: None,
             published_at: Some("2026-11-12T05:52:51+00:00".into()),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &stored, false, &[]).unwrap());
 
@@ -11699,6 +11826,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &stored, false, &[]).unwrap());
         // Neither card carries a real `class="x-article-body"` container, so
@@ -11751,6 +11879,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &stored, false, &[]).unwrap());
         conn.execute(
@@ -11830,6 +11959,7 @@ mod tests {
             image_url: None,
             published_at: Some("2026-11-12T05:52:51+00:00".into()),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &stored, false, &[]).unwrap());
         conn.execute(
@@ -11891,6 +12021,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(!refresh_parser_article(&conn, feed_id, &article).unwrap());
         assert!(article_feed_source_type(&conn, 424242).unwrap().is_none());
@@ -11938,6 +12069,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &article, false, &[]).unwrap());
         let id: i64 = conn
@@ -12246,6 +12378,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         upsert_article(conn, feed_id, &article, false, &[]).unwrap();
     }
@@ -12582,6 +12715,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &article, false, &rules).unwrap());
         let open_actions = rule_actions_for_article(&conn, 1).unwrap();
@@ -12667,6 +12801,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         let (is_new, post) =
             upsert_article_collecting(&conn, feed_id, &rust_article, false, &rules).unwrap();
@@ -12699,6 +12834,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         let (is_new_skip, post_skip) =
             upsert_article_collecting(&conn, feed_id, &skipped_article, false, &rules).unwrap();
@@ -12849,6 +12985,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         let plain = NewArticle {
             guid: "g-plain".into(),
@@ -12861,6 +12998,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         // Both rows land, but `upsert_article` returns `true` only for the
         // genuinely-unread one — the rule-read article is not "new".
@@ -12912,6 +13050,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
 
         // Pre-marked read by the rule → not new.
@@ -12957,6 +13096,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(
             upsert_article(&conn, feed_id, &straddle, false, &rules).unwrap(),
@@ -12975,6 +13115,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(
             !upsert_article(&conn, feed_id, &within, false, &rules).unwrap(),
@@ -13006,6 +13147,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &article, false, &[]).unwrap());
 
@@ -13034,6 +13176,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(
             !upsert_article(&conn, feed_id, &fresh, false, &rules).unwrap(),
@@ -13055,6 +13198,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         upsert_article(conn, feed_id, &a, false, &[]).unwrap();
     }
@@ -13278,6 +13422,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(
             !upsert_article(&conn, feed_id, &mk("l1", "A SPONSORED post"), false, &rules).unwrap(),
@@ -13311,6 +13456,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         // Seed the backlog *before* the skip rule exists, so the preview counts
         // rows that are actually stored (a skip rule never stores its hits).
@@ -13390,6 +13536,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         // Seed the backlog first so the preview sees stored rows.
         upsert_article(
@@ -13483,6 +13630,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(!upsert_article(&conn, feed_id, &mk("r1", "RUST2024"), false, &rules).unwrap());
         assert!(
@@ -13541,6 +13689,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(
             upsert_article(&conn, feed_id, &a, false, &rules).unwrap(),
@@ -13586,6 +13735,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(
             upsert_article(&conn, feed_id, &mk("e1", "a normal story"), false, &rules).unwrap(),
@@ -13630,6 +13780,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(
             upsert_article(&conn, feed_id, &a, false, &rules).unwrap(),
@@ -13671,6 +13822,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(
             upsert_article(&conn, feed_id, &a, false, &rules).unwrap(),
@@ -13813,6 +13965,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         // A title that literally carries the needle still inserts — the
         // contains rule is inert, not widened.
@@ -13983,6 +14136,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         // A rewrite insert still counts as new (it is unread — not pre-read).
         assert!(upsert_article(&conn, feed_id, &a, false, &rules).unwrap());
@@ -14053,6 +14207,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         upsert_article(&conn, feed_id, &a, false, &rules).unwrap();
         let title: String = conn
@@ -15163,6 +15318,7 @@ mod tests {
             image_url: None,
             published_at: Some(rfc3339.into()),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         upsert_article(conn, feed_id, &a, false, &[]).unwrap();
         conn.execute(
@@ -15384,6 +15540,7 @@ mod tests {
             image_url: None,
             published_at: Some(old),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(
             !upsert_article(&conn, feed_id, &refetched, false, &[]).unwrap(),
@@ -15434,6 +15591,7 @@ mod tests {
             image_url: None,
             published_at: Some(old),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(
             upsert_article(&conn, feed_b, &a, false, &[]).unwrap(),
@@ -15484,6 +15642,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         upsert_article(&conn, feed_id, &dateless, false, &[]).unwrap();
         conn.execute(
@@ -16924,6 +17083,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &a, false, &[]).unwrap());
         let id: i64 = conn
@@ -17122,6 +17282,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: vec![],
+            ..Default::default()
         };
         assert!(upsert_article(&conn, feed_id, &article, false, &[]).unwrap());
         let id: i64 = conn
@@ -17244,6 +17405,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: vec![],
+            ..Default::default()
         };
         assert!(refresh_parser_article(&conn, feed_id, &refreshed).unwrap());
         assert_stale(&conn, "refresh_parser_article");

@@ -176,11 +176,25 @@ export const OPEN_MODES: readonly OpenMode[] = ["reader", "extracted", "web"];
 /** Reader translation display mode: original text only, block-aligned
  *  bilingual view, or translation-only view. */
 export type ReaderTranslationMode = "original" | "bilingual" | "translation";
+export const READER_TRANSLATION_MODES: readonly ReaderTranslationMode[] = [
+  "original",
+  "bilingual",
+  "translation",
+];
 /** Preferred active translation display mode remembered when enabling
  *  translation in the reader. */
 export type PreferredTranslationMode = "bilingual" | "translation";
 export const PREFERRED_TRANSLATION_MODES: readonly PreferredTranslationMode[] =
   ["bilingual", "translation"];
+
+/** Default reading tab for podcast episodes. */
+export type PodcastTab = "shownotes" | "transcript" | "guide" | "deepread";
+export const PODCAST_TABS: readonly PodcastTab[] = [
+  "shownotes",
+  "transcript",
+  "guide",
+  "deepread",
+];
 
 /** Behavioural preferences driven by the Settings panel. */
 export interface Prefs {
@@ -207,6 +221,20 @@ export interface Prefs {
   /** Show stacked translated + original titles in article and topic lists
    *  when list translation is active. */
   listBilingualTitles: boolean;
+  /** Default subtitle/transcript display mode for podcast episodes. */
+  podcastSubtitleMode: ReaderTranslationMode;
+  /** Auto-translate podcast transcripts using the configured provider. */
+  podcastAutoTranslate: boolean;
+  /** Auto-scroll active transcript cue into view during audio playback. */
+  podcastAutoFollow: boolean;
+  /** Show clickable inline `[mm:ss]` timestamp badges in Guided Reading & Deep Read. */
+  podcastShowInlineTimestamps: boolean;
+  /** Auto-play the next episode (Up Next queue or same podcast) on episode end. */
+  podcastAutoPlayNext: boolean;
+  /** Preferred default reading tab when opening a podcast episode. */
+  podcastDefaultTab: PodcastTab;
+  /** Enable AI Guided Reading (导读) and Deep Read (精读) tabs for podcast episodes. */
+  podcastStudyTabsEnabled: boolean;
 }
 
 const ls = {
@@ -509,6 +537,14 @@ interface UiState {
     title: string,
     quote: string,
   ) => void;
+  /** Open the AI assistant with a selected quote pinned and queue an immediate
+   *  study prompt (used by Podcast transcript / Deep Read selection actions). */
+  askAiWithSelectionPrompt: (
+    articleId: number,
+    title: string,
+    quote: string,
+    prompt: string,
+  ) => void;
   askAiAboutBriefing: (briefing: AiBriefing) => void;
   /** Open the AI assistant sidebar and auto-send a "summarize this timeline"
    *  prompt (the reader's empty-state quick action). The prompt rides the
@@ -560,6 +596,13 @@ const PREF_KEYS: (keyof Prefs)[] = [
   "relatedCollapsed",
   "translationDisplayMode",
   "listBilingualTitles",
+  "podcastSubtitleMode",
+  "podcastAutoTranslate",
+  "podcastAutoFollow",
+  "podcastShowInlineTimestamps",
+  "podcastAutoPlayNext",
+  "podcastDefaultTab",
+  "podcastStudyTabsEnabled",
 ];
 
 /** Mirror the active palette + mode into the backend settings table so the Rust
@@ -669,6 +712,24 @@ function loadPrefs(): Prefs {
       "bilingual",
     ),
     listBilingualTitles: ls.bool("pref.listBilingualTitles", true),
+    podcastSubtitleMode: ls.oneOf<ReaderTranslationMode>(
+      "pref.podcastSubtitleMode",
+      READER_TRANSLATION_MODES,
+      "original",
+    ),
+    podcastAutoTranslate: ls.bool("pref.podcastAutoTranslate", false),
+    podcastAutoFollow: ls.bool("pref.podcastAutoFollow", true),
+    podcastShowInlineTimestamps: ls.bool(
+      "pref.podcastShowInlineTimestamps",
+      true,
+    ),
+    podcastAutoPlayNext: ls.bool("pref.podcastAutoPlayNext", true),
+    podcastDefaultTab: ls.oneOf<PodcastTab>(
+      "pref.podcastDefaultTab",
+      PODCAST_TABS,
+      "transcript",
+    ),
+    podcastStudyTabsEnabled: ls.bool("pref.podcastStudyTabsEnabled", true),
   };
 }
 
@@ -1092,6 +1153,25 @@ export const useUi = create<UiState>((set, get) => ({
       return {
         aiChatOpen: true,
         aiPinnedContexts: [...filtered, nextCtx],
+      };
+    }),
+  askAiWithSelectionPrompt: (articleId, title, quote, prompt) =>
+    set((s) => {
+      const nextCtx: AiContextRef = {
+        kind: "selection",
+        articleId,
+        title,
+        quote,
+      };
+      const filtered = s.aiPinnedContexts.filter((c) => c.kind !== "selection");
+      const contexts = [...filtered, nextCtx];
+      return {
+        aiChatOpen: true,
+        aiPinnedContexts: contexts,
+        aiPendingPrompt: {
+          text: prompt,
+          contexts,
+        },
       };
     }),
   askAiAboutBriefing: (briefing) =>

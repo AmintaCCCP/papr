@@ -1,0 +1,1618 @@
+//! Podcast discovery, platform URL resolution, Podcasting 2.0 RSS metadata
+//! extraction, and transcript fetching/parsing (WebVTT, SRT, Podcasting 2.0 JSON).
+//!
+//! Pure parsing functions are separated from network calls so every parser can
+//! be thoroughly unit-tested offline.
+
+use crate::db::NewArticle;
+use crate::error::{AppError, AppResult};
+use crate::ingestion::fetch;
+use crate::ingestion::parse::ParsedFeed;
+use crate::models::{Enclosure, PodcastSearchResult, PodcastTranscriptCue};
+use crate::sanitize;
+use crate::youtube::{decode_entities, format_timestamp};
+use reqwest::Client;
+use scraper::{Html, Selector};
+use serde_json::Value;
+use std::sync::LazyLock;
+use url::Url;
+
+/// Storefront fallback order for Apple Podcasts iTunes Lookup API.
+pub const APPLE_STOREFRONT_FALLBACKS: &[&str] = &["us", "cn", "hk", "tw", "jp", "gb"];
+
+static NEXT_DATA_SELECTOR: LazyLock<Selector> = LazyLock::new(|| {
+    Selector::parse(r#"script#__NEXT_DATA__"#).expect("__NEXT_DATA__ selector is valid")
+});
+
+/// Podcast-specific schemes that normalize to `https://` (or preserve an inner
+/// `http://`/`https://` URL when double-wrapped like `feed://https://...`).
+const PODCAST_SCHEMES: &[&str] = &[
+    "feed://",
+    "feeds://",
+    "podcast://",
+    "podcasts://",
+    "pcast://",
+    "itpc://",
+];
+
+/// Normalize `feed://`, `feeds://`, `podcast://`, `podcasts://`, `pcast://`,
+/// and `itpc://` URLs to `https://`. Returns `None` if `input` does not start
+/// with one of those schemes.
+pub fn normalize_podcast_scheme(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    for scheme in PODCAST_SCHEMES {
+        if let Some(prefix) = trimmed.get(..scheme.len()) {
+            if prefix.eq_ignore_ascii_case(scheme) {
+                let rest = trimmed[scheme.len()..].trim();
+                if rest.is_empty() {
+                    return None;
+                }
+                if rest
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                    || rest
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+                {
+                    return Some(rest.to_string());
+                }
+                return Some(format!("https://{rest}"));
+            }
+        }
+    }
+    None
+}
+
+// ─────────────────────────── Apple Podcasts ───────────────────────────
+
+/// Parsed Apple Podcasts show reference from `podcasts.apple.com/.../id<num>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplePodcastRef {
+    pub id: String,
+    pub country: Option<String>,
+}
+
+/// Extract an Apple Podcasts numeric show ID and optional 2-letter storefront
+/// country code from a `podcasts.apple.com` (or `itunes.apple.com`) URL.
+pub fn parse_apple_podcasts_url(url: &Url) -> Option<ApplePodcastRef> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host != "podcasts.apple.com"
+        && !host.ends_with(".podcasts.apple.com")
+        && host != "itunes.apple.com"
+    {
+        return None;
+    }
+
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return None;
+    }
+
+    let country = segments
+        .first()
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(|s| s.to_ascii_lowercase());
+
+    // Look for an `id<digits>` segment anywhere in the path.
+    let id = segments.iter().rev().find_map(|seg| {
+        let digits = seg.strip_prefix("id").or_else(|| seg.strip_prefix("ID"))?;
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            Some(digits.to_string())
+        } else {
+            None
+        }
+    })?;
+
+    Some(ApplePodcastRef { id, country })
+}
+
+/// Parse the `feedUrl` from an iTunes Lookup API JSON response.
+pub fn parse_itunes_lookup_feed_url(json: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(json).ok()?;
+    let results = root.get("results")?.as_array()?;
+    for item in results {
+        if let Some(feed_url) = item.get("feedUrl").and_then(Value::as_str) {
+            let trimmed = feed_url.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Build the ordered storefront fallback sequence for an Apple Podcasts lookup.
+pub fn apple_storefront_sequence(preferred_country: Option<&str>) -> Vec<String> {
+    let mut seq = Vec::with_capacity(APPLE_STOREFRONT_FALLBACKS.len() + 1);
+    if let Some(cc) = preferred_country
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        seq.push(cc);
+    }
+    for &fallback in APPLE_STOREFRONT_FALLBACKS {
+        if !seq.iter().any(|c| c == fallback) {
+            seq.push(fallback.to_string());
+        }
+    }
+    seq
+}
+
+/// Resolve an Apple Podcasts show ID to its RSS `feedUrl` via iTunes Lookup API,
+/// trying the requested country first and falling back across major storefronts.
+pub async fn resolve_apple_podcasts_feed(
+    client: &Client,
+    id: &str,
+    country: Option<&str>,
+) -> AppResult<String> {
+    let countries = apple_storefront_sequence(country);
+    for cc in countries {
+        let lookup_url =
+            format!("https://itunes.apple.com/lookup?id={id}&entity=podcast&country={cc}");
+        let Ok((bytes, ct, _)) = fetch::get(client, &lookup_url).await else {
+            continue;
+        };
+        let body = fetch::decode_html(&bytes, ct.as_deref());
+        if let Some(feed_url) = parse_itunes_lookup_feed_url(&body) {
+            return Ok(feed_url);
+        }
+    }
+    Err(AppError::code("podcastFeedNotFound"))
+}
+
+// ─────────────────────────── Ximalaya (喜马拉雅) ───────────────────────────
+
+/// Recognize a Ximalaya album URL (`ximalaya.com/album/<id>`) and resolve it
+/// to its RSS XML endpoint `https://www.ximalaya.com/album/<id>.xml`.
+pub fn normalize_ximalaya_url(url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host != "ximalaya.com" && !host.ends_with(".ximalaya.com") {
+        return None;
+    }
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.len() >= 2 && segments[0].eq_ignore_ascii_case("album") {
+        let raw_id = segments[1].trim_end_matches(".xml");
+        if !raw_id.is_empty() && raw_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(format!("https://www.ximalaya.com/album/{raw_id}.xml"));
+        }
+    }
+    None
+}
+
+// ─────────────────────────── Xiaoyuzhou (小宇宙) ───────────────────────────
+
+/// Extract the 24-hex podcast ID from a Xiaoyuzhou podcast URL
+/// (`xiaoyuzhoufm.com/podcast/<24-hex>`).
+pub fn parse_xiaoyuzhou_podcast_id(url: &Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    if host != "xiaoyuzhoufm.com" && !host.ends_with(".xiaoyuzhoufm.com") {
+        return None;
+    }
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.len() >= 2 && segments[0].eq_ignore_ascii_case("podcast") {
+        let id = segments[1];
+        if id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(id.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// True when `raw_url` is a Xiaoyuzhou podcast page URL.
+pub fn is_xiaoyuzhou_podcast_url(raw_url: &str) -> bool {
+    Url::parse(raw_url)
+        .ok()
+        .and_then(|u| parse_xiaoyuzhou_podcast_id(&u))
+        .is_some()
+}
+
+/// Build the canonical Xiaoyuzhou podcast page URL for a 24-hex podcast ID.
+pub fn canonical_xiaoyuzhou_url(id: &str) -> String {
+    format!("https://www.xiaoyuzhoufm.com/podcast/{id}")
+}
+
+/// Unwrap Xiaoyuzhou `dts-api.xiaoyuzhoufm.com` tracking/proxy audio URLs to
+/// the underlying direct audio URL when present.
+pub fn unwrap_xiaoyuzhou_audio_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    if !host.contains("dts-api.xiaoyuzhoufm.com") {
+        return trimmed.to_string();
+    }
+
+    // Check common redirect query parameters first (`url`, `target`, `redirect`).
+    for key in ["url", "target", "redirect", "src"] {
+        if let Some((_, val)) = parsed.query_pairs().find(|(k, _)| k == key) {
+            let candidate = val.trim();
+            if candidate.starts_with("http://") || candidate.starts_with("https://") {
+                return candidate.to_string();
+            }
+        }
+    }
+
+    // Check embedded target URL in the path (e.g. `https://dts-api.xiaoyuzhoufm.com/.../https://media.xyzcdn.net/...`).
+    let after_scheme = &trimmed[parsed.scheme().len() + 3..];
+    if let Some(idx) = after_scheme
+        .find("https://")
+        .or_else(|| after_scheme.find("http://"))
+    {
+        return after_scheme[idx..].to_string();
+    }
+    if let Some(idx) = after_scheme
+        .find("https%3A%2F%2F")
+        .or_else(|| after_scheme.find("http%3A%2F%2F"))
+        .or_else(|| after_scheme.find("https%3a%2f%2f"))
+        .or_else(|| after_scheme.find("http%3a%2f%2f"))
+    {
+        if let Ok(decoded) =
+            url::form_urlencoded::parse(format!("u={}", &after_scheme[idx..]).as_bytes())
+                .find(|(k, _)| k == "u")
+                .map(|(_, v)| v.into_owned())
+                .ok_or(())
+        {
+            if decoded.starts_with("http://") || decoded.starts_with("https://") {
+                return decoded;
+            }
+        }
+    }
+
+    trimmed.to_string()
+}
+
+/// Parse a Xiaoyuzhou SSR podcast page (`__NEXT_DATA__`) into a [`ParsedFeed`].
+pub fn parse_xiaoyuzhou_html(html: &str, page_url: &str) -> AppResult<ParsedFeed> {
+    let doc = Html::parse_document(html);
+    let script = doc
+        .select(&NEXT_DATA_SELECTOR)
+        .next()
+        .ok_or_else(|| AppError::code("podcastFeedNotFound"))?;
+    let json_text: String = script.text().collect();
+    let root: Value = serde_json::from_str(json_text.trim())
+        .map_err(|e| AppError::other(format!("xiaoyuzhou __NEXT_DATA__ parse: {e}")))?;
+
+    let podcast = root
+        .pointer("/props/pageProps/podcast")
+        .ok_or_else(|| AppError::code("podcastFeedNotFound"))?;
+
+    let title = podcast
+        .get("title")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let description = podcast
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let author = podcast
+        .get("author")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let icon = extract_xiaoyuzhou_image(podcast.get("image"));
+
+    let episodes = podcast
+        .get("episodes")
+        .and_then(Value::as_array)
+        .or_else(|| {
+            root.pointer("/props/pageProps/episodes")
+                .and_then(Value::as_array)
+        })
+        .cloned()
+        .unwrap_or_default();
+
+    let sanitizer = sanitize::FeedSanitizer::new(Some(page_url));
+    let mut articles = Vec::with_capacity(episodes.len());
+    let mut has_audio_enclosure = false;
+
+    for ep in &episodes {
+        let Some(eid) = ep
+            .get("eid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let ep_title = ep
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(untitled)".to_string());
+        let ep_url = Some(format!("https://www.xiaoyuzhoufm.com/episode/{eid}"));
+        let raw_notes = ep
+            .get("shownotes")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| ep.get("description").and_then(Value::as_str))
+            .unwrap_or("");
+        let content_html = if raw_notes.trim().is_empty() {
+            None
+        } else if raw_notes.contains('<') && raw_notes.contains('>') {
+            Some(sanitizer.sanitize(raw_notes))
+        } else {
+            // Plain-text show notes: convert paragraphs/line breaks to `<p>` HTML.
+            let html_notes = plain_text_to_html(raw_notes);
+            Some(sanitizer.sanitize(&html_notes))
+        };
+        let body_text = if raw_notes.trim().is_empty() {
+            String::new()
+        } else {
+            sanitize::html_to_text(raw_notes)
+        };
+        let summary = ep
+            .get("description")
+            .and_then(Value::as_str)
+            .map(sanitize::html_to_text)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!body_text.is_empty()).then(|| body_text.clone()));
+
+        let published_at = ep
+            .get("pubDate")
+            .and_then(Value::as_str)
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| crate::ingestion::parse::clamp_publish_date(dt.with_timezone(&chrono::Utc)))
+            .map(|dt| dt.to_rfc3339());
+
+        let duration_secs = ep
+            .get("duration")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+            .filter(|&d| d > 0);
+
+        let image_url = extract_xiaoyuzhou_image(ep.get("image")).or_else(|| icon.clone());
+
+        let raw_audio = ep
+            .pointer("/enclosure/url")
+            .and_then(Value::as_str)
+            .or_else(|| ep.pointer("/media/source/url").and_then(Value::as_str))
+            .or_else(|| ep.get("mediaKey").and_then(Value::as_str));
+
+        let mut enclosures = Vec::new();
+        if let Some(audio) = raw_audio.filter(|s| !s.trim().is_empty()) {
+            let unwrapped = unwrap_xiaoyuzhou_audio_url(audio);
+            let mime = infer_audio_mime(&unwrapped).to_string();
+            let length = ep.pointer("/media/size").and_then(Value::as_i64);
+            enclosures.push(Enclosure {
+                url: unwrapped,
+                mime_type: Some(mime),
+                length,
+            });
+            has_audio_enclosure = true;
+        }
+
+        articles.push(NewArticle {
+            guid: format!("xiaoyuzhou:{eid}"),
+            url: ep_url,
+            title: ep_title,
+            author: author.clone(),
+            summary,
+            content_html,
+            body_text,
+            image_url,
+            published_at,
+            enclosures,
+            duration_secs,
+            transcript_url: None,
+            transcript_type: None,
+        });
+    }
+
+    Ok(ParsedFeed {
+        title,
+        site_url: Some(page_url.to_string()),
+        description,
+        icon,
+        articles,
+        has_audio_enclosure: has_audio_enclosure || !episodes.is_empty(),
+    })
+}
+
+fn extract_xiaoyuzhou_image(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    for key in [
+        "picUrl",
+        "largePicUrl",
+        "middlePicUrl",
+        "smallPicUrl",
+        "thumbnailUrl",
+    ] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            let t = s.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn infer_audio_mime(url: &str) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "m4a" | "aac" => "audio/aac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        _ => "audio/mpeg",
+    }
+}
+
+fn plain_text_to_html(text: &str) -> String {
+    let mut out = String::new();
+    for para in text.split("\n\n") {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push_str("<p>");
+        for (i, line) in trimmed.lines().enumerate() {
+            if i > 0 {
+                out.push_str("<br>");
+            }
+            out.push_str(&sanitize::escape_html(line.trim()));
+        }
+        out.push_str("</p>");
+    }
+    out
+}
+
+// ─────────────────────────── iTunes Podcast Search ───────────────────────────
+
+/// Parse an iTunes Search API JSON response into [`PodcastSearchResult`] items.
+pub fn parse_itunes_search_results(json: &str) -> AppResult<Vec<PodcastSearchResult>> {
+    let root: Value = serde_json::from_str(json)
+        .map_err(|e| AppError::other(format!("itunes search parse: {e}")))?;
+    let Some(results) = root.get("results").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+
+    let mut out = Vec::new();
+    for item in results {
+        let Some(feed_url) = item
+            .get("feedUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let title = item
+            .get("collectionName")
+            .or_else(|| item.get("trackName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(feed_url)
+            .to_string();
+        let author = item
+            .get("artistName")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let artwork_url = item
+            .get("artworkUrl600")
+            .or_else(|| item.get("artworkUrl100"))
+            .or_else(|| item.get("artworkUrl60"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let genre = item
+            .get("primaryGenreName")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let track_count = item.get("trackCount").and_then(Value::as_i64);
+        let description = item
+            .get("genres")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|g| *g != "Podcasts")
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            })
+            .filter(|s| !s.is_empty());
+
+        out.push(PodcastSearchResult {
+            title,
+            author,
+            artwork_url,
+            feed_url: feed_url.to_string(),
+            genre,
+            description,
+            track_count,
+        });
+    }
+    Ok(out)
+}
+
+/// Map a UI language tag (e.g. `"zh-CN"`, `"ja"`, `"en"`) to a default iTunes
+/// storefront country code.
+pub fn country_for_lang(lang: Option<&str>) -> &'static str {
+    let primary = lang
+        .unwrap_or("en")
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("en")
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "zh" => "cn",
+        "ja" => "jp",
+        _ => "us",
+    }
+}
+
+/// Search podcasts by name via the iTunes Search API.
+pub async fn search_itunes_podcasts(
+    client: &Client,
+    term: &str,
+    country: Option<&str>,
+    limit: usize,
+) -> AppResult<Vec<PodcastSearchResult>> {
+    let q = term.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cc = country.unwrap_or("us");
+    let mut url =
+        Url::parse("https://itunes.apple.com/search").expect("itunes search URL is valid");
+    url.query_pairs_mut()
+        .append_pair("media", "podcast")
+        .append_pair("entity", "podcast")
+        .append_pair("term", q)
+        .append_pair("country", cc)
+        .append_pair("limit", &limit.clamp(1, 50).to_string());
+
+    let (bytes, ct, _) = fetch::get(client, url.as_str()).await?;
+    let body = fetch::decode_html(&bytes, ct.as_deref());
+    parse_itunes_search_results(&body)
+}
+
+// ─────────────────────────── Podcasting 2.0 XML Metadata ───────────────────────────
+
+/// Podcasting 2.0 / iTunes metadata extracted for a single RSS `<item>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PodcastItemMeta {
+    pub guid: Option<String>,
+    pub enclosure_url: Option<String>,
+    pub duration_secs: Option<i64>,
+    pub image_url: Option<String>,
+    pub transcript_url: Option<String>,
+    pub transcript_type: Option<String>,
+}
+
+/// Podcasting 2.0 / iTunes metadata extracted from a raw RSS XML document.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PodcastXmlMeta {
+    pub channel_image: Option<String>,
+    pub items: Vec<PodcastItemMeta>,
+}
+
+/// Parse an `<itunes:duration>` string into integer seconds.
+/// Supports `HH:MM:SS`, `MM:SS`, and raw seconds (`"3600"`, `"123.5"`).
+pub fn parse_itunes_duration(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(':') {
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        match parts.as_slice() {
+            [m, s] => {
+                let mins: i64 = m.trim().parse().ok()?;
+                let secs: f64 = s.trim().parse().ok()?;
+                if mins < 0 || secs < 0.0 || !secs.is_finite() {
+                    return None;
+                }
+                let total = mins.saturating_mul(60).saturating_add(secs.round() as i64);
+                (total > 0).then_some(total)
+            }
+            [h, m, s] => {
+                let hrs: i64 = h.trim().parse().ok()?;
+                let mins: i64 = m.trim().parse().ok()?;
+                let secs: f64 = s.trim().parse().ok()?;
+                if hrs < 0 || mins < 0 || secs < 0.0 || !secs.is_finite() {
+                    return None;
+                }
+                let total = hrs
+                    .saturating_mul(3600)
+                    .saturating_add(mins.saturating_mul(60))
+                    .saturating_add(secs.round() as i64);
+                (total > 0).then_some(total)
+            }
+            _ => None,
+        }
+    } else {
+        let secs: f64 = trimmed.parse().ok()?;
+        if secs <= 0.0 || !secs.is_finite() {
+            return None;
+        }
+        Some(secs.round() as i64)
+    }
+}
+
+/// Rank a `<podcast:transcript>` format so WebVTT > SRT/SubRip > Podcasting 2.0 JSON.
+pub fn rank_transcript_format(mime: Option<&str>, url: &str) -> u8 {
+    let m = mime.unwrap_or("").trim().to_ascii_lowercase();
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    if m.contains("vtt") || path.ends_with(".vtt") {
+        3
+    } else if m.contains("subrip") || m.contains("srt") || path.ends_with(".srt") {
+        2
+    } else if m.contains("json") || path.ends_with(".json") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Lightweight, allocation-conscious scanner for Podcasting 2.0 & iTunes XML
+/// tags (`<itunes:duration>`, `<itunes:image>`, `<podcast:transcript>`) that
+/// `feed-rs` does not expose.
+pub fn extract_podcast_xml_metadata(bytes: &[u8]) -> PodcastXmlMeta {
+    let Ok(xml) = std::str::from_utf8(bytes) else {
+        let lossy = String::from_utf8_lossy(bytes);
+        return extract_podcast_xml_metadata_str(&lossy);
+    };
+    extract_podcast_xml_metadata_str(xml)
+}
+
+fn extract_podcast_xml_metadata_str(xml: &str) -> PodcastXmlMeta {
+    let lower = xml.to_ascii_lowercase();
+    let mut meta = PodcastXmlMeta::default();
+
+    // Channel header sits before the first `<item` tag.
+    let first_item = find_tag_start(&lower, "item", 0);
+    let header_slice = match first_item {
+        Some(idx) => &xml[..idx],
+        None => xml,
+    };
+    meta.channel_image = extract_itunes_image(header_slice);
+
+    let mut cursor = match first_item {
+        Some(idx) => idx,
+        None => return meta,
+    };
+
+    while let Some(item_start) = find_tag_start(&lower, "item", cursor) {
+        let Some(open_end_rel) = lower[item_start..].find('>') else {
+            break;
+        };
+        let body_start = item_start + open_end_rel + 1;
+        let Some(close_rel) = lower[body_start..].find("</item>") else {
+            break;
+        };
+        let body_end = body_start + close_rel;
+        let item_xml = &xml[body_start..body_end];
+        let item_lower = &lower[body_start..body_end];
+
+        let guid = extract_tag_text(item_xml, item_lower, "guid").map(|s| decode_entities(&s));
+        let enclosure_url =
+            extract_tag_attr(item_xml, item_lower, "enclosure", "url").map(|s| decode_entities(&s));
+        let duration_secs = extract_tag_text(item_xml, item_lower, "itunes:duration")
+            .and_then(|s| parse_itunes_duration(&s));
+        let image_url = extract_itunes_image(item_xml);
+        let (transcript_url, transcript_type) = extract_best_transcript(item_xml, item_lower);
+
+        meta.items.push(PodcastItemMeta {
+            guid,
+            enclosure_url,
+            duration_secs,
+            image_url,
+            transcript_url,
+            transcript_type,
+        });
+
+        cursor = body_end + "</item>".len();
+    }
+
+    meta
+}
+
+fn find_tag_start(lower: &str, tag_name: &str, from: usize) -> Option<usize> {
+    let needle = format!("<{tag_name}");
+    let mut pos = from;
+    while let Some(rel) = lower[pos..].find(&needle) {
+        let abs = pos + rel;
+        let next_byte = lower.as_bytes().get(abs + needle.len()).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            return Some(abs);
+        }
+        pos = abs + needle.len();
+    }
+    None
+}
+
+fn extract_tag_text(xml: &str, lower: &str, tag_name: &str) -> Option<String> {
+    let start = find_tag_start(lower, tag_name, 0)?;
+    let open_end = start + lower[start..].find('>')? + 1;
+    let close_needle = format!("</{tag_name}>");
+    let close_pos = open_end + lower[open_end..].find(&close_needle)?;
+    let raw = xml[open_end..close_pos].trim();
+    let stripped = strip_cdata(raw).trim();
+    (!stripped.is_empty()).then(|| stripped.to_string())
+}
+
+fn strip_cdata(s: &str) -> &str {
+    s.strip_prefix("<![CDATA[")
+        .and_then(|r| r.strip_suffix("]]>"))
+        .unwrap_or(s)
+}
+
+fn extract_tag_attr(xml: &str, lower: &str, tag_name: &str, attr_name: &str) -> Option<String> {
+    let start = find_tag_start(lower, tag_name, 0)?;
+    let end = start + lower[start..].find('>')? + 1;
+    parse_xml_attr(&xml[start..end], attr_name)
+}
+
+fn extract_itunes_image(slice: &str) -> Option<String> {
+    let lower = slice.to_ascii_lowercase();
+    let start = find_tag_start(&lower, "itunes:image", 0)?;
+    let end = start + lower[start..].find('>')? + 1;
+    let tag = &slice[start..end];
+    parse_xml_attr(tag, "href")
+        .or_else(|| parse_xml_attr(tag, "url"))
+        .map(|s| decode_entities(&s))
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_best_transcript(item_xml: &str, item_lower: &str) -> (Option<String>, Option<String>) {
+    let mut best_rank = 0u8;
+    let mut best: (Option<String>, Option<String>) = (None, None);
+    let mut cursor = 0;
+
+    while let Some(start) = find_tag_start(item_lower, "podcast:transcript", cursor) {
+        let Some(end_rel) = item_lower[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        let tag = &item_xml[start..end];
+        if let Some(url) = parse_xml_attr(tag, "url")
+            .map(|s| decode_entities(&s))
+            .filter(|s| !s.trim().is_empty())
+        {
+            let mime = parse_xml_attr(tag, "type").map(|s| s.trim().to_ascii_lowercase());
+            let rank = rank_transcript_format(mime.as_deref(), &url);
+            if rank > best_rank {
+                best_rank = rank;
+                best = (Some(url.trim().to_string()), mime);
+            }
+        }
+        cursor = end;
+    }
+
+    best
+}
+
+fn parse_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let needle = attr_name.to_ascii_lowercase();
+    let mut pos = 0;
+
+    while let Some(rel) = lower[pos..].find(&needle) {
+        let abs = pos + rel;
+        let prev_ok = abs == 0 || matches!(bytes[abs - 1], b' ' | b'\t' | b'\r' | b'\n' | b'<');
+        let after_name = abs + needle.len();
+        if prev_ok {
+            let rest = &tag[after_name..];
+            let trimmed = rest.trim_start();
+            if let Some(after_eq) = trimmed.strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                if let Some(quote) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'') {
+                    let val_rest = &after_eq[1..];
+                    if let Some(end_q) = val_rest.find(quote) {
+                        return Some(val_rest[..end_q].to_string());
+                    }
+                }
+            }
+        }
+        pos = after_name;
+    }
+    None
+}
+
+// ─────────────────────────── Transcript Parsing ───────────────────────────
+
+/// Parse a WebVTT (`text/vtt`) transcript into cues, preserving `<v Speaker>`
+/// voice tags and stripping inline timestamps (`<00:01:23.456>`) and styling tags.
+pub fn parse_vtt(input: &str) -> Vec<PodcastTranscriptCue> {
+    let normalized = input
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+
+    let mut cues = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let first_upper = lines[0].to_ascii_uppercase();
+        if first_upper.starts_with("WEBVTT")
+            || first_upper.starts_with("NOTE")
+            || first_upper.starts_with("STYLE")
+            || first_upper.starts_with("REGION")
+        {
+            continue;
+        }
+
+        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let Some((start_sec, end_sec)) = parse_cue_timing(lines[ts_idx]) else {
+            continue;
+        };
+        let payload = lines[ts_idx + 1..].join(" ");
+        let (speaker, text) = extract_vtt_speaker_and_text(&payload);
+        if text.is_empty() {
+            continue;
+        }
+        cues.push(PodcastTranscriptCue {
+            start_sec,
+            end_sec,
+            speaker,
+            text,
+        });
+    }
+    cues
+}
+
+/// Parse an SRT / SubRip transcript into cues.
+pub fn parse_srt(input: &str) -> Vec<PodcastTranscriptCue> {
+    let normalized = input
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+
+    let mut cues = Vec::new();
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let Some((start_sec, end_sec)) = parse_cue_timing(lines[ts_idx]) else {
+            continue;
+        };
+        let payload = lines[ts_idx + 1..].join(" ");
+        let cleaned = clean_transcript_text(&strip_inline_tags(&decode_entities(&payload)));
+        if cleaned.is_empty() {
+            continue;
+        }
+        cues.push(PodcastTranscriptCue {
+            start_sec,
+            end_sec,
+            speaker: None,
+            text: cleaned,
+        });
+    }
+    cues
+}
+
+/// Parse a Podcasting 2.0 JSON transcript
+/// (`{ "segments": [{ "startTime": 0.0, "endTime": 4.2, "body": "...", "speaker": "..." }] }`).
+pub fn parse_podcast_json(input: &str) -> AppResult<Vec<PodcastTranscriptCue>> {
+    let root: Value = serde_json::from_str(input.trim_start_matches('\u{feff}'))
+        .map_err(|e| AppError::other(format!("podcast json transcript parse: {e}")))?;
+
+    let segments = root
+        .get("segments")
+        .and_then(Value::as_array)
+        .or_else(|| root.as_array())
+        .ok_or_else(|| AppError::code("podcastNoTranscript"))?;
+
+    let mut cues = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let start_sec =
+            json_time_secs(seg.get("startTime").or_else(|| seg.get("start"))).unwrap_or(0.0);
+        let end_sec =
+            json_time_secs(seg.get("endTime").or_else(|| seg.get("end"))).unwrap_or(start_sec);
+        let raw_text = seg
+            .get("body")
+            .or_else(|| seg.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let text = clean_transcript_text(&strip_inline_tags(&decode_entities(raw_text)));
+        if text.is_empty() {
+            continue;
+        }
+        let speaker = seg
+            .get("speaker")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        cues.push(PodcastTranscriptCue {
+            start_sec: start_sec.max(0.0),
+            end_sec: end_sec.max(start_sec),
+            speaker,
+            text,
+        });
+    }
+    Ok(cues)
+}
+
+fn json_time_secs(val: Option<&Value>) -> Option<f64> {
+    let v = val?;
+    if let Some(f) = v.as_f64() {
+        return f.is_finite().then_some(f);
+    }
+    if let Some(s) = v.as_str() {
+        return s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite())
+            .or_else(|| parse_timestamp_token(s));
+    }
+    None
+}
+
+/// Auto-detect and parse a podcast transcript body (WebVTT, SRT, or Podcasting 2.0 JSON).
+pub fn parse_transcript_auto(
+    body: &str,
+    mime_type: Option<&str>,
+    url: &str,
+) -> AppResult<Vec<PodcastTranscriptCue>> {
+    let trimmed = body.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rank = rank_transcript_format(mime_type, url);
+    if trimmed.starts_with('{') || trimmed.starts_with('[') || rank == 1 {
+        if let Ok(cues) = parse_podcast_json(trimmed) {
+            if !cues.is_empty() {
+                return Ok(cues);
+            }
+        }
+    }
+    if trimmed.starts_with("WEBVTT") || rank == 3 {
+        let cues = parse_vtt(trimmed);
+        if !cues.is_empty() {
+            return Ok(cues);
+        }
+    }
+    let srt_cues = parse_srt(trimmed);
+    if !srt_cues.is_empty() {
+        return Ok(srt_cues);
+    }
+    Ok(parse_vtt(trimmed))
+}
+
+fn parse_cue_timing(line: &str) -> Option<(f64, f64)> {
+    let (left, right) = line.split_once("-->")?;
+    let start = parse_timestamp_token(left.trim())?;
+    // Trailing cue settings (e.g. `align:start position:0%`) follow the end timestamp.
+    let end_tok = right.split_whitespace().next()?;
+    let end = parse_timestamp_token(end_tok)?;
+    Some((start, end.max(start)))
+}
+
+fn parse_timestamp_token(token: &str) -> Option<f64> {
+    let clean = token.trim().replace(',', ".");
+    let parts: Vec<&str> = clean.split(':').collect();
+    match parts.as_slice() {
+        [m, s] => {
+            let mins: f64 = m.parse().ok()?;
+            let secs: f64 = s.parse().ok()?;
+            Some(mins * 60.0 + secs)
+        }
+        [h, m, s] => {
+            let hrs: f64 = h.parse().ok()?;
+            let mins: f64 = m.parse().ok()?;
+            let secs: f64 = s.parse().ok()?;
+            Some(hrs * 3600.0 + mins * 60.0 + secs)
+        }
+        _ => None,
+    }
+}
+
+fn extract_vtt_speaker_and_text(raw: &str) -> (Option<String>, String) {
+    let mut speaker: Option<String> = None;
+    let trimmed = raw.trim();
+    if let Some(v_start) = trimmed.find("<v").or_else(|| trimmed.find("<V")) {
+        let after = &trimmed[v_start + 2..];
+        if let Some(gt) = after.find('>') {
+            let tag_inner = &after[..gt];
+            // `<v.class Speaker Name>` or `<v Speaker Name>`
+            let name = tag_inner
+                .split_once(' ')
+                .map(|(_, n)| n.trim())
+                .unwrap_or("")
+                .trim();
+            if !name.is_empty() {
+                speaker = Some(decode_entities(name));
+            }
+        }
+    }
+    let stripped = strip_inline_tags(&decode_entities(trimmed));
+    (speaker, clean_transcript_text(&stripped))
+}
+
+fn strip_inline_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for ch in s.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn clean_transcript_text(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Resegment short transcript cues into clean, readable timestamped blocks
+/// while preserving speaker turns.
+pub fn group_transcript_cues(cues: &[PodcastTranscriptCue]) -> Vec<PodcastTranscriptCue> {
+    const GAP_BREAK_SECS: f64 = 2.0;
+    const SOFT_CHAR_LIMIT: usize = 220;
+    const SOFT_DURATION_SECS: f64 = 30.0;
+    const HARD_CHAR_LIMIT: usize = 440;
+    const HARD_DURATION_SECS: f64 = 55.0;
+
+    let mut out: Vec<PodcastTranscriptCue> = Vec::new();
+    let mut cur: Option<PodcastTranscriptCue> = None;
+    let mut prev_text = String::new();
+
+    for cue in cues {
+        let text = cue.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !prev_text.is_empty() && text == prev_text {
+            if let Some(ref mut active) = cur {
+                active.end_sec = active.end_sec.max(cue.end_sec);
+            }
+            continue;
+        }
+
+        let should_break = match cur.as_ref() {
+            None => false,
+            Some(active) => {
+                let speaker_changed = match (&active.speaker, &cue.speaker) {
+                    (Some(a), Some(b)) => a != b,
+                    (None, Some(_)) => true,
+                    // If a subsequent cue omits speaker in WebVTT, keep current speaker
+                    // unless there's a long pause.
+                    _ => false,
+                };
+                let gap = (cue.start_sec - active.end_sec).max(0.0);
+                let elapsed = (cue.start_sec - active.start_sec).max(0.0);
+                let chars = active.text.chars().count();
+                let ends_sentence = ends_with_sentence_punct(&active.text);
+
+                speaker_changed
+                    || gap >= GAP_BREAK_SECS
+                    || (ends_sentence
+                        && (chars >= SOFT_CHAR_LIMIT || elapsed >= SOFT_DURATION_SECS))
+                    || chars >= HARD_CHAR_LIMIT
+                    || elapsed >= HARD_DURATION_SECS
+            }
+        };
+
+        if should_break {
+            if let Some(finished) = cur.take() {
+                out.push(finished);
+            }
+        }
+
+        match cur.as_mut() {
+            None => {
+                cur = Some(PodcastTranscriptCue {
+                    start_sec: cue.start_sec,
+                    end_sec: cue.end_sec.max(cue.start_sec),
+                    speaker: cue.speaker.clone(),
+                    text: text.to_string(),
+                });
+            }
+            Some(active) => {
+                if needs_space_between(&active.text, text) {
+                    active.text.push(' ');
+                }
+                active.text.push_str(text);
+                active.end_sec = active.end_sec.max(cue.end_sec);
+            }
+        }
+        prev_text.clear();
+        prev_text.push_str(text);
+    }
+
+    if let Some(finished) = cur {
+        out.push(finished);
+    }
+    out
+}
+
+fn ends_with_sentence_punct(s: &str) -> bool {
+    let trimmed = s.trim_end_matches(['"', '\'', '”', '’', ')', ']', '」', '』']);
+    trimmed.ends_with(['.', '!', '?', '。', '！', '？'])
+}
+
+fn needs_space_between(left: &str, right: &str) -> bool {
+    let Some(last) = left.chars().last() else {
+        return false;
+    };
+    let Some(first) = right.chars().next() else {
+        return false;
+    };
+    !(is_cjk(last) && is_cjk(first))
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x4E00..=0x9FFF
+            | 0xFF00..=0xFFEF
+    )
+}
+
+/// Render grouped podcast transcript cues into sanitized semantic HTML compatible
+/// with FTS5 search, AI summarization, and Papr's block-level bilingual translation.
+pub fn render_transcript_html(cues: &[PodcastTranscriptCue]) -> String {
+    let mut raw = String::from(r#"<section class="podcast-transcript">"#);
+    for cue in cues {
+        let start_int = cue.start_sec.max(0.0).floor() as u32;
+        let ts = format_timestamp(start_int);
+        let text = sanitize::escape_html(&cue.text);
+        raw.push_str(&format!(
+            r#"<p class="podcast-cue" data-start="{:.2}" data-end="{:.2}"><button type="button" class="podcast-ts" data-podcast-start="{}">{}</button>"#,
+            cue.start_sec.max(0.0),
+            cue.end_sec.max(cue.start_sec.max(0.0)),
+            start_int,
+            ts
+        ));
+        if let Some(speaker) = cue.speaker.as_deref().filter(|s| !s.trim().is_empty()) {
+            raw.push_str(&format!(
+                r#" <span class="podcast-speaker">{}</span>"#,
+                sanitize::escape_html(speaker)
+            ));
+        }
+        raw.push_str(&format!(
+            r#" <span class="podcast-cue-text">{}</span></p>"#,
+            text
+        ));
+    }
+    raw.push_str("</section>");
+    sanitize::sanitize_transcript(&raw)
+}
+
+/// Fetch a `<podcast:transcript>` URL, parse it (VTT/SRT/Podcasting 2.0 JSON),
+/// resegment cues into readable blocks, and render sanitized HTML.
+pub async fn fetch_and_parse_transcript(
+    client: &Client,
+    url: &str,
+    mime_type: Option<&str>,
+) -> AppResult<(String, Vec<PodcastTranscriptCue>)> {
+    let (bytes, ct, _) = fetch::get(client, url).await?;
+    let body = fetch::decode_html(&bytes, ct.as_deref());
+    let effective_mime = mime_type.or(ct.as_deref());
+    let raw_cues = parse_transcript_auto(&body, effective_mime, url)?;
+    let grouped = group_transcript_cues(&raw_cues);
+    if grouped.is_empty() {
+        return Err(AppError::code("podcastNoTranscript"));
+    }
+    let html = render_transcript_html(&grouped);
+    Ok((html, grouped))
+}
+
+/// Build grounded plain-text context for AI Episode Guide (导读) and Deep Read (精读)
+/// prompts by combining episode metadata, show notes, and `[mm:ss]`-stamped
+/// transcript lines. Truncates safely on UTF-8 char boundaries at `max_chars`.
+pub fn format_podcast_study_context(
+    title: &str,
+    feed_title: &str,
+    show_notes_html: Option<&str>,
+    transcript_html: Option<&str>,
+    max_chars: usize,
+) -> String {
+    let mut sections = Vec::new();
+    if !feed_title.trim().is_empty() {
+        sections.push(format!("Podcast: {}", feed_title.trim()));
+    }
+    if !title.trim().is_empty() {
+        sections.push(format!("Episode: {}", title.trim()));
+    }
+
+    if let Some(notes) = show_notes_html
+        .map(sanitize::html_to_text)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let trimmed: String = notes.trim().chars().take(4_000).collect();
+        sections.push(format!("Show Notes:\n{trimmed}"));
+    }
+
+    if let Some(tr_html) = transcript_html.filter(|s| !s.trim().is_empty()) {
+        let transcript_text = if tr_html.contains("podcast-transcript") {
+            let doc = scraper::Html::parse_fragment(tr_html);
+            let cue_sel = scraper::Selector::parse("p.podcast-cue").ok();
+            let ts_sel = scraper::Selector::parse(".podcast-ts").ok();
+            let spk_sel = scraper::Selector::parse(".podcast-speaker").ok();
+            let txt_sel = scraper::Selector::parse(".podcast-cue-text").ok();
+            let mut lines = Vec::new();
+            if let Some(cue_sel) = cue_sel {
+                for p in doc.select(&cue_sel) {
+                    let ts = ts_sel
+                        .as_ref()
+                        .and_then(|s| p.select(s).next())
+                        .map(|el| el.text().collect::<String>())
+                        .unwrap_or_default();
+                    let ts = ts.trim();
+                    let speaker = spk_sel
+                        .as_ref()
+                        .and_then(|s| p.select(s).next())
+                        .map(|el| el.text().collect::<String>())
+                        .unwrap_or_default();
+                    let speaker = speaker.trim();
+                    let body = txt_sel
+                        .as_ref()
+                        .and_then(|s| p.select(s).next())
+                        .map(|el| el.text().collect::<String>())
+                        .unwrap_or_else(|| p.text().collect::<String>());
+                    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if body.is_empty() {
+                        continue;
+                    }
+                    let mut line = String::new();
+                    if !ts.is_empty() {
+                        line.push('[');
+                        line.push_str(ts);
+                        line.push_str("] ");
+                    }
+                    if !speaker.is_empty() {
+                        line.push_str(speaker);
+                        line.push_str(": ");
+                    }
+                    line.push_str(&body);
+                    lines.push(line);
+                }
+            }
+            if lines.is_empty() {
+                sanitize::html_to_text(tr_html)
+            } else {
+                lines.join("\n")
+            }
+        } else {
+            sanitize::html_to_text(tr_html)
+        };
+        if !transcript_text.trim().is_empty() {
+            sections.push(format!("Transcript:\n{}", transcript_text.trim()));
+        }
+    }
+
+    let joined = sections.join("\n\n");
+    if max_chars == 0 || joined.chars().count() <= max_chars {
+        joined
+    } else {
+        joined.chars().take(max_chars).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_study_context_with_timestamps_and_show_notes() {
+        let cues = vec![
+            PodcastTranscriptCue {
+                start_sec: 15.0,
+                end_sec: 45.0,
+                speaker: Some("Host".into()),
+                text: "Welcome to the show.".into(),
+            },
+            PodcastTranscriptCue {
+                start_sec: 95.0,
+                end_sec: 130.0,
+                speaker: Some("Guest".into()),
+                text: "Thanks for having me.".into(),
+            },
+        ];
+        let tr_html = render_transcript_html(&cues);
+        let ctx = format_podcast_study_context(
+            "Episode 42",
+            "Tech Talk",
+            Some("<p>Show notes overview</p>"),
+            Some(&tr_html),
+            10_000,
+        );
+        assert!(ctx.contains("Podcast: Tech Talk"));
+        assert!(ctx.contains("Episode: Episode 42"));
+        assert!(ctx.contains("Show Notes:\nShow notes overview"));
+        assert!(ctx.contains("[0:15] Host: Welcome to the show."));
+        assert!(ctx.contains("[1:35] Guest: Thanks for having me."));
+    }
+
+    #[test]
+    fn normalizes_all_podcast_schemes() {
+        assert_eq!(
+            normalize_podcast_scheme("feed://example.com/rss.xml").as_deref(),
+            Some("https://example.com/rss.xml")
+        );
+        assert_eq!(
+            normalize_podcast_scheme("feeds://example.com/rss.xml").as_deref(),
+            Some("https://example.com/rss.xml")
+        );
+        assert_eq!(
+            normalize_podcast_scheme("podcast://example.com/feed").as_deref(),
+            Some("https://example.com/feed")
+        );
+        assert_eq!(
+            normalize_podcast_scheme("podcasts://example.com/feed").as_deref(),
+            Some("https://example.com/feed")
+        );
+        assert_eq!(
+            normalize_podcast_scheme("pcast://example.com/feed").as_deref(),
+            Some("https://example.com/feed")
+        );
+        assert_eq!(
+            normalize_podcast_scheme("ITPC://example.com/feed").as_deref(),
+            Some("https://example.com/feed")
+        );
+        assert_eq!(
+            normalize_podcast_scheme("feed://https://example.com/feed").as_deref(),
+            Some("https://example.com/feed")
+        );
+        assert_eq!(normalize_podcast_scheme("https://example.com/feed"), None);
+    }
+
+    #[test]
+    fn parses_apple_podcasts_urls_and_storefronts() {
+        let u1 = Url::parse("https://podcasts.apple.com/us/podcast/atp/id617416468").unwrap();
+        assert_eq!(
+            parse_apple_podcasts_url(&u1),
+            Some(ApplePodcastRef {
+                id: "617416468".into(),
+                country: Some("us".into()),
+            })
+        );
+        let u2 = Url::parse("https://podcasts.apple.com/cn/podcast/some-show/id123456789?i=100065")
+            .unwrap();
+        assert_eq!(
+            parse_apple_podcasts_url(&u2),
+            Some(ApplePodcastRef {
+                id: "123456789".into(),
+                country: Some("cn".into()),
+            })
+        );
+        let u3 = Url::parse("https://podcasts.apple.com/podcast/id999").unwrap();
+        assert_eq!(
+            parse_apple_podcasts_url(&u3),
+            Some(ApplePodcastRef {
+                id: "999".into(),
+                country: None,
+            })
+        );
+        assert_eq!(
+            apple_storefront_sequence(Some("cn")),
+            vec!["cn", "us", "hk", "tw", "jp", "gb"]
+        );
+    }
+
+    #[test]
+    fn parses_itunes_lookup_and_search_payloads() {
+        let lookup = r#"{"resultCount":1,"results":[{"feedUrl":"https://atp.fm/rss"}]}"#;
+        assert_eq!(
+            parse_itunes_lookup_feed_url(lookup).as_deref(),
+            Some("https://atp.fm/rss")
+        );
+
+        let search = r#"{
+            "resultCount": 2,
+            "results": [
+                {
+                    "collectionName": "Accidental Tech Podcast",
+                    "artistName": "Marco Arment, Casey Liss, John Siracusa",
+                    "artworkUrl600": "https://img.example/atp.jpg",
+                    "feedUrl": "https://atp.fm/rss",
+                    "primaryGenreName": "Technology",
+                    "genres": ["Technology", "Podcasts"],
+                    "trackCount": 580
+                },
+                {
+                    "collectionName": "Missing Feed URL"
+                }
+            ]
+        }"#;
+        let items = parse_itunes_search_results(search).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Accidental Tech Podcast");
+        assert_eq!(items[0].feed_url, "https://atp.fm/rss");
+        assert_eq!(items[0].track_count, Some(580));
+        assert_eq!(items[0].genre.as_deref(), Some("Technology"));
+    }
+
+    #[test]
+    fn normalizes_ximalaya_album_url() {
+        let u = Url::parse("https://www.ximalaya.com/album/12345678").unwrap();
+        assert_eq!(
+            normalize_ximalaya_url(&u).as_deref(),
+            Some("https://www.ximalaya.com/album/12345678.xml")
+        );
+        let m = Url::parse("https://m.ximalaya.com/album/98765/").unwrap();
+        assert_eq!(
+            normalize_ximalaya_url(&m).as_deref(),
+            Some("https://www.ximalaya.com/album/98765.xml")
+        );
+    }
+
+    #[test]
+    fn parses_xiaoyuzhou_url_unwraps_dts_and_extracts_next_data() {
+        let u =
+            Url::parse("https://www.xiaoyuzhoufm.com/podcast/6021f949a789fca4eff4492c").unwrap();
+        assert_eq!(
+            parse_xiaoyuzhou_podcast_id(&u).as_deref(),
+            Some("6021f949a789fca4eff4492c")
+        );
+
+        assert_eq!(
+            unwrap_xiaoyuzhou_audio_url(
+                "https://dts-api.xiaoyuzhoufm.com/track/https://media.xyzcdn.net/ep1.m4a"
+            ),
+            "https://media.xyzcdn.net/ep1.m4a"
+        );
+        assert_eq!(
+            unwrap_xiaoyuzhou_audio_url(
+                "https://dts-api.xiaoyuzhoufm.com/redirect?url=https%3A%2F%2Fmedia.xyzcdn.net%2Fep2.mp3"
+            ),
+            "https://media.xyzcdn.net/ep2.mp3"
+        );
+
+        let html = r#"<!doctype html><html><body>
+            <script id="__NEXT_DATA__" type="application/json">{
+                "props": {
+                    "pageProps": {
+                        "podcast": {
+                            "pid": "6021f949a789fca4eff4492c",
+                            "title": "科技早知道",
+                            "description": "硅谷前沿科技播客",
+                            "author": "声动活泼",
+                            "image": { "picUrl": "https://img.xyzcdn.net/cover.jpg" },
+                            "episodes": [
+                                {
+                                    "eid": "6600112233445566778899aa",
+                                    "title": "第 100 期：AI Agent 时代",
+                                    "shownotes": "<p>01:20 开场</p><p>12:30 核心讨论</p>",
+                                    "pubDate": "2025-05-01T08:00:00.000Z",
+                                    "duration": 2450,
+                                    "enclosure": {
+                                        "url": "https://dts-api.xiaoyuzhoufm.com/track/https://media.xyzcdn.net/ep100.m4a"
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }</script>
+        </body></html>"#;
+
+        let parsed = parse_xiaoyuzhou_html(
+            html,
+            "https://www.xiaoyuzhoufm.com/podcast/6021f949a789fca4eff4492c",
+        )
+        .unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("科技早知道"));
+        assert!(parsed.has_audio_enclosure);
+        assert_eq!(parsed.articles.len(), 1);
+        assert_eq!(parsed.articles[0].duration_secs, Some(2450));
+        assert_eq!(
+            parsed.articles[0].enclosures[0].url,
+            "https://media.xyzcdn.net/ep100.m4a"
+        );
+    }
+
+    #[test]
+    fn extracts_podcasting_2_0_xml_metadata_with_ranked_transcripts() {
+        let rss = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:podcast="https://podcastindex.org/namespace/1.0">
+          <channel>
+            <title>Test Podcast</title>
+            <itunes:image href="https://example.com/show.jpg" />
+            <item>
+              <guid>ep-1</guid>
+              <title>Episode 1</title>
+              <enclosure url="https://example.com/ep1.mp3" type="audio/mpeg" length="12345" />
+              <itunes:duration>01:02:03</itunes:duration>
+              <itunes:image href="https://example.com/ep1.jpg" />
+              <podcast:transcript url="https://example.com/ep1.json" type="application/json" />
+              <podcast:transcript url="https://example.com/ep1.srt" type="application/x-subrip" />
+              <podcast:transcript url="https://example.com/ep1.vtt" type="text/vtt" />
+            </item>
+            <item>
+              <guid>ep-2</guid>
+              <title>Episode 2</title>
+              <itunes:duration>1845</itunes:duration>
+              <podcast:transcript url="https://example.com/ep2.json" type="application/json" />
+              <podcast:transcript url="https://example.com/ep2.srt" type="application/srt" />
+            </item>
+          </channel>
+        </rss>"#;
+
+        let meta = extract_podcast_xml_metadata(rss);
+        assert_eq!(
+            meta.channel_image.as_deref(),
+            Some("https://example.com/show.jpg")
+        );
+        assert_eq!(meta.items.len(), 2);
+        assert_eq!(meta.items[0].duration_secs, Some(3723));
+        assert_eq!(
+            meta.items[0].image_url.as_deref(),
+            Some("https://example.com/ep1.jpg")
+        );
+        assert_eq!(
+            meta.items[0].transcript_url.as_deref(),
+            Some("https://example.com/ep1.vtt")
+        );
+        assert_eq!(meta.items[0].transcript_type.as_deref(), Some("text/vtt"));
+
+        assert_eq!(meta.items[1].duration_secs, Some(1845));
+        assert_eq!(
+            meta.items[1].transcript_url.as_deref(),
+            Some("https://example.com/ep2.srt")
+        );
+    }
+
+    #[test]
+    fn parses_vtt_srt_and_podcasting_2_0_json_transcripts() {
+        let vtt = "WEBVTT\n\nNOTE ignore me\n\n00:00:01.000 --> 00:00:04.500\n<v Alice>Hello <00:00:02.000>world!</v>\n\n00:00:05.000 --> 00:00:09.000\n<v Bob>Welcome to the show.</v>\n";
+        let vtt_cues = parse_vtt(vtt);
+        assert_eq!(vtt_cues.len(), 2);
+        assert_eq!(vtt_cues[0].speaker.as_deref(), Some("Alice"));
+        assert_eq!(vtt_cues[0].text, "Hello world!");
+        assert_eq!(vtt_cues[1].speaker.as_deref(), Some("Bob"));
+
+        let grouped = group_transcript_cues(&vtt_cues);
+        assert_eq!(grouped.len(), 2); // speaker change preserves boundary
+        let html = render_transcript_html(&grouped);
+        assert!(html.contains("podcast-transcript"));
+        assert!(html.contains(r#"data-podcast-start="1""#));
+        assert!(html.contains("Alice"));
+
+        let srt = "1\n00:00:10,000 --> 00:00:13,500\nFirst <i>line</i>.\n\n2\n00:00:14,000 --> 00:00:18,000\nSecond line.\n";
+        let srt_cues = parse_srt(srt);
+        assert_eq!(srt_cues.len(), 2);
+        assert_eq!(srt_cues[0].start_sec, 10.0);
+        assert_eq!(srt_cues[0].text, "First line.");
+
+        let json = r#"{"version":"1.0.0","segments":[{"startTime":12.5,"endTime":17.0,"speaker":"Host","body":"Today we talk about Rust."}]}"#;
+        let json_cues = parse_podcast_json(json).unwrap();
+        assert_eq!(json_cues.len(), 1);
+        assert_eq!(json_cues[0].start_sec, 12.5);
+        assert_eq!(json_cues[0].speaker.as_deref(), Some("Host"));
+        assert_eq!(json_cues[0].text, "Today we talk about Rust.");
+    }
+}

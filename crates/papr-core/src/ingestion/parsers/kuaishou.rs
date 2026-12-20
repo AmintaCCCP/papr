@@ -460,6 +460,7 @@ pub fn photo_to_article(photo: &KsPhoto, _profile_url: &str) -> crate::db::NewAr
                 }]
             })
             .unwrap_or_default(),
+        ..Default::default()
     }
 }
 

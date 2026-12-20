@@ -34,6 +34,8 @@ import type {
   NewsletterInput,
   OllamaModelInfo,
   ParserTestResult,
+  PodcastSearchResult,
+  PodcastTranscriptResult,
   RefreshProgress,
   RelatedArticle,
   RsshubCatalog,
@@ -123,6 +125,12 @@ export const updateHtmlSelectorRecipe = (
  */
 export const searchFeedDirectory = (query: string, lang: string) =>
   invoke<DiscoveryResult[]>("search_feed_directory", { query, lang });
+/** Search Apple's iTunes Podcast directory for podcasts with RSS feeds. */
+export const searchPodcasts = (query: string, lang: string) =>
+  invoke<PodcastSearchResult[]>("search_podcasts", { query, lang });
+/** Fetch, parse, and cache a podcast episode's `<podcast:transcript>` cues. */
+export const fetchPodcastTranscript = (articleId: number) =>
+  invoke<PodcastTranscriptResult>("fetch_podcast_transcript", { articleId });
 export const deleteFeed = (id: number) => invoke<void>("delete_feed", { id });
 export const moveFeed = (id: number, folderId: number | null) =>
   invoke<void>("move_feed", { id, folderId });
@@ -338,6 +346,36 @@ export function aiSummarize(
   const channel = new Channel<AiEvent>();
   channel.onmessage = onToken;
   return invoke<void>("ai_summarize", {
+    articleId,
+    onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
+}
+
+/** Stream and cache an AI-generated Episode Guide (导读) for a podcast episode. */
+export function aiPodcastGuide(
+  articleId: number,
+  onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
+): Promise<void> {
+  const channel = new Channel<AiEvent>();
+  channel.onmessage = onToken;
+  return invoke<void>("ai_podcast_guide", {
+    articleId,
+    onToken: channel,
+    bypassBudgetOnce: bypassBudgetOnce ?? null,
+  });
+}
+
+/** Stream and cache an AI-generated Intensive / Deep Read (精读) article for a podcast episode. */
+export function aiPodcastDeepRead(
+  articleId: number,
+  onToken: (e: AiEvent) => void,
+  bypassBudgetOnce?: boolean,
+): Promise<void> {
+  const channel = new Channel<AiEvent>();
+  channel.onmessage = onToken;
+  return invoke<void>("ai_podcast_deep_read", {
     articleId,
     onToken: channel,
     bypassBudgetOnce: bypassBudgetOnce ?? null,
