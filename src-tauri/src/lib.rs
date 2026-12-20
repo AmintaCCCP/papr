@@ -6,7 +6,7 @@
 // `papr-core` (shared with the agent CLI). Re-export them under their original
 // crate paths so the rest of the app keeps referring to `crate::db`,
 // `crate::ingestion`, etc. unchanged.
-pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, models, opml, sanitize, search, sync, topics, triage};
+pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp_setup, models, opml, sanitize, search, sync, topics, triage};
 
 mod ai_pipelines;
 mod backing;
@@ -434,6 +434,9 @@ pub fn run() {
             commands::engine_install_browser,
             commands::engine_uninstall_browser,
             commands::engine_uninstall,
+            commands::mcp_get_status,
+            commands::mcp_connect_client,
+            commands::mcp_get_config_snippet,
             integrations::run_integration,
             integrations::export_highlights_obsidian,
             page_view::open_page_view,

@@ -6448,6 +6448,62 @@ fn bump_article_tags(conn: &rusqlite::Connection, article_id: i64, delta: f64) {
     }
 }
 
+// ───────────────────────── AI clients (MCP setup) ─────────────────────────
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConnectResult {
+    pub action: String,
+    pub config_path: String,
+    pub detail: String,
+    pub status: crate::mcp_setup::McpSetupStatus,
+}
+
+#[tauri::command]
+pub async fn mcp_get_status() -> AppResult<crate::mcp_setup::McpSetupStatus> {
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::mcp_setup::inspect_clients().map_err(AppError::other)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("mcp_get_status task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn mcp_connect_client(
+    client: crate::mcp_setup::ClientTarget,
+    allow_writes: bool,
+) -> AppResult<McpConnectResult> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = crate::mcp_setup::detect_cli_binary()
+            .ok_or_else(|| AppError::other("papr CLI binary not found in PATH"))?;
+        let bin_str = bin.display().to_string();
+        let installed = crate::mcp_setup::install_client(client, &bin_str, allow_writes, None)
+            .map_err(AppError::other)?;
+        let status = crate::mcp_setup::inspect_clients().map_err(AppError::other)?;
+        Ok(McpConnectResult {
+            action: installed.action,
+            config_path: installed.config_path,
+            detail: installed.detail,
+            status,
+        })
+    })
+    .await
+    .map_err(|e| AppError::other(format!("mcp_connect_client task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn mcp_get_config_snippet(allow_writes: bool) -> AppResult<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = crate::mcp_setup::detect_cli_binary()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| crate::mcp_setup::PLACEHOLDER_CLI_BIN.to_string());
+        crate::mcp_setup::mcp_config_snippet_pretty(&bin, allow_writes, None)
+            .map_err(AppError::other)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("mcp_get_config_snippet task failed: {e}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
