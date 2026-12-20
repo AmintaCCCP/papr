@@ -157,11 +157,12 @@ export default function PlayerBar() {
   }, [isTts, ttsSessionKey]);
 
   // Clear a "no voices" error once voices arrive without disturbing active speech.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: ttsError retriggers recovery when a voice error is mapped while voices are already loaded
   useEffect(() => {
     if (voicesReady && voices.length > 0) {
       setTtsError((prev) => (prev === t("player.ttsNoVoices") ? null : prev));
     }
-  }, [voices.length, voicesReady, t]);
+  }, [voices.length, voicesReady, t, ttsError]);
 
   // Drive window.speechSynthesis sentence by sentence when a TTS track is active.
   // biome-ignore lint/correctness/useExhaustiveDependencies: ttsRevision intentionally triggers re-speaking on explicit seeks/restarts

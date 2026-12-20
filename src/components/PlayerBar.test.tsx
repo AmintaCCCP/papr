@@ -274,6 +274,28 @@ describe("PlayerBar Web Speech TTS", () => {
     }
   });
 
+  it("clears a stale no-voices error after voice-unavailable when voices are already loaded", () => {
+    usePlayer.getState().play({
+      kind: "tts",
+      articleId: 1,
+      title: "Test Article",
+      feedTitle: "Feed",
+      sentences: ["Sentence one."],
+      bodyVersion: "v1",
+    });
+
+    render(<PlayerBar />);
+    expect(spoken.length).toBe(1);
+
+    act(() => {
+      spoken[0].onerror?.({ error: "voice-unavailable" });
+    });
+    expect(usePlayer.getState().playing).toBe(false);
+    expect(
+      screen.queryByText("No system voices are available for read aloud"),
+    ).toBeNull();
+  });
+
   it("clears a synthesis error on retry without cancelling and restarting active speech", () => {
     usePlayer.getState().play({
       kind: "tts",

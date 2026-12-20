@@ -168,6 +168,23 @@ describe("tts sentence extraction", () => {
       extractSentencesFromHtml(html, "en", { bilingualFilter: "source" }),
     ).toEqual(["Jack@jack", "Hello from X.", "Second line."]);
   });
+
+  it("keeps untranslated source blocks readable when the translation is partial", () => {
+    const root = document.createElement("div");
+    root.innerHTML = `
+      <p>Translated source.</p>
+      <div class="papr-bilingual-tr" data-bilingual-key="b0"><p>翻译后的内容。</p></div>
+      <p>Untranslated source paragraph.</p>
+    `;
+    document.body.appendChild(root);
+    try {
+      expect(
+        extractSentencesFromElement(root, "zh").map((s) => s.text),
+      ).toEqual(["翻译后的内容。", "Untranslated source paragraph."]);
+    } finally {
+      root.remove();
+    }
+  });
 });
 
 describe("resolveVoice", () => {
