@@ -165,11 +165,26 @@ describe("Podcast Settings", () => {
     expect(screen.getByText("Qwen3-ASR 0.6B (GGUF · Q8_0)")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Download Model" })).toBeTruthy();
 
+    const tablist = screen.getByRole("tablist", {
+      name: "Transcription engine",
+    });
+    expect(tablist).toBeTruthy();
+    const localTab = screen.getByRole("tab", { name: "Local (On-Device)" });
+    const cloudTab = screen.getByRole("tab", { name: "Cloud API" });
+    expect(localTab.getAttribute("aria-selected")).toBe("true");
+    expect(localTab.classList.contains("active")).toBe(true);
+    expect(cloudTab.getAttribute("aria-selected")).toBe("false");
+    expect(cloudTab.classList.contains("active")).toBe(false);
+
     // Switch to Cloud API mode
-    fireEvent.click(screen.getByRole("button", { name: "Cloud API" }));
+    fireEvent.click(cloudTab);
     await waitFor(() => {
       expect(useUi.getState().prefs.podcastAsrMode).toBe("cloud");
       expect(screen.getByText("Cloud ASR provider")).toBeTruthy();
+      expect(cloudTab.getAttribute("aria-selected")).toBe("true");
+      expect(cloudTab.classList.contains("active")).toBe(true);
+      expect(localTab.getAttribute("aria-selected")).toBe("false");
+      expect(localTab.classList.contains("active")).toBe(false);
     });
 
     // Select Groq preset (selects[2] is cloud ASR provider)
@@ -214,18 +229,99 @@ describe("Podcast Settings", () => {
     });
   });
 
+  it("keeps model download progress monotonic across progress events", async () => {
+    let emitProgress:
+      | ((ev: {
+          runId: string;
+          stage: "downloading_binary" | "downloading_model";
+          progress: number;
+          downloadedBytes?: number;
+          totalBytes?: number;
+          elapsedSecs: number;
+        }) => void)
+      | undefined;
+    let resolveDownload!: (
+      status: Awaited<ReturnType<typeof api.downloadPodcastAsrModel>>,
+    ) => void;
+    vi.mocked(api.downloadPodcastAsrModel).mockImplementationOnce(
+      (_runId, onEvent) => {
+        emitProgress = onEvent as typeof emitProgress;
+        return new Promise((resolve) => {
+          resolveDownload = resolve;
+        });
+      },
+    );
+
+    renderPodcastSettings();
+    await waitFor(() => {
+      expect(api.getPodcastAsrConfig).toHaveBeenCalled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Download Model" }));
+    await waitFor(() => {
+      expect(screen.getByRole("progressbar")).toBeTruthy();
+    });
+
+    emitProgress?.({
+      runId: "r1",
+      stage: "downloading_model",
+      progress: 0.42,
+      downloadedBytes: 420_000_000,
+      totalBytes: 1_000_000_000,
+      elapsedSecs: 2,
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("progressbar").getAttribute("aria-valuenow"),
+      ).toBe("42");
+    });
+
+    // A lower progress event (e.g. retry hiccup) must never move the bar backwards.
+    emitProgress?.({
+      runId: "r1",
+      stage: "downloading_model",
+      progress: 0.15,
+      downloadedBytes: 150_000_000,
+      totalBytes: 1_000_000_000,
+      elapsedSecs: 3,
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("progressbar").getAttribute("aria-valuenow"),
+      ).toBe("42");
+    });
+
+    resolveDownload({
+      binaryInstalled: true,
+      modelInstalled: true,
+      modelSizeBytes: 960_000_000,
+      modelExpectedMb: 960,
+      modelId: "qwen3-asr-0.6b",
+      modelFile: "qwen3-asr-0.6b-q8_0.gguf",
+      platformSupported: true,
+      ffmpegAvailable: true,
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("progressbar")).toBeNull();
+    });
+  });
+
   it("localizes Audio Transcription settings in Chinese and Japanese", async () => {
     await i18n.changeLanguage("zh");
     const { unmount } = renderPodcastSettings();
     expect(screen.getByText("音频转录 (ASR)")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "本地（离线）" })).toBeTruthy();
+    const zhLocal = screen.getByRole("tab", { name: "本地（离线）" });
+    expect(zhLocal.getAttribute("aria-selected")).toBe("true");
+    expect(zhLocal.classList.contains("active")).toBe(true);
     unmount();
 
     await i18n.changeLanguage("ja");
     renderPodcastSettings();
     expect(screen.getByText("音声文字起こし (ASR)")).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "ローカル（オンデバイス）" }),
-    ).toBeTruthy();
+    const jaLocal = screen.getByRole("tab", {
+      name: "ローカル（オンデバイス）",
+    });
+    expect(jaLocal.getAttribute("aria-selected")).toBe("true");
+    expect(jaLocal.classList.contains("active")).toBe(true);
   });
 });

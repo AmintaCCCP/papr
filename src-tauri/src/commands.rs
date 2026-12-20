@@ -2008,7 +2008,10 @@ pub async fn download_podcast_asr_model(
 ) -> AppResult<papr_core::podcast_asr::PodcastAsrStatus> {
     use papr_core::podcast_asr::{self, PodcastAsrProgressEvent};
     let cancel = state.register_asr_run(&run_id);
-    let http = state.http();
+    let http = state
+        .db
+        .read(podcast_asr::build_asr_download_client_from_settings)
+        .await;
     let models_dir = state.models_dir.clone();
     let started = std::time::Instant::now();
 
@@ -2027,26 +2030,16 @@ pub async fn download_podcast_asr_model(
             let _ = app.emit("podcast-asr-progress", ev);
         };
 
-    let res = async {
-        podcast_asr::ensure_crispasr_binary(&http, &models_dir, &cancel, |done, total| {
-            let pct = total
-                .filter(|&t| t > 0)
-                .map(|t| done as f64 / t as f64)
-                .unwrap_or(0.0);
-            emit("downloading_binary", pct, Some(done), total, None);
-        })
-        .await?;
-        podcast_asr::ensure_qwen3_model(&http, &models_dir, &cancel, |done, total| {
-            let pct = total
-                .filter(|&t| t > 0)
-                .map(|t| done as f64 / t as f64)
-                .unwrap_or(0.0);
-            emit("downloading_model", pct, Some(done), total, None);
-        })
-        .await?;
-        Ok::<_, AppError>(())
-    }
-    .await;
+    let res = podcast_asr::ensure_local_asr_assets(
+        &http,
+        &models_dir,
+        &cancel,
+        |stage, ratio, done, total| {
+            emit(stage, ratio, Some(done), Some(total), None);
+        },
+    )
+    .await
+    .map(|_| ());
 
     state.finish_asr_run(&run_id, &cancel);
 
@@ -2151,11 +2144,15 @@ pub async fn transcribe_podcast_audio(
         }
         TranscriptSourceDecision::Asr { audio_url } => {
             let cancel = state.register_asr_run(&run_id);
+            let asr_http = state
+                .db
+                .read(podcast_asr::build_asr_download_client_from_settings)
+                .await;
             let models_dir = state.models_dir.clone();
             let started = std::time::Instant::now();
             let run_id_ev = run_id.clone();
             let res = podcast_asr::transcribe_audio_url(
-                &http,
+                &asr_http,
                 &models_dir,
                 &audio_url,
                 &cfg,
