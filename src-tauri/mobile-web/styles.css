@@ -316,7 +316,7 @@ html.is-standalone .app-shell {
 
 .dedup-cancel {
   flex-shrink: 0;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   background: var(--bg-surface);
   color: var(--text);
   font-size: 13px;
@@ -448,7 +448,7 @@ html.is-standalone .app-shell {
 }
 
 .load-more-btn {
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   background: var(--bg-surface);
   color: var(--text);
   border-radius: 999px;
@@ -841,7 +841,7 @@ html.is-standalone .app-shell {
 }
 
 .typo-pill {
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   background: var(--bg-elevated);
   color: var(--text);
   border-radius: 10px;
@@ -1024,7 +1024,7 @@ html.is-standalone .app-shell {
   width: 38px;
   height: 4px;
   border-radius: 999px;
-  background: var(--border);
+  background: var(--control-border);
   margin: 0 auto 12px;
 }
 
@@ -1168,7 +1168,7 @@ html.is-standalone .app-shell {
   flex: 1;
   min-height: 34px;
   padding: 6px 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: 999px;
   background: transparent;
   color: var(--text-muted);
@@ -1190,7 +1190,7 @@ html.is-standalone .app-shell {
   min-width: 0;
   min-height: 36px;
   padding: 7px 10px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   border-radius: 8px;
   background: var(--bg-surface);
   color: var(--text);
@@ -1244,7 +1244,7 @@ html.is-standalone .app-shell {
   min-width: 140px;
   max-width: 200px;
   padding: 8px 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: 10px;
   background: var(--bg-surface);
   color: var(--text);
@@ -1359,7 +1359,7 @@ html.is-standalone .app-shell {
 
 .connection-retry-btn {
   flex-shrink: 0;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   background: var(--bg-surface);
   color: var(--text);
   font-family: var(--ui);

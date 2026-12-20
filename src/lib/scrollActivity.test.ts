@@ -76,4 +76,26 @@ describe("initScrollActivity", () => {
     pane.dispatchEvent(new Event("scroll"));
     expect(pane.classList.contains("is-scrolling")).toBe(false);
   });
+
+  it("clears pending idle timers on cleanup", () => {
+    const cleanup = initScrollActivity(document, 800);
+    const pane = document.createElement("div");
+    document.body.appendChild(pane);
+
+    pane.dispatchEvent(new Event("scroll"));
+    expect(pane.classList.contains("is-scrolling")).toBe(true);
+
+    // Re-initialise and scroll again before the first instance's idle timer
+    // would have fired. The stale timer must not strip the fresh class.
+    vi.advanceTimersByTime(400);
+    cleanup();
+    const cleanupAgain = initScrollActivity(document, 800);
+    pane.dispatchEvent(new Event("scroll"));
+    vi.advanceTimersByTime(400);
+    expect(pane.classList.contains("is-scrolling")).toBe(true);
+
+    vi.advanceTimersByTime(400);
+    expect(pane.classList.contains("is-scrolling")).toBe(false);
+    cleanupAgain();
+  });
 });

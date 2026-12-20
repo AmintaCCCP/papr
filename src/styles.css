@@ -636,7 +636,7 @@ button { font-family: inherit; }
   height: 28px;
   border-radius: 7px;
   background: var(--paper);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   display: flex;
   align-items: center;
   padding: 0 8px;
@@ -648,7 +648,7 @@ button { font-family: inherit; }
   white-space: nowrap;
   flex-shrink: 0;
 }
-.sidebar-search:hover { border-color: var(--hair-strong); }
+.sidebar-search:hover { border-color: var(--control-border); }
 .sidebar-search kbd {
   margin-left: auto;
   font-family: var(--mono);
@@ -812,7 +812,7 @@ button { font-family: inherit; }
   height: 32px;
   padding: 0 9px;
   border-radius: 8px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink-2);
   font-size: 12.5px;
@@ -827,7 +827,7 @@ button { font-family: inherit; }
 }
 .sb-ai-toggle:hover {
   background: var(--hover);
-  border-color: var(--hair-strong);
+  border-color: var(--control-border);
   color: var(--ink);
 }
 .sb-ai-toggle:focus-visible {
@@ -1285,7 +1285,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   width: 34px;
   height: 34px;
   border-radius: 999px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--muted);
   box-shadow: var(--shadow-raise);
@@ -1407,7 +1407,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 12.5px;
   font-weight: 500;
   border-radius: 7px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink);
   cursor: pointer;
@@ -1522,7 +1522,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: center;
 }
 .tr-seg button {
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   font-family: inherit;
   font-size: 12px;
@@ -1547,7 +1547,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-weight: 500;
 }
 .tr-retranslate {
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   background: transparent;
   font-family: inherit;
@@ -1813,7 +1813,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   gap: 5px;
 }
 .reader-typo-font-btn {
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   border-radius: 7px;
@@ -1861,7 +1861,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   gap: 5px;
 }
 .reader-typo-align-btn {
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   border-radius: 7px;
@@ -2353,7 +2353,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   text-align: left;
   padding: 8px 11px;
   border-radius: 8px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink);
   font-size: 12px;
@@ -2458,7 +2458,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   gap: 3px;
   padding: 2px 7px;
   border-radius: 6px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: transparent;
   color: var(--muted);
   font-size: 11px;
@@ -2479,7 +2479,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .ai-ctx-picker-input {
   width: 100%;
   border: none;
-  border-bottom: 1px solid var(--hair);
+  border-bottom: 1px solid var(--control-border);
   background: transparent;
   padding: 7px 10px;
   font-size: 12px;
@@ -2509,7 +2509,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .ai-chat-composer .send.stop {
   background: var(--panel-2);
   color: var(--ink);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
 }
 
 /* Selection toolbar Ask AI button */
@@ -2576,7 +2576,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .briefing-days {
   display: inline-flex;
   background: var(--panel-2);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   padding: 2px;
 }
@@ -2973,7 +2973,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 [data-mode="dark"] .empty .glyph { background: rgba(246, 240, 238, 0.05); }
 .empty-retry {
   background: var(--panel);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   color: var(--ink-2);
   font-size: 12px;
   cursor: pointer;
@@ -3063,7 +3063,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: center;
   gap: 10px;
   padding: 16px 18px;
-  border-bottom: 1px solid var(--hair);
+  border-bottom: 1px solid var(--control-border);
 }
 .cp-input svg { color: var(--muted); flex-shrink: 0; }
 .cp-input input {
@@ -3760,7 +3760,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .s-seg {
   display: inline-flex;
   background: var(--panel);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   padding: 2px;
 }
@@ -4272,7 +4272,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
    control reusing the modal's panel / hairline tokens. */
 .seg {
   display: flex; gap: 2px; padding: 2px;
-  background: var(--panel); border: 1px solid var(--hair-strong);
+  background: var(--panel); border: 1px solid var(--control-border);
   border-radius: 8px;
 }
 .seg-btn {
@@ -4485,7 +4485,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-weight: 500;
   color: var(--muted);
   background: var(--panel);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 999px;
   cursor: pointer;
 }
@@ -4712,7 +4712,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-size: 11.5px;
   padding: 4px 9px;
   border-radius: 6px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel-2);
   color: var(--ink-2);
   cursor: pointer;
@@ -5247,7 +5247,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   height: 28px;
   padding: 0 24px 0 8px;
   border-radius: 7px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   font-family: inherit;
@@ -5261,7 +5261,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   background-size: 4px 4px;
   background-repeat: no-repeat;
 }
-.player-voice:hover { border-color: var(--hair-strong); }
+.player-voice:hover { border-color: var(--control-border); }
 .player-voice:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 /* Non-destructive active sentence highlight for Web Speech read-aloud. */
@@ -5648,7 +5648,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: inline-flex; align-items: center; gap: 5px;
   padding: 5px 12px;
   border-radius: 999px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--paper);
   color: var(--muted);
   font-family: inherit;
@@ -5882,7 +5882,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .mute-preset-btn {
   background: var(--panel);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   padding: 6px 8px;
   font: inherit;
@@ -5926,7 +5926,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   max-width: 100%;
   padding: 3px 8px;
   border-radius: 999px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   font: inherit;
@@ -6082,7 +6082,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   height: 24px;
   padding: 0 7px 0 5px;
   border-radius: 6px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--muted);
   font-family: inherit;
@@ -6134,7 +6134,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   height: 24px;
   padding: 0 7px;
   border-radius: 6px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--panel);
   color: var(--ink-2);
   font-family: inherit;
@@ -6187,7 +6187,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   flex-shrink: 0;
   padding: 2px 7px;
   border-radius: 4px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--paper);
   color: var(--ink);
   font-size: 11px;
@@ -6266,7 +6266,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .reader-merged-undo {
   padding: 3px 9px;
   border-radius: 4px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: var(--paper);
   color: var(--ink);
   font-size: 12px;
@@ -6318,7 +6318,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .article-body .ai-dedup-source-link {
   color: var(--ink);
   text-decoration: underline;
-  text-decoration-color: var(--hair-strong);
+  text-decoration-color: var(--control-border);
   text-underline-offset: 3px;
 }
 .article-body .ai-dedup-source-link:hover {
@@ -6346,7 +6346,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 8px;
   background: var(--paper);
   color: var(--ink-2);
@@ -6556,7 +6556,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   display: inline-flex;
   gap: 2px;
   padding: 2px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   border-radius: 999px;
   background: var(--panel);
   flex-shrink: 0;
@@ -7224,7 +7224,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   align-items: center;
   gap: 1px;
   padding: 4px 0 7px;
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   border-radius: 4px;
   background: var(--hover);
   color: var(--ink-2);
@@ -7234,7 +7234,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   cursor: pointer;
   font-variant-numeric: tabular-nums;
 }
-.topic-daystrip-cell:hover { border-color: var(--hair-strong); color: var(--ink-2); }
+.topic-daystrip-cell:hover { border-color: var(--control-border); color: var(--ink-2); }
 .topic-daystrip-cell::after {
   content: "";
   position: absolute;
@@ -7256,7 +7256,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 /* Today, when it is not the selected day, gets a neutral border — the accent
    stays a single-selection signal. */
-.topic-daystrip-cell.is-today:not(.on) { border-color: var(--hair-strong); }
+.topic-daystrip-cell.is-today:not(.on) { border-color: var(--control-border); }
 .topic-daystrip-date { white-space: nowrap; }
 /* An empty day keeps a legible "0" and recedes by weight, not by contrast. */
 .topic-daystrip-count { font-weight: 600; color: var(--ink); }
@@ -7525,7 +7525,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   margin-right: auto;
 }
 .topic-health-tag-actions button {
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 999px;
   background: transparent;
   color: var(--ink);
@@ -7708,7 +7708,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 /* Revealed on hover/focus only, seated in a sibling flex slot beside the row. */
 .topic-pin-btn {
   margin-top: calc(var(--card-py) - 2px);
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   background: var(--panel-2);
   color: var(--muted);
@@ -7738,7 +7738,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .topic-milestone-editor input {
   flex: 1;
   padding: 5px 8px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   background: var(--panel-2);
   color: var(--ink);
@@ -7802,7 +7802,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .topic-pin-bar input {
   flex: 1;
   padding: 5px 8px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   border-radius: 7px;
   background: var(--panel-2);
   color: var(--ink);
@@ -8056,7 +8056,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .welcome-opml-btn {
   padding: 6px 13px;
   border-radius: 7px;
-  border: 1px solid var(--hair-strong);
+  border: 1px solid var(--control-border);
   background: var(--reader);
   color: var(--ink);
   font-family: var(--ui);
@@ -8440,7 +8440,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   color: var(--muted);
 }
 .hl-lib-search:focus-within {
-  border-color: var(--hair-strong);
+  border-color: var(--control-border);
   color: var(--ink);
 }
 .hl-lib-search input {
@@ -8478,7 +8478,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   margin: 0;
   border-radius: 6px;
   background: var(--panel);
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   padding: 2px;
   gap: 2px;
 }
@@ -8515,7 +8515,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   padding: 0;
 }
 .hl-lib-pill {
-  border: 1px solid var(--hair);
+  border: 1px solid var(--control-border);
   background: transparent;
   color: var(--muted);
   font-family: var(--ui);
@@ -8532,7 +8532,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .hl-lib-pill.active {
   background: var(--selected);
-  border-color: var(--hair-strong);
+  border-color: var(--control-border);
   color: var(--ink);
 }
 .hl-lib-color-dot {

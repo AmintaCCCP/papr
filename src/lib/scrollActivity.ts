@@ -11,7 +11,7 @@ export function initScrollActivity(
   target: EventTarget = document,
   idleMs = DEFAULT_IDLE_MS,
 ): () => void {
-  const timers = new WeakMap<Element, number>();
+  const timers = new Map<Element, number>();
 
   const onScroll = (event: Event) => {
     let el: Element | null = null;
@@ -38,5 +38,11 @@ export function initScrollActivity(
   target.addEventListener("scroll", onScroll, { capture: true, passive: true });
   return () => {
     target.removeEventListener("scroll", onScroll, { capture: true });
+    // Cancel pending idle removals so a stale timer from this instance cannot
+    // strip `.is-scrolling` from an element after a later re-init.
+    for (const timerId of timers.values()) {
+      window.clearTimeout(timerId);
+    }
+    timers.clear();
   };
 }
