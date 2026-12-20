@@ -89,6 +89,14 @@ pnpm exec biome check --staged --no-errors-on-unmatched
 
 If hooks are not installed yet, run `pnpm prepare`.
 
+## GitHub Actions Workflow Pinning (CI Parity)
+
+Every `uses:` reference in `.github/workflows/*.yml` must be pinned to a 40-character lowercase hexadecimal commit SHA (`<owner>/<repo>@<sha> # <version-tag>`). The `frontend` job in `.github/workflows/ci.yml` enforces this automatically; run the same check locally before committing workflow edits:
+
+```bash
+python3 scripts/check-workflow-pinning.py
+```
+
 ## Browser Extension Constraints
 
 - `extension/src/detect.js` must remain a classic browser / CommonJS dual-mode script with no ES module `import` or `export` syntax.
