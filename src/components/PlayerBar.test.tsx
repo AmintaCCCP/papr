@@ -274,7 +274,7 @@ describe("PlayerBar Web Speech TTS", () => {
     }
   });
 
-  it("clears a stale no-voices error after voice-unavailable when voices are already loaded", () => {
+  it("shows a real speech error for voice-unavailable when voices are already loaded", () => {
     usePlayer.getState().play({
       kind: "tts",
       articleId: 1,
@@ -294,6 +294,7 @@ describe("PlayerBar Web Speech TTS", () => {
     expect(
       screen.queryByText("No system voices are available for read aloud"),
     ).toBeNull();
+    expect(screen.getByText("Couldn't read this article aloud")).toBeTruthy();
   });
 
   it("clears a synthesis error on retry without cancelling and restarting active speech", () => {

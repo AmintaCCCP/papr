@@ -1741,7 +1741,7 @@ function Reader({ onToast }: Props) {
   ]);
   const hasBilingualBlocksInBody =
     translationMode === "bilingual" &&
-    bilingualBody.includes("papr-bilingual-tr");
+    /class\s*=\s*["'][^"']*\bpapr-bilingual-tr\b/.test(bilingualBody);
   const isShowingTranslatedBody =
     translationMode === "bilingual"
       ? hasBilingualBlocksInBody || (!translating && Boolean(translatedBody))
@@ -1777,6 +1777,29 @@ function Reader({ onToast }: Props) {
     a != null &&
     playerTrack.articleId === a.id &&
     playerTrack.bodyVersion === ttsBodyKey;
+
+  // Publish which article-scoped palette commands can actually run, so the
+  // Command Palette can hide the others instead of silently no-oping.
+  const canReadAloud = Boolean(a && hasReadableText);
+  const canToggleOutline = readerView !== "web" && outlineHeadings.length >= 2;
+  const canToggleTranslate = Boolean(a && canTranslate);
+  useEffect(() => {
+    useUi.getState().setReaderCapabilities({
+      readAloud: canReadAloud,
+      outline: canToggleOutline,
+      translate: canToggleTranslate,
+      articleId: a?.id ?? null,
+      mounted: true,
+    });
+  }, [a?.id, canReadAloud, canToggleOutline, canToggleTranslate]);
+  useEffect(
+    () => () => {
+      useUi.setState((s) => ({
+        readerCapabilities: { ...s.readerCapabilities, mounted: false },
+      }));
+    },
+    [],
+  );
 
   const activeArticleId = a?.id ?? null;
   // Stop stale TTS playback when the open article's visible body changes

@@ -424,6 +424,19 @@ interface UiState {
    *  reading view the same way the reader toolbar button does — the summary
    *  card only renders in the reading view. */
   readerView: "reader" | "web";
+  /** Availability of article-scoped Reader actions, published by Reader so
+   *  the Command Palette can hide entries that would otherwise silently
+   *  no-op (web view / no outline / no translatable text). */
+  readerCapabilities: {
+    readAloud: boolean;
+    outline: boolean;
+    translate: boolean;
+    /** The article these flags were computed for (null when none). */
+    articleId: number | null;
+    /** False while Reader is unmounted (e.g. the briefing view is open):
+     *  its view-specific flags must not hide commands then. */
+    mounted: boolean;
+  };
   /** A covering modal (subscribe / settings / explore …) is open. The reader's
    *  original-page view is a native child webview that floats above the whole
    *  DOM — including modals — so it must be torn down while one is up, or it
@@ -542,6 +555,7 @@ interface UiState {
   askAiSummarizeTimeline: () => void;
   setImportanceOrder: (order: { key: string; ids: number[] } | null) => void;
   setReaderView: (v: "reader" | "web") => void;
+  setReaderCapabilities: (caps: UiState["readerCapabilities"]) => void;
   setModalOpen: (v: boolean) => void;
   setTopicViewMode: (v: "list" | "timeline") => void;
   setTopicDetailItems: (items: ArticleSummary[] | null) => void;
@@ -813,6 +827,13 @@ export const useUi = create<UiState>((set, get) => ({
   aiPendingPrompt: null,
   importanceOrder: null,
   readerView: "reader",
+  readerCapabilities: {
+    readAloud: false,
+    outline: false,
+    translate: false,
+    articleId: null,
+    mounted: false,
+  },
   topicViewMode:
     localStorage.getItem("topicViewMode") === "timeline" ? "timeline" : "list",
   topicDetailItems: null,
@@ -1190,6 +1211,7 @@ export const useUi = create<UiState>((set, get) => ({
     }),
   setImportanceOrder: (importanceOrder) => set({ importanceOrder }),
   setReaderView: (readerView) => set({ readerView }),
+  setReaderCapabilities: (readerCapabilities) => set({ readerCapabilities }),
   setModalOpen: (modalOpen) => set({ modalOpen }),
   setAiPendingPrompt: (aiPendingPrompt) => set({ aiPendingPrompt }),
   setTopicDetailItems: (topicDetailItems) => set({ topicDetailItems }),

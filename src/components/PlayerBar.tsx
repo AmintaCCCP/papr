@@ -427,7 +427,8 @@ export default function PlayerBar() {
       const code = (event as SpeechSynthesisErrorEvent).error;
       if (code === "canceled" || code === "interrupted") return;
       setTtsError(
-        code === "voice-unavailable" || code === "synthesis-unavailable"
+        (code === "voice-unavailable" || code === "synthesis-unavailable") &&
+          voices.length === 0
           ? t("player.ttsNoVoices")
           : t("player.ttsError"),
       );

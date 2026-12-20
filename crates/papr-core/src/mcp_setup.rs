@@ -1094,7 +1094,6 @@ fn install_opencode_at(home: &Path, bin: &str) -> Result<InstallResult, String> 
     let dir = home.join(".config/opencode/plugin");
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir opencode/plugin: {e}"))?;
     let file = dir.join("papr.js");
-    let existed = file.exists();
     let plugin = format!(
         r#"// Managed by `papr setup` — injects the Papr unread dashboard at session
 // start so the agent can act on your feeds immediately. Safe to delete.
@@ -1114,11 +1113,12 @@ export const papr = async () => ({{
         bin = bin
     );
     std::fs::write(&file, plugin).map_err(|e| format!("write papr.js: {e}"))?;
-    let action = if existed { "updated" } else { "installed" };
     let collapsed = collapse_path_with_home(&file, Some(home));
     Ok(InstallResult {
-        action: action.to_string(),
-        detail: format!("{action} → {collapsed}"),
+        // Keep the pre-extraction `papr setup` output stable: the CLI always
+        // reported the OpenCode plugin as installed, even on a re-install.
+        action: "installed".to_string(),
+        detail: format!("installed → {collapsed}"),
         config_path: collapsed,
     })
 }
