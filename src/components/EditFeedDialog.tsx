@@ -8,6 +8,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { registerOverlayEscape } from "../lib/overlay";
 import type { Feed, HtmlPreviewResponse, HtmlSelectorRecipe } from "../types";
 
 interface Props {
@@ -125,13 +126,17 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
   }, []);
 
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(onClose);
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
       e.preventDefault();
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      unregisterEscape();
+    };
   }, [onClose]);
 
   const urlEditable = feed.sourceType === "rss" || isHtmlSelector;
@@ -217,7 +222,11 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
   };
 
   return (
-    <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+    <div
+      className="modal-backdrop"
+      data-papr-overlay="modal"
+      {...useBackdropClose(onClose)}
+    >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className={`modal${isHtmlSelector ? " modal-edit-html" : ""}`}

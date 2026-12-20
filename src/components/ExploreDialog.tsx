@@ -7,6 +7,7 @@ import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { registerOverlayEscape } from "../lib/overlay";
 import { reportError } from "../toast";
 import FeedAvatar from "./FeedAvatar";
 import Icon from "./Icon";
@@ -276,17 +277,25 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
   // Escape closes the dialog from anywhere inside it. The `isComposingKey`
   // guard skips the Escape that only cancels an IME candidate window.
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(onClose);
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
       e.preventDefault();
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      unregisterEscape();
+    };
   }, [onClose]);
 
   return (
-    <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+    <div
+      className="modal-backdrop"
+      data-papr-overlay="modal"
+      {...useBackdropClose(onClose)}
+    >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="modal modal-explore"

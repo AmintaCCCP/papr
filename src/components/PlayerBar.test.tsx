@@ -44,6 +44,7 @@ describe("PlayerBar Web Speech TTS", () => {
   let cancelMock: ReturnType<typeof vi.fn>;
   let speakMock: ReturnType<typeof vi.fn>;
   let mockVoices: SpeechSynthesisVoice[];
+  let voicesChangedListeners: Set<() => void>;
   const originalSynth = window.speechSynthesis;
   const originalUtterance = globalThis.SpeechSynthesisUtterance;
 
@@ -55,6 +56,7 @@ describe("PlayerBar Web Speech TTS", () => {
     usePlayer.getState().setAutoScroll(true);
 
     spoken = [];
+    voicesChangedListeners = new Set();
     mockVoices = [
       makeVoice("en-alex", "Alex", "en-US", true),
       makeVoice("en-sam", "Samantha", "en-US", false),
@@ -71,8 +73,12 @@ describe("PlayerBar Web Speech TTS", () => {
         speak: speakMock,
         cancel: cancelMock,
         getVoices: () => mockVoices,
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
+        addEventListener: vi.fn((ev: string, fn: () => void) => {
+          if (ev === "voiceschanged") voicesChangedListeners.add(fn);
+        }),
+        removeEventListener: vi.fn((ev: string, fn: () => void) => {
+          if (ev === "voiceschanged") voicesChangedListeners.delete(fn);
+        }),
       },
     });
     (
@@ -224,5 +230,101 @@ describe("PlayerBar Web Speech TTS", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("clears ttsNoVoices when voices arrive late and retries speech exactly once without double cancelSpeech", async () => {
+    vi.useFakeTimers();
+    try {
+      mockVoices = [];
+      usePlayer.getState().play({
+        kind: "tts",
+        articleId: 1,
+        title: "Test Article",
+        feedTitle: "Feed",
+        sentences: ["Sentence one."],
+        bodyVersion: "v1",
+      });
+
+      render(<PlayerBar />);
+      await act(async () => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(
+        screen.getByText("No system voices are available for read aloud"),
+      ).toBeTruthy();
+
+      // Voices arrive late -> clears ttsError without speaking.
+      mockVoices = [makeVoice("en-alex", "Alex", "en-US", true)];
+      act(() => {
+        for (const fn of voicesChangedListeners) fn();
+      });
+      expect(
+        screen.queryByText("No system voices are available for read aloud"),
+      ).toBeNull();
+      expect(speakMock).not.toHaveBeenCalled();
+
+      // Clicking Play speaks Sentence one once with a single cancelSpeech call.
+      cancelMock.mockClear();
+      speakMock.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: "Play" }));
+      expect(speakMock).toHaveBeenCalledTimes(1);
+      expect(cancelMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears a stale no-voices error after voice-unavailable when voices are already loaded", () => {
+    usePlayer.getState().play({
+      kind: "tts",
+      articleId: 1,
+      title: "Test Article",
+      feedTitle: "Feed",
+      sentences: ["Sentence one."],
+      bodyVersion: "v1",
+    });
+
+    render(<PlayerBar />);
+    expect(spoken.length).toBe(1);
+
+    act(() => {
+      spoken[0].onerror?.({ error: "voice-unavailable" });
+    });
+    expect(usePlayer.getState().playing).toBe(false);
+    expect(
+      screen.queryByText("No system voices are available for read aloud"),
+    ).toBeNull();
+  });
+
+  it("clears a synthesis error on retry without cancelling and restarting active speech", () => {
+    usePlayer.getState().play({
+      kind: "tts",
+      articleId: 1,
+      title: "Test Article",
+      feedTitle: "Feed",
+      sentences: ["Sentence one."],
+      bodyVersion: "v1",
+    });
+
+    render(<PlayerBar />);
+    expect(spoken.length).toBe(1);
+
+    // Simulate a transient synthesis error.
+    act(() => {
+      spoken[0].onerror?.({ error: "synthesis-failed" });
+    });
+    expect(usePlayer.getState().playing).toBe(false);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+
+    // Resume directly so setTtsError(null) runs inside the speech effect:
+    // clearing ttsError must not trigger a second cancelSpeech or second speak.
+    cancelMock.mockClear();
+    speakMock.mockClear();
+    act(() => {
+      usePlayer.getState().setPlaying(true);
+    });
+    expect(speakMock).toHaveBeenCalledTimes(1);
+    expect(cancelMock).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 });

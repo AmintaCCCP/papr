@@ -16,32 +16,38 @@ export interface HighlightColor {
 export const HIGHLIGHT_COLORS: HighlightColor[] = [
   {
     key: "yellow",
-    bg: "oklch(0.92 0.13 95 / 0.55)",
+    bg: "var(--hl-yellow-bg)",
     swatch: "oklch(0.85 0.16 95)",
   },
   {
     key: "green",
-    bg: "oklch(0.90 0.12 150 / 0.55)",
+    bg: "var(--hl-green-bg)",
     swatch: "oklch(0.82 0.15 150)",
   },
   {
     key: "blue",
-    bg: "oklch(0.90 0.09 240 / 0.55)",
+    bg: "var(--hl-blue-bg)",
     swatch: "oklch(0.80 0.12 240)",
   },
   {
     key: "pink",
-    bg: "oklch(0.90 0.10 350 / 0.55)",
+    bg: "var(--hl-pink-bg)",
     swatch: "oklch(0.82 0.14 350)",
   },
   {
     key: "purple",
-    bg: "oklch(0.89 0.10 305 / 0.55)",
+    bg: "var(--hl-purple-bg)",
     swatch: "oklch(0.80 0.14 305)",
   },
 ];
 
-/** Resolve a stored highlight colour key to its background wash. */
+/** Normalize a stored highlight colour key, falling back to `"yellow"`. */
+export function highlightColorKey(key: string): string {
+  return (HIGHLIGHT_COLORS.find((c) => c.key === key) ?? HIGHLIGHT_COLORS[0])
+    .key;
+}
+
+/** Resolve a stored highlight colour key to its CSS variable background wash. */
 export function highlightBg(key: string): string {
   return (HIGHLIGHT_COLORS.find((c) => c.key === key) ?? HIGHLIGHT_COLORS[0])
     .bg;

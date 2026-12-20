@@ -284,7 +284,13 @@
     "actionTriageFilterUntriaged": "トリアージ絞り込み：未トリアージ",
     "actionTriageFilterLow": "トリアージ絞り込み：低スコア確認",
     "actionTriageToggleDrawer": "低スコア確認ドロワーの開閉",
-    "actionTriageRescue": "選択中の低スコア記事を救済"
+    "actionTriageRescue": "選択中の低スコア記事を救済",
+    "actionOpenHighlights": "ハイライト一覧を開く",
+    "actionReadAloud": "記事を読み上げる",
+    "actionToggleOutline": "記事の目次を切り替え",
+    "actionToggleTypography": "閲覧のタイポグラフィ",
+    "actionToggleTranslate": "翻訳 / 対訳表示を切り替え",
+    "actionKeyboardShortcuts": "キーボードショートカット"
   },
   "ai": {
     "title": "AIアシスタント",
@@ -973,6 +979,7 @@
       "refreshAll": "すべてのフィードを更新",
       "addFeed": "フィードを追加",
       "openSettings": "設定",
+      "keyboardShortcuts": "キーボードショートカット",
       "overlayTitle": "キーボードショートカット",
       "overlayHint": "? または Esc で閉じる"
     },

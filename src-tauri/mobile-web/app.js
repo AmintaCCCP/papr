@@ -3417,5 +3417,33 @@
     } catch {}
   }
 
+  function initScrollActivity() {
+    const timers = new WeakMap();
+    document.addEventListener(
+      "scroll",
+      (event) => {
+        const el =
+          event.target instanceof Element
+            ? event.target
+            : event.target === document
+              ? document.scrollingElement
+              : null;
+        if (!el) return;
+        el.classList.add("is-scrolling");
+        const prev = timers.get(el);
+        if (prev !== undefined) clearTimeout(prev);
+        timers.set(
+          el,
+          setTimeout(() => {
+            el.classList.remove("is-scrolling");
+            timers.delete(el);
+          }, 900),
+        );
+      },
+      { capture: true, passive: true },
+    );
+  }
+
+  initScrollActivity();
   init();
 })();
