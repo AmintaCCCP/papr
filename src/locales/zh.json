@@ -810,6 +810,9 @@
         "copyConfigTitle": "复制 JSON 配置",
         "copyJson": "复制 JSON",
         "copied": "已复制",
+        "copyFailed": "无法复制到剪贴板",
+        "statusLoadFailed": "无法加载 MCP 设置状态",
+        "snippetLoadFailed": "无法加载 MCP 配置片段",
         "restartNote": "连接后请重启 Claude Desktop、Cursor 或 Windsurf。",
         "loading": "正在检测已安装的 AI 客户端…",
         "refresh": "刷新"

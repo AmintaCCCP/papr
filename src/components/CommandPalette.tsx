@@ -242,6 +242,17 @@ export default function CommandPalette({
   // would let the user pick a command that silently does nothing — so hide it
   // when there is no article to summarise.
   const hasArticle = useUi((s) => s.selectedArticleId != null);
+  // Reader publishes these flags only while it is mounted and only for the
+  // selected article. While it is unmounted (e.g. the briefing view),
+  // App.handleCommand closes the briefing and dispatches the event after the
+  // remount, so keep the commands available instead of filtering on a stale
+  // snapshot.
+  const readerCaps = useUi((s) => s.readerCapabilities);
+  const readerCapsMatch = useUi(
+    (s) =>
+      s.readerCapabilities.mounted &&
+      s.readerCapabilities.articleId === s.selectedArticleId,
+  );
   const searchMode = useUi((s) => s.prefs.searchMode);
   const setPref = useUi((s) => s.setPref);
   const [query, setQuery] = useState("");
@@ -320,6 +331,14 @@ export default function CommandPalette({
     for (const a of COMMAND_ACTIONS) {
       // Skip article-scoped actions when nothing is open — they would no-op.
       if (a.articleScoped && !hasArticle) continue;
+      // …and (when Reader is mounted for the selected article) the reader
+      // actions whose precondition is currently false (web view, no outline,
+      // or no translatable text) — those would also silently no-op.
+      if (readerCapsMatch) {
+        if (a.action === "reader-read-aloud" && !readerCaps.readAloud) continue;
+        if (a.action === "reader-outline" && !readerCaps.outline) continue;
+        if (a.action === "reader-translate" && !readerCaps.translate) continue;
+      }
       const label = t(a.labelKey);
       if (q && !label.toLowerCase().includes(q)) continue;
       out.push({
@@ -372,6 +391,8 @@ export default function CommandPalette({
   }, [
     debounced,
     hasArticle,
+    readerCaps,
+    readerCapsMatch,
     feeds.data,
     articleResults.data,
     onAction,

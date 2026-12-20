@@ -810,6 +810,9 @@
         "copyConfigTitle": "JSON 設定をコピー",
         "copyJson": "JSON をコピー",
         "copied": "コピーしました",
+        "copyFailed": "クリップボードにコピーできませんでした",
+        "statusLoadFailed": "MCP のセットアップ状態を読み込めませんでした",
+        "snippetLoadFailed": "MCP 設定のスニペットを読み込めませんでした",
         "restartNote": "接続後、Claude Desktop・Cursor・Windsurf を再起動してください。",
         "loading": "インストール済みの AI クライアントを検出中…",
         "refresh": "更新"
