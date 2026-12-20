@@ -204,10 +204,10 @@ fn node_has_translatable_text(node: NodeRef<'_, Node>) -> bool {
                     return true;
                 }
             }
-            Node::Element(el) => {
-                if !SKIP_TEXT_TAGS.contains(&el.name()) && node_has_translatable_text(child) {
-                    return true;
-                }
+            Node::Element(el)
+                if !SKIP_TEXT_TAGS.contains(&el.name()) && node_has_translatable_text(child) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -324,7 +324,10 @@ pub fn parse_marked_blocks(raw: &str, expected_keys: &[String]) -> Option<Vec<(S
         let rel_close = raw[content_start..].find(&close)?;
         let content_end = content_start + rel_close;
         let inner = raw[content_start..content_end].trim();
-        if inner.is_empty() || inner.contains("<!-- papr-block:") || inner.contains("<!-- /papr-block:") {
+        if inner.is_empty()
+            || inner.contains("<!-- papr-block:")
+            || inner.contains("<!-- /papr-block:")
+        {
             return None;
         }
         pairs.push((key.clone(), inner.to_string()));

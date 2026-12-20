@@ -147,12 +147,8 @@ impl UnreadSurfaceCoordinator {
 
     /// Cancel any pending trailing timer and immediately refresh both unread
     /// surfaces (used for bulk actions like `mark_all_read` and language changes).
-    pub async fn flush_with<R, RFut, B, T>(
-        &self,
-        read_snapshot: R,
-        apply_badge: B,
-        apply_tray: T,
-    ) where
+    pub async fn flush_with<R, RFut, B, T>(&self, read_snapshot: R, apply_badge: B, apply_tray: T)
+    where
         R: FnOnce() -> RFut,
         RFut: Future<Output = UnreadSurfaceSnapshot>,
         B: FnOnce(i64, bool),
@@ -169,12 +165,8 @@ impl UnreadSurfaceCoordinator {
             .await;
     }
 
-    async fn execute_refresh<R, RFut, B, T>(
-        &self,
-        read_snapshot: R,
-        apply_badge: B,
-        apply_tray: T,
-    ) where
+    async fn execute_refresh<R, RFut, B, T>(&self, read_snapshot: R, apply_badge: B, apply_tray: T)
+    where
         R: FnOnce() -> RFut,
         RFut: Future<Output = UnreadSurfaceSnapshot>,
         B: FnOnce(i64, bool),
@@ -245,6 +237,8 @@ pub struct DedupWebJob {
     pub error_code: Option<String>,
 }
 
+type AiCancelMap = HashMap<String, (Arc<CancelSignal>, Option<String>)>;
+
 pub struct AppState {
     /// Shared async SQLite pool owning 1 writer connection and `READ_POOL_SIZE`
     /// read-only connections. All queries run on `tokio::task::spawn_blocking`
@@ -278,7 +272,7 @@ pub struct AppState {
     /// wakeable cancel signal and optional session_id so deleting a session
     /// cancels any in-flight run for it and duplicate run_ids never clobber
     /// each other on cleanup.
-    ai_cancels: std::sync::Mutex<HashMap<String, (Arc<CancelSignal>, Option<String>)>>,
+    ai_cancels: std::sync::Mutex<AiCancelMap>,
     /// Single-flight lock for AI deduplication runs: `compare_exchange(false,
     /// true)` admits exactly one run at a time; the command releases it through
     /// a RAII guard, so early errors, cancellation and panics can never strand
@@ -341,7 +335,9 @@ impl AppState {
         let app_tray = app;
         self.unread_surfaces.schedule_with(
             move || async move { read_unread_surface_snapshot(&db).await },
-            move |unread, notify_badge| crate::notify::apply_badge(&app_badge, unread, notify_badge),
+            move |unread, notify_badge| {
+                crate::notify::apply_badge(&app_badge, unread, notify_badge)
+            },
             move |lang, unread, last| crate::tray::apply(&app_tray, lang, unread, last),
         );
     }
@@ -362,10 +358,7 @@ impl AppState {
 
     pub fn register_ai_run(&self, run_id: &str, session_id: Option<&str>) -> Arc<CancelSignal> {
         let sig = Arc::new(CancelSignal::new());
-        let mut map = self
-            .ai_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.ai_cancels.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((prev, _)) = map.insert(
             run_id.to_string(),
             (Arc::clone(&sig), session_id.map(String::from)),
@@ -387,10 +380,7 @@ impl AppState {
     }
 
     pub fn cancel_ai_session_runs(&self, session_id: &str) {
-        let map = self
-            .ai_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let map = self.ai_cancels.lock().unwrap_or_else(|e| e.into_inner());
         for (sig, sid) in map.values() {
             if sid.as_deref() == Some(session_id) {
                 sig.cancel();
@@ -399,10 +389,7 @@ impl AppState {
     }
 
     pub fn finish_ai_run(&self, run_id: &str, sig: &Arc<CancelSignal>) {
-        let mut map = self
-            .ai_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.ai_cancels.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((current, _)) = map.get(run_id) {
             if Arc::ptr_eq(current, sig) {
                 map.remove(run_id);
@@ -666,7 +653,8 @@ mod tests {
     /// coalesced `UnreadSurfaceCoordinator` with a single combined read) across
     /// a 20-article triage burst.
     #[tokio::test]
-    async fn triage_burst_20_articles_benchmark_reduces_sqlite_reads_tray_rebuilds_and_ipc_latency() {
+    async fn triage_burst_20_articles_benchmark_reduces_sqlite_reads_tray_rebuilds_and_ipc_latency()
+    {
         let (baseline_pool, baseline_dir) = temp_db_pool("baseline");
         let (optimized_pool, optimized_dir) = temp_db_pool("optimized");
         let baseline_ids = seed_unread_articles(&baseline_pool, 20).await;
@@ -753,10 +741,22 @@ mod tests {
         let baseline_trays = baseline_tray_rebuilds.load(Ordering::SeqCst);
         let optimized_trays = optimized_tray_rebuilds.load(Ordering::SeqCst);
 
-        assert_eq!(baseline_reads, 40, "baseline should run 2 unread queries per article");
-        assert_eq!(optimized_reads, 1, "post-fix must run at most 1 combined unread query");
-        assert_eq!(baseline_trays, 20, "baseline should rebuild tray per article");
-        assert_eq!(optimized_trays, 1, "post-fix must trigger at most 1 tray rebuild");
+        assert_eq!(
+            baseline_reads, 40,
+            "baseline should run 2 unread queries per article"
+        );
+        assert_eq!(
+            optimized_reads, 1,
+            "post-fix must run at most 1 combined unread query"
+        );
+        assert_eq!(
+            baseline_trays, 20,
+            "baseline should rebuild tray per article"
+        );
+        assert_eq!(
+            optimized_trays, 1,
+            "post-fix must trigger at most 1 tray rebuild"
+        );
         assert_eq!(*final_unread.lock().unwrap(), Some(0));
         assert!(
             optimized_ipc_elapsed < baseline_elapsed,

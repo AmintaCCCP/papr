@@ -100,7 +100,10 @@ fn seed_rescore_fixture(conn: &Connection, num_feeds: usize, unread_count: usize
     for f in 0..num_feeds {
         tx.execute(
             "INSERT INTO feeds (feed_url, title, source_type) VALUES (?1, ?2, 'rss')",
-            params![format!("https://example.com/feed-{f}.xml"), format!("Feed {f}")],
+            params![
+                format!("https://example.com/feed-{f}.xml"),
+                format!("Feed {f}")
+            ],
         )
         .unwrap();
         feed_ids.push(tx.last_insert_rowid());
@@ -158,7 +161,7 @@ fn seed_rescore_fixture(conn: &Connection, num_feeds: usize, unread_count: usize
         let f_idx = i % num_feeds;
         let feed_id = feed_ids[f_idx];
         let per_feed_idx = i / num_feeds;
-        let is_starred = i64::from(f_idx % 4 == 0 && per_feed_idx % 3 == 0);
+        let is_starred = i64::from(f_idx.is_multiple_of(4) && per_feed_idx.is_multiple_of(3));
         tx.execute(
             "INSERT INTO articles (feed_id, guid, title, body_text, published_at, fetched_at, is_read, is_starred)
              VALUES (?1, ?2, ?3, 'body', datetime('now', '-2 days'), datetime('now', '-2 days'), 0, ?4)",
@@ -237,7 +240,13 @@ fn legacy_recompute_unread_triage_scores(conn: &Connection) -> usize {
         .unwrap();
     let mut rows = Vec::with_capacity(base_rows.len());
     for (id, base, rescued, feed_id) in base_rows {
-        rows.push((id, base, db::article_ai_tags(conn, id).unwrap(), rescued, feed_id));
+        rows.push((
+            id,
+            base,
+            db::article_ai_tags(conn, id).unwrap(),
+            rescued,
+            feed_id,
+        ));
     }
 
     let (high_th, low_th) = triage::triage_thresholds(conn);
@@ -394,7 +403,10 @@ fn bulk_triage_rescore_5000_articles_parity_bounded_queries_and_diff_writes() {
     conn_batched.trace(None);
     let sentinel = "2025-05-05T05:05:05Z";
     conn_batched
-        .execute("UPDATE article_triage SET updated_at = ?1", params![sentinel])
+        .execute(
+            "UPDATE article_triage SET updated_at = ?1",
+            params![sentinel],
+        )
         .unwrap();
 
     let t_legacy_noop = Instant::now();
@@ -408,9 +420,18 @@ fn bulk_triage_rescore_5000_articles_parity_bounded_queries_and_diff_writes() {
     let batched_noop_ms = t_batched_noop.elapsed().as_secs_f64() * 1000.0;
     let stats_noop = read_stats();
 
-    assert_eq!(noop_written, 0, "no rows should be written when scores are unchanged");
-    assert_eq!(stats_noop.triage_updates, 0, "must execute zero UPDATE statements on no-op rescore");
-    assert_eq!(stats_noop.savepoints, 0, "must skip SAVEPOINT when no rows changed");
+    assert_eq!(
+        noop_written, 0,
+        "no rows should be written when scores are unchanged"
+    );
+    assert_eq!(
+        stats_noop.triage_updates, 0,
+        "must execute zero UPDATE statements on no-op rescore"
+    );
+    assert_eq!(
+        stats_noop.savepoints, 0,
+        "must skip SAVEPOINT when no rows changed"
+    );
     assert_eq!(stats_noop.per_article_tag_queries, 0);
     assert_eq!(stats_noop.feed_star_queries, 1);
 
@@ -449,7 +470,10 @@ fn bulk_triage_rescore_5000_articles_parity_bounded_queries_and_diff_writes() {
         snapshot_triage(&conn_legacy),
         "batched partial rescore must match legacy rescore bit-for-bit"
     );
-    assert_eq!(partial_written, 1_000, "only the 1,000 'rust'-tagged articles should update");
+    assert_eq!(
+        partial_written, 1_000,
+        "only the 1,000 'rust'-tagged articles should update"
+    );
     assert_eq!(stats_partial.triage_updates, 1_000);
     assert_eq!(stats_partial.per_article_tag_queries, 0);
     assert_eq!(stats_partial.feed_star_queries, 1);

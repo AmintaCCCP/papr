@@ -258,8 +258,7 @@ pub const RULE_FIELDS: &[&str] = &["title", "author", "content", "any", "url"];
 /// `to_lowercase()`); `regex` matches the raw text — case-insensitivity is the
 /// pattern's own `(?i)` flag, since lowercasing a pattern would rewrite
 /// classes like `\D`.
-pub const RULE_OPERATORS: &[&str] =
-    &["contains", "not_contains", "eq", "not_eq", "regex"];
+pub const RULE_OPERATORS: &[&str] = &["contains", "not_contains", "eq", "not_eq", "regex"];
 
 /// What a rule can do when it fires. Two timing classes: the ingestion-time
 /// actions (`skip` drops the article, `read` / `star` pre-set its flags,
@@ -341,9 +340,7 @@ impl RuleRewrite {
 
 /// Validate a draft rule's When-document. Returns the first problem found as a
 /// stable error code the frontend localises.
-pub fn validate_conditions(
-    conditions: &[Vec<RuleCondition>],
-) -> Result<(), &'static str> {
+pub fn validate_conditions(conditions: &[Vec<RuleCondition>]) -> Result<(), &'static str> {
     // At least one condition somewhere, and no group left empty: an empty
     // group is vacuously true to `all()`, so `[[valid], []]` would otherwise
     // match *everything* at ingestion while the SQL side (which skips empty
@@ -991,7 +988,10 @@ pub struct TriageCounts {
     content = "data"
 )]
 pub enum TriageProgressEvent {
-    Started { run_id: String, total: usize },
+    Started {
+        run_id: String,
+        total: usize,
+    },
     BatchDone {
         run_id: String,
         done: usize,

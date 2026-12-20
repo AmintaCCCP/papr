@@ -235,11 +235,11 @@ mod tests {
         let parser_ids: Vec<&str> = PARSER_IDS.to_vec();
         for id in parser_ids {
             assert!(
-                db::PARSER_SOURCE_TYPES_IN.contains(&format!("'{id}'").as_str()),
+                db::PARSER_SOURCE_TYPES_IN.contains(format!("'{id}'").as_str()),
                 "parser '{id}' missing from db::PARSER_SOURCE_TYPES_IN"
             );
             assert!(
-                db::NON_HTTP_SOURCE_TYPES.contains(&format!("'{id}'").as_str()),
+                db::NON_HTTP_SOURCE_TYPES.contains(format!("'{id}'").as_str()),
                 "parser '{id}' missing from db::NON_HTTP_SOURCE_TYPES"
             );
             assert!(

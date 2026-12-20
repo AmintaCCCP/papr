@@ -8,6 +8,8 @@ Run these commands from the repository root before committing or opening a pull 
 
 ### Lint & Format (Biome)
 
+Biome (`biome.json`) checks TypeScript/JavaScript in `src/**`, `extension/**`, and `scripts/**`, desktop CSS (`src/**/*.css`), and the embedded mobile PWA (`src-tauri/mobile-web/**/*.{js,css}`).
+
 - **Run all Biome checks (lint + format + import sorting):**
   ```bash
   pnpm check
@@ -55,6 +57,21 @@ pnpm test
 
 The Cargo workspace root (`Cargo.toml`) includes three members: `src-tauri`, `crates/papr-core`, and `crates/papr-cli`. Run these commands from the repository root before committing or opening a pull request. The GitHub Actions `rust` job in `.github/workflows/ci.yml` enforces these checks across all workspace members.
 
+### Format & Lint (rustfmt + Clippy)
+
+- **Check formatting across all workspace crates without modifying files:**
+  ```bash
+  cargo fmt --all -- --check
+  ```
+- **Auto-format all Rust files in place:**
+  ```bash
+  cargo fmt --all
+  ```
+- **Run Clippy across all workspace crates and targets (treating warnings as errors):**
+  ```bash
+  cargo clippy --workspace --all-targets -- -D warnings
+  ```
+
 ### Compile & Test
 
 - **Type-check and compile all targets across the workspace (binaries, libraries, tests, examples):**
@@ -71,7 +88,9 @@ The Cargo workspace root (`Cargo.toml`) includes three members: `src-tauri`, `cr
 The `rust` job in `.github/workflows/ci.yml` executes:
 
 ```bash
+cargo fmt --all -- --check
 cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
@@ -101,3 +120,8 @@ python3 scripts/check-workflow-pinning.py
 
 - `extension/src/detect.js` must remain a classic browser / CommonJS dual-mode script with no ES module `import` or `export` syntax.
 - `biome.json` includes an override for `extension/**` that declares the `chrome` and `PaprDetect` globals and allows CommonJS syntax.
+
+## Mobile PWA Constraints
+
+- `src-tauri/mobile-web/app.js` must remain a plain browser script wrapped in its existing IIFE with no ES module `import` or `export` syntax, because `src-tauri/src/web_server.rs` embeds it verbatim via `include_str!`.
+- `src-tauri/mobile-web/styles.css` keeps intentional iOS standalone viewport-height fallbacks (`100%`/`100dvh`, `100vh`/`100lvh`) annotated with targeted `biome-ignore lint/suspicious/noDuplicateProperties` comments rather than disabling the rule globally.
