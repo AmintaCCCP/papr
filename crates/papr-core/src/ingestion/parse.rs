@@ -41,6 +41,7 @@ pub struct RawParsedFeed {
     base_url: String,
     entry_metas: Vec<Option<EntryMeta>>,
     has_audio_enclosure: bool,
+    podcast_xml: crate::podcast::PodcastXmlMeta,
 }
 
 impl RawParsedFeed {
@@ -64,7 +65,9 @@ impl RawParsedFeed {
         let effective_base = self.site_url.as_deref().unwrap_or(&self.base_url);
         let mut sanitizer: Option<sanitize::FeedSanitizer> = None;
         let mut articles = Vec::new();
-        for (entry, meta) in self.raw.entries.iter().zip(self.entry_metas) {
+        let entry_count = self.raw.entries.len();
+        let pod_items = &self.podcast_xml.items;
+        for (idx, (entry, meta)) in self.raw.entries.iter().zip(self.entry_metas).enumerate() {
             let Some(meta) = meta else {
                 continue;
             };
@@ -73,14 +76,22 @@ impl RawParsedFeed {
             }
             let san =
                 sanitizer.get_or_insert_with(|| sanitize::FeedSanitizer::new(Some(effective_base)));
-            articles.push(map_entry_with_meta(entry, meta, san));
+            let pod_meta = match_podcast_item_meta(entry, &meta.guid, idx, entry_count, pod_items);
+            articles.push(map_entry_with_meta(entry, meta, san, pod_meta));
         }
+
+        let icon = self
+            .raw
+            .icon
+            .or(self.raw.logo)
+            .map(|i| i.uri)
+            .or(self.podcast_xml.channel_image);
 
         ParsedFeed {
             title: self.raw.title.map(|t| t.content),
             site_url: self.site_url,
             description: self.raw.description.map(|t| t.content),
-            icon: self.raw.icon.or(self.raw.logo).map(|i| i.uri),
+            icon,
             articles,
             has_audio_enclosure: self.has_audio_enclosure,
         }
@@ -118,12 +129,15 @@ pub fn parse_feed_raw(bytes: &[u8], base_url: &str) -> AppResult<RawParsedFeed> 
         entry_metas.push(meta);
     }
 
+    let podcast_xml = crate::podcast::extract_podcast_xml_metadata(bytes);
+
     Ok(RawParsedFeed {
         raw,
         site_url,
         base_url: base_url.to_string(),
         entry_metas,
         has_audio_enclosure,
+        podcast_xml,
     })
 }
 
@@ -254,10 +268,46 @@ fn extract_entry_meta(e: &Entry, base: &str) -> Option<EntryMeta> {
     })
 }
 
+fn match_podcast_item_meta<'a>(
+    e: &Entry,
+    guid: &str,
+    idx: usize,
+    entry_count: usize,
+    items: &'a [crate::podcast::PodcastItemMeta],
+) -> Option<&'a crate::podcast::PodcastItemMeta> {
+    if items.is_empty() {
+        return None;
+    }
+    if let Some(m) = items
+        .iter()
+        .find(|m| m.guid.as_deref() == Some(guid))
+    {
+        return Some(m);
+    }
+    if let Some(enc_url) = e
+        .media
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .find_map(|c| c.url.as_ref().map(|u| u.as_str()))
+    {
+        if let Some(m) = items
+            .iter()
+            .find(|m| m.enclosure_url.as_deref() == Some(enc_url))
+        {
+            return Some(m);
+        }
+    }
+    if items.len() == entry_count {
+        return items.get(idx);
+    }
+    None
+}
+
 fn map_entry_with_meta(
     e: &Entry,
     meta: EntryMeta,
     sanitizer: &sanitize::FeedSanitizer,
+    pod_meta: Option<&crate::podcast::PodcastItemMeta>,
 ) -> NewArticle {
     let EntryMeta {
         guid,
@@ -320,6 +370,7 @@ fn map_entry_with_meta(
                     })
                 })
         })
+        .or_else(|| pod_meta.and_then(|m| m.image_url.clone()))
         .or_else(|| content_html.as_deref().and_then(sanitize::first_image));
 
     // Enclosures: audio/video media content (podcasts, video). Many real-world
@@ -370,6 +421,9 @@ fn map_entry_with_meta(
         image_url,
         published_at,
         enclosures,
+        duration_secs: pod_meta.and_then(|m| m.duration_secs),
+        transcript_url: pod_meta.and_then(|m| m.transcript_url.clone()),
+        transcript_type: pod_meta.and_then(|m| m.transcript_type.clone()),
     }
 }
 

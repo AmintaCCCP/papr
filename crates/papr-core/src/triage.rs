@@ -565,6 +565,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         db::upsert_article(conn, feed_id, &a, false, &[]).unwrap();
         conn.query_row("SELECT id FROM articles WHERE guid = ?1", [guid], |r| {

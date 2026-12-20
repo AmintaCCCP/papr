@@ -466,6 +466,9 @@ pub struct ArticleSummary {
     /// AI triage metadata, or `None` when the article has not been triaged.
     #[serde(default)]
     pub triage: Option<ArticleTriageMeta>,
+    /// Optional podcast episode duration in seconds (`<itunes:duration>`).
+    #[serde(default)]
+    pub duration_secs: Option<i64>,
 }
 
 /// One original article folded into an AI-merged digest, in list order.
@@ -537,6 +540,46 @@ pub struct ArticleDetail {
     /// AI triage metadata, or `None` when the article has not been triaged.
     #[serde(default)]
     pub triage: Option<ArticleTriageMeta>,
+    /// Optional podcast episode duration in seconds (`<itunes:duration>`).
+    #[serde(default)]
+    pub duration_secs: Option<i64>,
+    /// Optional Podcasting 2.0 `<podcast:transcript>` URL.
+    #[serde(default)]
+    pub transcript_url: Option<String>,
+    /// Optional MIME type declared on `<podcast:transcript>`.
+    #[serde(default)]
+    pub transcript_type: Option<String>,
+}
+
+/// One podcast returned by the iTunes Search API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodcastSearchResult {
+    pub title: String,
+    pub author: Option<String>,
+    pub artwork_url: Option<String>,
+    pub feed_url: String,
+    pub genre: Option<String>,
+    pub description: Option<String>,
+    pub track_count: Option<i64>,
+}
+
+/// A single timestamped cue in a podcast transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodcastTranscriptCue {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub speaker: Option<String>,
+    pub text: String,
+}
+
+/// Result of fetching or loading a cached podcast transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodcastTranscriptResult {
+    pub html: String,
+    pub cues: Vec<PodcastTranscriptCue>,
 }
 
 /// A user highlight / annotation pinned to a span of an article's rendered

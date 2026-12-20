@@ -1,0 +1,114 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "../i18n";
+import { type AudioTrack, usePlayer } from "../player";
+import PlayerBar from "./PlayerBar";
+
+vi.mock("../api", () => ({
+  setSetting: vi.fn().mockResolvedValue(undefined),
+  refreshTray: vi.fn().mockResolvedValue(undefined),
+}));
+
+const ep1: AudioTrack = {
+  kind: "audio",
+  articleId: 201,
+  title: "Designing Calm Readers",
+  feedTitle: "Editorial Pod",
+  src: "https://example.com/calm.mp3",
+  durationSecs: 1800,
+};
+
+const ep2: AudioTrack = {
+  kind: "audio",
+  articleId: 202,
+  title: "Audio Transcripts at Scale",
+  feedTitle: "Editorial Pod",
+  src: "https://example.com/transcripts.mp3",
+  durationSecs: 2400,
+};
+
+describe("PlayerBar podcast features", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    usePlayer.setState({
+      track: null,
+      playing: false,
+      currentTime: 0,
+      duration: 0,
+      seekTarget: null,
+      seekRevision: 0,
+      queue: [],
+      sleepTimer: null,
+    });
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("restores saved position on metadata load and auto-advances Up Next queue on ended", () => {
+    usePlayer.getState().savePosition(201, 240, 1800);
+    usePlayer.getState().enqueue(ep2);
+    usePlayer.getState().play(ep1);
+
+    const { container } = render(<PlayerBar />);
+    const audio = container.querySelector("audio") as HTMLAudioElement;
+    expect(audio).toBeTruthy();
+
+    Object.defineProperty(audio, "duration", {
+      value: 1800,
+      configurable: true,
+    });
+    fireEvent.loadedMetadata(audio);
+
+    expect(audio.currentTime).toBe(240);
+    expect(usePlayer.getState().currentTime).toBe(240);
+
+    // Finishing ep1 clears its saved position and auto-advances to ep2.
+    fireEvent.ended(audio);
+    expect(usePlayer.getState().getSavedPosition(201)).toBeNull();
+    expect(usePlayer.getState().track?.articleId).toBe(202);
+    expect(usePlayer.getState().queue).toHaveLength(0);
+  });
+
+  it("pauses on episode end when sleep timer is set to end of episode", () => {
+    usePlayer.getState().enqueue(ep2);
+    usePlayer.getState().play(ep1);
+
+    const { container } = render(<PlayerBar />);
+    const sleepBtn = screen.getByRole("button", { name: /sleep timer/i });
+    fireEvent.click(sleepBtn);
+    fireEvent.click(screen.getByRole("menuitem", { name: /end of episode/i }));
+
+    expect(usePlayer.getState().sleepTimer).toEqual({
+      mode: "end_of_episode",
+    });
+
+    const audio = container.querySelector("audio") as HTMLAudioElement;
+    fireEvent.ended(audio);
+
+    // Must pause instead of advancing queue.
+    expect(usePlayer.getState().playing).toBe(false);
+    expect(usePlayer.getState().sleepTimer).toBeNull();
+    expect(usePlayer.getState().track?.articleId).toBe(201);
+    expect(usePlayer.getState().queue).toHaveLength(1);
+  });
+
+  it("renders Up Next queue popover with reorder and remove controls", () => {
+    usePlayer.getState().play(ep1);
+    usePlayer.getState().enqueue(ep2);
+
+    render(<PlayerBar />);
+    const queueBtn = screen.getByRole("button", { name: /up next/i });
+    fireEvent.click(queueBtn);
+
+    expect(screen.getByText("Audio Transcripts at Scale")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /remove from queue/i }));
+    expect(usePlayer.getState().queue).toHaveLength(0);
+  });
+});

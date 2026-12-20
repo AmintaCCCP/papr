@@ -160,6 +160,32 @@ export interface DiscoveryResult {
   fromDirectory: boolean;
 }
 
+/** A podcast search result from iTunes Search API (mirrors models::PodcastSearchResult). */
+export interface PodcastSearchResult {
+  title: string;
+  author: string | null;
+  feedUrl: string;
+  artworkUrl: string | null;
+  description: string | null;
+  episodeCount: number | null;
+  collectionUrl: string | null;
+}
+
+/** One parsed timestamped cue from a podcast transcript (mirrors models::PodcastTranscriptCue). */
+export interface PodcastTranscriptCue {
+  startSec: number;
+  endSec: number | null;
+  speaker: string | null;
+  text: string;
+}
+
+/** Result of fetching and parsing a podcast transcript (mirrors models::PodcastTranscriptResult). */
+export interface PodcastTranscriptResult {
+  cues: PodcastTranscriptCue[];
+  html: string;
+  format: string;
+}
+
 /** One feed of a Folo list, as the import preview renders it (mirrors
  * commands::FoloPreviewFeed). */
 export interface FoloPreviewFeed {
@@ -388,6 +414,8 @@ export interface ArticleSummary {
   mergedSourceCount: number;
   /** AI triage metadata, or null when the article has not been triaged. */
   triage?: ArticleTriageMeta | null;
+  /** Podcast episode duration in seconds, if known from `<itunes:duration>`. */
+  durationSecs?: number | null;
 }
 
 /** One original article merged into an AI-deduplicated digest (mirrors
@@ -444,6 +472,12 @@ export interface ArticleDetail {
   mergedSources: MergedSourceRef[];
   /** AI triage metadata, or null when the article has not been triaged. */
   triage?: ArticleTriageMeta | null;
+  /** Podcast episode duration in seconds, if known from `<itunes:duration>`. */
+  durationSecs?: number | null;
+  /** Podcasting 2.0 `<podcast:transcript>` URL, if present. */
+  transcriptUrl?: string | null;
+  /** MIME type of `<podcast:transcript>`, if present. */
+  transcriptType?: string | null;
 }
 
 export interface SmartCounts {

@@ -33,6 +33,8 @@ import type {
   NewsletterInput,
   OllamaModelInfo,
   ParserTestResult,
+  PodcastSearchResult,
+  PodcastTranscriptResult,
   RefreshProgress,
   RelatedArticle,
   RsshubCatalog,
@@ -122,6 +124,12 @@ export const updateHtmlSelectorRecipe = (
  */
 export const searchFeedDirectory = (query: string, lang: string) =>
   invoke<DiscoveryResult[]>("search_feed_directory", { query, lang });
+/** Search Apple's iTunes Podcast directory for podcasts with RSS feeds. */
+export const searchPodcasts = (query: string, lang: string) =>
+  invoke<PodcastSearchResult[]>("search_podcasts", { query, lang });
+/** Fetch, parse, and cache a podcast episode's `<podcast:transcript>` cues. */
+export const fetchPodcastTranscript = (articleId: number) =>
+  invoke<PodcastTranscriptResult>("fetch_podcast_transcript", { articleId });
 export const deleteFeed = (id: number) => invoke<void>("delete_feed", { id });
 export const moveFeed = (id: number, folderId: number | null) =>
   invoke<void>("move_feed", { id, folderId });

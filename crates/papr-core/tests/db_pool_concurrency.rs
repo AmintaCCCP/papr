@@ -23,6 +23,7 @@ fn make_article(idx: usize) -> NewArticle {
         image_url: None,
         published_at: Some(format!("2026-04-{:02}T{:02}:00:00+00:00", (idx % 28) + 1, idx % 24)),
         enclosures: Vec::new(),
+            ..Default::default()
     }
 }
 

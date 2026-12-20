@@ -268,6 +268,7 @@ fn extract_from_document(
             image_url,
             published_at,
             enclosures: Vec::new(),
+            ..Default::default()
         });
     }
 

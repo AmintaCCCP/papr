@@ -1945,6 +1945,7 @@ mod tests {
                     image_url: None,
                     published_at: Some("2026-06-20T10:00:00Z".into()),
                     enclosures: vec![],
+            ..Default::default()
                 },
                 false,
                 &[],

@@ -814,6 +814,7 @@ pub fn note_to_article(
                 }]
             })
             .unwrap_or_default(),
+        ..Default::default()
     }
 }
 

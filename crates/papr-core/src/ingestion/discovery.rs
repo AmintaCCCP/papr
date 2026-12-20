@@ -153,9 +153,14 @@ pub fn looks_like_url(query: &str) -> bool {
 }
 
 /// Normalize a URL-ish query into a fetchable absolute URL by adding a scheme
-/// when the user typed a bare domain.
+/// when the user typed a bare domain, and rewriting podcast-specific schemes
+/// (`feed://`, `feeds://`, `podcast://`, `podcasts://`, `pcast://`, `itpc://`)
+/// to `https://`.
 pub fn normalize_query_url(query: &str) -> String {
     let q = query.trim();
+    if let Some(normalized) = crate::podcast::normalize_podcast_scheme(q) {
+        return normalized;
+    }
     if q.contains("://") {
         q.to_string()
     } else {

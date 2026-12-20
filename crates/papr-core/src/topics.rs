@@ -2949,6 +2949,7 @@ mod tests {
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
+            ..Default::default()
         };
         let rules = db::active_rules(&conn).unwrap();
         // The read rule pre-marks it, so it must not count as "new unread"…

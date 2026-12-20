@@ -1634,6 +1634,7 @@ pub fn tweet_to_article(t: &XTweet) -> crate::db::NewArticle {
                 }]
             })
             .unwrap_or_default(),
+        ..Default::default()
     }
 }
 

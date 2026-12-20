@@ -83,6 +83,7 @@ fn make_article(guid: &str, title: &str, published_at: &str) -> db::NewArticle {
         image_url: None,
         published_at: Some(published_at.to_string()),
         enclosures: Vec::new(),
+            ..Default::default()
     }
 }
 

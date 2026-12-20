@@ -176,6 +176,13 @@ enum Outcome {
         etag: Option<String>,
         last_modified: Option<String>,
     },
+    /// Already-materialized feed from an SSR podcast source (e.g., Xiaoyuzhou).
+    UpdatedParsed {
+        parsed: Box<parse::ParsedFeed>,
+        doc_url: String,
+        etag: Option<String>,
+        last_modified: Option<String>,
+    },
     Failed(String),
 }
 
@@ -223,17 +230,39 @@ async fn fetch_one(
             etag,
             last_modified,
         }) => {
-            let parse_doc_url = doc_url.clone();
-            match spawn_blocking_parse(move || parse::parse_feed_raw(&bytes, &parse_doc_url)).await
+            if crate::podcast::is_xiaoyuzhou_podcast_url(url)
+                || crate::podcast::is_xiaoyuzhou_podcast_url(&doc_url)
             {
-                Ok(Ok(raw_feed)) => Outcome::Updated {
-                    raw_feed: Box::new(raw_feed),
-                    doc_url,
-                    etag,
-                    last_modified,
-                },
-                Ok(Err(e)) => Outcome::Failed(e.to_string()),
-                Err(e) => Outcome::Failed(format!("feed parse task failed: {e}")),
+                let parse_doc_url = doc_url.clone();
+                match spawn_blocking_parse(move || {
+                    let html = fetch::decode_html(&bytes, None);
+                    crate::podcast::parse_xiaoyuzhou_html(&html, &parse_doc_url)
+                })
+                .await
+                {
+                    Ok(Ok(parsed)) => Outcome::UpdatedParsed {
+                        parsed: Box::new(parsed),
+                        doc_url,
+                        etag,
+                        last_modified,
+                    },
+                    Ok(Err(e)) => Outcome::Failed(e.to_string()),
+                    Err(e) => Outcome::Failed(format!("xiaoyuzhou parse task failed: {e}")),
+                }
+            } else {
+                let parse_doc_url = doc_url.clone();
+                match spawn_blocking_parse(move || parse::parse_feed_raw(&bytes, &parse_doc_url))
+                    .await
+                {
+                    Ok(Ok(raw_feed)) => Outcome::Updated {
+                        raw_feed: Box::new(raw_feed),
+                        doc_url,
+                        etag,
+                        last_modified,
+                    },
+                    Ok(Err(e)) => Outcome::Failed(e.to_string()),
+                    Err(e) => Outcome::Failed(format!("feed parse task failed: {e}")),
+                }
             }
         }
         Err(e) => Outcome::Failed(e.to_string()),
@@ -716,6 +745,94 @@ pub async fn refresh_core(
                             Ok(()) => (false, summary.inserted, summary.post_effects),
                             Err(e) => {
                                 log::warn!("rss feed commit failed (feed {feed_id}): {e}");
+                                (false, 0, Vec::new())
+                            }
+                        }
+                    })
+                    .await;
+                if stale {
+                    total_new += new_here;
+                    on_event(RefreshProgress::FeedDone {
+                        feed_id,
+                        new_articles: new_here,
+                        error: None,
+                    });
+                    continue;
+                }
+                new_here += final_new;
+                post_commit_effects.extend(final_effects);
+            }
+            Outcome::UpdatedParsed {
+                parsed,
+                doc_url,
+                etag,
+                last_modified,
+            } => {
+                let url_for_precheck = feed_url.clone();
+                let stale_precheck = db
+                    .read(move |conn| is_feed_url_stale(conn, feed_id, &url_for_precheck))
+                    .await;
+                if stale_precheck {
+                    on_event(RefreshProgress::FeedDone {
+                        feed_id,
+                        new_articles: 0,
+                        error: None,
+                    });
+                    continue;
+                }
+                let parsed = *parsed;
+                let refined = parse::refine_source_type(SourceType::Podcast, &parsed, &doc_url);
+                let rules = Arc::clone(&rules);
+                let title = parsed.title;
+                let site_url = parsed.site_url;
+                let description = parsed.description;
+                let icon = parsed.icon;
+                let articles = parsed.articles;
+                let (stale, final_new, final_effects) = db
+                    .write_mut(move |conn| {
+                        let tx = match conn.transaction() {
+                            Ok(tx) => tx,
+                            Err(e) => {
+                                log::warn!("podcast feed commit transaction start failed (feed {feed_id}): {e}");
+                                return (false, 0, Vec::new());
+                            }
+                        };
+                        if is_feed_url_stale(&tx, feed_id, &feed_url) {
+                            return (true, 0, Vec::new());
+                        }
+                        let summary = if articles.is_empty() {
+                            db::BatchUpsertSummary::default()
+                        } else {
+                            db::upsert_articles_in_tx(
+                                &tx,
+                                feed_id,
+                                &articles,
+                                dedup,
+                                &rules,
+                                db::BatchErrorMode::BestEffort,
+                            )
+                            .unwrap_or_default()
+                        };
+                        let _ = db::update_feed_meta(
+                            &tx,
+                            feed_id,
+                            title.as_deref(),
+                            site_url.as_deref(),
+                            description.as_deref(),
+                            icon.as_deref(),
+                        );
+                        let _ = db::set_feed_fetch_state(
+                            &tx,
+                            feed_id,
+                            etag.as_deref(),
+                            last_modified.as_deref(),
+                            None,
+                        );
+                        let _ = db::refine_feed_source_type(&tx, feed_id, refined);
+                        match tx.commit() {
+                            Ok(()) => (false, summary.inserted, summary.post_effects),
+                            Err(e) => {
+                                log::warn!("podcast feed commit failed (feed {feed_id}): {e}");
                                 (false, 0, Vec::new())
                             }
                         }
@@ -2067,6 +2184,7 @@ async fn poll_rsshub(
                 total_new += final_new;
                 post_effects.extend(final_effects);
             }
+            Outcome::UpdatedParsed { .. } => {}
         }
     }
     total_new
@@ -2181,6 +2299,7 @@ mod tests {
             image_url: None,
             published_at: Some("2026-09-13T06:17:25+00:00".into()),
             enclosures: Vec::new(),
+            ..Default::default()
         };
         assert!(db::upsert_article(&conn, feed_id, &old, false, &[]).unwrap());
 
@@ -2271,6 +2390,7 @@ mod tests {
                     image_url: None,
                     published_at: None,
                     enclosures: Vec::new(),
+            ..Default::default()
                 };
                 db::upsert_article(conn, fid, &existing, false, &[]).unwrap();
                 conn.execute(
@@ -2353,6 +2473,7 @@ mod tests {
                     image_url: None,
                     published_at: None,
                     enclosures: Vec::new(),
+            ..Default::default()
                 };
                 db::upsert_article(conn, fid, &existing, false, &[]).unwrap();
                 conn.execute(
@@ -2444,6 +2565,7 @@ Content-Type: text/html; charset=utf-8\r\n\
                     image_url: None,
                     published_at: None,
                     enclosures: Vec::new(),
+            ..Default::default()
                 };
                 db::upsert_article(conn, fid, &existing, false, &[]).unwrap();
                 conn.execute(

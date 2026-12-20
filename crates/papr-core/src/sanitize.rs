@@ -90,7 +90,8 @@ static TRANSCRIPT_BUILDER: LazyLock<Builder<'static>> = LazyLock::new(|| {
     builder
         .add_tags(["section", "button"])
         .add_generic_attributes(["class"])
-        .add_tag_attributes("button", ["type", "data-yt-start"]);
+        .add_tag_attributes("button", ["type", "data-yt-start", "data-podcast-start"])
+        .add_tag_attributes("p", ["data-start", "data-end"]);
     builder
 });
 
@@ -409,9 +410,10 @@ pub fn sanitize_transcript(html: &str) -> String {
     filter_transcript_attrs(&cleaned)
 }
 
-/// Narrow transcript allowances after ammonia: keep only `yt-*` class tokens,
-/// force `type="button"` on every `<button>`, and keep `data-yt-start` only
-/// when it is a non-empty ASCII unsigned 32-bit integer (bare digits).
+/// Narrow transcript allowances after ammonia: keep only `yt-*` and `podcast-*`
+/// class tokens, force `type="button"` on every `<button>`, and validate
+/// numeric timestamp attributes (`data-yt-start`, `data-podcast-start`,
+/// `data-start`, `data-end`).
 fn filter_transcript_attrs(html: &str) -> String {
     let rewrite = rewrite_str(
         html,
@@ -422,7 +424,7 @@ fn filter_transcript_attrs(html: &str) -> String {
                         .get_attribute("class")
                         .unwrap_or_default()
                         .split_whitespace()
-                        .filter(|c| c.starts_with("yt-"))
+                        .filter(|c| c.starts_with("yt-") || c.starts_with("podcast-"))
                         .map(str::to_string)
                         .collect();
                     if kept.is_empty() {
@@ -434,17 +436,37 @@ fn filter_transcript_attrs(html: &str) -> String {
                 }),
                 element!("button", |el| {
                     el.set_attribute("type", "button").ok();
-                    if let Some(start) = el.get_attribute("data-yt-start") {
-                        let trimmed = start.trim();
-                        let valid = !trimmed.is_empty()
-                            && trimmed.bytes().all(|b| b.is_ascii_digit())
-                            && trimmed.parse::<u32>().is_ok();
-                        if valid {
-                            if trimmed != start {
-                                el.set_attribute("data-yt-start", trimmed).ok();
+                    for attr in ["data-yt-start", "data-podcast-start"] {
+                        if let Some(start) = el.get_attribute(attr) {
+                            let trimmed = start.trim();
+                            let valid = !trimmed.is_empty()
+                                && trimmed.bytes().all(|b| b.is_ascii_digit())
+                                && trimmed.parse::<u32>().is_ok();
+                            if valid {
+                                if trimmed != start {
+                                    el.set_attribute(attr, trimmed).ok();
+                                }
+                            } else {
+                                el.remove_attribute(attr);
                             }
-                        } else {
-                            el.remove_attribute("data-yt-start");
+                        }
+                    }
+                    Ok(())
+                }),
+                element!("p[data-start], p[data-end]", |el| {
+                    for attr in ["data-start", "data-end"] {
+                        if let Some(val) = el.get_attribute(attr) {
+                            let trimmed = val.trim();
+                            let valid = trimmed
+                                .parse::<f64>()
+                                .is_ok_and(|n| n.is_finite() && n >= 0.0);
+                            if valid {
+                                if trimmed != val {
+                                    el.set_attribute(attr, trimmed).ok();
+                                }
+                            } else {
+                                el.remove_attribute(attr);
+                            }
                         }
                     }
                     Ok(())

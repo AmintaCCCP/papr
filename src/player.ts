@@ -1,7 +1,9 @@
 // Audio player state. The mini-player survives article navigation, so the
 // "now playing" track lives in its own global store — independent of the
 // reading-pane selection. The actual <audio> element is owned by PlayerBar;
-// this store only carries intent (which track, playing or paused, speed).
+// this store carries intent (which track, playing or paused, speed), shared
+// playback clock / seek bridge for Listen-and-Read, per-episode resume
+// positions, Up Next queue, and sleep timer state.
 
 import { create } from "zustand";
 
@@ -12,6 +14,10 @@ export interface AudioTrack {
   title: string;
   feedTitle: string;
   src: string;
+  /** Optional episode or podcast cover artwork URL (used by Media Session). */
+  artwork?: string | null;
+  /** Optional known episode duration in seconds. */
+  durationSecs?: number | null;
 }
 
 export interface TtsTrack {
@@ -30,11 +36,21 @@ export interface TtsTrack {
 
 export type Track = AudioTrack | TtsTrack;
 
+export type SleepTimerState =
+  null | { mode: "countdown"; endsAt: number } | { mode: "end_of_episode" };
+
 /** Selectable playback speeds, slowest to fastest. The single source of
  *  truth for what counts as a valid rate — PlayerBar cycles through these. */
 export const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
 
 const DEFAULT_RATE = 1;
+const RATE_KEY = "player.rate";
+const VOICE_URI_KEY = "player.ttsVoiceUri";
+const AUTO_SCROLL_KEY = "player.ttsAutoScroll";
+const POSITIONS_KEY = "player.positions";
+const QUEUE_KEY = "player.queue";
+const MAX_SAVED_POSITIONS = 200;
+const NEAR_END_CLEAR_SECS = 15;
 
 interface PlayerState {
   track: Track | null;
@@ -42,6 +58,18 @@ interface PlayerState {
   playing: boolean;
   /** Playback speed multiplier, persisted across sessions and shared across audio & TTS. */
   rate: number;
+  /** Shared audio playback clock in seconds (mirrored from <audio> by PlayerBar). */
+  currentTime: number;
+  /** Shared audio duration in seconds (mirrored from <audio> by PlayerBar). */
+  duration: number;
+  /** Pending seek target in seconds, consumed by PlayerBar when seekRevision bumps. */
+  seekTarget: number | null;
+  /** Monotonically increasing counter bumped on every explicit audio seek request. */
+  seekRevision: number;
+  /** Up Next podcast queue, persisted across sessions. */
+  queue: AudioTrack[];
+  /** Active sleep timer, or null when off. */
+  sleepTimer: SleepTimerState;
   /** 0-based index of the active sentence when `track.kind === "tts"`. */
   sentenceIndex: number;
   /** Monotonically increasing counter bumped on explicit TTS seeks/restarts. */
@@ -53,9 +81,27 @@ interface PlayerState {
 
   /** Load a track and start playing it. Re-playing the same track toggles. */
   play: (track: Track) => void;
+  /** Load (if needed) an audio track, start playback, and seek to `seconds`. */
+  playAndSeek: (track: AudioTrack, seconds: number) => void;
   setPlaying: (v: boolean) => void;
   toggle: () => void;
   setRate: (r: number) => void;
+  setCurrentTime: (time: number) => void;
+  setDuration: (duration: number) => void;
+  seekTo: (seconds: number) => void;
+  clearSeekTarget: () => void;
+  savePosition: (articleId: number, seconds: number, duration?: number) => void;
+  getSavedPosition: (articleId: number) => number | null;
+  clearSavedPosition: (articleId: number) => void;
+  enqueue: (track: AudioTrack) => void;
+  enqueueNext: (track: AudioTrack) => void;
+  removeFromQueue: (articleId: number) => void;
+  moveQueueItem: (fromIndex: number, toIndex: number) => void;
+  clearQueue: () => void;
+  playNextFromQueue: () => boolean;
+  setSleepTimerMinutes: (minutes: number) => void;
+  setSleepTimerEndOfEpisode: () => void;
+  clearSleepTimer: () => void;
   setSentenceIndex: (index: number, bumpRevision?: boolean) => void;
   stepSentence: (delta: number) => void;
   jumpToSentence: (index: number) => void;
@@ -64,10 +110,6 @@ interface PlayerState {
   /** Stop playback and tear the player down. */
   close: () => void;
 }
-
-const RATE_KEY = "player.rate";
-const VOICE_URI_KEY = "player.ttsVoiceUri";
-const AUTO_SCROLL_KEY = "player.ttsAutoScroll";
 
 // localStorage is webview-writable and may hold a stale or corrupt value
 // (an out-of-range, negative, or non-numeric rate). An invalid playbackRate
@@ -88,6 +130,70 @@ function loadAutoScroll(): boolean {
   return raw === null ? true : raw !== "false";
 }
 
+function loadPositions(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(POSITIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writePositions(map: Record<string, number>): void {
+  try {
+    const keys = Object.keys(map);
+    if (keys.length > MAX_SAVED_POSITIONS) {
+      const excess = keys.length - MAX_SAVED_POSITIONS;
+      for (let i = 0; i < excess; i++) {
+        delete map[keys[i]];
+      }
+    }
+    localStorage.setItem(POSITIONS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+function loadQueue(): AudioTrack[] {
+  try {
+    const raw = localStorage.getItem(QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is AudioTrack =>
+        item &&
+        typeof item === "object" &&
+        item.kind === "audio" &&
+        typeof item.articleId === "number" &&
+        typeof item.title === "string" &&
+        typeof item.feedTitle === "string" &&
+        typeof item.src === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeQueue(queue: AudioTrack[]): void {
+  try {
+    localStorage.setItem(QUEUE_KEY, JSON.stringify(queue));
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
 function clampSentenceIndex(track: Track | null, index: number): number {
   if (track?.kind !== "tts" || track.sentences.length === 0) return 0;
   return Math.max(0, Math.min(track.sentences.length - 1, Math.floor(index)));
@@ -97,6 +203,12 @@ export const usePlayer = create<PlayerState>((set, get) => ({
   track: null,
   playing: false,
   rate: loadRate(),
+  currentTime: 0,
+  duration: 0,
+  seekTarget: null,
+  seekRevision: 0,
+  queue: loadQueue(),
+  sleepTimer: null,
   sentenceIndex: 0,
   ttsRevision: 0,
   voiceUri: loadVoiceUri(),
@@ -111,6 +223,9 @@ export const usePlayer = create<PlayerState>((set, get) => ({
         set((s) => ({
           track,
           playing: true,
+          currentTime: 0,
+          duration: track.durationSecs ?? 0,
+          seekTarget: null,
           sentenceIndex: 0,
           ttsRevision: s.ttsRevision + 1,
         }));
@@ -129,6 +244,32 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       set((s) => ({
         track,
         playing: true,
+        currentTime: 0,
+        duration: 0,
+        seekTarget: null,
+        sentenceIndex: 0,
+        ttsRevision: s.ttsRevision + 1,
+      }));
+    }
+  },
+  playAndSeek: (track, seconds) => {
+    const target = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+    const cur = get().track;
+    if (cur && cur.kind === "audio" && cur.src === track.src) {
+      set((s) => ({
+        playing: true,
+        currentTime: target,
+        seekTarget: target,
+        seekRevision: s.seekRevision + 1,
+      }));
+    } else {
+      set((s) => ({
+        track,
+        playing: true,
+        currentTime: target,
+        duration: track.durationSecs ?? 0,
+        seekTarget: target,
+        seekRevision: s.seekRevision + 1,
         sentenceIndex: 0,
         ttsRevision: s.ttsRevision + 1,
       }));
@@ -144,6 +285,134 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     localStorage.setItem(RATE_KEY, String(next));
     set({ rate: next });
   },
+  setCurrentTime: (currentTime) =>
+    set({
+      currentTime:
+        Number.isFinite(currentTime) && currentTime >= 0 ? currentTime : 0,
+    }),
+  setDuration: (duration) =>
+    set({
+      duration: Number.isFinite(duration) && duration >= 0 ? duration : 0,
+    }),
+  seekTo: (seconds) => {
+    if (!Number.isFinite(seconds)) return;
+    const target = Math.max(0, seconds);
+    set((s) => ({
+      currentTime: target,
+      seekTarget: target,
+      seekRevision: s.seekRevision + 1,
+    }));
+  },
+  clearSeekTarget: () => set({ seekTarget: null }),
+  savePosition: (articleId, seconds, duration) => {
+    if (!Number.isFinite(seconds)) return;
+    const key = String(articleId);
+    const map = loadPositions();
+    if (
+      seconds < 1 ||
+      (duration !== undefined &&
+        Number.isFinite(duration) &&
+        duration > 0 &&
+        seconds >= duration - NEAR_END_CLEAR_SECS)
+    ) {
+      if (key in map) {
+        delete map[key];
+        writePositions(map);
+      }
+      return;
+    }
+    delete map[key];
+    map[key] = Math.floor(seconds);
+    writePositions(map);
+  },
+  getSavedPosition: (articleId) => {
+    const map = loadPositions();
+    const val = map[String(articleId)];
+    return typeof val === "number" && Number.isFinite(val) && val > 0
+      ? val
+      : null;
+  },
+  clearSavedPosition: (articleId) => {
+    const key = String(articleId);
+    const map = loadPositions();
+    if (key in map) {
+      delete map[key];
+      writePositions(map);
+    }
+  },
+  enqueue: (track) =>
+    set((s) => {
+      const filtered = s.queue.filter((q) => q.articleId !== track.articleId);
+      const next = [...filtered, track];
+      writeQueue(next);
+      return { queue: next };
+    }),
+  enqueueNext: (track) =>
+    set((s) => {
+      const filtered = s.queue.filter((q) => q.articleId !== track.articleId);
+      const next = [track, ...filtered];
+      writeQueue(next);
+      return { queue: next };
+    }),
+  removeFromQueue: (articleId) =>
+    set((s) => {
+      const next = s.queue.filter((q) => q.articleId !== articleId);
+      writeQueue(next);
+      return { queue: next };
+    }),
+  moveQueueItem: (fromIndex, toIndex) =>
+    set((s) => {
+      if (
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= s.queue.length ||
+        toIndex >= s.queue.length ||
+        fromIndex === toIndex
+      ) {
+        return s;
+      }
+      const next = [...s.queue];
+      const [moved] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, moved);
+      writeQueue(next);
+      return { queue: next };
+    }),
+  clearQueue: () => {
+    writeQueue([]);
+    set({ queue: [] });
+  },
+  playNextFromQueue: () => {
+    const curQueue = get().queue;
+    if (curQueue.length === 0) return false;
+    const [nextTrack, ...rest] = curQueue;
+    writeQueue(rest);
+    set((s) => ({
+      track: nextTrack,
+      playing: true,
+      currentTime: 0,
+      duration: nextTrack.durationSecs ?? 0,
+      seekTarget: null,
+      queue: rest,
+      sentenceIndex: 0,
+      ttsRevision: s.ttsRevision + 1,
+    }));
+    return true;
+  },
+  setSleepTimerMinutes: (minutes) => {
+    if (!Number.isFinite(minutes) || minutes <= 0) {
+      set({ sleepTimer: null });
+      return;
+    }
+    set({
+      sleepTimer: {
+        mode: "countdown",
+        endsAt: Date.now() + Math.round(minutes * 60_000),
+      },
+    });
+  },
+  setSleepTimerEndOfEpisode: () =>
+    set({ sleepTimer: { mode: "end_of_episode" } }),
+  clearSleepTimer: () => set({ sleepTimer: null }),
   setSentenceIndex: (index, bumpRevision = false) =>
     set((s) => ({
       sentenceIndex: clampSentenceIndex(s.track, index),
@@ -179,6 +448,10 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     set((s) => ({
       track: null,
       playing: false,
+      currentTime: 0,
+      duration: 0,
+      seekTarget: null,
+      sleepTimer: null,
       sentenceIndex: 0,
       ttsRevision: s.ttsRevision + 1,
     })),
