@@ -50,6 +50,24 @@ pub const QWEN3_ASR_SIZE_MB: u32 = 960;
 const QWEN3_MIN_BYTES: u64 = 300 * 1_048_576;
 /// Upper bound for the Qwen3-ASR GGUF download (expected size is ~960 MiB).
 const QWEN3_MAX_BYTES: u64 = 1280 * 1_048_576;
+/// Estimated CrispASR release archive size (~20 MiB) before response headers arrive.
+const CRISPASR_ESTIMATED_BYTES: u64 = 20 * 1_048_576;
+/// Estimated Qwen3-ASR 0.6B GGUF size (~960 MiB) before response headers arrive.
+const QWEN3_ESTIMATED_BYTES: u64 = (QWEN3_ASR_SIZE_MB as u64) * 1_048_576;
+/// Connect timeout for large ASR model / binary / audio downloads.
+const ASR_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Per-chunk read timeout in streaming downloads (triggers automatic retry + resume).
+const ASR_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Socket-level read idle timeout on the dedicated download client.
+const ASR_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Maximum automatic retry attempts per URL on transient errors.
+const ASR_DOWNLOAD_MAX_ATTEMPTS: usize = 4;
+/// Base delay for exponential retry backoff (1s -> 2s -> 4s).
+const ASR_DOWNLOAD_BASE_BACKOFF: Duration = Duration::from_secs(1);
+/// Minimum interval between progress event emissions.
+const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(150);
+/// Minimum byte delta between progress event emissions (256 KiB).
+const PROGRESS_THROTTLE_BYTES: u64 = 256 * 1024;
 /// Maximum encoded 16 kHz mono WAV chunk uploaded to a cloud ASR provider.
 const MAX_CLOUD_CHUNK_BYTES: usize = 20 * 1024 * 1024;
 
@@ -595,7 +613,7 @@ pub fn delete_local_asr_assets(models_dir: &Path) -> AppResult<PodcastAsrStatus>
         std::fs::remove_file(&model_path)
             .map_err(|e| AppError::other(format!("delete ASR model: {e}")))?;
     }
-    let part_path = model_path.with_extension("gguf.part");
+    let part_path = part_path_for(&model_path);
     if part_path.exists() {
         let _ = std::fs::remove_file(&part_path);
     }
@@ -608,11 +626,125 @@ pub fn delete_local_asr_assets(models_dir: &Path) -> AppResult<PodcastAsrStatus>
 
 // ─────────────────────── Streaming Downloads ───────────────────────
 
-async fn download_file_streaming(
+/// Build a dedicated HTTP client for large binary/model/audio downloads:
+/// - Disables transparent gzip/brotli decompression so `Content-Length` and
+///   HTTP `Range` byte offsets are exact and binary streams never fail
+///   decompression mid-transfer.
+/// - Uses a connect timeout + per-read idle timeout instead of a short total
+///   request timeout that aborts multi-hundred-MB downloads.
+/// - Honours Papr's `net_proxy` setting (`"system"`, `"none"`, or proxy URL).
+pub fn build_asr_download_client(proxy: &str) -> Client {
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .no_gzip()
+        .no_brotli()
+        .connect_timeout(ASR_DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(ASR_CLIENT_READ_TIMEOUT);
+    match proxy {
+        "system" | "" => {}
+        "none" => builder = builder.no_proxy(),
+        custom => {
+            if let Ok(p) = reqwest::Proxy::all(custom) {
+                builder = builder.proxy(p);
+            }
+        }
+    }
+    builder
+        .build()
+        .expect("failed to build ASR download client")
+}
+
+/// Build the dedicated ASR download client using the persisted `net_proxy` setting.
+pub fn build_asr_download_client_from_settings(conn: &Connection) -> Client {
+    let proxy = db::get_setting(conn, "net_proxy")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "system".to_string());
+    build_asr_download_client(&proxy)
+}
+
+/// Return the temporary `.part` path alongside `dest` (e.g. `model.gguf.part`).
+pub fn part_path_for(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+/// Parse an HTTP `Content-Range` header (`bytes <start>-<end>/<total>` or
+/// `bytes <start>-<end>/*`). Returns `(start, end, total)`.
+fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    Some((start, end, total))
+}
+
+/// Parse the total length from an HTTP 416 `Content-Range: bytes */<total>` header.
+fn parse_unsatisfiable_content_range(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    if range_part.trim() != "*" {
+        return None;
+    }
+    total_part.trim().parse::<u64>().ok()
+}
+
+/// Tunable download options (defaults used in production; fast values in tests).
+#[derive(Debug, Clone, Copy)]
+struct DownloadOptions {
+    max_bytes: Option<u64>,
+    max_attempts: usize,
+    base_backoff: Duration,
+    chunk_read_timeout: Duration,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: None,
+            max_attempts: ASR_DOWNLOAD_MAX_ATTEMPTS,
+            base_backoff: ASR_DOWNLOAD_BASE_BACKOFF,
+            chunk_read_timeout: ASR_DOWNLOAD_READ_TIMEOUT,
+        }
+    }
+}
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+async fn probe_remote_content_length(
+    client: &Client,
+    url: &str,
+    cancel: &CancelSignal,
+) -> Option<u64> {
+    let resp = tokio::select! {
+        r = client.head(url).header(reqwest::header::ACCEPT_ENCODING, "identity").send() => r.ok()?,
+        _ = cancel.cancelled() => return None,
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.content_length().filter(|&n| n > 0)
+}
+
+async fn download_file_resumable(
     client: &Client,
     url: &str,
     dest: &Path,
-    max_bytes: Option<u64>,
+    opts: DownloadOptions,
     cancel: &CancelSignal,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> AppResult<()> {
@@ -624,65 +756,383 @@ async fn download_file_streaming(
             .await
             .map_err(|e| AppError::other(format!("create download dir: {e}")))?;
     }
-    let part = dest.with_extension(format!(
-        "{}.part",
-        dest.extension().and_then(|e| e.to_str()).unwrap_or("tmp")
-    ));
-    let _part_guard = TempPathGuard::file(part.clone());
+    let part = part_path_for(dest);
+    let max_attempts = opts.max_attempts.max(1);
+    let mut attempts_used = 0usize;
+    let mut clean_resets_used = 0usize;
 
-    let resp = tokio::select! {
-        r = client.get(url).send() => r.map_err(|e| AppError::other(format!("download request: {e}")))?,
-        _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
-    };
-    if !resp.status().is_success() {
-        return Err(AppError::other(format!(
-            "download failed: HTTP {}",
-            resp.status()
-        )));
-    }
-    let total = resp.content_length();
-    if let (Some(limit), Some(len)) = (max_bytes, total) {
-        if len > limit {
-            return Err(AppError::other(format!(
-                "file exceeds maximum allowed size ({len} > {limit} bytes)"
-            )));
-        }
-    }
-
-    let mut file = tokio::fs::File::create(&part)
-        .await
-        .map_err(|e| AppError::other(format!("create temp file: {e}")))?;
-    let mut downloaded: u64 = 0;
-    let mut resp = resp;
     loop {
         if cancel.is_cancelled() {
             return Err(AppError::code("asrCancelled"));
         }
-        let next = tokio::select! {
-            c = resp.chunk() => c.map_err(|e| AppError::other(format!("download stream: {e}")))?,
-            _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
-        };
-        let Some(chunk) = next else { break };
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        if let Some(limit) = max_bytes {
-            if downloaded > limit {
-                return Err(AppError::other("download exceeded size limit"));
+
+        let mut existing_len = tokio::fs::metadata(&part)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if let Some(limit) = opts.max_bytes {
+            if existing_len > limit {
+                let _ = tokio::fs::remove_file(&part).await;
+                existing_len = 0;
             }
         }
-        file.write_all(&chunk)
-            .await
-            .map_err(|e| AppError::other(format!("write download: {e}")))?;
-        on_progress(downloaded, total);
-    }
-    file.flush()
-        .await
-        .map_err(|e| AppError::other(format!("flush download: {e}")))?;
-    drop(file);
 
-    tokio::fs::rename(&part, dest)
-        .await
-        .map_err(|e| AppError::other(format!("commit download: {e}")))?;
-    Ok(())
+        let mut req = client
+            .get(url)
+            .header(reqwest::header::ACCEPT_ENCODING, "identity");
+        if existing_len > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={existing_len}-"));
+        }
+
+        let resp_res = tokio::select! {
+            r = req.send() => r,
+            _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
+        };
+
+        let mut resp = match resp_res {
+            Ok(r) => r,
+            Err(e) => {
+                let last_err = format!("download request: {e}");
+                attempts_used += 1;
+                if attempts_used >= max_attempts {
+                    return Err(AppError::other(last_err));
+                }
+                let backoff = opts
+                    .base_backoff
+                    .saturating_mul(1u32 << (attempts_used - 1).min(4));
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => continue,
+                    _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
+                }
+            }
+        };
+
+        let status = resp.status();
+        let (mut file, mut downloaded, expected_total) =
+            if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
+                let header_total = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_unsatisfiable_content_range);
+                let remote_total = match header_total {
+                    Some(total) => Some(total),
+                    None => probe_remote_content_length(client, url, cancel).await,
+                };
+                if remote_total == Some(existing_len)
+                    && opts.max_bytes.is_none_or(|limit| existing_len <= limit)
+                {
+                    on_progress(existing_len, Some(existing_len));
+                    tokio::fs::rename(&part, dest)
+                        .await
+                        .map_err(|e| AppError::other(format!("commit download: {e}")))?;
+                    return Ok(());
+                }
+                // Local .part does not match remote size: truncate and restart cleanly from 0.
+                let _ = tokio::fs::remove_file(&part).await;
+                clean_resets_used += 1;
+                if clean_resets_used <= 2 {
+                    continue;
+                }
+                return Err(AppError::other(format!("download failed: HTTP {status}")));
+            } else if status == reqwest::StatusCode::PARTIAL_CONTENT && existing_len > 0 {
+                let parsed = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range);
+                let Some((start, _end, range_total)) = parsed else {
+                    // Missing/invalid Content-Range on 206: truncate and restart from 0.
+                    let _ = tokio::fs::remove_file(&part).await;
+                    clean_resets_used += 1;
+                    if clean_resets_used <= 2 {
+                        continue;
+                    }
+                    return Err(AppError::other(
+                        "download failed: 206 response missing valid Content-Range",
+                    ));
+                };
+                if start != existing_len {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    clean_resets_used += 1;
+                    if clean_resets_used <= 2 {
+                        continue;
+                    }
+                    return Err(AppError::other(format!(
+                        "download failed: Content-Range offset {start} != {existing_len}"
+                    )));
+                }
+                let total = range_total.or_else(|| {
+                    resp.content_length()
+                        .map(|cl| existing_len.saturating_add(cl))
+                });
+                if let (Some(limit), Some(len)) = (opts.max_bytes, total) {
+                    if len > limit {
+                        return Err(AppError::other(format!(
+                            "file exceeds maximum allowed size ({len} > {limit} bytes)"
+                        )));
+                    }
+                }
+                let file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .append(true)
+                    .open(&part)
+                    .await
+                    .map_err(|e| AppError::other(format!("open partial file: {e}")))?;
+                on_progress(existing_len, total);
+                (file, existing_len, total)
+            } else if status == reqwest::StatusCode::OK {
+                let total = resp.content_length();
+                if let (Some(limit), Some(len)) = (opts.max_bytes, total) {
+                    if len > limit {
+                        return Err(AppError::other(format!(
+                            "file exceeds maximum allowed size ({len} > {limit} bytes)"
+                        )));
+                    }
+                }
+                // Server ignored Range (or fresh download): truncate .part to avoid corruption.
+                let file = tokio::fs::File::create(&part)
+                    .await
+                    .map_err(|e| AppError::other(format!("create temp file: {e}")))?;
+                on_progress(0, total);
+                (file, 0u64, total)
+            } else if is_retryable_status(status) {
+                let last_err = format!("download failed: HTTP {status}");
+                attempts_used += 1;
+                if attempts_used >= max_attempts {
+                    return Err(AppError::other(last_err));
+                }
+                let backoff = opts
+                    .base_backoff
+                    .saturating_mul(1u32 << (attempts_used - 1).min(4));
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => continue,
+                    _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
+                }
+            } else {
+                return Err(AppError::other(format!("download failed: HTTP {status}")));
+            };
+
+        let mut stream_err: Option<String> = None;
+        loop {
+            if cancel.is_cancelled() {
+                let _ = file.flush().await;
+                return Err(AppError::code("asrCancelled"));
+            }
+            let next = tokio::select! {
+                c = tokio::time::timeout(opts.chunk_read_timeout, resp.chunk()) => match c {
+                    Ok(Ok(chunk)) => chunk,
+                    Ok(Err(e)) => {
+                        stream_err = Some(format!("download stream: {e}"));
+                        break;
+                    }
+                    Err(_) => {
+                        stream_err = Some("download stream: chunk read timed out".to_string());
+                        break;
+                    }
+                },
+                _ = cancel.cancelled() => {
+                    let _ = file.flush().await;
+                    return Err(AppError::code("asrCancelled"));
+                }
+            };
+            let Some(chunk) = next else { break };
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if let Some(limit) = opts.max_bytes {
+                if downloaded > limit {
+                    let _ = file.flush().await;
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part).await;
+                    return Err(AppError::other("download exceeded size limit"));
+                }
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| AppError::other(format!("write download: {e}")))?;
+            on_progress(downloaded, expected_total);
+        }
+
+        file.flush()
+            .await
+            .map_err(|e| AppError::other(format!("flush download: {e}")))?;
+        drop(file);
+
+        if let Some(err_msg) = stream_err {
+            attempts_used += 1;
+            if attempts_used >= max_attempts {
+                return Err(AppError::other(err_msg));
+            }
+            let backoff = opts
+                .base_backoff
+                .saturating_mul(1u32 << (attempts_used - 1).min(4));
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => continue,
+                _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
+            }
+        }
+
+        if let Some(expected) = expected_total {
+            if downloaded < expected {
+                // Premature EOF: preserve .part and retry from `downloaded`.
+                let last_err =
+                    format!("download stream ended early ({downloaded} / {expected} bytes)");
+                attempts_used += 1;
+                if attempts_used >= max_attempts {
+                    return Err(AppError::other(last_err));
+                }
+                let backoff = opts
+                    .base_backoff
+                    .saturating_mul(1u32 << (attempts_used - 1).min(4));
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => continue,
+                    _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
+                }
+            }
+            if downloaded > expected {
+                let _ = tokio::fs::remove_file(&part).await;
+                let last_err = format!("download size mismatch ({downloaded} > {expected} bytes)");
+                attempts_used += 1;
+                if attempts_used >= max_attempts {
+                    return Err(AppError::other(last_err));
+                }
+                continue;
+            }
+        }
+
+        on_progress(downloaded, expected_total.or(Some(downloaded)));
+        tokio::fs::rename(&part, dest)
+            .await
+            .map_err(|e| AppError::other(format!("commit download: {e}")))?;
+        return Ok(());
+    }
+}
+
+async fn download_file_streaming(
+    client: &Client,
+    url: &str,
+    dest: &Path,
+    max_bytes: Option<u64>,
+    cancel: &CancelSignal,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> AppResult<()> {
+    download_file_resumable(
+        client,
+        url,
+        dest,
+        DownloadOptions {
+            max_bytes,
+            ..DownloadOptions::default()
+        },
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+/// Tracks aggregate, monotonic, throttled progress across one or more
+/// sequential file downloads (e.g., CrispASR binary + Qwen3-ASR model).
+pub struct DownloadProgressTracker {
+    file_sizes: Vec<u64>,
+    completed_bytes: u64,
+    current_index: usize,
+    high_water_ratio: f64,
+    high_water_bytes: u64,
+    last_emit_at: Option<Instant>,
+    last_emit_bytes: u64,
+    last_stage: String,
+    throttle_interval: Duration,
+    throttle_bytes: u64,
+}
+
+impl DownloadProgressTracker {
+    pub fn new(estimated_file_sizes: Vec<u64>) -> Self {
+        Self {
+            file_sizes: estimated_file_sizes,
+            completed_bytes: 0,
+            current_index: 0,
+            high_water_ratio: 0.0,
+            high_water_bytes: 0,
+            last_emit_at: None,
+            last_emit_bytes: 0,
+            last_stage: String::new(),
+            throttle_interval: PROGRESS_THROTTLE_INTERVAL,
+            throttle_bytes: PROGRESS_THROTTLE_BYTES,
+        }
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.file_sizes.iter().copied().sum()
+    }
+
+    /// Seed already-downloaded bytes from existing `.part` files before network
+    /// requests start so the UI immediately reflects resumed progress.
+    pub fn seed_resumed_bytes(&mut self, resumed_bytes: u64) {
+        let total = self.total_bytes();
+        if total == 0 || resumed_bytes == 0 {
+            return;
+        }
+        let clamped = resumed_bytes.min(total);
+        self.high_water_bytes = self.high_water_bytes.max(clamped);
+        self.high_water_ratio = self
+            .high_water_ratio
+            .max((clamped as f64 / total as f64).clamp(0.0, 1.0));
+    }
+
+    /// Mark the current file as completed and advance to the next file slot.
+    pub fn finish_current_file(&mut self, actual_size: u64) {
+        if let Some(slot) = self.file_sizes.get_mut(self.current_index) {
+            if actual_size > 0 {
+                *slot = actual_size;
+            }
+            self.completed_bytes = self.completed_bytes.saturating_add(*slot);
+        }
+        self.current_index = self.current_index.saturating_add(1);
+    }
+
+    /// Record progress for the current file. Returns `Some((ratio, downloaded, total))`
+    /// when an emission should be sent (monotonic + throttled).
+    pub fn record(
+        &mut self,
+        stage: &str,
+        current_file_downloaded: u64,
+        current_file_total: Option<u64>,
+        force: bool,
+    ) -> Option<(f64, u64, u64)> {
+        if let Some(t) = current_file_total.filter(|&t| t > 0) {
+            if let Some(slot) = self.file_sizes.get_mut(self.current_index) {
+                *slot = t;
+            }
+        }
+        let total = self.total_bytes().max(1);
+        let raw_bytes = self
+            .completed_bytes
+            .saturating_add(current_file_downloaded)
+            .min(total);
+        let raw_ratio = (raw_bytes as f64 / total as f64).clamp(0.0, 1.0);
+
+        // Enforce monotonic progress within the session.
+        let bytes = raw_bytes.max(self.high_water_bytes).min(total);
+        let ratio = raw_ratio.max(self.high_water_ratio).clamp(0.0, 1.0);
+        self.high_water_bytes = bytes;
+        self.high_water_ratio = ratio;
+
+        let now = Instant::now();
+        let stage_changed = self.last_stage != stage;
+        let is_first = self.last_emit_at.is_none();
+        let time_elapsed = self
+            .last_emit_at
+            .is_none_or(|t| now.duration_since(t) >= self.throttle_interval);
+        let bytes_delta = bytes.saturating_sub(self.last_emit_bytes) >= self.throttle_bytes;
+
+        if force || is_first || stage_changed || ratio >= 1.0 || time_elapsed || bytes_delta {
+            self.last_emit_at = Some(now);
+            self.last_emit_bytes = bytes;
+            self.last_stage = stage.to_string();
+            Some((ratio, bytes, total))
+        } else {
+            None
+        }
+    }
 }
 
 fn is_safe_archive_path(path: &Path) -> bool {
@@ -892,17 +1342,114 @@ pub async fn ensure_qwen3_model(
                 if is_valid_gguf_file(&dest, QWEN3_MIN_BYTES) {
                     return Ok(dest);
                 }
+                // Completed file failed GGUF validation: remove corrupt file and part.
                 let _ = tokio::fs::remove_file(&dest).await;
+                let _ = tokio::fs::remove_file(part_path_for(&dest)).await;
                 last_err = "downloaded file failed GGUF validation".to_string();
             }
             Err(AppError::Coded("asrCancelled")) => return Err(AppError::code("asrCancelled")),
             Err(e) => {
-                let _ = tokio::fs::remove_file(&dest).await;
+                // Keep `.part` on disk so the fallback mirror or a future retry
+                // can resume via HTTP `Range`.
                 last_err = e.to_string();
             }
         }
     }
     Err(AppError::coded_detail("asrModelDownloadFailed", last_err))
+}
+
+/// Ensure both the CrispASR binary and Qwen3-ASR 0.6B GGUF model are installed,
+/// emitting unified, aggregate, monotonic, and throttled progress updates
+/// (`stage`, `ratio 0.0..=1.0`, `downloaded_bytes`, `total_bytes`).
+pub async fn ensure_local_asr_assets(
+    client: &Client,
+    models_dir: &Path,
+    cancel: &CancelSignal,
+    mut on_progress: impl FnMut(&str, f64, u64, u64),
+) -> AppResult<(PathBuf, PathBuf)> {
+    let need_bin = find_crispasr(models_dir).is_none();
+    let model_dest = local_model_path(models_dir);
+    let need_model = !is_valid_gguf_file(&model_dest, QWEN3_MIN_BYTES);
+
+    let mut file_sizes = Vec::new();
+    let mut initial_resumed: u64 = 0;
+
+    if need_bin {
+        file_sizes.push(CRISPASR_ESTIMATED_BYTES);
+        if let Some(asset) = crispasr_asset() {
+            let archive_part = part_path_for(&asr_root_dir(models_dir).join("bin").join(asset));
+            if let Ok(meta) = tokio::fs::metadata(&archive_part).await {
+                initial_resumed = initial_resumed.saturating_add(meta.len());
+            }
+        }
+    }
+    if need_model {
+        file_sizes.push(QWEN3_ESTIMATED_BYTES);
+        let model_part = part_path_for(&model_dest);
+        if let Ok(meta) = tokio::fs::metadata(&model_part).await {
+            initial_resumed = initial_resumed.saturating_add(meta.len());
+        }
+    }
+
+    let mut tracker = DownloadProgressTracker::new(file_sizes);
+    if initial_resumed > 0 {
+        tracker.seed_resumed_bytes(initial_resumed);
+        let initial_stage = if need_bin {
+            "downloading_binary"
+        } else {
+            "downloading_model"
+        };
+        if let Some((ratio, done, total)) = tracker.record(initial_stage, 0, None, true) {
+            on_progress(initial_stage, ratio, done, total);
+        }
+    }
+
+    let bin = if need_bin {
+        let mut last_bin_size: u64 = 0;
+        let path = ensure_crispasr_binary(client, models_dir, cancel, |done, total| {
+            last_bin_size = total.unwrap_or(done).max(last_bin_size);
+            if let Some((ratio, agg_done, agg_total)) =
+                tracker.record("downloading_binary", done, total, false)
+            {
+                on_progress("downloading_binary", ratio, agg_done, agg_total);
+            }
+        })
+        .await?;
+        tracker.finish_current_file(last_bin_size);
+        path
+    } else {
+        find_crispasr(models_dir).ok_or_else(|| {
+            AppError::coded_detail("asrBinaryInstallFailed", "crispasr binary not found")
+        })?
+    };
+
+    let model = if need_model {
+        let mut last_model_size: u64 = 0;
+        let path = ensure_qwen3_model(client, models_dir, cancel, |done, total| {
+            last_model_size = total.unwrap_or(done).max(last_model_size);
+            if let Some((ratio, agg_done, agg_total)) =
+                tracker.record("downloading_model", done, total, false)
+            {
+                on_progress("downloading_model", ratio, agg_done, agg_total);
+            }
+        })
+        .await?;
+        let final_size = tokio::fs::metadata(&path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(last_model_size);
+        if let Some((ratio, agg_done, agg_total)) =
+            tracker.record("downloading_model", final_size, Some(final_size), true)
+        {
+            on_progress("downloading_model", ratio, agg_done, agg_total);
+        }
+        tracker.finish_current_file(final_size);
+        path
+    } else {
+        model_dest
+    };
+
+    Ok((bin, model))
 }
 
 // ─────────────────────── WAV & Audio Decoding ───────────────────────
@@ -2083,36 +2630,11 @@ pub async fn transcribe_audio_url(
 
     // 1. For local mode, ensure CrispASR binary & Qwen3-ASR 0.6B GGUF model.
     let local_assets = if cfg.mode != "cloud" {
-        let bin = ensure_crispasr_binary(client, models_dir, &cancel, |done, total| {
-            let pct = total
-                .filter(|&t| t > 0)
-                .map(|t| done as f64 / t as f64)
-                .unwrap_or(0.0);
-            emit(
-                &mut on_event,
-                "downloading_binary",
-                pct,
-                Some(done),
-                total,
-                None,
-            );
-        })
-        .await?;
-        let model = ensure_qwen3_model(client, models_dir, &cancel, |done, total| {
-            let pct = total
-                .filter(|&t| t > 0)
-                .map(|t| done as f64 / t as f64)
-                .unwrap_or(0.0);
-            emit(
-                &mut on_event,
-                "downloading_model",
-                pct,
-                Some(done),
-                total,
-                None,
-            );
-        })
-        .await?;
+        let (bin, model) =
+            ensure_local_asr_assets(client, models_dir, &cancel, |stage, ratio, done, total| {
+                emit(&mut on_event, stage, ratio, Some(done), Some(total), None);
+            })
+            .await?;
         Some((bin, model))
     } else {
         None
@@ -2137,6 +2659,7 @@ pub async fn transcribe_audio_url(
 
     // 3. Download episode audio.
     emit(&mut on_event, "downloading_audio", 0.0, Some(0), None, None);
+    let mut audio_tracker = DownloadProgressTracker::new(vec![0]);
     download_file_streaming(
         client,
         audio_url,
@@ -2144,18 +2667,20 @@ pub async fn transcribe_audio_url(
         Some(MAX_AUDIO_BYTES),
         &cancel,
         |done, total| {
-            let pct = total
-                .filter(|&t| t > 0)
-                .map(|t| done as f64 / t as f64)
-                .unwrap_or(0.0);
-            emit(
-                &mut on_event,
-                "downloading_audio",
-                pct,
-                Some(done),
-                total,
-                None,
-            );
+            if let Some((ratio, agg_done, agg_total)) =
+                audio_tracker.record("downloading_audio", done, total, false)
+            {
+                let reported_total = (agg_total > 0 && total.is_some()).then_some(agg_total);
+                let reported_ratio = if reported_total.is_some() { ratio } else { 0.0 };
+                emit(
+                    &mut on_event,
+                    "downloading_audio",
+                    reported_ratio,
+                    Some(agg_done),
+                    reported_total,
+                    None,
+                );
+            }
         },
     )
     .await?;
@@ -2471,5 +2996,398 @@ mod tests {
             let wav_len = 44 + (end - start) * 2;
             assert!(wav_len <= 2_048);
         }
+    }
+
+    #[test]
+    fn parse_content_range_headers() {
+        assert_eq!(
+            parse_content_range("bytes 100-199/200"),
+            Some((100, 199, Some(200)))
+        );
+        assert_eq!(parse_content_range("bytes 0-9/*"), Some((0, 9, None)));
+        assert_eq!(parse_content_range("bytes 50-10/100"), None);
+        assert_eq!(parse_content_range("items 0-9/10"), None);
+        assert_eq!(
+            parse_unsatisfiable_content_range("bytes */1024"),
+            Some(1024)
+        );
+        assert_eq!(parse_unsatisfiable_content_range("bytes 0-9/1024"), None);
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn extract_range_start(req: &str) -> Option<u64> {
+        for line in req.lines() {
+            let lower = line.to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("range:") {
+                if let Some(bytes_part) = rest.trim().strip_prefix("bytes=") {
+                    if let Some((start, _)) = bytes_part.split_once('-') {
+                        return start.trim().parse::<u64>().ok();
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn test_download_opts() -> DownloadOptions {
+        DownloadOptions {
+            max_bytes: Some(10 * 1024 * 1024),
+            max_attempts: 4,
+            base_backoff: Duration::from_millis(20),
+            chunk_read_timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn download_resumes_206_from_existing_part_file() {
+        let payload: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
+        let total = payload.len();
+        let pre_len = 5_000usize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_identity = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen_range = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seen_identity_srv = Arc::clone(&seen_identity);
+        let seen_range_srv = Arc::clone(&seen_range);
+        let payload_srv = payload.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut sock).await;
+            if req
+                .to_ascii_lowercase()
+                .contains("accept-encoding: identity")
+            {
+                seen_identity_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let start = extract_range_start(&req).unwrap_or(0) as usize;
+            seen_range_srv.store(start as u64, std::sync::atomic::Ordering::SeqCst);
+            let slice = &payload_srv[start..];
+            let end = total - 1;
+            let header = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                slice.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(slice).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.gguf");
+        let part = part_path_for(&dest);
+        std::fs::write(&part, &payload[..pre_len]).unwrap();
+
+        let client = build_asr_download_client("none");
+        let cancel = CancelSignal::new();
+        let mut reported = Vec::new();
+        download_file_resumable(
+            &client,
+            &format!("http://{addr}/model.gguf"),
+            &dest,
+            test_download_opts(),
+            &cancel,
+            |done, tot| reported.push((done, tot)),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert!(seen_identity.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            seen_range.load(std::sync::atomic::Ordering::SeqCst),
+            pre_len as u64
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(!part.exists());
+        assert_eq!(
+            reported.first(),
+            Some(&(pre_len as u64, Some(total as u64)))
+        );
+        assert_eq!(reported.last(), Some(&(total as u64, Some(total as u64))));
+    }
+
+    #[tokio::test]
+    async fn download_truncates_part_when_server_ignores_range_with_200() {
+        let payload: Vec<u8> = (0..8_192u32).map(|i| ((i * 7) % 251) as u8).collect();
+        let total = payload.len();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _req = read_http_request(&mut sock).await;
+            let header =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&payload_srv).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.gguf");
+        let part = part_path_for(&dest);
+        // Pre-populate .part with stale bytes to prove 200 OK truncates instead of appending.
+        std::fs::write(&part, vec![0xAAu8; 3_000]).unwrap();
+
+        let client = build_asr_download_client("none");
+        let cancel = CancelSignal::new();
+        download_file_resumable(
+            &client,
+            &format!("http://{addr}/model.gguf"),
+            &dest,
+            test_download_opts(),
+            &cancel,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(!part.exists());
+    }
+
+    #[tokio::test]
+    async fn download_handles_416_complete_and_oversized_part_files() {
+        let payload: Vec<u8> = (0..4_096u32).map(|i| (i % 199) as u8).collect();
+        let total = payload.len();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+
+        let server = tokio::spawn(async move {
+            // Request 1: exact size -> 416 with bytes */total -> finalize without re-downloading.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _req = read_http_request(&mut sock).await;
+            let header = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+
+            // Request 2: oversized .part -> 416 -> client truncates and retries from 0.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _req = read_http_request(&mut sock).await;
+            let header = format!(
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+
+            // Request 3: clean retry from byte 0 -> 200 OK.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut sock).await;
+            assert!(extract_range_start(&req).is_none());
+            let header =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n");
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(&payload_srv).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let client = build_asr_download_client("none");
+        let cancel = CancelSignal::new();
+
+        // Case A: .part already has full payload.
+        let dir_a = tempfile::tempdir().unwrap();
+        let dest_a = dir_a.path().join("complete.gguf");
+        std::fs::write(part_path_for(&dest_a), &payload).unwrap();
+        download_file_resumable(
+            &client,
+            &format!("http://{addr}/complete.gguf"),
+            &dest_a,
+            test_download_opts(),
+            &cancel,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest_a).unwrap(), payload);
+
+        // Case B: .part is larger than remote file.
+        let dir_b = tempfile::tempdir().unwrap();
+        let dest_b = dir_b.path().join("oversized.gguf");
+        std::fs::write(part_path_for(&dest_b), vec![0xFFu8; total + 512]).unwrap();
+        download_file_resumable(
+            &client,
+            &format!("http://{addr}/oversized.gguf"),
+            &dest_b,
+            test_download_opts(),
+            &cancel,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&dest_b).unwrap(), payload);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_retries_after_mid_stream_disconnect_and_resumes_seamlessly() {
+        let payload: Vec<u8> = (0..24_576u32).map(|i| ((i * 13) % 251) as u8).collect();
+        let total = payload.len();
+        let cut1 = 7_000usize;
+        let cut2 = 16_000usize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+
+        let server = tokio::spawn(async move {
+            // Attempt 1: send 200 OK with full Content-Length, write only cut1 bytes, then drop.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                assert!(extract_range_start(&req).is_none());
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                sock.write_all(header.as_bytes()).await.unwrap();
+                sock.write_all(&payload_srv[..cut1]).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            // Attempt 2: expect Range from cut1, write cut1..cut2, then drop.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                let start = extract_range_start(&req).expect("expected Range on retry 1") as usize;
+                assert_eq!(start, cut1);
+                let remaining = total - start;
+                let end = total - 1;
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {remaining}\r\nConnection: close\r\n\r\n"
+                );
+                sock.write_all(header.as_bytes()).await.unwrap();
+                sock.write_all(&payload_srv[start..cut2]).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+            // Attempt 3: expect Range from cut2, send the rest cleanly.
+            {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut sock).await;
+                let start = extract_range_start(&req).expect("expected Range on retry 2") as usize;
+                assert_eq!(start, cut2);
+                let slice = &payload_srv[start..];
+                let end = total - 1;
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                sock.write_all(header.as_bytes()).await.unwrap();
+                sock.write_all(slice).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("model.gguf");
+        let client = build_asr_download_client("none");
+        let cancel = CancelSignal::new();
+
+        download_file_resumable(
+            &client,
+            &format!("http://{addr}/model.gguf"),
+            &dest,
+            test_download_opts(),
+            &cancel,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(!part_path_for(&dest).exists());
+    }
+
+    #[tokio::test]
+    async fn download_progress_tracker_is_monotonic_across_files_and_retries() {
+        let mut tracker = DownloadProgressTracker::new(vec![100_000, 900_000]);
+        // Simulate resuming with 50 KB already in .part before network starts.
+        tracker.seed_resumed_bytes(50_000);
+        let mut emitted: Vec<(String, f64, u64, u64)> = Vec::new();
+
+        let mut push = |stage: &str, res: Option<(f64, u64, u64)>| {
+            if let Some((r, d, t)) = res {
+                emitted.push((stage.to_string(), r, d, t));
+            }
+        };
+
+        push(
+            "downloading_binary",
+            tracker.record("downloading_binary", 0, None, true),
+        );
+        // Actual binary size is 80 KB; progress must never move backwards from 50 KB.
+        push(
+            "downloading_binary",
+            tracker.record("downloading_binary", 40_000, Some(80_000), true),
+        );
+        push(
+            "downloading_binary",
+            tracker.record("downloading_binary", 80_000, Some(80_000), true),
+        );
+        tracker.finish_current_file(80_000);
+
+        // Transition to model file: must continue smoothly from binary completion, not reset to 0.
+        push(
+            "downloading_model",
+            tracker.record("downloading_model", 0, Some(920_000), true),
+        );
+        push(
+            "downloading_model",
+            tracker.record("downloading_model", 400_000, Some(920_000), true),
+        );
+        // Simulate a retry reporting a lower byte offset transiently: must stay monotonic.
+        push(
+            "downloading_model",
+            tracker.record("downloading_model", 200_000, Some(920_000), true),
+        );
+        push(
+            "downloading_model",
+            tracker.record("downloading_model", 920_000, Some(920_000), true),
+        );
+
+        assert!(emitted.len() >= 6);
+        assert!(
+            emitted[0].1 >= 0.05,
+            "initial resumed progress should reflect .part bytes"
+        );
+        for pair in emitted.windows(2) {
+            assert!(
+                pair[1].1 + 1e-12 >= pair[0].1,
+                "progress jumped backwards: {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+            assert!(
+                pair[1].2 >= pair[0].2,
+                "downloaded bytes jumped backwards: {:?} -> {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!((emitted.last().unwrap().1 - 1.0).abs() < 1e-9);
     }
 }
