@@ -2474,11 +2474,15 @@ button.art:focus-visible {
   height: 24px;
   padding: 0;
 }
-.reader-yt-bar-util:hover,
+.reader-yt-bar-util:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
 .reader-yt-bar-util:focus-visible {
   color: var(--ink);
   background: var(--hover);
-  outline: none;
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .reader-yt-bar-action {
   appearance: none;

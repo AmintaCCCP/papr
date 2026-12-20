@@ -34,7 +34,7 @@ use serde::Serialize;
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::webview::{
     Color, NewWindowResponse, PageLoadEvent, WebviewBuilder, WebviewWindowBuilder,
@@ -56,6 +56,8 @@ const YT_WEBVIEW_LABEL: &str = "yt-player";
 /// `capabilities/default.json`, so remote pages have zero Tauri IPC access.
 const YT_SIGNIN_WINDOW_LABEL: &str = "yt-signin";
 const YT_AUTH_CHANGED_EVENT: &str = "youtube-auth-changed";
+/// Serializes the check-and-build path for the fixed-label `yt-signin` window.
+static YT_SIGNIN_OPEN_LOCK: Mutex<()> = Mutex::new(());
 const MAX_CONNECTIONS: usize = 16;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const YOUTUBE_EMBED_HOST: &str = "https://www.youtube.com";
@@ -202,17 +204,41 @@ pub fn classify_player_new_window(url: &url::Url) -> PlayerNewWindowAction {
     PlayerNewWindowAction::Deny
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    matches!(h.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+fn is_allowed_player_https_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    is_youtube_host(&h)
+        || is_google_accounts_host(&h)
+        || h == "consent.youtube.com"
+        || h == "www.youtube-nocookie.com"
+}
+
 /// Classify a navigation request inside `yt-player`.
 ///
 /// Interactive sign-in URLs are intercepted and routed to `yt-signin` because
 /// `accounts.google.com` forbids framing (`X-Frame-Options: DENY`). Background
 /// iframes (`RotateCookiesPage`, `www.youtube.com/embed/...`, `about:blank`,
-/// loopback bridge) are allowed through untouched.
+/// loopback bridge) are allowed through untouched. Other destinations are
+/// denied so player content cannot navigate the cookie-bearing webview to an
+/// arbitrary page.
 pub fn classify_player_navigation(url: &url::Url) -> PlayerNavigationAction {
     if is_youtube_interactive_signin_url(url) {
         return PlayerNavigationAction::RedirectToSignin(url.clone());
     }
-    if matches!(url.scheme(), "http" | "https" | "about" | "blob" | "data") {
+    if url.scheme() == "about" && url.path() == "blank" {
+        return PlayerNavigationAction::Allow;
+    }
+    let Some(host) = url.host_str() else {
+        return PlayerNavigationAction::Deny;
+    };
+    if url.scheme() == "http" && is_loopback_host(host) && url.path().starts_with("/embed/") {
+        return PlayerNavigationAction::Allow;
+    }
+    if url.scheme() == "https" && is_allowed_player_https_host(host) {
         return PlayerNavigationAction::Allow;
     }
     PlayerNavigationAction::Deny
@@ -797,6 +823,9 @@ fn emit_youtube_auth_changed(app: &AppHandle, signed_in: bool) {
 /// Open (or focus and navigate) the dedicated in-app YouTube sign-in window
 /// sharing the default persistent WebView cookie store with `yt-player`.
 fn open_youtube_signin_window(app: &AppHandle, target_url: Option<url::Url>) -> AppResult<()> {
+    let _open_guard = YT_SIGNIN_OPEN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let already_signed_in = check_youtube_signed_in(app);
     let url = resolve_signin_url(target_url.clone(), already_signed_in);
 
@@ -821,7 +850,7 @@ fn open_youtube_signin_window(app: &AppHandle, target_url: Option<url::Url>) -> 
         .min_inner_size(400.0, 520.0)
         .center()
         .user_agent(youtube_browser_user_agent())
-        .on_navigation(|nav_url| matches!(nav_url.scheme(), "http" | "https" | "about"))
+        .on_navigation(|nav_url| nav_url.scheme() == "https" || nav_url.as_str() == "about:blank")
         .on_new_window(move |popup_url, _features| {
             if matches!(popup_url.scheme(), "http" | "https") {
                 let _ = app_popup
@@ -1138,6 +1167,22 @@ mod tests {
         assert_eq!(
             classify_player_navigation(&u("about:blank")),
             PlayerNavigationAction::Allow
+        );
+        assert_eq!(
+            classify_player_navigation(&u("https://evil.example/embed/dQw4w9WgXcQ")),
+            PlayerNavigationAction::Deny
+        );
+        assert_eq!(
+            classify_player_navigation(&u("http://localhost:43210/other")),
+            PlayerNavigationAction::Deny
+        );
+        assert_eq!(
+            classify_player_navigation(&u("data:text/html,<h1>x</h1>")),
+            PlayerNavigationAction::Deny
+        );
+        assert_eq!(
+            classify_player_navigation(&u("blob:https://www.youtube.com/abc")),
+            PlayerNavigationAction::Deny
         );
         assert_eq!(
             classify_player_navigation(&u("file:///tmp/evil.html")),
