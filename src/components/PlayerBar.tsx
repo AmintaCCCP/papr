@@ -1,15 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import * as api from "../api";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { cancelSpeech, resolveVoice } from "../lib/tts";
-import { PLAYBACK_RATES, usePlayer } from "../player";
+import { type AudioTrack, PLAYBACK_RATES, usePlayer } from "../player";
 import { useUi } from "../store";
 import Icon from "./Icon";
 
 /** m:ss for a seconds value, or h:mm:ss past an hour (podcasts run long);
  *  "–:––" while the duration is unknown. */
 function clock(s: number): string {
-  if (!isFinite(s) || s < 0) return "–:––";
+  if (!Number.isFinite(s) || s < 0) return "–:––";
   const total = Math.floor(s);
   const sec = (total % 60).toString().padStart(2, "0");
   const min = Math.floor(total / 60) % 60;
@@ -18,6 +19,9 @@ function clock(s: number): string {
     ? `${hr}:${min.toString().padStart(2, "0")}:${sec}`
     : `${min}:${sec}`;
 }
+
+const SLEEP_PRESETS_MIN = [15, 30, 45, 60] as const;
+const SAVE_THROTTLE_MS = 5000;
 
 /**
  * Persistent audio & read-aloud mini-player. Mounted once at the app shell, it
@@ -29,12 +33,32 @@ export default function PlayerBar() {
   const track = usePlayer((s) => s.track);
   const playing = usePlayer((s) => s.playing);
   const rate = usePlayer((s) => s.rate);
+  const seekTarget = usePlayer((s) => s.seekTarget);
+  const seekRevision = usePlayer((s) => s.seekRevision);
+  const queue = usePlayer((s) => s.queue);
+  const sleepTimer = usePlayer((s) => s.sleepTimer);
   const sentenceIndex = usePlayer((s) => s.sentenceIndex);
   const ttsRevision = usePlayer((s) => s.ttsRevision);
   const voiceUri = usePlayer((s) => s.voiceUri);
+  const play = usePlayer((s) => s.play);
   const setPlaying = usePlayer((s) => s.setPlaying);
   const toggle = usePlayer((s) => s.toggle);
   const setRate = usePlayer((s) => s.setRate);
+  const setCurrentTime = usePlayer((s) => s.setCurrentTime);
+  const setStoreDuration = usePlayer((s) => s.setDuration);
+  const clearSeekTarget = usePlayer((s) => s.clearSeekTarget);
+  const savePosition = usePlayer((s) => s.savePosition);
+  const getSavedPosition = usePlayer((s) => s.getSavedPosition);
+  const clearSavedPosition = usePlayer((s) => s.clearSavedPosition);
+  const removeFromQueue = usePlayer((s) => s.removeFromQueue);
+  const moveQueueItem = usePlayer((s) => s.moveQueueItem);
+  const clearQueue = usePlayer((s) => s.clearQueue);
+  const playNextFromQueue = usePlayer((s) => s.playNextFromQueue);
+  const setSleepTimerMinutes = usePlayer((s) => s.setSleepTimerMinutes);
+  const setSleepTimerEndOfEpisode = usePlayer(
+    (s) => s.setSleepTimerEndOfEpisode,
+  );
+  const clearSleepTimer = usePlayer((s) => s.clearSleepTimer);
   const setSentenceIndex = usePlayer((s) => s.setSentenceIndex);
   const stepSentence = usePlayer((s) => s.stepSentence);
   const jumpToSentence = usePlayer((s) => s.jumpToSentence);
@@ -42,13 +66,22 @@ export default function PlayerBar() {
   const close = usePlayer((s) => s.close);
 
   const audioRef = useRef<HTMLAudioElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [failed, setFailed] = useState(false);
+  const [openMenu, setOpenMenu] = useState<"queue" | "sleep" | null>(null);
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(
+    null,
+  );
+
   // True between starting a new src `load()` and its metadata arriving. The
   // element fires a spurious `pause` while it resets for the new src; that
   // pause must not be mirrored into the store (it would cancel the new track).
   const loadingRef = useRef(false);
+  const lastSavedAtRef = useRef(0);
+  const activeArticleIdRef = useRef<number | null>(null);
+  const endedArticleIdRef = useRef<number | null>(null);
 
   // Web Speech TTS state.
   const {
@@ -58,35 +91,81 @@ export default function PlayerBar() {
     refresh: refreshVoices,
   } = useSpeechVoices();
   const [ttsError, setTtsError] = useState<string | null>(null);
-  // Monotonically increasing token so stale onend/onerror callbacks from
-  // cancelled utterances are always ignored.
   const speakTokenRef = useRef(0);
-  // True once the final sentence of a TTS session finishes naturally, so
-  // pressing Play again restarts from sentence 0.
   const ttsEndedRef = useRef(false);
 
   const isAudio = track?.kind === "audio";
   const isTts = track?.kind === "tts";
   const audioSrc = isAudio ? track.src : null;
+  const audioArticleId = isAudio ? track.articleId : null;
 
-  // Cancel any active speechSynthesis on app unload or PlayerBar unmount so
-  // orphaned speech never continues after the window closes.
+  const persistCurrentPosition = useCallback(
+    (articleId: number | null) => {
+      if (articleId === null) return;
+      const el = audioRef.current;
+      if (!el) return;
+      const cur = el.currentTime;
+      const dur = Number.isFinite(el.duration) ? el.duration : undefined;
+      if (Number.isFinite(cur) && cur > 0) {
+        savePosition(articleId, cur, dur);
+        lastSavedAtRef.current = Date.now();
+      }
+    },
+    [savePosition],
+  );
+
+  // Close popovers on outside click or Escape.
   useEffect(() => {
-    const onUnload = () => cancelSpeech();
+    if (!openMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (barRef.current && !barRef.current.contains(e.target as Node)) {
+        setOpenMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenMenu(null);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenu]);
+
+  // Cancel any active speechSynthesis and persist podcast position on unload/unmount.
+  useEffect(() => {
+    const onUnload = () => {
+      persistCurrentPosition(activeArticleIdRef.current);
+      cancelSpeech();
+    };
     window.addEventListener("beforeunload", onUnload);
     window.addEventListener("pagehide", onUnload);
     return () => {
       window.removeEventListener("beforeunload", onUnload);
       window.removeEventListener("pagehide", onUnload);
+      persistCurrentPosition(activeArticleIdRef.current);
       cancelSpeech();
     };
-  }, []);
+  }, [persistCurrentPosition]);
 
   // Load a new src and reset the timeline when an audio track changes, or
   // stop the <audio> element cleanly when switching to TTS / closing.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: audioSrc tracks the active audio enclosure URL
+  // biome-ignore lint/correctness/useExhaustiveDependencies: audioSrc and audioArticleId intentionally drive src reloads
   useEffect(() => {
     const el = audioRef.current;
+    // Save outgoing episode's progress before replacing src, unless it just ended.
+    if (
+      activeArticleIdRef.current !== null &&
+      activeArticleIdRef.current !== audioArticleId &&
+      activeArticleIdRef.current !== endedArticleIdRef.current
+    ) {
+      persistCurrentPosition(activeArticleIdRef.current);
+    }
+    endedArticleIdRef.current = null;
+    activeArticleIdRef.current = audioArticleId;
+    lastSavedAtRef.current = 0;
+
     if (!el) return;
     if (!audioSrc) {
       loadingRef.current = true;
@@ -94,32 +173,49 @@ export default function PlayerBar() {
       el.removeAttribute("src");
       setTime(0);
       setDuration(0);
+      setCurrentTime(0);
+      setStoreDuration(0);
       setFailed(false);
       return;
     }
     loadingRef.current = true;
     el.src = audioSrc;
     el.load();
-    setTime(0);
-    setDuration(0);
+    const initialTime = usePlayer.getState().seekTarget ?? 0;
+    const initialDur =
+      track?.kind === "audio" && track.durationSecs ? track.durationSecs : 0;
+    setTime(initialTime);
+    setDuration(initialDur);
+    setCurrentTime(initialTime);
+    setStoreDuration(initialDur);
     setFailed(false);
-  }, [audioSrc]);
+  }, [audioSrc, audioArticleId]);
+
+  // Apply external seek requests (e.g. clicking a transcript cue or chapter).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: seekRevision triggers re-application even for repeated identical targets
+  useEffect(() => {
+    if (!isAudio || seekTarget === null) return;
+    const el = audioRef.current;
+    if (!el) return;
+    if (el.readyState >= 1) {
+      const clamped =
+        Number.isFinite(el.duration) && el.duration > 0
+          ? Math.min(el.duration, Math.max(0, seekTarget))
+          : Math.max(0, seekTarget);
+      el.currentTime = clamped;
+      setTime(clamped);
+      setCurrentTime(clamped);
+      clearSeekTarget();
+    }
+  }, [isAudio, seekTarget, seekRevision, setCurrentTime, clearSeekTarget]);
 
   // Reflect play/pause intent onto the <audio> element for podcast tracks.
   useEffect(() => {
     const el = audioRef.current;
     if (!el || !audioSrc) return;
     if (playing) {
-      // Re-requesting playback of a track that previously failed (same src,
-      // so the track-change effect above does not re-run) should retry the
-      // load — the failure may have been a transient network error. Without
-      // this the player stays permanently stuck on "load error".
       if (failed) {
         setFailed(false);
-        // `el.load()` resets the element, which fires a transient `pause`.
-        // Flag the reload so `onPause` ignores that pause — otherwise it would
-        // mirror `playing → false` into the store and cancel the very retry
-        // the user just asked for (leaving the track stuck until a 2nd click).
         loadingRef.current = true;
         el.load();
       }
@@ -129,12 +225,7 @@ export default function PlayerBar() {
     }
   }, [playing, audioSrc, setPlaying, failed]);
 
-  // Keep the element's speed in sync with the store. `defaultPlaybackRate` is
-  // set alongside `playbackRate` because loading a new src resets the live
-  // `playbackRate` back to `defaultPlaybackRate` once the media is ready — so
-  // without this a track switch would silently snap the user's chosen speed
-  // back to 1×. The `onLoadedMetadata` handler re-asserts it after the load
-  // actually completes, which is when the reset would otherwise land.
+  // Keep the element's speed in sync with the store.
   // biome-ignore lint/correctness/useExhaustiveDependencies: audioSrc re-applies playbackRate whenever a new audio src loads
   useEffect(() => {
     const el = audioRef.current;
@@ -143,6 +234,108 @@ export default function PlayerBar() {
       el.playbackRate = rate;
     }
   }, [rate, audioSrc]);
+
+  // Sleep timer countdown ticker.
+  useEffect(() => {
+    if (!sleepTimer || sleepTimer.mode !== "countdown") {
+      setSleepRemainingSec(null);
+      return;
+    }
+    const tick = () => {
+      const remMs = sleepTimer.endsAt - Date.now();
+      if (remMs <= 0) {
+        setSleepRemainingSec(null);
+        setPlaying(false);
+        clearSleepTimer();
+        return;
+      }
+      setSleepRemainingSec(Math.ceil(remMs / 1000));
+    };
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [sleepTimer, setPlaying, clearSleepTimer]);
+
+  // Media Session API integration for hardware keys & OS Now Playing widgets.
+  useEffect(() => {
+    const ms =
+      typeof navigator !== "undefined" ? navigator.mediaSession : undefined;
+    if (!ms || !isAudio || !track) return;
+
+    if (typeof MediaMetadata !== "undefined") {
+      try {
+        ms.metadata = new MediaMetadata({
+          title: track.title,
+          artist: track.feedTitle,
+          artwork: track.artwork ? [{ src: track.artwork }] : [],
+        });
+      } catch {
+        // Ignore unsupported MediaMetadata environments.
+      }
+    }
+    try {
+      ms.playbackState = playing ? "playing" : "paused";
+    } catch {
+      // Ignore read-only playbackState in stubbed environments.
+    }
+
+    const bind = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null,
+    ) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Action unsupported by this browser/webview.
+      }
+    };
+
+    bind("play", () => setPlaying(true));
+    bind("pause", () => setPlaying(false));
+    bind("seekbackward", (details) => {
+      const offset = details?.seekOffset ?? 15;
+      const el = audioRef.current;
+      if (el) {
+        const next = Math.max(0, el.currentTime - offset);
+        el.currentTime = next;
+        setTime(next);
+        setCurrentTime(next);
+      }
+    });
+    bind("seekforward", (details) => {
+      const offset = details?.seekOffset ?? 30;
+      const el = audioRef.current;
+      if (el) {
+        const max =
+          Number.isFinite(el.duration) && el.duration > 0
+            ? el.duration
+            : Number.POSITIVE_INFINITY;
+        const next = Math.min(max, el.currentTime + offset);
+        el.currentTime = next;
+        setTime(next);
+        setCurrentTime(next);
+      }
+    });
+    bind("seekto", (details) => {
+      if (details?.seekTime != null && Number.isFinite(details.seekTime)) {
+        const el = audioRef.current;
+        if (el) {
+          const next = Math.max(0, details.seekTime);
+          el.currentTime = next;
+          setTime(next);
+          setCurrentTime(next);
+        }
+      }
+    });
+
+    return () => {
+      bind("play", null);
+      bind("pause", null);
+      bind("seekbackward", null);
+      bind("seekforward", null);
+      bind("seekto", null);
+    };
+  }, [isAudio, track, playing, setPlaying, setCurrentTime]);
 
   // Reset TTS error & ended flag whenever a new TTS session is loaded or closed.
   const ttsSessionKey = isTts ? `${track.articleId}:${track.bodyVersion}` : "";
@@ -273,26 +466,23 @@ export default function PlayerBar() {
 
   if (!track) return null;
 
-  // A finite, seekable upper bound. The element's `duration` is `Infinity`
-  // for a live stream and `NaN` before metadata loads — feeding either into
-  // the `<input type="range">` `max` makes the browser reject the attribute
-  // and fall back to its default max of 100, which pins the thumb to the far
-  // right and turns a drag into a meaningless 0–100s seek. `clock(duration)`
-  // still gets the raw value so an unknown total shows as "–:––".
   const seekMax = Number.isFinite(duration) && duration > 0 ? duration : 0;
   const seekable = seekMax > 0;
 
   const seek = (to: number) => {
     const el = audioRef.current;
-    if (el && isFinite(to)) {
-      el.currentTime = to;
-      setTime(to);
+    if (el && Number.isFinite(to)) {
+      const clamped = Math.max(0, to);
+      el.currentTime = clamped;
+      setTime(clamped);
+      setCurrentTime(clamped);
     }
   };
   const nudge = (delta: number) =>
-    seek(Math.min(seekMax || Infinity, Math.max(0, time + delta)));
+    seek(
+      Math.min(seekMax || Number.POSITIVE_INFINITY, Math.max(0, time + delta)),
+    );
   const cycleRate = () => {
-    // indexOf is -1 for an unknown rate, so this lands on the first entry.
     const i = PLAYBACK_RATES.indexOf(rate as (typeof PLAYBACK_RATES)[number]);
     setRate(PLAYBACK_RATES[(i + 1) % PLAYBACK_RATES.length]);
   };
@@ -319,9 +509,17 @@ export default function PlayerBar() {
   };
 
   const handleClose = () => {
+    persistCurrentPosition(activeArticleIdRef.current);
     speakTokenRef.current += 1;
     cancelSpeech();
+    setOpenMenu(null);
     close();
+  };
+
+  const handlePlayQueued = (item: AudioTrack) => {
+    removeFromQueue(item.articleId);
+    play(item);
+    setOpenMenu(null);
   };
 
   const playLabel = hasError
@@ -330,42 +528,153 @@ export default function PlayerBar() {
       ? t("player.pause")
       : t("player.play");
 
+  const sleepLabel =
+    sleepTimer?.mode === "end_of_episode"
+      ? t("player.sleepEndShort")
+      : sleepRemainingSec !== null
+        ? clock(sleepRemainingSec)
+        : null;
+
   return (
-    <div className="player-bar">
+    <div className="player-bar" ref={barRef}>
       {/* biome-ignore lint/a11y/useMediaCaption: pre-existing accessibility pattern preserved during Biome adoption */}
       <audio
         ref={audioRef}
-        onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
-        onLoadedMetadata={(e) => {
-          // The new src is ready: any further `pause` is now a genuine one
-          // (user / media key), so let `onPause` mirror it to the store.
-          loadingRef.current = false;
-          setDuration(e.currentTarget.duration);
-          // The element resets playbackRate to its default once new media is
-          // loaded — re-apply the chosen speed so a track switch keeps it.
-          e.currentTarget.playbackRate = rate;
+        onTimeUpdate={(e) => {
+          const cur = e.currentTarget.currentTime;
+          const dur = e.currentTarget.duration;
+          setTime(cur);
+          setCurrentTime(cur);
+          if (isAudio && track) {
+            const now = Date.now();
+            if (now - lastSavedAtRef.current >= SAVE_THROTTLE_MS) {
+              savePosition(
+                track.articleId,
+                cur,
+                Number.isFinite(dur) ? dur : undefined,
+              );
+              lastSavedAtRef.current = now;
+            }
+          }
         }}
-        onEnded={() => setPlaying(false)}
-        // The element's play state can change without the store driving it —
-        // hardware media keys (F8 / AirPods) and the macOS Now Playing widget
-        // pause/resume the <audio> directly. Mirror those back into the store
-        // so the play/pause button never shows the wrong icon (and a click is
-        // not wasted just re-syncing the state). Re-asserting the same value
-        // is a no-op for both the store and the play/pause effect.
+        onLoadedMetadata={(e) => {
+          loadingRef.current = false;
+          const dur = e.currentTarget.duration;
+          setDuration(dur);
+          setStoreDuration(dur);
+          e.currentTarget.playbackRate = rate;
+
+          if (isAudio && track) {
+            const pendingSeek = usePlayer.getState().seekTarget;
+            if (pendingSeek !== null) {
+              const clamped =
+                Number.isFinite(dur) && dur > 0
+                  ? Math.min(dur, Math.max(0, pendingSeek))
+                  : Math.max(0, pendingSeek);
+              e.currentTarget.currentTime = clamped;
+              setTime(clamped);
+              setCurrentTime(clamped);
+              clearSeekTarget();
+            } else {
+              const saved = getSavedPosition(track.articleId);
+              if (
+                saved !== null &&
+                saved > 0 &&
+                (!Number.isFinite(dur) || dur <= 0 || saved < dur - 15)
+              ) {
+                e.currentTarget.currentTime = saved;
+                setTime(saved);
+                setCurrentTime(saved);
+              }
+            }
+          }
+        }}
+        onEnded={() => {
+          if (isAudio && track) {
+            endedArticleIdRef.current = track.articleId;
+            clearSavedPosition(track.articleId);
+            const activeSleep = usePlayer.getState().sleepTimer;
+            if (activeSleep?.mode === "end_of_episode") {
+              clearSleepTimer();
+              setPlaying(false);
+              return;
+            }
+            const autoPlayNext = useUi.getState().prefs.podcastAutoPlayNext;
+            if (autoPlayNext) {
+              if (playNextFromQueue()) {
+                return;
+              }
+              if (track.feedId != null) {
+                const finishedId = track.articleId;
+                const feedId = track.feedId;
+                setPlaying(false);
+                void api
+                  .listArticles(
+                    { kind: "feed", value: feedId },
+                    false,
+                    null,
+                    false,
+                    40,
+                    0,
+                  )
+                  .then(async (items) => {
+                    if (!Array.isArray(items) || items.length < 2) return;
+                    const idx = items.findIndex((it) => it.id === finishedId);
+                    const nextSummary =
+                      idx >= 0 && idx + 1 < items.length
+                        ? items[idx + 1]
+                        : idx > 0
+                          ? items[idx - 1]
+                          : null;
+                    if (!nextSummary) return;
+                    const detail = await api.getArticle(nextSummary.id);
+                    const audio = detail.enclosures.find(
+                      (enc) =>
+                        enc.mimeType?.startsWith("audio") ||
+                        /\.(mp3|m4a|ogg|opus|wav|aac)(\?|$)/i.test(enc.url),
+                    );
+                    if (!audio) return;
+                    // Only start if the finished audio track is still the one
+                    // loaded — the user may have closed the player, switched
+                    // articles or started TTS while we were fetching.
+                    const cur = usePlayer.getState().track;
+                    if (
+                      !cur ||
+                      cur.kind !== "audio" ||
+                      cur.articleId !== finishedId
+                    ) {
+                      return;
+                    }
+                    usePlayer.getState().play({
+                      kind: "audio",
+                      articleId: detail.id,
+                      feedId: detail.feedId,
+                      title: detail.title,
+                      feedTitle: detail.feedTitle,
+                      src: audio.url,
+                      artwork: detail.imageUrl,
+                      durationSecs: detail.durationSecs ?? null,
+                    });
+                  })
+                  .catch(() => {});
+                return;
+              }
+            }
+          }
+          setPlaying(false);
+        }}
         onPlay={() => {
           loadingRef.current = false;
           if (isAudio) setPlaying(true);
         }}
         onPause={() => {
-          // `pause` also fires transiently while the element resets for a new
-          // src; that pause is internal, not a user/media-key pause, so it
-          // must not flip the store off (it would cancel the new track).
-          if (!loadingRef.current && isAudio) setPlaying(false);
+          if (!loadingRef.current && isAudio) {
+            if (track) persistCurrentPosition(track.articleId);
+            setPlaying(false);
+          }
         }}
         onError={() => {
           if (!isAudio) return;
-          // A bad enclosure URL or unsupported codec would otherwise leave
-          // the bar stuck at 0:00 with no hint of what went wrong.
           setFailed(true);
           setPlaying(false);
         }}
@@ -469,13 +778,9 @@ export default function PlayerBar() {
               max={seekMax}
               step={1}
               value={Math.min(time, seekMax)}
-              // A live stream / not-yet-loaded media has no finite length to
-              // seek within — leave the scrubber inert rather than letting it
-              // pretend an absolute position the element can't honour.
               disabled={!seekable}
               onChange={(e) => seek(Number(e.target.value))}
               aria-label={t("player.seek")}
-              // Announce the elapsed time, not the raw second count.
               aria-valuetext={clock(time)}
             />
             <span className="player-time">{clock(duration)}</span>
@@ -527,6 +832,174 @@ export default function PlayerBar() {
             </option>
           ))}
         </select>
+      )}
+
+      {isAudio && (
+        <div className="player-popover-wrap">
+          <button
+            type="button"
+            className={`player-btn player-pill-btn${sleepTimer ? " active" : ""}`}
+            onClick={() =>
+              setOpenMenu((prev) => (prev === "sleep" ? null : "sleep"))
+            }
+            title={t("player.sleepTimer")}
+            aria-label={t("player.sleepTimer")}
+            aria-expanded={openMenu === "sleep"}
+          >
+            <Icon name="clock" size={14} />
+            {sleepLabel && (
+              <span className="player-pill-text">{sleepLabel}</span>
+            )}
+          </button>
+          {openMenu === "sleep" && (
+            <div
+              className="player-popover player-sleep-popover"
+              role="menu"
+              aria-label={t("player.sleepTimer")}
+            >
+              <div className="player-popover-header">
+                <span>{t("player.sleepTimer")}</span>
+              </div>
+              <div className="player-sleep-options">
+                {SLEEP_PRESETS_MIN.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    role="menuitem"
+                    className="player-sleep-option"
+                    onClick={() => {
+                      setSleepTimerMinutes(m);
+                      setOpenMenu(null);
+                    }}
+                  >
+                    {t("player.sleepMinutes", { minutes: m })}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className={`player-sleep-option${sleepTimer?.mode === "end_of_episode" ? " active" : ""}`}
+                  onClick={() => {
+                    setSleepTimerEndOfEpisode();
+                    setOpenMenu(null);
+                  }}
+                >
+                  {t("player.sleepEndOfEpisode")}
+                </button>
+                {sleepTimer && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="player-sleep-option danger"
+                    onClick={() => {
+                      clearSleepTimer();
+                      setOpenMenu(null);
+                    }}
+                  >
+                    {t("player.sleepCancel")}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {isAudio && (
+        <div className="player-popover-wrap">
+          <button
+            type="button"
+            className={`player-btn player-pill-btn${queue.length > 0 ? " active" : ""}`}
+            onClick={() =>
+              setOpenMenu((prev) => (prev === "queue" ? null : "queue"))
+            }
+            title={t("player.queue")}
+            aria-label={t("player.queue")}
+            aria-expanded={openMenu === "queue"}
+          >
+            <Icon name="list" size={14} />
+            {queue.length > 0 && (
+              <span className="player-pill-text">{queue.length}</span>
+            )}
+          </button>
+          {openMenu === "queue" && (
+            <div
+              className="player-popover player-queue-popover"
+              role="dialog"
+              aria-label={t("player.queue")}
+            >
+              <div className="player-popover-header">
+                <span>
+                  {t("player.queue")}
+                  {queue.length > 0 ? ` (${queue.length})` : ""}
+                </span>
+                {queue.length > 0 && (
+                  <button
+                    type="button"
+                    className="player-popover-clear"
+                    onClick={clearQueue}
+                  >
+                    {t("player.queueClear")}
+                  </button>
+                )}
+              </div>
+              {queue.length === 0 ? (
+                <div className="player-popover-empty">
+                  {t("player.queueEmpty")}
+                </div>
+              ) : (
+                <ul className="player-queue-list">
+                  {queue.map((item, idx) => (
+                    <li key={item.articleId} className="player-queue-item">
+                      <button
+                        type="button"
+                        className="player-queue-play"
+                        onClick={() => handlePlayQueued(item)}
+                        title={item.title}
+                      >
+                        <span className="player-queue-title">{item.title}</span>
+                        <span className="player-queue-feed">
+                          {item.feedTitle}
+                        </span>
+                      </button>
+                      <div className="player-queue-actions">
+                        <button
+                          type="button"
+                          className="player-queue-act"
+                          disabled={idx === 0}
+                          onClick={() => moveQueueItem(idx, idx - 1)}
+                          aria-label={t("player.queueMoveUp")}
+                          title={t("player.queueMoveUp")}
+                        >
+                          <Icon name="arrow-up" size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="player-queue-act"
+                          disabled={idx === queue.length - 1}
+                          onClick={() => moveQueueItem(idx, idx + 1)}
+                          aria-label={t("player.queueMoveDown")}
+                          title={t("player.queueMoveDown")}
+                        >
+                          <Icon name="arrow-down" size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="player-queue-act"
+                          onClick={() => removeFromQueue(item.articleId)}
+                          aria-label={t("player.queueRemove")}
+                          title={t("player.queueRemove")}
+                        >
+                          <Icon name="x" size={12} />
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
       )}
 
       <button

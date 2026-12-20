@@ -4,6 +4,7 @@ export type SettingsSectionId =
   | "general"
   | "appearance"
   | "reading"
+  | "podcast"
   | "subscriptions"
   | "filters"
   | "triage"
@@ -110,6 +111,29 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "speech",
       "voice",
       "auto scroll",
+    ],
+  },
+  {
+    id: "podcast",
+    group: "reading",
+    labelKey: "settings.nav.podcast",
+    subKey: "settings.sub.podcast",
+    icon: "headphones",
+    keywords: [
+      "podcast",
+      "listen",
+      "transcript",
+      "subtitle",
+      "bilingual",
+      "auto translate",
+      "auto follow",
+      "guided reading",
+      "deep read",
+      "timestamp",
+      "auto play",
+      "queue",
+      "episode",
+      "audio",
     ],
   },
 

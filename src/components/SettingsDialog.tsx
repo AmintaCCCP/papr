@@ -71,7 +71,13 @@ import {
 import { formatShortcutKey, SHORTCUT_GROUPS } from "../lib/shortcuts";
 import { checkForUpdates } from "../lib/updater";
 import { usePlayer } from "../player";
-import { type OpenMode, READER_BOUNDS, useUi } from "../store";
+import {
+  type OpenMode,
+  type PodcastTab,
+  READER_BOUNDS,
+  type ReaderTranslationMode,
+  useUi,
+} from "../store";
 import { reportError, toast } from "../toast";
 import type {
   Feed,
@@ -211,6 +217,7 @@ export default function SettingsDialog({
       general: t("settings.sub.general"),
       appearance: t("settings.sub.appearance"),
       reading: t("settings.sub.reading"),
+      podcast: t("settings.sub.podcast"),
       subscriptions: t("settings.sub.subscriptions", { count: feedCount }),
       filters: t("settings.sub.filters"),
       triage: t("settings.sub.triage"),
@@ -412,6 +419,7 @@ export default function SettingsDialog({
             {section === "general" && <GeneralSection />}
             {section === "appearance" && <AppearanceSection />}
             {section === "reading" && <ReadingSection onToast={onToast} />}
+            {section === "podcast" && <PodcastSection />}
             {section === "triage" && (
               <TriageDedupSettingsSection onToast={onToast} />
             )}
@@ -1106,6 +1114,110 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
           desc={t("settings.reading.ttsAutoScrollDesc")}
         >
           <Toggle checked={autoScroll} onChange={setAutoScroll} />
+        </Row>
+      </div>
+    </>
+  );
+}
+
+/* ── podcast / listen-and-read ───────────────────────────── */
+
+function PodcastSection() {
+  const { t } = useTranslation();
+  const prefs = useUi((s) => s.prefs);
+  const setPref = useUi((s) => s.setPref);
+
+  return (
+    <>
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.podcast.subtitlesGroup")}
+        </h3>
+        <Row
+          label={t("settings.podcast.subtitleMode")}
+          desc={t("settings.podcast.subtitleModeDesc")}
+        >
+          <Select<ReaderTranslationMode>
+            value={prefs.podcastSubtitleMode}
+            options={[
+              { value: "original", label: t("reader.original") },
+              { value: "bilingual", label: t("reader.bilingual") },
+              { value: "translation", label: t("reader.translation") },
+            ]}
+            onChange={(v) => setPref({ podcastSubtitleMode: v })}
+          />
+        </Row>
+        <Row
+          label={t("settings.podcast.autoTranslate")}
+          desc={t("settings.podcast.autoTranslateDesc")}
+        >
+          <Toggle
+            checked={prefs.podcastAutoTranslate}
+            onChange={(v) => setPref({ podcastAutoTranslate: v })}
+          />
+        </Row>
+        <Row
+          label={t("settings.podcast.autoFollow")}
+          desc={t("settings.podcast.autoFollowDesc")}
+        >
+          <Toggle
+            checked={prefs.podcastAutoFollow}
+            onChange={(v) => setPref({ podcastAutoFollow: v })}
+          />
+        </Row>
+      </div>
+
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.podcast.studyGroup")}
+        </h3>
+        <Row
+          label={t("settings.podcast.studyTabsEnabled")}
+          desc={t("settings.podcast.studyTabsEnabledDesc")}
+        >
+          <Toggle
+            checked={prefs.podcastStudyTabsEnabled}
+            onChange={(v) => setPref({ podcastStudyTabsEnabled: v })}
+          />
+        </Row>
+        <Row
+          label={t("settings.podcast.defaultTab")}
+          desc={t("settings.podcast.defaultTabDesc")}
+        >
+          <Select<PodcastTab>
+            value={prefs.podcastDefaultTab}
+            options={[
+              { value: "shownotes", label: t("reader.podcastShowNotes") },
+              { value: "transcript", label: t("reader.podcastTranscript") },
+              { value: "guide", label: t("reader.podcastGuide") },
+              { value: "deepread", label: t("reader.podcastDeepRead") },
+            ]}
+            onChange={(v) => setPref({ podcastDefaultTab: v })}
+          />
+        </Row>
+        <Row
+          label={t("settings.podcast.showInlineTimestamps")}
+          desc={t("settings.podcast.showInlineTimestampsDesc")}
+        >
+          <Toggle
+            checked={prefs.podcastShowInlineTimestamps}
+            onChange={(v) => setPref({ podcastShowInlineTimestamps: v })}
+          />
+        </Row>
+      </div>
+
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.podcast.playbackGroup")}
+        </h3>
+        <Row
+          label={t("settings.podcast.autoPlayNext")}
+          desc={t("settings.podcast.autoPlayNextDesc")}
+        >
+          <Toggle
+            checked={prefs.podcastAutoPlayNext}
+            onChange={(v) => setPref({ podcastAutoPlayNext: v })}
+          />
         </Row>
       </div>
     </>
