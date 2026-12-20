@@ -124,6 +124,24 @@
         <article id="briefing-content" class="briefing-content"></article>
       </section>
 
+      <!-- Highlights View -->
+      <section id="highlights-view" class="view highlights-view">
+        <header class="top-bar">
+          <button id="highlights-back-btn" class="icon-btn back-btn" aria-label="Back">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="15 18 9 12 15 6" />
+            </svg>
+          </button>
+          <div id="highlights-head-title" class="reader-feed-name">Highlights</div>
+        </header>
+        <div id="highlights-connection-banner" class="connection-banner hidden" role="status" aria-live="polite">
+          <span class="connection-dot" aria-hidden="true"></span>
+          <span class="connection-text"></span>
+          <button type="button" class="connection-retry-btn"></button>
+        </div>
+        <div id="highlights-list" class="highlights-list"></div>
+      </section>
+
       <!-- Reader View -->
       <section id="reader-view" class="view">
         <header class="top-bar reader-top-bar">
@@ -151,6 +169,10 @@
           </div>
         </header>
 
+        <div id="reader-progress" class="reader-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Reading progress">
+          <div id="reader-progress-fill" class="reader-progress-fill"></div>
+        </div>
+
         <div id="reader-connection-banner" class="connection-banner hidden" role="status" aria-live="polite">
           <span class="connection-dot" aria-hidden="true"></span>
           <span class="connection-text"></span>
@@ -160,6 +182,13 @@
         <main id="reader-scroll" class="reader-scroll">
           <article id="reader-article" class="reader-article"></article>
         </main>
+
+        <button id="reader-back-to-top" class="reader-back-to-top hidden" type="button" aria-label="Back to top">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="12" y1="19" x2="12" y2="5" />
+            <polyline points="5 12 12 5 19 12" />
+          </svg>
+        </button>
 
         <footer class="reader-bottom-bar">
           <!-- Prev / next article: outer columns of the bar (list edges

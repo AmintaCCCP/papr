@@ -22,6 +22,11 @@
   --toast-bg: rgba(26, 24, 22, 0.92);
   --toast-text: #fbf9f3;
   --toast-link: #ffd2bd;
+  --hl-yellow: #c8962e;
+  --hl-green: #3c8256;
+  --hl-blue: #3872a8;
+  --hl-pink: #b84a68;
+  --hl-purple: #7d58a8;
   --ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans", sans-serif;
   --serif: Georgia, "Iowan Old Style", "Songti SC", "Hiragino Mincho ProN", serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -62,12 +67,27 @@
     --toast-bg: #ebe7e4;
     --toast-text: #1a1816;
     --toast-link: #96432b;
+    --hl-yellow: #e0b34c;
+    --hl-green: #5ea87a;
+    --hl-blue: #6aa2d8;
+    --hl-pink: #d97592;
+    --hl-purple: #a584cc;
   }
 }
 
 * {
   box-sizing: border-box;
   -webkit-tap-highlight-color: transparent;
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 *::-webkit-scrollbar {
@@ -198,22 +218,24 @@ html.is-standalone .app-shell {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: calc(10px + var(--safe-top)) calc(12px + var(--safe-right)) 10px calc(12px + var(--safe-left));
+  gap: 6px;
+  padding: calc(8px + var(--safe-top)) calc(8px + var(--safe-right)) 8px calc(8px + var(--safe-left));
   background: var(--bg);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
-  min-height: calc(52px + var(--safe-top));
+  min-height: calc(56px + var(--safe-top));
 }
 
 .top-title-btn {
   flex: 1;
   min-width: 0;
+  min-height: 44px;
   display: inline-flex;
   align-items: center;
   justify-content: flex-start;
   gap: 5px;
   border: none;
+  border-radius: 10px;
   background: transparent;
   color: var(--text);
   font-size: 17px;
@@ -236,8 +258,10 @@ html.is-standalone .app-shell {
 }
 
 .icon-btn {
-  width: 38px;
-  height: 38px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   border-radius: 10px;
   border: none;
   background: transparent;
@@ -278,14 +302,13 @@ html.is-standalone .app-shell {
 
 .search-input {
   width: 100%;
-  height: 36px;
+  min-height: 44px;
   border-radius: 10px;
   border: 1px solid var(--control-border);
   background: var(--bg-elevated);
   color: var(--text);
   padding: 0 12px;
   font-size: 15px;
-  outline: none;
   -webkit-appearance: none;
 }
 
@@ -316,11 +339,13 @@ html.is-standalone .app-shell {
 
 .dedup-cancel {
   flex-shrink: 0;
+  min-width: 44px;
+  min-height: 44px;
   border: 1px solid var(--control-border);
   background: var(--bg-surface);
   color: var(--text);
   font-size: 13px;
-  padding: 4px 10px;
+  padding: 8px 14px;
   border-radius: 8px;
   cursor: pointer;
 }
@@ -534,6 +559,7 @@ html.is-standalone .app-shell {
 
 .nav-item {
   width: 100%;
+  min-height: 44px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -576,10 +602,10 @@ html.is-standalone .app-shell {
 
 .nav-folder-toggle,
 .nav-folder-spacer {
-  width: 38px;
-  height: 38px;
-  min-width: 36px;
-  min-height: 36px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   flex-shrink: 0;
 }
 
@@ -639,6 +665,21 @@ html.is-standalone .app-shell {
 }
 
 /* ── Reader ── */
+.reader-progress {
+  width: 100%;
+  height: 2px;
+  background: var(--hover);
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.reader-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: var(--accent);
+  transition: width 0.12s linear;
+}
+
 .reader-feed-name {
   flex: 1;
   min-width: 0;
@@ -658,7 +699,34 @@ html.is-standalone .app-shell {
   /* The bottom bar is a flex sibling, so the scroll box already ends above
      it, and the bar's own padding carries --safe-bottom. Adding the inset here
      again left a dead strip above the bar on notched devices. */
-  padding: 18px calc(18px + var(--safe-right)) 24px calc(18px + var(--safe-left));
+  padding: 18px calc(18px + var(--safe-right)) 32px calc(18px + var(--safe-left));
+}
+
+.reader-back-to-top {
+  position: absolute;
+  right: calc(16px + var(--safe-right));
+  bottom: calc(74px + var(--safe-bottom));
+  z-index: 10;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  box-shadow: 0 4px 16px rgba(26, 24, 22, 0.14);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.reader-back-to-top:active {
+  transform: scale(0.94);
+  background: var(--bg-surface);
+  color: var(--text);
 }
 
 .reader-article {
@@ -673,6 +741,22 @@ html.is-standalone .app-shell {
   font-weight: 600;
   line-height: 1.26;
   letter-spacing: -0.015em;
+  overflow-wrap: break-word;
+}
+
+.reader-title.has-bilingual-sub {
+  margin-bottom: 6px;
+}
+
+.reader-title-tr {
+  margin: 0 0 12px;
+  font-family: var(--serif);
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  color: var(--text-muted);
+  overflow-wrap: break-word;
 }
 
 .reader-byline {
@@ -798,8 +882,57 @@ html.is-standalone .app-shell {
   font-weight: 600;
   letter-spacing: -0.02em;
   width: auto;
-  min-width: 36px;
+  min-width: 44px;
   padding: 0 8px;
+}
+
+/* Editorial Quiet interleaved bilingual blocks: separated purely by
+   typographic weight, muted ink, and vertical rhythm — no boxes or cards. */
+.reader-content .papr-bilingual-tr {
+  color: var(--text-muted);
+  font-size: 0.94em;
+  line-height: 1.65;
+  margin: -0.55em 0 1.25em;
+  overflow-wrap: break-word;
+}
+
+.reader-content .papr-bilingual-tr > :first-child {
+  margin-top: 0;
+}
+
+.reader-content .papr-bilingual-tr > :last-child {
+  margin-bottom: 0;
+}
+
+.reader-content .papr-bilingual-heading {
+  color: var(--text-muted);
+  font-weight: 500;
+  font-size: 0.98em;
+  margin: -0.35em 0 0.95em;
+}
+
+.reader-content .papr-bilingual-li {
+  margin: 0.22em 0 0.35em;
+  color: var(--text-muted);
+}
+
+.reader-content .papr-bilingual-quote {
+  color: var(--text-muted);
+  font-style: italic;
+  margin: -0.35em 0 1.2em;
+  padding-left: 1.1em;
+}
+
+.reader-content .papr-bilingual-caption {
+  color: var(--text-muted);
+  font-size: 0.92em;
+  margin: 0.3em 0 0;
+}
+
+.reader-content .papr-bilingual-tweet-tr {
+  color: var(--text-muted);
+  font-size: 0.95em;
+  margin: 0.55em 0 0;
 }
 
 .typo-sheet-body {
@@ -1166,14 +1299,15 @@ html.is-standalone .app-shell {
 
 .briefing-days button {
   flex: 1;
-  min-height: 34px;
-  padding: 6px 10px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 8px 10px;
   border: 1px solid var(--control-border);
   border-radius: 999px;
   background: transparent;
   color: var(--text-muted);
   font-family: var(--ui);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 550;
   cursor: pointer;
   white-space: nowrap;
@@ -1188,8 +1322,8 @@ html.is-standalone .app-shell {
 .briefing-scope {
   flex: 1 1 0;
   min-width: 0;
-  min-height: 36px;
-  padding: 7px 10px;
+  min-height: 44px;
+  padding: 8px 10px;
   border: 1px solid var(--control-border);
   border-radius: 8px;
   background: var(--bg-surface);
@@ -1200,8 +1334,9 @@ html.is-standalone .app-shell {
 
 .briefing-generate {
   flex-shrink: 0;
-  min-height: 36px;
-  padding: 7px 14px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 8px 14px;
   border: none;
   border-radius: 8px;
   background: var(--accent);
@@ -1314,6 +1449,107 @@ html.is-standalone .app-shell {
 
 .briefing-prose a {
   color: var(--accent);
+}
+
+/* ── Highlights View (Read-only) ── */
+.highlights-view {
+  z-index: 3;
+  transform: translateX(100%);
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.highlights-view.active {
+  transform: translateX(0);
+}
+
+.highlights-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px calc(16px + var(--safe-right)) calc(28px + var(--safe-bottom)) calc(16px + var(--safe-left));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.highlight-card {
+  width: 100%;
+  min-height: 44px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-family: var(--ui);
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: background-color 0.12s ease;
+}
+
+.highlight-card:active {
+  background: var(--bg-elevated);
+}
+
+.highlight-quote {
+  margin: 0;
+  padding: 2px 0 2px 12px;
+  border-left: 3px solid var(--hl-yellow);
+  font-family: var(--serif);
+  font-size: 16px;
+  line-height: 1.55;
+  color: var(--text);
+  overflow-wrap: break-word;
+}
+
+.highlight-quote[data-color="green"] {
+  border-left-color: var(--hl-green);
+}
+
+.highlight-quote[data-color="blue"] {
+  border-left-color: var(--hl-blue);
+}
+
+.highlight-quote[data-color="pink"] {
+  border-left-color: var(--hl-pink);
+}
+
+.highlight-quote[data-color="purple"] {
+  border-left-color: var(--hl-purple);
+}
+
+.highlight-note {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  overflow-wrap: break-word;
+}
+
+.highlight-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-faint);
+  min-width: 0;
+}
+
+.highlight-source {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.highlight-time {
+  flex-shrink: 0;
 }
 
 /* ── Connection Status Banner ── */
@@ -1557,7 +1793,6 @@ html.is-standalone .app-shell {
   padding: 0 12px;
   font-size: 15px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  outline: none;
 }
 
 .pair-input:focus {
@@ -1595,5 +1830,28 @@ html.is-standalone .app-shell {
 
   .nav-folder-btn.active {
     background: transparent;
+  }
+}
+
+/* ── Reduced Motion ── */
+@media (prefers-reduced-motion: reduce) {
+  .view,
+  .briefing-view,
+  .highlights-view,
+  .drawer,
+  .article-card,
+  .highlight-card,
+  .bar-btn,
+  .nav-folder-toggle svg,
+  .reader-progress-fill,
+  .reader-back-to-top {
+    transition: none !important;
+  }
+
+  .icon-btn.spinning svg,
+  .connection-banner.is-reconnecting .connection-dot,
+  .skeleton-line,
+  .skeleton-thumb {
+    animation: none !important;
   }
 }
