@@ -405,6 +405,9 @@ interface UiState {
     translate: boolean;
     /** The article these flags were computed for (null when none). */
     articleId: number | null;
+    /** False while Reader is unmounted (e.g. the briefing view is open):
+     *  its view-specific flags must not hide commands then. */
+    mounted: boolean;
   };
   /** A covering modal (subscribe / settings / explore …) is open. The reader's
    *  original-page view is a native child webview that floats above the whole
@@ -768,6 +771,7 @@ export const useUi = create<UiState>((set, get) => ({
     outline: false,
     translate: false,
     articleId: null,
+    mounted: false,
   },
   topicViewMode:
     localStorage.getItem("topicViewMode") === "timeline" ? "timeline" : "list",

@@ -242,9 +242,15 @@ export default function CommandPalette({
   // would let the user pick a command that silently does nothing — so hide it
   // when there is no article to summarise.
   const hasArticle = useUi((s) => s.selectedArticleId != null);
+  // Reader publishes these flags only while mounted for the selected article.
+  // While it is unmounted (briefing view), App.handleCommand closes the
+  // briefing and re-dispatches after the remount, so don't filter on a
+  // snapshot from before the unmount — the remounted Reader may reset its view.
   const readerCaps = useUi((s) => s.readerCapabilities);
   const readerCapsMatch = useUi(
-    (s) => s.readerCapabilities.articleId === s.selectedArticleId,
+    (s) =>
+      s.readerCapabilities.mounted &&
+      s.readerCapabilities.articleId === s.selectedArticleId,
   );
   const searchMode = useUi((s) => s.prefs.searchMode);
   const setPref = useUi((s) => s.setPref);

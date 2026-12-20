@@ -6076,18 +6076,66 @@ pub fn list_all_highlights_page(
          LIMIT ?1 OFFSET ?2",
     )?;
     let rows = stmt
-        .query_map(params![limit, offset], |r| {
-            Ok(HighlightWithArticle {
-                highlight: row_to_highlight(r)?,
-                article_title: r.get(9)?,
-                article_url: r.get(10)?,
-                feed_id: r.get(11)?,
-                feed_title: r.get(12)?,
-                published_at: r.get(13)?,
-            })
-        })?
+        .query_map(params![limit, offset], highlight_with_article_row)?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn highlight_with_article_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<HighlightWithArticle> {
+    Ok(HighlightWithArticle {
+        highlight: row_to_highlight(r)?,
+        article_title: r.get(9)?,
+        article_url: r.get(10)?,
+        feed_id: r.get(11)?,
+        feed_title: r.get(12)?,
+        published_at: r.get(13)?,
+    })
+}
+
+/// A page of [`list_all_highlights`] strictly older than a `(created_at, id)`
+/// cursor. Cursor pagination keeps working when rows are deleted between
+/// requests: the cursor points at the last returned row instead of a mutable
+/// OFFSET that would shift and skip rows.
+pub fn list_all_highlights_cursor(
+    conn: &Connection,
+    limit: i64,
+    before: Option<(&str, i64)>,
+) -> AppResult<Vec<HighlightWithArticle>> {
+    const BASE: &str = "SELECT h.id, h.article_id, h.quote, h.prefix, h.suffix, h.text_offset,
+                h.color, h.note, h.created_at,
+                COALESCE(a.title, ''), a.url, COALESCE(a.feed_id, 0),
+                COALESCE(f.title, ''), a.published_at
+         FROM highlights h
+         LEFT JOIN articles a ON a.id = h.article_id
+         LEFT JOIN feeds f ON f.id = a.feed_id";
+    let mut out = Vec::new();
+    match before {
+        Some((created_at, id)) => {
+            let mut stmt = conn.prepare(&format!(
+                "{BASE} WHERE (h.created_at, h.id) < (?1, ?2)
+                 ORDER BY h.created_at DESC, h.id DESC LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map(
+                params![created_at, id, limit],
+                highlight_with_article_row,
+            )?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(&format!(
+                "{BASE} ORDER BY h.created_at DESC, h.id DESC LIMIT ?1"
+            ))?;
+            let rows = stmt.query_map(params![limit], highlight_with_article_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// True when an article with this id exists (used by the LAN API to return a

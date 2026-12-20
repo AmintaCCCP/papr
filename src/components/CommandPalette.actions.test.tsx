@@ -61,6 +61,7 @@ describe("CommandPalette actions & cross-platform hints", () => {
         outline: false,
         translate: false,
         articleId: null,
+        mounted: false,
       },
     });
   });
@@ -100,6 +101,7 @@ describe("CommandPalette actions & cross-platform hints", () => {
         outline: true,
         translate: true,
         articleId: 42,
+        mounted: true,
       },
     });
     const onAction = vi.fn<(a: CommandAction) => void>();
@@ -130,6 +132,7 @@ describe("CommandPalette actions & cross-platform hints", () => {
         outline: false,
         translate: true,
         articleId: 42,
+        mounted: true,
       },
     });
     renderPalette();
@@ -147,6 +150,24 @@ describe("CommandPalette actions & cross-platform hints", () => {
         outline: false,
         translate: false,
         articleId: 7,
+        mounted: true,
+      },
+    });
+    renderPalette();
+    expect(screen.getByText("Read article aloud")).toBeTruthy();
+    expect(screen.getByText("Toggle article outline")).toBeTruthy();
+    expect(screen.getByText("Toggle translation / bilingual")).toBeTruthy();
+  });
+
+  it("does not hide reader commands while Reader is unmounted", () => {
+    useUi.setState({
+      selectedArticleId: 42,
+      readerCapabilities: {
+        readAloud: false,
+        outline: false,
+        translate: false,
+        articleId: 42,
+        mounted: false,
       },
     });
     renderPalette();

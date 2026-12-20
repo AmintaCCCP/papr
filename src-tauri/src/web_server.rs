@@ -904,6 +904,27 @@ async fn serve_highlights(db: &db::DbPool, params: &HashMap<String, String>) -> 
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0)
         .max(0);
+    // Cursor form `<createdAt>|<id>` (from the last item of the previous
+    // page): stable when rows are deleted between requests, unlike `offset`.
+    let cursor = params.get("cursor").and_then(|raw| {
+        let (created_at, id) = raw.rsplit_once('|')?;
+        let id = id.parse::<i64>().ok()?;
+        if created_at.is_empty() {
+            return None;
+        }
+        Some((created_at.to_string(), id))
+    });
+    if let Some((created_at, before_id)) = cursor {
+        return match db
+            .read(move |conn| {
+                db::list_all_highlights_cursor(conn, limit, Some((&created_at, before_id)))
+            })
+            .await
+        {
+            Ok(list) => json_resp(StatusCode::OK, &list),
+            Err(e) => err_resp(e),
+        };
+    }
     match db
         .read(move |conn| db::list_all_highlights_page(conn, limit, offset))
         .await
@@ -2448,6 +2469,30 @@ mod tests {
             .to_bytes();
         let page_json: Value = serde_json::from_slice(&page_bytes).unwrap();
         assert_eq!(page_json.as_array().map(Vec::len), Some(1));
+
+        // Cursor pagination: the next page starts strictly after the row the
+        // previous page ended on (stable even if that row is later deleted).
+        let first = &all_arr[0];
+        let mut cursor_params = HashMap::new();
+        cursor_params.insert("limit".to_string(), "1".to_string());
+        cursor_params.insert(
+            "cursor".to_string(),
+            format!(
+                "{}|{}",
+                first["createdAt"].as_str().unwrap(),
+                first["id"].as_i64().unwrap()
+            ),
+        );
+        let cursor_resp = serve_highlights(&pool, &cursor_params).await;
+        assert_eq!(cursor_resp.status(), StatusCode::OK);
+        let cursor_bytes = http_body_util::BodyExt::collect(cursor_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let cursor_json: Value = serde_json::from_slice(&cursor_bytes).unwrap();
+        let cursor_arr = cursor_json.as_array().unwrap();
+        assert_eq!(cursor_arr.len(), 1);
+        assert_ne!(cursor_arr[0]["id"].as_i64(), first["id"].as_i64());
 
         // GET /api/articles/:id/highlights returns only highlights for that article.
         let one_resp = serve_article_highlights(&pool, art2_id).await;

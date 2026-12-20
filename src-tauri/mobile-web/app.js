@@ -537,7 +537,7 @@
     loadingHighlights: false,
     highlightsLoadingMore: false,
     highlightsHasMore: false,
-    highlightsNextOffset: 0,
+    highlightsCursor: null,
     highlightsError: null,
   };
   applyDocumentLang(state.lang);
@@ -3188,7 +3188,6 @@
 
   async function loadHighlights(reset = true) {
     const seq = ++highlightsListSeq;
-    const offset = reset ? 0 : state.highlightsNextOffset;
     if (reset) {
       state.loadingHighlights = true;
       state.highlightsError = null;
@@ -3198,17 +3197,21 @@
       renderHighlights();
     }
     try {
+      const cursor = reset ? null : state.highlightsCursor;
       const raw = await apiFetch(
-        `/api/highlights?limit=${HIGHLIGHTS_PAGE_SIZE + 1}&offset=${offset}`,
+        `/api/highlights?limit=${HIGHLIGHTS_PAGE_SIZE + 1}${
+          cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""
+        }`,
       );
       if (seq !== highlightsListSeq) return;
       const rows = Array.isArray(raw) ? raw : [];
       // The extra row tells us whether another page exists without an empty
-      // trailing "Load more" click, and without relying on the deduped display
-      // length (concurrent inserts could otherwise leave the offset stalled).
+      // trailing "Load more" click. Cursor paging also survives rows being
+      // deleted between requests (an OFFSET would shift and skip items).
       const hasMore = rows.length > HIGHLIGHTS_PAGE_SIZE;
       const items = hasMore ? rows.slice(0, HIGHLIGHTS_PAGE_SIZE) : rows;
-      state.highlightsNextOffset = offset + items.length;
+      const last = items[items.length - 1];
+      state.highlightsCursor = last ? `${last.createdAt}|${last.id}` : null;
       state.highlightsHasMore = hasMore;
       state.highlightsError = null;
       if (reset) {

@@ -331,7 +331,7 @@ describe("WCAG 2.2 contrast helpers", () => {
 });
 
 describe("Highlight colour token mapping", () => {
-  it("maps every highlight palette key to its own light and dark theme token", () => {
+  it("maps every highlight palette key to its own token in all six themes", () => {
     expect(HIGHLIGHT_COLORS.map((c) => c.key)).toEqual([
       "yellow",
       "green",
@@ -339,13 +339,25 @@ describe("Highlight colour token mapping", () => {
       "pink",
       "purple",
     ]);
-    for (const { key, bg } of HIGHLIGHT_COLORS) {
-      expect(bg).toBe(`var(--hl-${key}-bg)`);
-      // One definition in :root (light) and one in [data-mode="dark"] — a
-      // swapped or missing token would leave one of the modes unstyled.
-      expect(
-        stylesCss.match(new RegExp(`--hl-${key}-bg\\s*:`, "g")),
-      ).toHaveLength(2);
+    const themes: Array<[PaletteName, ModeName]> = [
+      ["paper", "light"],
+      ["paper", "dark"],
+      ["frost", "light"],
+      ["frost", "dark"],
+      ["contrast", "light"],
+      ["contrast", "dark"],
+    ];
+    for (const [palette, mode] of themes) {
+      const tokens = resolveDesktopTokens(palette, mode);
+      for (const { key, bg } of HIGHLIGHT_COLORS) {
+        expect(bg).toBe(`var(--hl-${key}-bg)`);
+        // Per-theme resolution ignores comments and catches a token missing
+        // (or misspelled) in any one palette/mode block, not just a count.
+        expect(
+          tokens[`--hl-${key}-bg`],
+          `${palette}/${mode} --hl-${key}-bg`,
+        ).toBeTruthy();
+      }
     }
   });
 });
