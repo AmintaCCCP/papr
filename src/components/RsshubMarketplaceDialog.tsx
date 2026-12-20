@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
@@ -9,6 +10,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { renderRsshubMarkdown } from "../lib/markdown";
 import { registerOverlayEscape } from "../lib/overlay";
 import {
   catalogCategories,
@@ -507,6 +509,48 @@ function MarketTab({
   );
 }
 
+/** Open external links inside RSSHub Markdown descriptions via Tauri's opener
+ *  instead of navigating the webview in place. */
+function rsshubLinkClick(e: React.MouseEvent) {
+  const link = (e.target as HTMLElement).closest("a");
+  if (!link) return;
+  const href = link.getAttribute("href");
+  if (!href) return;
+  e.preventDefault();
+  if (/^(https?:|mailto:)/i.test(link.href)) {
+    openUrl(link.href).catch(() => {});
+  }
+}
+
+const RsshubMarkdown = memo(function RsshubMarkdown({
+  content,
+  className,
+}: {
+  content: string;
+  className: string;
+}) {
+  const html = useMemo(() => renderRsshubMarkdown(content), [content]);
+  return (
+    // biome-ignore lint/a11y/useKeyWithClickEvents: delegated external link click handler matching AIChatPanel/AIBriefingView
+    // biome-ignore lint/a11y/noStaticElementInteractions: delegated external link click handler matching AIChatPanel/AIBriefingView
+    <div
+      className={`rsshub-md ${className}`}
+      onClick={rsshubLinkClick}
+      // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
+      dangerouslySetInnerHTML={{ __html: html }}
+    />
+  );
+});
+
+/** Only use short single-line text as an `<input>` placeholder; multi-line
+ *  Markdown tables/docs belong in the rendered description below the input. */
+function inputPlaceholder(text: string | null | undefined): string {
+  if (!text) return "";
+  const trimmed = text.trim();
+  if (trimmed.includes("\n") || trimmed.includes("|")) return "";
+  return trimmed;
+}
+
 /** The detail pane: description, parameter form, environment form, and the
  *  install / install-and-subscribe / test actions. */
 function RouteDetail({
@@ -525,6 +569,7 @@ function RouteDetail({
   const { t } = useTranslation();
   const qc = useQueryClient();
   const actions = useArticleActions();
+  const idPrefix = useId();
 
   const params = useMemo(() => extractParams(hit.routePath), [hit.routePath]);
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
@@ -614,7 +659,10 @@ function RouteDetail({
         <h3>{hit.route.name || hit.routePath}</h3>
       </div>
       {hit.route.description && (
-        <p className="rsshub-detail-desc">{hit.route.description}</p>
+        <RsshubMarkdown
+          content={hit.route.description}
+          className="rsshub-detail-desc"
+        />
       )}
       {unsupported && (
         <p className="rsshub-detail-warn">
@@ -640,31 +688,37 @@ function RouteDetail({
       {params.length > 0 && (
         <div className="rsshub-form">
           <h4>{t("settings.rsshub.paramsTitle")}</h4>
-          {params.map((p) => (
-            <label key={p.name} className="rsshub-field">
-              <span className="rsshub-field-label">
-                {p.name}
-                {p.optional && (
-                  <em className="rsshub-optional">
-                    {t("settings.rsshub.optional")}
-                  </em>
+          {params.map((p) => {
+            const inputId = `${idPrefix}-param-${p.name}`;
+            const paramDesc = hit.route.parameters?.[p.name];
+            return (
+              <div key={p.name} className="rsshub-field">
+                <label htmlFor={inputId} className="rsshub-field-label">
+                  {p.name}
+                  {p.optional && (
+                    <em className="rsshub-optional">
+                      {t("settings.rsshub.optional")}
+                    </em>
+                  )}
+                </label>
+                <input
+                  id={inputId}
+                  value={paramValues[p.name] ?? ""}
+                  onChange={(e) =>
+                    setParamValues((v) => ({ ...v, [p.name]: e.target.value }))
+                  }
+                  placeholder={inputPlaceholder(paramDesc)}
+                  {...NO_AUTOCORRECT}
+                />
+                {paramDesc && (
+                  <RsshubMarkdown
+                    content={paramDesc}
+                    className="rsshub-field-hint"
+                  />
                 )}
-              </span>
-              <input
-                value={paramValues[p.name] ?? ""}
-                onChange={(e) =>
-                  setParamValues((v) => ({ ...v, [p.name]: e.target.value }))
-                }
-                placeholder={hit.route.parameters?.[p.name] ?? ""}
-                {...NO_AUTOCORRECT}
-              />
-              {hit.route.parameters?.[p.name] && (
-                <span className="rsshub-field-hint">
-                  {hit.route.parameters[p.name]}
-                </span>
-              )}
-            </label>
-          ))}
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -674,30 +728,37 @@ function RouteDetail({
             {t("settings.rsshub.envTitle")}
             <Icon name="settings" size={12} />
           </h4>
-          {envItems.map((item) => (
-            <label key={item.name} className="rsshub-field">
-              <span className="rsshub-field-label">
-                {item.name}
-                {item.optional && (
-                  <em className="rsshub-optional">
-                    {t("settings.rsshub.optional")}
-                  </em>
+          {envItems.map((item) => {
+            const inputId = `${idPrefix}-env-${item.name}`;
+            return (
+              <div key={item.name} className="rsshub-field">
+                <label htmlFor={inputId} className="rsshub-field-label">
+                  {item.name}
+                  {item.optional && (
+                    <em className="rsshub-optional">
+                      {t("settings.rsshub.optional")}
+                    </em>
+                  )}
+                </label>
+                <input
+                  id={inputId}
+                  type="password"
+                  value={envValues[item.name] ?? ""}
+                  onChange={(e) =>
+                    setEnvValues((v) => ({ ...v, [item.name]: e.target.value }))
+                  }
+                  placeholder={inputPlaceholder(item.description)}
+                  {...NO_AUTOCORRECT}
+                />
+                {item.description && (
+                  <RsshubMarkdown
+                    content={item.description}
+                    className="rsshub-field-hint"
+                  />
                 )}
-              </span>
-              <input
-                type="password"
-                value={envValues[item.name] ?? ""}
-                onChange={(e) =>
-                  setEnvValues((v) => ({ ...v, [item.name]: e.target.value }))
-                }
-                placeholder={item.description ?? ""}
-                {...NO_AUTOCORRECT}
-              />
-              {item.description && (
-                <span className="rsshub-field-hint">{item.description}</span>
-              )}
-            </label>
-          ))}
+              </div>
+            );
+          })}
         </div>
       )}
 
