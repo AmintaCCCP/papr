@@ -198,6 +198,12 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
         labelKey: "settings.shortcuts.openSettings",
         keys: ["Mod", ","],
       },
+      {
+        id: "keyboard-shortcuts",
+        category: "global",
+        labelKey: "settings.shortcuts.keyboardShortcuts",
+        keys: ["?"],
+      },
     ],
   },
 ] as const;
@@ -225,4 +231,19 @@ export function formatShortcutKey(
     default:
       return token;
   }
+}
+
+/**
+ * Format a sequence of shortcut tokens into a single compact hint string for
+ * the active OS (e.g. `⌘K` / `⇧A` on macOS, `Ctrl+K` / `Shift+A` on
+ * Windows and Linux).
+ */
+export function formatShortcutKeys(
+  keys: readonly ShortcutKeyToken[],
+  mac = isMac,
+): string {
+  if (keys.length === 0) return "";
+  return keys
+    .map((token) => formatShortcutKey(token, mac))
+    .join(mac ? "" : "+");
 }

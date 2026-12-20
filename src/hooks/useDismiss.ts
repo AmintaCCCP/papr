@@ -5,7 +5,7 @@
 // opened the popover does not immediately close it. Centralised here.
 
 import { type RefObject, useEffect } from "react";
-import { isComposingKey } from "../lib/ime";
+import { registerOverlayEscape } from "../lib/overlay";
 
 interface Options {
   /** Also dismiss when focus leaves the popover subtree (Tab past the last
@@ -25,24 +25,20 @@ export function useDismiss(
     const onDown = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) onClose();
     };
-    const onKey = (e: KeyboardEvent) => {
-      // Skip the Escape that only cancels an IME candidate window — a
-      // popover over an input (tag picker, share menu) must survive it.
-      e.key === "Escape" && !isComposingKey(e) && onClose();
-    };
     const onBlur = (e: FocusEvent) => {
       const next = e.relatedTarget as Node | null;
       if (next && !ref.current?.contains(next)) onClose();
     };
+    let unregisterEscape: (() => void) | null = null;
     const tm = window.setTimeout(() => {
       document.addEventListener("mousedown", onDown);
-      window.addEventListener("keydown", onKey);
+      unregisterEscape = registerOverlayEscape(onClose);
       if (onFocusOut) document.addEventListener("focusout", onBlur);
     }, 0);
     return () => {
       window.clearTimeout(tm);
       document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      unregisterEscape?.();
       document.removeEventListener("focusout", onBlur);
     };
   }, [ref, onClose, onFocusOut]);

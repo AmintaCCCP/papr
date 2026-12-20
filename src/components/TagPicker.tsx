@@ -88,7 +88,12 @@ export default function TagPicker({
   });
 
   return (
-    <div className="tag-picker" ref={ref} style={{ left, top }}>
+    <div
+      className="tag-picker"
+      data-papr-overlay="popover"
+      ref={ref}
+      style={{ left, top }}
+    >
       <div className="tag-picker-head">{t("tagPicker.title")}</div>
       <div className="tag-picker-list">
         {(tags.data ?? []).map((tag) => {

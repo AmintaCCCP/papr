@@ -1,0 +1,74 @@
+{
+  "extName": {
+    "message": "Papr — Feed Finder",
+    "description": "Extension name shown in browser extension management."
+  },
+  "extDescription": {
+    "message": "Detect RSS / Atom / JSON feeds on any page and subscribe in the Papr desktop app with one click.",
+    "description": "Extension description shown in browser extension management."
+  },
+  "actionDefaultTitle": {
+    "message": "Papr — Feed Finder",
+    "description": "Default toolbar button tooltip."
+  },
+  "badgeTitleOne": {
+    "message": "1 feed found — open Papr",
+    "description": "Toolbar tooltip when 1 feed is detected on the current tab."
+  },
+  "badgeTitleMany": {
+    "message": "$COUNT$ feeds found — open Papr",
+    "description": "Toolbar tooltip when multiple feeds are detected on the current tab.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "badgeTitleNone": {
+    "message": "Papr — no feeds on this page",
+    "description": "Toolbar tooltip when no feeds are detected on the current tab."
+  },
+  "popupLooking": {
+    "message": "Looking for feeds…",
+    "description": "Initial loading subtitle in the popup header."
+  },
+  "popupNoFeeds": {
+    "message": "No feeds found",
+    "description": "Popup header subtitle when no feeds are found."
+  },
+  "popupFeedsOne": {
+    "message": "1 feed on this page",
+    "description": "Popup header subtitle when 1 feed is found."
+  },
+  "popupFeedsMany": {
+    "message": "$COUNT$ feeds on this page",
+    "description": "Popup header subtitle when multiple feeds are found.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "popupEmpty": {
+    "message": "No feeds on this page. Try a blog, a YouTube channel, or a subreddit.",
+    "description": "Empty state body text in the popup."
+  },
+  "subscribeButton": {
+    "message": "Subscribe in Papr",
+    "description": "Primary action button label to hand off a feed URL to Papr desktop."
+  },
+  "subscribeSent": {
+    "message": "Sent",
+    "description": "Transient confirmation label after clicking Subscribe in Papr."
+  },
+  "copyUrlButton": {
+    "message": "Copy URL",
+    "description": "Secondary action button label to copy the feed URL to the clipboard."
+  },
+  "copyUrlCopied": {
+    "message": "Copied",
+    "description": "Transient confirmation label after copying a feed URL."
+  }
+}

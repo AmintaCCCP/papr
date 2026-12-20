@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { isComposingKey } from "../lib/ime";
+import { registerOverlayEscape } from "../lib/overlay";
 import Icon from "./Icon";
 
 interface Props {
@@ -71,14 +72,17 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
   }, [srcs.length]);
 
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(onClose);
     const onKey = (e: KeyboardEvent) => {
-      // Skip the Escape that only cancels an IME candidate window.
-      if (e.key === "Escape" && !isComposingKey(e)) onClose();
-      else if (e.key === "ArrowLeft" && !isComposingKey(e)) prev();
-      else if (e.key === "ArrowRight" && !isComposingKey(e)) next();
+      if (isComposingKey(e)) return;
+      if (e.key === "ArrowLeft") prev();
+      else if (e.key === "ArrowRight") next();
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      unregisterEscape();
+      window.removeEventListener("keydown", onKey);
+    };
   }, [onClose, prev, next]);
 
   const applyView = (next: { scale: number; tx: number; ty: number }) => {
@@ -195,6 +199,7 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
     // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
     <div
       className="lightbox"
+      data-papr-overlay="lightbox"
       ref={rootRef}
       onClick={() => {
         // A click trailing a drag (pointer capture retargets it) would land on

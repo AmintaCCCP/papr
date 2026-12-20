@@ -331,11 +331,13 @@ pub(crate) enum TranslateOutcome {
         translated_html: String,
         translated_title: Option<String>,
         translated_lang: String,
+        translated_blocks: Vec<TranslatedBlock>,
     },
     Completed {
         translated_html: String,
         translated_title: Option<String>,
         translated_lang: String,
+        translated_blocks: Vec<TranslatedBlock>,
         /// `false` only when the article body or title changed while
         /// translation was in flight so the result was discarded.
         saved: bool,
@@ -388,6 +390,7 @@ pub(crate) async fn run_translation(
             translated_html: String,
             translated_title: Option<String>,
             translated_lang: String,
+            translated_blocks: Vec<TranslatedBlock>,
         },
         Ready {
             source_html: String,
@@ -420,6 +423,7 @@ pub(crate) async fn run_translation(
                             translated_html: th.clone(),
                             translated_title: detail.translated_title,
                             translated_lang: tl.to_string(),
+                            translated_blocks: detail.translated_blocks,
                         });
                     }
                 }
@@ -458,11 +462,13 @@ pub(crate) async fn run_translation(
             translated_html,
             translated_title,
             translated_lang,
+            translated_blocks,
         } => {
             return Ok(TranslateOutcome::Cached {
                 translated_html,
                 translated_title,
                 translated_lang,
+                translated_blocks,
             });
         }
         PrepResult::Ready {
@@ -818,7 +824,7 @@ pub(crate) async fn run_translation(
             if saved {
                 let _ = ch.send(TranslateEvent::Done {
                     html: final_html.clone(),
-                    blocks: all_blocks,
+                    blocks: all_blocks.clone(),
                 });
             } else {
                 log::info!(
@@ -832,7 +838,7 @@ pub(crate) async fn run_translation(
         if let Some(ch) = &on_event {
             let _ = ch.send(TranslateEvent::Done {
                 html: final_html.clone(),
-                blocks: all_blocks,
+                blocks: all_blocks.clone(),
             });
         }
         true
@@ -842,6 +848,7 @@ pub(crate) async fn run_translation(
         translated_html: final_html,
         translated_title,
         translated_lang: target,
+        translated_blocks: all_blocks,
         saved,
     })
 }

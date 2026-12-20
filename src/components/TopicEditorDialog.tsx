@@ -14,6 +14,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
+import { registerOverlayEscape } from "../lib/overlay";
 import { dispatchOpenSettings } from "../lib/settingsNav";
 import { TAG_PALETTE } from "../lib/tagColors";
 import { useUi } from "../store";
@@ -132,13 +133,17 @@ export default function TopicEditorDialog({
   // Escape closes the dialog wherever focus sits inside it; an IME candidate
   // cancel (isComposingKey) must not.
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(onClose);
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
       e.preventDefault();
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      unregisterEscape();
+    };
   }, [onClose]);
 
   const input = useMemo<TopicInput>(
@@ -373,7 +378,11 @@ export default function TopicEditorDialog({
   };
 
   return (
-    <div className="settings-backdrop" {...backdropProps}>
+    <div
+      className="settings-backdrop"
+      data-papr-overlay="modal"
+      {...backdropProps}
+    >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="settings-window topic-dialog"
