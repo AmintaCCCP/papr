@@ -6,6 +6,7 @@ import {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { registerOverlayEscape } from "../lib/overlay";
 import { clampAxis } from "../lib/viewport";
 import {
   READER_BOUNDS,
@@ -74,12 +75,10 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
   }, [anchorRef]);
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
-    };
+    const unregisterEscape = registerOverlayEscape(() => {
+      onClose();
+      anchorRef.current?.focus();
+    });
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -87,10 +86,9 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
       if (anchorRef.current?.contains(target)) return;
       onClose();
     };
-    document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("mousedown", onPointerDown, true);
     return () => {
-      document.removeEventListener("keydown", onKeyDown, true);
+      unregisterEscape();
       document.removeEventListener("mousedown", onPointerDown, true);
     };
   }, [anchorRef, onClose]);
@@ -116,6 +114,7 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
     <div
       ref={popRef}
       className="reader-typo-pop"
+      data-papr-overlay="popover"
       role="dialog"
       aria-label={t("reader.tbTypography")}
       style={{ left: pos.left, top: pos.top }}

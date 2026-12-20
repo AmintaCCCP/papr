@@ -2,99 +2,284 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Papr</title>
     <style>
       :root {
+        color-scheme: light;
         --paper: #f6f3ec;
-        --ink: #2b2722;
-        --muted: #6E675C;
-        --accent: #9F510E;
-        --hair: #8C857A;
+        --panel: #fbf9f3;
+        --ink: #1a1816;
+        --ink-2: #3a3733;
+        --muted: #68635b;
+        --hair: rgba(20, 18, 16, 0.48);
+        --divider: rgba(20, 18, 16, 0.12);
+        --hover: rgba(20, 18, 16, 0.035);
+        --accent: oklch(0.53 0.13 38);
+        --accent-soft: oklch(0.94 0.04 50);
+        --accent-ink: oklch(0.42 0.10 38);
+        --accent-border: oklch(0.53 0.13 38 / 0.24);
+        --on-accent: #fffefa;
+        --ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue",
+          sans-serif;
+        --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas,
+          monospace;
       }
-      * { box-sizing: border-box; }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          color-scheme: dark;
+          --paper: #0a0b0c;
+          --panel: oklch(0.215 0.002 250);
+          --ink: oklch(0.930 0.006 50);
+          --ink-2: oklch(0.800 0.006 48);
+          --muted: oklch(0.675 0.006 45);
+          --hair: rgba(246, 240, 238, 0.36);
+          --divider: rgba(246, 240, 238, 0.10);
+          --hover: rgba(246, 240, 238, 0.04);
+          --accent: oklch(0.74 0.13 45);
+          --accent-soft: oklch(0.34 0.045 44);
+          --accent-ink: oklch(0.78 0.10 44);
+          --accent-border: oklch(0.74 0.13 45 / 0.28);
+          --on-accent: #1a1816;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
       body {
-        width: 320px;
+        width: 340px;
         margin: 0;
-        font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
-        background: var(--paper);
+        font-family: var(--ui);
+        background: var(--panel);
         color: var(--ink);
+        -webkit-font-smoothing: antialiased;
       }
+
       header {
-        padding: 12px 14px 8px;
-        border-bottom: 1px solid var(--hair);
-      }
-      header h1 {
-        margin: 0;
-        font-size: 14px;
-        font-weight: 650;
-        letter-spacing: -0.01em;
-      }
-      header p {
-        margin: 2px 0 0;
-        font-size: 11.5px;
-        color: var(--muted);
-      }
-      ul { list-style: none; margin: 0; padding: 6px; }
-      li {
         display: flex;
         align-items: center;
-        gap: 8px;
-        padding: 8px;
-        border-radius: 8px;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 13px 16px;
+        border-bottom: 1px solid var(--divider);
       }
-      li:hover { background: rgba(0, 0, 0, 0.04); }
-      .meta { flex: 1; min-width: 0; }
-      .title {
-        font-size: 12.5px;
-        font-weight: 550;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        min-width: 0;
       }
-      .url {
-        font-size: 10.5px;
-        color: var(--muted);
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
+
+      .brand-mark {
+        flex-shrink: 0;
+        display: block;
       }
-      .kind {
-        font-size: 8.5px;
-        font-weight: 700;
-        letter-spacing: 0.05em;
-        text-transform: uppercase;
-        color: var(--accent);
-      }
-      button.sub {
-        font-family: inherit;
-        font-size: 11.5px;
+
+      header h1 {
+        margin: 0;
+        font-size: 15px;
         font-weight: 600;
-        color: #fff;
-        background: var(--accent);
-        border: 0;
-        border-radius: 6px;
-        padding: 6px 10px;
-        cursor: pointer;
+        line-height: 20px;
+        letter-spacing: -0.015em;
+      }
+
+      #subtitle {
+        margin: 0;
+        font-size: 12.5px;
+        line-height: 18px;
+        color: var(--muted);
         white-space: nowrap;
         flex-shrink: 0;
       }
-      button.sub:hover { filter: brightness(0.94); }
+
+      ul {
+        list-style: none;
+        margin: 0;
+        padding: 0;
+      }
+
+      li {
+        padding: 14px 16px;
+        border-bottom: 1px solid var(--divider);
+        transition: background-color 140ms ease;
+      }
+
+      li:last-child {
+        border-bottom: 0;
+      }
+
+      li:hover {
+        background: var(--hover);
+      }
+
+      .row-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 3px;
+        min-width: 0;
+      }
+
+      .title {
+        margin: 0;
+        font-size: 14.5px;
+        font-weight: 550;
+        line-height: 20px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+
+      .kind {
+        flex-shrink: 0;
+        font-family: var(--mono);
+        font-size: 10px;
+        font-weight: 500;
+        line-height: 14px;
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+        color: var(--accent-ink);
+        background: var(--accent-soft);
+        padding: 2px 6px;
+        border-radius: 4px;
+      }
+
+      .url {
+        margin: 0 0 12px;
+        font-size: 11.5px;
+        line-height: 16px;
+        color: var(--muted);
+        font-family: var(--mono);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      button {
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 18px;
+        border-radius: 6px;
+        padding: 6px 12px;
+        cursor: pointer;
+        white-space: nowrap;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        transition: background-color 140ms ease, border-color 140ms ease,
+          color 140ms ease, opacity 140ms ease;
+      }
+
+      button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      button:disabled {
+        cursor: default;
+        opacity: 0.72;
+      }
+
+      button.sub {
+        color: #fffefa;
+        background: var(--accent);
+        border: 1px solid transparent;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        button.sub {
+          color: #1a1816;
+        }
+      }
+
+      button.sub:hover:not(:disabled) {
+        opacity: 0.92;
+      }
+
+      button.sub.is-sent,
+      button.sub.is-sent:disabled {
+        background: var(--accent-soft);
+        color: var(--accent-ink);
+        border-color: var(--accent-border);
+        opacity: 1;
+      }
+
+      button.copy {
+        color: var(--ink);
+        background: transparent;
+        border: 1px solid var(--hair);
+      }
+
+      button.copy:hover:not(:disabled) {
+        background: var(--hover);
+      }
+
+      button.copy.is-copied {
+        color: var(--accent-ink);
+        border-color: var(--accent-border);
+        background: var(--accent-soft);
+      }
+
+      .check-icon {
+        width: 14px;
+        height: 14px;
+        flex-shrink: 0;
+      }
+
       .empty {
-        padding: 22px 16px;
+        padding: 26px 18px;
         text-align: center;
-        font-size: 12px;
+        font-size: 12.5px;
+        line-height: 19px;
         color: var(--muted);
       }
     </style>
   </head>
   <body>
     <header>
-      <h1>Papr</h1>
-      <p id="subtitle">Looking for feeds…</p>
+      <div class="brand">
+        <svg
+          class="brand-mark"
+          width="18"
+          height="18"
+          viewBox="0 0 24 24"
+          fill="none"
+          aria-hidden="true"
+          xmlns="http://www.w3.org/2000/svg"
+        >
+          <path
+            d="M5 3.5C5 2.67157 5.67157 2 6.5 2H14.5L19.5 7V20.5C19.5 21.3284 18.8284 22 18 22H6.5C5.67157 22 5 21.3284 5 20.5V3.5Z"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linejoin="round"
+          />
+          <path
+            d="M14 2V7.5H19.5"
+            stroke="var(--accent)"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <h1>Papr</h1>
+      </div>
+      <p id="subtitle" data-i18n="popupLooking">Looking for feeds…</p>
     </header>
     <ul id="feeds"></ul>
-    <div class="empty" id="empty" hidden>
+    <div class="empty" id="empty" data-i18n="popupEmpty" hidden>
       No feeds on this page. Try a blog, a YouTube channel, or a subreddit.
     </div>
     <!-- detect.js exposes globalThis.PaprDetect for buildSubscribeLink. -->

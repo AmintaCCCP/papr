@@ -103,4 +103,38 @@ describe("applyHighlights", () => {
     expect(orphaned).toEqual([10, 11]);
     expect(root.querySelectorAll("mark[data-hl]")).toHaveLength(0);
   });
+
+  it("sets normalized data-hl-color without inline backgroundColor, borderRadius, or cursor styles", () => {
+    const root = document.createElement("div");
+    root.innerHTML = "<p>Alpha beta gamma.</p>";
+
+    const known = makeHl({
+      id: 20,
+      quote: "Alpha",
+      textOffset: 0,
+      color: "purple",
+    });
+    const unknown = makeHl({
+      id: 21,
+      quote: "gamma",
+      textOffset: 11,
+      color: "legacy-orange",
+    });
+
+    const orphaned = applyHighlights(root, [known, unknown]);
+    expect(orphaned).toEqual([]);
+
+    const knownMark = root.querySelector<HTMLElement>('mark[data-hl="20"]');
+    const unknownMark = root.querySelector<HTMLElement>('mark[data-hl="21"]');
+    expect(knownMark).not.toBeNull();
+    expect(unknownMark).not.toBeNull();
+
+    expect(knownMark?.dataset.hlColor).toBe("purple");
+    expect(knownMark?.style.backgroundColor).toBe("");
+    expect(knownMark?.style.borderRadius).toBe("");
+    expect(knownMark?.style.cursor).toBe("");
+
+    expect(unknownMark?.dataset.hlColor).toBe("yellow");
+    expect(unknownMark?.style.backgroundColor).toBe("");
+  });
 });

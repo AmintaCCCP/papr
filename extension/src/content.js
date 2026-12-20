@@ -27,26 +27,42 @@
     return out;
   }
 
-  // Memoized last detection — `detect()` is called by both `report()` and the
-  // popup's `get-feeds` request; the MutationObserver clears it when the
-  // <head> changes so a stale result is never served.
-  let cached = null;
+  /** Read the `<meta name="generator">` content, if present. */
+  function readGenerator() {
+    const meta = document.querySelector('meta[name="generator"]');
+    return meta ? meta.getAttribute("content") || "" : "";
+  }
 
-  /** Run detection against the current document (memoized). */
+  /** True if the document contains a `rel="me"` link or anchor. */
+  function hasRelMeLink() {
+    return document.querySelector('link[rel~="me"], a[rel~="me"]') !== null;
+  }
+
+  // Memoized last detection — `detect()` is called by both `report()` and the
+  // popup's `get-feeds` request; cleared on <head> mutations and SPA route
+  // changes (and whenever `location.href` changes) so stale feeds are never
+  // served.
+  let cached = null;
+  let cachedHref = "";
+
+  /** Run detection against the current document (memoized per URL). */
   function detect() {
-    if (cached) return cached;
-    // `pageHtml` is consulted by exactly one code path — resolving a YouTube
-    // vanity URL (`@handle`, `/c/`, `/user/`) to a channel id. Serializing the
-    // whole document (`outerHTML` — often megabytes) on every other site is
-    // pure waste, so only pay that cost when the page can actually use it.
+    const currentHref = location.href;
+    if (cached && cachedHref === currentHref) return cached;
+    // `pageHtml` is consulted on YouTube hosts — resolving vanity URLs
+    // (`@handle`, `/c/`, `/user/`) and `/watch` pages to a channel id.
+    // Serializing `outerHTML` on other sites is unnecessary overhead.
     const isYoutube = PaprDetect.isYoutubeHost(location.hostname);
+    cachedHref = currentHref;
     cached = PaprDetect.detectFeeds({
-      pageUrl: location.href,
+      pageUrl: currentHref,
       links: readLinks(),
       pageHtml:
         isYoutube && document.documentElement
           ? document.documentElement.outerHTML
           : "",
+      generator: readGenerator(),
+      hasRelMe: hasRelMeLink(),
     });
     return cached;
   }
@@ -71,25 +87,51 @@
     }
   });
 
-  // Report once now, and again if the page mutates its <head> (SPAs).
-  report();
-  if (document.head) {
-    // Debounce: a busy page (analytics, lazy CSS, an SPA router) can mutate
-    // its <head> in rapid bursts. Running `detect()` — which reads every
-    // <link> tag — synchronously per mutation would pile up needless work on
-    // the main thread; coalesce a burst into a single trailing report.
-    let timer = 0;
-    const observer = new MutationObserver(() => {
-      cached = null;
-      clearTimeout(timer);
-      timer = setTimeout(report, 300);
-    });
-    observer.observe(document.head, { childList: true, subtree: true });
-    // Stop observing when the page is torn down — an SPA that mutates its
-    // <head> forever would otherwise keep the observer (and `detect()`) alive.
-    window.addEventListener("pagehide", () => {
-      observer.disconnect();
-      clearTimeout(timer);
-    });
+  // Debounce: a busy page (analytics, lazy CSS, an SPA router) can mutate
+  // its <head> or trigger navigation events in rapid bursts. Coalesce a burst
+  // into a single trailing report.
+  let timer = 0;
+  function invalidateAndReport() {
+    cached = null;
+    cachedHref = "";
+    clearTimeout(timer);
+    timer = setTimeout(report, 300);
   }
+
+  // Report once now, and again on <head> mutations or SPA route changes.
+  report();
+
+  let observer = null;
+  if (document.head) {
+    observer = new MutationObserver(invalidateAndReport);
+    observer.observe(document.head, { childList: true, subtree: true });
+  }
+
+  window.addEventListener("popstate", invalidateAndReport);
+  window.addEventListener("hashchange", invalidateAndReport);
+  window.addEventListener("yt-navigate-finish", invalidateAndReport);
+
+  const nav =
+    typeof window !== "undefined" &&
+    window.navigation &&
+    typeof window.navigation.addEventListener === "function"
+      ? window.navigation
+      : null;
+  if (nav) {
+    nav.addEventListener("navigatesuccess", invalidateAndReport);
+    nav.addEventListener("currententrychange", invalidateAndReport);
+  }
+
+  // Clean up observers, listeners, and timers when the page is torn down.
+  window.addEventListener("pagehide", () => {
+    if (observer) observer.disconnect();
+    window.removeEventListener("popstate", invalidateAndReport);
+    window.removeEventListener("hashchange", invalidateAndReport);
+    window.removeEventListener("yt-navigate-finish", invalidateAndReport);
+    if (nav) {
+      nav.removeEventListener("navigatesuccess", invalidateAndReport);
+      nav.removeEventListener("currententrychange", invalidateAndReport);
+    }
+    clearTimeout(timer);
+  });
 })();
