@@ -263,6 +263,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     keywords: [
       "integrations",
       "obsidian",
+      "eagle",
       "notion",
       "readwise",
       "webhook",

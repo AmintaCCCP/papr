@@ -18,7 +18,8 @@ export type BuiltinKey =
   | "outline"
   | "readeck"
   | "zotero"
-  | "obsidian";
+  | "obsidian"
+  | "eagle";
 
 export const BUILTIN_KEYS: BuiltinKey[] = [
   "cubox",
@@ -28,6 +29,7 @@ export const BUILTIN_KEYS: BuiltinKey[] = [
   "readeck",
   "zotero",
   "obsidian",
+  "eagle",
 ];
 
 /** The two custom-integration kinds. */
@@ -129,6 +131,12 @@ export const BUILTIN_META: Record<
     descKey: "settings.integrations.obsidian.desc",
     icon: "gem",
     color: "#8B5CF6",
+  },
+  eagle: {
+    nameKey: "settings.integrations.eagle.name",
+    descKey: "settings.integrations.eagle.desc",
+    icon: "eagle",
+    color: "#0072EF",
   },
 };
 
@@ -259,6 +267,7 @@ const ICON_NAMES: ReadonlySet<string> = new Set<IconName>([
   "info",
   "flask",
   "gem",
+  "eagle",
   "link",
   "terminal",
   "chat",
@@ -420,6 +429,9 @@ function builtinRequired(
       return [cfg.userId, cfg.token];
     case "obsidian":
       return [cfg.vaultPath];
+    case "eagle":
+      // Zero-config by default (connects to local Eagle on http://localhost:41595).
+      return [];
   }
 }
 

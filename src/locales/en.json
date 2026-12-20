@@ -498,6 +498,10 @@
     "tbIntegration": "Send to {{name}}",
     "integrationDone": "Saved to {{name}}",
     "integrationDoneWithLink": "Saved to {{name}} — {{url}}",
+    "ctxSaveToEagle": "Save to Eagle",
+    "saveToEagle": "Save to Eagle",
+    "savingToEagle": "Saving…",
+    "eagleImageSaved": "Saved to Eagle",
     "aiCopy": "Copy summary",
     "aiCopied": "Summary copied",
     "aiRegenerate": "Regenerate summary",
@@ -958,7 +962,12 @@
         "name": "Obsidian",
         "desc": "Write a note into your vault"
       },
-      "obsidianHint": "Absolute path of the local vault folder; each save writes a Markdown note with frontmatter."
+      "obsidianHint": "Absolute path of the local vault folder; each save writes a Markdown note with frontmatter.",
+      "eagle": {
+        "name": "Eagle",
+        "desc": "Save images to Eagle"
+      },
+      "eagleHint": "Sends images to the local Eagle app (default http://localhost:41595). Leave Server endpoint empty to use the default port."
     },
     "parsers": {
       "title": "Built-in parsers",
@@ -1397,6 +1406,11 @@
     "integrationNotConfigured": "This integration is not fully configured — fill in its fields in Settings → Integrations",
     "integrationMethodInvalid": "The webhook's HTTP method is not supported",
     "integrationSchemeInvalid": "This URL scheme is not allowed",
+    "eagleUnreachable": "Could not connect to Eagle — make sure Eagle is running on localhost:41595",
+    "eagleTimeout": "Request to Eagle timed out",
+    "eagleFailed": "Eagle save failed: {{detail}}",
+    "eagleNoImages": "No images found in this article",
+    "eagleInvalidImageUrl": "This image URL cannot be sent to Eagle",
     "obsidianNoteExists": "A note with this name already exists in the vault",
     "aiEmptyResponse": "The provider returned an empty summary — check the model and prompt",
     "parserDisabled": "This link is handled by a built-in parser that is disabled — enable it in Settings → Parsers.",

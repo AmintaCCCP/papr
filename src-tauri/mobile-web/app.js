@@ -456,6 +456,7 @@
       readeck: "Readeck",
       zotero: "Zotero",
       obsidian: "Obsidian",
+      eagle: "Eagle",
     },
     en: {
       cubox: "Cubox",
@@ -465,6 +466,7 @@
       readeck: "Readeck",
       zotero: "Zotero",
       obsidian: "Obsidian",
+      eagle: "Eagle",
     },
     ja: {
       cubox: "Cubox",
@@ -474,6 +476,7 @@
       readeck: "Readeck",
       zotero: "Zotero",
       obsidian: "Obsidian",
+      eagle: "Eagle",
     },
   };
 

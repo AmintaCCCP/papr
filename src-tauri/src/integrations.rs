@@ -113,7 +113,11 @@ pub(crate) async fn run_integration_with_state(
     // receives is a real summary instead of the plain-text excerpt fallback.
     // A failure fails the whole send loudly rather than silently saving a
     // non-summary description.
+    // Eagle only sends image URLs; it ignores the description entirely. Skip
+    // the on-demand AI summary so "use AI summary as description" cannot make
+    // an Eagle image save fail or stall on a needless LLM call.
     if use_ai_summary
+        && kind != "eagle"
         && article
             .ai_summary
             .as_deref()
@@ -352,6 +356,7 @@ async fn dispatch(
         "readeck" => readeck(client, config, ctx).await,
         "zotero" => zotero(client, config, use_ai_summary, ctx).await,
         "obsidian" => obsidian(config, use_ai_summary, ctx).await,
+        "eagle" => eagle(client, config, ctx).await,
         "webhook" => webhook(client, config, use_ai_summary, ctx).await,
         "urlScheme" => url_scheme(app, config, use_ai_summary, ctx, open_scheme_locally),
         _ => Err(AppError::code("integrationUnknown")),
@@ -378,6 +383,9 @@ struct ArticleContext {
     feed_title: String,
     /// Only resolved for the Obsidian frontmatter (`run_integration` fills it).
     feed_url: Option<String>,
+    /// Lead/hero image URL on the article row, if any (used by Eagle when the
+    /// body omits the hero image).
+    image_url: Option<String>,
     /// Saved highlights for this article in reading order (Obsidian export).
     highlights: Vec<Highlight>,
 }
@@ -419,6 +427,7 @@ impl ArticleContext {
             published_at: article.published_at,
             feed_title: article.feed_title,
             feed_url,
+            image_url: article.image_url.filter(|u| !u.trim().is_empty()),
             highlights,
         })
     }
@@ -1201,6 +1210,252 @@ fn yaml_block(key: &str, value: &str) -> String {
     out
 }
 
+// ─────────────────────────── Eagle ───────────────────────────
+
+/// Default local HTTP API origin exposed by the Eagle desktop app.
+const EAGLE_DEFAULT_ENDPOINT: &str = "http://localhost:41595";
+const EAGLE_TIMEOUT_SECS: u64 = 10;
+
+/// Normalize and validate the Eagle API endpoint, appending `/api/item/addFromURLs`.
+fn eagle_add_from_urls_endpoint(endpoint: Option<&str>) -> AppResult<String> {
+    let raw = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(EAGLE_DEFAULT_ENDPOINT);
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| AppError::coded_detail("eagleFailed", "invalid Eagle endpoint URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err(AppError::coded_detail(
+            "eagleFailed",
+            "Eagle endpoint must use http:// or https://",
+        ));
+    }
+    let base = raw.trim_end_matches('/');
+    Ok(format!("{base}/api/item/addFromURLs"))
+}
+
+/// Whether `url` targets a loopback interface (so a configured HTTP proxy
+/// shouldn't hijack traffic meant for the local Eagle instance).
+fn is_loopback_url(endpoint: &str) -> bool {
+    url::Url::parse(endpoint)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|h| matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+}
+
+/// Resolve a possibly-relative image URL against `base_url` and enforce an
+/// `http://` or `https://` URL with a host. Rejects `data:`, `blob:`, `file:`,
+/// `javascript:`, and malformed inputs.
+fn resolve_and_validate_image_url(raw: &str, base_url: Option<&str>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = match url::Url::parse(trimmed) {
+        Ok(u) => u,
+        Err(_) => {
+            let base = base_url.map(str::trim).filter(|s| !s.is_empty())?;
+            url::Url::parse(base).ok()?.join(trimmed).ok()?
+        }
+    };
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+/// Extract unique, validated `http(s)` image URLs from an article's HTML body
+/// (plus its hero image when not already present), preserving reading order.
+fn extract_article_image_urls(
+    html: &str,
+    article_url: &str,
+    hero_image_url: Option<&str>,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut push_if_valid = |raw: &str| {
+        if let Some(resolved) = resolve_and_validate_image_url(raw, Some(article_url)) {
+            if seen.insert(resolved.clone()) {
+                out.push(resolved);
+            }
+        }
+    };
+
+    if let Some(hero) = hero_image_url {
+        push_if_valid(hero);
+    }
+
+    if !html.is_empty() {
+        let doc = scraper::Html::parse_fragment(html);
+        if let Ok(sel) = scraper::Selector::parse("img") {
+            for el in doc.select(&sel) {
+                let raw = el
+                    .value()
+                    .attr("data-papr-src")
+                    .or_else(|| el.value().attr("src"));
+                if let Some(src) = raw {
+                    push_if_valid(src);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Build the JSON body for Eagle's `POST /api/item/addFromURLs` endpoint
+/// (mirroring RSSNext/Folo's `saveMediaToEagle` contract).
+fn build_eagle_payload(
+    urls: &[String],
+    website: Option<&str>,
+    name: Option<&str>,
+    referer: Option<&str>,
+) -> Value {
+    let website = website.map(str::trim).filter(|s| !s.is_empty());
+    let name = name.map(str::trim).filter(|s| !s.is_empty());
+    let referer = referer.map(str::trim).filter(|s| !s.is_empty());
+
+    let items: Vec<Value> = urls
+        .iter()
+        .map(|url| {
+            let mut item = serde_json::Map::new();
+            item.insert("url".into(), json!(url));
+            if let Some(n) = name {
+                item.insert("name".into(), json!(n));
+            }
+            if let Some(w) = website {
+                item.insert("website".into(), json!(w));
+            }
+            if let Some(r) = referer {
+                item.insert("headers".into(), json!({ "referer": r }));
+            }
+            Value::Object(item)
+        })
+        .collect();
+
+    json!({ "items": items })
+}
+
+/// Validate Eagle's JSON response (`{ "status": "success" }`).
+fn parse_eagle_response(body: &str) -> AppResult<()> {
+    let v = parse_json(body).ok_or_else(|| {
+        AppError::coded_detail("eagleFailed", "Eagle returned a non-JSON response")
+    })?;
+    if v.get("status").and_then(Value::as_str) == Some("success") {
+        return Ok(());
+    }
+    let detail = v
+        .get("message")
+        .or_else(|| v.get("data"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            let snippet = response_snippet(body);
+            if snippet.is_empty() {
+                "unexpected response from Eagle".to_string()
+            } else {
+                snippet
+            }
+        });
+    Err(AppError::coded_detail("eagleFailed", detail))
+}
+
+/// POST a prepared payload to Eagle's `/api/item/addFromURLs` endpoint.
+async fn send_to_eagle(client: &Client, endpoint: Option<&str>, payload: &Value) -> AppResult<()> {
+    let url = eagle_add_from_urls_endpoint(endpoint)?;
+    let local_client = if is_loopback_url(&url) {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(EAGLE_TIMEOUT_SECS))
+            .build()
+            .ok()
+    } else {
+        None
+    };
+    let http = local_client.as_ref().unwrap_or(client);
+    let resp = http
+        .post(&url)
+        .header(CONTENT_TYPE, "application/json")
+        .timeout(std::time::Duration::from_secs(EAGLE_TIMEOUT_SECS))
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                AppError::code("eagleTimeout")
+            } else if e.is_connect() {
+                AppError::code("eagleUnreachable")
+            } else {
+                AppError::coded_detail("eagleFailed", describe_reqwest_error(&e))
+            }
+        })?;
+    let status = resp.status();
+    let body = read_body_capped(resp).await?;
+    if !status.is_success() {
+        return Err(AppError::coded_detail(
+            "eagleFailed",
+            format!("HTTP {status}: {}", response_snippet(&body)),
+        ));
+    }
+    parse_eagle_response(&body)
+}
+
+/// Eagle built-in integration — saves all images from the current article to Eagle.
+async fn eagle(
+    client: &Client,
+    config: &IntegrationConfig,
+    ctx: &ArticleContext,
+) -> AppResult<Option<String>> {
+    let urls = extract_article_image_urls(&ctx.html, &ctx.url, ctx.image_url.as_deref());
+    if urls.is_empty() {
+        return Err(AppError::code("eagleNoImages"));
+    }
+    let payload = build_eagle_payload(&urls, Some(&ctx.url), Some(&ctx.title), Some(&ctx.url));
+    send_to_eagle(client, config.endpoint.as_deref(), &payload).await?;
+    Ok(None)
+}
+
+/// Save one or more specific image URLs (e.g. a user-selected image inside an
+/// article) directly to the local Eagle app via `POST /api/item/addFromURLs`.
+#[tauri::command]
+pub async fn save_images_to_eagle(
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+    website: Option<String>,
+    title: Option<String>,
+    referer: Option<String>,
+    endpoint: Option<String>,
+) -> AppResult<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut valid = Vec::new();
+    for raw in &urls {
+        if let Some(resolved) = resolve_and_validate_image_url(raw, website.as_deref()) {
+            if seen.insert(resolved.clone()) {
+                valid.push(resolved);
+            }
+        }
+    }
+    if valid.is_empty() {
+        return Err(AppError::code("eagleInvalidImageUrl"));
+    }
+    let effective_referer = referer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| website.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    let payload = build_eagle_payload(
+        &valid,
+        website.as_deref(),
+        title.as_deref(),
+        effective_referer,
+    );
+    let client = state.http();
+    send_to_eagle(&client, endpoint.as_deref(), &payload).await?;
+    Ok(valid.len())
+}
+
 // ─────────────────────────── custom integrations ───────────────────────────
 
 /// The body-carrying methods a webhook may choose.
@@ -1497,6 +1752,7 @@ mod tests {
             published_at: Some("2026-01-02T03:04:05.123Z".into()),
             feed_title: "My Feed \"Q\"".into(),
             feed_url: Some("https://example.com/feed.xml".into()),
+            image_url: None,
             highlights: Vec::new(),
         };
         let note = obsidian_note(&ctx, true);
@@ -1528,6 +1784,7 @@ mod tests {
             published_at: None,
             feed_title: "Feed".into(),
             feed_url: None,
+            image_url: None,
             highlights: vec![
                 Highlight {
                     id: 1,
@@ -1599,5 +1856,152 @@ mod tests {
         let s = response_snippet(&format!("{}err", "x".repeat(300)));
         assert_eq!(s.chars().count(), 200);
         assert_eq!(response_snippet("line1\nline2\ttab"), "line1line2tab");
+    }
+
+    #[test]
+    fn eagle_endpoint_defaults_and_validates() {
+        assert_eq!(
+            eagle_add_from_urls_endpoint(None).unwrap(),
+            "http://localhost:41595/api/item/addFromURLs"
+        );
+        assert_eq!(
+            eagle_add_from_urls_endpoint(Some("  ")).unwrap(),
+            "http://localhost:41595/api/item/addFromURLs"
+        );
+        assert_eq!(
+            eagle_add_from_urls_endpoint(Some("http://127.0.0.1:41595/")).unwrap(),
+            "http://127.0.0.1:41595/api/item/addFromURLs"
+        );
+        assert!(eagle_add_from_urls_endpoint(Some("ftp://localhost:41595")).is_err());
+        assert!(eagle_add_from_urls_endpoint(Some("not-a-url")).is_err());
+        assert!(is_loopback_url(
+            "http://localhost:41595/api/item/addFromURLs"
+        ));
+        assert!(is_loopback_url(
+            "http://127.0.0.1:41595/api/item/addFromURLs"
+        ));
+        assert!(!is_loopback_url(
+            "https://eagle.example.com/api/item/addFromURLs"
+        ));
+    }
+
+    #[test]
+    fn eagle_image_url_validation_and_resolution() {
+        assert_eq!(
+            resolve_and_validate_image_url("https://cdn.example.com/a.png", None).as_deref(),
+            Some("https://cdn.example.com/a.png")
+        );
+        assert_eq!(
+            resolve_and_validate_image_url(
+                "/img/pic.webp",
+                Some("https://blog.example.com/posts/1")
+            )
+            .as_deref(),
+            Some("https://blog.example.com/img/pic.webp")
+        );
+        assert_eq!(
+            resolve_and_validate_image_url(
+                "assets/photo.jpg",
+                Some("https://blog.example.com/posts/1/")
+            )
+            .as_deref(),
+            Some("https://blog.example.com/posts/1/assets/photo.jpg")
+        );
+        // Reject non-http(s) and unresolvable relative URLs.
+        assert_eq!(
+            resolve_and_validate_image_url("data:image/png;base64,AAAA", None),
+            None
+        );
+        assert_eq!(
+            resolve_and_validate_image_url("javascript:alert(1)", None),
+            None
+        );
+        assert_eq!(
+            resolve_and_validate_image_url("file:///etc/passwd", None),
+            None
+        );
+        assert_eq!(resolve_and_validate_image_url("/relative.png", None), None);
+        assert_eq!(resolve_and_validate_image_url("   ", None), None);
+    }
+
+    #[test]
+    fn eagle_extract_article_image_urls_dedupes_and_resolves() {
+        let html = r#"
+            <p><img src="/img/one.png" /></p>
+            <p><img src="data:image/png;base64,AAA" data-papr-src="https://cdn.example.com/two.jpg" /></p>
+            <p><img src="https://example.com/img/one.png" /></p>
+            <p><img src="data:image/gif;base64,BBB" /></p>
+        "#;
+        let urls = extract_article_image_urls(
+            html,
+            "https://example.com/post/hello",
+            Some("https://example.com/hero.png"),
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/hero.png",
+                "https://example.com/img/one.png",
+                "https://cdn.example.com/two.jpg",
+            ]
+        );
+    }
+
+    #[test]
+    fn eagle_payload_formatting() {
+        let urls = vec![
+            "https://cdn.example.com/1.png".to_string(),
+            "https://cdn.example.com/2.jpg".to_string(),
+        ];
+        let payload = build_eagle_payload(
+            &urls,
+            Some("https://example.com/article"),
+            Some("Design Notes"),
+            Some("https://example.com/article"),
+        );
+        assert_eq!(
+            payload,
+            json!({
+                "items": [
+                    {
+                        "url": "https://cdn.example.com/1.png",
+                        "name": "Design Notes",
+                        "website": "https://example.com/article",
+                        "headers": { "referer": "https://example.com/article" }
+                    },
+                    {
+                        "url": "https://cdn.example.com/2.jpg",
+                        "name": "Design Notes",
+                        "website": "https://example.com/article",
+                        "headers": { "referer": "https://example.com/article" }
+                    }
+                ]
+            })
+        );
+
+        // Blank optional metadata is omitted cleanly.
+        let minimal = build_eagle_payload(&urls[..1], Some(" "), None, Some(""));
+        assert_eq!(
+            minimal,
+            json!({
+                "items": [
+                    { "url": "https://cdn.example.com/1.png" }
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn eagle_response_parsing() {
+        assert!(parse_eagle_response(r#"{"status":"success"}"#).is_ok());
+        assert!(parse_eagle_response(r#"{"status":"success","data":["id1"]}"#).is_ok());
+
+        let err =
+            parse_eagle_response(r#"{"status":"error","message":"Library not open"}"#).unwrap_err();
+        assert_eq!(err.code_str(), "eagleFailed");
+        assert!(err.to_string().contains("Library not open"));
+
+        let bad_json = parse_eagle_response("not json").unwrap_err();
+        assert_eq!(bad_json.code_str(), "eagleFailed");
     }
 }

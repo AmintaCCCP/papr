@@ -2626,7 +2626,7 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
 type BuiltinField = Exclude<keyof BuiltinConfig, "enabled">;
 const BUILTIN_FIELDS: Record<
   BuiltinKey,
-  { key: BuiltinField; password?: boolean }[]
+  { key: BuiltinField; password?: boolean; placeholder?: string }[]
 > = {
   cubox: [{ key: "apiUrl" }],
   readwise: [{ key: "token", password: true }],
@@ -2639,6 +2639,7 @@ const BUILTIN_FIELDS: Record<
   readeck: [{ key: "endpoint" }, { key: "token", password: true }],
   zotero: [{ key: "userId" }, { key: "token", password: true }],
   obsidian: [{ key: "vaultPath" }],
+  eagle: [{ key: "endpoint", placeholder: "http://localhost:41595" }],
 };
 
 /** The icons offered in the picker grid. */
@@ -2656,6 +2657,7 @@ const PICKER_ICONS: IconName[] = [
   "globe",
   "flask",
   "gem",
+  "eagle",
   "terminal",
   "layers",
   "sparkle",
@@ -3080,6 +3082,7 @@ function BuiltinCard({
               key={f.key}
               label={t(`settings.integrations.field.${f.key}`)}
               password={f.password}
+              placeholder={f.placeholder}
               value={cfg[f.key]}
               onCommit={(v) => onChange({ ...cfg, [f.key]: v || undefined })}
             />
@@ -3104,11 +3107,13 @@ function IntegTextField({
   label,
   value,
   password,
+  placeholder,
   onCommit,
 }: {
   label: string;
   value: string | undefined;
   password?: boolean;
+  placeholder?: string;
   onCommit: (v: string) => void;
 }) {
   const [draft, setDraft] = useState(value ?? "");
@@ -3123,6 +3128,7 @@ function IntegTextField({
       <input
         className="s-text-input"
         type={password ? "password" : "text"}
+        placeholder={placeholder}
         {...NO_AUTOCORRECT}
         value={draft}
         onChange={(e) => setDraft(e.target.value)}

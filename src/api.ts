@@ -854,15 +854,33 @@ export interface RunIntegrationOutcome {
 }
 
 /** Send the article to one integration. `kind` selects the sender (cubox /
- *  readwise / instapaper / outline / readeck / zotero / obsidian / webhook /
- *  urlScheme) and `config` carries exactly the fields that kind needs; the
- *  Rust side loads the article and performs the call (see integrations.rs). */
+ *  readwise / instapaper / outline / readeck / zotero / obsidian / eagle /
+ *  webhook / urlScheme) and `config` carries exactly the fields that kind
+ *  needs; the Rust side loads the article and performs the call (see
+ *  integrations.rs). */
 export const runIntegration = (args: {
   kind: string;
   useAiSummary: boolean;
   config: Record<string, unknown>;
   articleId: number;
 }) => invoke<RunIntegrationOutcome>("run_integration", args);
+
+/** Save one or more image URLs directly to the local Eagle app via
+ *  `POST http://localhost:41595/api/item/addFromURLs` (or a custom endpoint). */
+export const saveImagesToEagle = (args: {
+  urls: string[];
+  website?: string | null;
+  title?: string | null;
+  referer?: string | null;
+  endpoint?: string | null;
+}) =>
+  invoke<number>("save_images_to_eagle", {
+    urls: args.urls,
+    website: args.website ?? null,
+    title: args.title ?? null,
+    referer: args.referer ?? null,
+    endpoint: args.endpoint ?? null,
+  });
 
 // ── mobile web server ──
 export interface WebServerStatus {
