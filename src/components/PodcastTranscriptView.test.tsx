@@ -184,4 +184,47 @@ describe("PodcastTranscriptView", () => {
     expect(screen.getByText("欢迎回到播客。")).toBeTruthy();
     expect(screen.queryByText("Welcome back to the podcast.")).toBeNull();
   });
+
+  it("shows Translate transcript button when translations are not yet loaded and hides it once loaded", () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    const onSelectMode = vi.fn();
+
+    const { rerender } = render(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={cues}
+          audioTrack={track}
+          translationMode="original"
+          translatedBlocks={{}}
+          onSelectTranslationMode={onSelectMode}
+          scrollContainerRef={scrollRef}
+        />
+      </div>,
+    );
+
+    const translateBtn = screen.getByRole("button", {
+      name: /Translate transcript/i,
+    });
+    fireEvent.click(translateBtn);
+    expect(onSelectMode).toHaveBeenCalledWith("bilingual");
+
+    rerender(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={cues}
+          audioTrack={track}
+          translationMode="bilingual"
+          translatedBlocks={{ b0: "欢迎回到播客。" }}
+          onSelectTranslationMode={onSelectMode}
+          scrollContainerRef={scrollRef}
+        />
+      </div>,
+    );
+
+    expect(
+      screen.queryByRole("button", { name: /Translate transcript/i }),
+    ).toBeNull();
+  });
 });

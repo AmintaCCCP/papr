@@ -459,6 +459,7 @@
     "podcastJumpTo": "Jump to {{time}}",
     "podcastBackToPlaying": "Back to playing",
     "podcastSubtitleMode": "Subtitle display mode",
+    "podcastTranslateTranscript": "Translate transcript",
     "podcastGuide": "Guide",
     "podcastDeepRead": "Deep Read",
     "podcastGuideTitle": "Episode Guide",

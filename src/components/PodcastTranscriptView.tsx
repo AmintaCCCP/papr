@@ -22,6 +22,7 @@ interface Props {
   translating?: boolean;
   translationProgress?: { done: number; total: number } | null;
   onSelectTranslationMode?: (mode: ReaderTranslationMode) => void;
+  onTranslateTranscript?: () => void;
   autoFollowDefault?: boolean;
   scrollContainerRef: React.RefObject<HTMLElement | null>;
 }
@@ -79,6 +80,7 @@ export default function PodcastTranscriptView({
   translating = false,
   translationProgress = null,
   onSelectTranslationMode,
+  onTranslateTranscript,
   autoFollowDefault = true,
   scrollContainerRef,
 }: Props) {
@@ -116,6 +118,10 @@ export default function PodcastTranscriptView({
         extractTranslatedCueText(translatedBlocks[`b${idx}`]),
       ),
     [cues, translatedBlocks],
+  );
+  const hasTranslatedCues = useMemo(
+    () => translatedTexts.some((txt) => txt.length > 0),
+    [translatedTexts],
   );
 
   const trimmedQuery = searchQuery.trim().toLowerCase();
@@ -273,32 +279,54 @@ export default function PodcastTranscriptView({
           )}
         </div>
 
-        {onSelectTranslationMode && (
+        {(onSelectTranslationMode || onTranslateTranscript) && (
           <div className="podcast-subtitle-controls">
-            {/* biome-ignore lint/a11y/useSemanticElements: segmented toggle group matches existing Reader tr-toggle pattern */}
-            <div
-              className="podcast-subtitle-seg"
-              role="group"
-              aria-label={t("reader.podcastSubtitleMode")}
-            >
-              {(["original", "bilingual", "translation"] as const).map(
-                (mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    className={translationMode === mode ? "on" : ""}
-                    aria-pressed={translationMode === mode}
-                    onClick={() => onSelectTranslationMode(mode)}
-                  >
-                    {mode === "original"
-                      ? t("reader.original")
-                      : mode === "bilingual"
-                        ? t("reader.bilingual")
-                        : t("reader.translation")}
-                  </button>
-                ),
-              )}
-            </div>
+            {onSelectTranslationMode && (
+              // biome-ignore lint/a11y/useSemanticElements: segmented toggle group matches existing Reader tr-toggle pattern
+              <div
+                className="podcast-subtitle-seg"
+                role="group"
+                aria-label={t("reader.podcastSubtitleMode")}
+              >
+                {(["original", "bilingual", "translation"] as const).map(
+                  (mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={translationMode === mode ? "on" : ""}
+                      aria-pressed={translationMode === mode}
+                      onClick={() => onSelectTranslationMode(mode)}
+                    >
+                      {mode === "original"
+                        ? t("reader.original")
+                        : mode === "bilingual"
+                          ? t("reader.bilingual")
+                          : t("reader.translation")}
+                    </button>
+                  ),
+                )}
+              </div>
+            )}
+            {!hasTranslatedCues && !translating && (
+              <button
+                type="button"
+                className="podcast-translate-btn"
+                onClick={() => {
+                  if (onTranslateTranscript) {
+                    onTranslateTranscript();
+                  } else if (onSelectTranslationMode) {
+                    onSelectTranslationMode(
+                      translationMode === "translation"
+                        ? "translation"
+                        : "bilingual",
+                    );
+                  }
+                }}
+              >
+                <Icon name="globe" size={12} />
+                <span>{t("reader.podcastTranslateTranscript")}</span>
+              </button>
+            )}
             {translating && (
               <span className="podcast-subtitle-progress">
                 {t("reader.translating")}

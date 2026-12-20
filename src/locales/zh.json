@@ -459,6 +459,7 @@
     "podcastJumpTo": "跳转到 {{time}}",
     "podcastBackToPlaying": "回到正在播放",
     "podcastSubtitleMode": "字幕显示模式",
+    "podcastTranslateTranscript": "翻译文字稿",
     "podcastGuide": "导读",
     "podcastDeepRead": "精读",
     "podcastGuideTitle": "单集导读",

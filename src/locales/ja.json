@@ -459,6 +459,7 @@
     "podcastJumpTo": "{{time}} に移動",
     "podcastBackToPlaying": "再生位置に戻る",
     "podcastSubtitleMode": "字幕の表示モード",
+    "podcastTranslateTranscript": "書き起こしを翻訳",
     "podcastGuide": "ガイド",
     "podcastDeepRead": "精読",
     "podcastGuideTitle": "エピソードガイド",
