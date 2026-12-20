@@ -48,7 +48,11 @@ pub fn normalize_font_family_names<'a>(raw: impl IntoIterator<Item = &'a str>) -
         }
     }
 
-    families.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    families.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
     families
 }
 
@@ -114,7 +118,11 @@ mod tests {
             assert!(seen.insert(f.to_lowercase()));
         }
         let mut sorted = fonts.clone();
-        sorted.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+        sorted.sort_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
         assert_eq!(fonts, sorted);
     }
 }

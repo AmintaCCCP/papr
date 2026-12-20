@@ -19,7 +19,7 @@
 //!    refresh unread surfaces live.
 
 use crate::ai_pipelines::{dedup_scope_kind, resolve_stage1_for_candidates};
-use crate::commands::{UsageStamp, resolve_for_ui, usage_status};
+use crate::commands::{resolve_for_ui, usage_status, UsageStamp};
 use crate::state::{AppState, DedupWebJob, DedupWebPhase};
 use papr_core::ai::{self, CancelSignal};
 use papr_core::db;
@@ -39,6 +39,15 @@ pub(crate) enum DedupProgressSink {
     Desktop(Channel<DedupEvent>),
     /// LAN mobile web job status stored in `AppState.dedup_web_job`.
     Web,
+}
+
+struct ClusterMergeNotification<'a> {
+    run_id: &'a str,
+    index: usize,
+    total: usize,
+    merged_article_id: i64,
+    title: &'a str,
+    source_article_ids: &'a [i64],
 }
 
 impl DedupProgressSink {
@@ -103,34 +112,25 @@ impl DedupProgressSink {
         }
     }
 
-    fn on_cluster_merged(
-        &self,
-        state: &AppState,
-        run_id: &str,
-        index: usize,
-        total: usize,
-        merged_article_id: i64,
-        title: &str,
-        source_article_ids: &[i64],
-    ) {
+    fn on_cluster_merged(&self, state: &AppState, info: ClusterMergeNotification<'_>) {
         match self {
             Self::Desktop(ch) => {
                 let _ = ch.send(DedupEvent::ClusterMerged {
-                    run_id: run_id.to_string(),
-                    index,
-                    total,
-                    merged_article_id,
-                    title: title.to_string(),
-                    source_article_ids: source_article_ids.to_vec(),
+                    run_id: info.run_id.to_string(),
+                    index: info.index,
+                    total: info.total,
+                    merged_article_id: info.merged_article_id,
+                    title: info.title.to_string(),
+                    source_article_ids: info.source_article_ids.to_vec(),
                 });
             }
             Self::Web => {
-                Self::patch_web(state, run_id, |job| {
+                Self::patch_web(state, info.run_id, |job| {
                     job.done_clusters += 1;
                     job.merged_clusters += 1;
-                    job.merged_source_count += source_article_ids.len();
+                    job.merged_source_count += info.source_article_ids.len();
                     if job.first_merged_article_id.is_none() {
-                        job.first_merged_article_id = Some(merged_article_id);
+                        job.first_merged_article_id = Some(info.merged_article_id);
                     }
                 });
             }
@@ -308,7 +308,17 @@ pub(crate) async fn run_dedup_job(
     if candidate_count < 2 {
         // Nothing to compare — zero tokens spent, zero writes, never triggers
         // budget caps.
-        sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, false, None, false);
+        sink.on_done(
+            &state,
+            &run_id,
+            candidate_count,
+            0,
+            0,
+            0,
+            false,
+            None,
+            false,
+        );
         return Ok(());
     }
 
@@ -336,7 +346,8 @@ pub(crate) async fn run_dedup_job(
             let _ = state
                 .db
                 .write(move |conn| {
-                    let _ = db::upsert_article_embeddings_batch_ids(conn, &model_id, &rows_to_write);
+                    let _ =
+                        db::upsert_article_embeddings_batch_ids(conn, &model_id, &rows_to_write);
                 })
                 .await;
         }
@@ -347,12 +358,23 @@ pub(crate) async fn run_dedup_job(
         return Ok(());
     }
 
-    let plan = dedup::plan_stage1_batches(&candidates, &vectors, &dedup::PreclusterConfig::default());
+    let plan =
+        dedup::plan_stage1_batches(&candidates, &vectors, &dedup::PreclusterConfig::default());
     if plan.batches.is_empty() {
         // Every candidate was pruned locally as a high-confidence singleton —
         // zero Stage 1 LLM tokens spent, zero merges needed.
         sink.on_clusters_found(&state, &run_id, 0, 0);
-        sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, false, None, false);
+        sink.on_done(
+            &state,
+            &run_id,
+            candidate_count,
+            0,
+            0,
+            0,
+            false,
+            None,
+            false,
+        );
         return Ok(());
     }
 
@@ -378,7 +400,17 @@ pub(crate) async fn run_dedup_job(
     .await?;
     let Some(first_stage1_resolved) = first_stage1_resolved else {
         sink.on_clusters_found(&state, &run_id, 0, 0);
-        sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, false, None, false);
+        sink.on_done(
+            &state,
+            &run_id,
+            candidate_count,
+            0,
+            0,
+            0,
+            false,
+            None,
+            false,
+        );
         return Ok(());
     };
 
@@ -532,20 +564,20 @@ pub(crate) async fn run_dedup_job(
         }
 
         let batch_valid_ids: HashSet<i64> = batch_sources.iter().map(|c| c.id).collect();
-        let parsed = match dedup::parse_and_validate_clusters(&stage1_outcome.text, &batch_valid_ids)
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let run_id_w = run_id.clone();
-                state
-                    .db
-                    .write(move |conn| {
-                        let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
-                    })
-                    .await;
-                return Err(e);
-            }
-        };
+        let parsed =
+            match dedup::parse_and_validate_clusters(&stage1_outcome.text, &batch_valid_ids) {
+                Ok(c) => c,
+                Err(e) => {
+                    let run_id_w = run_id.clone();
+                    state
+                        .db
+                        .write(move |conn| {
+                            let _ = db::finish_dedup_run(conn, &run_id_w, "failed", 0, 0);
+                        })
+                        .await;
+                    return Err(e);
+                }
+            };
         batch_clusters.push(parsed);
     }
 
@@ -564,7 +596,17 @@ pub(crate) async fn run_dedup_job(
             .db
             .write(move |conn| db::finish_dedup_run(conn, &run_id_done, "completed", 0, 0))
             .await?;
-        sink.on_done(&state, &run_id, candidate_count, 0, 0, 0, false, None, false);
+        sink.on_done(
+            &state,
+            &run_id,
+            candidate_count,
+            0,
+            0,
+            0,
+            false,
+            None,
+            false,
+        );
         return Ok(());
     }
 
@@ -729,12 +771,14 @@ pub(crate) async fn run_dedup_job(
                     state_task.flush_unread_surfaces(&app_task).await;
                     sink_task.on_cluster_merged(
                         &state_task,
-                        &run_id_task,
-                        index,
-                        total_task,
-                        merged_article_id,
-                        &title,
-                        &source_article_ids,
+                        ClusterMergeNotification {
+                            run_id: &run_id_task,
+                            index,
+                            total: total_task,
+                            merged_article_id,
+                            title: &title,
+                            source_article_ids: &source_article_ids,
+                        },
                     );
                     ClusterOutcome::Merged(MergedClusterOutcome {
                         merged_article_id,

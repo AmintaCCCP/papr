@@ -805,78 +805,85 @@ mod tests {
                 tokio::spawn(async move {
                     while let Some((_method, target, body)) = read_http_request(&mut stream).await {
                         state.total_requests.fetch_add(1, Ordering::SeqCst);
-                        let (status, content_type, resp_body) =
-                            if target.contains("/reader/api/0/token") {
-                                if !state.request_delay.is_zero() {
-                                    tokio::time::sleep(state.request_delay).await;
-                                }
-                                ("200 OK", "text/plain", state.token.clone())
-                            } else if target.contains("/reader/api/0/edit-tag") {
-                                if !state.request_delay.is_zero() {
-                                    tokio::time::sleep(state.request_delay).await;
-                                }
-                                let pairs: Vec<(String, String)> =
-                                    url::form_urlencoded::parse(&body)
-                                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                                        .collect();
-                                let call_idx = {
-                                    let mut guard = state.edit_tag_requests.lock().unwrap();
-                                    guard.push(pairs.clone());
-                                    guard.len()
-                                };
-                                if let Some(hook) = &state.on_edit_tag {
-                                    hook(call_idx, &pairs);
-                                }
-                                if state.fail_edit_tag_call == Some(call_idx) {
-                                    ("500 Internal Server Error", "text/plain", "fail".to_string())
-                                } else {
-                                    ("200 OK", "text/plain", "OK".to_string())
-                                }
-                            } else if target.contains("/reader/api/0/subscription/list") {
-                                if !state.request_delay.is_zero() {
-                                    tokio::time::sleep(state.request_delay).await;
-                                }
-                                (
-                                    "200 OK",
-                                    "application/json",
-                                    state.subscriptions_json.clone(),
-                                )
-                            } else if target.contains("/reader/api/0/subscription/edit") {
-                                bump_peak(&state.sub_edit_in_flight, &state.sub_edit_peak);
-                                state.sub_edit_count.fetch_add(1, Ordering::SeqCst);
-                                let delay = state.request_delay + state.sub_edit_delay;
-                                if !delay.is_zero() {
-                                    tokio::time::sleep(delay).await;
-                                }
-                                let pairs: HashMap<String, String> =
-                                    url::form_urlencoded::parse(&body)
-                                        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                                        .collect();
-                                let failed = pairs
-                                    .get("s")
-                                    .is_some_and(|s| state.fail_sub_edit_streams.contains(s));
-                                state.sub_edit_in_flight.fetch_sub(1, Ordering::SeqCst);
-                                if failed {
-                                    ("500 Internal Server Error", "text/plain", "fail".to_string())
-                                } else {
-                                    ("200 OK", "text/plain", "OK".to_string())
-                                }
-                            } else if target.contains("/reader/api/0/stream/contents/") {
-                                bump_peak(&state.stream_in_flight, &state.stream_peak);
-                                let delay = state.request_delay + state.stream_delay;
-                                if !delay.is_zero() {
-                                    tokio::time::sleep(delay).await;
-                                }
-                                let resp = if target.contains("starred") {
-                                    state.starred_items_json.clone()
-                                } else {
-                                    state.unread_items_json.clone()
-                                };
-                                state.stream_in_flight.fetch_sub(1, Ordering::SeqCst);
-                                ("200 OK", "application/json", resp)
-                            } else {
-                                ("404 Not Found", "text/plain", "not found".to_string())
+                        let (status, content_type, resp_body) = if target
+                            .contains("/reader/api/0/token")
+                        {
+                            if !state.request_delay.is_zero() {
+                                tokio::time::sleep(state.request_delay).await;
+                            }
+                            ("200 OK", "text/plain", state.token.clone())
+                        } else if target.contains("/reader/api/0/edit-tag") {
+                            if !state.request_delay.is_zero() {
+                                tokio::time::sleep(state.request_delay).await;
+                            }
+                            let pairs: Vec<(String, String)> = url::form_urlencoded::parse(&body)
+                                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                                .collect();
+                            let call_idx = {
+                                let mut guard = state.edit_tag_requests.lock().unwrap();
+                                guard.push(pairs.clone());
+                                guard.len()
                             };
+                            if let Some(hook) = &state.on_edit_tag {
+                                hook(call_idx, &pairs);
+                            }
+                            if state.fail_edit_tag_call == Some(call_idx) {
+                                (
+                                    "500 Internal Server Error",
+                                    "text/plain",
+                                    "fail".to_string(),
+                                )
+                            } else {
+                                ("200 OK", "text/plain", "OK".to_string())
+                            }
+                        } else if target.contains("/reader/api/0/subscription/list") {
+                            if !state.request_delay.is_zero() {
+                                tokio::time::sleep(state.request_delay).await;
+                            }
+                            (
+                                "200 OK",
+                                "application/json",
+                                state.subscriptions_json.clone(),
+                            )
+                        } else if target.contains("/reader/api/0/subscription/edit") {
+                            bump_peak(&state.sub_edit_in_flight, &state.sub_edit_peak);
+                            state.sub_edit_count.fetch_add(1, Ordering::SeqCst);
+                            let delay = state.request_delay + state.sub_edit_delay;
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let pairs: HashMap<String, String> = url::form_urlencoded::parse(&body)
+                                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                                .collect();
+                            let failed = pairs
+                                .get("s")
+                                .is_some_and(|s| state.fail_sub_edit_streams.contains(s));
+                            state.sub_edit_in_flight.fetch_sub(1, Ordering::SeqCst);
+                            if failed {
+                                (
+                                    "500 Internal Server Error",
+                                    "text/plain",
+                                    "fail".to_string(),
+                                )
+                            } else {
+                                ("200 OK", "text/plain", "OK".to_string())
+                            }
+                        } else if target.contains("/reader/api/0/stream/contents/") {
+                            bump_peak(&state.stream_in_flight, &state.stream_peak);
+                            let delay = state.request_delay + state.stream_delay;
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
+                            let resp = if target.contains("starred") {
+                                state.starred_items_json.clone()
+                            } else {
+                                state.unread_items_json.clone()
+                            };
+                            state.stream_in_flight.fetch_sub(1, Ordering::SeqCst);
+                            ("200 OK", "application/json", resp)
+                        } else {
+                            ("404 Not Found", "text/plain", "not found".to_string())
+                        };
                         let response = format!(
                             "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{resp_body}",
                             resp_body.len()
@@ -994,7 +1001,13 @@ mod tests {
             tx.execute(
                 "INSERT INTO articles(feed_id, guid, url, title, is_read, is_starred, remote_id)
                  VALUES (?1, ?2, ?3, ?4, 0, 0, ?5)",
-                rusqlite::params![fid, format!("guid-{i}"), url, format!("Article {i}"), remote_id],
+                rusqlite::params![
+                    fid,
+                    format!("guid-{i}"),
+                    url,
+                    format!("Article {i}"),
+                    remote_id
+                ],
             )
             .unwrap();
             let aid = tx.last_insert_rowid();
@@ -1066,7 +1079,9 @@ mod tests {
     async fn edit_tag_failed_chunk_requeues_without_overwriting_newer_edits() {
         let (_dir, db) = open_test_pool(false);
         let article_ids = db
-            .write(|conn| seed_articles_with_queue(conn, "https://example.test/feed.xml", 150, true))
+            .write(|conn| {
+                seed_articles_with_queue(conn, "https://example.test/feed.xml", 150, true)
+            })
             .await;
         // Chunk 1 gets indices 0..100, chunk 2 gets indices 100..150.
         let edited_during_sync = article_ids[100];
@@ -1314,7 +1329,9 @@ mod tests {
         {
             let c = creds(&db_base).await.unwrap().unwrap();
             let base = greader_base(&c.url, c.provider);
-            let session = session_with_token(&http, &base, c.auth.unwrap()).await.unwrap();
+            let session = session_with_token(&http, &base, c.auth.unwrap())
+                .await
+                .unwrap();
             let queue = db_base.write(db::take_sync_queue).await.unwrap();
             for entry in queue {
                 let tag = if entry.field == "starred" {

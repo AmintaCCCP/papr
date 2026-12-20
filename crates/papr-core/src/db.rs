@@ -5,8 +5,8 @@ use crate::error::{AppError, AppResult};
 use crate::ingestion::rsshub;
 use crate::models::*;
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
-use rusqlite_migration::{M, Migrations};
+use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension};
+use rusqlite_migration::{Migrations, M};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -879,11 +879,7 @@ impl Drop for ReaderGuard {
                     log::warn!("DbPool: failed to roll back uncommitted read transaction: {e}");
                 }
             }
-            let mut stack = self
-                .inner
-                .readers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut stack = self.inner.readers.lock().unwrap_or_else(|e| e.into_inner());
             stack.push(conn);
         }
     }
@@ -903,11 +899,7 @@ impl Drop for WriterGuard {
                     log::warn!("DbPool: failed to roll back uncommitted write transaction: {e}");
                 }
             }
-            let mut slot = self
-                .inner
-                .writer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut slot = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
             *slot = Some(conn);
         }
     }
@@ -1032,11 +1024,7 @@ impl DbPool {
             .await
             .expect("DbPool reader semaphore closed");
         let conn = {
-            let mut stack = self
-                .inner
-                .readers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut stack = self.inner.readers.lock().unwrap_or_else(|e| e.into_inner());
             stack
                 .pop()
                 .expect("DbPool reader permit acquired but reader stack empty")
@@ -1088,11 +1076,7 @@ impl DbPool {
             .await
             .expect("DbPool writer semaphore closed");
         let conn = {
-            let mut slot = self
-                .inner
-                .writer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut slot = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
             slot.take()
                 .expect("DbPool writer permit acquired but writer slot empty")
         };
@@ -2521,8 +2505,7 @@ pub fn rsshub_enabled_env(conn: &Connection) -> BTreeMap<String, String> {
         }
         if !needs_unsafe_domain {
             if let Some((_, route)) = rsshub::catalog::route_lookup(&row.route_path) {
-                if let rsshub::catalog::RequireConfig::Items(items) =
-                    &route.features.require_config
+                if let rsshub::catalog::RequireConfig::Items(items) = &route.features.require_config
                 {
                     needs_unsafe_domain = items
                         .iter()
@@ -2545,7 +2528,10 @@ pub fn rsshub_enabled_env(conn: &Connection) -> BTreeMap<String, String> {
         }
     }
     if needs_unsafe_domain && !merged.contains_key("ALLOW_USER_SUPPLY_UNSAFE_DOMAIN") {
-        merged.insert("ALLOW_USER_SUPPLY_UNSAFE_DOMAIN".to_string(), "true".to_string());
+        merged.insert(
+            "ALLOW_USER_SUPPLY_UNSAFE_DOMAIN".to_string(),
+            "true".to_string(),
+        );
     }
     merged
 }
@@ -2594,7 +2580,10 @@ pub fn rsshub_feeds_in_folder(conn: &Connection, folder_id: i64) -> AppResult<Ve
 /// stored CSS selector recipe: `(feed_id, etag, last_modified, recipe)`.
 pub type HtmlSelectorFeedToRefresh = (i64, Option<String>, Option<String>, HtmlSelectorRecipe);
 
-fn row_to_html_selector_recipe(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<HtmlSelectorRecipe> {
+fn row_to_html_selector_recipe(
+    r: &rusqlite::Row<'_>,
+    offset: usize,
+) -> rusqlite::Result<HtmlSelectorRecipe> {
     Ok(HtmlSelectorRecipe {
         target_url: r.get(offset)?,
         item_selector: r.get(offset + 1)?,
@@ -2694,9 +2683,7 @@ pub fn update_html_selector_feed_recipe(
     Ok(())
 }
 
-fn map_html_selector_feed(
-    r: &rusqlite::Row<'_>,
-) -> rusqlite::Result<HtmlSelectorFeedToRefresh> {
+fn map_html_selector_feed(r: &rusqlite::Row<'_>) -> rusqlite::Result<HtmlSelectorFeedToRefresh> {
     Ok((
         r.get(0)?,
         r.get(1)?,
@@ -2880,7 +2867,11 @@ pub struct PostCommitRuleEffect {
 }
 
 impl PostCommitRuleEffect {
-    pub fn from_effects(article_id: i64, article_title: &str, effects: &RuleEffects) -> Option<Self> {
+    pub fn from_effects(
+        article_id: i64,
+        article_title: &str,
+        effects: &RuleEffects,
+    ) -> Option<Self> {
         if !effects.notify && effects.webhook_ids.is_empty() {
             return None;
         }
@@ -3097,7 +3088,6 @@ fn upsert_article_inner(
 /// sensitive on purpose: it matches SQLite's `REPLACE()` used by the
 /// existing-article backfill, so a rewrite means the same thing in both paths.
 pub fn apply_rewrites(a: &mut NewArticle, rewrites: &[RuleRewrite]) {
-
     for rw in rewrites {
         if rw.from.is_empty() {
             // Rejected at save time; a hand-edited empty `from` must not
@@ -3339,9 +3329,8 @@ fn article_filter(query: &ArticleQuery, unread_only: bool) -> (Vec<String>, Vec<
             binds.push(Value::Integer(*id));
         }
         ArticleQuery::Topic(id) => {
-            where_clauses.push(
-                "a.id IN (SELECT article_id FROM topic_articles WHERE topic_id = ?)".into(),
-            );
+            where_clauses
+                .push("a.id IN (SELECT article_id FROM topic_articles WHERE topic_id = ?)".into());
             binds.push(Value::Integer(*id));
         }
         ArticleQuery::AiDedup => where_clauses.push("a.article_kind = 'ai_merged'".into()),
@@ -3387,9 +3376,7 @@ fn article_index_count_query(
             binds.push(Value::Text(key.to_string()));
             binds.push(Value::Text(key.to_string()));
             binds.push(Value::Integer(article_id));
-            format!(
-                "({ARTICLE_SORT_EXPR} > ? OR ({ARTICLE_SORT_EXPR} = ? AND a.id > ?))"
-            )
+            format!("({ARTICLE_SORT_EXPR} > ? OR ({ARTICLE_SORT_EXPR} = ? AND a.id > ?))")
         }
         (false, None) => {
             binds.push(Value::Integer(article_id));
@@ -3515,11 +3502,21 @@ pub fn list_articles(
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<ArticleSummary>> {
-    list_articles_impl(conn, query, unread_only, search, oldest_first, limit, offset, None)
+    list_articles_impl(
+        conn,
+        query,
+        unread_only,
+        search,
+        oldest_first,
+        limit,
+        offset,
+        None,
+    )
 }
 
 /// Triage-aware list for the desktop app and CLI: `All` folds `low` rows into
 /// the review drawer, the other filters narrow to one pill.
+#[allow(clippy::too_many_arguments)]
 pub fn list_articles_with_triage(
     conn: &Connection,
     query: &ArticleQuery,
@@ -3586,6 +3583,7 @@ pub fn count_articles_with_triage(
     Ok(conn.query_row(&sql, params_from_iter(binds.iter()), |r| r.get(0))?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn list_articles_impl(
     conn: &Connection,
     query: &ArticleQuery,
@@ -3669,7 +3667,7 @@ fn list_articles_impl(
                 read_later: r.get(12)?,
                 article_kind: r.get(13)?,
                 merged_source_count: r.get(14)?,
-                triage: triage_meta_from_row(&r, 15)?,
+                triage: triage_meta_from_row(r, 15)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -3801,12 +3799,7 @@ pub fn digest_source(conn: &Connection, limit: i64) -> AppResult<Vec<(String, St
 /// Rewrite one article's row in both FTS indexes. Every ingestion path that
 /// manually maintained `articles_fts` calls this instead, so the CJK trigram
 /// table can never drift from the Porter table.
-pub fn sync_article_fts(
-    conn: &Connection,
-    id: i64,
-    title: &str,
-    body_text: &str,
-) -> AppResult<()> {
+pub fn sync_article_fts(conn: &Connection, id: i64, title: &str, body_text: &str) -> AppResult<()> {
     conn.execute("DELETE FROM articles_fts WHERE rowid = ?1", params![id])?;
     conn.execute(
         "INSERT INTO articles_fts(rowid, title, body) VALUES (?1, ?2, ?3)",
@@ -4174,7 +4167,7 @@ pub fn load_embeddings_for_articles(
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(id_binds(model_id, chunk)), |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
         })?;
         for row in rows {
             let (id, blob) = row?;
@@ -4197,10 +4190,7 @@ pub fn fresh_embedding_ids(
 ) -> AppResult<HashSet<i64>> {
     let mut out = HashSet::new();
     for chunk in article_ids.chunks(ID_CHUNK) {
-        let sql = format!(
-            "SELECT e.article_id {}",
-            current_vectors_sql(chunk.len())
-        );
+        let sql = format!("SELECT e.article_id {}", current_vectors_sql(chunk.len()));
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(id_binds(model_id, chunk)), |r| {
             r.get::<_, i64>(0)
@@ -4290,9 +4280,11 @@ pub fn has_unreturned_stale_embeddings(
           LIMIT 1"
     );
     let found: Option<i64> = conn
-        .query_row(&sql, params_from_iter(id_binds(model_id, returned_ids)), |r| {
-            r.get(0)
-        })
+        .query_row(
+            &sql,
+            params_from_iter(id_binds(model_id, returned_ids)),
+            |r| r.get(0),
+        )
         .optional()?;
     Ok(found.is_some())
 }
@@ -4437,20 +4429,13 @@ pub fn dedup_sibling_article_ids(
 }
 
 /// Hydrate search hits into the same summary shape the article list uses.
-pub fn article_summaries_by_ids(
-    conn: &Connection,
-    ids: &[i64],
-) -> AppResult<Vec<ArticleSummary>> {
+pub fn article_summaries_by_ids(conn: &Connection, ids: &[i64]) -> AppResult<Vec<ArticleSummary>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
 
     let mut seen = HashSet::with_capacity(ids.len());
-    let unique_ids: Vec<i64> = ids
-        .iter()
-        .copied()
-        .filter(|id| seen.insert(*id))
-        .collect();
+    let unique_ids: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
 
     let mut by_id: HashMap<i64, ArticleSummary> = HashMap::with_capacity(unique_ids.len());
     for chunk in unique_ids.chunks(ID_CHUNK) {
@@ -5008,11 +4993,7 @@ pub fn upsert_translation_blocks(
 /// Drop cached block-level translations for `(article_id, lang)` (used when
 /// forcing a fresh re-translation with a different engine or after legacy
 /// cache upgrade).
-pub fn clear_translation_blocks(
-    conn: &Connection,
-    article_id: i64,
-    lang: &str,
-) -> AppResult<()> {
+pub fn clear_translation_blocks(conn: &Connection, article_id: i64, lang: &str) -> AppResult<()> {
     conn.execute(
         "DELETE FROM article_translation_blocks WHERE article_id = ?1 AND lang = ?2",
         params![article_id, lang],
@@ -5391,7 +5372,9 @@ pub fn create_rule(
     action: &str,
     rewrites: &[RuleRewrite],
 ) -> AppResult<i64> {
-    create_rule_with_options(conn, name, feed_id, conditions, action, rewrites, None, None)
+    create_rule_with_options(
+        conn, name, feed_id, conditions, action, rewrites, None, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5693,10 +5676,13 @@ pub fn mark_rule_matches_read(
     };
     let tx = conn.unchecked_transaction()?;
     let ids = {
-        let mut stmt =
-            tx.prepare(&format!("SELECT id FROM articles WHERE ({where_sql}) AND is_read = 0"))?;
+        let mut stmt = tx.prepare(&format!(
+            "SELECT id FROM articles WHERE ({where_sql}) AND is_read = 0"
+        ))?;
         let rows = stmt
-            .query_map(params_from_iter(binds.iter().cloned()), |r| r.get::<_, i64>(0))?
+            .query_map(params_from_iter(binds.iter().cloned()), |r| {
+                r.get::<_, i64>(0)
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
@@ -5744,7 +5730,6 @@ pub fn mark_rule_matches_read(
 /// catch-all and backfill nothing: they are reader behaviours resolved at
 /// open time ([`rule_actions_for_article`]), which by design covers the
 /// existing backlog the moment the rules change.
-
 pub fn apply_rule_to_existing(
     conn: &Connection,
     feed_id: Option<i64>,
@@ -6081,9 +6066,7 @@ pub fn list_all_highlights_page(
     Ok(rows)
 }
 
-fn highlight_with_article_row(
-    r: &rusqlite::Row<'_>,
-) -> rusqlite::Result<HighlightWithArticle> {
+fn highlight_with_article_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HighlightWithArticle> {
     Ok(HighlightWithArticle {
         highlight: row_to_highlight(r)?,
         article_title: r.get(9)?,
@@ -6117,10 +6100,8 @@ pub fn list_all_highlights_cursor(
                 "{BASE} WHERE (h.created_at, h.id) < (?1, ?2)
                  ORDER BY h.created_at DESC, h.id DESC LIMIT ?3"
             ))?;
-            let rows = stmt.query_map(
-                params![created_at, id, limit],
-                highlight_with_article_row,
-            )?;
+            let rows =
+                stmt.query_map(params![created_at, id, limit], highlight_with_article_row)?;
             for row in rows {
                 out.push(row?);
             }
@@ -6426,7 +6407,11 @@ pub fn clear_ai_usage_logs(conn: &Connection) -> AppResult<usize> {
     if spent > 0.0 {
         let prior_month = get_setting(&tx, "ai_budget_cleared_month")?.unwrap_or_default();
         let prior = setting_parsed::<f64>(&tx, "ai_budget_cleared_usd", 0.0);
-        let carry = if prior_month == month { prior + spent } else { spent };
+        let carry = if prior_month == month {
+            prior + spent
+        } else {
+            spent
+        };
         set_setting(&tx, "ai_budget_cleared_month", &month)?;
         set_setting(&tx, "ai_budget_cleared_usd", &carry.to_string())?;
     }
@@ -6704,7 +6689,7 @@ pub fn feed_ids_by_urls(
 }
 
 /// Reconcile local read/starred state against the server's authoritative unread
-/// + starred URL sets, for every article under one of `feed_ids`. An article is
+/// and starred URL sets, for every article under one of `feed_ids`. An article is
 /// marked read unless its URL is in `unread_urls`, and starred iff its URL is in
 /// `starred_urls` — so the server's read state wins even for the long tail of
 /// items a pull of only the recent unread set never enumerates (issue #96).
@@ -7135,7 +7120,9 @@ pub fn tool_list_recent_articles(
         sql.push_str(" AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', ?)");
         vals.push(Value::Text(format!("-{d} days")));
     }
-    sql.push_str(" ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC LIMIT ?");
+    sql.push_str(
+        " ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC LIMIT ?",
+    );
     vals.push(Value::Integer(limit.clamp(1, 40)));
 
     let mut stmt = conn.prepare(&sql)?;
@@ -7176,7 +7163,10 @@ pub fn tool_search_highlights(
                 OR instr(unicode_lower(a.title), ?1) > 0
              ORDER BY datetime(h.created_at) DESC, h.id DESC
              LIMIT ?2",
-            vec![Value::Text(lower_needle), Value::Integer(limit.clamp(1, 30))],
+            vec![
+                Value::Text(lower_needle),
+                Value::Integer(limit.clamp(1, 30)),
+            ],
         )
     } else {
         (
@@ -7530,7 +7520,13 @@ pub fn create_dedup_run(
     conn.execute(
         "INSERT INTO dedup_runs(id, scope_kind, scope_id, window_hours, candidate_count, status)
          VALUES (?1, ?2, ?3, ?4, ?5, 'running')",
-        params![run_id, scope_kind, scope_id, window_hours, candidate_count as i64],
+        params![
+            run_id,
+            scope_kind,
+            scope_id,
+            window_hours,
+            candidate_count as i64
+        ],
     )?;
     Ok(())
 }
@@ -7553,7 +7549,12 @@ pub fn finish_dedup_run(
         "UPDATE dedup_runs
          SET status = ?2, cluster_count = ?3, merged_source_count = ?4
          WHERE id = ?1 AND status = 'running'",
-        params![run_id, status, cluster_count as i64, merged_source_count as i64],
+        params![
+            run_id,
+            status,
+            cluster_count as i64,
+            merged_source_count as i64
+        ],
     )?;
     Ok(())
 }
@@ -7630,8 +7631,8 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
                AND a.is_read = 0 AND a.article_kind = 'standard'",
         )?;
         for src in &params.sources {
-            let n: i64 =
-                stmt.query_row(params![src.id, src.feed_id, src.guid, src.feed_url], |r| {
+            let n: i64 = stmt
+                .query_row(params![src.id, src.feed_id, src.guid, src.feed_url], |r| {
                     r.get(0)
                 })?;
             if n != 1 {
@@ -7650,10 +7651,13 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
         ArticleQuery::Folder(fid) => {
             ensure_dedup_virtual_feed(&tx, Some(*fid), &params.virtual_feed_title)?
         }
-        ArticleQuery::All | ArticleQuery::Unread | ArticleQuery::Tag(_) | ArticleQuery::Topic(_) => {
+        ArticleQuery::All
+        | ArticleQuery::Unread
+        | ArticleQuery::Tag(_)
+        | ArticleQuery::Topic(_) => {
             let first = params.sources.first().and_then(|s| s.folder_id);
-            let shared_folder = first.is_some()
-                && params.sources.iter().all(|s| s.folder_id == first);
+            let shared_folder =
+                first.is_some() && params.sources.iter().all(|s| s.folder_id == first);
             if shared_folder {
                 ensure_dedup_virtual_feed(&tx, first, &params.virtual_feed_title)?
             } else {
@@ -7762,10 +7766,7 @@ pub fn commit_dedup_cluster(conn: &Connection, params: &CommitDedupCluster) -> A
 /// Undo one merge: delete the digest and restore its originals to unread.
 /// Restores *before* deleting — the provenance rows cascade away with the
 /// merged article, so the source ids must be collected first.
-pub fn undo_dedup_merge(
-    conn: &Connection,
-    merged_article_id: i64,
-) -> AppResult<UndoDedupResult> {
+pub fn undo_dedup_merge(conn: &Connection, merged_article_id: i64) -> AppResult<UndoDedupResult> {
     let tx = conn.unchecked_transaction()?;
     let restored: Vec<i64> = {
         let mut stmt = tx.prepare(
@@ -7782,10 +7783,7 @@ pub fn undo_dedup_merge(
         rows
     };
     for id in &restored {
-        tx.execute(
-            "UPDATE articles SET is_read = 0 WHERE id = ?1",
-            params![id],
-        )?;
+        tx.execute("UPDATE articles SET is_read = 0 WHERE id = ?1", params![id])?;
     }
     if is_freshrss_connected(&tx) {
         for id in &restored {
@@ -7818,8 +7816,8 @@ pub fn undo_dedup_run(conn: &Connection, run_id: &str) -> AppResult<UndoDedupRes
     let tx = conn.unchecked_transaction()?;
     // 1. Every digest this run produced (even if its article row vanished).
     let merged_ids: Vec<i64> = {
-        let mut stmt = tx
-            .prepare("SELECT merged_article_id FROM dedup_merges WHERE run_id = ?1")?;
+        let mut stmt =
+            tx.prepare("SELECT merged_article_id FROM dedup_merges WHERE run_id = ?1")?;
         let rows = stmt
             .query_map(params![run_id], |r| r.get::<_, i64>(0))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -7841,10 +7839,7 @@ pub fn undo_dedup_run(conn: &Connection, run_id: &str) -> AppResult<UndoDedupRes
     };
     // 3. Restore unread + queue the sync before the deletes cascade.
     for id in &restored {
-        tx.execute(
-            "UPDATE articles SET is_read = 0 WHERE id = ?1",
-            params![id],
-        )?;
+        tx.execute("UPDATE articles SET is_read = 0 WHERE id = ?1", params![id])?;
     }
     if is_freshrss_connected(&tx) {
         for id in &restored {
@@ -8363,9 +8358,8 @@ pub fn dismiss_low_triage_articles(
         if freshrss_connected && article_kind != "ai_merged" {
             enqueue_sync(&tx, id, "read", true)?;
         }
-        let mut stmt = tx.prepare(
-            "SELECT tag_norm, tag_display FROM article_ai_tags WHERE article_id = ?1",
-        )?;
+        let mut stmt =
+            tx.prepare("SELECT tag_norm, tag_display FROM article_ai_tags WHERE article_id = ?1")?;
         let tags = stmt
             .query_map(params![id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<Vec<(String, String)>, _>>()?;
@@ -8518,7 +8512,10 @@ pub fn pending_triage_articles(
         binds.len() + 1
     );
     let mut stmt = conn.prepare(&sql)?;
-    let params_vec: Vec<Value> = binds.into_iter().chain(std::iter::once(Value::Integer(limit))).collect();
+    let params_vec: Vec<Value> = binds
+        .into_iter()
+        .chain(std::iter::once(Value::Integer(limit)))
+        .collect();
     let rows = stmt
         .query_map(params_from_iter(params_vec.iter()), |r| {
             Ok(TriageArticleInput {
@@ -8549,9 +8546,7 @@ pub struct TriagedUnreadRow {
 /// Every triaged-unread row's [`TriagedUnreadRow`] for the zero-LLM score
 /// recompute. Batch-loads all unread AI tags in a single query instead of
 /// running per-article `article_ai_tags` queries.
-pub fn triaged_unread_rows(
-    conn: &Connection,
-) -> AppResult<Vec<TriagedUnreadRow>> {
+pub fn triaged_unread_rows(conn: &Connection) -> AppResult<Vec<TriagedUnreadRow>> {
     let mut stmt = conn.prepare(
         "SELECT t.article_id, COALESCE(t.base_score, 0.0), t.user_rescued, a.feed_id,
                 t.interest_delta, t.final_score, t.status
@@ -9010,7 +9005,10 @@ pub fn article_has_pinned_topic(
 /// the digest and the stories inside it, and a later rematch would have to
 /// re-decide whether an inherited membership is still true. Digests keep their
 /// own AI-dedup view; only their source articles carry topic membership.
-pub fn topic_candidate_articles(conn: &Connection, window_days: i64) -> AppResult<Vec<(i64, String)>> {
+pub fn topic_candidate_articles(
+    conn: &Connection,
+    window_days: i64,
+) -> AppResult<Vec<(i64, String)>> {
     let mut stmt = conn.prepare(
         "SELECT a.id, a.title FROM articles a
          WHERE a.article_kind = 'standard'
@@ -9074,9 +9072,8 @@ pub fn article_tag_map(
 /// corroborate other evidence. Computed when matching so no migration is
 /// needed; the tag table is small enough for one grouped scan.
 pub fn tag_document_frequencies(conn: &Connection) -> AppResult<(HashMap<String, i64>, i64)> {
-    let mut stmt = conn.prepare(
-        "SELECT tag_norm, COUNT(*) FROM article_ai_tags GROUP BY tag_norm",
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT tag_norm, COUNT(*) FROM article_ai_tags GROUP BY tag_norm")?;
     let counts = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
         .collect::<Result<HashMap<_, _>, _>>()?;
@@ -9399,9 +9396,7 @@ pub fn briefed_article_ids(conn: &Connection) -> AppResult<HashSet<i64>> {
             let content: String = row.get(0)?;
             let created_at: String = row.get(1)?;
             for ev in pulldown_cmark::Parser::new(&content) {
-                let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
-                    dest_url, ..
-                }) = ev
+                let pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) = ev
                 else {
                     continue;
                 };
@@ -9590,7 +9585,6 @@ pub(crate) fn test_conn() -> Connection {
 mod tests {
     use super::*;
     use crate::dedup::MAX_CANDIDATES;
-
 
     #[test]
     fn embedding_table_token_moves_with_every_write_and_reads_only_the_index() {
@@ -9847,11 +9841,8 @@ mod tests {
         )
         .unwrap();
         let article_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO topics(name) VALUES('T')",
-            [],
-        )
-        .unwrap();
+        conn.execute("INSERT INTO topics(name) VALUES('T')", [])
+            .unwrap();
         let topic_id = conn.last_insert_rowid();
         conn.execute(
             "INSERT INTO topic_articles(topic_id,article_id,match_score,match_source)
@@ -9909,10 +9900,16 @@ mod tests {
         // Populate folders (including an empty folder), standard feeds, and a
         // hidden `ai_dedup` virtual feed before upgrading to v32 so we can
         // confirm counts and payloads remain byte-for-byte identical.
-        conn.execute("INSERT INTO folders(id, name, position) VALUES(1, 'News', 0)", [])
-            .unwrap();
-        conn.execute("INSERT INTO folders(id, name, position) VALUES(2, 'Empty', 1)", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO folders(id, name, position) VALUES(1, 'News', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO folders(id, name, position) VALUES(2, 'Empty', 1)",
+            [],
+        )
+        .unwrap();
 
         let feed_a = insert_feed(
             &conn,
@@ -10266,14 +10263,20 @@ mod tests {
 
         // No selection: most common first, ties broken by recency.
         let all = suggest_tags(&conn, None, &[], 40).unwrap();
-        assert_eq!(tag_norms(all.clone()), vec!["sqlite", "rust", "postgres", "tauri"]);
+        assert_eq!(
+            tag_norms(all.clone()),
+            vec!["sqlite", "rust", "postgres", "tauri"]
+        );
         assert_eq!(all[0].last_used_at, "2026-03-01T00:00:00Z");
         assert_eq!(all[0].article_count, 2);
         assert_eq!(all[0].co_occurring_count, 0);
 
         // A picked tag pulls its co-occurring tags ahead of more common ones.
         let near_tauri = suggest_tags(&conn, None, &["tauri".into()], 40).unwrap();
-        assert_eq!(tag_norms(near_tauri.clone()), vec!["rust", "tauri", "sqlite", "postgres"]);
+        assert_eq!(
+            tag_norms(near_tauri.clone()),
+            vec!["rust", "tauri", "sqlite", "postgres"]
+        );
         assert_eq!(near_tauri[0].co_occurring_count, 1);
 
         // Case-insensitive substring filter, matching `unicode_lower`.
@@ -10296,12 +10299,27 @@ mod tests {
             None,
         )
         .unwrap();
-        add_tagged_article(&conn, feed, "a1", "2026-01-01T00:00:00Z", &[("sqlite", "SQLite")]);
-        add_tagged_article(&conn, feed, "a2", "2026-02-01T00:00:00Z", &[("sqlite", "sqlite")]);
+        add_tagged_article(
+            &conn,
+            feed,
+            "a1",
+            "2026-01-01T00:00:00Z",
+            &[("sqlite", "SQLite")],
+        );
+        add_tagged_article(
+            &conn,
+            feed,
+            "a2",
+            "2026-02-01T00:00:00Z",
+            &[("sqlite", "sqlite")],
+        );
 
         let rows = suggest_tags(&conn, None, &[], 40).unwrap();
         assert_eq!(rows.len(), 1, "one row per normalized tag");
-        assert_eq!(rows[0].tag_display, "sqlite", "newest article's spelling wins");
+        assert_eq!(
+            rows[0].tag_display, "sqlite",
+            "newest article's spelling wins"
+        );
         assert_eq!(rows[0].article_count, 2);
     }
 
@@ -10320,7 +10338,13 @@ mod tests {
             None,
         )
         .unwrap();
-        add_tagged_article(&conn, feed, "a1", "2026-01-01T00:00:00Z", &[("rust", "Rust")]);
+        add_tagged_article(
+            &conn,
+            feed,
+            "a1",
+            "2026-01-01T00:00:00Z",
+            &[("rust", "Rust")],
+        );
         // AI-merged digests are never lane candidates, so their tags must not
         // be suggested either.
         conn.execute(
@@ -10401,7 +10425,14 @@ mod tests {
             key: "b1".into(),
             html: "<p>第二段</p>".into(),
         };
-        upsert_translation_blocks(&conn, article_id, "zh", "hash-v1", &[b0.clone()]).unwrap();
+        upsert_translation_blocks(
+            &conn,
+            article_id,
+            "zh",
+            "hash-v1",
+            std::slice::from_ref(&b0),
+        )
+        .unwrap();
         // Matching source hash returns checkpointed blocks; mismatched hash returns empty.
         assert_eq!(
             get_translation_blocks(&conn, article_id, "zh", Some("hash-v1")).unwrap(),
@@ -10413,14 +10444,27 @@ mod tests {
                 .is_empty()
         );
         // Upserting a second batch preserves the first and adds the new block.
-        upsert_translation_blocks(&conn, article_id, "zh", "hash-v1", &[b1.clone()]).unwrap();
+        upsert_translation_blocks(
+            &conn,
+            article_id,
+            "zh",
+            "hash-v1",
+            std::slice::from_ref(&b1),
+        )
+        .unwrap();
         assert_eq!(
             get_translation_blocks(&conn, article_id, "zh", Some("hash-v1")).unwrap(),
             vec![b0.clone(), b1.clone()]
         );
         // Setting the article translation makes get_article return translated_blocks.
-        set_translation(&conn, article_id, "<p>第一段</p><p>第二段</p>", "zh", Some("标题"))
-            .unwrap();
+        set_translation(
+            &conn,
+            article_id,
+            "<p>第一段</p><p>第二段</p>",
+            "zh",
+            Some("标题"),
+        )
+        .unwrap();
         let detail = get_article(&conn, article_id).unwrap();
         assert_eq!(detail.translated_blocks, vec![b0, b1]);
         // Clearing drops only that language's blocks.
@@ -10599,12 +10643,10 @@ mod tests {
         let global = 30;
 
         // Never fetched → always due, whatever the interval.
-        assert!(
-            feeds_due_for_refresh(&conn, global)
-                .unwrap()
-                .iter()
-                .any(|(id, ..)| *id == feed_id)
-        );
+        assert!(feeds_due_for_refresh(&conn, global)
+            .unwrap()
+            .iter()
+            .any(|(id, ..)| *id == feed_id));
 
         // Just fetched → not due under the 30-minute global interval.
         set_feed_fetch_state(&conn, feed_id, None, None, None).unwrap();
@@ -10752,11 +10794,9 @@ mod tests {
         assert_eq!(after.translated_html, None);
         assert_eq!(after.translated_lang, None);
         assert_eq!(after.translated_title, None);
-        assert!(
-            get_translation_blocks(&conn, id, "zh", None)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(get_translation_blocks(&conn, id, "zh", None)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -11205,20 +11245,22 @@ mod tests {
             author: None,
             summary: None,
             content_html: Some(
-                r#"<div class="x-tweet"><div class="x-article-body"><p>正文</p></div></div>"#.into(),
+                r#"<div class="x-tweet"><div class="x-article-body"><p>正文</p></div></div>"#
+                    .into(),
             ),
             body_text: "正文".into(),
             image_url: None,
             published_at: Some("2026-09-13T07:20:00+00:00".into()),
             enclosures: Vec::new(),
         };
-        assert!(upsert_article(&conn, feed_id, &full, false, &[rule.clone()]).unwrap());
+        assert!(upsert_article(&conn, feed_id, &full, false, std::slice::from_ref(&rule)).unwrap());
         assert_eq!(get_article(&conn, 1).unwrap().title, "Jack R.");
 
         let stub = NewArticle {
             title: "jack".into(),
             content_html: Some(
-                r#"<div class="x-tweet"><a href="https://x.com/jack/status/950">jack</a></div>"#.into(),
+                r#"<div class="x-tweet"><a href="https://x.com/jack/status/950">jack</a></div>"#
+                    .into(),
             ),
             ..full.clone()
         };
@@ -11278,18 +11320,21 @@ mod tests {
             published_at: Some("2026-09-13T07:20:00+00:00".into()),
             enclosures: Vec::new(),
         };
-        assert!(upsert_article(&conn, feed_id, &full, false, &[rule.clone()]).unwrap());
+        assert!(upsert_article(&conn, feed_id, &full, false, std::slice::from_ref(&rule)).unwrap());
         let stored = get_article(&conn, 1).unwrap();
         assert_eq!(stored.title, "Jack R.");
         let stored_body_text: String = conn
-            .query_row("SELECT body_text FROM articles WHERE id = 1", [], |r| r.get(0))
+            .query_row("SELECT body_text FROM articles WHERE id = 1", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(stored_body_text, "redacted正文");
 
         let stub = NewArticle {
             title: "jack".into(),
             content_html: Some(
-                r#"<div class="x-tweet"><a href="https://x.com/jack/status/951">jack</a></div>"#.into(),
+                r#"<div class="x-tweet"><a href="https://x.com/jack/status/951">jack</a></div>"#
+                    .into(),
             ),
             body_text: "jack".into(),
             ..full.clone()
@@ -11300,7 +11345,8 @@ mod tests {
     }
 
     #[test]
-    fn refresh_parser_article_downgrade_migrates_display_name_with_and_without_self_destructive_rule() {
+    fn refresh_parser_article_downgrade_migrates_display_name_with_and_without_self_destructive_rule(
+    ) {
         let conn = test_conn();
         let feed_id = insert_feed(
             &conn,
@@ -11347,7 +11393,14 @@ mod tests {
             published_at: None,
             enclosures: Vec::new(),
         };
-        assert!(upsert_article(&conn, feed_id, &full_with_rule, false, &[rule.clone()]).unwrap());
+        assert!(upsert_article(
+            &conn,
+            feed_id,
+            &full_with_rule,
+            false,
+            std::slice::from_ref(&rule)
+        )
+        .unwrap());
         assert_eq!(get_article(&conn, 1).unwrap().title, "J.");
 
         // A stub whose incoming title migrated from "Jack" to "Jack Dorsey"
@@ -11361,8 +11414,13 @@ mod tests {
             ..full_with_rule.clone()
         };
         assert_eq!(
-            refresh_parser_article_with_status(&conn, feed_id, &stub_migrated, &[rule.clone()])
-                .unwrap(),
+            refresh_parser_article_with_status(
+                &conn,
+                feed_id,
+                &stub_migrated,
+                std::slice::from_ref(&rule)
+            )
+            .unwrap(),
             ParserRefreshOutcome::Updated
         );
         assert_eq!(get_article(&conn, 1).unwrap().title, "J. Dorsey");
@@ -11375,14 +11433,22 @@ mod tests {
             author: None,
             summary: None,
             content_html: Some(
-                r#"<div class="x-tweet"><div class="x-article-body"><p>普通正文</p></div></div>"#.into(),
+                r#"<div class="x-tweet"><div class="x-article-body"><p>普通正文</p></div></div>"#
+                    .into(),
             ),
             body_text: "普通正文".into(),
             image_url: None,
             published_at: None,
             enclosures: Vec::new(),
         };
-        assert!(upsert_article(&conn, feed_id, &full_no_rule, false, &[rule.clone()]).unwrap());
+        assert!(upsert_article(
+            &conn,
+            feed_id,
+            &full_no_rule,
+            false,
+            std::slice::from_ref(&rule)
+        )
+        .unwrap());
         let stub_no_rule = NewArticle {
             title: "Jack Dorsey".into(),
             content_html: Some(
@@ -11437,7 +11503,9 @@ mod tests {
                 to: "Jack R.".into(),
             },
         ];
-        let changed = apply_rule_to_existing(&conn, Some(feed_id), &conditions, "rewrite", &rewrites).unwrap();
+        let changed =
+            apply_rule_to_existing(&conn, Some(feed_id), &conditions, "rewrite", &rewrites)
+                .unwrap();
         assert_eq!(changed, 1);
         assert_eq!(get_article(&conn, 1).unwrap().title, "Jack R.");
 
@@ -11456,7 +11524,8 @@ mod tests {
         let stub = NewArticle {
             title: "jack".into(),
             content_html: Some(
-                r#"<div class="x-tweet"><a href="https://x.com/jack/status/954">jack</a></div>"#.into(),
+                r#"<div class="x-tweet"><a href="https://x.com/jack/status/954">jack</a></div>"#
+                    .into(),
             ),
             body_text: "jack".into(),
             ..full
@@ -11872,7 +11941,9 @@ mod tests {
         };
         assert!(upsert_article(&conn, feed_id, &article, false, &[]).unwrap());
         let id: i64 = conn
-            .query_row("SELECT id FROM articles WHERE guid = 't1'", [], |r| r.get(0))
+            .query_row("SELECT id FROM articles WHERE guid = 't1'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         // Untriaged + literal title hit: the ingest matcher placed it.
         let matched: i64 = conn
@@ -12219,11 +12290,9 @@ mod tests {
         let (conn, _aid) = test_db();
         // An all-stopword / punctuation-only question must not error and must
         // return nothing (the match-nothing `""` expression).
-        assert!(
-            search_articles_for_rag(&conn, "??? !!!", 6)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(search_articles_for_rag(&conn, "??? !!!", 6)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -12478,10 +12547,19 @@ mod tests {
         )
         .unwrap();
 
-        let all_ids: Vec<i64> = list_rules(&conn).unwrap().into_iter().map(|r| r.id).collect();
+        let all_ids: Vec<i64> = list_rules(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
         assert_eq!(
             all_ids,
-            vec![permanent_id, active_timed_id, expired_skip_id, expired_open_id]
+            vec![
+                permanent_id,
+                active_timed_id,
+                expired_skip_id,
+                expired_open_id
+            ]
         );
 
         let active_ids: Vec<i64> = active_rules(&conn)
@@ -13112,9 +13190,11 @@ mod tests {
         seed(&conn, feed_b, "m4", "AI hype weekly");
 
         let id_by_guid = |guid: &str| -> i64 {
-            conn.query_row("SELECT id FROM articles WHERE guid = ?1", params![guid], |r| {
-                r.get::<_, i64>(0)
-            })
+            conn.query_row(
+                "SELECT id FROM articles WHERE guid = ?1",
+                params![guid],
+                |r| r.get::<_, i64>(0),
+            )
             .unwrap()
         };
         let unread_match_a = id_by_guid("m1");
@@ -13130,21 +13210,35 @@ mod tests {
         assert_eq!(affected, vec![unread_match_a]);
 
         let is_read = |id: i64| -> bool {
-            conn.query_row("SELECT is_read FROM articles WHERE id = ?1", params![id], |r| {
-                r.get::<_, bool>(0)
-            })
+            conn.query_row(
+                "SELECT is_read FROM articles WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, bool>(0),
+            )
             .unwrap()
         };
-        assert!(is_read(unread_match_a), "matching unread article is marked read");
-        assert!(is_read(already_read_match), "already-read article stays read");
+        assert!(
+            is_read(unread_match_a),
+            "matching unread article is marked read"
+        );
+        assert!(
+            is_read(already_read_match),
+            "already-read article stays read"
+        );
         assert!(!is_read(unread_other), "non-matching article stays unread");
         assert!(!is_read(unread_match_b), "other feed article stays unread");
 
         // Undo restores only the exact affected IDs to unread; already-read stays read.
         let restored = set_articles_read(&conn, &affected, false, false).unwrap();
         assert_eq!(restored, 1);
-        assert!(!is_read(unread_match_a), "affected article restored to unread");
-        assert!(is_read(already_read_match), "previously read article must stay read");
+        assert!(
+            !is_read(unread_match_a),
+            "affected article restored to unread"
+        );
+        assert!(
+            is_read(already_read_match),
+            "previously read article must stay read"
+        );
         assert!(!is_read(unread_other));
         assert!(!is_read(unread_match_b));
     }
@@ -13245,16 +13339,14 @@ mod tests {
         create_rule(&conn, "combo", None, &conditions, "skip", &[]).unwrap();
         let rules = active_rules(&conn).unwrap();
         // AND-group hit: rust + Bob → skipped.
-        assert!(
-            !upsert_article(
-                &conn,
-                feed_id,
-                &mk("c4", "rust news", Some("Bob")),
-                false,
-                &rules
-            )
-            .unwrap()
-        );
+        assert!(!upsert_article(
+            &conn,
+            feed_id,
+            &mk("c4", "rust news", Some("Bob")),
+            false,
+            &rules
+        )
+        .unwrap());
         // OR-group hit: spam alone → skipped.
         assert!(
             !upsert_article(&conn, feed_id, &mk("c5", "spam alert", None), false, &rules).unwrap()
@@ -14189,7 +14281,8 @@ mod tests {
         // Stage 0: exactly the two fresh unread articles; the old read one and
         // (later) any ai_merged digest are never candidates.
         let candidates =
-            list_dedup_candidates(&conn, &ArticleQuery::Folder(folder), 72, MAX_CANDIDATES).unwrap();
+            list_dedup_candidates(&conn, &ArticleQuery::Folder(folder), 72, MAX_CANDIDATES)
+                .unwrap();
         assert_eq!(candidates.len(), 2);
         assert!(candidates.iter().all(|c| c.folder_id == Some(folder)));
 
@@ -14233,7 +14326,11 @@ mod tests {
         // carries a remote_id yet — the queue must still take them).
         for id in [&id1, &id2] {
             let read: i64 = conn
-                .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id], |r| r.get(0))
+                .query_row(
+                    "SELECT is_read FROM articles WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(read, 1);
         }
@@ -14258,12 +14355,31 @@ mod tests {
 
         // The list surfaces kind + source count, and the folder's unread count
         // includes the unread digest (its virtual feed is hidden elsewhere).
-        let all = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 50, 0, TriageFilter::All).unwrap();
+        let all = list_articles_with_triage(
+            &conn,
+            &ArticleQuery::All,
+            false,
+            None,
+            false,
+            50,
+            0,
+            TriageFilter::All,
+        )
+        .unwrap();
         let row = all.iter().find(|a| a.id == merged_id).unwrap();
         assert_eq!(row.article_kind, "ai_merged");
         assert_eq!(row.merged_source_count, 2);
-        let unread_in_folder =
-            list_articles_with_triage(&conn, &ArticleQuery::Folder(folder), true, None, false, 50, 0, TriageFilter::All).unwrap();
+        let unread_in_folder = list_articles_with_triage(
+            &conn,
+            &ArticleQuery::Folder(folder),
+            true,
+            None,
+            false,
+            50,
+            0,
+            TriageFilter::All,
+        )
+        .unwrap();
         assert_eq!(unread_in_folder.len(), 1);
         assert_eq!(unread_in_folder[0].id, merged_id);
         let folders = list_folders(&conn).unwrap();
@@ -14306,7 +14422,11 @@ mod tests {
         assert_eq!(removed, 1, "only the uncited old article is purged");
         for id in [&id1, &id2, &merged_id] {
             let alive: i64 = conn
-                .query_row("SELECT COUNT(*) FROM articles WHERE id = ?1", params![id], |r| r.get(0))
+                .query_row(
+                    "SELECT COUNT(*) FROM articles WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(alive, 1);
         }
@@ -14320,12 +14440,20 @@ mod tests {
         restored.sort_unstable();
         assert_eq!(restored, vec![id1, id2]);
         let merged_gone: i64 = conn
-            .query_row("SELECT COUNT(*) FROM articles WHERE id = ?1", params![merged_id], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM articles WHERE id = ?1",
+                params![merged_id],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(merged_gone, 0);
         for id in [&id1, &id2] {
             let read: i64 = conn
-                .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id], |r| r.get(0))
+                .query_row(
+                    "SELECT is_read FROM articles WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!(read, 0);
         }
@@ -14348,7 +14476,8 @@ mod tests {
             .unwrap();
         }
         let candidates =
-            list_dedup_candidates(&conn, &ArticleQuery::Folder(folder), 72, MAX_CANDIDATES).unwrap();
+            list_dedup_candidates(&conn, &ArticleQuery::Folder(folder), 72, MAX_CANDIDATES)
+                .unwrap();
         assert_eq!(candidates.len(), 2);
         create_dedup_run(&conn, "run-2", "folder", Some(folder), 72, candidates.len()).unwrap();
         let merged2 = commit_dedup_cluster(
@@ -14375,11 +14504,19 @@ mod tests {
         restored_run.sort_unstable();
         assert_eq!(restored_run, vec![id1, id2]);
         let status: String = conn
-            .query_row("SELECT status FROM dedup_runs WHERE id = 'run-2'", [], |r| r.get(0))
+            .query_row(
+                "SELECT status FROM dedup_runs WHERE id = 'run-2'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(status, "undone");
         let merged2_gone: i64 = conn
-            .query_row("SELECT COUNT(*) FROM articles WHERE id = ?1", params![merged2], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM articles WHERE id = ?1",
+                params![merged2],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(merged2_gone, 0);
 
@@ -14453,7 +14590,8 @@ mod tests {
         }
 
         let candidates =
-            list_dedup_candidates(&conn, &ArticleQuery::Folder(folder), 72, MAX_CANDIDATES).unwrap();
+            list_dedup_candidates(&conn, &ArticleQuery::Folder(folder), 72, MAX_CANDIDATES)
+                .unwrap();
         assert_eq!(candidates.len(), 2);
         create_dedup_run(&conn, "run-t", "folder", Some(folder), 72, candidates.len()).unwrap();
         let merged_id = commit_dedup_cluster(
@@ -14486,8 +14624,7 @@ mod tests {
 
         // Even a full rematch leaves it out: `topic_candidate_articles` only
         // scans standard articles.
-        crate::topics::rematch_topic(&conn, topic_id, crate::topics::REMATCH_WINDOW_DAYS)
-            .unwrap();
+        crate::topics::rematch_topic(&conn, topic_id, crate::topics::REMATCH_WINDOW_DAYS).unwrap();
         let after_rematch: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM topic_articles WHERE article_id = ?1",
@@ -14616,7 +14753,11 @@ mod tests {
         // The untouched second candidate never lost its unread state, and no
         // scenario ever wrote a digest.
         let other_read: i64 = conn
-            .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id2], |r| r.get(0))
+            .query_row(
+                "SELECT is_read FROM articles WHERE id = ?1",
+                params![id2],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(other_read, 0);
         assert_eq!(no_digests(&conn), 0);
@@ -14643,8 +14784,11 @@ mod tests {
             list_dedup_candidates(&conn, &ArticleQuery::Feed(feed), 72, MAX_CANDIDATES).unwrap();
         assert_eq!(candidates.len(), 2);
         create_dedup_run(&conn, "run-y", "feed", Some(feed), 72, 2).unwrap();
-        conn.execute("UPDATE articles SET is_read = 1 WHERE id = ?1", params![id1])
-            .unwrap();
+        conn.execute(
+            "UPDATE articles SET is_read = 1 WHERE id = ?1",
+            params![id1],
+        )
+        .unwrap();
 
         let err = commit_dedup_cluster(
             &conn,
@@ -14677,7 +14821,11 @@ mod tests {
             .unwrap();
         assert_eq!(digests, 0);
         let untouched_read: i64 = conn
-            .query_row("SELECT is_read FROM articles WHERE id = ?1", params![id2], |r| r.get(0))
+            .query_row(
+                "SELECT is_read FROM articles WHERE id = ?1",
+                params![id2],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(untouched_read, 0);
     }
@@ -14700,44 +14848,67 @@ mod tests {
         let huge_extracted = format!("<main><p>{}</p></main>", "E".repeat(25_000));
         let huge_summary = "S".repeat(8_000);
         let huge_body_ascii_ws = format!("   \t\r\n   {}", "A".repeat(12_000));
-        let huge_body_unicode_ws = format!(
-            "\u{00A0}\u{3000} \n{}",
-            "新闻报道🚀".repeat(2_000)
-        );
+        let huge_body_unicode_ws = format!("\u{00A0}\u{3000} \n{}", "新闻报道🚀".repeat(2_000));
         let huge_body_unshortlisted = "U".repeat(12_000);
 
-        let insert_heavy = |guid: &str, title: &str, body_text: &str, offset: &str, is_read: bool| {
-            conn.execute(
-                "INSERT INTO articles
+        let insert_heavy =
+            |guid: &str, title: &str, body_text: &str, offset: &str, is_read: bool| {
+                conn.execute(
+                    "INSERT INTO articles
                     (feed_id, guid, title, url, published_at, fetched_at,
                      content_html, extracted_html, summary, body_text, image_url, is_read)
                  VALUES (?1, ?2, ?3, ?4, datetime('now', ?5), datetime('now', ?5),
                          ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    feed,
-                    guid,
-                    title,
-                    format!("https://example.com/{guid}"),
-                    offset,
-                    huge_html,
-                    huge_extracted,
-                    huge_summary,
-                    body_text,
-                    format!("https://cdn.example.com/{guid}.jpg"),
-                    i64::from(is_read),
-                ],
-            )
-            .unwrap();
-            conn.last_insert_rowid()
-        };
+                    params![
+                        feed,
+                        guid,
+                        title,
+                        format!("https://example.com/{guid}"),
+                        offset,
+                        huge_html,
+                        huge_extracted,
+                        huge_summary,
+                        body_text,
+                        format!("https://cdn.example.com/{guid}.jpg"),
+                        i64::from(is_read),
+                    ],
+                )
+                .unwrap();
+                conn.last_insert_rowid()
+            };
 
         let id1 = insert_heavy("g1", "Shortlisted 1", &huge_body_ascii_ws, "-1 hour", false);
-        let id2 = insert_heavy("g2", "Shortlisted 2", &huge_body_unicode_ws, "-2 hours", false);
-        let id3 = insert_heavy("g3", "Unshortlisted", &huge_body_unshortlisted, "-3 hours", false);
-        let _read = insert_heavy("g4", "Already Read", &huge_body_unshortlisted, "-1 hour", true);
-        let _old = insert_heavy("g5", "Too Old", &huge_body_unshortlisted, "-200 hours", false);
+        let id2 = insert_heavy(
+            "g2",
+            "Shortlisted 2",
+            &huge_body_unicode_ws,
+            "-2 hours",
+            false,
+        );
+        let id3 = insert_heavy(
+            "g3",
+            "Unshortlisted",
+            &huge_body_unshortlisted,
+            "-3 hours",
+            false,
+        );
+        let _read = insert_heavy(
+            "g4",
+            "Already Read",
+            &huge_body_unshortlisted,
+            "-1 hour",
+            true,
+        );
+        let _old = insert_heavy(
+            "g5",
+            "Too Old",
+            &huge_body_unshortlisted,
+            "-200 hours",
+            false,
+        );
 
-        let stage1 = list_dedup_stage1_candidates(&conn, &ArticleQuery::Feed(feed), 72, 100).unwrap();
+        let stage1 =
+            list_dedup_stage1_candidates(&conn, &ArticleQuery::Feed(feed), 72, 100).unwrap();
         let legacy = list_dedup_candidates(&conn, &ArticleQuery::Feed(feed), 72, 100).unwrap();
 
         let stage1_ids: Vec<i64> = stage1.iter().map(|c| c.id).collect();
@@ -14799,7 +14970,10 @@ mod tests {
         assert!(hydrated.contains_key(&id1));
         assert!(hydrated.contains_key(&id2));
         assert!(!hydrated.contains_key(&id3));
-        assert_eq!(hydrated[&id1].content_html.as_deref(), Some(huge_html.as_str()));
+        assert_eq!(
+            hydrated[&id1].content_html.as_deref(),
+            Some(huge_html.as_str())
+        );
         assert_eq!(
             hydrated[&id1].extracted_html.as_deref(),
             Some(huge_extracted.as_str())
@@ -14852,8 +15026,11 @@ mod tests {
         // Simulate mid-run mutations between Stage 1 and Stage 2 hydration:
         // - id3 marked read
         // - id5 deleted and rowid recycled with a different guid
-        conn.execute("UPDATE articles SET is_read = 1 WHERE id = ?1", params![id3])
-            .unwrap();
+        conn.execute(
+            "UPDATE articles SET is_read = 1 WHERE id = ?1",
+            params![id3],
+        )
+        .unwrap();
         conn.execute("DELETE FROM articles WHERE id = ?1", params![id5])
             .unwrap();
         conn.execute(
@@ -15317,7 +15494,17 @@ mod tests {
 
         // Newest-first: the dateless row (fetched 12:00) precedes the dated
         // row (published 10:00).
-        let newest = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 50, 0, TriageFilter::All).unwrap();
+        let newest = list_articles_with_triage(
+            &conn,
+            &ArticleQuery::All,
+            false,
+            None,
+            false,
+            50,
+            0,
+            TriageFilter::All,
+        )
+        .unwrap();
         let newest_guids: Vec<i64> = newest.iter().map(|a| a.id).collect();
         let dated_id: i64 = conn
             .query_row("SELECT id FROM articles WHERE guid = 'dated'", [], |r| {
@@ -15336,7 +15523,17 @@ mod tests {
         );
 
         // Oldest-first is the exact mirror.
-        let oldest = list_articles_with_triage(&conn, &ArticleQuery::All, false, None, true, 50, 0, TriageFilter::All).unwrap();
+        let oldest = list_articles_with_triage(
+            &conn,
+            &ArticleQuery::All,
+            false,
+            None,
+            true,
+            50,
+            0,
+            TriageFilter::All,
+        )
+        .unwrap();
         let oldest_guids: Vec<i64> = oldest.iter().map(|a| a.id).collect();
         assert_eq!(
             oldest_guids,
@@ -15721,11 +15918,9 @@ mod tests {
         assert_eq!(row.env_json, r#"{"BILIBILI_COOKIE_1":"x"}"#);
 
         rsshub_route_delete(&conn, "/github/activity/:user").unwrap();
-        assert!(
-            rsshub_route_get(&conn, "/github/activity/:user")
-                .unwrap()
-                .is_none()
-        );
+        assert!(rsshub_route_get(&conn, "/github/activity/:user")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -15758,7 +15953,8 @@ mod tests {
         rsshub_route_upsert(&conn, "/rsshub/transform/html/:url/:routeParams").unwrap();
         let env = rsshub_enabled_env(&conn);
         assert_eq!(
-            env.get("ALLOW_USER_SUPPLY_UNSAFE_DOMAIN").map(String::as_str),
+            env.get("ALLOW_USER_SUPPLY_UNSAFE_DOMAIN")
+                .map(String::as_str),
             Some("true")
         );
         // A route without that requirement contributes nothing.
@@ -15769,8 +15965,7 @@ mod tests {
         // A disabled transform route neither injects the value nor keeps it.
         let conn = test_conn();
         rsshub_route_upsert(&conn, "/rsshub/transform/html/:url/:routeParams").unwrap();
-        rsshub_route_set_enabled(&conn, "/rsshub/transform/html/:url/:routeParams", false)
-            .unwrap();
+        rsshub_route_set_enabled(&conn, "/rsshub/transform/html/:url/:routeParams", false).unwrap();
         let env = rsshub_enabled_env(&conn);
         assert!(!env.contains_key("ALLOW_USER_SUPPLY_UNSAFE_DOMAIN"));
     }
@@ -15781,12 +15976,16 @@ mod tests {
         // the default injection.
         let conn = test_conn();
         rsshub_route_upsert(&conn, "/rsshub/transform/html/:url/:routeParams").unwrap();
-        rsshub_route_set_env(&conn, "/rsshub/transform/html/:url/:routeParams",
-            r#"{"ALLOW_USER_SUPPLY_UNSAFE_DOMAIN":"false"}"#)
-            .unwrap();
+        rsshub_route_set_env(
+            &conn,
+            "/rsshub/transform/html/:url/:routeParams",
+            r#"{"ALLOW_USER_SUPPLY_UNSAFE_DOMAIN":"false"}"#,
+        )
+        .unwrap();
         let env = rsshub_enabled_env(&conn);
         assert_eq!(
-            env.get("ALLOW_USER_SUPPLY_UNSAFE_DOMAIN").map(String::as_str),
+            env.get("ALLOW_USER_SUPPLY_UNSAFE_DOMAIN")
+                .map(String::as_str),
             Some("false")
         );
     }
@@ -15900,11 +16099,9 @@ mod tests {
         assert_eq!(rsshub_feeds_for_feed(&conn, hub).unwrap().len(), 1);
         // OPML export and sync never leak rsshub:// URLs.
         let export = feeds_for_export(&conn).unwrap();
-        assert!(
-            export
-                .iter()
-                .all(|(_, url, _)| !url.starts_with("rsshub://"))
-        );
+        assert!(export
+            .iter()
+            .all(|(_, url, _)| !url.starts_with("rsshub://")));
         assert_eq!(export.len(), 1, "only the plain rss feed exports");
         let sync = feed_urls_for_sync(&conn).unwrap();
         assert!(sync.iter().all(|u| !u.starts_with("rsshub://")));
@@ -16067,10 +16264,14 @@ mod tests {
             .unwrap();
         assert_eq!(usage_count, 1);
         assert_eq!(
-            get_setting(&conn, "ai_budget_cleared_month").unwrap().unwrap_or_default(),
+            get_setting(&conn, "ai_budget_cleared_month")
+                .unwrap()
+                .unwrap_or_default(),
             prior_month
         );
-        assert!((setting_parsed::<f64>(&conn, "ai_budget_cleared_usd", 0.0) - prior_carry).abs() < 1e-9);
+        assert!(
+            (setting_parsed::<f64>(&conn, "ai_budget_cleared_usd", 0.0) - prior_carry).abs() < 1e-9
+        );
         assert!((current_month_cloud_usd(&conn).unwrap() - 10.0).abs() < 1e-9);
     }
 
@@ -16150,7 +16351,9 @@ mod tests {
         MIGRATIONS.to_latest(&mut conn).unwrap();
         register_functions(&conn).unwrap();
         let backfilled: i64 = conn
-            .query_row("SELECT COUNT(*) FROM articles_fts_trigram", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM articles_fts_trigram", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(backfilled, 2);
         // The trigram index must carry the effective (extracted) body, not the
@@ -16179,8 +16382,7 @@ mod tests {
             .unwrap();
         let hash =
             crate::embeddings::content_hash_for_embedding(&title, &feed_title, &effective_body);
-        upsert_article_embedding(&conn, id, "m", 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0])
-            .unwrap();
+        upsert_article_embedding(&conn, id, "m", 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0]).unwrap();
         let seeded: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM article_embeddings WHERE article_id = ?1",
@@ -16241,8 +16443,7 @@ mod tests {
             1
         );
         let hash = crate::embeddings::content_hash_for_embedding("Title", "Feed", "short body");
-        upsert_article_embedding(&conn, id, model, 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0])
-            .unwrap();
+        upsert_article_embedding(&conn, id, model, 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0]).unwrap();
         assert!(list_articles_needing_embedding(&conn, model, 0, 10)
             .unwrap()
             .is_empty());
@@ -16275,8 +16476,7 @@ mod tests {
         let id = conn.last_insert_rowid();
         let model = "m";
         let hash = crate::embeddings::content_hash_for_embedding("Title", "Feed", "body");
-        upsert_article_embedding(&conn, id, model, 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0])
-            .unwrap();
+        upsert_article_embedding(&conn, id, model, 2, &hash, &[0, 0, 128, 63, 0, 0, 0, 0]).unwrap();
         // Indexed and far outside the 30-day scope: nothing to do.
         assert!(list_articles_needing_embedding(&conn, model, 30, 10)
             .unwrap()
@@ -16321,7 +16521,9 @@ mod tests {
         let got = load_embeddings_for_articles(&conn, model, &ids[..1]).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].0, ids[0]);
-        assert!(load_embeddings_for_articles(&conn, model, &[]).unwrap().is_empty());
+        assert!(load_embeddings_for_articles(&conn, model, &[])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -16570,10 +16772,12 @@ mod tests {
         .unwrap();
         // The topic has no match rows yet — the triage run must still see the
         // untriaged article, or it could never produce a first match.
-        let rows =
-            pending_triage_articles(&conn, &ArticleQuery::Topic(topic_id), false, false, 10)
-                .unwrap();
-        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![article_id]);
+        let rows = pending_triage_articles(&conn, &ArticleQuery::Topic(topic_id), false, false, 10)
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![article_id]
+        );
 
         // Scoped like the matcher: it only ever places standard articles
         // inside the rematch window, so those are the only candidates worth a
@@ -16597,10 +16801,12 @@ mod tests {
             ],
         )
         .unwrap();
-        let rows =
-            pending_triage_articles(&conn, &ArticleQuery::Topic(topic_id), false, false, 10)
-                .unwrap();
-        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![article_id]);
+        let rows = pending_triage_articles(&conn, &ArticleQuery::Topic(topic_id), false, false, 10)
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            vec![article_id]
+        );
     }
 
     #[test]
@@ -16677,7 +16883,10 @@ mod tests {
         assert_eq!(count(&conn), 1);
         let failed = replace_topic_matches(&conn, topic_id, &[(999_999, 0.4, "tag", None)]);
         assert!(failed.is_err());
-        assert!(!conn.is_autocommit(), "outer transaction must survive a failed savepoint");
+        assert!(
+            !conn.is_autocommit(),
+            "outer transaction must survive a failed savepoint"
+        );
         conn.execute_batch("ROLLBACK").unwrap();
         assert!(conn.is_autocommit());
         assert_eq!(count(&conn), 1);
@@ -16742,7 +16951,9 @@ mod tests {
         )
         .unwrap();
         // The stored vector belongs to an older body: it must not be scored.
-        assert!(article_embedding_for_model(&conn, id, "m").unwrap().is_none());
+        assert!(article_embedding_for_model(&conn, id, "m")
+            .unwrap()
+            .is_none());
         let (title, feed_title, body): (String, String, String) = conn
             .query_row(
                 "SELECT a.title, f.title, COALESCE(fts.body, a.body_text, '')
@@ -16760,7 +16971,9 @@ mod tests {
             params![id, hash],
         )
         .unwrap();
-        assert!(article_embedding_for_model(&conn, id, "m").unwrap().is_some());
+        assert!(article_embedding_for_model(&conn, id, "m")
+            .unwrap()
+            .is_some());
     }
 
     #[test]
@@ -17430,7 +17643,12 @@ mod tests {
             tx.execute(
                 "INSERT INTO articles(feed_id, guid, title, body_text, published_at, fetched_at)
                  VALUES (?1, ?2, ?3, 'body', datetime('now', ?4), datetime('now', ?4))",
-                params![feed_id, format!("p-{i}"), format!("Art {i}"), format!("-{i} hours")],
+                params![
+                    feed_id,
+                    format!("p-{i}"),
+                    format!("Art {i}"),
+                    format!("-{i} hours")
+                ],
             )
             .unwrap();
             let aid = tx.last_insert_rowid();
@@ -17496,7 +17714,12 @@ mod tests {
         )
         .unwrap();
 
-        let insert_art = |guid: &str, title: &str, pub_expr: Option<&str>, fetch_expr: &str, is_read: bool| -> i64 {
+        let insert_art = |guid: &str,
+                          title: &str,
+                          pub_expr: Option<&str>,
+                          fetch_expr: &str,
+                          is_read: bool|
+         -> i64 {
             match pub_expr {
                 Some(p) => conn
                     .execute(
@@ -17610,7 +17833,11 @@ mod tests {
 
         // --- Verify topic_match_rows ---
         let matches = topic_match_rows(&conn, topic_id).unwrap();
-        assert_eq!(matches.len(), 6, "each candidate article must appear exactly once");
+        assert_eq!(
+            matches.len(),
+            6,
+            "each candidate article must appear exactly once"
+        );
         let by_id: HashMap<i64, &TopicMatchRow> =
             matches.iter().map(|r| (r.article_id, r)).collect();
         assert!(!by_id.contains_key(&a_other_topic));
@@ -17872,13 +18099,17 @@ mod tests {
             )]
         );
         assert!(feeds_to_refresh_for_feed(&conn, nl_a).unwrap().is_empty());
-        assert!(feeds_to_refresh_for_feed(&conn, 999_999).unwrap().is_empty());
+        assert!(feeds_to_refresh_for_feed(&conn, 999_999)
+            .unwrap()
+            .is_empty());
 
         let nl_one = newsletter_sources_for_feed(&conn, nl_a).unwrap();
         assert_eq!(nl_one.len(), 1);
         assert_eq!(nl_one[0].0, nl_a);
         assert_eq!(nl_one[0].1.port, 993u16);
-        assert!(newsletter_sources_for_feed(&conn, http_a).unwrap().is_empty());
+        assert!(newsletter_sources_for_feed(&conn, http_a)
+            .unwrap()
+            .is_empty());
 
         let parser_one = parser_feeds_for_feed(&conn, parser_a).unwrap();
         assert_eq!(
@@ -17903,7 +18134,9 @@ mod tests {
         assert_eq!(html_one.len(), 1);
         assert_eq!(html_one[0].0, html_a);
         assert_eq!(html_one[0].3.target_url, "https://html.a.example/news");
-        assert!(html_selector_feeds_for_feed(&conn, http_a).unwrap().is_empty());
+        assert!(html_selector_feeds_for_feed(&conn, http_a)
+            .unwrap()
+            .is_empty());
 
         // --- Folder scope ---
         assert_eq!(
@@ -18308,16 +18541,10 @@ mod tests {
                 for oldest_first in [false, true] {
                     for triage_filter in triage_filters {
                         let listed = match triage_filter {
-                            None => list_articles(
-                                &conn,
-                                query,
-                                unread_only,
-                                None,
-                                oldest_first,
-                                100,
-                                0,
-                            )
-                            .unwrap(),
+                            None => {
+                                list_articles(&conn, query, unread_only, None, oldest_first, 100, 0)
+                                    .unwrap()
+                            }
                             Some(tf) => list_articles_with_triage(
                                 &conn,
                                 query,

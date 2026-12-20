@@ -246,7 +246,8 @@ fn vector_z_cut(threshold: f64) -> f64 {
     } else {
         DEFAULT_THRESHOLD
     };
-    Z_CUT_LOOSE + (t - MIN_THRESHOLD) / (MAX_THRESHOLD - MIN_THRESHOLD) * (Z_CUT_STRICT - Z_CUT_LOOSE)
+    Z_CUT_LOOSE
+        + (t - MIN_THRESHOLD) / (MAX_THRESHOLD - MIN_THRESHOLD) * (Z_CUT_STRICT - Z_CUT_LOOSE)
 }
 
 /// Small numerical safety margin for Cauchy-Schwarz bounding-sphere pruning so
@@ -276,7 +277,10 @@ mod model_stats {
     }
 
     pub fn snapshot() -> (usize, usize) {
-        (DOT_PRODUCTS.with(Cell::get), PRUNED_CLUSTERS.with(Cell::get))
+        (
+            DOT_PRODUCTS.with(Cell::get),
+            PRUNED_CLUSTERS.with(Cell::get),
+        )
     }
 }
 
@@ -346,7 +350,13 @@ impl TopicModel {
             }
             let key: Vec<u32> = v
                 .iter()
-                .map(|&x| if x == 0.0 { 0.0f32.to_bits() } else { x.to_bits() })
+                .map(|&x| {
+                    if x == 0.0 {
+                        0.0f32.to_bits()
+                    } else {
+                        x.to_bits()
+                    }
+                })
                 .collect();
             if seen.insert(key) {
                 unique.push(v);
@@ -373,10 +383,7 @@ impl TopicModel {
         // Deterministic farthest-first seeding.
         let mut centers: Vec<Vec<f32>> = Vec::with_capacity(k);
         centers.push(unique[0].clone());
-        let mut min_dist_sq: Vec<f64> = unique
-            .iter()
-            .map(|v| squared_l2(v, &centers[0]))
-            .collect();
+        let mut min_dist_sq: Vec<f64> = unique.iter().map(|v| squared_l2(v, &centers[0])).collect();
         for _ in 1..k {
             let mut best_idx = 0usize;
             let mut best_dist = -1.0f64;
@@ -569,7 +576,12 @@ type CachedModel = (Instant, Arc<TopicModel>);
 static MODEL_CACHE: LazyLock<Mutex<HashMap<ModelKey, CachedModel>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn model_version(name: &str, seeds: &HashSet<String>, muted: &HashSet<String>, threshold: f64) -> String {
+fn model_version(
+    name: &str,
+    seeds: &HashSet<String>,
+    muted: &HashSet<String>,
+    threshold: f64,
+) -> String {
     let mut sorted: Vec<&String> = seeds.iter().collect();
     sorted.sort();
     let mut muted_sorted: Vec<&String> = muted.iter().collect();
@@ -598,10 +610,7 @@ fn build_topic_model(
     broad: &HashSet<String>,
     fallback: Option<&[f32]>,
 ) -> Option<TopicModel> {
-    let eligible: Vec<&WindowCandidate> = candidates
-        .iter()
-        .filter(|c| c.vector_eligible)
-        .collect();
+    let eligible: Vec<&WindowCandidate> = candidates.iter().filter(|c| c.vector_eligible).collect();
     // `broad` already carries both the tag-DF and title-DF exclusions, so a
     // category word (`apple`, `ios`, `ai`) never defines a vector centre: its
     // titles are the whole ecosystem, not the topic.
@@ -615,9 +624,8 @@ fn build_topic_model(
             .iter()
             .any(|s| !broad.contains(s) && title_has_seed(lower, s))
     };
-    let named_in_full = |lower: &str| {
-        name_terms.len() >= 2 && name_terms.iter().all(|t| title_has_seed(lower, t))
-    };
+    let named_in_full =
+        |lower: &str| name_terms.len() >= 2 && name_terms.iter().all(|t| title_has_seed(lower, t));
     let mut seed_ids: Vec<i64> = eligible
         .iter()
         .filter(|c| specific_seed_in(&c.title_lower) || named_in_full(&c.title_lower))
@@ -665,11 +673,13 @@ fn build_topic_model(
     Some(model)
 }
 
+type SharedWindow = (Vec<WindowCandidate>, HashMap<i64, Vec<f32>>);
+
 fn cached_model(
     conn: &Connection,
     model_id: &str,
     key: &ModelKey,
-    shared_window: &mut Option<(Vec<WindowCandidate>, HashMap<i64, Vec<f32>>)>,
+    shared_window: &mut Option<SharedWindow>,
     build: impl FnOnce(&[WindowCandidate], &HashMap<i64, Vec<f32>>) -> Option<TopicModel>,
 ) -> Option<Arc<TopicModel>> {
     {
@@ -742,7 +752,9 @@ pub fn normalize_input(input: &TopicInput) -> AppResult<NormalizedTopic> {
 
 /// `terracotta` is a historical alias of the `clay` palette entry.
 fn normalize_color(raw: &str) -> String {
-    const PALETTE: &[&str] = &["clay", "amber", "pine", "teal", "indigo", "violet", "rose", "slate"];
+    const PALETTE: &[&str] = &[
+        "clay", "amber", "pine", "teal", "indigo", "violet", "rose", "slate",
+    ];
     let color = raw.trim().to_ascii_lowercase();
     if color == "terracotta" {
         return "clay".into();
@@ -833,11 +845,7 @@ pub struct RecomputedCentroid {
 /// stored blob/dim no longer decode to a consistent vector. Comparing the
 /// model id is what prevents a 384-dim centroids being dotted with 768-dim
 /// article vectors after the user switches engines.
-pub fn centroid_is_stale(
-    conn: &Connection,
-    topic_id: i64,
-    current_model: &str,
-) -> AppResult<bool> {
+pub fn centroid_is_stale(conn: &Connection, topic_id: i64, current_model: &str) -> AppResult<bool> {
     if current_model.is_empty() || current_model == "disabled" {
         return Ok(false);
     }
@@ -858,11 +866,7 @@ pub fn centroid_is_stale(
 
 /// True when this topic's centroid matches `current_model` and decodes, i.e.
 /// vector recall can actually run for it right now.
-pub fn centroid_usable(
-    conn: &Connection,
-    topic_id: i64,
-    current_model: &str,
-) -> AppResult<bool> {
+pub fn centroid_usable(conn: &Connection, topic_id: i64, current_model: &str) -> AppResult<bool> {
     // A turned-off engine has no usable vector at all — `centroid_is_stale`
     // deliberately reports "not stale" for it (there is no model to drift
     // from), which must not be read as "usable".
@@ -885,10 +889,7 @@ pub fn active_embedding_model(conn: &Connection) -> Option<String> {
 }
 
 /// Topics whose centroid must be recomputed before their next match pass.
-pub fn stale_centroid_topics(
-    conn: &Connection,
-    current_model: &str,
-) -> AppResult<Vec<Topic>> {
+pub fn stale_centroid_topics(conn: &Connection, current_model: &str) -> AppResult<Vec<Topic>> {
     let mut out = Vec::new();
     for topic in db::list_topics(conn)? {
         if centroid_is_stale(conn, topic.id, current_model)? {
@@ -952,8 +953,10 @@ pub fn centroid_write_is_current(
     let Some(topic) = db::get_topic(conn, topic_id)? else {
         return Ok(false);
     };
-    Ok(build_topic_embed_text(&topic.name, &topic.description, &topic.seed_tags) == embed_text
-        && active_embedding_model(conn).as_deref() == Some(model))
+    Ok(
+        build_topic_embed_text(&topic.name, &topic.description, &topic.seed_tags) == embed_text
+            && active_embedding_model(conn).as_deref() == Some(model),
+    )
 }
 
 /// Topics whose centroid could not be recomputed (model not downloaded, engine
@@ -1200,7 +1203,12 @@ pub fn score_article_for_topic(
     topic_name_terms: &[String],
 ) -> Option<TopicScore> {
     let prepared = PreparedTopic::new(topic_seeds, topic_muted, topic_broad, topic_name_terms);
-    score_article_prepared(article_tags, article_title_lower, vector_similarity, &prepared)
+    score_article_prepared(
+        article_tags,
+        article_title_lower,
+        vector_similarity,
+        &prepared,
+    )
 }
 
 struct TopicDef {
@@ -1232,9 +1240,13 @@ impl TopicBatchMatcher {
         let active = active_embedding_model(conn);
         let (tag_counts, tagged_articles) = db::tag_document_frequencies(conn)?;
         let mut defs = Vec::new();
-        let mut shared_window: Option<(Vec<WindowCandidate>, HashMap<i64, Vec<f32>>)> = None;
+        let mut shared_window: Option<SharedWindow> = None;
         for topic in db::list_topics_for_matching(conn)? {
-            let (blob, model, dim) = (topic.centroid_blob, topic.centroid_model, topic.centroid_dim);
+            let (blob, model, dim) = (
+                topic.centroid_blob,
+                topic.centroid_model,
+                topic.centroid_dim,
+            );
             // Only a centroid embedded by the engine that is active *now* may be
             // scored; a cached vector from a disabled or replaced model would
             // otherwise keep injecting vector hits after the switch.
@@ -1299,11 +1311,7 @@ impl TopicBatchMatcher {
     /// Update in-memory tag document frequencies after an article's rows in
     /// `article_ai_tags` are replaced, keeping `broad_seeds` identical to
     /// per-article database scans.
-    pub fn replace_article_tags(
-        &mut self,
-        old_tags: &HashSet<String>,
-        new_tags: &HashSet<String>,
-    ) {
+    pub fn replace_article_tags(&mut self, old_tags: &HashSet<String>, new_tags: &HashSet<String>) {
         if old_tags == new_tags {
             return;
         }
@@ -1477,9 +1485,11 @@ fn article_in_window(conn: &Connection, article_id: i64, window_days: i64) -> Ap
         "SELECT datetime(COALESCE(published_at, fetched_at)) >= datetime('now', ?1)
          FROM articles WHERE id = ?2",
     )?;
-    Ok(stmt.query_row(params![format!("-{window_days} days"), article_id], |r| {
-        r.get(0)
-    })?)
+    Ok(
+        stmt.query_row(params![format!("-{window_days} days"), article_id], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 fn article_row(conn: &Connection, article_id: i64) -> AppResult<Option<(String, String)>> {
@@ -1531,9 +1541,7 @@ impl<'a> ArticleVectors<'a> {
         let key = (article_id, model.to_string());
         if !self.cache.contains_key(&key) {
             let value = db::article_embedding_for_model(self.conn, article_id, model)?
-                .and_then(|(dim, blob)| {
-                    embeddings::decode_f32_le(&blob).map(|v| (dim as i64, v))
-                });
+                .and_then(|(dim, blob)| embeddings::decode_f32_le(&blob).map(|v| (dim as i64, v)));
             self.cache.insert(key.clone(), value);
         }
         let model_owned = key.1.clone();
@@ -1789,31 +1797,33 @@ pub fn compute_health(
     broad_seed_sets.extend(broad_seeds(&tag_counts, tagged_articles, &seed_set));
     let top_tags = rows
         .into_iter()
-        .map(|(tag_norm, tag_display, hit_count, vector_only_count, avg_score)| {
-            let role = if seeds.contains(tag_norm.as_str()) {
-                "seed"
-            } else {
-                let vector_ratio = if hit_count > 0 {
-                    vector_only_count as f64 / hit_count as f64
+        .map(
+            |(tag_norm, tag_display, hit_count, vector_only_count, avg_score)| {
+                let role = if seeds.contains(tag_norm.as_str()) {
+                    "seed"
                 } else {
-                    0.0
+                    let vector_ratio = if hit_count > 0 {
+                        vector_only_count as f64 / hit_count as f64
+                    } else {
+                        0.0
+                    };
+                    if vector_ratio >= 0.80 && avg_score < topic.threshold + 0.06 {
+                        "suspect_noise"
+                    } else {
+                        "organic"
+                    }
                 };
-                if vector_ratio >= 0.80 && avg_score < topic.threshold + 0.06 {
-                    "suspect_noise"
-                } else {
-                    "organic"
+                TopicHealthTag {
+                    broad: broad_seed_sets.contains(&tag_norm),
+                    tag_norm,
+                    tag_display,
+                    hit_count,
+                    vector_only_count,
+                    avg_score,
+                    role: role.to_string(),
                 }
-            };
-            TopicHealthTag {
-                broad: broad_seed_sets.contains(&tag_norm),
-                tag_norm,
-                tag_display,
-                hit_count,
-                vector_only_count,
-                avg_score,
-                role: role.to_string(),
-            }
-        })
+            },
+        )
         .collect();
     let report = TopicHealthReport {
         topic_id,
@@ -1889,12 +1899,7 @@ pub fn write_tag_rule(
 }
 
 /// Apply one tag rule from the health dialog, then rematch the topic.
-pub fn toggle_tag_rule(
-    conn: &Connection,
-    topic_id: i64,
-    tag: &str,
-    action: &str,
-) -> AppResult<()> {
+pub fn toggle_tag_rule(conn: &Connection, topic_id: i64, tag: &str, action: &str) -> AppResult<()> {
     // The rule and the rebuilt matches move together: a rematch failing after
     // the rule is saved would leave the just-muted articles in the lane.
     db::savepoint(conn, "toggle_tag_rule", || {
@@ -2322,9 +2327,7 @@ mod tests {
             "all",
             1,
             2,
-            &format!(
-                "[A](papr://article/{tag_briefed}) [B](papr://article/{strong_vec})"
-            ),
+            &format!("[A](papr://article/{tag_briefed}) [B](papr://article/{strong_vec})"),
         )
         .unwrap();
 
@@ -2434,7 +2437,12 @@ mod tests {
     /// These vectors sit far from `[1, 0]`, so none of them joins the topic.
     fn seed_filler_vectors(conn: &Connection, model: &str, n: usize) {
         for i in 0..n {
-            let id = seed_article(conn, &format!("filler-{i}"), &format!("filler story {i}"), 1);
+            let id = seed_article(
+                conn,
+                &format!("filler-{i}"),
+                &format!("filler story {i}"),
+                1,
+            );
             set_tags(conn, id, &["filler"]);
             let tilt = (i as f32) * 0.001 - 0.03;
             set_vec(conn, id, model, &[tilt, 1.0]);
@@ -2522,7 +2530,10 @@ mod tests {
         // is folded away and asserted by clippy.
         let clamped = normalize_input(&input).unwrap().threshold;
         assert!(clamped <= DEFAULT_THRESHOLD);
-        let default_input = TopicInput { threshold: DEFAULT_THRESHOLD, ..input };
+        let default_input = TopicInput {
+            threshold: DEFAULT_THRESHOLD,
+            ..input
+        };
         approx(
             normalize_input(&default_input).unwrap().threshold,
             DEFAULT_THRESHOLD,
@@ -2551,8 +2562,14 @@ mod tests {
         };
         assert!(hit("new ai agents are here"));
         assert!(hit("AI 智能体"));
-        assert!(!hit("check your email"), "`ai` inside `email` is not a match");
-        assert!(!hit("openai ships a model"), "`ai` inside `openai` is not a match");
+        assert!(
+            !hit("check your email"),
+            "`ai` inside `email` is not a match"
+        );
+        assert!(
+            !hit("openai ships a model"),
+            "`ai` inside `openai` is not a match"
+        );
         assert!(!hit("the detail page"));
         // CJK seeds keep substring semantics: the text has no word spaces.
         let cjk_seeds: HashSet<String> = ["模型".to_string()].into_iter().collect();
@@ -2689,7 +2706,11 @@ mod tests {
     fn title_document_frequency_flags_brand_seeds_as_broad() {
         let mut candidates: Vec<(i64, String, Option<String>)> = Vec::new();
         for i in 0..400 {
-            let title = if i < 30 { format!("Apple news {i}") } else { format!("story {i}") };
+            let title = if i < 30 {
+                format!("Apple news {i}")
+            } else {
+                format!("story {i}")
+            };
             candidates.push((i as i64, title, None));
         }
         let seeds: HashSet<String> = ["apple", "rust"].iter().map(|s| s.to_string()).collect();
@@ -2724,9 +2745,14 @@ mod tests {
             )
             .is_some()
         };
-        assert!(hits("Apple Intelligence completes regulatory registration in China"));
+        assert!(hits(
+            "Apple Intelligence completes regulatory registration in China"
+        ));
         assert!(!hits("Apple TV earns 15 Critics Choice Awards nominations"));
-        assert!(!hits("Surge iOS"), "a seed outside the name is not the topic");
+        assert!(
+            !hits("Surge iOS"),
+            "a seed outside the name is not the topic"
+        );
         assert!(!hits("Deals: Rare MacBook Neo discounts from $650"));
 
         // A specific seed tag still admits on its own, as the review asked.
@@ -2746,7 +2772,10 @@ mod tests {
 
     #[test]
     fn topic_name_terms_splits_latin_and_keeps_cjk_whole() {
-        assert_eq!(topic_name_terms("Apple Intelligence"), ["apple", "intelligence"]);
+        assert_eq!(
+            topic_name_terms("Apple Intelligence"),
+            ["apple", "intelligence"]
+        );
         assert_eq!(topic_name_terms("AI 智能体"), ["ai", "智能体"]);
         assert_eq!(topic_name_terms("C++"), ["c++"]);
     }
@@ -2792,11 +2821,7 @@ mod tests {
         // A one-day window still includes the pinned milestone.
         db::upsert_topic_milestone(&conn, topic, a1, "updated").unwrap();
         let days = timeline(&conn, topic, 3650).unwrap();
-        let item = days[0]
-            .items
-            .iter()
-            .find(|i| i.article.id == a1)
-            .unwrap();
+        let item = days[0].items.iter().find(|i| i.article.id == a1).unwrap();
         assert_eq!(item.milestone.as_ref().unwrap().note, "updated");
     }
 
@@ -2890,7 +2915,10 @@ mod tests {
         db::upsert_topic_milestone(&conn, topic, old, "ancient").unwrap();
         let prompt = build_timeline_summary_prompt(&conn, topic, 14).unwrap();
         assert!(prompt.contains("fresh"));
-        assert!(!prompt.contains("ancient"), "an old pin is not recent progress");
+        assert!(
+            !prompt.contains("ancient"),
+            "an old pin is not recent progress"
+        );
     }
 
     #[test]
@@ -3019,7 +3047,9 @@ mod tests {
         );
         assert!(db::topic_centroid(&conn, topic).unwrap().is_none());
         let mut stmt = conn
-            .prepare("SELECT article_id FROM topic_articles WHERE topic_id = ?1 ORDER BY article_id")
+            .prepare(
+                "SELECT article_id FROM topic_articles WHERE topic_id = ?1 ORDER BY article_id",
+            )
             .unwrap();
         let hits: Vec<i64> = stmt
             .query_map(params![topic], |r| r.get(0))
@@ -3045,8 +3075,11 @@ mod tests {
 
         // A concurrent `update_topic` replaced the definition while inference
         // ran: our vector describes the old text and must be discarded.
-        conn.execute("UPDATE topics SET name='AI Infra' WHERE id=?1", params![topic])
-            .unwrap();
+        conn.execute(
+            "UPDATE topics SET name='AI Infra' WHERE id=?1",
+            params![topic],
+        )
+        .unwrap();
         assert!(!centroid_write_is_current(&conn, topic, &asked_text, &live_model).unwrap());
         let current_text = db::get_topic(&conn, topic)
             .unwrap()
@@ -3082,7 +3115,9 @@ mod tests {
         let stale = stale_centroid_topics(&conn, "builtin:new").unwrap();
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].id, topic);
-        assert!(stale_centroid_topics(&conn, "builtin:old").unwrap().is_empty());
+        assert!(stale_centroid_topics(&conn, "builtin:old")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -3123,11 +3158,7 @@ mod tests {
             blob: embeddings::encode_f32_le(&[1.0, 0.0]),
             model: active.clone(),
             dim: 2,
-            embed_text: build_topic_embed_text(
-                "AI Agents",
-                "agentic systems",
-                &["ai".to_string()],
-            ),
+            embed_text: build_topic_embed_text("AI Agents", "agentic systems", &["ai".to_string()]),
         }];
         let (applied, rebuilt) =
             apply_recomputed_centroids(&conn, &items, REMATCH_WINDOW_DAYS).unwrap();
@@ -3292,6 +3323,7 @@ mod tests {
 
     /// Brute-force reference scorer matching the pre-optimization algorithm
     /// (linear scan over all seeds + `score_article_for_topic`).
+    #[allow(clippy::too_many_arguments)]
     fn brute_force_topic_matches(
         conn: &Connection,
         topic_name: &str,
@@ -3362,7 +3394,9 @@ mod tests {
                 .iter()
                 .filter(|s| s.len() == v.len())
                 .map(|s| f64::from(embeddings::dot_product(s, v)))
-                .fold(None, |best: Option<f64>, s| Some(best.map_or(s, |b| b.max(s))))
+                .fold(None, |best: Option<f64>, s| {
+                    Some(best.map_or(s, |b| b.max(s)))
+                })
         };
 
         let band = if !seed_vecs.is_empty() && model_id.is_some() {
@@ -3418,7 +3452,10 @@ mod tests {
         out
     }
 
-    fn read_topic_matches(conn: &Connection, topic_id: i64) -> Vec<(i64, f64, String, Option<String>)> {
+    fn read_topic_matches(
+        conn: &Connection,
+        topic_id: i64,
+    ) -> Vec<(i64, f64, String, Option<String>)> {
         let mut stmt = conn
             .prepare(
                 "SELECT article_id, match_score, match_source, matched_tag
@@ -3497,7 +3534,12 @@ mod tests {
                 if i == 45 {
                     ("Short".to_string(), None, vec!["general"], v)
                 } else if i == 46 {
-                    ("ChannelName".to_string(), Some("ChannelName"), vec!["general"], v)
+                    (
+                        "ChannelName".to_string(),
+                        Some("ChannelName"),
+                        vec!["general"],
+                        v,
+                    )
                 } else {
                     (
                         format!("Sponsored rustc advertisement {i}"),
@@ -3537,7 +3579,13 @@ mod tests {
             tx.execute(
                 "INSERT INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
                  VALUES(?1, ?2, ?3, ?4, ?5)",
-                params![aid, model_id, dim as i64, hash, embeddings::encode_f32_le(&vec)],
+                params![
+                    aid,
+                    model_id,
+                    dim as i64,
+                    hash,
+                    embeddings::encode_f32_le(&vec)
+                ],
             )
             .unwrap();
         }
@@ -3728,11 +3776,7 @@ mod tests {
                 let base = synthetic_unit_vec(10_000 + (t * 10 + sub) as u64, dim);
                 let v = perturbed_unit_vec(&base, 20_000 + i as u64, 0.04);
                 let kw = format!("seedkw{t}s{sub}");
-                (
-                    format!("Topic{t} {kw} engineering update {i}"),
-                    kw,
-                    v,
-                )
+                (format!("Topic{t} {kw} engineering update {i}"), kw, v)
             } else {
                 let v = synthetic_unit_vec(50_000 + i as u64, dim);
                 (
@@ -3757,7 +3801,13 @@ mod tests {
             tx.execute(
                 "INSERT INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
                  VALUES(?1, ?2, ?3, ?4, ?5)",
-                params![aid, model_id, dim as i64, hash, embeddings::encode_f32_le(&vec)],
+                params![
+                    aid,
+                    model_id,
+                    dim as i64,
+                    hash,
+                    embeddings::encode_f32_le(&vec)
+                ],
             )
             .unwrap();
         }
@@ -3847,7 +3897,10 @@ mod tests {
                 let seeds: Vec<String> = (0..4).map(|sub| format!("seedkw{t}s{sub}")).collect();
                 RecomputedCentroid {
                     topic_id: tid,
-                    blob: embeddings::encode_f32_le(&synthetic_unit_vec(10_000 + (t * 10) as u64, dim)),
+                    blob: embeddings::encode_f32_le(&synthetic_unit_vec(
+                        10_000 + (t * 10) as u64,
+                        dim,
+                    )),
                     model: model_id.clone(),
                     dim: dim as i64,
                     embed_text: build_topic_embed_text(
@@ -3859,7 +3912,8 @@ mod tests {
             })
             .collect();
         reset_sql_counts();
-        let (applied, _) = apply_recomputed_centroids(&conn, &recomputed, REMATCH_WINDOW_DAYS).unwrap();
+        let (applied, _) =
+            apply_recomputed_centroids(&conn, &recomputed, REMATCH_WINDOW_DAYS).unwrap();
         assert_eq!(applied, num_topics);
         let (emb_q, tag_q) = sql_counts();
         assert_eq!(emb_q, expected_chunks);
@@ -3913,11 +3967,7 @@ mod tests {
                 let base = synthetic_unit_vec(100_000 + (t * 10 + cluster) as u64, dim);
                 let v = perturbed_unit_vec(&base, 200_000 + i as u64, 0.04);
                 let kw = format!("kw{t}s{sub_seed}");
-                (
-                    format!("Benchmark topic {t} {kw} report {i}"),
-                    kw,
-                    v,
-                )
+                (format!("Benchmark topic {t} {kw} report {i}"), kw, v)
             } else {
                 let v = synthetic_unit_vec(500_000 + i as u64, dim);
                 (
@@ -3942,7 +3992,13 @@ mod tests {
             tx.execute(
                 "INSERT INTO article_embeddings(article_id, model_id, dim, content_hash, vector)
                  VALUES(?1, ?2, ?3, ?4, ?5)",
-                params![aid, model_id, dim as i64, hash, embeddings::encode_f32_le(&vec)],
+                params![
+                    aid,
+                    model_id,
+                    dim as i64,
+                    hash,
+                    embeddings::encode_f32_le(&vec)
+                ],
             )
             .unwrap();
         }
@@ -3992,7 +4048,9 @@ mod tests {
         // Measure unoptimized baseline cost on 1 topic (3 embedding loads + N per-article
         // tag queries + brute-force seed scan) and extrapolate to T topics for comparison,
         // while also verifying exact match equivalence on topic 0.
-        let t0_seeds: Vec<String> = (0..sub_seeds_per_topic).map(|s| format!("kw0s{s}")).collect();
+        let t0_seeds: Vec<String> = (0..sub_seeds_per_topic)
+            .map(|s| format!("kw0s{s}"))
+            .collect();
         let t_bf = Instant::now();
         let bf_matches_t0 = brute_force_topic_matches(
             &conn,
@@ -4039,4 +4097,3 @@ mod tests {
         assert!(opt_pruned > 0);
     }
 }
-

@@ -385,7 +385,8 @@ pub async fn refresh_core(
                 .filter(|m| *m >= 5)
                 .map(|m| m.min(db::REFRESH_OFF_MINUTES))
                 .unwrap_or(30);
-            let (feeds, newsletters, parser_feeds, rsshub_feeds, html_selector_feeds) = match scope {
+            let (feeds, newsletters, parser_feeds, rsshub_feeds, html_selector_feeds) = match scope
+            {
                 RefreshScope::All => (
                     db::feeds_to_refresh(conn)?,
                     db::newsletter_sources_to_poll(conn).unwrap_or_default(),
@@ -421,7 +422,8 @@ pub async fn refresh_core(
             let concurrency =
                 db::setting_parsed::<i64>(conn, "net_concurrency", 6).clamp(1, 16) as usize;
             let dedup = db::setting_flag(conn, "dedup_enabled", false);
-            let rules: Arc<[crate::models::Rule]> = db::active_rules(conn).unwrap_or_default().into();
+            let rules: Arc<[crate::models::Rule]> =
+                db::active_rules(conn).unwrap_or_default().into();
             let retention_due = db::get_setting(conn, "retention_days")
                 .ok()
                 .flatten()
@@ -622,7 +624,9 @@ pub async fn refresh_core(
                             let tx = match conn.transaction() {
                                 Ok(tx) => tx,
                                 Err(e) => {
-                                    log::warn!("rss chunk transaction start failed (feed {feed_id}): {e}");
+                                    log::warn!(
+                                        "rss chunk transaction start failed (feed {feed_id}): {e}"
+                                    );
                                     return (false, 0, Vec::new());
                                 }
                             };
@@ -749,8 +753,15 @@ pub async fn refresh_core(
 
     // Parser feeds: fetch each X timeline through the built-in X parser, same
     // cadence as the RSS refresh above.
-    total_new +=
-        poll_parsers(db, client, parser_feeds, dedup, &rules, &mut post_commit_effects).await;
+    total_new += poll_parsers(
+        db,
+        client,
+        parser_feeds,
+        dedup,
+        &rules,
+        &mut post_commit_effects,
+    )
+    .await;
 
     // rsshub feeds: run each route through the bundled local engine, same
     // cadence as the RSS refresh above.
@@ -1034,15 +1045,9 @@ async fn poll_newsletters(
         };
         match fetched {
             Ok(messages) => {
-                total_new += ingest_newsletter_messages(
-                    db,
-                    feed_id,
-                    &messages,
-                    dedup,
-                    rules,
-                    post_effects,
-                )
-                .await;
+                total_new +=
+                    ingest_newsletter_messages(db, feed_id, &messages, dedup, rules, post_effects)
+                        .await;
                 db.write(move |conn| {
                     let _ = db::touch_feed(conn, feed_id);
                 })
@@ -1122,15 +1127,9 @@ async fn poll_parsers(
             .await;
         }
         if !by_kuaishou.is_empty() {
-            total_new += poll_kuaishou_feeds(
-                db,
-                &parser_client,
-                by_kuaishou,
-                dedup,
-                rules,
-                post_effects,
-            )
-            .await;
+            total_new +=
+                poll_kuaishou_feeds(db, &parser_client, by_kuaishou, dedup, rules, post_effects)
+                    .await;
         }
     }
     total_new
@@ -1522,13 +1521,9 @@ async fn poll_xiaohongshu_feeds(
             // the refreshed markup (and enclosures) into them.
             let rules_for_tx = Arc::clone(rules);
             db.write(move |conn| {
-                if let Err(e) = db::refresh_parser_articles_batch(
-                    conn,
-                    feed_id,
-                    &retried,
-                    &rules_for_tx,
-                    false,
-                ) {
+                if let Err(e) =
+                    db::refresh_parser_articles_batch(conn, feed_id, &retried, &rules_for_tx, false)
+                {
                     log::warn!(
                         "xiaohongshu parser: retry batch refresh failed (feed {feed_id}): {e}"
                     );
@@ -1740,9 +1735,7 @@ async fn poll_kuaishou_feeds(
                         &rules_for_tx,
                         true,
                     ) {
-                        log::warn!(
-                            "kuaishou parser: batch refresh failed (feed {feed_id}): {e}"
-                        );
+                        log::warn!("kuaishou parser: batch refresh failed (feed {feed_id}): {e}");
                     }
                 })
                 .await;
@@ -2126,7 +2119,10 @@ mod tests {
 
         // Empty display name leaves existing title intact.
         migrate_x_feed_title_if_needed(&conn, feed_handle, "jack", "   ");
-        assert_eq!(db::feed_by_id(&conn, feed_handle).unwrap().unwrap().title, "jack");
+        assert_eq!(
+            db::feed_by_id(&conn, feed_handle).unwrap().unwrap().title,
+            "jack"
+        );
 
         // Non-empty display name migrates handle and @handle (case-insensitive).
         migrate_x_feed_title_if_needed(&conn, feed_handle, "jack", "  Jack Dorsey  ");
@@ -2137,7 +2133,10 @@ mod tests {
 
         migrate_x_feed_title_if_needed(&conn, feed_at_handle, "elonmusk", "Elon Musk");
         assert_eq!(
-            db::feed_by_id(&conn, feed_at_handle).unwrap().unwrap().title,
+            db::feed_by_id(&conn, feed_at_handle)
+                .unwrap()
+                .unwrap()
+                .title,
             "Elon Musk"
         );
 
@@ -2150,7 +2149,10 @@ mod tests {
 
         migrate_x_feed_title_if_needed(&conn, feed_custom_existing, "paulg", "Paul Graham");
         assert_eq!(
-            db::feed_by_id(&conn, feed_custom_existing).unwrap().unwrap().title,
+            db::feed_by_id(&conn, feed_custom_existing)
+                .unwrap()
+                .unwrap()
+                .title,
             "Paul Graham's Feed"
         );
     }
@@ -2502,9 +2504,9 @@ Content-Type: text/html; charset=utf-8\r\n\
                     }
 
                     hits_inner.fetch_add(1, Ordering::SeqCst);
-                    let has_etag = req
-                        .lines()
-                        .any(|l| l.to_ascii_lowercase().starts_with("if-none-match:") && l.contains("\"v1\""));
+                    let has_etag = req.lines().any(|l| {
+                        l.to_ascii_lowercase().starts_with("if-none-match:") && l.contains("\"v1\"")
+                    });
                     if has_etag {
                         let resp = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n";
                         let _ = sock.write_all(resp.as_bytes()).await;
@@ -2652,7 +2654,9 @@ Content-Type: text/html; charset=utf-8\r\n\
         // Cascade delete: deleting the feed removes its stored recipe.
         db.write(move |conn| {
             db::delete_feed(conn, ok_feed_id).unwrap();
-            assert!(db::get_html_selector_recipe(conn, ok_feed_id).unwrap().is_none());
+            assert!(db::get_html_selector_recipe(conn, ok_feed_id)
+                .unwrap()
+                .is_none());
         })
         .await;
 
