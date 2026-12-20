@@ -1161,6 +1161,10 @@ function PodcastSection() {
   const [downloadStage, setDownloadStage] =
     useState<string>("downloading_model");
   const [downloadPct, setDownloadPct] = useState<number>(0);
+  const [downloadBytes, setDownloadBytes] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const activeMode = asrConfig?.mode ?? prefs.podcastAsrMode;
@@ -1264,11 +1268,29 @@ function PodcastSection() {
     setDownloadRunId(runId);
     setDownloadStage("downloading_binary");
     setDownloadPct(0);
+    setDownloadBytes(null);
     setDownloadError(null);
     try {
       const status = await api.downloadPodcastAsrModel(runId, (ev) => {
         setDownloadStage(ev.stage);
-        setDownloadPct(Math.round(Math.max(0, Math.min(1, ev.progress)) * 100));
+        if (ev.stage !== "error" && ev.stage !== "cancelled") {
+          const nextPct = Math.round(
+            Math.max(0, Math.min(1, ev.progress)) * 100,
+          );
+          setDownloadPct((prev) => Math.max(prev, nextPct));
+          if (
+            typeof ev.downloadedBytes === "number" &&
+            typeof ev.totalBytes === "number" &&
+            ev.totalBytes > 0
+          ) {
+            const done = ev.downloadedBytes;
+            const total = ev.totalBytes;
+            setDownloadBytes((prev) => ({
+              done: Math.min(total, prev ? Math.max(prev.done, done) : done),
+              total,
+            }));
+          }
+        }
       });
       qc.setQueryData(["podcast-asr-status"], status);
     } catch (err) {
@@ -1349,20 +1371,54 @@ function PodcastSection() {
           label={t("settings.podcast.asrMode")}
           desc={t("settings.podcast.asrModeDesc")}
         >
-          <div className="seg">
+          <div
+            className="seg settings-asr-mode-seg"
+            role="tablist"
+            aria-label={t("settings.podcast.asrMode")}
+          >
             <button
               type="button"
-              aria-pressed={activeMode === "local"}
-              className={activeMode === "local" ? "on" : ""}
+              role="tab"
+              aria-selected={activeMode === "local"}
+              tabIndex={activeMode === "local" ? 0 : -1}
+              className={`seg-btn${activeMode === "local" ? " active" : ""}`}
               onClick={() => void persistAsrConfig({ mode: "local" })}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "ArrowRight" ||
+                  e.key === "ArrowLeft" ||
+                  e.key === "End"
+                ) {
+                  e.preventDefault();
+                  void persistAsrConfig({ mode: "cloud" });
+                  (
+                    e.currentTarget.nextElementSibling as HTMLElement | null
+                  )?.focus();
+                }
+              }}
             >
               {t("settings.podcast.asrModeLocal")}
             </button>
             <button
               type="button"
-              aria-pressed={activeMode === "cloud"}
-              className={activeMode === "cloud" ? "on" : ""}
+              role="tab"
+              aria-selected={activeMode === "cloud"}
+              tabIndex={activeMode === "cloud" ? 0 : -1}
+              className={`seg-btn${activeMode === "cloud" ? " active" : ""}`}
               onClick={() => void persistAsrConfig({ mode: "cloud" })}
+              onKeyDown={(e) => {
+                if (
+                  e.key === "ArrowLeft" ||
+                  e.key === "ArrowRight" ||
+                  e.key === "Home"
+                ) {
+                  e.preventDefault();
+                  void persistAsrConfig({ mode: "local" });
+                  (
+                    e.currentTarget.previousElementSibling as HTMLElement | null
+                  )?.focus();
+                }
+              }}
             >
               {t("settings.podcast.asrModeCloud")}
             </button>
@@ -1409,7 +1465,11 @@ function PodcastSection() {
               <div className="settings-asr-progress">
                 <div className="settings-asr-progress-meta">
                   <span>{t(asrStageLabelKey(downloadStage))}</span>
-                  <span>{downloadPct}%</span>
+                  <span>
+                    {downloadBytes
+                      ? `${formatBytesCompact(downloadBytes.done)} / ${formatBytesCompact(downloadBytes.total)} · ${downloadPct}%`
+                      : `${downloadPct}%`}
+                  </span>
                 </div>
                 <div
                   className="podcast-asr-progress-track"

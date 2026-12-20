@@ -12237,6 +12237,48 @@ mark.hl-mark-pulse {
   line-height: 1.45;
 }
 
+.settings-asr-mode-seg {
+  display: inline-flex;
+  width: auto;
+  max-width: 100%;
+  background: var(--paper);
+  border: 1px solid var(--hair-strong);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.settings-asr-mode-seg .seg-btn {
+  flex: 0 0 auto;
+  padding: 5px 12px;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.settings-asr-mode-seg .seg-btn:hover:not(.active) {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.settings-asr-mode-seg .seg-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-weight: 600;
+  box-shadow: var(--shadow-raise);
+}
+
+.settings-asr-mode-seg .seg-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 .settings-asr-card {
   margin-top: 8px;
   padding: 12px 14px;
@@ -12285,7 +12327,8 @@ mark.hl-mark-pulse {
   font-weight: 500;
 }
 
-.settings-asr-status-pill.installed {
+.settings-asr-status-pill.installed,
+.settings-asr-status-pill.is-ready {
   border-color: var(--success);
   background: var(--success-soft);
   color: var(--success);
