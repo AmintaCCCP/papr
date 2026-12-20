@@ -373,7 +373,11 @@ export default function TopicEditorDialog({
   };
 
   return (
-    <div className="settings-backdrop" {...backdropProps}>
+    <div
+      className="settings-backdrop"
+      data-papr-overlay="modal"
+      {...backdropProps}
+    >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="settings-window topic-dialog"

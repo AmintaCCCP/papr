@@ -512,6 +512,7 @@ export default function HighlightsView({ onToast }: Props) {
             {exportOpen && (
               <div
                 className="ctx-menu hl-export-menu"
+                data-papr-overlay="menu"
                 role="menu"
                 aria-label={t("highlights.exportMenuLabel")}
               >

@@ -27,6 +27,7 @@ import {
   parseIntegrations,
 } from "../lib/integrations";
 import { renderMarkdown } from "../lib/markdown";
+import { registerOverlayEscape } from "../lib/overlay";
 import {
   isParserSourceType,
   PARSER_META,
@@ -1952,13 +1953,10 @@ function Reader({ onToast }: Props) {
   // Dismiss the outline popover on Escape or outside click.
   useEffect(() => {
     if (!outlineOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setOutlineOpen(false);
-        outlineBtnRef.current?.focus();
-      }
-    };
+    const unregisterEscape = registerOverlayEscape(() => {
+      setOutlineOpen(false);
+      outlineBtnRef.current?.focus();
+    });
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -1970,13 +1968,74 @@ function Reader({ onToast }: Props) {
       }
       setOutlineOpen(false);
     };
-    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("mousedown", onMouseDown);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
+      unregisterEscape();
       window.removeEventListener("mousedown", onMouseDown);
     };
   }, [outlineOpen]);
+
+  // Listen for article-scoped Command Palette actions dispatched from App.tsx.
+  const readerCmdRef = useRef({
+    readAloud: () => {},
+    toggleOutline: () => {},
+    toggleTypography: () => {},
+    toggleTranslate: () => {},
+  });
+  readerCmdRef.current = {
+    readAloud: () => {
+      startOrToggleReadAloud();
+    },
+    toggleOutline: () => {
+      if (readerView === "web") return;
+      if (outlineHeadingsRef.current.length >= 2) {
+        setOutlineOpen((v) => !v);
+      }
+    },
+    toggleTypography: () => {
+      if (!a) return;
+      setTypoOpen((v) => !v);
+    },
+    toggleTranslate: () => {
+      if (!a || !canTranslate) return;
+      if (isTranslatedView) {
+        setTranslationMode("original");
+      } else if (cachedValid) {
+        setTranslationMode(preferredTranslationMode);
+      } else {
+        startTranslate(a.id, targetLang, engine, false);
+        setTranslationMode((cur) =>
+          cur === "original" ? preferredTranslationMode : cur,
+        );
+      }
+    },
+  };
+
+  useEffect(() => {
+    const onReadAloud = () => readerCmdRef.current.readAloud();
+    const onToggleOutline = () => readerCmdRef.current.toggleOutline();
+    const onToggleTypography = () => readerCmdRef.current.toggleTypography();
+    const onToggleTranslate = () => readerCmdRef.current.toggleTranslate();
+    window.addEventListener("papr:reader-read-aloud", onReadAloud);
+    window.addEventListener("papr:reader-toggle-outline", onToggleOutline);
+    window.addEventListener(
+      "papr:reader-toggle-typography",
+      onToggleTypography,
+    );
+    window.addEventListener("papr:reader-toggle-translate", onToggleTranslate);
+    return () => {
+      window.removeEventListener("papr:reader-read-aloud", onReadAloud);
+      window.removeEventListener("papr:reader-toggle-outline", onToggleOutline);
+      window.removeEventListener(
+        "papr:reader-toggle-typography",
+        onToggleTypography,
+      );
+      window.removeEventListener(
+        "papr:reader-toggle-translate",
+        onToggleTranslate,
+      );
+    };
+  }, []);
 
   const onScroll = () => {
     syncScrollState();
@@ -2824,6 +2883,7 @@ function Reader({ onToast }: Props) {
           id="reader-outline-popover"
           ref={outlinePopoverRef}
           className="reader-outline"
+          data-papr-overlay="popover"
           aria-label={t("reader.outlineLabel")}
         >
           <div className="reader-outline-header">

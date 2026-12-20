@@ -159,7 +159,11 @@ export default function TopicHealthDialog({
   const pct = (n: number) => (total > 0 ? Math.round((n / total) * 100) : 0);
 
   return (
-    <div className="settings-backdrop" {...backdropProps}>
+    <div
+      className="settings-backdrop"
+      data-papr-overlay="modal"
+      {...backdropProps}
+    >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="settings-window topic-health-window"

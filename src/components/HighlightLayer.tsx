@@ -472,6 +472,7 @@ export default function HighlightLayer({
           {exportOpen && (
             <div
               className="ctx-menu hl-export-menu"
+              data-papr-overlay="menu"
               role="menu"
               aria-label={t("highlights.exportMenuLabel")}
             >
@@ -589,6 +590,7 @@ function SelectionToolbar({
     <div
       ref={ref}
       className="hl-toolbar"
+      data-papr-overlay="popover"
       role="toolbar"
       aria-label={t("highlights.toolbarLabel")}
       style={{ left: place.left, top: place.top }}
@@ -742,6 +744,7 @@ function HighlightPopover({
     <div
       ref={ref}
       className="hl-popover"
+      data-papr-overlay="popover"
       role="dialog"
       aria-label={t("highlights.editTitle")}
       style={{ left: place.left, top: place.top }}

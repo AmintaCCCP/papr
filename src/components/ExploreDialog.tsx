@@ -286,7 +286,11 @@ export default function ExploreDialog({ onClose, onToast }: Props) {
   }, [onClose]);
 
   return (
-    <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+    <div
+      className="modal-backdrop"
+      data-papr-overlay="modal"
+      {...useBackdropClose(onClose)}
+    >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="modal modal-explore"

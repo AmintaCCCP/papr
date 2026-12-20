@@ -7,8 +7,8 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { feedHost, relTime } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
-import { modCombo } from "../lib/platform";
 import { dispatchOpenSettings } from "../lib/settingsNav";
+import { formatShortcutKeys, type ShortcutKeyToken } from "../lib/shortcuts";
 import { useUi } from "../store";
 import type { ArticleSummary, Feed, SearchMode } from "../types";
 import FeedAvatar from "./FeedAvatar";
@@ -21,6 +21,11 @@ export type CommandAction =
   | "toggle-ai"
   | "toggle-ai-chat"
   | "open-briefing"
+  | "open-highlights"
+  | "reader-read-aloud"
+  | "reader-outline"
+  | "reader-typography"
+  | "reader-translate"
   | "refresh"
   | "add-feed"
   | "explore-feeds"
@@ -28,6 +33,7 @@ export type CommandAction =
   | "new-folder"
   | "opml"
   | "open-settings"
+  | "open-shortcuts"
   | "triage-run"
   | "triage-filter-all"
   | "triage-filter-pick"
@@ -60,130 +66,164 @@ interface Item {
 /** Hybrid → exact → semantic, in the Tab / pill cycle order. */
 const SEARCH_MODES: SearchMode[] = ["hybrid", "exact", "semantic"];
 
-const ACTIONS: {
+export interface CommandActionDef {
   icon: IconName;
   labelKey: string;
-  hint: string;
+  keys?: readonly ShortcutKeyToken[];
   action: CommandAction;
-}[] = [
+  /** True when the action requires an open article in the Reader. */
+  articleScoped?: boolean;
+}
+
+export const COMMAND_ACTIONS: readonly CommandActionDef[] = [
   {
     icon: "check-all",
     labelKey: "commandPalette.actionMarkAllRead",
-    hint: "⇧A",
+    keys: ["Shift", "A"],
     action: "mark-all-read",
   },
   {
     icon: "globe",
     labelKey: "commandPalette.actionToggleTheme",
-    hint: "⇧D",
+    keys: ["Shift", "D"],
     action: "toggle-theme",
   },
   {
     icon: "focus",
     labelKey: "commandPalette.actionToggleFocus",
-    hint: "F",
+    keys: ["F"],
     action: "toggle-focus",
   },
   {
     icon: "sparkle",
     labelKey: "commandPalette.actionToggleAi",
-    hint: "I",
+    keys: ["I"],
     action: "toggle-ai",
+    articleScoped: true,
+  },
+  {
+    icon: "volume",
+    labelKey: "commandPalette.actionReadAloud",
+    action: "reader-read-aloud",
+    articleScoped: true,
+  },
+  {
+    icon: "list",
+    labelKey: "commandPalette.actionToggleOutline",
+    action: "reader-outline",
+    articleScoped: true,
+  },
+  {
+    icon: "text",
+    labelKey: "commandPalette.actionToggleTypography",
+    action: "reader-typography",
+    articleScoped: true,
+  },
+  {
+    icon: "globe",
+    labelKey: "commandPalette.actionToggleTranslate",
+    action: "reader-translate",
+    articleScoped: true,
   },
   {
     icon: "chat",
     labelKey: "commandPalette.actionToggleAiChat",
-    hint: modCombo("J"),
+    keys: ["Mod", "J"],
     action: "toggle-ai-chat",
   },
   {
     icon: "sparkle",
     labelKey: "commandPalette.actionOpenBriefing",
-    hint: "",
     action: "open-briefing",
+  },
+  {
+    icon: "highlighter",
+    labelKey: "commandPalette.actionOpenHighlights",
+    action: "open-highlights",
   },
   {
     icon: "refresh",
     labelKey: "commandPalette.actionRefresh",
-    hint: modCombo("R"),
+    keys: ["Mod", "R"],
     action: "refresh",
   },
   {
     icon: "plus",
     labelKey: "commandPalette.actionAddFeed",
-    hint: "A",
+    keys: ["A"],
     action: "add-feed",
   },
   {
     icon: "globe",
     labelKey: "commandPalette.actionExploreFeeds",
-    hint: "",
     action: "explore-feeds",
   },
   {
     icon: "rss",
     labelKey: "commandPalette.actionRsshubMarketplace",
-    hint: "",
     action: "rsshub-marketplace",
   },
   {
     icon: "folder",
     labelKey: "commandPalette.actionNewFolder",
-    hint: "",
     action: "new-folder",
   },
   {
     icon: "open",
     labelKey: "commandPalette.actionOpml",
-    hint: "",
     action: "opml",
   },
   {
     icon: "settings",
     labelKey: "commandPalette.actionOpenSettings",
-    hint: modCombo(","),
+    keys: ["Mod", ","],
     action: "open-settings",
+  },
+  {
+    icon: "command",
+    labelKey: "commandPalette.actionKeyboardShortcuts",
+    keys: ["?"],
+    action: "open-shortcuts",
   },
   {
     icon: "sparkle",
     labelKey: "commandPalette.actionTriageRun",
-    hint: "",
     action: "triage-run",
   },
   {
     icon: "sparkle",
     labelKey: "commandPalette.actionTriageFilterAll",
-    hint: "⌥1",
+    keys: ["Alt", "1"],
     action: "triage-filter-all",
   },
   {
     icon: "sparkle",
     labelKey: "commandPalette.actionTriageFilterPick",
-    hint: "⌥2",
+    keys: ["Alt", "2"],
     action: "triage-filter-pick",
   },
   {
     icon: "sparkle",
     labelKey: "commandPalette.actionTriageFilterUntriaged",
-    hint: "⌥3",
+    keys: ["Alt", "3"],
     action: "triage-filter-untriaged",
   },
   {
     icon: "sparkle",
     labelKey: "commandPalette.actionTriageFilterLow",
-    hint: "⌥4",
+    keys: ["Alt", "4"],
     action: "triage-filter-low",
   },
   {
     icon: "sort",
     labelKey: "commandPalette.actionTriageToggleDrawer",
-    hint: "⌥D",
+    keys: ["Alt", "D"],
     action: "triage-toggle-drawer",
   },
   {
     icon: "pin",
     labelKey: "commandPalette.actionTriageRescue",
-    hint: "⇧R",
+    keys: ["Shift", "R"],
     action: "triage-rescue",
   },
 ];
@@ -276,9 +316,9 @@ export default function CommandPalette({
     const q = debounced.toLowerCase();
     const out: Item[] = [];
 
-    for (const a of ACTIONS) {
+    for (const a of COMMAND_ACTIONS) {
       // Skip article-scoped actions when nothing is open — they would no-op.
-      if (a.action === "toggle-ai" && !hasArticle) continue;
+      if (a.articleScoped && !hasArticle) continue;
       const label = t(a.labelKey);
       if (q && !label.toLowerCase().includes(q)) continue;
       out.push({
@@ -286,7 +326,7 @@ export default function CommandPalette({
         group: "action",
         icon: a.icon,
         label,
-        hint: a.hint,
+        hint: a.keys?.length ? formatShortcutKeys(a.keys) : "",
         run: () => onAction(a.action),
       });
     }
@@ -471,7 +511,12 @@ export default function CommandPalette({
   };
 
   return (
-    <div className="cp-backdrop" {...backdropProps}>
+    <div
+      className="cp-backdrop"
+      data-papr-overlay="modal"
+      data-papr-overlay-id="command-palette"
+      {...backdropProps}
+    >
       {/* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */}
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div className="cp" ref={cpRef} onClick={(e) => e.stopPropagation()}>

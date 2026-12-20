@@ -39,7 +39,11 @@ export default function ShortcutsOverlay({ onClose }: Props) {
   }, [onClose]);
 
   return (
-    <div className="modal-backdrop shortcuts-backdrop" {...backdropProps}>
+    <div
+      className="modal-backdrop shortcuts-backdrop"
+      data-papr-overlay="modal"
+      {...backdropProps}
+    >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: modal surface click-stop matching existing dialog pattern */}
       <div
         className="shortcuts-modal"
