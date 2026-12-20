@@ -893,6 +893,23 @@ async fn serve_articles(
     }
 }
 
+async fn serve_highlights(db: &db::DbPool) -> Resp {
+    match db.read(db::list_all_highlights).await {
+        Ok(list) => json_resp(StatusCode::OK, &list),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn serve_article_highlights(db: &db::DbPool, article_id: i64) -> Resp {
+    match db
+        .read(move |conn| db::list_highlights(conn, article_id))
+        .await
+    {
+        Ok(list) => json_resp(StatusCode::OK, &list),
+        Err(e) => err_resp(e),
+    }
+}
+
 fn err_resp(err: AppError) -> Resp {
     let msg = err.to_string();
     let status = if msg.contains("articleChanged") {
@@ -1469,6 +1486,12 @@ async fn handle_request(
             }
         }
 
+        // ── Highlights (read-only) ──
+        (Method::GET, "/api/highlights") => {
+            let state = app.state::<AppState>();
+            serve_highlights(&state.db).await
+        }
+
         // ── Dynamic /api/articles/:id... routes ──
         _ if path.starts_with("/api/articles/") => {
             handle_article_route(app, method, &path, req).await
@@ -1519,6 +1542,10 @@ async fn handle_article_route(
                 }
                 Err(e) => err_resp(e),
             }
+        }
+        (Method::GET, Some("highlights")) => {
+            let state = app.state::<AppState>();
+            serve_article_highlights(&state.db, id).await
         }
         (Method::POST, Some("read")) => {
             #[derive(Deserialize)]
@@ -1956,7 +1983,7 @@ async fn api_translate(
             engine,
             force: false,
             use_cached_article: true,
-            use_indexed_blocks: false,
+            use_indexed_blocks: true,
             budget: TranslateBudgetPolicy::Bypassed,
             on_event: None,
         },
@@ -1967,15 +1994,18 @@ async fn api_translate(
             translated_html,
             translated_title,
             translated_lang,
+            translated_blocks,
         } => Ok(json!({
             "translatedHtml": translated_html,
             "translatedTitle": translated_title,
             "translatedLang": translated_lang,
+            "translatedBlocks": translated_blocks,
         })),
         TranslateOutcome::Completed {
             translated_html,
             translated_title,
             translated_lang,
+            translated_blocks,
             saved,
         } => {
             if !saved {
@@ -1985,6 +2015,7 @@ async fn api_translate(
                 "translatedHtml": translated_html,
                 "translatedTitle": translated_title,
                 "translatedLang": translated_lang,
+                "translatedBlocks": translated_blocks,
             }))
         }
     }
@@ -2260,6 +2291,134 @@ mod tests {
             .unwrap()
             .to_string();
         assert_ne!(a_etag3, a_etag1);
+
+        drop(pool);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[tokio::test]
+    async fn highlights_endpoints_return_all_and_per_article_highlights() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "papr-web-highlights-{}-{nanos}.db",
+            std::process::id()
+        ));
+        let pool = db::DbPool::open_with_readers(&db_path, 2).unwrap();
+
+        let (art1_id, art2_id) = pool
+            .write_mut(|conn| {
+                conn.execute(
+                    "INSERT INTO feeds (feed_url, title, site_url) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![
+                        "https://example.com/feed.xml",
+                        "Example Feed",
+                        "https://example.com"
+                    ],
+                )
+                .unwrap();
+                let feed_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO articles (feed_id, guid, title, url, author, summary, content_html, published_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        feed_id,
+                        "guid-1",
+                        "First Article",
+                        "https://example.com/1",
+                        "Alice",
+                        "Summary 1",
+                        "<p>Partitioned logs decouple producers from consumers.</p>",
+                        "2026-01-01T00:00:00Z"
+                    ],
+                )
+                .unwrap();
+                let a1 = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO articles (feed_id, guid, title, url, author, summary, content_html, published_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        feed_id,
+                        "guid-2",
+                        "Second Article",
+                        "https://example.com/2",
+                        "Bob",
+                        "Summary 2",
+                        "<p>Backpressure prevents broker exhaustion.</p>",
+                        "2026-01-02T00:00:00Z"
+                    ],
+                )
+                .unwrap();
+                let a2 = conn.last_insert_rowid();
+                db::insert_highlight(
+                    conn,
+                    &db::NewHighlight {
+                        article_id: a1,
+                        quote: "Partitioned logs decouple producers from consumers.",
+                        prefix: "",
+                        suffix: "",
+                        text_offset: 0,
+                        color: "yellow",
+                        note: "Great queue insight",
+                    },
+                )
+                .unwrap();
+                db::insert_highlight(
+                    conn,
+                    &db::NewHighlight {
+                        article_id: a2,
+                        quote: "Backpressure prevents broker exhaustion.",
+                        prefix: "",
+                        suffix: "",
+                        text_offset: 0,
+                        color: "green",
+                        note: "",
+                    },
+                )
+                .unwrap();
+                (a1, a2)
+            })
+            .await;
+
+        // Bootstrap reports exact highlight count.
+        let boot = api_bootstrap_from_pool(&pool).await.unwrap();
+        assert_eq!(boot["counts"]["highlights"].as_i64(), Some(2));
+
+        // GET /api/highlights returns both highlights with article metadata.
+        let all_resp = serve_highlights(&pool).await;
+        assert_eq!(all_resp.status(), StatusCode::OK);
+        let all_bytes = http_body_util::BodyExt::collect(all_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let all_json: Value = serde_json::from_slice(&all_bytes).unwrap();
+        let all_arr = all_json.as_array().unwrap();
+        assert_eq!(all_arr.len(), 2);
+        assert!(all_arr.iter().any(|h| {
+            h["articleId"].as_i64() == Some(art1_id)
+                && h["articleTitle"].as_str() == Some("First Article")
+                && h["note"].as_str() == Some("Great queue insight")
+        }));
+
+        // GET /api/articles/:id/highlights returns only highlights for that article.
+        let one_resp = serve_article_highlights(&pool, art2_id).await;
+        assert_eq!(one_resp.status(), StatusCode::OK);
+        let one_bytes = http_body_util::BodyExt::collect(one_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let one_json: Value = serde_json::from_slice(&one_bytes).unwrap();
+        let one_arr = one_json.as_array().unwrap();
+        assert_eq!(one_arr.len(), 1);
+        assert_eq!(one_arr[0]["articleId"].as_i64(), Some(art2_id));
+        assert_eq!(
+            one_arr[0]["quote"].as_str(),
+            Some("Backpressure prevents broker exhaustion.")
+        );
 
         drop(pool);
         let _ = std::fs::remove_file(&db_path);

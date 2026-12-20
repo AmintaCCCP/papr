@@ -21,7 +21,15 @@
       cancel: "取消",
       translate: "翻译",
       original: "原文",
+      bilingual: "双语",
+      translation: "译文",
       translating: "翻译中…",
+      bilingualBadge: "双语",
+      highlights: "高亮笔记",
+      highlightsEmpty: "还没有保存的高亮笔记",
+      highlightsLoadError: "无法加载高亮笔记",
+      backToTop: "回到顶部",
+      readingProgress: "阅读进度",
       summarize: "总结",
       summarizing: "总结中…",
       aiSummary: "AI 总结",
@@ -149,7 +157,15 @@
       cancel: "Cancel",
       translate: "Translate",
       original: "Original",
+      bilingual: "Bilingual",
+      translation: "Translation",
       translating: "Translating…",
+      bilingualBadge: "Bilingual",
+      highlights: "Highlights",
+      highlightsEmpty: "No highlights saved yet",
+      highlightsLoadError: "Couldn't load highlights",
+      backToTop: "Back to top",
+      readingProgress: "Reading progress",
       summarize: "Summary",
       summarizing: "Summarizing…",
       aiSummary: "AI Summary",
@@ -277,7 +293,15 @@
       cancel: "キャンセル",
       translate: "翻訳",
       original: "原文",
+      bilingual: "対訳",
+      translation: "翻訳文",
       translating: "翻訳中…",
+      bilingualBadge: "対訳",
+      highlights: "ハイライト",
+      highlightsEmpty: "保存されたハイライトはありません",
+      highlightsLoadError: "ハイライトを読み込めませんでした",
+      backToTop: "先頭に戻る",
+      readingProgress: "読書進捗",
       summarize: "要約",
       summarizing: "要約中…",
       aiSummary: "AI 要約",
@@ -486,7 +510,7 @@
     folders: [],
     feeds: [],
     collapsedFolders: loadCollapsedFolders(),
-    counts: { unread: 0, starred: 0, readLater: 0, aiDedup: 0 },
+    counts: { unread: 0, starred: 0, readLater: 0, aiDedup: 0, highlights: 0 },
     integrations: null,
     dedupEnabled: false,
     translateEngine: "llm",
@@ -498,7 +522,7 @@
     hasMore: false,
     loadingList: false,
     currentArticle: null,
-    showTranslation: false,
+    translationMode: "original",
     translating: false,
     summarizing: false,
     dedupRunId: null,
@@ -508,6 +532,10 @@
     briefingDays: 1,
     briefingScope: "all",
     briefingBusy: false,
+    highlightsOpen: false,
+    highlights: [],
+    loadingHighlights: false,
+    highlightsError: null,
   };
   applyDocumentLang(state.lang);
 
@@ -615,6 +643,7 @@
       "list-connection-banner",
       "reader-connection-banner",
       "briefing-connection-banner",
+      "highlights-connection-banner",
     ];
     const isOffline = state.connection === "offline";
     const isReconnecting = state.connection === "reconnecting";
@@ -956,10 +985,178 @@
       }
     });
     tpl.content.querySelectorAll("a").forEach((a) => {
-      a.setAttribute("target", "_blank");
-      a.setAttribute("rel", "noopener noreferrer");
+      const href = (a.getAttribute("href") || "").trim();
+      if (/^papr:\/\/article\/\d+$/i.test(href)) {
+        a.removeAttribute("target");
+        a.removeAttribute("rel");
+      } else {
+        a.setAttribute("target", "_blank");
+        a.setAttribute("rel", "noopener noreferrer");
+      }
     });
     return tpl.innerHTML;
+  }
+
+  // Deterministic block-aligned bilingual HTML interleaver (mirrors desktop
+  // `src/lib/bilingualHtml.ts` and Rust's `extract_translatable_blocks`).
+  const BILINGUAL_UNWRAP_TAGS = new Set(["div", "article", "section", "main"]);
+  const BILINGUAL_SKIP_TEXT_TAGS = new Set([
+    "script",
+    "style",
+    "code",
+    "pre",
+    "kbd",
+    "samp",
+  ]);
+  const BILINGUAL_BLOCK_TAGS = new Set([
+    "p",
+    "li",
+    "blockquote",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "figcaption",
+  ]);
+
+  function buildTranslatedBlocksMap(translatedBlocks) {
+    const map = {};
+    if (Array.isArray(translatedBlocks)) {
+      for (const b of translatedBlocks) {
+        if (b && typeof b.key === "string" && typeof b.html === "string" && b.html.trim()) {
+          map[b.key] = b.html;
+        }
+      }
+    } else if (translatedBlocks && typeof translatedBlocks === "object") {
+      for (const [k, v] of Object.entries(translatedBlocks)) {
+        if (typeof v === "string" && v.trim()) map[k] = v;
+      }
+    }
+    return map;
+  }
+
+  function hasTranslatedBlocks(article) {
+    if (!article) return false;
+    return Object.keys(buildTranslatedBlocksMap(article.translatedBlocks)).length > 0;
+  }
+
+  function bilingualUnwrapSingleContainers(root) {
+    let nodes = Array.from(root.childNodes);
+    while (true) {
+      const elems = nodes.filter((n) => n.nodeType === Node.ELEMENT_NODE);
+      if (elems.length === 1 && BILINGUAL_UNWRAP_TAGS.has(elems[0].tagName.toLowerCase())) {
+        nodes = Array.from(elems[0].childNodes);
+      } else {
+        break;
+      }
+    }
+    return nodes;
+  }
+
+  function bilingualHasTranslatableText(node) {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        if ((child.textContent || "").trim().length > 0) return true;
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const tag = child.tagName.toLowerCase();
+        if (!BILINGUAL_SKIP_TEXT_TAGS.has(tag) && bilingualHasTranslatableText(child)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function bilingualUnwrapMatchingTag(translatedHtml, expectedTag) {
+    const parser = new DOMParser();
+    const frag = parser.parseFromString(translatedHtml, "text/html");
+    const elems = Array.from(frag.body.children);
+    const nonWsText = Array.from(frag.body.childNodes).some(
+      (n) => n.nodeType === Node.TEXT_NODE && (n.textContent || "").trim() !== "",
+    );
+    if (!nonWsText && elems.length === 1 && elems[0].tagName.toLowerCase() === expectedTag) {
+      return elems[0].innerHTML;
+    }
+    return translatedHtml;
+  }
+
+  function bilingualBuildTranslatedNode(doc, key, sourceTag, translatedHtml) {
+    const wrap = doc.createElement("div");
+    wrap.className = "papr-bilingual-tr";
+    wrap.dataset.bilingualKey = key;
+    if (/^h[1-6]$/.test(sourceTag)) {
+      wrap.classList.add("papr-bilingual-heading", `papr-bilingual-${sourceTag}`);
+      wrap.innerHTML = bilingualUnwrapMatchingTag(translatedHtml, sourceTag);
+    } else if (sourceTag === "li") {
+      wrap.classList.add("papr-bilingual-li");
+      wrap.innerHTML = bilingualUnwrapMatchingTag(translatedHtml, "li");
+    } else if (sourceTag === "blockquote") {
+      wrap.classList.add("papr-bilingual-quote");
+      wrap.innerHTML = bilingualUnwrapMatchingTag(translatedHtml, "blockquote");
+    } else if (sourceTag === "figcaption") {
+      wrap.classList.add("papr-bilingual-caption");
+      wrap.innerHTML = bilingualUnwrapMatchingTag(translatedHtml, "figcaption");
+    } else {
+      wrap.innerHTML = translatedHtml;
+    }
+    return wrap;
+  }
+
+  function interleaveBilingualHtml(sourceHtml, blocks) {
+    if (!sourceHtml || !blocks || Object.keys(blocks).length === 0) return sourceHtml;
+    const doc = new DOMParser().parseFromString(sourceHtml, "text/html");
+    const tweetBodies = Array.from(doc.body.querySelectorAll(".x-tweet-body"));
+    if (tweetBodies.length > 0) {
+      let inserted = false;
+      tweetBodies.forEach((bodyEl, index) => {
+        const key = `t${index}`;
+        const trHtml = blocks[key];
+        if (!trHtml || !trHtml.trim()) return;
+        const trNode = doc.createElement("div");
+        trNode.className = "papr-bilingual-tr papr-bilingual-tweet-tr";
+        trNode.dataset.bilingualKey = key;
+        trNode.innerHTML = trHtml;
+        bodyEl.appendChild(trNode);
+        inserted = true;
+      });
+      return inserted ? doc.body.innerHTML : sourceHtml;
+    }
+
+    const targets = [];
+    let nextIdx = 0;
+    const walk = (nodes) => {
+      for (const node of nodes) {
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        const tag = node.tagName.toLowerCase();
+        if (BILINGUAL_SKIP_TEXT_TAGS.has(tag)) continue;
+        if (BILINGUAL_BLOCK_TAGS.has(tag)) {
+          if (bilingualHasTranslatableText(node)) {
+            targets.push({ el: node, key: `b${nextIdx++}`, tag });
+          }
+          continue;
+        }
+        if (node.childNodes.length > 0) {
+          walk(Array.from(node.childNodes));
+        }
+      }
+    };
+    walk(bilingualUnwrapSingleContainers(doc.body));
+
+    let inserted = false;
+    for (const { el, key, tag } of targets) {
+      const trHtml = blocks[key];
+      if (!trHtml || !trHtml.trim()) continue;
+      const trNode = bilingualBuildTranslatedNode(doc, key, tag, trHtml);
+      if (tag === "li" || tag === "figcaption") {
+        el.appendChild(trNode);
+      } else {
+        el.insertAdjacentElement("afterend", trNode);
+      }
+      inserted = true;
+    }
+    return inserted ? doc.body.innerHTML : sourceHtml;
   }
 
   function renderMarkdown(md) {
@@ -1029,6 +1226,7 @@
   function updateStaticLabels() {
     $("search-input").placeholder = tr("searchPlaceholder");
     $("briefing-head-title").textContent = tr("briefing");
+    $("highlights-head-title").textContent = tr("highlights");
     $("more-sheet-title").textContent = tr("moreActions");
     $("more-sheet-cancel").textContent = tr("cancel");
     $("sheet-title").textContent = tr("shareTitle");
@@ -1059,7 +1257,9 @@
       ["sync-btn", "sync"],
       ["dedup-btn", "dedup"],
       ["briefing-back-btn", "back"],
+      ["highlights-back-btn", "back"],
       ["back-btn", "back"],
+      ["reader-back-to-top", "backToTop"],
       ["reader-typo-btn", "typography"],
       ["reader-read-btn", "toggleRead"],
       ["reader-fulltext-btn", "extractFulltext"],
@@ -1072,10 +1272,15 @@
       el.title = label;
       el.setAttribute("aria-label", label);
     }
+    const progressEl = $("reader-progress");
+    if (progressEl) {
+      progressEl.setAttribute("aria-label", tr("readingProgress"));
+    }
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       const key = el.getAttribute("data-i18n");
       if (key) el.textContent = tr(key);
     });
+    if (state.currentArticle) updateReaderBarLabels();
     applyDocumentLang(state.lang);
     renderConnectionBanners();
     updatePairSheetCopy();
@@ -1291,6 +1496,19 @@
       patchNavButton(btn, s.label, s.count, isAct(s.kind));
       desired.push(btn);
     }
+
+    let highlightsBtn = existing.get("nav:highlights");
+    if (!highlightsBtn) {
+      highlightsBtn = createNavButton(null, null, "");
+      highlightsBtn.setAttribute("data-nav", "highlights");
+    }
+    patchNavButton(
+      highlightsBtn,
+      tr("highlights"),
+      state.counts.highlights,
+      state.highlightsOpen,
+    );
+    desired.push(highlightsBtn);
 
     let briefingBtn = existing.get("nav:briefing");
     if (!briefingBtn) {
@@ -1589,6 +1807,21 @@
     reconcileChildren(listEl, desired);
   }
 
+  function updateReaderScrollUi() {
+    const scrollEl = $("reader-scroll");
+    const fillEl = $("reader-progress-fill");
+    const progressEl = $("reader-progress");
+    const topBtn = $("reader-back-to-top");
+    if (!scrollEl || !fillEl || !progressEl || !topBtn) return;
+    const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    const pct =
+      maxScroll > 0 ? Math.min(100, Math.max(0, (scrollEl.scrollTop / maxScroll) * 100)) : 0;
+    fillEl.style.width = `${pct.toFixed(1)}%`;
+    progressEl.setAttribute("aria-valuenow", String(Math.round(pct)));
+    const showTop = maxScroll > 0 && scrollEl.scrollTop >= scrollEl.clientHeight;
+    topBtn.classList.toggle("hidden", !showTop);
+  }
+
   function renderReader() {
     const a = state.currentArticle;
     if (!a) return;
@@ -1600,13 +1833,35 @@
       ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="8" /></svg>`
       : `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="6" /></svg>`;
 
-    const title =
-      state.showTranslation && a.translatedTitle ? a.translatedTitle : a.title;
-    const rawBody =
-      state.showTranslation && a.translatedHtml
-        ? a.translatedHtml
-        : a.extractedHtml || a.contentHtml || `<p>${escapeHtml(a.summary || "")}</p>`;
+    const blocksMap = buildTranslatedBlocksMap(a.translatedBlocks);
+    const hasBlocks = Object.keys(blocksMap).length > 0;
+    const hasTranslation = Boolean(a.translatedHtml);
+    let mode = state.translationMode;
+    if (!hasTranslation) {
+      mode = "original";
+    } else if (mode === "bilingual" && !hasBlocks) {
+      mode = "translation";
+    }
+    state.translationMode = mode;
+
+    const sourceHtml =
+      a.extractedHtml || a.contentHtml || `<p>${escapeHtml(a.summary || "")}</p>`;
+    let rawBody = sourceHtml;
+    if (mode === "bilingual") {
+      rawBody = interleaveBilingualHtml(sourceHtml, blocksMap);
+    } else if (mode === "translation" && a.translatedHtml) {
+      rawBody = a.translatedHtml;
+    }
     const bodyHtml = rewriteHtmlImages(rawBody, a.url);
+
+    const origTitle = (a.title || "").trim() || tr("untitled");
+    const trTitle = (a.translatedTitle || "").trim();
+    const showStackedTitle = mode === "bilingual" && Boolean(trTitle) && trTitle !== origTitle;
+    const primaryTitle = mode === "translation" && trTitle ? trTitle : origTitle;
+    const titleHtml = showStackedTitle
+      ? `<h1 class="reader-title has-bilingual-sub">${escapeHtml(origTitle)}</h1>
+         <p class="reader-title-tr">${escapeHtml(trTitle)}</p>`
+      : `<h1 class="reader-title">${escapeHtml(primaryTitle)}</h1>`;
 
     let summaryHtml = "";
     if (a.aiSummary && a.aiSummary.trim()) {
@@ -1625,25 +1880,38 @@
     const bylineParts = [];
     if (a.author) bylineParts.push(escapeHtml(a.author));
     if (a.publishedAt) bylineParts.push(escapeHtml(relTime(a.publishedAt)));
-    if (state.showTranslation && a.translatedHtml) {
+    if (mode === "bilingual") {
+      bylineParts.push(`<span class="reader-badge">${escapeHtml(tr("bilingualBadge"))}</span>`);
+    } else if (mode === "translation" && hasTranslation) {
       bylineParts.push(`<span class="reader-badge">${escapeHtml(tr("translatedBadge"))}</span>`);
     }
 
     $("reader-article").innerHTML = `
-      <h1 class="reader-title">${escapeHtml(title || tr("untitled"))}</h1>
+      ${titleHtml}
       <div class="reader-byline">${bylineParts.join(" · ")}</div>
       ${summaryHtml}
       <div class="reader-content">${bodyHtml}</div>
     `;
 
-    // Bottom bar states
+    updateReaderBarLabels();
+    updateReaderNav();
+    updateReaderScrollUi();
+  }
+
+  function updateReaderBarLabels() {
+    const a = state.currentArticle;
+    if (!a) return;
+    const mode = state.translationMode;
     const trBtn = $("btn-translate");
-    trBtn.classList.toggle("is-active", state.showTranslation);
-    trBtn.setAttribute("aria-pressed", state.showTranslation ? "true" : "false");
+    const trActive = mode !== "original";
+    trBtn.classList.toggle("is-active", trActive);
+    trBtn.setAttribute("aria-pressed", trActive ? "true" : "false");
     trBtn.querySelector("span").textContent = state.translating
       ? tr("translating")
-      : state.showTranslation
-      ? tr("original")
+      : mode === "bilingual"
+      ? tr("bilingual")
+      : mode === "translation"
+      ? tr("translation")
       : tr("translate");
     trBtn.disabled = state.translating;
 
@@ -1662,8 +1930,6 @@
     starBtn.querySelector("span").textContent = a.isStarred
       ? tr("starredBtn")
       : tr("star");
-
-    updateReaderNav();
   }
 
   async function loadBootstrap(silent = false) {
@@ -1686,8 +1952,14 @@
       const data = res.data || {};
       state.folders = data.folders || [];
       state.feeds = data.feeds || [];
-      state.counts =
-        data.counts || { unread: 0, starred: 0, readLater: 0, aiDedup: 0 };
+      state.counts = {
+        unread: 0,
+        starred: 0,
+        readLater: 0,
+        aiDedup: 0,
+        highlights: 0,
+        ...(data.counts || {}),
+      };
       state.integrations = data.integrations || null;
       state.dedupEnabled = Boolean(data.dedupEnabled);
       state.translateEngine = data.translateEngine || "llm";
@@ -1864,10 +2136,15 @@
       if (seq !== openSeq) return;
       const wasOpen = $("reader-view").classList.contains("active");
       state.currentArticle = detail;
-      state.showTranslation = Boolean(detail.translatedHtml);
+      state.translationMode = detail.translatedHtml
+        ? hasTranslatedBlocks(detail)
+          ? "bilingual"
+          : "translation"
+        : "original";
       state.translating = false;
       state.summarizing = false;
       $("reader-scroll").scrollTop = 0;
+      updateReaderScrollUi();
       $("reader-view").classList.add("active");
       // One history entry per reader *session*: the first open pushes, then
       // prev/next navigate inside the same entry so system back closes the
@@ -1976,6 +2253,7 @@
     closeAllSheets();
     $("reader-view").classList.remove("active");
     state.currentArticle = null;
+    updateReaderScrollUi();
     const hadEntry = readerHistoryEntry;
     const pushed = readerEntryPushed;
     readerHistoryEntry = false;
@@ -2654,14 +2932,18 @@
 
   function openBriefing(fromHistory) {
     // Any article request still in flight must not open behind the briefing.
-    // A reader entry pushed by this page load becomes the briefing entry, so it
-    // is replaced instead of racing an async history.back().
+    // A reader or highlights entry pushed by this page load becomes the
+    // briefing entry, so it is replaced instead of racing an async history.back().
     const reuseReaderEntry = readerHistoryEntry && readerEntryPushed;
+    const reuseHighlightsEntry = highlightsHistoryEntry && highlightsEntryPushed;
     closeReader(reuseReaderEntry);
+    if (state.highlightsOpen || reuseHighlightsEntry) {
+      hideHighlights(true);
+    }
     state.briefingOpen = true;
     if (!fromHistory && !briefingHistoryEntry) {
       try {
-        if (reuseReaderEntry) {
+        if (reuseReaderEntry || reuseHighlightsEntry) {
           window.history.replaceState({ paprBriefing: true }, "");
         } else {
           window.history.pushState({ paprBriefing: true }, "");
@@ -2844,6 +3126,140 @@
     }
   }
 
+  // ── Highlights (read-only) ─────────────────────────────────────────────
+  let highlightsHistoryEntry = Boolean(
+    window.history.state && window.history.state.paprHighlights,
+  );
+  let highlightsEntryPushed = false;
+  let highlightsListSeq = 0;
+  let highlightsBackPending = false;
+  let highlightsPendingNav = null;
+
+  function hideHighlights(fromHistory) {
+    state.highlightsOpen = false;
+    $("highlights-view").classList.remove("active");
+    renderDrawer();
+    if (!highlightsHistoryEntry) return;
+    highlightsHistoryEntry = false;
+    if (fromHistory) return;
+    if (highlightsEntryPushed) {
+      highlightsBackPending = true;
+      try {
+        window.history.back();
+      } catch {
+        highlightsBackPending = false;
+      }
+    } else {
+      try {
+        window.history.replaceState(null, "", window.location.pathname);
+      } catch {}
+    }
+  }
+
+  function openHighlights(fromHistory) {
+    const reuseReaderEntry = readerHistoryEntry && readerEntryPushed;
+    const reuseBriefingEntry = briefingHistoryEntry && briefingEntryPushed;
+    closeReader(reuseReaderEntry);
+    if (state.briefingOpen || reuseBriefingEntry) {
+      hideBriefing(true);
+    }
+    state.highlightsOpen = true;
+    if (!fromHistory && !highlightsHistoryEntry) {
+      try {
+        if (reuseReaderEntry || reuseBriefingEntry) {
+          window.history.replaceState({ paprHighlights: true }, "");
+        } else {
+          window.history.pushState({ paprHighlights: true }, "");
+        }
+        highlightsHistoryEntry = true;
+        highlightsEntryPushed = true;
+      } catch {}
+    }
+    closeDrawer();
+    $("highlights-view").classList.add("active");
+    renderDrawer();
+    renderHighlights();
+    loadHighlights();
+  }
+
+  async function loadHighlights() {
+    const seq = ++highlightsListSeq;
+    state.loadingHighlights = true;
+    state.highlightsError = null;
+    if (state.highlights.length === 0) renderHighlights();
+    try {
+      const list = await apiFetch("/api/highlights");
+      if (seq !== highlightsListSeq) return;
+      state.highlights = Array.isArray(list) ? list : [];
+      state.counts.highlights = state.highlights.length;
+      renderDrawer();
+    } catch (e) {
+      if (seq === highlightsListSeq && !e.authCancelled) {
+        state.highlightsError = formatApiError(e);
+      }
+    } finally {
+      if (seq === highlightsListSeq) {
+        state.loadingHighlights = false;
+        renderHighlights();
+      }
+    }
+  }
+
+  function renderHighlights() {
+    const box = $("highlights-list");
+    if (!box) return;
+    if (state.highlightsError && state.highlights.length === 0) {
+      box.innerHTML = `<div class="state-card">
+        <p class="state-card-title">${escapeHtml(tr("highlightsLoadError"))}</p>
+        <p class="state-card-desc">${escapeHtml(state.highlightsError)}</p>
+        <div class="state-card-actions">
+          <button id="highlights-retry-btn" type="button" class="state-card-btn">${escapeHtml(tr("retry"))}</button>
+        </div>
+      </div>`;
+      return;
+    }
+    if (state.loadingHighlights && state.highlights.length === 0) {
+      box.innerHTML = Array.from({ length: 4 })
+        .map(
+          () => `<div class="skeleton-card" aria-hidden="true">
+            <div class="skeleton-body">
+              <div class="skeleton-line is-title"></div>
+              <div class="skeleton-line is-excerpt"></div>
+              <div class="skeleton-line is-meta"></div>
+            </div>
+          </div>`,
+        )
+        .join("");
+      return;
+    }
+    if (!state.highlights.length) {
+      box.innerHTML = `<div class="empty-state">${escapeHtml(tr("highlightsEmpty"))}</div>`;
+      return;
+    }
+    box.innerHTML = state.highlights
+      .map((h) => {
+        const color = escapeHtml(h.color || "yellow");
+        const noteHtml =
+          h.note && h.note.trim()
+            ? `<p class="highlight-note">${escapeHtml(h.note.trim())}</p>`
+            : "";
+        const sourceParts = [];
+        if (h.feedTitle) sourceParts.push(h.feedTitle);
+        sourceParts.push(h.articleTitle || tr("untitled"));
+        const sourceLabel = sourceParts.join(" · ");
+        const timeStr = relTime(h.createdAt);
+        return `<button type="button" class="highlight-card" data-article-id="${escapeHtml(h.articleId)}">
+          <blockquote class="highlight-quote" data-color="${color}">${escapeHtml(h.quote || "")}</blockquote>
+          ${noteHtml}
+          <div class="highlight-meta">
+            <span class="highlight-source">${escapeHtml(sourceLabel)}</span>
+            ${timeStr ? `<span class="highlight-time">${escapeHtml(timeStr)}</span>` : ""}
+          </div>
+        </button>`;
+      })
+      .join("");
+  }
+
   function bindEvents() {
     $("menu-btn").addEventListener("click", openDrawer);
     $("title-cat-btn").addEventListener("click", openDrawer);
@@ -2868,6 +3284,11 @@
         renderDrawer();
         return;
       }
+      const highlightsBtn = target.closest('[data-nav="highlights"]');
+      if (highlightsBtn) {
+        openHighlights();
+        return;
+      }
       const briefingBtn = target.closest('[data-nav="briefing"]');
       if (briefingBtn) {
         // Wrap: the click event must not land in openBriefing's `fromHistory`
@@ -2882,6 +3303,7 @@
         const rawVal = navBtn.getAttribute("data-value");
         state.query = { kind, value: rawVal ? Number(rawVal) : null };
         hideBriefing();
+        hideHighlights();
         closeDrawer();
         loadArticles(true);
       }
@@ -2949,6 +3371,25 @@
     $("dedup-btn").addEventListener("click", startDedup);
 
     $("briefing-back-btn").addEventListener("click", () => hideBriefing());
+    $("highlights-back-btn").addEventListener("click", () => hideHighlights());
+    $("highlights-list").addEventListener("click", (e) => {
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      if (target.closest("#highlights-retry-btn")) {
+        loadHighlights();
+        return;
+      }
+      const card = target.closest(".highlight-card");
+      if (!card) return;
+      const articleId = Number(card.getAttribute("data-article-id"));
+      if (Number.isNaN(articleId)) return;
+      hideHighlights();
+      if (highlightsBackPending) {
+        highlightsPendingNav = () => openArticle(articleId);
+      } else {
+        openArticle(articleId);
+      }
+    });
     $("briefing-generate").addEventListener("click", generateBriefing);
     $("briefing-scope").addEventListener("change", (e) => {
       state.briefingScope = e.target.value;
@@ -3012,6 +3453,10 @@
       briefingBackPending = false;
       const pendingNav = briefingPendingNav;
       briefingPendingNav = null;
+      const droppedHighlightsEntry = highlightsBackPending;
+      highlightsBackPending = false;
+      const pendingHlNav = highlightsPendingNav;
+      highlightsPendingNav = null;
       const inEntry = Boolean(e.state && e.state.paprReader);
       const wasOurs = readerHistoryEntry;
       readerHistoryEntry = inEntry;
@@ -3024,6 +3469,15 @@
       } else if (wasBriefing) {
         hideBriefing(true);
       }
+      // Same pattern for the highlights view.
+      const inHighlights = Boolean(e.state && e.state.paprHighlights);
+      const wasHighlights = highlightsHistoryEntry;
+      highlightsHistoryEntry = inHighlights;
+      if (inHighlights) {
+        openHighlights(true);
+      } else if (wasHighlights) {
+        hideHighlights(true);
+      }
       // Back/forward onto our entry (e.g. forward after closing) reopens the
       // reader; leaving it closes the reader instead of the app.
       if (inEntry) restoreReader();
@@ -3033,21 +3487,35 @@
       // reader after the user backed out of it.
       else if (wasOurs) closeReader(true);
       if (droppedBriefingEntry && pendingNav) pendingNav();
+      if (droppedHighlightsEntry && pendingHlNav) pendingHlNav();
     });
 
-    // Never navigate the PWA away on an article link: http(s) links open in a
-    // new tab, so the reader (and its navigation state) is never unloaded.
-    // Setting the anchor's own target/rel rather than calling window.open()
-    // avoids the popup blocker and the "noopener always returns null" trap
-    // (which would make a fallback open a second tab). In-app papr:// links
-    // keep their default behaviour.
+    // Never navigate the PWA away on an article link: in-app `papr://article/<id>`
+    // citations (in article bodies, merged digests, and AI summaries) open
+    // directly in the reader, while http(s) links open in a new tab.
     $("reader-article").addEventListener("click", (e) => {
       const a = e.target.closest && e.target.closest("a[href]");
       if (!a) return;
-      const href = a.getAttribute("href") || "";
+      const href = (a.getAttribute("href") || "").trim();
+      const paprMatch = /^papr:\/\/article\/(\d+)$/i.exec(href);
+      if (paprMatch) {
+        e.preventDefault();
+        openArticle(Number(paprMatch[1]));
+        return;
+      }
       if (!/^https?:\/\//i.test(href)) return;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
+    });
+
+    $("reader-scroll").addEventListener("scroll", updateReaderScrollUi, { passive: true });
+    $("reader-back-to-top").addEventListener("click", () => {
+      const reduceMotion =
+        window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      $("reader-scroll").scrollTo({
+        top: 0,
+        behavior: reduceMotion ? "auto" : "smooth",
+      });
     });
 
     // Horizontal swipe in the reading area mirrors the side shortcuts:
@@ -3124,7 +3592,7 @@
         });
         if (!state.currentArticle || state.currentArticle.id !== targetId) return;
         state.currentArticle.extractedHtml = res.html;
-        state.showTranslation = false;
+        state.translationMode = "original";
         renderReader();
         showToast(tr("fulltextDone"));
       } catch (e) {
@@ -3139,7 +3607,17 @@
       if (!a || state.translating) return;
       const targetId = a.id;
       if (a.translatedHtml) {
-        state.showTranslation = !state.showTranslation;
+        if (hasTranslatedBlocks(a)) {
+          state.translationMode =
+            state.translationMode === "original"
+              ? "bilingual"
+              : state.translationMode === "bilingual"
+              ? "translation"
+              : "original";
+        } else {
+          state.translationMode =
+            state.translationMode === "original" ? "translation" : "original";
+        }
         renderReader();
         return;
       }
@@ -3158,7 +3636,12 @@
         state.currentArticle.translatedHtml = res.translatedHtml;
         state.currentArticle.translatedTitle = res.translatedTitle;
         state.currentArticle.translatedLang = res.translatedLang;
-        state.showTranslation = true;
+        state.currentArticle.translatedBlocks = Array.isArray(res.translatedBlocks)
+          ? res.translatedBlocks
+          : [];
+        state.translationMode = hasTranslatedBlocks(state.currentArticle)
+          ? "bilingual"
+          : "translation";
       } catch (e) {
         if (state.currentArticle && state.currentArticle.id === targetId && !e.authCancelled) {
           showToast(formatApiError(e));
@@ -3258,8 +3741,14 @@
         closePairSheet(false);
       } else if (!$("confirm-sheet").classList.contains("hidden")) {
         closeConfirmSheet(false);
-      } else {
+      } else if (
+        !$("more-sheet").classList.contains("hidden") ||
+        !$("integration-sheet").classList.contains("hidden") ||
+        !$("typography-sheet").classList.contains("hidden")
+      ) {
         closeAllSheets();
+      } else if ($("drawer").classList.contains("open")) {
+        closeDrawer();
       }
     });
 
@@ -3405,8 +3894,9 @@
     // A reload while reading leaves history.state naming the article; reopen
     // it now that the list (and the API token) are ready.
     restoreReader();
-    // Same for an open briefing: reopen the view without pushing a new entry.
+    // Same for an open briefing or highlights view: reopen without pushing a new entry.
     if (briefingHistoryEntry) openBriefing(true);
+    if (highlightsHistoryEntry) openHighlights(true);
     // Same for a dedup run started before the reload: pick the poll back up.
     try {
       const runId = sessionStorage.getItem(DEDUP_RUN_KEY);
