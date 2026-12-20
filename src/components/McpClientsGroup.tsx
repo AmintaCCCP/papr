@@ -34,6 +34,10 @@ export default function McpClientsGroup() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const [allowWrites, setAllowWrites] = useState(false);
+  // Until the user changes the global mode toggle, a connected client keeps
+  // the access mode it was last configured with (Re-sync / Repair must not
+  // silently flip read-only ↔ allow-writes).
+  const [modeTouched, setModeTouched] = useState(false);
   const [jsonExpanded, setJsonExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [busyClient, setBusyClient] = useState<McpClientId | null>(null);
@@ -115,7 +119,11 @@ export default function McpClientsGroup() {
     setBusyClient(client.id);
     setFeedback(null);
     try {
-      const res = await api.mcpConnectClient(client.id, allowWrites);
+      const writes =
+        modeTouched || client.accessMode === null
+          ? allowWrites
+          : client.accessMode === "allow-writes";
+      const res = await api.mcpConnectClient(client.id, writes);
       qc.setQueryData<McpSetupStatus>(["mcp-status"], res.status);
       const name = clientLabel(client.id);
       const message =
@@ -225,7 +233,10 @@ export default function McpClientsGroup() {
             type="button"
             className={!allowWrites ? "on" : undefined}
             aria-pressed={!allowWrites}
-            onClick={() => setAllowWrites(false)}
+            onClick={() => {
+              setAllowWrites(false);
+              setModeTouched(true);
+            }}
           >
             {t("settings.integrations.mcp.modeReadOnly")}
           </button>
@@ -233,7 +244,10 @@ export default function McpClientsGroup() {
             type="button"
             className={allowWrites ? "on" : undefined}
             aria-pressed={allowWrites}
-            onClick={() => setAllowWrites(true)}
+            onClick={() => {
+              setAllowWrites(true);
+              setModeTouched(true);
+            }}
           >
             {t("settings.integrations.mcp.modeAllowWrites")}
           </button>
@@ -273,6 +287,13 @@ export default function McpClientsGroup() {
                   title={`${kindLabel(client)} · ${client.configPath}`}
                 >
                   {kindLabel(client)} · {client.configPath}
+                  {client.accessMode
+                    ? ` · ${
+                        client.accessMode === "allow-writes"
+                          ? t("settings.integrations.mcp.modeAllowWrites")
+                          : t("settings.integrations.mcp.modeReadOnly")
+                      }`
+                    : ""}
                 </div>
                 {client.configError && (
                   <div className="mcp-client-error">{client.configError}</div>

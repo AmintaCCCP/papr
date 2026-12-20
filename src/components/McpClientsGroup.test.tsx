@@ -216,6 +216,48 @@ describe("McpClientsGroup", () => {
     ).toContain("Configured");
   });
 
+  it("keeps a client's existing access mode on Re-sync unless the mode toggle is changed", async () => {
+    const status = makeStatus();
+    status.clients = status.clients.map((c) =>
+      c.id === "claude-desktop"
+        ? { ...c, accessMode: "allow-writes" as const }
+        : c,
+    );
+    h.mcpGetStatus.mockResolvedValue(status);
+    h.mcpConnectClient.mockResolvedValue({
+      action: "updated",
+      configPath:
+        "~/Library/Application Support/Claude/claude_desktop_config.json",
+      detail: "updated",
+      status,
+    });
+
+    const { container, getByText } = renderGroup();
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-client-id="claude-desktop"] button'),
+      ).toBeTruthy();
+    });
+
+    // The global toggle defaults to Read-only, but Re-sync must preserve the
+    // client's existing allow-writes mode.
+    fireEvent.click(
+      container.querySelector('[data-client-id="claude-desktop"] button')!,
+    );
+    await waitFor(() => {
+      expect(h.mcpConnectClient).toHaveBeenCalledWith("claude-desktop", true);
+    });
+
+    h.mcpConnectClient.mockClear();
+    fireEvent.click(getByText("Allow writes"));
+    fireEvent.click(
+      container.querySelector('[data-client-id="windsurf"] button')!,
+    );
+    await waitFor(() => {
+      expect(h.mcpConnectClient).toHaveBeenCalledWith("windsurf", true);
+    });
+  });
+
   it("switches Read-only to Allow writes, updates JSON snippet, and copies to clipboard", async () => {
     const writeText = vi.fn(async (_text: string) => {});
     Object.defineProperty(navigator, "clipboard", {

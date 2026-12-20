@@ -397,14 +397,17 @@ fn is_papr_command(cmd: &str) -> bool {
 fn is_configured_command_valid(
     cmd: &str,
     path_env: Option<&OsStr>,
-    cli_bin: Option<&str>,
+    _cli_bin: Option<&str>,
 ) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return false;
     }
     if trimmed == "papr" || trimmed == "papr.exe" {
-        return cli_bin.is_some() || find_binary_in_path(trimmed, path_env).is_some();
+        // A bare command is resolved by the *client's* PATH, not by our
+        // detected CLI path (GUI clients often start with a minimal PATH).
+        // Only treat it as valid when the name is actually resolvable there.
+        return find_binary_in_path(trimmed, path_env).is_some();
     }
     is_executable_file(Path::new(trimmed))
 }
@@ -1464,5 +1467,27 @@ mod tests {
             .unwrap();
         assert!(cursor.config_error.is_some());
         assert!(!cursor.configured);
+    }
+
+    #[test]
+    fn bare_papr_command_requires_the_binary_on_client_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_cli = make_fake_cli(&bin_dir);
+        let cli = fake_cli.to_string_lossy().to_string();
+
+        // A detected absolute CLI path must not make a bare `papr` command
+        // look valid: GUI clients resolve it via their own PATH.
+        assert!(!is_configured_command_valid(
+            "papr",
+            Some(OsStr::new("")),
+            Some(&cli)
+        ));
+        assert!(is_configured_command_valid(
+            "papr",
+            Some(bin_dir.as_os_str()),
+            Some(&cli)
+        ));
     }
 }
