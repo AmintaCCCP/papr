@@ -42,6 +42,7 @@ thiserror.workspace = true
 ort = { workspace = true, optional = true }
 tokenizers = { workspace = true, optional = true }
 async-trait.workspace = true
+fontdb.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 http.workspace = true

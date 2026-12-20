@@ -2502,11 +2502,160 @@
     return Math.min(max, Math.max(min, v));
   }
 
+  const MOBILE_GENERIC_FONT_FAMILIES = new Set([
+    "serif",
+    "sans-serif",
+    "monospace",
+    "cursive",
+    "fantasy",
+    "system-ui",
+    "ui-serif",
+    "ui-sans-serif",
+    "ui-monospace",
+    "ui-rounded",
+    "emoji",
+    "math",
+    "fangsong",
+    "-apple-system",
+    "blinkmacsystemfont",
+  ]);
+  const MOBILE_SANS_GENERICS = new Set([
+    "sans-serif",
+    "system-ui",
+    "ui-sans-serif",
+    "ui-rounded",
+    "-apple-system",
+    "blinkmacsystemfont",
+  ]);
+  const MOBILE_MONO_GENERICS = new Set(["monospace", "ui-monospace"]);
+  const MOBILE_FONT_PROBE_BASES = ["monospace", "serif", "sans-serif"];
+  const MOBILE_FONT_PROBE_TEXT = "mmmmmmmmmmlli10测试漢字";
+  const mobileFontAvailabilityCache = new Map();
+  let mobileFontProbeCtx = undefined;
+  let mobileFontProbeBaseWidths = null;
+
+  function sanitizeCustomFont(raw) {
+    if (typeof raw !== "string") return "";
+    return (
+      raw
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ASCII control characters from custom font names
+        .replace(/[\x00-\x1f\x7f;{}\\"'`()<>]/g, "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 80)
+    );
+  }
+
+  function parseCustomFontFamilies(raw) {
+    const seen = new Set();
+    const out = [];
+    for (const part of String(raw || "").split(",")) {
+      const cleaned = sanitizeCustomFont(part);
+      if (!cleaned) continue;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(cleaned);
+    }
+    return out;
+  }
+
+  function getMobileFontProbeContext() {
+    if (mobileFontProbeCtx !== undefined) return mobileFontProbeCtx;
+    try {
+      const canvas = document.createElement("canvas");
+      mobileFontProbeCtx =
+        canvas && typeof canvas.getContext === "function"
+          ? canvas.getContext("2d")
+          : null;
+    } catch {
+      mobileFontProbeCtx = null;
+    }
+    return mobileFontProbeCtx;
+  }
+
+  function isMobileFontAvailable(family) {
+    const key = family.toLowerCase();
+    if (MOBILE_GENERIC_FONT_FAMILIES.has(key)) return false;
+    if (mobileFontAvailabilityCache.has(key)) {
+      return mobileFontAvailabilityCache.get(key);
+    }
+    const ctx = getMobileFontProbeContext();
+    if (!ctx || typeof ctx.measureText !== "function") {
+      // Without a reliable metric probe, conservatively fall back to the mobile
+      // system stack rather than injecting an unverified PC font name.
+      mobileFontAvailabilityCache.set(key, false);
+      return false;
+    }
+    if (!mobileFontProbeBaseWidths) {
+      mobileFontProbeBaseWidths = {};
+      for (const base of MOBILE_FONT_PROBE_BASES) {
+        ctx.font = `72px ${base}`;
+        mobileFontProbeBaseWidths[base] = ctx.measureText(
+          MOBILE_FONT_PROBE_TEXT,
+        ).width;
+      }
+    }
+    let available = false;
+    for (const base of MOBILE_FONT_PROBE_BASES) {
+      ctx.font = `72px "${family}", ${base}`;
+      const width = ctx.measureText(MOBILE_FONT_PROBE_TEXT).width;
+      if (Math.abs(width - mobileFontProbeBaseWidths[base]) > 0.05) {
+        available = true;
+        break;
+      }
+    }
+    mobileFontAvailabilityCache.set(key, available);
+    return available;
+  }
+
   function normalizeMobileFont(f) {
     if (f === "sans" || f === "hyperlegible" || f === "system-sans")
       return "sans";
     if (f === "mono") return "mono";
+    if (f === "custom") return "custom";
     return "serif";
+  }
+
+  function resolveMobileReaderFont(t) {
+    if (t.readerFont === "sans") {
+      return { stack: "var(--ui)", activePill: "sans" };
+    }
+    if (t.readerFont === "mono") {
+      return { stack: "var(--mono)", activePill: "mono" };
+    }
+    if (t.readerFont === "custom") {
+      const families = parseCustomFontFamilies(t.readerCustomFont);
+      const parts = [];
+      let activePill = "serif";
+      let hitGeneric = false;
+
+      for (const family of families) {
+        const lower = family.toLowerCase();
+        if (MOBILE_GENERIC_FONT_FAMILIES.has(lower)) {
+          // Emit the mapped variable at the first generic, in its original
+          // position, and stop — the desktop chain also stops at the generic.
+          if (MOBILE_SANS_GENERICS.has(lower)) {
+            activePill = "sans";
+            parts.push("var(--ui)");
+          } else if (MOBILE_MONO_GENERICS.has(lower)) {
+            activePill = "mono";
+            parts.push("var(--mono)");
+          } else {
+            parts.push("var(--serif)");
+          }
+          hitGeneric = true;
+          break;
+        }
+        if (isMobileFontAvailable(family)) {
+          parts.push(`"${family}"`);
+        }
+      }
+
+      if (!hitGeneric) parts.push("var(--serif)");
+      return { stack: parts.join(", "), activePill };
+    }
+    return { stack: "var(--serif)", activePill: "serif" };
   }
 
   function sanitizeTypoObject(raw, base) {
@@ -2519,11 +2668,7 @@
           : b.readerFont,
       readerCustomFont:
         typeof src.readerCustomFont === "string"
-          ? src.readerCustomFont
-              // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ASCII control characters from custom font names
-              .replace(/[\x00-\x1f\x7f;{}\\"'`()<>]/g, "")
-              .trim()
-              .slice(0, 80)
+          ? sanitizeCustomFont(src.readerCustomFont)
           : b.readerCustomFont,
       readerSize: clampNum(src.readerSize, 14, 24, b.readerSize),
       readerLeading: clampNum(src.readerLeading, 130, 200, b.readerLeading),
@@ -2571,13 +2716,8 @@
   function applyTypography() {
     const t = effectiveTypography();
     const root = document.documentElement.style;
-    const stack =
-      t.readerFont === "sans"
-        ? "var(--ui)"
-        : t.readerFont === "mono"
-          ? "var(--mono)"
-          : "var(--serif)";
-    root.setProperty("--reader-font", stack);
+    const resolved = resolveMobileReaderFont(t);
+    root.setProperty("--reader-font", resolved.stack);
     root.setProperty("--reader-size", `${t.readerSize}px`);
     root.setProperty("--reader-leading", String(t.readerLeading / 100));
     root.setProperty(
@@ -2589,7 +2729,7 @@
       "--reader-hyphens",
       t.readerAlign === "justify" ? "auto" : "manual",
     );
-    syncTypographySheetControls(t);
+    syncTypographySheetControls({ ...t, activeFontPill: resolved.activePill });
   }
 
   function syncTypographySheetControls(t) {
@@ -2602,8 +2742,9 @@
     $("typo-gap-range").value = String(t.readerParagraphGap);
     $("typo-gap-val").textContent =
       `${(t.readerParagraphGap / 100).toFixed(2)}em`;
+    const activeFont = t.activeFontPill || t.readerFont;
     document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
-      const active = btn.dataset.font === t.readerFont;
+      const active = btn.dataset.font === activeFont;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-checked", active ? "true" : "false");
     });

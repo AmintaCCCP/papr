@@ -2100,6 +2100,122 @@ button.art:focus-visible {
   outline: 2px solid var(--accent-soft);
   border-color: var(--accent);
 }
+.custom-font-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+.custom-font-picker--settings {
+  padding: 2px 0 var(--settings-row-py);
+  border-bottom: 1px solid var(--hair);
+}
+.custom-font-settings-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: var(--settings-row-py);
+}
+.custom-font-manual-input {
+  width: 100%;
+  border: 1px solid var(--control-border);
+  background: var(--panel);
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+  font-family: var(--ui);
+}
+.custom-font-manual-input:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+.custom-font-browser {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border: 1px solid var(--hair-strong);
+  background: var(--panel);
+  border-radius: 8px;
+  padding: 6px;
+}
+.custom-font-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.custom-font-search {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--control-border);
+  background: var(--panel-2);
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  font-family: var(--ui);
+}
+.custom-font-search:focus {
+  outline: 2px solid var(--accent-soft);
+  border-color: var(--accent);
+}
+.custom-font-count {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.custom-font-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 148px;
+  overflow-y: auto;
+}
+.custom-font-picker--settings .custom-font-list {
+  max-height: 196px;
+}
+.custom-font-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-2);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.custom-font-option:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.custom-font-option.on {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 500;
+}
+.custom-font-option-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.custom-font-option-check {
+  flex-shrink: 0;
+  font-size: 11.5px;
+}
+.custom-font-status {
+  font-size: 11.5px;
+  color: var(--muted);
+  padding: 2px 2px 0;
+  line-height: 1.4;
+}
 .reader-typo-range {
   width: 100%;
   accent-color: var(--accent);

@@ -108,9 +108,38 @@ export function sanitizeCustomFont(raw: string): string {
   return cleaned;
 }
 
+const CSS_GENERIC_FONT_FAMILIES = new Set([
+  "serif",
+  "sans-serif",
+  "monospace",
+  "cursive",
+  "fantasy",
+  "system-ui",
+  "ui-serif",
+  "ui-sans-serif",
+  "ui-monospace",
+  "ui-rounded",
+  "emoji",
+  "math",
+  "fangsong",
+  "-apple-system",
+  "blinkmacsystemfont",
+]);
+
+/** Format a single sanitized font family token for CSS `font-family`:
+ *  CSS generic keywords stay unquoted; all named families are double-quoted. */
+function formatCssFontFamily(family: string): string {
+  const lower = family.toLowerCase();
+  if (CSS_GENERIC_FONT_FAMILIES.has(lower)) {
+    return lower === "blinkmacsystemfont" ? "BlinkMacSystemFont" : lower;
+  }
+  return `"${family}"`;
+}
+
 /** Resolve the effective CSS `font-family` value for `--reader-font`. When
- *  `readerFont === "custom"`, safely quotes each sanitized family name and
- *  falls back to `var(--serif)`. */
+ *  `readerFont === "custom"`, safely quotes each sanitized family name (leaving
+ *  CSS generic keywords unquoted), deduplicates entries, and falls back to
+ *  `var(--serif)`. */
 export function resolveReaderFontStack(
   readerFont: ReaderFont,
   readerCustomFont: string,
@@ -118,12 +147,18 @@ export function resolveReaderFontStack(
   if (readerFont !== "custom") {
     return READER_FONTS[readerFont].stack;
   }
-  const parts = readerCustomFont
-    .split(",")
-    .map((part) => sanitizeCustomFont(part))
-    .filter(Boolean);
+  const seen = new Set<string>();
+  const parts: string[] = [];
+  for (const rawPart of readerCustomFont.split(",")) {
+    const cleaned = sanitizeCustomFont(rawPart);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    parts.push(formatCssFontFamily(cleaned));
+  }
   if (parts.length === 0) return "var(--serif)";
-  return `${parts.map((p) => `"${p}"`).join(", ")}, var(--serif)`;
+  return `${parts.join(", ")}, var(--serif)`;
 }
 
 /** Valid ranges for the reader appearance sliders — the single source of
