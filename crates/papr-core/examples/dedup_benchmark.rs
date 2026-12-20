@@ -15,8 +15,8 @@
 
 use papr_core::dedup::PreclusterConfig;
 use papr_core::dedup_eval::{
-    EvalReport, build_scaled_dataset, curated_multilingual_dataset, evaluate_baseline,
-    evaluate_hybrid, generate_narrow_cone_vectors, load_vectors_json, pairwise_cosine_stats,
+    build_scaled_dataset, curated_multilingual_dataset, evaluate_baseline, evaluate_hybrid,
+    generate_narrow_cone_vectors, load_vectors_json, pairwise_cosine_stats, EvalReport,
 };
 use std::collections::HashMap;
 use std::env;

@@ -91,7 +91,12 @@ const MAX_SSE_BUFFER: usize = 8 * 1024 * 1024;
 
 /// Token-level events streamed to the frontend over an `ipc::Channel`.
 #[derive(Serialize, Clone, Debug)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "type", content = "data")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "type",
+    content = "data"
+)]
 pub enum AiEvent {
     Delta(String),
     ToolCall {
@@ -454,7 +459,18 @@ pub async fn stream_chat_cancellable(
     cancel: Option<&CancelSignal>,
 ) -> AppResult<ChatOutcome> {
     let msgs = [ConversationMessage::User(user.to_string())];
-    let outcome = stream_conversation(client, cfg, system, &msgs, &[], false, sink, max_tokens, cancel).await?;
+    let outcome = stream_conversation(
+        client,
+        cfg,
+        system,
+        &msgs,
+        &[],
+        false,
+        sink,
+        max_tokens,
+        cancel,
+    )
+    .await?;
     Ok(ChatOutcome {
         text: outcome.text,
         completed: outcome.completed,
@@ -1114,7 +1130,7 @@ async fn consume_sse_turn(
         Vec::new()
     };
 
-    finalize_usage(&mut usage, &input_text, &full);
+    finalize_usage(&mut usage, input_text, &full);
     Ok(TurnOutcome {
         text: full,
         tool_calls,
@@ -1390,9 +1406,8 @@ pub async fn detect_ollama_models(
         }
         buf.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&buf).map_err(|e| {
-        AppError::other(format!("Ollama returned invalid JSON from {url}: {e}"))
-    })?;
+    let value: Value = serde_json::from_slice(&buf)
+        .map_err(|e| AppError::other(format!("Ollama returned invalid JSON from {url}: {e}")))?;
     // HTTP 200 with `{}` is a misconfigured endpoint, not "no models
     // installed": require the `models` array so the UI can tell them apart.
     let Some(models) = value.get("models").and_then(Value::as_array) else {
@@ -1418,9 +1433,7 @@ pub async fn detect_ollama_models(
         out.push(OllamaModelInfo {
             name: name.to_string(),
             size_bytes: m["size"].as_u64().unwrap_or(0),
-            parameter_size: m["details"]["parameter_size"]
-                .as_str()
-                .map(str::to_string),
+            parameter_size: m["details"]["parameter_size"].as_str().map(str::to_string),
             family: m["details"]["family"].as_str().map(str::to_string),
         });
     }
@@ -1512,10 +1525,7 @@ mod tests {
             Provider::Anthropic,
         );
         assert!(!saw && !trunc);
-        let (saw_stop, _) = run(
-            "data: {\"type\":\"message_stop\"}\n",
-            Provider::Anthropic,
-        );
+        let (saw_stop, _) = run("data: {\"type\":\"message_stop\"}\n", Provider::Anthropic);
         assert!(saw_stop);
         let (_, trunc) = run(
             "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n",
@@ -2131,7 +2141,10 @@ mod tests {
     #[test]
     fn cost_estimate_uses_model_rates_and_is_zero_for_local() {
         // Local models are free regardless of the model name.
-        assert_eq!(estimate_cost_usd("qwen2.5:7b", true, 1_000_000, 1_000_000), 0.0);
+        assert_eq!(
+            estimate_cost_usd("qwen2.5:7b", true, 1_000_000, 1_000_000),
+            0.0
+        );
         // claude-sonnet-4: $3 in / $15 out per 1M.
         assert_eq!(
             estimate_cost_usd("claude-sonnet-4-20250514", false, 1_000_000, 1_000_000),
@@ -2144,10 +2157,22 @@ mod tests {
         );
         // OpenAI rates are per model family: mini is far cheaper than the
         // flagship, and gpt-4o is not the same price as gpt-4.1.
-        assert_eq!(estimate_cost_usd("gpt-4o-mini", false, 1_000_000, 1_000_000), 0.75);
-        assert_eq!(estimate_cost_usd("gpt-4o", false, 1_000_000, 1_000_000), 12.5);
-        assert_eq!(estimate_cost_usd("gpt-4.1-mini", false, 1_000_000, 1_000_000), 2.0);
-        assert_eq!(estimate_cost_usd("gpt-4.1", false, 1_000_000, 1_000_000), 10.0);
+        assert_eq!(
+            estimate_cost_usd("gpt-4o-mini", false, 1_000_000, 1_000_000),
+            0.75
+        );
+        assert_eq!(
+            estimate_cost_usd("gpt-4o", false, 1_000_000, 1_000_000),
+            12.5
+        );
+        assert_eq!(
+            estimate_cost_usd("gpt-4.1-mini", false, 1_000_000, 1_000_000),
+            2.0
+        );
+        assert_eq!(
+            estimate_cost_usd("gpt-4.1", false, 1_000_000, 1_000_000),
+            10.0
+        );
         // Unknown cloud model falls back to $1 / $3.
         assert_eq!(estimate_cost_usd("mystery-model", false, 1_000_000, 0), 1.0);
     }
@@ -2391,7 +2416,10 @@ mod tests {
             None,
         )
         .await;
-        assert!(got.is_err(), "a non-stream_options 400 must surface as an error");
+        assert!(
+            got.is_err(),
+            "a non-stream_options 400 must surface as an error"
+        );
         server.join().unwrap();
         assert_eq!(
             log.lock().unwrap().len(),
@@ -2409,15 +2437,9 @@ mod tests {
         sig.cancel();
         let prompt = "a prompt long enough to estimate a non-zero input";
         let mut sink = |_: &str| true;
-        let out = super::consume_sse_turn(
-            resp,
-            &mut sink,
-            Provider::OpenAi,
-            prompt,
-            Some(&sig),
-        )
-        .await
-        .unwrap();
+        let out = super::consume_sse_turn(resp, &mut sink, Provider::OpenAi, prompt, Some(&sig))
+            .await
+            .unwrap();
         server.join().unwrap();
         assert!(!out.completed);
         assert!(out.usage.is_estimated);

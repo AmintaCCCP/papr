@@ -12,8 +12,15 @@ async fn freedidi_feed_resolves_through_challenge() {
         match fetch::get(&client, url).await {
             Ok((bytes, ct, _final_url)) => {
                 let looks_rss = bytes.starts_with(b"<?xml");
-                println!("attempt {attempt}: len={} ct={ct:?} rss={looks_rss}", bytes.len());
-                assert!(looks_rss, "expected RSS document, got: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(120)]));
+                println!(
+                    "attempt {attempt}: len={} ct={ct:?} rss={looks_rss}",
+                    bytes.len()
+                );
+                assert!(
+                    looks_rss,
+                    "expected RSS document, got: {}",
+                    String::from_utf8_lossy(&bytes[..bytes.len().min(120)])
+                );
             }
             Err(e) => panic!("attempt {attempt} failed: {e:?}"),
         }
