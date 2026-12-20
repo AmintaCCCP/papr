@@ -9,11 +9,15 @@ import {
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
+import { useUi } from "../store";
+import { useToasts } from "../toast";
 import type { Highlight } from "../types";
 import HighlightLayer from "./HighlightLayer";
 
 const h = vi.hoisted(() => ({
-  listHighlights: vi.fn<() => Promise<Highlight[]>>(async () => []),
+  listHighlights: vi.fn<(articleId?: number) => Promise<Highlight[]>>(
+    async () => [],
+  ),
   updateHighlightNote: vi.fn(async () => {}),
   setHighlightColor: vi.fn(async () => {}),
   deleteHighlight: vi.fn(async () => {}),
@@ -34,6 +38,8 @@ vi.mock("../api", async (importOriginal) => {
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
+  useToasts.getState().clear();
+  useUi.setState({ pendingHighlightScroll: null, highlightsRevision: 0 });
   h.listHighlights.mockReset().mockResolvedValue([]);
   h.updateHighlightNote.mockReset().mockResolvedValue(undefined);
   h.setHighlightColor.mockReset().mockResolvedValue(undefined);
@@ -222,5 +228,265 @@ describe("HighlightLayer", () => {
     const md = (writeText.mock.calls[0] as unknown[])[0] as string;
     expect(md).toContain("> world");
     expect(md).toContain("Exportable note");
+  });
+
+  it("discards delayed listHighlights response from article A after switching to article B", async () => {
+    let resolveA!: (rows: Highlight[]) => void;
+    const promiseA = new Promise<Highlight[]>((resolve) => {
+      resolveA = resolve;
+    });
+    const hlA: Highlight = {
+      id: 11,
+      articleId: 1,
+      quote: "alpha",
+      prefix: "",
+      suffix: "",
+      textOffset: 0,
+      color: "yellow",
+      note: "",
+      createdAt: "2026-12-19T00:00:00Z",
+    };
+    const hlB: Highlight = {
+      id: 22,
+      articleId: 2,
+      quote: "beta",
+      prefix: "",
+      suffix: "",
+      textOffset: 0,
+      color: "blue",
+      note: "",
+      createdAt: "2026-12-19T00:00:00Z",
+    };
+
+    h.listHighlights.mockImplementation((articleId?: number) => {
+      if (articleId === 1) return promiseA;
+      return Promise.resolve([hlB]);
+    });
+
+    const bodyRef = createRef<HTMLDivElement>();
+    const htmlA = "<p>alpha beta</p>";
+    const htmlB = "<p>alpha beta</p>";
+    const { container, rerender } = render(
+      <>
+        <div
+          ref={bodyRef}
+          className="reader-body"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: test fixture
+          dangerouslySetInnerHTML={{ __html: htmlA }}
+        />
+        <HighlightLayer articleId={1} bodyRef={bodyRef} bodyVersion={htmlA} />
+      </>,
+    );
+
+    rerender(
+      <>
+        <div
+          ref={bodyRef}
+          className="reader-body"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: test fixture
+          dangerouslySetInnerHTML={{ __html: htmlB }}
+        />
+        <HighlightLayer articleId={2} bodyRef={bodyRef} bodyVersion={htmlB} />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('mark[data-hl="22"]')).toBeTruthy();
+    });
+
+    // Now article A's slow request resolves — it must NOT overwrite article B's mark.
+    await act(async () => {
+      resolveA([hlA]);
+      await promiseA;
+    });
+
+    expect(container.querySelector('mark[data-hl="22"]')).toBeTruthy();
+    expect(container.querySelector('mark[data-hl="11"]')).toBeNull();
+  });
+
+  it("reports active listHighlights errors via reportError instead of silently clearing to empty", async () => {
+    const hl: Highlight = {
+      id: 31,
+      articleId: 1,
+      quote: "world",
+      prefix: "Hello ",
+      suffix: " today.",
+      textOffset: 6,
+      color: "green",
+      note: "",
+      createdAt: "2026-12-19T00:00:00Z",
+    };
+    h.listHighlights
+      .mockResolvedValueOnce([hl])
+      .mockRejectedValueOnce(new Error("database busy"));
+
+    const bodyRef = createRef<HTMLDivElement>();
+    const html = "<p>Hello world today.</p>";
+    const { container } = render(
+      <>
+        <div
+          ref={bodyRef}
+          className="reader-body"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: test fixture
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+        <HighlightLayer articleId={1} bodyRef={bodyRef} bodyVersion={html} />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('mark[data-hl="31"]')).toBeTruthy();
+    });
+
+    await act(async () => {
+      useUi.getState().bumpHighlights();
+    });
+
+    await waitFor(() => {
+      const errorToast = useToasts
+        .getState()
+        .toasts.find((item) => item.tone === "error");
+      expect(errorToast?.text).toContain("database busy");
+    });
+
+    // Existing highlight remains visible instead of being silently cleared.
+    expect(container.querySelector('mark[data-hl="31"]')).toBeTruthy();
+  });
+
+  it("does not inject article A's highlight into article B when Undo is clicked after switching articles", async () => {
+    const hlA: Highlight = {
+      id: 41,
+      articleId: 1,
+      quote: "shared word",
+      prefix: "Start ",
+      suffix: " end.",
+      textOffset: 6,
+      color: "yellow",
+      note: "",
+      createdAt: "2026-12-19T00:00:00Z",
+    };
+    const hlB: Highlight = {
+      id: 42,
+      articleId: 2,
+      quote: "other",
+      prefix: "Start shared word ",
+      suffix: " end.",
+      textOffset: 18,
+      color: "purple",
+      note: "",
+      createdAt: "2026-12-19T00:00:00Z",
+    };
+
+    h.listHighlights.mockImplementation(async (articleId?: number) =>
+      articleId === 1 ? [hlA] : [hlB],
+    );
+
+    const bodyRef = createRef<HTMLDivElement>();
+    const html = "<p>Start shared word other end.</p>";
+    const { container, rerender } = render(
+      <>
+        <div
+          ref={bodyRef}
+          className="reader-body"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: test fixture
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+        <HighlightLayer articleId={1} bodyRef={bodyRef} bodyVersion={html} />
+      </>,
+    );
+
+    const markA = await waitFor(() => {
+      const m = container.querySelector<HTMLElement>('mark[data-hl="41"]');
+      if (!m) throw new Error("markA not found");
+      return m;
+    });
+
+    await act(async () => {
+      fireEvent.click(markA);
+    });
+
+    const delBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".hl-popover-actions .s-btn.danger",
+      );
+      if (!btn) throw new Error("delete button not found");
+      return btn;
+    });
+
+    await act(async () => {
+      fireEvent.click(delBtn);
+    });
+
+    const undoToast = useToasts
+      .getState()
+      .toasts.find((item) => item.priority === "undo");
+    expect(undoToast?.action).toBeTruthy();
+
+    // Switch to article B before clicking Undo.
+    rerender(
+      <>
+        <div
+          ref={bodyRef}
+          className="reader-body"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: test fixture
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+        <HighlightLayer articleId={2} bodyRef={bodyRef} bodyVersion={html} />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('mark[data-hl="42"]')).toBeTruthy();
+    });
+
+    await act(async () => {
+      undoToast?.action?.run();
+    });
+
+    // Article B must keep only its own highlight and never render article A's highlight.
+    expect(container.querySelector('mark[data-hl="42"]')).toBeTruthy();
+    expect(container.querySelector('mark[data-hl="41"]')).toBeNull();
+    expect(h.deleteHighlight).not.toHaveBeenCalled();
+  });
+
+  it("consumes pendingHighlightScroll and calls onToast when target highlight is unreachable", async () => {
+    const missing: Highlight = {
+      id: 51,
+      articleId: 1,
+      quote: "no longer present",
+      prefix: "",
+      suffix: "",
+      textOffset: 0,
+      color: "yellow",
+      note: "",
+      createdAt: "2026-12-19T00:00:00Z",
+    };
+    h.listHighlights.mockResolvedValue([missing]);
+    useUi.getState().openHighlight(1, 51);
+
+    const onToast = vi.fn();
+    const bodyRef = createRef<HTMLDivElement>();
+    const html = "<p>Completely different article body.</p>";
+    render(
+      <>
+        <div
+          ref={bodyRef}
+          className="reader-body"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: test fixture
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+        <HighlightLayer
+          articleId={1}
+          bodyRef={bodyRef}
+          bodyVersion={html}
+          onToast={onToast}
+        />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(onToast).toHaveBeenCalledWith(i18n.t("highlights.jumpNotFound"));
+    });
+    expect(useUi.getState().pendingHighlightScroll).toBeNull();
   });
 });

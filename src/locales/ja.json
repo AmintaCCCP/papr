@@ -1346,6 +1346,7 @@
     "exportObsidianDone": "{{count}}件のハイライトを {{file}} に書き出しました",
     "obsidianNoVault": "先に 設定 → 連携 で Obsidian ボールトのパスを設定してください",
     "loadError": "ハイライトを読み込めませんでした",
+    "jumpNotFound": "現在の記事本文にこのハイライト箇所が見つかりません",
     "emptyTitle": "ハイライトはまだありません",
     "emptyHint": "記事を読んでいるときにテキストを選択すると、ハイライトやメモを残せます。",
     "noMatchesTitle": "一致するハイライトがありません",

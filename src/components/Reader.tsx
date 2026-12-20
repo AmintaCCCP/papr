@@ -19,6 +19,7 @@ import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import { currentListKey, loadedListRows } from "../lib/currentList";
 import { errorText } from "../lib/errors";
 import { fullDate } from "../lib/feedMeta";
+import { probeHighlightVariant } from "../lib/highlightProbe";
 import { imageDataUrl } from "../lib/imageBytes";
 import { isComposingKey } from "../lib/ime";
 import {
@@ -57,7 +58,7 @@ import {
 } from "../store";
 import { reportError, toast } from "../toast";
 import { useTranslationJobs } from "../translation";
-import type { ArticleDetail } from "../types";
+import type { ArticleDetail, Highlight } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
@@ -396,6 +397,12 @@ function Reader({ onToast }: Props) {
   // way — the in-frame hint points those back to "open in browser".
   const readerView = useUi((s) => s.readerView);
   const setReaderView = useUi((s) => s.setReaderView);
+  const pendingHighlightScroll = useUi((s) => s.pendingHighlightScroll);
+  const highlightJumpArticleRef = useRef<number | null>(null);
+  const probedHighlightArticleRef = useRef<number | null>(null);
+  if (id != null && pendingHighlightScroll?.articleId === id) {
+    highlightJumpArticleRef.current = id;
+  }
   const [tagPick, setTagPick] = useState<{ x: number; y: number } | null>(null);
   const [mutePopover, setMutePopover] = useState<{
     phrase: string;
@@ -965,6 +972,11 @@ function Reader({ onToast }: Props) {
     // the effect applies it). The auto-translate marker lives in
     // useAutoTranslateOnOpen and resets with its view state there.
     openModeAppliedRef.current = null;
+    highlightJumpArticleRef.current =
+      id != null && useUi.getState().pendingHighlightScroll?.articleId === id
+        ? id
+        : null;
+    probedHighlightArticleRef.current = null;
     // Scroll is NOT reset here — the layout effect below owns it in one place,
     // so a "return to previous article" restore (booked as
     // pendingRestoreScrollTop) can't be raced back to 0 after paint.
@@ -1007,9 +1019,25 @@ function Reader({ onToast }: Props) {
     if (!a || openMode === undefined || openModeAppliedRef.current === a.id)
       return;
     openModeAppliedRef.current = a.id;
-    if (openMode === "web" && a.url) setReaderView("web");
-    else setShowExtracted(openMode === "extracted");
+    const keepReaderForHighlight =
+      useUi.getState().pendingHighlightScroll?.articleId === a.id ||
+      highlightJumpArticleRef.current === a.id;
+    if (openMode === "web" && a.url) {
+      if (!keepReaderForHighlight) setReaderView("web");
+    } else if (probedHighlightArticleRef.current !== a.id) {
+      setShowExtracted(openMode === "extracted");
+    }
   }, [a, openMode]);
+
+  useEffect(() => {
+    if (
+      a &&
+      pendingHighlightScroll?.articleId === a.id &&
+      readerView !== "reader"
+    ) {
+      setReaderView("reader");
+    }
+  }, [a, pendingHighlightScroll, readerView, setReaderView]);
 
   // Drive the native original-page child webview (page_view.rs) while in web
   // mode. It floats above the DOM, so we measure the host rect and keep the
@@ -1427,6 +1455,43 @@ function Reader({ onToast }: Props) {
             ? `<p><em>${t("reader.translating")}</em></p>`
             : baseBody);
   const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
+  const probeHighlightVariantForArticle = useCallback(
+    (hl: Highlight): boolean => {
+      if (!a || hl.articleId !== a.id) return false;
+      const matched = probeHighlightVariant({
+        anchor: {
+          quote: hl.quote,
+          prefix: hl.prefix,
+          suffix: hl.suffix,
+          textOffset: hl.textOffset,
+        },
+        currentShowExtracted: showExtracted,
+        currentTranslationMode: translationMode,
+        feedHtml: a.contentHtml || "",
+        extractedHtml: hasExtracted ? a.extractedHtml || "" : "",
+        translatedHtml: translatedBody,
+        translatedBlocks,
+        transformHtml: rewriteTcoLinkText,
+      });
+      if (!matched) return false;
+      probedHighlightArticleRef.current = a.id;
+      if (matched.showExtracted !== showExtracted) {
+        setShowExtracted(matched.showExtracted);
+      }
+      if (matched.translationMode !== translationMode) {
+        setTranslationMode(matched.translationMode);
+      }
+      return true;
+    },
+    [
+      a,
+      hasExtracted,
+      showExtracted,
+      translationMode,
+      translatedBody,
+      translatedBlocks,
+    ],
+  );
   const rawDisplayBody =
     proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
   const displayBody =
@@ -2735,6 +2800,7 @@ function Reader({ onToast }: Props) {
           onMutePhrase={(phrase, pos) =>
             setMutePopover({ phrase, x: pos.x, y: pos.y })
           }
+          onProbeHighlightVariant={probeHighlightVariantForArticle}
         />
         {readerView !== "web" && outlineHeadings.length >= 2 && (
           <button

@@ -1346,6 +1346,7 @@
     "exportObsidianDone": "Exported {{count}} highlights to {{file}}",
     "obsidianNoVault": "Configure your Obsidian vault path in Settings → Integrations first",
     "loadError": "Couldn't load highlights",
+    "jumpNotFound": "Highlighted passage is not in the current article text",
     "emptyTitle": "No highlights yet",
     "emptyHint": "Select any passage while reading an article to highlight it and add notes.",
     "noMatchesTitle": "No matching highlights",
