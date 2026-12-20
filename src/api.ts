@@ -285,6 +285,8 @@ export const getArticle = (id: number) =>
   invoke<ArticleDetail>("get_article", { id });
 export const markRead = (id: number, read: boolean) =>
   invoke<void>("mark_read", { id, read });
+export const markArticlesRead = (ids: number[], read: boolean) =>
+  invoke<number>("mark_articles_read", { ids, read });
 export const markStarred = (id: number, starred: boolean) =>
   invoke<void>("mark_starred", { id, starred });
 export const markReadLater = (id: number, value: boolean) =>
@@ -734,6 +736,16 @@ export const applyRuleToExisting = (
     action,
     rewrites,
     actionConfig,
+  });
+/** Mark matching existing unread articles as read (never deleting them) and
+ *  return the exact IDs transitioned so Undo can restore only those articles. */
+export const markRuleMatchesRead = (
+  feedId: number | null,
+  conditions: RuleCondition[][],
+) =>
+  invoke<number[]>("mark_rule_matches_read", {
+    feedId,
+    conditions,
   });
 /** The open-time rule actions (`translate` / `summarize` / `fulltext` /
  *  `open_original`) matching this article — the reader asks once per open and

@@ -351,7 +351,10 @@
     "mutePopoverTitle": "Mute phrase",
     "muteScopeAll": "All feeds",
     "muteScopeFeed": "This feed",
+    "muteBackfillUnread": "Also hide matching unread articles now",
     "mutedPhraseToast": "Muted “{{phrase}}”",
+    "mutedPhraseHiddenToast": "Muted “{{phrase}}” · {{count}} unread hidden",
+    "manageFilters": "Manage filters",
     "ctxOpenLink": "Open link",
     "ctxCopyLink": "Copy link address",
     "ctxCopyArticleLink": "Copy article link",
@@ -674,6 +677,7 @@
       "webhookLabel": "Webhook",
       "webhookPlaceholder": "Select a webhook",
       "webhookEmptyHint": "No custom webhooks configured yet. Add one in Settings → Integrations.",
+      "configureWebhookInIntegrations": "Configure webhook in Integrations",
       "needWebhook": "Select a webhook for this rule",
       "notifyHint": "Sends a desktop notification when a new matching article arrives (respects your notification and Quiet Hours settings).",
       "preview": {

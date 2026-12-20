@@ -7,6 +7,12 @@ import MutePhrasePopover from "./MutePhrasePopover";
 
 const h = vi.hoisted(() => ({
   createRule: vi.fn<typeof import("../api").createRule>(async () => 42),
+  markRuleMatchesRead: vi.fn<typeof import("../api").markRuleMatchesRead>(
+    async () => [101, 102],
+  ),
+  applyRuleToExisting: vi.fn<typeof import("../api").applyRuleToExisting>(
+    async () => 0,
+  ),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -14,12 +20,16 @@ vi.mock("../api", async (importOriginal) => {
   return {
     ...actual,
     createRule: h.createRule,
+    markRuleMatchesRead: h.markRuleMatchesRead,
+    applyRuleToExisting: h.applyRuleToExisting,
   };
 });
 
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   h.createRule.mockReset().mockResolvedValue(42);
+  h.markRuleMatchesRead.mockReset().mockResolvedValue([101, 102]);
+  h.applyRuleToExisting.mockReset().mockResolvedValue(0);
 });
 
 afterEach(() => {
@@ -27,8 +37,9 @@ afterEach(() => {
 });
 
 describe("MutePhrasePopover", () => {
-  it("creates a timed skip rule in one click for all feeds by default", async () => {
+  it("creates a timed skip rule and backfills matching unread articles by default", async () => {
     const qc = new QueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
     const onClose = vi.fn();
     const onMuted = vi.fn();
 
@@ -45,6 +56,11 @@ describe("MutePhrasePopover", () => {
         />
       </QueryClientProvider>,
     );
+
+    const toggle = getByRole("checkbox", {
+      name: "Also hide matching unread articles now",
+    }) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
 
     fireEvent.click(getByRole("button", { name: "1 week" }));
 
@@ -68,12 +84,38 @@ describe("MutePhrasePopover", () => {
     expect(typeof expiresAt).toBe("string");
     expect(Date.parse(expiresAt as string)).toBeGreaterThan(Date.now());
     expect(actionConfig).toBeNull();
-    expect(onMuted).toHaveBeenCalledWith("spoilers");
+
+    // Never permanently deletes via applyRuleToExisting; marks unread as read instead.
+    expect(h.applyRuleToExisting).not.toHaveBeenCalled();
+    expect(h.markRuleMatchesRead).toHaveBeenCalledWith(null, [
+      [{ field: "any", operator: "contains", value: "spoilers" }],
+    ]);
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map(
+      (call) => (call[0] as { queryKey?: unknown[] })?.queryKey?.[0],
+    );
+    expect(invalidatedKeys).toEqual(
+      expect.arrayContaining([
+        "rules",
+        "ruleActions",
+        "articles",
+        "counts",
+        "feeds",
+      ]),
+    );
+
+    expect(onMuted).toHaveBeenCalledWith({
+      phrase: "spoilers",
+      ruleId: 42,
+      affectedArticleIds: [101, 102],
+      backfilled: true,
+    });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("supports scoping to the current feed and forever duration", async () => {
+  it("creates a future-only skip rule when backfill toggle is unchecked", async () => {
     const qc = new QueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
     const onClose = vi.fn();
     const onMuted = vi.fn();
 
@@ -91,6 +133,11 @@ describe("MutePhrasePopover", () => {
       </QueryClientProvider>,
     );
 
+    fireEvent.click(
+      getByRole("checkbox", {
+        name: "Also hide matching unread articles now",
+      }),
+    );
     fireEvent.click(getByRole("button", { name: "This feed" }));
     fireEvent.click(getByRole("button", { name: "Forever" }));
 
@@ -99,5 +146,22 @@ describe("MutePhrasePopover", () => {
     expect(feedId).toBe(7);
     expect(action).toBe("skip");
     expect(expiresAt).toBeNull();
+    expect(h.markRuleMatchesRead).not.toHaveBeenCalled();
+    expect(h.applyRuleToExisting).not.toHaveBeenCalled();
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map(
+      (call) => (call[0] as { queryKey?: unknown[] })?.queryKey?.[0],
+    );
+    expect(invalidatedKeys).toContain("rules");
+    expect(invalidatedKeys).toContain("ruleActions");
+    expect(invalidatedKeys).not.toContain("articles");
+
+    expect(onMuted).toHaveBeenCalledWith({
+      phrase: "rumor",
+      ruleId: 42,
+      affectedArticleIds: [],
+      backfilled: false,
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

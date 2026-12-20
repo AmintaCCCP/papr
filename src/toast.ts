@@ -33,6 +33,7 @@ export interface ToastItem {
   tone: ToastTone;
   priority: ToastPriority;
   action?: ToastAction;
+  secondaryAction?: ToastAction;
   /** ms on screen before auto-dismiss. */
   duration: number;
   /** Lifecycle hook called once when the toast is dismissed. */
@@ -79,7 +80,7 @@ function isProtected(priority: ToastPriority): boolean {
 
 function inferPriority(t: ToastPushInput): ToastPriority {
   if (t.priority) return t.priority;
-  if (t.tone === "error" || t.action) return "high";
+  if (t.tone === "error" || t.action || t.secondaryAction) return "high";
   return "info";
 }
 

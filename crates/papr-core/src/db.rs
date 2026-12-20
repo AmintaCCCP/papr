@@ -4756,6 +4756,45 @@ pub fn set_read(conn: &Connection, id: i64, read: bool) -> AppResult<()> {
     Ok(())
 }
 
+/// Update `is_read` for an explicit list of article IDs inside a single
+/// transaction, optionally queueing sync updates for non-AI-merged articles.
+/// Returns the number of rows actually changed.
+pub fn set_articles_read(
+    conn: &Connection,
+    ids: &[i64],
+    read: bool,
+    enqueue_sync: bool,
+) -> AppResult<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let read_int: i64 = if read { 1 } else { 0 };
+    let mut changed = 0usize;
+    {
+        let mut sync_stmt = if enqueue_sync {
+            Some(tx.prepare(
+                "INSERT INTO sync_queue(article_id, field, value)
+                 SELECT id, 'read', ?2 FROM articles
+                 WHERE id = ?1 AND is_read <> ?2 AND article_kind <> 'ai_merged'
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = excluded.value",
+            )?)
+        } else {
+            None
+        };
+        let mut upd_stmt =
+            tx.prepare("UPDATE articles SET is_read = ?2 WHERE id = ?1 AND is_read <> ?2")?;
+        for &id in ids {
+            if let Some(stmt) = sync_stmt.as_mut() {
+                stmt.execute(params![id, read_int])?;
+            }
+            changed += upd_stmt.execute(params![id, read_int])?;
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
 pub fn set_starred(conn: &Connection, id: i64, starred: bool) -> AppResult<()> {
     conn.execute(
         "UPDATE articles SET is_starred = ?2 WHERE id = ?1",
@@ -5640,6 +5679,50 @@ pub fn rule_actions_for_article(conn: &Connection, article_id: i64) -> AppResult
     Ok(actions)
 }
 
+/// Mark matching *unread* articles as read (never deleting them) and return
+/// the exact article IDs that transitioned from unread to read so callers can
+/// offer a lossless Undo that leaves previously-read articles untouched.
+pub fn mark_rule_matches_read(
+    conn: &Connection,
+    feed_id: Option<i64>,
+    conditions: &[Vec<RuleCondition>],
+    enqueue_sync: bool,
+) -> AppResult<Vec<i64>> {
+    let Some((where_sql, binds)) = rule_match_where(conditions, feed_id) else {
+        return Ok(Vec::new());
+    };
+    let tx = conn.unchecked_transaction()?;
+    let ids = {
+        let mut stmt =
+            tx.prepare(&format!("SELECT id FROM articles WHERE ({where_sql}) AND is_read = 0"))?;
+        let rows = stmt
+            .query_map(params_from_iter(binds.iter().cloned()), |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    if ids.is_empty() {
+        tx.commit()?;
+        return Ok(ids);
+    }
+    if enqueue_sync {
+        tx.execute(
+            &format!(
+                "INSERT INTO sync_queue(article_id, field, value)
+                 SELECT id, 'read', 1 FROM articles
+                 WHERE ({where_sql}) AND is_read = 0 AND article_kind <> 'ai_merged'
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = 1"
+            ),
+            params_from_iter(binds.iter().cloned()),
+        )?;
+    }
+    tx.execute(
+        &format!("UPDATE articles SET is_read = 1 WHERE ({where_sql}) AND is_read = 0"),
+        params_from_iter(binds),
+    )?;
+    tx.commit()?;
+    Ok(ids)
+}
+
 /// Apply a saved rule's action to the articles already in the store that it
 /// matches — the one-time backfill run when a rule is created or edited so it
 /// affects the existing backlog, not only articles fetched afterwards. Returns
@@ -5661,6 +5744,7 @@ pub fn rule_actions_for_article(conn: &Connection, article_id: i64) -> AppResult
 /// catch-all and backfill nothing: they are reader behaviours resolved at
 /// open time ([`rule_actions_for_article`]), which by design covers the
 /// existing backlog the moment the rules change.
+
 pub fn apply_rule_to_existing(
     conn: &Connection,
     feed_id: Option<i64>,
@@ -12933,6 +13017,66 @@ mod tests {
             starred_in_a, 0,
             "a feed-scoped rule must not touch other feeds"
         );
+    }
+
+    #[test]
+    fn mark_rule_matches_read_marks_only_unread_and_restores_losslessly() {
+        let (conn, _aid) = test_db();
+        let feed_a: i64 = conn
+            .query_row("SELECT feed_id FROM articles LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let feed_b = insert_feed(
+            &conn,
+            "https://example.com/b.xml",
+            None,
+            "Feed B",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        seed(&conn, feed_a, "m1", "AI hype in 2026");
+        seed(&conn, feed_a, "m2", "AI hype retrospective");
+        seed(&conn, feed_a, "m3", "Quiet craftsmanship");
+        seed(&conn, feed_b, "m4", "AI hype weekly");
+
+        let id_by_guid = |guid: &str| -> i64 {
+            conn.query_row("SELECT id FROM articles WHERE guid = ?1", params![guid], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let unread_match_a = id_by_guid("m1");
+        let already_read_match = id_by_guid("m2");
+        let unread_other = id_by_guid("m3");
+        let unread_match_b = id_by_guid("m4");
+
+        set_read(&conn, already_read_match, true).unwrap();
+
+        // Feed-scoped backfill touches only unread matches in feed A.
+        let conds = kw("any", "AI hype");
+        let affected = mark_rule_matches_read(&conn, Some(feed_a), &conds, false).unwrap();
+        assert_eq!(affected, vec![unread_match_a]);
+
+        let is_read = |id: i64| -> bool {
+            conn.query_row("SELECT is_read FROM articles WHERE id = ?1", params![id], |r| {
+                r.get::<_, bool>(0)
+            })
+            .unwrap()
+        };
+        assert!(is_read(unread_match_a), "matching unread article is marked read");
+        assert!(is_read(already_read_match), "already-read article stays read");
+        assert!(!is_read(unread_other), "non-matching article stays unread");
+        assert!(!is_read(unread_match_b), "other feed article stays unread");
+
+        // Undo restores only the exact affected IDs to unread; already-read stays read.
+        let restored = set_articles_read(&conn, &affected, false, false).unwrap();
+        assert_eq!(restored, 1);
+        assert!(!is_read(unread_match_a), "affected article restored to unread");
+        assert!(is_read(already_read_match), "previously read article must stay read");
+        assert!(!is_read(unread_other));
+        assert!(!is_read(unread_match_b));
     }
 
     // ── advanced rules (conditions document + rewrite) ───────────────

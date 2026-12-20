@@ -3516,6 +3516,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   max-width: min(460px, calc(100vw - 32px));
 }
 .toast .toast-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3537,6 +3538,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 /* Undo — a quiet pill within the pill, the toast's one tappable affordance */
 .toast-action {
   flex-shrink: 0;
+  white-space: nowrap;
   font-family: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -3551,6 +3553,14 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 }
 .toast-action:hover {
   background: color-mix(in oklch, var(--paper) 27%, transparent);
+}
+.toast-action-secondary {
+  font-weight: 500;
+  padding: 4px 11px;
+  background: color-mix(in oklch, var(--paper) 11%, transparent);
+}
+.toast-action-secondary:hover {
+  background: color-mix(in oklch, var(--paper) 22%, transparent);
 }
 .toast-action:focus-visible {
   outline: 2px solid color-mix(in oklch, var(--paper) 75%, transparent);
@@ -5828,6 +5838,16 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   line-height: 1.5;
   margin: 0;
 }
+.rule-webhook-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--paper);
+}
 
 /* Integration cards + custom-integration editor (integrations section) */
 .integ-card { margin-bottom: 10px; }
@@ -6024,7 +6044,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .mute-popover {
   position: fixed;
   z-index: 215;
-  width: 248px;
+  width: 268px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -6105,6 +6125,25 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   background: var(--paper);
   color: var(--ink);
   font-weight: 600;
+}
+.mute-popover-backfill {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 2px 1px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--ink-2);
+  cursor: pointer;
+  user-select: none;
+}
+.mute-popover-backfill input[type="checkbox"] {
+  margin: 2px 0 0;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 .mute-popover-presets {
   display: grid;

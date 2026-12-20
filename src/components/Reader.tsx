@@ -40,6 +40,7 @@ import {
   hasCodeBlocks,
   hasMathDelimiters,
 } from "../lib/richRender";
+import { dispatchOpenSettings } from "../lib/settingsNav";
 import { tagColor } from "../lib/tagColors";
 import {
   applyTtsHighlight,
@@ -57,7 +58,7 @@ import {
   type ReaderTranslationMode,
   useUi,
 } from "../store";
-import { reportError, toast } from "../toast";
+import { reportError, toast, UNDO_MS, useToasts } from "../toast";
 import { useTranslationJobs } from "../translation";
 import type { ArticleDetail, Highlight } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
@@ -4202,9 +4203,55 @@ function Reader({ onToast }: Props) {
           feedId={a.feedId}
           feedTitle={a.feedTitle}
           onClose={() => setMutePopover(null)}
-          onMuted={(phrase) =>
-            onToast(t("reader.mutedPhraseToast", { phrase }))
-          }
+          onMuted={({ phrase, ruleId, affectedArticleIds }) => {
+            actions.refreshAfterBulk();
+            const text =
+              affectedArticleIds.length > 0
+                ? t("reader.mutedPhraseHiddenToast", {
+                    phrase,
+                    count: affectedArticleIds.length,
+                  })
+                : t("reader.mutedPhraseToast", { phrase });
+            const showUndoToast = () => {
+              let undone = false;
+              useToasts.getState().push({
+                text,
+                tone: "default",
+                priority: "undo",
+                duration: UNDO_MS,
+                action: {
+                  label: t("common.undo"),
+                  run: () => {
+                    if (undone) return;
+                    undone = true;
+                    void (async () => {
+                      try {
+                        // Restore articles before deleting the rule: if the
+                        // restore fails, the rule is still there and the
+                        // undo can be retried without leaving read articles
+                        // behind a deleted mute rule.
+                        if (affectedArticleIds.length > 0) {
+                          await api.markArticlesRead(affectedArticleIds, false);
+                        }
+                        await api.deleteRule(ruleId);
+                        qc.invalidateQueries({ queryKey: ["rules"] });
+                        qc.invalidateQueries({ queryKey: ["ruleActions"] });
+                        actions.refreshAfterBulk();
+                      } catch (e) {
+                        reportError(e);
+                        showUndoToast();
+                      }
+                    })();
+                  },
+                },
+                secondaryAction: {
+                  label: t("reader.manageFilters"),
+                  run: () => dispatchOpenSettings("filters"),
+                },
+              });
+            };
+            showUndoToast();
+          }}
         />
       )}
     </main>

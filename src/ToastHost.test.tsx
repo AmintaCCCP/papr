@@ -162,4 +162,31 @@ describe("ToastHost", () => {
     expect(commit1).not.toHaveBeenCalled();
     expect(commit2).toHaveBeenCalledTimes(1);
   });
+
+  it("renders optional secondaryAction alongside action and dismisses on click", () => {
+    const onUndo = vi.fn();
+    const onManage = vi.fn();
+    const { getByRole, queryByText } = render(<ToastHost />);
+
+    act(() => {
+      useToasts.getState().push({
+        text: "Muted “AI hype” · 4 unread hidden",
+        tone: "default",
+        priority: "undo",
+        duration: UNDO_MS,
+        action: { label: "Undo", run: onUndo },
+        secondaryAction: { label: "Manage filters", run: onManage },
+      });
+    });
+
+    const undoBtn = getByRole("button", { name: "Undo" });
+    const manageBtn = getByRole("button", { name: "Manage filters" });
+    expect(undoBtn).toBeTruthy();
+    expect(manageBtn).toBeTruthy();
+
+    fireEvent.click(manageBtn);
+    expect(onManage).toHaveBeenCalledTimes(1);
+    expect(onUndo).not.toHaveBeenCalled();
+    expect(queryByText("Muted “AI hype” · 4 unread hidden")).toBeNull();
+  });
 });

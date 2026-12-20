@@ -1652,6 +1652,28 @@ pub async fn mark_read(app: AppHandle, id: i64, read: bool) -> AppResult<()> {
 }
 
 #[tauri::command]
+pub async fn mark_articles_read(
+    app: AppHandle,
+    ids: Vec<i64>,
+    read: bool,
+) -> AppResult<usize> {
+    let changed = {
+        let state = app.state::<AppState>();
+        let n = state
+            .db
+            .write(move |conn| {
+                db::set_articles_read(conn, &ids, read, db::is_freshrss_connected(conn))
+            })
+            .await?;
+        if n > 0 {
+            state.schedule_unread_surfaces(app.clone());
+        }
+        n
+    };
+    Ok(changed)
+}
+
+#[tauri::command]
 pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<()> {
     let newly_starred = {
         let state = app.state::<AppState>();
@@ -5712,6 +5734,37 @@ pub async fn apply_rule_to_existing(
             )
         })
         .await
+}
+
+/// Mark existing unread articles matching a rule's conditions as read without
+/// deleting them, returning the exact article IDs changed so Undo can restore
+/// only those articles.
+#[tauri::command]
+pub async fn mark_rule_matches_read(
+    app: AppHandle,
+    feed_id: Option<i64>,
+    conditions: Vec<Vec<RuleCondition>>,
+) -> AppResult<Vec<i64>> {
+    validate_rule_parts(&conditions, "read", &[], None, None).map_err(AppError::code)?;
+    let ids = {
+        let state = app.state::<AppState>();
+        let ids = state
+            .db
+            .write(move |conn| {
+                db::mark_rule_matches_read(
+                    conn,
+                    feed_id,
+                    &conditions,
+                    db::is_freshrss_connected(conn),
+                )
+            })
+            .await?;
+        if !ids.is_empty() {
+            state.schedule_unread_surfaces(app.clone());
+        }
+        ids
+    };
+    Ok(ids)
 }
 
 /// Persist a reordered tag list (ids in the new display order).
