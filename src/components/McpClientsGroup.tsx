@@ -109,6 +109,14 @@ export default function McpClientsGroup() {
       setPortInput(String(httpStatus.port));
     }
   }, [httpStatus, portTouched]);
+  // Restore the HTTP server's saved access mode until the user changes the
+  // toggle (otherwise a relaunch shows Read-only while the server runs with
+  // Allow writes).
+  useEffect(() => {
+    if (httpStatus && !modeTouched) {
+      setAllowWrites(httpStatus.allowWrites);
+    }
+  }, [httpStatus, modeTouched]);
 
   const clientLabel = (id: McpClientId): string => {
     switch (id) {
@@ -208,6 +216,27 @@ export default function McpClientsGroup() {
     snippetTransport === "http"
       ? buildHttpSnippet(httpEndpointUrl)
       : stdioSnippetText;
+
+  const handleSelectMode = async (writes: boolean) => {
+    setAllowWrites(writes);
+    setModeTouched(true);
+    if (!httpRunning) return;
+    // A running HTTP server snapshots its access mode; restart it on the same
+    // port so the new choice takes effect (and is persisted).
+    setFeedback(null);
+    setHttpBusy(true);
+    try {
+      const next = await api.mcpHttpStart(
+        httpStatus?.port ?? previewPort,
+        writes,
+      );
+      qc.setQueryData<McpHttpServerStatus>(["mcp-http-status"], next);
+    } catch (err) {
+      setFeedback({ kind: "error", message: errorText(err) });
+    } finally {
+      setHttpBusy(false);
+    }
+  };
 
   const clients = status?.clients ?? [];
   const orderedClients =
@@ -356,8 +385,7 @@ export default function McpClientsGroup() {
             className={!allowWrites ? "on" : undefined}
             aria-pressed={!allowWrites}
             onClick={() => {
-              setAllowWrites(false);
-              setModeTouched(true);
+              void handleSelectMode(false);
             }}
           >
             {t("settings.integrations.mcp.modeReadOnly")}
@@ -367,8 +395,7 @@ export default function McpClientsGroup() {
             className={allowWrites ? "on" : undefined}
             aria-pressed={allowWrites}
             onClick={() => {
-              setAllowWrites(true);
-              setModeTouched(true);
+              void handleSelectMode(true);
             }}
           >
             {t("settings.integrations.mcp.modeAllowWrites")}

@@ -98,6 +98,19 @@ pub(crate) async fn start_server_locked(
         port,
     };
 
+    // Reconfiguring the access mode on the same port must stop the existing
+    // listener first: binding the replacement while it is still open would
+    // fail with EADDRINUSE and leave the old mode running.
+    let same_port_reconfigure = {
+        let guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|h| h.port == port && h.allow_writes != allow_writes)
+    };
+    if same_port_reconfigure {
+        stop_server_await(app).await;
+    }
+
     // Bind the new listener BEFORE tearing down any existing server so a bind
     // failure (e.g. port already in use) keeps the old server running.
     let bound = bind_http(mcp_cfg, &http_cfg, Some(Arc::clone(&state.embeddings)))

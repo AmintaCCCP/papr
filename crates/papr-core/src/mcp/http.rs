@@ -282,10 +282,13 @@ pub async fn bind_http(
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("failed to inspect local address: {e}"))?;
+    // Keep the host the caller bound: `allowed_bind_host` is derived from the
+    // same value, so showing the resolved IP for a hostname bind would hand
+    // out a URL whose Host header the server itself rejects.
     let host_display = if host_trimmed.eq_ignore_ascii_case("localhost") {
         "localhost".to_string()
     } else {
-        local_addr.ip().to_string()
+        normalize_host_str(host_trimmed)
     };
     let state = Arc::new(HttpServerState::new(
         config,
@@ -741,7 +744,10 @@ fn is_host_allowed(candidate_host: &str, allowed_bind_host: &str) -> bool {
         return true;
     }
     if is_unspecified_host(allowed_bind_host) {
-        return !candidate_host.is_empty();
+        // Wildcard bind: a browser may reach the socket via any literal IP
+        // (e.g. the LAN address), but an attacker-controlled hostname is a
+        // DNS-rebinding vector and must be rejected.
+        return normalize_host_str(candidate_host).parse::<IpAddr>().is_ok();
     }
     !is_loopback_host(allowed_bind_host) && normalize_host_str(candidate_host) == allowed_bind_host
 }
@@ -824,9 +830,12 @@ fn apply_cors_headers(builder: http::response::Builder, origin: &str) -> http::r
         )
         .header(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            "Content-Type, Accept, Mcp-Session-Id",
+            "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
         )
-        .header(header::ACCESS_CONTROL_EXPOSE_HEADERS, "Mcp-Session-Id")
+        .header(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Mcp-Session-Id, MCP-Protocol-Version",
+        )
         .header(header::VARY, "Origin");
     if let Ok(val) = HeaderValue::from_str(origin) {
         b = b.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
