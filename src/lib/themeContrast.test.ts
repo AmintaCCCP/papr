@@ -1,6 +1,7 @@
 // @ts-expect-error @types/node is not installed in tsconfig.json
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { HIGHLIGHT_COLORS } from "./highlightColors";
 
 const readRepoFile = (relFromHere: string): string =>
   readFileSync(new URL(relFromHere, import.meta.url), "utf8");
@@ -326,6 +327,48 @@ describe("WCAG 2.2 contrast helpers", () => {
       parseColor("#4DA3FF"),
     );
     expect(frostDarkActive).toBeGreaterThanOrEqual(7.4);
+  });
+});
+
+describe("Highlight colour token mapping", () => {
+  it("maps every highlight palette key to its own token in all six themes", () => {
+    expect(HIGHLIGHT_COLORS.map((c) => c.key)).toEqual([
+      "yellow",
+      "green",
+      "blue",
+      "pink",
+      "purple",
+    ]);
+    const themes: Array<[PaletteName, ModeName]> = [
+      ["paper", "light"],
+      ["paper", "dark"],
+      ["frost", "light"],
+      ["frost", "dark"],
+      ["contrast", "light"],
+      ["contrast", "dark"],
+    ];
+    for (const [palette, mode] of themes) {
+      const tokens = resolveDesktopTokens(palette, mode);
+      for (const { key, bg } of HIGHLIGHT_COLORS) {
+        expect(bg).toBe(`var(--hl-${key}-bg)`);
+        // Per-theme resolution ignores comments and catches a token missing
+        // (or misspelled) in any one palette/mode block, not just a count.
+        expect(
+          tokens[`--hl-${key}-bg`],
+          `${palette}/${mode} --hl-${key}-bg`,
+        ).toBeTruthy();
+      }
+    }
+    // A merged lookup would silently keep the :root value if the dark block
+    // stopped declaring the token, so assert both base blocks directly.
+    const lightRoot = parseCustomProps(extractRuleBlock(stylesCss, ":root"));
+    const darkRoot = parseCustomProps(
+      extractRuleBlock(stylesCss, '[data-mode="dark"]'),
+    );
+    for (const { key } of HIGHLIGHT_COLORS) {
+      expect(lightRoot[`--hl-${key}-bg`], `:root --hl-${key}-bg`).toBeTruthy();
+      expect(darkRoot[`--hl-${key}-bg`], `dark --hl-${key}-bg`).toBeTruthy();
+    }
   });
 });
 

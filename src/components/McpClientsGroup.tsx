@@ -160,9 +160,10 @@ export default function McpClientsGroup() {
 
   const handleCopyJson = async () => {
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(snippetText);
+      if (!navigator.clipboard?.writeText) {
+        throw new Error(t("settings.integrations.mcp.copyFailed"));
       }
+      await navigator.clipboard.writeText(snippetText);
       setCopied(true);
       if (copyTimer.current !== null) {
         window.clearTimeout(copyTimer.current);
@@ -205,6 +206,14 @@ export default function McpClientsGroup() {
             <span className="mcp-cli-path">
               {t("settings.integrations.mcp.loading")}
             </span>
+          ) : statusQ.isError && !statusQ.data ? (
+            <div className="mcp-cli-missing" role="alert">
+              <div className="mcp-cli-missing-title">
+                <span className="mcp-dot warn" aria-hidden="true" />
+                <span>{t("settings.integrations.mcp.statusLoadFailed")}</span>
+              </div>
+              <p className="mcp-cli-missing-desc">{errorText(statusQ.error)}</p>
+            </div>
           ) : cliDetected && cliPath ? (
             <>
               <span className="mcp-dot ok" aria-hidden="true" />
@@ -342,21 +351,31 @@ export default function McpClientsGroup() {
 
         {jsonExpanded && (
           <div className="mcp-json-body">
-            <div className="mcp-json-code-wrap">
-              <button
-                type="button"
-                className="s-btn mcp-copy-btn"
-                onClick={() => void handleCopyJson()}
-              >
-                <Icon name={copied ? "check" : "copy"} size={13} />
+            {snippetQ.isError && !snippetQ.data ? (
+              <div className="mcp-feedback error" role="alert">
+                <Icon name="alert" size={14} />
                 <span>
-                  {copied
-                    ? t("settings.integrations.mcp.copied")
-                    : t("settings.integrations.mcp.copyJson")}
+                  {t("settings.integrations.mcp.snippetLoadFailed")} —{" "}
+                  {errorText(snippetQ.error)}
                 </span>
-              </button>
-              <pre className="mcp-json-pre">{snippetText}</pre>
-            </div>
+              </div>
+            ) : (
+              <div className="mcp-json-code-wrap">
+                <button
+                  type="button"
+                  className="s-btn mcp-copy-btn"
+                  onClick={() => void handleCopyJson()}
+                >
+                  <Icon name={copied ? "check" : "copy"} size={13} />
+                  <span>
+                    {copied
+                      ? t("settings.integrations.mcp.copied")
+                      : t("settings.integrations.mcp.copyJson")}
+                  </span>
+                </button>
+                <pre className="mcp-json-pre">{snippetText}</pre>
+              </div>
+            )}
             <p className="mcp-restart-note">
               {t("settings.integrations.mcp.restartNote")}
             </p>
