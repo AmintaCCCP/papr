@@ -1,0 +1,74 @@
+{
+  "extName": {
+    "message": "Papr — フィード検出",
+    "description": "Extension name shown in browser extension management."
+  },
+  "extDescription": {
+    "message": "ページ上の RSS / Atom / JSON フィードを検出し、ワンクリックで Papr デスクトップアプリに購読追加します。",
+    "description": "Extension description shown in browser extension management."
+  },
+  "actionDefaultTitle": {
+    "message": "Papr — フィード検出",
+    "description": "Default toolbar button tooltip."
+  },
+  "badgeTitleOne": {
+    "message": "1 件のフィードを検出 — Papr を開く",
+    "description": "Toolbar tooltip when 1 feed is detected on the current tab."
+  },
+  "badgeTitleMany": {
+    "message": "$COUNT$ 件のフィードを検出 — Papr を開く",
+    "description": "Toolbar tooltip when multiple feeds are detected on the current tab.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "badgeTitleNone": {
+    "message": "Papr — このページにフィードはありません",
+    "description": "Toolbar tooltip when no feeds are detected on the current tab."
+  },
+  "popupLooking": {
+    "message": "フィードを検索中…",
+    "description": "Initial loading subtitle in the popup header."
+  },
+  "popupNoFeeds": {
+    "message": "フィードが見つかりません",
+    "description": "Popup header subtitle when no feeds are found."
+  },
+  "popupFeedsOne": {
+    "message": "このページに 1 件のフィード",
+    "description": "Popup header subtitle when 1 feed is found."
+  },
+  "popupFeedsMany": {
+    "message": "このページに $COUNT$ 件のフィード",
+    "description": "Popup header subtitle when multiple feeds are found.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "popupEmpty": {
+    "message": "このページにはフィードがありません。ブログ、YouTube チャンネル、または Subreddit でお試しください。",
+    "description": "Empty state body text in the popup."
+  },
+  "subscribeButton": {
+    "message": "Papr で購読",
+    "description": "Primary action button label to hand off a feed URL to Papr desktop."
+  },
+  "subscribeSent": {
+    "message": "送信済み",
+    "description": "Transient confirmation label after clicking Subscribe in Papr."
+  },
+  "copyUrlButton": {
+    "message": "URL をコピー",
+    "description": "Secondary action button label to copy the feed URL to the clipboard."
+  },
+  "copyUrlCopied": {
+    "message": "コピーしました",
+    "description": "Transient confirmation label after copying a feed URL."
+  }
+}
