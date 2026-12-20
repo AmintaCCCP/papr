@@ -1,0 +1,427 @@
+// @vitest-environment jsdom
+/**
+ * Integration tests for the Papr MV3 browser extension:
+ * - manifest zero-permission guardrail & default_locale
+ * - _locales/{en,zh_CN,ja}/messages.json key parity
+ * - background.js unconditional badge clearing on loading & localized tooltips
+ * - content.js SPA route invalidation & Mastodon signal forwarding
+ * - popup.js hidden-iframe protocol handoff, 2.5s button reset, Copy URL, i18n
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const EXT_DIR = path.resolve(import.meta.dirname, "..");
+
+type LocaleEntry = {
+  message: string;
+  placeholders?: Record<string, { content: string }>;
+};
+
+function loadLocale(locale: string): Record<string, LocaleEntry> {
+  const file = path.join(EXT_DIR, "_locales", locale, "messages.json");
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function makeI18nMock(locale: string) {
+  const messages = loadLocale(locale);
+  return {
+    getMessage: vi.fn((key: string, substitutions?: string | string[]) => {
+      const entry = messages[key];
+      if (!entry) return "";
+      let text = entry.message;
+      const subs = Array.isArray(substitutions)
+        ? substitutions
+        : substitutions !== undefined
+          ? [substitutions]
+          : [];
+      if (entry.placeholders) {
+        for (const [name, def] of Object.entries(entry.placeholders)) {
+          const match = /^\$(\d+)$/.exec(def.content);
+          if (match) {
+            const idx = Number(match[1]) - 1;
+            const replacement = subs[idx] ?? "";
+            text = text.replace(
+              new RegExp(`\\$${name.toUpperCase()}\\$`, "g"),
+              replacement,
+            );
+          }
+        }
+      }
+      return text;
+    }),
+  };
+}
+
+describe("manifest.json & MV3 locales", () => {
+  it("keeps permissions and host_permissions empty and sets default_locale to en", () => {
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"),
+    );
+    expect(manifest.manifest_version).toBe(3);
+    expect(manifest.default_locale).toBe("en");
+    expect(manifest.permissions ?? []).toEqual([]);
+    expect(manifest.host_permissions ?? []).toEqual([]);
+    expect(manifest.browser_specific_settings?.gecko?.id).toBeTruthy();
+  });
+
+  it("ships matching message keys across en, zh_CN, and ja locales", () => {
+    const en = loadLocale("en");
+    const zh = loadLocale("zh_CN");
+    const ja = loadLocale("ja");
+    const enKeys = Object.keys(en).sort();
+    expect(Object.keys(zh).sort()).toEqual(enKeys);
+    expect(Object.keys(ja).sort()).toEqual(enKeys);
+    for (const key of enKeys) {
+      expect(en[key].message.trim().length).toBeGreaterThan(0);
+      expect(zh[key].message.trim().length).toBeGreaterThan(0);
+      expect(ja[key].message.trim().length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("background.js", () => {
+  it("clears the badge unconditionally on status === 'loading' without changeInfo.url", () => {
+    let onUpdatedCb:
+      | ((tabId: number, changeInfo: { status?: string; url?: string }) => void)
+      | undefined;
+    let onMessageCb:
+      | ((
+          msg: { type: string; count?: number },
+          sender: { tab?: { id: number } },
+        ) => void)
+      | undefined;
+
+    const chromeMock = {
+      i18n: makeI18nMock("en"),
+      action: {
+        setBadgeText: vi.fn(),
+        setBadgeBackgroundColor: vi.fn(),
+        setBadgeTextColor: vi.fn(),
+        setTitle: vi.fn(),
+      },
+      runtime: {
+        onMessage: {
+          addListener: vi.fn((cb) => {
+            onMessageCb = cb;
+          }),
+        },
+      },
+      tabs: {
+        onUpdated: {
+          addListener: vi.fn((cb) => {
+            onUpdatedCb = cb;
+          }),
+        },
+      },
+    };
+
+    const code = fs.readFileSync(
+      path.join(EXT_DIR, "src/background.js"),
+      "utf8",
+    );
+    vm.runInNewContext(code, { chrome: chromeMock });
+
+    expect(onMessageCb).toBeTypeOf("function");
+    expect(onUpdatedCb).toBeTypeOf("function");
+
+    // Content script reports 2 feeds.
+    onMessageCb?.({ type: "feeds-detected", count: 2 }, { tab: { id: 7 } });
+    expect(chromeMock.action.setBadgeText).toHaveBeenLastCalledWith({
+      tabId: 7,
+      text: "2",
+    });
+    expect(chromeMock.action.setBadgeBackgroundColor).toHaveBeenLastCalledWith({
+      tabId: 7,
+      color: "#A94A2B",
+    });
+    expect(chromeMock.action.setTitle).toHaveBeenLastCalledWith({
+      tabId: 7,
+      title: "2 feeds found — open Papr",
+    });
+
+    // Cross-document navigation in zero-permission MV3 omits changeInfo.url.
+    onUpdatedCb?.(7, { status: "loading" });
+    expect(chromeMock.action.setBadgeText).toHaveBeenLastCalledWith({
+      tabId: 7,
+      text: "",
+    });
+    expect(chromeMock.action.setTitle).toHaveBeenLastCalledWith({
+      tabId: 7,
+      title: "Papr — no feeds on this page",
+    });
+  });
+
+  it("localizes toolbar tooltips for ja locale", () => {
+    let onMessageCb:
+      | ((
+          msg: { type: string; count?: number },
+          sender: { tab?: { id: number } },
+        ) => void)
+      | undefined;
+
+    const chromeMock = {
+      i18n: makeI18nMock("ja"),
+      action: {
+        setBadgeText: vi.fn(),
+        setBadgeBackgroundColor: vi.fn(),
+        setBadgeTextColor: vi.fn(),
+        setTitle: vi.fn(),
+      },
+      runtime: {
+        onMessage: {
+          addListener: vi.fn((cb) => {
+            onMessageCb = cb;
+          }),
+        },
+      },
+      tabs: {
+        onUpdated: { addListener: vi.fn() },
+      },
+    };
+
+    const code = fs.readFileSync(
+      path.join(EXT_DIR, "src/background.js"),
+      "utf8",
+    );
+    vm.runInNewContext(code, { chrome: chromeMock });
+
+    onMessageCb?.({ type: "feeds-detected", count: 1 }, { tab: { id: 3 } });
+    expect(chromeMock.action.setTitle).toHaveBeenLastCalledWith({
+      tabId: 3,
+      title: "1 件のフィードを検出 — Papr を開く",
+    });
+  });
+});
+
+describe("content.js", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    document.head.innerHTML = "";
+    document.body.innerHTML = "";
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("invalidates memoized cache on SPA route events and re-reports", () => {
+    const sendMessage = vi.fn();
+    let onMessageCb:
+      | ((
+          msg: { type: string },
+          sender: unknown,
+          sendResponse: (resp: unknown) => void,
+        ) => void)
+      | undefined;
+
+    const navTarget = new EventTarget();
+    const detectCode = fs.readFileSync(
+      path.join(EXT_DIR, "src/detect.js"),
+      "utf8",
+    );
+    const contentCode = fs.readFileSync(
+      path.join(EXT_DIR, "src/content.js"),
+      "utf8",
+    );
+
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+    const prevNavigation = (window as unknown as Record<string, unknown>)
+      .navigation;
+
+    try {
+      window.history.replaceState({}, "", "/");
+      document.head.innerHTML =
+        '<link rel="alternate" type="application/rss+xml" href="/feed.xml" title="Blog">';
+
+      g.chrome = {
+        runtime: {
+          sendMessage,
+          onMessage: {
+            addListener: (cb: typeof onMessageCb) => {
+              onMessageCb = cb;
+            },
+          },
+        },
+      };
+      (window as unknown as Record<string, unknown>).navigation = navTarget;
+
+      // Load detect.js and content.js into the jsdom window
+      vm.runInThisContext(detectCode);
+      vm.runInThisContext(contentCode);
+
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(sendMessage).toHaveBeenLastCalledWith({
+        type: "feeds-detected",
+        count: 1,
+      });
+
+      // Simulate SPA navigation clearing the feed link via popstate
+      document.head.innerHTML = "";
+      window.history.pushState({}, "", "/about");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+      vi.advanceTimersByTime(350);
+
+      expect(sendMessage).toHaveBeenLastCalledWith({
+        type: "feeds-detected",
+        count: 0,
+      });
+
+      // Simulate YouTube SPA transition (`yt-navigate-finish`)
+      document.head.innerHTML =
+        '<link rel="alternate" type="application/atom+xml" href="/atom.xml" title="Atom">';
+      window.dispatchEvent(new Event("yt-navigate-finish"));
+      vi.advanceTimersByTime(350);
+
+      expect(sendMessage).toHaveBeenLastCalledWith({
+        type: "feeds-detected",
+        count: 1,
+      });
+
+      // Simulate Navigation API `navigatesuccess`
+      document.head.innerHTML = "";
+      navTarget.dispatchEvent(new Event("navigatesuccess"));
+      vi.advanceTimersByTime(350);
+
+      expect(sendMessage).toHaveBeenLastCalledWith({
+        type: "feeds-detected",
+        count: 0,
+      });
+
+      // Verify popup `get-feeds` returns current state
+      const respond = vi.fn();
+      onMessageCb?.({ type: "get-feeds" }, {}, respond);
+      expect(respond).toHaveBeenCalledWith({
+        feeds: [],
+        pageUrl: window.location.href,
+      });
+
+      // Cleanup listeners on pagehide
+      window.dispatchEvent(new Event("pagehide"));
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+      (window as unknown as Record<string, unknown>).navigation =
+        prevNavigation;
+    }
+  });
+});
+
+describe("popup.js", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    const html = fs.readFileSync(path.join(EXT_DIR, "popup.html"), "utf8");
+    document.documentElement.innerHTML = html;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("hands off via hidden iframe (no chrome.tabs.create), resets after 2.5s, copies URL, and localizes", async () => {
+    const tabsCreate = vi.fn();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const feeds = [
+      {
+        title: "Veritasium",
+        feedUrl:
+          "https://www.youtube.com/feeds/videos.xml?channel_id=UCHnyfMqiRRG1u-2MsSQLbXA",
+        kind: "youtube",
+      },
+      {
+        title: "Stratechery",
+        feedUrl: "https://stratechery.com/feed/",
+        kind: "declared",
+      },
+    ];
+
+    const g = globalThis as Record<string, unknown>;
+    const prevChrome = g.chrome;
+    const prevDetect = g.PaprDetect;
+
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      g.chrome = {
+        i18n: makeI18nMock("zh_CN"),
+        runtime: {},
+        tabs: {
+          create: tabsCreate,
+          query: (_q: unknown, cb: (tabs: Array<{ id: number }>) => void) =>
+            cb([{ id: 1 }]),
+          sendMessage: (
+            _id: number,
+            _msg: unknown,
+            cb: (resp: { feeds: typeof feeds }) => void,
+          ) => cb({ feeds }),
+        },
+      };
+
+      const detectCode = fs.readFileSync(
+        path.join(EXT_DIR, "src/detect.js"),
+        "utf8",
+      );
+      const popupCode = fs.readFileSync(path.join(EXT_DIR, "popup.js"), "utf8");
+      vm.runInThisContext(detectCode);
+      vm.runInThisContext(popupCode);
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+
+      // Localized zh_CN header subtitle
+      expect(document.getElementById("subtitle")?.textContent).toBe(
+        "此页面有 2 个订阅源",
+      );
+
+      const subBtns =
+        document.querySelectorAll<HTMLButtonElement>("button.sub");
+      const copyBtns =
+        document.querySelectorAll<HTMLButtonElement>("button.copy");
+      expect(subBtns).toHaveLength(2);
+      expect(copyBtns).toHaveLength(2);
+      expect(subBtns[0].textContent).toBe("在 Papr 中订阅");
+      expect(copyBtns[0].textContent).toBe("复制链接");
+
+      // Click Subscribe — uses hidden iframe, NOT chrome.tabs.create
+      subBtns[0].click();
+      expect(tabsCreate).not.toHaveBeenCalled();
+      const iframe = document.querySelector("iframe");
+      expect(iframe).not.toBeNull();
+      expect(iframe?.getAttribute("src")).toBe(
+        `papr://subscribe?url=${encodeURIComponent(feeds[0].feedUrl)}`,
+      );
+      expect(subBtns[0].disabled).toBe(true);
+      expect(subBtns[0].classList.contains("is-sent")).toBe(true);
+      expect(subBtns[0].textContent).toContain("已发送");
+
+      // Hidden iframe cleans up after 1s; button resets after 2.5s
+      vi.advanceTimersByTime(1000);
+      expect(document.querySelector("iframe")).toBeNull();
+      expect(subBtns[0].disabled).toBe(true);
+
+      vi.advanceTimersByTime(1500);
+      expect(subBtns[0].disabled).toBe(false);
+      expect(subBtns[0].classList.contains("is-sent")).toBe(false);
+      expect(subBtns[0].textContent).toBe("在 Papr 中订阅");
+
+      // Click Copy URL — writes exact feedUrl and shows temporary Copied label
+      copyBtns[1].click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(writeText).toHaveBeenCalledWith("https://stratechery.com/feed/");
+      expect(copyBtns[1].textContent).toBe("已复制");
+
+      vi.advanceTimersByTime(1500);
+      expect(copyBtns[1].textContent).toBe("复制链接");
+    } finally {
+      g.chrome = prevChrome;
+      g.PaprDetect = prevDetect;
+    }
+  });
+});
