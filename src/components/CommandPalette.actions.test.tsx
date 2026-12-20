@@ -1,0 +1,132 @@
+// @vitest-environment jsdom
+
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "../i18n";
+import { formatShortcutKeys } from "../lib/shortcuts";
+import { useUi } from "../store";
+import CommandPalette, {
+  COMMAND_ACTIONS,
+  type CommandAction,
+} from "./CommandPalette";
+
+const h = vi.hoisted(() => ({
+  searchArticlesHybrid: vi.fn(async () => []),
+  listFeeds: vi.fn(async () => []),
+  setSetting: vi.fn(async () => undefined),
+  getSetting: vi.fn(async () => null),
+  refreshTray: vi.fn(async () => undefined),
+  embeddingGetStatus: vi.fn(async () => ({
+    engine: "builtin",
+    modelId: "builtin:multilingual-e5-small-q8",
+    modelReady: true,
+    downloading: false,
+    downloadPct: 100,
+    indexedCount: 0,
+    totalEligible: 0,
+    paused: false,
+    lastError: null,
+  })),
+}));
+
+vi.mock("../api", () => ({ ...h }));
+
+function renderPalette(onAction = vi.fn<(a: CommandAction) => void>()) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const onClose = vi.fn();
+  const view = render(
+    <QueryClientProvider client={qc}>
+      <CommandPalette
+        open
+        onClose={onClose}
+        onAction={onAction}
+        onNavigateFeed={() => {}}
+        onNavigateArticle={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+  return { ...view, onAction, onClose };
+}
+
+describe("CommandPalette actions & cross-platform hints", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    useUi.setState({ selectedArticleId: null });
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("hides article-scoped reading commands when no article is selected and keeps global ones", () => {
+    const { container } = renderPalette();
+    expect(
+      container
+        .querySelector(".cp-backdrop")
+        ?.getAttribute("data-papr-overlay"),
+    ).toBe("modal");
+    expect(
+      container
+        .querySelector(".cp-backdrop")
+        ?.getAttribute("data-papr-overlay-id"),
+    ).toBe("command-palette");
+
+    expect(screen.getByText("Open Highlights library")).toBeTruthy();
+    expect(screen.getByText("Keyboard shortcuts")).toBeTruthy();
+
+    expect(screen.queryByText("AI summary of current article")).toBeNull();
+    expect(screen.queryByText("Read article aloud")).toBeNull();
+    expect(screen.queryByText("Toggle article outline")).toBeNull();
+    expect(screen.queryByText("Reader typography")).toBeNull();
+    expect(screen.queryByText("Toggle translation / bilingual")).toBeNull();
+  });
+
+  it("shows all article-scoped reading commands when an article is selected and dispatches onAction", () => {
+    useUi.setState({ selectedArticleId: 42 });
+    const onAction = vi.fn<(a: CommandAction) => void>();
+    renderPalette(onAction);
+
+    const expected: Array<[string, CommandAction]> = [
+      ["Open Highlights library", "open-highlights"],
+      ["Read article aloud", "reader-read-aloud"],
+      ["Toggle article outline", "reader-outline"],
+      ["Reader typography", "reader-typography"],
+      ["Toggle translation / bilingual", "reader-translate"],
+      ["Keyboard shortcuts", "open-shortcuts"],
+    ];
+
+    for (const [label, action] of expected) {
+      const option = screen.getByText(label);
+      expect(option).toBeTruthy();
+      fireEvent.click(option);
+      expect(onAction).toHaveBeenCalledWith(action);
+    }
+  });
+
+  it("formats modifier hints via formatShortcutKeys for both macOS and Windows/Linux", () => {
+    useUi.setState({ selectedArticleId: 42 });
+    renderPalette();
+
+    // In jsdom (non-macOS navigator.platform), Mod/Shift/Alt render as Ctrl/Shift/Alt.
+    expect(screen.getByText(formatShortcutKeys(["Shift", "A"]))).toBeTruthy();
+    expect(screen.getByText(formatShortcutKeys(["Alt", "D"]))).toBeTruthy();
+    expect(screen.getByText(formatShortcutKeys(["Mod", ","]))).toBeTruthy();
+    expect(screen.getByText(formatShortcutKeys(["?"]))).toBeTruthy();
+
+    // Verify declarative token definitions format cleanly on both platforms.
+    const markAll = COMMAND_ACTIONS.find((a) => a.action === "mark-all-read");
+    const triageDrawer = COMMAND_ACTIONS.find(
+      (a) => a.action === "triage-toggle-drawer",
+    );
+    const settings = COMMAND_ACTIONS.find((a) => a.action === "open-settings");
+    expect(formatShortcutKeys(markAll?.keys ?? [], true)).toBe("⇧A");
+    expect(formatShortcutKeys(markAll?.keys ?? [], false)).toBe("Shift+A");
+    expect(formatShortcutKeys(triageDrawer?.keys ?? [], true)).toBe("⌥D");
+    expect(formatShortcutKeys(triageDrawer?.keys ?? [], false)).toBe("Alt+D");
+    expect(formatShortcutKeys(settings?.keys ?? [], true)).toBe("⌘,");
+    expect(formatShortcutKeys(settings?.keys ?? [], false)).toBe("Ctrl+,");
+  });
+});

@@ -11,12 +11,14 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { usePlayer } from "./player";
 import { useUi } from "./store";
 
 const h = vi.hoisted(() => {
   return {
     readerShouldCrash: false,
     listShouldCrash: false,
+    playerBarShouldCrash: false,
   };
 });
 
@@ -78,7 +80,12 @@ vi.mock("./components/Reader", () => ({
 }));
 
 vi.mock("./components/PlayerBar", () => ({
-  default: () => null,
+  default: () => {
+    if (h.playerBarShouldCrash) throw new Error("PlayerBar synthetic crash");
+    const track = usePlayer((s) => s.track);
+    if (!track) return null;
+    return <div data-testid="mock-player-bar">PlayerBar OK</div>;
+  },
 }));
 
 vi.mock("./components/BudgetGuardBanner", () => ({
@@ -134,6 +141,8 @@ function renderApp() {
 beforeEach(() => {
   h.readerShouldCrash = false;
   h.listShouldCrash = false;
+  h.playerBarShouldCrash = false;
+  usePlayer.getState().close();
   useUi.setState({
     selectedArticleId: 1,
     modalOpen: false,
@@ -145,6 +154,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  usePlayer.getState().close();
   vi.restoreAllMocks();
 });
 
@@ -195,6 +205,69 @@ describe("App modalOpen guard and pane-level ErrorBoundary isolation", () => {
     await waitFor(() => {
       expect(screen.getByTestId("mock-reader")).toBeTruthy();
       expect(container.querySelector('.pane-error[role="alert"]')).toBeNull();
+    });
+  });
+
+  it("contains a PlayerBar render crash in a compact pane fallback with Retry and Close while keeping reading panes interactive", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    usePlayer.getState().play({
+      kind: "tts",
+      articleId: 1,
+      title: "Track One",
+      feedTitle: "Feed",
+      sentences: ["Hello."],
+      bodyVersion: "v1",
+    });
+    h.playerBarShouldCrash = true;
+
+    const { container } = renderApp();
+
+    // Sibling panes remain mounted and usable.
+    expect(screen.getByTestId("mock-sidebar")).toBeTruthy();
+    expect(screen.getByTestId("mock-article-list")).toBeTruthy();
+    expect(screen.getByTestId("mock-reader")).toBeTruthy();
+
+    const alert = container.querySelector(
+      '.pane-error.pane-error--player[role="alert"]',
+    );
+    expect(alert).toBeTruthy();
+    expect(screen.queryByTestId("mock-player-bar")).toBeNull();
+
+    // Retry recovers PlayerBar when the failure clears.
+    h.playerBarShouldCrash = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("mock-player-bar")).toBeTruthy();
+      expect(
+        container.querySelector('.pane-error--player[role="alert"]'),
+      ).toBeNull();
+    });
+
+    // Crash again -> Close dismisses the fallback and closes the player store.
+    h.playerBarShouldCrash = true;
+    act(() => {
+      usePlayer.getState().play({
+        kind: "tts",
+        articleId: 2,
+        title: "Track Two",
+        feedTitle: "Feed",
+        sentences: ["World."],
+        bodyVersion: "v2",
+      });
+    });
+    await waitFor(() => {
+      expect(
+        container.querySelector('.pane-error--player[role="alert"]'),
+      ).toBeTruthy();
+    });
+
+    h.playerBarShouldCrash = false;
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => {
+      expect(usePlayer.getState().track).toBeNull();
+      expect(
+        container.querySelector('.pane-error--player[role="alert"]'),
+      ).toBeNull();
     });
   });
 });
