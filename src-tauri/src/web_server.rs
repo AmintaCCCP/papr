@@ -1633,9 +1633,18 @@ async fn handle_article_route(
             struct Body {
                 lang: Option<String>,
                 engine: Option<String>,
+                force: Option<bool>,
             }
             match read_json_body::<Body>(req).await {
-                Ok(body) => match api_translate(&app, id, body.lang, body.engine).await {
+                Ok(body) => match api_translate(
+                    &app,
+                    id,
+                    body.lang,
+                    body.engine,
+                    body.force.unwrap_or(false),
+                )
+                .await
+                {
                     Ok(v) => {
                         let _ = app.emit("mobile-sync", ());
                         json_resp(StatusCode::OK, &v)
@@ -1974,6 +1983,7 @@ async fn api_translate(
     article_id: i64,
     lang: Option<String>,
     engine: Option<String>,
+    force: bool,
 ) -> AppResult<Value> {
     let outcome = ai_pipelines::run_translation(
         app,
@@ -1981,7 +1991,7 @@ async fn api_translate(
             article_id,
             lang,
             engine,
-            force: false,
+            force,
             use_cached_article: true,
             use_indexed_blocks: true,
             budget: TranslateBudgetPolicy::Bypassed,

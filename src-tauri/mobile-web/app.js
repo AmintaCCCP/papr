@@ -3606,21 +3606,20 @@
       const a = state.currentArticle;
       if (!a || state.translating) return;
       const targetId = a.id;
-      if (a.translatedHtml) {
-        if (hasTranslatedBlocks(a)) {
-          state.translationMode =
-            state.translationMode === "original"
-              ? "bilingual"
-              : state.translationMode === "bilingual"
-              ? "translation"
-              : "original";
-        } else {
-          state.translationMode =
-            state.translationMode === "original" ? "translation" : "original";
-        }
+      if (a.translatedHtml && hasTranslatedBlocks(a)) {
+        state.translationMode =
+          state.translationMode === "original"
+            ? "bilingual"
+            : state.translationMode === "bilingual"
+            ? "translation"
+            : "original";
         renderReader();
         return;
       }
+      // A legacy cached translation has no block index; ask for a forced
+      // retranslation so bilingual mode can interleave its paragraphs. First
+      // translations (translatedHtml null) simply translate normally.
+      const upgradeLegacy = Boolean(a.translatedHtml);
       state.translating = true;
       renderReader();
       try {
@@ -3630,6 +3629,7 @@
           body: JSON.stringify({
             lang: state.translateTargetLang,
             engine: state.translateEngine,
+            ...(upgradeLegacy ? { force: true } : {}),
           }),
         });
         if (!state.currentArticle || state.currentArticle.id !== targetId) return;
