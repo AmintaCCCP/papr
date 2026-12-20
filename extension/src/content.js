@@ -122,8 +122,25 @@
     nav.addEventListener("currententrychange", invalidateAndReport);
   }
 
+  // Firefox before the Navigation API (< 147) fires no event for
+  // history.pushState/replaceState. Poll the URL at a low frequency while the
+  // tab is visible so pushState-only SPAs still invalidate the cached badge.
+  let hrefWatch = 0;
+  let watchedHref = location.href;
+  if (!nav) {
+    hrefWatch = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      if (location.href === watchedHref) return;
+      watchedHref = location.href;
+      invalidateAndReport();
+    }, 1000);
+  }
+
   // Clean up observers, listeners, and timers when the page is torn down.
-  window.addEventListener("pagehide", () => {
+  window.addEventListener("pagehide", (event) => {
+    // A persisted page is entering the back/forward cache, not going away —
+    // keep its listeners and interval alive for the restore.
+    if (event.persisted) return;
     if (observer) observer.disconnect();
     window.removeEventListener("popstate", invalidateAndReport);
     window.removeEventListener("hashchange", invalidateAndReport);
@@ -132,6 +149,7 @@
       nav.removeEventListener("navigatesuccess", invalidateAndReport);
       nav.removeEventListener("currententrychange", invalidateAndReport);
     }
+    window.clearInterval(hrefWatch);
     clearTimeout(timer);
   });
 })();

@@ -535,6 +535,9 @@
     highlightsOpen: false,
     highlights: [],
     loadingHighlights: false,
+    highlightsLoadingMore: false,
+    highlightsHasMore: false,
+    highlightsCursor: null,
     highlightsError: null,
   };
   applyDocumentLang(state.lang);
@@ -3132,6 +3135,7 @@
   );
   let highlightsEntryPushed = false;
   let highlightsListSeq = 0;
+  const HIGHLIGHTS_PAGE_SIZE = 50;
   let highlightsBackPending = false;
   let highlightsPendingNav = null;
 
@@ -3182,24 +3186,54 @@
     loadHighlights();
   }
 
-  async function loadHighlights() {
+  async function loadHighlights(reset = true) {
     const seq = ++highlightsListSeq;
-    state.loadingHighlights = true;
-    state.highlightsError = null;
-    if (state.highlights.length === 0) renderHighlights();
+    if (reset) {
+      state.loadingHighlights = true;
+      state.highlightsError = null;
+      renderHighlights();
+    } else {
+      state.highlightsLoadingMore = true;
+      renderHighlights();
+    }
     try {
-      const list = await apiFetch("/api/highlights");
+      const cursor = reset ? null : state.highlightsCursor;
+      const raw = await apiFetch(
+        `/api/highlights?limit=${HIGHLIGHTS_PAGE_SIZE + 1}${
+          cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""
+        }`,
+      );
       if (seq !== highlightsListSeq) return;
-      state.highlights = Array.isArray(list) ? list : [];
-      state.counts.highlights = state.highlights.length;
+      const rows = Array.isArray(raw) ? raw : [];
+      // The extra row tells us whether another page exists without an empty
+      // trailing "Load more" click. Cursor paging also survives rows being
+      // deleted between requests (an OFFSET would shift and skip items).
+      const hasMore = rows.length > HIGHLIGHTS_PAGE_SIZE;
+      const items = hasMore ? rows.slice(0, HIGHLIGHTS_PAGE_SIZE) : rows;
+      const last = items[items.length - 1];
+      state.highlightsCursor = last ? `${last.createdAt}|${last.id}` : null;
+      state.highlightsHasMore = hasMore;
+      state.highlightsError = null;
+      if (reset) {
+        state.highlights = items;
+      } else {
+        const seen = new Set(state.highlights.map((h) => h.id));
+        state.highlights = state.highlights.concat(
+          items.filter((h) => !seen.has(h.id)),
+        );
+      }
       renderDrawer();
     } catch (e) {
       if (seq === highlightsListSeq && !e.authCancelled) {
         state.highlightsError = formatApiError(e);
+        if (!reset && state.highlights.length > 0) {
+          showToast(state.highlightsError);
+        }
       }
     } finally {
       if (seq === highlightsListSeq) {
         state.loadingHighlights = false;
+        state.highlightsLoadingMore = false;
         renderHighlights();
       }
     }
@@ -3258,6 +3292,13 @@
         </button>`;
       })
       .join("");
+    if (state.highlightsHasMore) {
+      box.innerHTML += `<button type="button" id="highlights-load-more-btn" class="load-more-btn"${
+        state.highlightsLoadingMore || state.loadingHighlights
+          ? ' disabled aria-busy="true"'
+          : ""
+      }>${escapeHtml(tr("loadMore"))}</button>`;
+    }
   }
 
   function bindEvents() {
@@ -3377,6 +3418,10 @@
       if (!(target instanceof Element)) return;
       if (target.closest("#highlights-retry-btn")) {
         loadHighlights();
+        return;
+      }
+      if (target.closest("#highlights-load-more-btn")) {
+        loadHighlights(false);
         return;
       }
       const card = target.closest(".highlight-card");
