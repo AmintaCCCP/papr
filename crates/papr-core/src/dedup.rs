@@ -18,8 +18,8 @@
 use crate::ai::{CancelSignal, DEDUP_CLUSTER_MAX_TOKENS};
 use crate::db::{DedupCandidateRow, DedupSourceIdentity, DedupStage1Candidate};
 use crate::embeddings::{
-    EmbeddingManager, EmbeddingSettings, build_passage_input, content_hash_for_embedding,
-    dot_product, l2_normalize,
+    build_passage_input, content_hash_for_embedding, dot_product, l2_normalize, EmbeddingManager,
+    EmbeddingSettings,
 };
 use crate::error::{AppError, AppResult};
 use crate::sanitize::{escape_html, html_to_text, sanitize_ai_merged};
@@ -609,7 +609,7 @@ pub async fn embed_missing_candidates(
             // and let lexical blocking + batched Stage 1 handle remaining items.
             break;
         };
-        for (cand, mut vec) in chunk.iter().zip(vectors.into_iter()) {
+        for (cand, mut vec) in chunk.iter().zip(vectors) {
             if vec.is_empty() {
                 continue;
             }
@@ -694,8 +694,8 @@ const LATIN_STOPWORDS: &[&str] = &[
     "who", "all", "out", "now", "just", "first", "last", "year", "years", "month", "months",
     "week", "weeks", "day", "days", "time", "today", "here", "there", "some", "many", "most",
     "very", "much", "only", "still", "even", "back", "down", "make", "makes", "made", "take",
-    "takes", "took", "come", "comes", "came", "get", "gets", "got", "use", "uses", "used",
-    "using", "via", "per", "two", "three", "four", "five", "one", "million", "billion", "percent",
+    "takes", "took", "come", "comes", "came", "get", "gets", "got", "use", "uses", "used", "using",
+    "via", "per", "two", "three", "four", "five", "one", "million", "billion", "percent",
 ];
 
 fn is_cjk_char(c: char) -> bool {
@@ -735,39 +735,37 @@ fn extract_candidate_features(c: &DedupCandidateRow) -> CandidateFeatures {
     // 1. Extract Latin/alphanumeric tokens (preserving hyphens like `gpt-5`, `cve-2026-1234`)
     //    and numeric tokens (e.g. `4.2`, `180`, `5090`).
     let mut buf = String::new();
-    let flush_token = |tok: &str,
-                       latin: &mut HashSet<String>,
-                       nums: &mut HashSet<String>,
-                       has_lat: &mut bool| {
-        let trimmed = tok.trim_matches(|ch: char| ch == '-' || ch == '.' || ch == '_');
-        if trimmed.len() < 2 {
-            return;
-        }
-        let lower = trimmed.to_ascii_lowercase();
-        let has_alpha = lower.bytes().any(|b| b.is_ascii_alphabetic());
-        let has_digit = lower.bytes().any(|b| b.is_ascii_digit());
-        if has_alpha {
-            *has_lat = true;
-            if lower.len() >= 2 && !LATIN_STOPWORDS.contains(&lower.as_str()) {
-                latin.insert(lower.clone());
+    let flush_token =
+        |tok: &str, latin: &mut HashSet<String>, nums: &mut HashSet<String>, has_lat: &mut bool| {
+            let trimmed = tok.trim_matches(|ch: char| ch == '-' || ch == '.' || ch == '_');
+            if trimmed.len() < 2 {
+                return;
             }
-            // Also index embedded numeric/model suffix (e.g. `gpt-5` -> `gpt-5` & `5`?
-            // Keep multi-digit numbers or decimals as numeric anchors).
-            if has_digit {
-                nums.insert(lower);
+            let lower = trimmed.to_ascii_lowercase();
+            let has_alpha = lower.bytes().any(|b| b.is_ascii_alphabetic());
+            let has_digit = lower.bytes().any(|b| b.is_ascii_digit());
+            if has_alpha {
+                *has_lat = true;
+                if lower.len() >= 2 && !LATIN_STOPWORDS.contains(&lower.as_str()) {
+                    latin.insert(lower.clone());
+                }
+                // Also index embedded numeric/model suffix (e.g. `gpt-5` -> `gpt-5` & `5`?
+                // Keep multi-digit numbers or decimals as numeric anchors).
+                if has_digit {
+                    nums.insert(lower);
+                }
+            } else if has_digit {
+                // Pure number: ignore bare common years 2020..=2030 alone to prevent
+                // linking every article mentioning the current year.
+                let is_common_year = lower.len() == 4
+                    && lower
+                        .parse::<u32>()
+                        .is_ok_and(|y| (2020..=2030).contains(&y));
+                if !is_common_year {
+                    nums.insert(lower);
+                }
             }
-        } else if has_digit {
-            // Pure number: ignore bare common years 2020..=2030 alone to prevent
-            // linking every article mentioning the current year.
-            let is_common_year = lower.len() == 4
-                && lower
-                    .parse::<u32>()
-                    .is_ok_and(|y| (2020..=2030).contains(&y));
-            if !is_common_year {
-                nums.insert(lower);
-            }
-        }
-    };
+        };
 
     for ch in combined.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' {
@@ -1114,9 +1112,7 @@ fn split_large_component(
                         .filter(|(x, _)| chunk.contains(x))
                         .map(|(_, ew)| *ew)
                         .sum();
-                    if best.is_none_or(|(bi, bw)| {
-                        total_w > bw || (total_w == bw && nb < bi)
-                    }) {
+                    if best.is_none_or(|(bi, bw)| total_w > bw || (total_w == bw && nb < bi)) {
                         best = Some((nb, total_w.max(w)));
                     }
                 }
@@ -1168,8 +1164,8 @@ fn split_large_component(
 /// optional embedding vectors.
 ///
 /// - When embeddings are available (`embedded_count >= STAGE1_MIN_CALIBRATION_VECTORS`),
-///   applies narrow-cone vector calibration (per-window mean-centering + Z-score
-///   + mutual top-K) combined with lexical/metadata signals (canonical URL,
+///   applies narrow-cone vector calibration (per-window mean-centering, Z-score,
+///   and mutual top-K) combined with lexical/metadata signals (canonical URL,
 ///   shared numbers/entities, CJK bigrams, publish-time proximity). Embedded
 ///   candidates with zero candidate neighbors are pruned locally as
 ///   high-confidence singletons.
@@ -1200,7 +1196,8 @@ pub fn plan_stage1_batches(
     }
 
     let max_batch = cfg.max_batch_size.max(2);
-    let features: Vec<CandidateFeatures> = candidates.iter().map(extract_candidate_features).collect();
+    let features: Vec<CandidateFeatures> =
+        candidates.iter().map(extract_candidate_features).collect();
 
     // Compute document-frequency IDF maps across this candidate window.
     let mut latin_df: HashMap<&str, usize> = HashMap::new();
@@ -1218,7 +1215,7 @@ pub fn plan_stage1_batches(
         }
     }
     let nf = (n as f32) + 1.0;
-    fn to_idf<'a>(df_map: HashMap<&'a str, usize>, nf: f32) -> HashMap<&'a str, f32> {
+    fn to_idf(df_map: HashMap<&str, usize>, nf: f32) -> HashMap<&str, f32> {
         df_map
             .into_iter()
             .map(|(k, df)| (k, (nf / (df as f32 + 1.0)).ln() + 1.0))
@@ -1287,13 +1284,8 @@ pub fn plan_stage1_batches(
     }
 
     // 2. Calibrated vector edges.
-    let (vec_edges, embedded_count) = build_calibrated_vector_edges(
-        candidates,
-        vectors,
-        &features,
-        &lexical_corroborated,
-        cfg,
-    );
+    let (vec_edges, embedded_count) =
+        build_calibrated_vector_edges(candidates, vectors, &features, &lexical_corroborated, cfg);
     let used_vector_pruning = embedded_count >= STAGE1_MIN_CALIBRATION_VECTORS;
     for (i, j, w) in vec_edges {
         let key = if i < j { (i, j) } else { (j, i) };
@@ -1399,7 +1391,9 @@ pub fn plan_stage1_batches(
     for mut bin in packed_bins {
         bin.sort_unstable();
         let has_cross_lingual = bin.iter().any(|&i| features[i].has_cjk)
-            && bin.iter().any(|&i| features[i].has_latin && !features[i].has_cjk);
+            && bin
+                .iter()
+                .any(|&i| features[i].has_latin && !features[i].has_cjk);
         // A 1-article bin can remain for a non-default `max_batch_size == 2` when
         // an odd-sized component splits without a partner. Keep it in the plan
         // (the runner skips <2-article batches) instead of silently dropping it.
@@ -2088,7 +2082,13 @@ fn tokenize_image_tokens(md: &str) -> String {
         out.push_str(&rest[..pos]);
         let after = &rest[pos + 5..];
         let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
-        if digits == 0 || !after.as_bytes().get(digits).copied().is_some_and(|b| b == b']') {
+        if digits == 0
+            || !after
+                .as_bytes()
+                .get(digits)
+                .copied()
+                .is_some_and(|b| b == b']')
+        {
             out.push_str("[IMG_");
             rest = after;
             continue;
@@ -2203,7 +2203,7 @@ pub fn replace_inline_citations(html: &str, sources: &[DedupCandidateRow]) -> St
                 }
                 None => out.push(c),
             }
-            } else if c == '[' && in_code == 0 && in_pre == 0 && in_anchor == 0 {
+        } else if c == '[' && in_code == 0 && in_pre == 0 && in_anchor == 0 {
             // Try to match `[k]` and rewrite it when k is a real source.
             let rest = &html[i + 1..];
             let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -2241,9 +2241,7 @@ pub fn replace_inline_citations(html: &str, sources: &[DedupCandidateRow]) -> St
 
 /// Tag name of a verbatim HTML tag (`<a href…>` → `a`, `</code>` → `code`).
 fn tag_name(tag: &str) -> &str {
-    let body = tag
-        .strip_prefix("</")
-        .unwrap_or_else(|| &tag[1..]); // tag[0] is '<' (ASCII), so [1..] is a boundary
+    let body = tag.strip_prefix("</").unwrap_or_else(|| &tag[1..]); // tag[0] is '<' (ASCII), so [1..] is a boundary
     let end = body
         .find(|ch: char| !ch.is_ascii_alphanumeric())
         .unwrap_or(body.len());
@@ -2301,7 +2299,7 @@ fn max_published_at(sources: &[DedupCandidateRow]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::{AiConfig, complete_chat_cancellable};
+    use crate::ai::{complete_chat_cancellable, AiConfig};
     use crate::db;
 
     /// Run the whole hybrid pipeline for one candidate set (Stage 0.5 pre-clustering
@@ -2309,6 +2307,7 @@ mod tests {
     /// returning the finished digests in cluster order. Kept as a
     /// network-free-testable helper for unit tests (desktop and web run the
     /// shared `dedup_runner` loop).
+    #[allow(clippy::too_many_arguments)]
     async fn run_hybrid_pipeline(
         client: &reqwest::Client,
         cfg: &AiConfig,
@@ -2338,8 +2337,10 @@ mod tests {
                 continue;
             }
             let batch_valid_ids: HashSet<i64> = batch_sources.iter().map(|s| s.id).collect();
-            let stage1_batch: Vec<DedupStage1Candidate> =
-                batch_sources.iter().map(DedupStage1Candidate::from).collect();
+            let stage1_batch: Vec<DedupStage1Candidate> = batch_sources
+                .iter()
+                .map(DedupStage1Candidate::from)
+                .collect();
             let stage1 = complete_chat_cancellable(
                 client,
                 cfg,
@@ -2685,10 +2686,7 @@ mod tests {
             (
                 "g2",
                 "Leading Unicode whitespace + multibyte UTF-8",
-                format!(
-                    "\u{00A0}\u{3000} \t\n{}",
-                    "東京ニュース🚀速報：".repeat(60)
-                ),
+                format!("\u{00A0}\u{3000} \t\n{}", "東京ニュース🚀速報：".repeat(60)),
                 "-2 hours",
             ),
             (
@@ -2697,7 +2695,12 @@ mod tests {
                 "  short lead  \n\t ".to_string(),
                 "-3 hours",
             ),
-            ("g4", "All whitespace", " \t\n\r\u{00A0}\u{3000} ".to_string(), "-4 hours"),
+            (
+                "g4",
+                "All whitespace",
+                " \t\n\r\u{00A0}\u{3000} ".to_string(),
+                "-4 hours",
+            ),
         ];
 
         for (guid, title, body_text, offset) in &fixtures {
@@ -2710,7 +2713,8 @@ mod tests {
             .unwrap();
         }
 
-        let legacy_rows = db::list_dedup_candidates(&conn, &ArticleQuery::Feed(feed), 72, 100).unwrap();
+        let legacy_rows =
+            db::list_dedup_candidates(&conn, &ArticleQuery::Feed(feed), 72, 100).unwrap();
         let stage1_rows =
             db::list_dedup_stage1_candidates(&conn, &ArticleQuery::Feed(feed), 72, 100).unwrap();
 
@@ -2745,7 +2749,11 @@ mod tests {
     fn stage2_prompt_water_fills_unused_quota_to_truncated_sources() {
         let mut sources = Vec::new();
         for id in 1..=4 {
-            sources.push(candidate(id, "Long", &format!("<p>{}</p>", "a".repeat(6990))));
+            sources.push(candidate(
+                id,
+                "Long",
+                &format!("<p>{}</p>", "a".repeat(6990)),
+            ));
         }
         for id in 5..=8 {
             sources.push(candidate(id, "Tiny", "<p>tiny</p>"));
@@ -2826,8 +2834,8 @@ mod tests {
                    Inline rogue <script src=\"https://evil.com/s.js\"></script> tag.\n\
                    \n\
                    More.\n";
-        let merged = assemble_merged_html(raw, &cluster, &sources, &images, "Sources")
-            .expect("valid body");
+        let merged =
+            assemble_merged_html(raw, &cluster, &sources, &images, "Sources").expect("valid body");
 
         // Title extracted (quotes stripped), not the fallback topic.
         assert_eq!(merged.title, "Merged Story");
@@ -2838,7 +2846,9 @@ mod tests {
         // (ammonia adds its `rel` to every anchor, so match the emitted parts
         // rather than one exact tag string.)
         assert!(
-            merged.html.contains("<sup class=\"ai-cite\"><a href=\"papr://article/201\""),
+            merged
+                .html
+                .contains("<sup class=\"ai-cite\"><a href=\"papr://article/201\""),
             "{}",
             merged.html
         );
@@ -2850,7 +2860,10 @@ mod tests {
         assert!(merged.html.contains(r#"href="papr://article/202""#));
         assert!(merged.html.contains("[9]"), "out-of-range [9] rewritten?");
         assert!(merged.html.contains("[SRC_1]"));
-        assert!(merged.html.contains("code [1] raw"), "citation inside <code> rewritten");
+        assert!(
+            merged.html.contains("code [1] raw"),
+            "citation inside <code> rewritten"
+        );
         // Exactly two citation anchors.
         assert_eq!(merged.html.matches("ai-cite").count(), 2);
 
@@ -2858,11 +2871,9 @@ mod tests {
         // bogus [IMG_99] vanished; the illegal markdown image was stripped.
         assert!(merged.html.contains("<figure class=\"ai-dedup-figure\">"));
         assert!(merged.html.contains(r#"src="https://cdn.com/pic.png""#));
-        assert!(
-            merged
-                .html
-                .contains(r#"data-source-url="https://example.com/post/201""#)
-        );
+        assert!(merged
+            .html
+            .contains(r#"data-source-url="https://example.com/post/201""#));
         assert!(merged.html.contains("Chart · Feed 201"));
         assert!(merged.html.contains("referrerpolicy=\"no-referrer\""));
         assert!(!merged.html.contains("IMG_99"));
@@ -2889,14 +2900,15 @@ mod tests {
         assert!(tail.contains("2026-11-28"));
 
         // Cover image + published date derived from the sources.
-        assert_eq!(merged.cover_image_url.as_deref(), Some("https://cdn.com/pic.png"));
-        assert!(
-            merged
-                .published_at
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with("2026-11-28")
+        assert_eq!(
+            merged.cover_image_url.as_deref(),
+            Some("https://cdn.com/pic.png")
         );
+        assert!(merged
+            .published_at
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("2026-11-28"));
         // Plain text is the sanitized render (drives FTS + snippets).
         assert!(merged.body_text.contains("Intro [1] and [2]"));
     }
@@ -3051,7 +3063,9 @@ mod tests {
                 };
                 served += 1;
                 let (mut socket, _) = stream;
-                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
                 let mut request = Vec::new();
                 let mut chunk = [0u8; 4096];
                 let header_end = loop {
@@ -3135,9 +3149,16 @@ mod tests {
         // no_proxy: the loopback fixture must not ride a system proxy.
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let out = run_pipeline(&client, &cfg, None, &sources, "Simplified Chinese", "Sources")
-            .await
-            .unwrap();
+        let out = run_pipeline(
+            &client,
+            &cfg,
+            None,
+            &sources,
+            "Simplified Chinese",
+            "Sources",
+        )
+        .await
+        .unwrap();
 
         assert_eq!(out.len(), 1, "one cluster, one merged digest");
         let (cluster, merged) = &out[0];
@@ -3247,7 +3268,11 @@ mod tests {
         let plan = plan_stage1_batches(&sources, &vectors, &PreclusterConfig::default());
         assert!(plan.used_vector_pruning);
         assert_eq!(plan.embedded_count, 10);
-        assert_eq!(plan.batches.len(), 1, "only the cross-lingual pair should reach Stage 1");
+        assert_eq!(
+            plan.batches.len(),
+            1,
+            "only the cross-lingual pair should reach Stage 1"
+        );
         assert_eq!(plan.batches[0].article_ids, vec![1, 2]);
         assert!(plan.batches[0].has_cross_lingual);
         assert_eq!(plan.batches[0].lead_chars, STAGE1_AMBIGUOUS_LEAD_CHARS);
@@ -3306,7 +3331,10 @@ mod tests {
                 .iter()
                 .any(|b| b.article_ids.contains(&x) && b.article_ids.contains(&y))
         };
-        assert!(same_batch(10, 11), "canonical URL duplicates must land in same batch");
+        assert!(
+            same_batch(10, 11),
+            "canonical URL duplicates must land in same batch"
+        );
         assert!(
             same_batch(20, 21),
             "cross-lingual entity+number pair must land in same batch"
@@ -3345,7 +3373,8 @@ mod tests {
                 batch.article_ids.len()
             );
             assert!(
-                stage1_batch_max_tokens(batch.article_ids.len()) <= crate::ai::DEDUP_CLUSTER_MAX_TOKENS,
+                stage1_batch_max_tokens(batch.article_ids.len())
+                    <= crate::ai::DEDUP_CLUSTER_MAX_TOKENS,
                 "bounded batch output cap must stay within DEDUP_CLUSTER_MAX_TOKENS"
             );
         }
@@ -3465,12 +3494,17 @@ mod tests {
 
         let projected = DedupStage1Candidate::from(&row);
         let compact = build_stage1_user_prompt(std::slice::from_ref(&projected));
-        let expanded =
-            build_stage1_batch_prompt(std::slice::from_ref(&projected), STAGE1_AMBIGUOUS_LEAD_CHARS);
+        let expanded = build_stage1_batch_prompt(
+            std::slice::from_ref(&projected),
+            STAGE1_AMBIGUOUS_LEAD_CHARS,
+        );
         let compact_arr: serde_json::Value = serde_json::from_str(&compact).unwrap();
         let expanded_arr: serde_json::Value = serde_json::from_str(&expanded).unwrap();
 
-        assert_eq!(compact_arr[0]["lead"].as_str().unwrap().chars().count(), STAGE1_LEAD_CHARS);
+        assert_eq!(
+            compact_arr[0]["lead"].as_str().unwrap().chars().count(),
+            STAGE1_LEAD_CHARS
+        );
         assert_eq!(
             expanded_arr[0]["lead"].as_str().unwrap().chars().count(),
             STAGE1_AMBIGUOUS_LEAD_CHARS
@@ -3543,12 +3577,9 @@ mod tests {
         let vec_a1 = vec![0.6f32, 0.8f32];
         let blob = crate::embeddings::encode_f32_le(&vec_a1);
         let hash = crate::embeddings::content_hash_for_embedding("Title 1", "Feed", "Body 1");
-        let written = db::upsert_article_embeddings_batch_ids(
-            &conn,
-            "test-model",
-            &[(a1, 2, hash, blob)],
-        )
-        .unwrap();
+        let written =
+            db::upsert_article_embeddings_batch_ids(&conn, "test-model", &[(a1, 2, hash, blob)])
+                .unwrap();
         assert_eq!(written.ids.len(), 1);
 
         let mgr = EmbeddingManager::new(dir.path().join("models"), reqwest::Client::new());

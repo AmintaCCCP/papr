@@ -117,14 +117,23 @@ pub(crate) async fn run_integration_with_state(
         && article
             .ai_summary
             .as_deref()
-            .map_or(true, |s| s.trim().is_empty())
+            .is_none_or(|s| s.trim().is_empty())
     {
         ensure_ai_summary(app, state, &mut article).await?;
     }
     let ctx = ArticleContext::build(article, feed_url, highlights).await?;
 
     let client = state.http();
-    let url = dispatch(app, &client, &kind, use_ai_summary, &config, &ctx, open_scheme_locally).await?;
+    let url = dispatch(
+        app,
+        &client,
+        &kind,
+        use_ai_summary,
+        &config,
+        &ctx,
+        open_scheme_locally,
+    )
+    .await?;
     Ok(RunOutcome { url })
 }
 
@@ -187,9 +196,7 @@ pub(crate) async fn dispatch_rule_webhooks(
         .into_iter()
         .flat_map(|e| {
             let article_id = e.article_id;
-            e.webhook_ids
-                .into_iter()
-                .map(move |wid| (article_id, wid))
+            e.webhook_ids.into_iter().map(move |wid| (article_id, wid))
         })
         .collect();
     if jobs.is_empty() {
@@ -1134,7 +1141,9 @@ fn write_obsidian_highlights_file(
     content: &str,
 ) -> AppResult<String> {
     if vault.as_os_str().is_empty() || !vault.is_dir() {
-        return Err(AppError::other("Obsidian vault path is not a valid directory"));
+        return Err(AppError::other(
+            "Obsidian vault path is not a valid directory",
+        ));
     }
     let raw_stem = filename.strip_suffix(".md").unwrap_or(filename);
     let sanitized = obsidian_note_stem(raw_stem, "Papr Highlights");
@@ -1801,16 +1810,16 @@ mod tests {
             ],
         };
         let note = obsidian_note(&ctx, false);
-        assert!(note.contains("\n\n## Highlights\n\n> First line\n> Second line\n\nMy reflection\n"));
+        assert!(
+            note.contains("\n\n## Highlights\n\n> First line\n> Second line\n\nMy reflection\n")
+        );
         assert!(note.contains("\n> Just a quote\n"));
     }
 
     #[test]
     fn write_obsidian_highlights_file_never_overwrites_existing() {
-        let dir = std::env::temp_dir().join(format!(
-            "papr-hl-obsidian-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("papr-hl-obsidian-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1824,7 +1833,10 @@ mod tests {
         assert!(second.ends_with(".md"));
         // Original file must remain intact.
         assert_eq!(std::fs::read_to_string(dir.join(&first)).unwrap(), "first");
-        assert_eq!(std::fs::read_to_string(dir.join(&second)).unwrap(), "second");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&second)).unwrap(),
+            "second"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
