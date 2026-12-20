@@ -2590,18 +2590,22 @@ function Reader({ onToast }: Props) {
   }, [a, undoingMerge, actions, onToast, t]);
 
   const ytId = a?.sourceType === "youtube" ? extractYoutubeId(a.url) : null;
-  const useNativeYtView = shouldUseNativeYoutubeView() && !ytNativeFailed;
-  const useYtBridge = !useNativeYtView && shouldUseYoutubeEmbedBridge();
+  const tauriDesktop = shouldUseNativeYoutubeView();
+  const useNativeYtView = tauriDesktop && !ytNativeFailed;
+  const useYtBridge = !tauriDesktop && shouldUseYoutubeEmbedBridge();
+  const enqueueYtLifecycle = useCallback((task: () => Promise<void>) => {
+    ytLifecycleChainRef.current = ytLifecycleChainRef.current
+      .catch(() => {})
+      .then(task);
+    return ytLifecycleChainRef.current;
+  }, []);
   const ytEmbedOriginQuery = useQuery({
     queryKey: ["youtube-embed-origin"],
     queryFn: async () => {
       try {
         return await api.getYoutubeEmbedOrigin();
       } catch (err) {
-        console.error(
-          "[papr] YouTube embed bridge failed; falling back to direct embed:",
-          err,
-        );
+        console.error("[papr] YouTube embed bridge failed:", err);
         throw err;
       }
     },
@@ -2612,6 +2616,9 @@ function Reader({ onToast }: Props) {
     retryDelay: 50,
   });
   const ytBridgePending = useYtBridge && ytEmbedOriginQuery.isPending;
+  const ytPlayerFailed =
+    (tauriDesktop && ytNativeFailed) ||
+    (useYtBridge && ytEmbedOriginQuery.isError);
   const ytEmbed = ytId
     ? buildYoutubeEmbedConfig(
         ytId,
@@ -2627,7 +2634,7 @@ function Reader({ onToast }: Props) {
   const seekYoutubePlayer = useCallback(
     (seconds: number) => {
       if (useNativeYtView) {
-        api.seekYoutubeView(seconds).catch(() => {});
+        enqueueYtLifecycle(() => api.seekYoutubeView(seconds).catch(() => {}));
         return;
       }
       const win = ytIframeRef.current?.contentWindow;
@@ -2649,7 +2656,7 @@ function Reader({ onToast }: Props) {
         ytTargetOrigin,
       );
     },
-    [useNativeYtView, ytTargetOrigin],
+    [useNativeYtView, ytTargetOrigin, enqueueYtLifecycle],
   );
 
   // Reset the active transcript cue and native-webview fallback flag when
@@ -2730,7 +2737,10 @@ function Reader({ onToast }: Props) {
         return;
       }
       lastBounds = next;
-      api.setYoutubeViewBounds(next).catch(() => {});
+      enqueueYtLifecycle(async () => {
+        if (!open || cancelled) return;
+        await api.setYoutubeViewBounds(next).catch(() => {});
+      });
     };
 
     const scheduleSync = (immediate = false) => {
@@ -2753,26 +2763,20 @@ function Reader({ onToast }: Props) {
 
     const initialBounds = measureBounds();
     lastBounds = initialBounds;
-    ytLifecycleChainRef.current = ytLifecycleChainRef.current
-      .catch(() => {})
-      .then(async () => {
-        if (cancelled) return;
-        await api.openYoutubeView(ytId, initialBounds);
-        if (cancelled) {
-          await api.closeYoutubeView().catch(() => {});
-          return;
-        }
-        open = true;
-        sendBoundsNow();
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        console.error(
-          "[papr] Native YouTube child webview failed; falling back to iframe:",
-          err,
-        );
-        setYtNativeFailed(true);
-      });
+    enqueueYtLifecycle(async () => {
+      if (cancelled) return;
+      await api.openYoutubeView(ytId, initialBounds);
+      if (cancelled) {
+        await api.closeYoutubeView().catch(() => {});
+        return;
+      }
+      open = true;
+      sendBoundsNow();
+    }).catch((err) => {
+      if (cancelled) return;
+      console.error("[papr] Native YouTube child webview failed:", err);
+      setYtNativeFailed(true);
+    });
 
     const onLayoutEvent = () => scheduleSync(false);
     scroller?.addEventListener("scroll", onLayoutEvent, { passive: true });
@@ -2801,6 +2805,7 @@ function Reader({ onToast }: Props) {
 
     return () => {
       cancelled = true;
+      open = false;
       ytSyncBoundsRef.current = null;
       if (rafId !== null) cancelAnimationFrame(rafId);
       scroller?.removeEventListener("scroll", onLayoutEvent);
@@ -2808,11 +2813,11 @@ function Reader({ onToast }: Props) {
       playerEl?.removeEventListener("animationend", onLayoutEvent);
       ro?.disconnect();
       mo?.disconnect();
-      ytLifecycleChainRef.current = ytLifecycleChainRef.current
-        .catch(() => {})
-        .then(() => api.closeYoutubeView().catch(() => {}));
+      enqueueYtLifecycle(async () => {
+        await api.closeYoutubeView().catch(() => {});
+      });
     };
-  }, [useNativeYtView, ytId, readerView]);
+  }, [useNativeYtView, ytId, readerView, enqueueYtLifecycle]);
 
   // Immediately hide/show or reposition the native YouTube child webview when
   // overlays or mini-player docking state changes.
@@ -4249,6 +4254,26 @@ function Reader({ onToast }: Props) {
                         className="reader-yt-frame"
                         data-yt-native="true"
                       />
+                    ) : ytPlayerFailed ? (
+                      <div
+                        className="reader-yt-frame reader-yt-frame-error"
+                        role="alert"
+                      >
+                        <span>{t("reader.ytPlayerFailed")}</span>
+                        <button
+                          type="button"
+                          className="reader-yt-bar-action"
+                          onClick={() => {
+                            if (tauriDesktop) {
+                              setYtNativeFailed(false);
+                            } else {
+                              void ytEmbedOriginQuery.refetch();
+                            }
+                          }}
+                        >
+                          {t("reader.ytRetryTranscript")}
+                        </button>
+                      </div>
                     ) : ytBridgePending || !ytEmbed ? (
                       <div className="reader-yt-frame" aria-busy="true" />
                     ) : (

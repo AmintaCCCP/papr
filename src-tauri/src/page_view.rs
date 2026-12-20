@@ -12,9 +12,9 @@
 //! and re-sends them whenever the window resizes.
 //!
 //! Security: the `page-view` label appears in no capability (see
-//! `capabilities/default.json`, scoped to `["main"]`), so even though Tauri
-//! injects its IPC bridge, the ACL denies every command — remote pages cannot
-//! reach the backend.
+//! `capabilities/default.json`, scoped via `webviews: ["main"]` to the main
+//! webview only), so even though Tauri may inject its IPC bridge, the ACL
+//! denies every command — remote pages cannot reach the backend.
 //!
 //! Built on Tauri's `unstable` child-webview API; see `Cargo.toml`.
 

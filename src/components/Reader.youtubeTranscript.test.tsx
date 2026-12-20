@@ -768,7 +768,9 @@ describe("Reader YouTube jump-to-time transcript", () => {
     });
     fireEvent.click(tsBtn);
 
-    expect(h.seekYoutubeView).toHaveBeenCalledWith(42);
+    await waitFor(() => {
+      expect(h.seekYoutubeView).toHaveBeenCalledWith(42);
+    });
 
     unmount();
     await waitFor(() => {
@@ -776,32 +778,39 @@ describe("Reader YouTube jump-to-time transcript", () => {
     });
   });
 
-  it("logs an error and falls back to the bridge iframe if openYoutubeView rejects", async () => {
+  it("shows a retryable error instead of a broken iframe if openYoutubeView rejects", async () => {
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
       h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
-      h.openYoutubeView.mockRejectedValueOnce(
-        new Error("child webview failed"),
-      );
+      h.openYoutubeView
+        .mockRejectedValueOnce(new Error("child webview failed"))
+        .mockResolvedValue(undefined);
       h.getYoutubeEmbedOrigin.mockResolvedValue("http://localhost:45123");
       useUi.setState({ selectedArticleId: 501 });
 
       const { container } = renderWithQc(<Reader onToast={() => {}} />);
 
-      const iframe = await waitFor(() => {
-        const el = container.querySelector("iframe.reader-yt-frame");
+      const errorBox = await waitFor(() => {
+        const el = container.querySelector(".reader-yt-frame-error");
         expect(el).not.toBeNull();
-        return el as HTMLIFrameElement;
+        return el as HTMLDivElement;
       });
 
-      expect(iframe.getAttribute("src")).toBe(
-        "http://localhost:45123/embed/dQw4w9WgXcQ",
+      expect(errorBox.textContent).toContain(
+        "Could not start the video player",
       );
+      expect(container.querySelector("iframe.reader-yt-frame")).toBeNull();
+      expect(h.getYoutubeEmbedOrigin).not.toHaveBeenCalled();
       expect(errSpy).toHaveBeenCalledWith(
-        "[papr] Native YouTube child webview failed; falling back to iframe:",
+        "[papr] Native YouTube child webview failed:",
         expect.any(Error),
       );
+
+      fireEvent.click(errorBox.querySelector("button")!);
+      await waitFor(() => {
+        expect(h.openYoutubeView).toHaveBeenCalledTimes(2);
+      });
     } finally {
       errSpy.mockRestore();
     }
