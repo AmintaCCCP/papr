@@ -28,6 +28,7 @@ import WelcomeCanvas from "./components/WelcomeCanvas";
 import { useArticleActions } from "./hooks/articleActions";
 import { readCurrentItems } from "./lib/currentList";
 import { isComposingKey } from "./lib/ime";
+import { hasActiveOverlay, isOverlayOpen } from "./lib/overlay";
 import {
   resolveSettingsSection,
   SETTINGS_OPEN_EVENT,
@@ -668,6 +669,16 @@ export default function App() {
         window.dispatchEvent(new Event(name));
       }
     };
+    const dispatchToReader = (name: string) => {
+      const st = useUi.getState();
+      if (st.selectedArticleId == null) return;
+      if (st.briefingOpen) {
+        st.setBriefingOpen(false);
+        window.setTimeout(() => window.dispatchEvent(new Event(name)), 0);
+      } else {
+        window.dispatchEvent(new Event(name));
+      }
+    };
     switch (action) {
       case "mark-all-read":
         markAllRead();
@@ -689,6 +700,21 @@ export default function App() {
       case "open-briefing":
         useUi.getState().setBriefingOpen(true);
         break;
+      case "open-highlights":
+        useUi.getState().setHighlightsOpen(true);
+        break;
+      case "reader-read-aloud":
+        dispatchToReader("papr:reader-read-aloud");
+        break;
+      case "reader-outline":
+        dispatchToReader("papr:reader-toggle-outline");
+        break;
+      case "reader-typography":
+        dispatchToReader("papr:reader-toggle-typography");
+        break;
+      case "reader-translate":
+        dispatchToReader("papr:reader-toggle-translate");
+        break;
       case "refresh":
         doRefresh();
         break;
@@ -709,6 +735,9 @@ export default function App() {
         break;
       case "open-settings":
         openSettings();
+        break;
+      case "open-shortcuts":
+        setShortcutsOpen(true);
         break;
       case "triage-run":
         dispatchToList("papr:triage-run");
@@ -774,12 +803,10 @@ export default function App() {
       // the command palette and ⌘, still shuts Settings.
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        const cpOpen = !!document.querySelector(".cp-backdrop");
+        const cpOpen = isOverlayOpen("command-palette");
         if (
           !cpOpen &&
-          document.querySelector(
-            ".settings-backdrop, .modal-backdrop, .tag-picker, .hl-popover",
-          )
+          (useUi.getState().topicModalCount > 0 || hasActiveOverlay())
         )
           return;
         setCpOpen((o) => !o);
@@ -787,20 +814,13 @@ export default function App() {
       }
       if (mod && e.key === ",") {
         e.preventDefault();
-        // Only the real Settings toggles closed here; any other covering modal
-        // blocks the open instead. The topic editor reuses `.settings-backdrop`
-        // and `.settings-window`, so tell them apart by its `topic-dialog` class
-        // — otherwise ⌘, would see the editor as Settings and open the real one
-        // on top of it.
-        const settingsOpen = !!document.querySelector(
-          ".settings-backdrop .settings-window:not(.topic-dialog)",
-        );
+        // Only the real Settings toggles closed here; any other covering
+        // overlay (including topic dialogs, reader popovers, or lightbox)
+        // blocks the open instead.
+        const settingsOpen = isOverlayOpen("settings");
         if (
           !settingsOpen &&
-          (useUi.getState().topicModalCount > 0 ||
-            document.querySelector(
-              ".cp-backdrop, .modal-backdrop, .tag-picker, .hl-popover",
-            ))
+          (useUi.getState().topicModalCount > 0 || hasActiveOverlay())
         )
           return;
         setSettings((s) => ({ open: !s.open }));
@@ -824,19 +844,9 @@ export default function App() {
       // have had their chance.
       if (inField) return;
 
-      // Skip list/reader shortcuts while any overlay owns the keyboard.
-      // `.hl-popover` is the highlight edit dialog inside the reader and
-      // `.hl-toolbar` is the floating colour toolbar shown when text is
-      // selected: without them here, j/k would navigate away (destroying the
-      // overlay — and, for the toolbar, the live selection the user was about
-      // to highlight), s/u/b would act on the article, and Escape would close
-      // the summary card instead of just the overlay.
-      if (
-        document.querySelector(
-          ".cp-backdrop, .settings-backdrop, .modal-backdrop, .ctx-menu, .tag-picker, .hl-popover, .hl-toolbar, .mute-popover",
-        )
-      )
-        return;
+      // Skip list/reader shortcuts while any interactive overlay owns the
+      // keyboard (modals, menus, popovers, highlight controls, or lightbox).
+      if (hasActiveOverlay()) return;
 
       if (
         e.key === "?" &&
@@ -844,8 +854,7 @@ export default function App() {
         !isComposingKey(e) &&
         tag !== "SELECT" &&
         !(e.target as HTMLElement | null)?.isContentEditable &&
-        useUi.getState().topicModalCount === 0 &&
-        !document.querySelector(".lightbox")
+        useUi.getState().topicModalCount === 0
       ) {
         e.preventDefault();
         setShortcutsOpen(true);
@@ -853,16 +862,14 @@ export default function App() {
       }
 
       // Alt+← returns along the reader's in-app citation back stack (the
-      // sticky back bar's keyboard twin). Guarded against the image lightbox
-      // too — the overlay selector above doesn't include `.lightbox`, and ←
-      // there navigates gallery images.
+      // sticky back bar's keyboard twin). Overlays including `.lightbox` are
+      // already filtered out by `hasActiveOverlay()` above.
       if (
         e.altKey &&
         !e.metaKey &&
         !e.ctrlKey &&
         !e.shiftKey &&
-        e.key === "ArrowLeft" &&
-        !document.querySelector(".lightbox")
+        e.key === "ArrowLeft"
       ) {
         if (useUi.getState().readerBackStack.length > 0) {
           e.preventDefault();
@@ -874,7 +881,11 @@ export default function App() {
       const st = useUi.getState();
 
       if (st.briefingOpen) {
-        if (e.key.toLowerCase() === "escape" && !isComposingKey(e)) {
+        if (
+          e.key.toLowerCase() === "escape" &&
+          !e.defaultPrevented &&
+          !isComposingKey(e)
+        ) {
           st.setBriefingOpen(false);
         } else if (e.key.toLowerCase() === "d" && e.shiftKey) {
           e.preventDefault();
@@ -884,7 +895,11 @@ export default function App() {
       }
 
       if (st.highlightsOpen) {
-        if (e.key.toLowerCase() === "escape" && !isComposingKey(e)) {
+        if (
+          e.key.toLowerCase() === "escape" &&
+          !e.defaultPrevented &&
+          !isComposingKey(e)
+        ) {
           st.setFocusMode(false);
           st.setAiOpen(false);
         } else if (e.key.toLowerCase() === "d" && e.shiftKey) {
@@ -980,9 +995,10 @@ export default function App() {
           }
           break;
         case "escape":
-          // Skip the Escape that only cancels an IME candidate window —
-          // it must not collapse focus mode / the AI card either.
-          if (!isComposingKey(e)) {
+          // Skip the Escape that was already consumed by an overlay or only
+          // cancels an IME candidate window — it must not collapse focus mode
+          // or the AI card.
+          if (!e.defaultPrevented && !isComposingKey(e)) {
             st.setFocusMode(false);
             st.setAiOpen(false);
           }
