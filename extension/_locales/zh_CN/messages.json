@@ -1,0 +1,74 @@
+{
+  "extName": {
+    "message": "Papr — 订阅源发现",
+    "description": "Extension name shown in browser extension management."
+  },
+  "extDescription": {
+    "message": "自动发现网页中的 RSS / Atom / JSON 订阅源，一键在 Papr 桌面应用中订阅。",
+    "description": "Extension description shown in browser extension management."
+  },
+  "actionDefaultTitle": {
+    "message": "Papr — 订阅源发现",
+    "description": "Default toolbar button tooltip."
+  },
+  "badgeTitleOne": {
+    "message": "发现 1 个订阅源 — 打开 Papr",
+    "description": "Toolbar tooltip when 1 feed is detected on the current tab."
+  },
+  "badgeTitleMany": {
+    "message": "发现 $COUNT$ 个订阅源 — 打开 Papr",
+    "description": "Toolbar tooltip when multiple feeds are detected on the current tab.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "badgeTitleNone": {
+    "message": "Papr — 当前页面没有订阅源",
+    "description": "Toolbar tooltip when no feeds are detected on the current tab."
+  },
+  "popupLooking": {
+    "message": "正在查找订阅源…",
+    "description": "Initial loading subtitle in the popup header."
+  },
+  "popupNoFeeds": {
+    "message": "未找到订阅源",
+    "description": "Popup header subtitle when no feeds are found."
+  },
+  "popupFeedsOne": {
+    "message": "此页面有 1 个订阅源",
+    "description": "Popup header subtitle when 1 feed is found."
+  },
+  "popupFeedsMany": {
+    "message": "此页面有 $COUNT$ 个订阅源",
+    "description": "Popup header subtitle when multiple feeds are found.",
+    "placeholders": {
+      "count": {
+        "content": "$1",
+        "example": "2"
+      }
+    }
+  },
+  "popupEmpty": {
+    "message": "此页面没有订阅源。试试访问博客、YouTube 频道或 Reddit 板块。",
+    "description": "Empty state body text in the popup."
+  },
+  "subscribeButton": {
+    "message": "在 Papr 中订阅",
+    "description": "Primary action button label to hand off a feed URL to Papr desktop."
+  },
+  "subscribeSent": {
+    "message": "已发送",
+    "description": "Transient confirmation label after clicking Subscribe in Papr."
+  },
+  "copyUrlButton": {
+    "message": "复制链接",
+    "description": "Secondary action button label to copy the feed URL to the clipboard."
+  },
+  "copyUrlCopied": {
+    "message": "已复制",
+    "description": "Transient confirmation label after copying a feed URL."
+  }
+}

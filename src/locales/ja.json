@@ -284,7 +284,13 @@
     "actionTriageFilterUntriaged": "トリアージ絞り込み：未トリアージ",
     "actionTriageFilterLow": "トリアージ絞り込み：低スコア確認",
     "actionTriageToggleDrawer": "低スコア確認ドロワーの開閉",
-    "actionTriageRescue": "選択中の低スコア記事を救済"
+    "actionTriageRescue": "選択中の低スコア記事を救済",
+    "actionOpenHighlights": "ハイライト一覧を開く",
+    "actionReadAloud": "記事を読み上げる",
+    "actionToggleOutline": "記事の目次を切り替え",
+    "actionToggleTypography": "閲覧のタイポグラフィ",
+    "actionToggleTranslate": "翻訳 / 対訳表示を切り替え",
+    "actionKeyboardShortcuts": "キーボードショートカット"
   },
   "ai": {
     "title": "AIアシスタント",
@@ -987,6 +993,7 @@
       "refreshAll": "すべてのフィードを更新",
       "addFeed": "フィードを追加",
       "openSettings": "設定",
+      "keyboardShortcuts": "キーボードショートカット",
       "overlayTitle": "キーボードショートカット",
       "overlayHint": "? または Esc で閉じる"
     },
@@ -1360,6 +1367,7 @@
     "exportObsidianDone": "{{count}}件のハイライトを {{file}} に書き出しました",
     "obsidianNoVault": "先に 設定 → 連携 で Obsidian ボールトのパスを設定してください",
     "loadError": "ハイライトを読み込めませんでした",
+    "jumpNotFound": "現在の記事本文にこのハイライト箇所が見つかりません",
     "emptyTitle": "ハイライトはまだありません",
     "emptyHint": "記事を読んでいるときにテキストを選択すると、ハイライトやメモを残せます。",
     "noMatchesTitle": "一致するハイライトがありません",

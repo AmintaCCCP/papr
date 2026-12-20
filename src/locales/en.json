@@ -284,7 +284,13 @@
     "actionTriageFilterUntriaged": "Triage filter: untriaged",
     "actionTriageFilterLow": "Triage filter: low review",
     "actionTriageToggleDrawer": "Toggle low-score review drawer",
-    "actionTriageRescue": "Rescue selected low-score article"
+    "actionTriageRescue": "Rescue selected low-score article",
+    "actionOpenHighlights": "Open Highlights library",
+    "actionReadAloud": "Read article aloud",
+    "actionToggleOutline": "Toggle article outline",
+    "actionToggleTypography": "Reader typography",
+    "actionToggleTranslate": "Toggle translation / bilingual",
+    "actionKeyboardShortcuts": "Keyboard shortcuts"
   },
   "ai": {
     "title": "AI Assistant",
@@ -987,6 +993,7 @@
       "refreshAll": "Refresh all feeds",
       "addFeed": "Add feed",
       "openSettings": "Settings",
+      "keyboardShortcuts": "Keyboard shortcuts",
       "overlayTitle": "Keyboard shortcuts",
       "overlayHint": "Press ? or Esc to close"
     },
@@ -1360,6 +1367,7 @@
     "exportObsidianDone": "Exported {{count}} highlights to {{file}}",
     "obsidianNoVault": "Configure your Obsidian vault path in Settings → Integrations first",
     "loadError": "Couldn't load highlights",
+    "jumpNotFound": "Highlighted passage is not in the current article text",
     "emptyTitle": "No highlights yet",
     "emptyHint": "Select any passage while reading an article to highlight it and add notes.",
     "noMatchesTitle": "No matching highlights",

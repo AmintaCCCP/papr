@@ -136,11 +136,49 @@
   }
 
   /**
-   * Detect a well-known source feed from the page URL alone (no DOM needed for
-   * the path-based cases). `pageHtml` is optional and only consulted to
-   * resolve a YouTube vanity URL (`@handle`, `/c/`, `/user/`).
+   * True when the page exposes a verified Mastodon or ActivityPub signal:
+   * - explicit `isMastodon` flag,
+   * - `<meta name="generator" content="Mastodon ...">`,
+   * - `<link rel="alternate" type="application/activity+json">` (or ActivityStreams JSON-LD),
+   * - or a `rel="me"` link.
    */
-  function detectWellKnown(pageUrl, pageHtml) {
+  function hasMastodonSignal(signals) {
+    if (!signals || typeof signals !== "object") return false;
+    if (signals.isMastodon === true) return true;
+    if (
+      typeof signals.generator === "string" &&
+      signals.generator.toLowerCase().indexOf("mastodon") !== -1
+    ) {
+      return true;
+    }
+    if (signals.hasRelMe === true) return true;
+    if (Array.isArray(signals.links)) {
+      for (const link of signals.links) {
+        if (!link) continue;
+        const relTokens = (link.rel || "").toLowerCase().split(/\s+/);
+        const type = (link.type || "").toLowerCase().trim();
+        if (relTokens.includes("me")) return true;
+        if (
+          relTokens.includes("alternate") &&
+          (type === "application/activity+json" ||
+            type.indexOf("application/activity+json;") === 0 ||
+            (type.indexOf("application/ld+json") === 0 &&
+              type.indexOf("activitystreams") !== -1))
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Detect a well-known source feed from the page URL alone (no DOM needed for
+   * the path-based cases). `pageHtml` is optional and consulted to resolve
+   * YouTube vanity URLs (`@handle`, `/c/`, `/user/`) and `/watch` pages.
+   * `signals` is optional and required to confirm Mastodon `/@handle` pages.
+   */
+  function detectWellKnown(pageUrl, pageHtml, signals) {
     let url;
     try {
       url = new URL(pageUrl);
@@ -167,12 +205,13 @@
           };
         }
       }
-      const isVanity =
+      const needsChannelHtml =
         !!segments[0] &&
         (segments[0].charAt(0) === "@" ||
           segments[0] === "c" ||
-          segments[0] === "user");
-      if (isVanity && pageHtml) {
+          segments[0] === "user" ||
+          segments[0] === "watch");
+      if (needsChannelHtml && pageHtml) {
         const id = extractYoutubeChannelId(pageHtml);
         if (id) return youtubeChannelFeed(id);
       }
@@ -207,13 +246,17 @@
       return null;
     }
 
-    // ── Mastodon: a profile is exactly one "@"-prefixed path segment. ──
+    // ── Mastodon: a profile is exactly one "@"-prefixed path segment, gated
+    //    on verified Mastodon / ActivityPub page signals so non-Mastodon handle
+    //    sites (Medium, TikTok, Threads, Substack, CodePen, Figma) never emit
+    //    a false-positive synthetic `.rss` feed. ──
     if (
       segments.length === 1 &&
       segments[0].charAt(0) === "@" &&
       segments[0].length > 1
     ) {
       if (segments[0].slice(-4) === ".rss") return null;
+      if (!hasMastodonSignal(signals)) return null;
       return {
         title: segments[0],
         feedUrl: url.protocol + "//" + host + "/" + segments[0] + ".rss",
@@ -228,7 +271,7 @@
    * Top-level detection: combine declared feeds and well-known patterns into
    * a single deduplicated list. This is what the popup renders.
    *
-   * @param {{pageUrl:string,links?:Array,pageHtml?:string}} input
+   * @param {{pageUrl:string,links?:Array,pageHtml?:string,generator?:string,hasRelMe?:boolean,isMastodon?:boolean}} input
    * @returns {Array<{title:string,feedUrl:string,kind:string}>}
    */
   function detectFeeds(input) {
@@ -243,7 +286,14 @@
     };
     const declared = detectDeclaredFeeds(cfg.links, cfg.pageUrl);
     for (const f of declared) push(f);
-    push(detectWellKnown(cfg.pageUrl, cfg.pageHtml));
+    push(
+      detectWellKnown(cfg.pageUrl, cfg.pageHtml, {
+        links: cfg.links,
+        generator: cfg.generator,
+        hasRelMe: cfg.hasRelMe,
+        isMastodon: cfg.isMastodon,
+      }),
+    );
     return results;
   }
 
@@ -257,6 +307,7 @@
     detectDeclaredFeeds: detectDeclaredFeeds,
     detectWellKnown: detectWellKnown,
     extractYoutubeChannelId: extractYoutubeChannelId,
+    hasMastodonSignal: hasMastodonSignal,
     detectFeeds: detectFeeds,
     buildSubscribeLink: buildSubscribeLink,
     isYoutubeChannelId: isYoutubeChannelId,

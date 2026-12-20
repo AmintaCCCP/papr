@@ -19,6 +19,7 @@ import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import { currentListKey, loadedListRows } from "../lib/currentList";
 import { errorCode, errorText } from "../lib/errors";
 import { fullDate } from "../lib/feedMeta";
+import { probeHighlightVariant } from "../lib/highlightProbe";
 import { imageDataUrl } from "../lib/imageBytes";
 import { isComposingKey } from "../lib/ime";
 import {
@@ -27,6 +28,7 @@ import {
   parseIntegrations,
 } from "../lib/integrations";
 import { renderMarkdown } from "../lib/markdown";
+import { registerOverlayEscape } from "../lib/overlay";
 import {
   isParserSourceType,
   PARSER_META,
@@ -57,7 +59,7 @@ import {
 } from "../store";
 import { reportError, toast } from "../toast";
 import { useTranslationJobs } from "../translation";
-import type { ArticleDetail } from "../types";
+import type { ArticleDetail, Highlight } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
@@ -407,6 +409,12 @@ function Reader({ onToast }: Props) {
   // way — the in-frame hint points those back to "open in browser".
   const readerView = useUi((s) => s.readerView);
   const setReaderView = useUi((s) => s.setReaderView);
+  const pendingHighlightScroll = useUi((s) => s.pendingHighlightScroll);
+  const highlightJumpArticleRef = useRef<number | null>(null);
+  const probedHighlightArticleRef = useRef<number | null>(null);
+  if (id != null && pendingHighlightScroll?.articleId === id) {
+    highlightJumpArticleRef.current = id;
+  }
   const [tagPick, setTagPick] = useState<{ x: number; y: number } | null>(null);
   const [mutePopover, setMutePopover] = useState<{
     phrase: string;
@@ -991,6 +999,11 @@ function Reader({ onToast }: Props) {
     // the effect applies it). The auto-translate marker lives in
     // useAutoTranslateOnOpen and resets with its view state there.
     openModeAppliedRef.current = null;
+    highlightJumpArticleRef.current =
+      id != null && useUi.getState().pendingHighlightScroll?.articleId === id
+        ? id
+        : null;
+    probedHighlightArticleRef.current = null;
     // Scroll is NOT reset here — the layout effect below owns it in one place,
     // so a "return to previous article" restore (booked as
     // pendingRestoreScrollTop) can't be raced back to 0 after paint.
@@ -1033,9 +1046,25 @@ function Reader({ onToast }: Props) {
     if (!a || openMode === undefined || openModeAppliedRef.current === a.id)
       return;
     openModeAppliedRef.current = a.id;
-    if (openMode === "web" && a.url) setReaderView("web");
-    else setShowExtracted(openMode === "extracted");
+    const keepReaderForHighlight =
+      useUi.getState().pendingHighlightScroll?.articleId === a.id ||
+      highlightJumpArticleRef.current === a.id;
+    if (openMode === "web" && a.url) {
+      if (!keepReaderForHighlight) setReaderView("web");
+    } else if (probedHighlightArticleRef.current !== a.id) {
+      setShowExtracted(openMode === "extracted");
+    }
   }, [a, openMode]);
+
+  useEffect(() => {
+    if (
+      a &&
+      pendingHighlightScroll?.articleId === a.id &&
+      readerView !== "reader"
+    ) {
+      setReaderView("reader");
+    }
+  }, [a, pendingHighlightScroll, readerView, setReaderView]);
 
   // Drive the native original-page child webview (page_view.rs) while in web
   // mode. It floats above the DOM, so we measure the host rect and keep the
@@ -1471,6 +1500,43 @@ function Reader({ onToast }: Props) {
             ? `<p><em>${t("reader.translating")}</em></p>`
             : baseBody);
   const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
+  const probeHighlightVariantForArticle = useCallback(
+    (hl: Highlight): boolean => {
+      if (!a || hl.articleId !== a.id) return false;
+      const matched = probeHighlightVariant({
+        anchor: {
+          quote: hl.quote,
+          prefix: hl.prefix,
+          suffix: hl.suffix,
+          textOffset: hl.textOffset,
+        },
+        currentShowExtracted: showExtracted,
+        currentTranslationMode: translationMode,
+        feedHtml: a.contentHtml || "",
+        extractedHtml: hasExtracted ? a.extractedHtml || "" : "",
+        translatedHtml: translatedBody,
+        translatedBlocks,
+        transformHtml: rewriteTcoLinkText,
+      });
+      if (!matched) return false;
+      probedHighlightArticleRef.current = a.id;
+      if (matched.showExtracted !== showExtracted) {
+        setShowExtracted(matched.showExtracted);
+      }
+      if (matched.translationMode !== translationMode) {
+        setTranslationMode(matched.translationMode);
+      }
+      return true;
+    },
+    [
+      a,
+      hasExtracted,
+      showExtracted,
+      translationMode,
+      translatedBody,
+      translatedBlocks,
+    ],
+  );
   const rawDisplayBody =
     proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
   const displayBody =
@@ -1510,7 +1576,22 @@ function Reader({ onToast }: Props) {
     () => ({ __html: displayBody || noContentHtml }),
     [displayBody, noContentHtml],
   );
-  const ttsLangHint = isTranslatedView ? targetLang : undefined;
+  const hasBilingualBlocksInBody =
+    translationMode === "bilingual" &&
+    bilingualBody.includes("papr-bilingual-tr");
+  const isShowingTranslatedBody =
+    translationMode === "bilingual"
+      ? hasBilingualBlocksInBody || (!translating && Boolean(translatedBody))
+      : translationMode === "translation" && Boolean(translatedBody);
+  const ttsLangHint = isShowingTranslatedBody ? targetLang : undefined;
+  const ttsExtractOptions = useMemo(
+    () => ({
+      bilingualFilter: hasBilingualBlocksInBody
+        ? ("translated" as const)
+        : ("all" as const),
+    }),
+    [hasBilingualBlocksInBody],
+  );
   const ttsBodyKey = preparedBody;
   const hasReadableText = useMemo(() => {
     if (!preparedBody) return false;
@@ -1534,6 +1615,21 @@ function Reader({ onToast }: Props) {
     playerTrack.articleId === a.id &&
     playerTrack.bodyVersion === ttsBodyKey;
 
+  const activeArticleId = a?.id ?? null;
+  // Stop stale TTS playback when the open article's visible body changes
+  // (e.g. Original / Bilingual / Translation / Extracted Full Text) while
+  // leaving podcast tracks and other articles' TTS sessions untouched.
+  useEffect(() => {
+    if (
+      playerTrack?.kind === "tts" &&
+      activeArticleId !== null &&
+      playerTrack.articleId === activeArticleId &&
+      playerTrack.bodyVersion !== ttsBodyKey
+    ) {
+      usePlayer.getState().close();
+    }
+  }, [playerTrack, activeArticleId, ttsBodyKey]);
+
   const startOrToggleReadAloud = () => {
     if (!a || !hasReadableText) return;
     if (readerView === "web") {
@@ -1541,10 +1637,16 @@ function Reader({ onToast }: Props) {
     }
     const sentences =
       readerView === "reader" && bodyRef.current
-        ? extractSentencesFromElement(bodyRef.current, ttsLangHint).map(
-            (s) => s.text,
-          )
-        : extractSentencesFromHtml(preparedBody, ttsLangHint);
+        ? extractSentencesFromElement(
+            bodyRef.current,
+            ttsLangHint,
+            ttsExtractOptions,
+          ).map((s) => s.text)
+        : extractSentencesFromHtml(
+            preparedBody,
+            ttsLangHint,
+            ttsExtractOptions,
+          );
     if (sentences.length === 0) return;
     playTrack({
       kind: "tts",
@@ -1576,7 +1678,11 @@ function Reader({ onToast }: Props) {
     if (!el) return;
 
     const rebuild = () => {
-      ttsSentencesRef.current = extractSentencesFromElement(el, ttsLangHint);
+      ttsSentencesRef.current = extractSentencesFromElement(
+        el,
+        ttsLangHint,
+        ttsExtractOptions,
+      );
       setTtsDomVersion((v) => v + 1);
     };
     rebuild();
@@ -1597,7 +1703,14 @@ function Reader({ onToast }: Props) {
       clearTtsHighlight();
       clearTtsOverlay();
     };
-  }, [isTtsForArticle, readerView, displayBody, ttsLangHint, clearTtsOverlay]);
+  }, [
+    isTtsForArticle,
+    readerView,
+    displayBody,
+    ttsLangHint,
+    ttsExtractOptions,
+    clearTtsOverlay,
+  ]);
 
   // Highlight the active sentence non-destructively (CSS Custom Highlight API
   // with coordinate-overlay fallback) and smoothly auto-scroll it into view.
@@ -1618,7 +1731,11 @@ function Reader({ onToast }: Props) {
       !candidate.startNode.isConnected ||
       !candidate.endNode.isConnected
     ) {
-      sentences = extractSentencesFromElement(el, ttsLangHint);
+      sentences = extractSentencesFromElement(
+        el,
+        ttsLangHint,
+        ttsExtractOptions,
+      );
       ttsSentencesRef.current = sentences;
     }
     const active = sentences[ttsSentenceIndex];
@@ -1691,6 +1808,7 @@ function Reader({ onToast }: Props) {
     playerPlaying,
     ttsDomVersion,
     ttsLangHint,
+    ttsExtractOptions,
     clearTtsOverlay,
   ]);
   // Whether the body already opens with its own image/video — if so, the hero
@@ -1996,13 +2114,10 @@ function Reader({ onToast }: Props) {
   // Dismiss the outline popover on Escape or outside click.
   useEffect(() => {
     if (!outlineOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setOutlineOpen(false);
-        outlineBtnRef.current?.focus();
-      }
-    };
+    const unregisterEscape = registerOverlayEscape(() => {
+      setOutlineOpen(false);
+      outlineBtnRef.current?.focus();
+    });
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -2014,13 +2129,74 @@ function Reader({ onToast }: Props) {
       }
       setOutlineOpen(false);
     };
-    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("mousedown", onMouseDown);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
+      unregisterEscape();
       window.removeEventListener("mousedown", onMouseDown);
     };
   }, [outlineOpen]);
+
+  // Listen for article-scoped Command Palette actions dispatched from App.tsx.
+  const readerCmdRef = useRef({
+    readAloud: () => {},
+    toggleOutline: () => {},
+    toggleTypography: () => {},
+    toggleTranslate: () => {},
+  });
+  readerCmdRef.current = {
+    readAloud: () => {
+      startOrToggleReadAloud();
+    },
+    toggleOutline: () => {
+      if (readerView === "web") return;
+      if (outlineHeadingsRef.current.length >= 2) {
+        setOutlineOpen((v) => !v);
+      }
+    },
+    toggleTypography: () => {
+      if (!a) return;
+      setTypoOpen((v) => !v);
+    },
+    toggleTranslate: () => {
+      if (!a || !canTranslate) return;
+      if (isTranslatedView) {
+        setTranslationMode("original");
+      } else if (cachedValid) {
+        setTranslationMode(preferredTranslationMode);
+      } else {
+        startTranslate(a.id, targetLang, engine, false);
+        setTranslationMode((cur) =>
+          cur === "original" ? preferredTranslationMode : cur,
+        );
+      }
+    },
+  };
+
+  useEffect(() => {
+    const onReadAloud = () => readerCmdRef.current.readAloud();
+    const onToggleOutline = () => readerCmdRef.current.toggleOutline();
+    const onToggleTypography = () => readerCmdRef.current.toggleTypography();
+    const onToggleTranslate = () => readerCmdRef.current.toggleTranslate();
+    window.addEventListener("papr:reader-read-aloud", onReadAloud);
+    window.addEventListener("papr:reader-toggle-outline", onToggleOutline);
+    window.addEventListener(
+      "papr:reader-toggle-typography",
+      onToggleTypography,
+    );
+    window.addEventListener("papr:reader-toggle-translate", onToggleTranslate);
+    return () => {
+      window.removeEventListener("papr:reader-read-aloud", onReadAloud);
+      window.removeEventListener("papr:reader-toggle-outline", onToggleOutline);
+      window.removeEventListener(
+        "papr:reader-toggle-typography",
+        onToggleTypography,
+      );
+      window.removeEventListener(
+        "papr:reader-toggle-translate",
+        onToggleTranslate,
+      );
+    };
+  }, []);
 
   const onScroll = () => {
     syncScrollState();
@@ -2379,7 +2555,11 @@ function Reader({ onToast }: Props) {
       if (!sel || sel.isCollapsed) {
         let sentences = ttsSentencesRef.current;
         if (sentences.length === 0 || !sentences[0].startNode.isConnected) {
-          sentences = extractSentencesFromElement(root, ttsLangHint);
+          sentences = extractSentencesFromElement(
+            root,
+            ttsLangHint,
+            ttsExtractOptions,
+          );
           ttsSentencesRef.current = sentences;
         }
         const hit = findSentenceAtPoint(
@@ -2885,6 +3065,7 @@ function Reader({ onToast }: Props) {
           onMutePhrase={(phrase, pos) =>
             setMutePopover({ phrase, x: pos.x, y: pos.y })
           }
+          onProbeHighlightVariant={probeHighlightVariantForArticle}
         />
         {readerView !== "web" && outlineHeadings.length >= 2 && (
           <button
@@ -2974,6 +3155,7 @@ function Reader({ onToast }: Props) {
           id="reader-outline-popover"
           ref={outlinePopoverRef}
           className="reader-outline"
+          data-papr-overlay="popover"
           aria-label={t("reader.outlineLabel")}
         >
           <div className="reader-outline-header">
