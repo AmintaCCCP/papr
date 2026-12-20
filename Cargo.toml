@@ -60,6 +60,9 @@ toon-format = { version = "0.5", default-features = false }
 ort = { version = "=2.0.0-rc.15", features = ["std", "download-binaries", "copy-dylibs", "tls-native", "api-31"] }
 tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 async-trait = "0.1"
+# Pure-Rust cross-platform system font discovery (macOS, Windows, Linux) for
+# the desktop custom reading font picker — no C/fontconfig system libs needed.
+fontdb = "0.23"
 
 # The desktop bundle is size-optimized and stripped; the agent CLI inherits the
 # same release profile (one static binary to drop on an agent's PATH).

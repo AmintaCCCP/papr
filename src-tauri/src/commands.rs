@@ -54,6 +54,18 @@ pub fn set_native_backing(window: tauri::WebviewWindow, r: u8, g: u8, b: u8) {
     crate::backing::apply(&window, r, g, b);
 }
 
+/// Enumerate locally installed system font families for the desktop custom
+/// reading font picker. Runs on a blocking thread so scanning font directories
+/// never stalls the async runtime, and degrades gracefully to an empty list.
+#[tauri::command]
+pub async fn list_system_fonts() -> AppResult<Vec<String>> {
+    Ok(
+        tokio::task::spawn_blocking(papr_core::fonts::list_system_fonts)
+            .await
+            .unwrap_or_default(),
+    )
+}
+
 // ─────────────────────────── folders ───────────────────────────
 
 #[tauri::command]

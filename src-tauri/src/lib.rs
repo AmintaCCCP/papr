@@ -294,6 +294,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::list_system_fonts,
             commands::list_folders,
             commands::create_folder,
             commands::rename_folder,

@@ -27,8 +27,8 @@
   --hl-blue: #3872a8;
   --hl-pink: #b84a68;
   --hl-purple: #7d58a8;
-  --ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans", sans-serif;
-  --serif: Georgia, "Iowan Old Style", "Songti SC", "Hiragino Mincho ProN", serif;
+  --ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans", "Noto Sans CJK SC", "Noto Sans", Roboto, sans-serif;
+  --serif: Georgia, "Iowan Old Style", "Songti SC", "Hiragino Mincho ProN", "Noto Serif CJK SC", "Noto Serif", serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --reader-font: var(--serif);
   --reader-size: 17px;

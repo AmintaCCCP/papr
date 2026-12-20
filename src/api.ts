@@ -69,6 +69,7 @@ import type {
 } from "./types";
 
 // ── folders ──
+export const listSystemFonts = () => invoke<string[]>("list_system_fonts");
 export const listFolders = () => invoke<Folder[]>("list_folders");
 export const createFolder = (name: string) =>
   invoke<number>("create_folder", { name });

@@ -1844,13 +1844,8 @@ fn reader_typography_setting(conn: &rusqlite::Connection) -> Value {
     let reader_custom_font: String = obj
         .and_then(|o| o.get("readerCustomFont"))
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, ';' | '{' | '}' | '\\' | '"' | '\'' | '`' | '(' | ')' | '<' | '>'))
-        .take(80)
-        .collect::<String>()
-        .trim()
-        .to_string();
+        .map(papr_core::fonts::sanitize_font_name)
+        .unwrap_or_default();
     let reader_size = obj
         .and_then(|o| o.get("readerSize"))
         .and_then(|v| v.as_i64())

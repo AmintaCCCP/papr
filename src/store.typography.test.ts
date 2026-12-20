@@ -40,6 +40,12 @@ describe("reader typography store", () => {
     expect(
       resolveReaderFontStack("custom", "Iowan Old Style, PingFang SC"),
     ).toBe(`"Iowan Old Style", "PingFang SC", var(--serif)`);
+    expect(
+      resolveReaderFontStack(
+        "custom",
+        "Georgia, georgia, -apple-system, sans-serif",
+      ),
+    ).toBe(`"Georgia", -apple-system, sans-serif, var(--serif)`);
     expect(resolveReaderFontStack("mono", "Ignored")).toBe("var(--mono)");
   });
 

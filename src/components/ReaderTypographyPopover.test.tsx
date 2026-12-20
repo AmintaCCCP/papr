@@ -70,6 +70,12 @@ vi.mock("../api", async (importOriginal) => {
     ),
     setSetting: vi.fn(async () => {}),
     listTopics: vi.fn(async () => []),
+    listSystemFonts: vi.fn(async () => [
+      "Atkinson Hyperlegible",
+      "Georgia",
+      "LXGW WenKai",
+      "PingFang SC",
+    ]),
     openPageView: vi.fn(async () => {}),
     closePageView: vi.fn(async () => {}),
     setPageViewBounds: vi.fn(async () => {}),
@@ -203,5 +209,38 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     expect(screen.getByRole("dialog")).toBeTruthy();
     fireEvent.mouseDown(document.body);
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("enumerates, filters, and selects local system fonts inside the Aa popover", async () => {
+    const { container } = renderReader();
+
+    await waitFor(() => {
+      expect(screen.getByText("Typography and Code")).toBeTruthy();
+    });
+
+    const aaBtn = container.querySelector(".tb-btn.tb-aa") as HTMLButtonElement;
+    fireEvent.click(aaBtn);
+
+    const dialog = screen.getByRole("dialog");
+    const customBtn = dialog.querySelector(
+      'button[data-font="custom"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(customBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: "LXGW WenKai" })).toBeTruthy();
+    });
+
+    const searchInput = dialog.querySelector(
+      ".custom-font-search",
+    ) as HTMLInputElement;
+    expect(searchInput).toBeTruthy();
+    fireEvent.change(searchInput, { target: { value: "wenkai" } });
+
+    expect(screen.getByRole("option", { name: "LXGW WenKai" })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: "Georgia" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("option", { name: "LXGW WenKai" }));
+    expect(useUi.getState().readerCustomFont).toBe("LXGW WenKai");
   });
 });

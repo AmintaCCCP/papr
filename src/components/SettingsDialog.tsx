@@ -93,6 +93,7 @@ import {
   RULE_OPERATORS,
 } from "../types";
 import ConfirmDialog from "./ConfirmDialog";
+import CustomFontPicker from "./CustomFontPicker";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
@@ -884,15 +885,16 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
           />
         </Row>
         {readerFont === "custom" && (
-          <Row label={t("settings.reading.customFontLabel")}>
-            <input
-              type="text"
-              className="s-input"
-              placeholder={t("settings.reading.customFontPlaceholder")}
+          <div className="custom-font-settings-block">
+            <div className="settings-row-label">
+              {t("settings.reading.customFontLabel")}
+            </div>
+            <CustomFontPicker
+              variant="settings"
               value={readerCustomFont}
-              onChange={(e) => setReaderCustomFont(e.target.value)}
+              onChange={setReaderCustomFont}
             />
-          </Row>
+          </div>
         )}
         <Row label={t("settings.reading.fontSize")}>
           <Slider

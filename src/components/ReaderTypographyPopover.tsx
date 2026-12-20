@@ -14,6 +14,7 @@ import {
   type ReaderFont,
   useUi,
 } from "../store";
+import CustomFontPicker from "./CustomFontPicker";
 
 interface Props {
   anchorRef: RefObject<HTMLButtonElement | null>;
@@ -71,7 +72,16 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
     };
     updatePosition();
     window.addEventListener("resize", updatePosition);
-    return () => window.removeEventListener("resize", updatePosition);
+    const pop = popRef.current;
+    const ro =
+      typeof ResizeObserver !== "undefined" && pop
+        ? new ResizeObserver(updatePosition)
+        : null;
+    if (ro && pop) ro.observe(pop);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      ro?.disconnect();
+    };
   }, [anchorRef]);
 
   useEffect(() => {
@@ -149,13 +159,10 @@ export default function ReaderTypographyPopover({ anchorRef, onClose }: Props) {
           ))}
         </div>
         {readerFont === "custom" && (
-          <input
-            type="text"
-            className="reader-typo-custom-input"
-            aria-label={t("settings.reading.customFontLabel")}
-            placeholder={t("settings.reading.customFontPlaceholder")}
+          <CustomFontPicker
+            variant="popover"
             value={readerCustomFont}
-            onChange={(e) => setReaderCustomFont(e.target.value)}
+            onChange={setReaderCustomFont}
           />
         )}
       </div>
