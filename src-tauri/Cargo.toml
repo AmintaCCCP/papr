@@ -75,12 +75,12 @@ lol_html = { workspace = true }
 chrono = { workspace = true }
 log = { workspace = true }
 rand = { workspace = true }
-# Local mobile web server (LAN HTTP + API)
-hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
-http = "1"
-http-body-util = "0.1"
-bytes = "1"
+# Local mobile web server (LAN HTTP + API) and MCP HTTP server
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
 # integrations: HTML→Markdown for Outline / Obsidian, Basic auth for
 # Instapaper, encodeURIComponent-style templating for custom webhooks.
 htmd = "0.5.6"

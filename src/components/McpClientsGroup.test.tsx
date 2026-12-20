@@ -3,13 +3,16 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
-import type { McpSetupStatus } from "../types";
+import type { McpHttpServerStatus, McpSetupStatus } from "../types";
 import McpClientsGroup from "./McpClientsGroup";
 
 const h = vi.hoisted(() => ({
   mcpGetStatus: vi.fn(),
   mcpConnectClient: vi.fn(),
   mcpGetConfigSnippet: vi.fn(),
+  mcpHttpStatus: vi.fn(),
+  mcpHttpStart: vi.fn(),
+  mcpHttpStop: vi.fn(),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -19,8 +22,24 @@ vi.mock("../api", async (importOriginal) => {
     mcpGetStatus: h.mcpGetStatus,
     mcpConnectClient: h.mcpConnectClient,
     mcpGetConfigSnippet: h.mcpGetConfigSnippet,
+    mcpHttpStatus: h.mcpHttpStatus,
+    mcpHttpStart: h.mcpHttpStart,
+    mcpHttpStop: h.mcpHttpStop,
   };
 });
+
+function makeHttpStatus(
+  overrides?: Partial<McpHttpServerStatus>,
+): McpHttpServerStatus {
+  return {
+    running: false,
+    host: "127.0.0.1",
+    port: 14321,
+    url: "http://127.0.0.1:14321/mcp",
+    allowWrites: false,
+    ...overrides,
+  };
+}
 
 function makeStatus(overrides?: Partial<McpSetupStatus>): McpSetupStatus {
   return {
@@ -126,6 +145,9 @@ beforeEach(async () => {
   await i18n.changeLanguage("en");
   h.mcpGetStatus.mockReset().mockResolvedValue(makeStatus());
   h.mcpConnectClient.mockReset();
+  h.mcpHttpStatus.mockReset().mockResolvedValue(makeHttpStatus());
+  h.mcpHttpStart.mockReset();
+  h.mcpHttpStop.mockReset();
   h.mcpGetConfigSnippet
     .mockReset()
     .mockImplementation(async (allowWrites: boolean) =>
@@ -344,6 +366,94 @@ describe("McpClientsGroup", () => {
 
     await waitFor(() => {
       expect(getByRole("alert").textContent).toContain("is not valid JSON");
+    });
+  });
+
+  it("starts and stops the local MCP HTTP server and copies the endpoint URL", async () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    h.mcpHttpStart.mockResolvedValue(
+      makeHttpStatus({
+        running: true,
+        port: 14325,
+        url: "http://127.0.0.1:14325/mcp",
+        allowWrites: true,
+      }),
+    );
+    h.mcpHttpStop.mockResolvedValue(
+      makeHttpStatus({
+        running: false,
+        port: 14325,
+        url: "http://127.0.0.1:14325/mcp",
+        allowWrites: true,
+      }),
+    );
+
+    const { getByText, getByLabelText } = renderGroup();
+    await waitFor(() => {
+      expect(getByText("Start server")).toBeTruthy();
+    });
+
+    const portInput = getByLabelText("Port") as HTMLInputElement;
+    fireEvent.change(portInput, { target: { value: "14325" } });
+    fireEvent.click(getByText("Allow writes"));
+    fireEvent.click(getByText("Start server"));
+
+    await waitFor(() => {
+      expect(h.mcpHttpStart).toHaveBeenCalledWith(14325, true);
+      expect(getByText("http://127.0.0.1:14325/mcp")).toBeTruthy();
+      expect(getByText("Running · Allow writes")).toBeTruthy();
+    });
+
+    fireEvent.click(getByText("Copy URL"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("http://127.0.0.1:14325/mcp");
+    });
+
+    fireEvent.click(getByText("Stop"));
+    await waitFor(() => {
+      expect(h.mcpHttpStop).toHaveBeenCalledTimes(1);
+      expect(getByText("Stopped")).toBeTruthy();
+    });
+  });
+
+  it("switches Copy JSON config to HTTP snippet and copies it", async () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+    h.mcpHttpStatus.mockResolvedValue(
+      makeHttpStatus({
+        running: true,
+        port: 14321,
+        url: "http://127.0.0.1:14321/mcp",
+      }),
+    );
+
+    const { getByText } = renderGroup();
+    await waitFor(() => {
+      expect(getByText("Copy JSON config")).toBeTruthy();
+    });
+
+    fireEvent.click(getByText("Copy JSON config"));
+    fireEvent.click(getByText("HTTP"));
+
+    await waitFor(() => {
+      expect(getByText(/"type": "http"/)).toBeTruthy();
+      expect(getByText(/"url": "http:\/\/127.0.0.1:14321\/mcp"/)).toBeTruthy();
+    });
+
+    fireEvent.click(getByText("Copy JSON"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledTimes(1);
+      expect(writeText.mock.calls[0]?.[0]).toContain(
+        '"url": "http://127.0.0.1:14321/mcp"',
+      );
     });
   });
 });

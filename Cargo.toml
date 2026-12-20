@@ -63,6 +63,13 @@ async-trait = "0.1"
 # Pure-Rust cross-platform system font discovery (macOS, Windows, Linux) for
 # the desktop custom reading font picker — no C/fontconfig system libs needed.
 fontdb = "0.23"
+# Shared local HTTP server stack (used by papr-core's MCP Streamable HTTP
+# server and src-tauri's LAN mobile web server).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
 
 # The desktop bundle is size-optimized and stripped; the agent CLI inherits the
 # same release profile (one static binary to drop on an agent's PATH).

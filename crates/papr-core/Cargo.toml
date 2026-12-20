@@ -43,6 +43,11 @@ ort = { workspace = true, optional = true }
 tokenizers = { workspace = true, optional = true }
 async-trait.workspace = true
 fontdb.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
 
 # Rule conditions: the `regex` operator compiles user patterns (memoised in
 # `models::RuleCondition::compile`, shared with the SQL `regexp()` function).
