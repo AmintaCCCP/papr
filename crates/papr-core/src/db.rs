@@ -6066,9 +6066,7 @@ pub fn list_all_highlights_page(
     Ok(rows)
 }
 
-fn highlight_with_article_row(
-    r: &rusqlite::Row<'_>,
-) -> rusqlite::Result<HighlightWithArticle> {
+fn highlight_with_article_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HighlightWithArticle> {
     Ok(HighlightWithArticle {
         highlight: row_to_highlight(r)?,
         article_title: r.get(9)?,
@@ -6102,10 +6100,8 @@ pub fn list_all_highlights_cursor(
                 "{BASE} WHERE (h.created_at, h.id) < (?1, ?2)
                  ORDER BY h.created_at DESC, h.id DESC LIMIT ?3"
             ))?;
-            let rows = stmt.query_map(
-                params![created_at, id, limit],
-                highlight_with_article_row,
-            )?;
+            let rows =
+                stmt.query_map(params![created_at, id, limit], highlight_with_article_row)?;
             for row in rows {
                 out.push(row?);
             }
