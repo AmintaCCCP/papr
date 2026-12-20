@@ -5,6 +5,7 @@ import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { i18nReady, startupLang } from "./i18n";
 import { isMac } from "./lib/platform";
+import { initScrollActivity } from "./lib/scrollActivity";
 // Bundle the UI / reader fonts so Windows and Linux render with the
 // same letterforms macOS sees, instead of falling through to Arial / DejaVu.
 // Variable-weight woff2 — one file per family covers every weight the styles
@@ -26,6 +27,7 @@ import "./styles.css";
 // from the very first frame — otherwise Win/Linux would briefly show 38px of
 // dead space at the top before a layout-shifting effect runs.
 document.documentElement.dataset.platform = isMac ? "mac" : "other";
+initScrollActivity();
 
 // Suppress the webview's default context menu — its "Reload / Back / Inspect"
 // entries belong to a browser, not a finished app. Editable surfaces still get

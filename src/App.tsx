@@ -35,6 +35,7 @@ import {
   type SettingsSectionId,
 } from "./lib/settingsNav";
 import { checkForUpdates } from "./lib/updater";
+import { usePlayer } from "./player";
 import type { Palette, ResolvedMode } from "./store";
 import {
   PANEL_BOUNDS,
@@ -1109,7 +1110,9 @@ export default function App() {
             </>
           )}
         </div>
-        <PlayerBar />
+        <PlayerBarBoundary>
+          <PlayerBar />
+        </PlayerBarBoundary>
       </div>
 
       <ErrorBoundary
@@ -1294,6 +1297,26 @@ function AIChatBoundary({
   const selectedArticleId = useUi((s) => s.selectedArticleId);
   return (
     <ErrorBoundary variant="pane" resetKeys={[aiChatOpen, selectedArticleId]}>
+      {children}
+    </ErrorBoundary>
+  );
+}
+
+function PlayerBarBoundary({ children }: { children: React.ReactNode }) {
+  const track = usePlayer((s) => s.track);
+  const trackKey =
+    track?.kind === "audio"
+      ? track.src
+      : track?.kind === "tts"
+        ? track.bodyVersion
+        : null;
+  return (
+    <ErrorBoundary
+      variant="pane"
+      className="pane-error--player"
+      resetKeys={[track?.kind ?? null, track?.articleId ?? null, trackKey]}
+      onDismiss={() => usePlayer.getState().close()}
+    >
       {children}
     </ErrorBoundary>
   );
