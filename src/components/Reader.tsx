@@ -60,6 +60,11 @@ import {
   hasReadableTextInElement,
   hasReadableTextInHtml,
 } from "../lib/tts";
+import {
+  buildYoutubeEmbedConfig,
+  extractYoutubeId,
+  shouldUseYoutubeEmbedBridge,
+} from "../lib/youtube";
 import { type AudioTrack, usePlayer } from "../player";
 import {
   type PodcastTab,
@@ -92,13 +97,6 @@ interface Props {
  *  cost (the backend gives the call the 2048-token chat budget for it). Rows
  *  beyond the scored slice keep their own relative order (applyIdOrder). */
 const IMPORTANCE_SCORE_LIMIT = 40;
-
-function youtubeId(url: string | null): string | null {
-  if (!url) return null;
-  const m =
-    url.match(/[?&]v=([\w-]{11})/) || url.match(/youtu\.be\/([\w-]{11})/);
-  return m ? m[1] : null;
-}
 
 function formatYtTimestamp(totalSeconds: number): string {
   const s = Math.max(0, Math.floor(totalSeconds));
@@ -2584,31 +2582,52 @@ function Reader({ onToast }: Props) {
     }
   }, [a, undoingMerge, actions, onToast, t]);
 
+  const ytId = a?.sourceType === "youtube" ? extractYoutubeId(a.url) : null;
+  const useYtBridge = shouldUseYoutubeEmbedBridge();
+  const ytEmbedOriginQuery = useQuery({
+    queryKey: ["youtube-embed-origin"],
+    queryFn: api.getYoutubeEmbedOrigin,
+    enabled: Boolean(ytId) && useYtBridge,
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: Number.POSITIVE_INFINITY,
+    retry: false,
+  });
+  const ytBridgePending = useYtBridge && ytEmbedOriginQuery.isPending;
+  const ytEmbed = ytId
+    ? buildYoutubeEmbedConfig(
+        ytId,
+        useYtBridge ? (ytEmbedOriginQuery.data ?? null) : null,
+      )
+    : null;
+  const ytTargetOrigin = ytEmbed?.targetOrigin ?? null;
+
   // Article-body clicks: transcript timestamp buttons seek the embedded YouTube
   // player in place; an image opens the full-screen viewer (issue #87), with
   // the article's other images available for ← / → navigation; anything else
   // falls through to the link handler (in-page anchors, external links).
-  const seekYoutubePlayer = useCallback((seconds: number) => {
-    const win = ytIframeRef.current?.contentWindow;
-    if (!win) return;
-    const origin = "https://www.youtube-nocookie.com";
-    win.postMessage(
-      JSON.stringify({
-        event: "command",
-        func: "seekTo",
-        args: [seconds, true],
-      }),
-      origin,
-    );
-    win.postMessage(
-      JSON.stringify({
-        event: "command",
-        func: "playVideo",
-        args: [],
-      }),
-      origin,
-    );
-  }, []);
+  const seekYoutubePlayer = useCallback(
+    (seconds: number) => {
+      const win = ytIframeRef.current?.contentWindow;
+      if (!win || !ytTargetOrigin) return;
+      win.postMessage(
+        JSON.stringify({
+          event: "command",
+          func: "seekTo",
+          args: [seconds, true],
+        }),
+        ytTargetOrigin,
+      );
+      win.postMessage(
+        JSON.stringify({
+          event: "command",
+          func: "playVideo",
+          args: [],
+        }),
+        ytTargetOrigin,
+      );
+    },
+    [ytTargetOrigin],
+  );
 
   // Reset the active transcript cue when switching articles.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset cue highlight whenever the displayed article changes
@@ -2616,7 +2635,6 @@ function Reader({ onToast }: Props) {
     setActiveYtSec(null);
   }, [a?.id]);
 
-  const ytId = a?.sourceType === "youtube" ? youtubeId(a.url) : null;
   const hasYtTranscript =
     Boolean(ytId) &&
     hasExtracted &&
@@ -4045,26 +4063,32 @@ function Reader({ onToast }: Props) {
                         </button>
                       </div>
                     </div>
-                    <iframe
-                      key="yt-iframe"
-                      ref={ytIframeRef}
-                      className="reader-yt-frame"
-                      // Privacy-enhanced host: YouTube sets no tracking cookies
-                      // until the viewer actually starts the video. `enablejsapi=1`
-                      // allows jump-to-time `seekTo` commands via `postMessage`
-                      // without reloading the iframe or reader.
-                      src={`https://www.youtube-nocookie.com/embed/${ytId}?enablejsapi=1&rel=0`}
-                      title={a.title}
-                      referrerPolicy="strict-origin-when-cross-origin"
-                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                      allowFullScreen
-                      onLoad={() => {
-                        ytIframeRef.current?.contentWindow?.postMessage(
-                          JSON.stringify({ event: "listening" }),
-                          "https://www.youtube-nocookie.com",
-                        );
-                      }}
-                    />
+                    {ytBridgePending || !ytEmbed ? (
+                      <div className="reader-yt-frame" aria-busy="true" />
+                    ) : (
+                      <iframe
+                        key="yt-iframe"
+                        ref={ytIframeRef}
+                        className="reader-yt-frame"
+                        // Privacy-enhanced host (routed through the local
+                        // loopback HTTP bridge in Tauri so YouTube receives a
+                        // valid HTTP Referer and avoids Error 153 under
+                        // `tauri://localhost`). `enablejsapi=1` allows
+                        // jump-to-time `seekTo` commands via `postMessage`
+                        // without reloading the iframe or reader.
+                        src={ytEmbed.src}
+                        title={a.title}
+                        referrerPolicy="strict-origin-when-cross-origin"
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+                        allowFullScreen
+                        onLoad={() => {
+                          ytIframeRef.current?.contentWindow?.postMessage(
+                            JSON.stringify({ event: "listening" }),
+                            ytEmbed.targetOrigin,
+                          );
+                        }}
+                      />
+                    )}
                   </div>
                 </div>
                 {(() => {

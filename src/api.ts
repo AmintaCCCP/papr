@@ -100,6 +100,12 @@ export const fetchImage = (url: string, pageUrl?: string | null) =>
 export const saveImage = (url: string, pageUrl?: string | null) =>
   invoke<boolean>("save_image", { url, pageUrl: pageUrl ?? null });
 
+/** Return the local loopback HTTP bridge origin (`http://127.0.0.1:<port>`)
+ *  used to host embedded YouTube players with a valid HTTP `Referer` header
+ *  when running under Tauri's `tauri://localhost` origin. */
+export const getYoutubeEmbedOrigin = () =>
+  invoke<string>("get_youtube_embed_origin");
+
 // ── feeds ──
 export const listFeeds = () => invoke<Feed[]>("list_feeds");
 export const addFeed = (url: string, folderId: number | null) =>

@@ -28,6 +28,7 @@ mod state;
 mod translate;
 mod tray;
 mod web_server;
+mod yt_embed;
 
 use ingestion::discovery::{self, DeepLink};
 use state::AppState;
@@ -486,6 +487,7 @@ pub fn run() {
             web_server::web_server_start,
             web_server::web_server_stop,
             web_server::web_server_refresh_pair_code,
+            yt_embed::get_youtube_embed_origin,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Papr")
@@ -495,6 +497,7 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 web_server::stop_server_sync(app_handle);
                 mcp_server::stop_server_sync(app_handle);
+                yt_embed::stop_server_sync(app_handle);
                 let engine = app_handle.state::<AppState>().engine.clone();
                 tauri::async_runtime::block_on(engine.shutdown());
             }
