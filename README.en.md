@@ -6,18 +6,18 @@
 
 # Papr
 
-**A local-first RSS reader, built for reading in the AI era.**
+**A local-first RSS & podcast reader, built for reading in the AI era.**
 
-Upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) went dormant after v0.16.1; **this fork keeps actively building on the same baseline** — AI dedup & merge, non-destructive AI triage, automatic topic categorization, hybrid semantic search, daily briefings, a global AI assistant, zero-key Ollama & budget guardrails, a rule engine, native social parsers, a local RSSHub engine, keyless translation, mobile PWA, and one-click export.
+Upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) went dormant after v0.16.1; **this fork keeps actively building on the same baseline** — MCP server (`stdio` + Streamable HTTP) with interactive AI client setup, podcast discovery & bilingual study (with local/cloud ASR fallback), YouTube inline transcript & native mini-player, block-aligned bilingual reading & local font picker, AI dedup & merge, automatic topic categorization, non-destructive AI triage, hybrid semantic search, daily briefings & global AI assistant, CSS selector HTML feeds, timed mute rules, Eagle one-click image saving & export integrations, and full mobile PWA parity.
 
 <p>
   <img src="https://img.shields.io/badge/Data_Storage-100%25_Local-2ea44f?style=flat&logo=sqlite&logoColor=white" alt="100% Local Data" />
-  <img src="https://img.shields.io/badge/AI-Multi--Model-0969da?style=flat&logo=openai&logoColor=white" alt="Multi-Model AI" />
+  <img src="https://img.shields.io/badge/AI-Multi--Model_%2B_MCP-0969da?style=flat&logo=openai&logoColor=white" alt="Multi-Model AI & MCP" />
   <img src="https://img.shields.io/badge/Platform-macOS_%7C_Windows_%7C_Linux-6e40c9?style=flat&logo=rust&logoColor=white" alt="All Platforms" />
-  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg?logo=data:image/svg%2bxml;base64,DQo8c3ZnIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgd2lkdGg9IjEwMCIgaGVpZ2h0PSIxMDAiPjxwYXRoIGQ9Ik00Ni44Mi0uMDU1aDYuMjVxMjMuOTY5IDIuMDYyIDM4IDIxLjQyNmM1LjI1OCA3LjY3NiA4LjIxNSAxNi4xNTYgOC44NzUgMjUuNDV2Ni4yNXEtMi4wNjQgMjMuOTY4LTIxLjQzIDM4LTExLjUxMiA3Ljg4NS0yNS40NDUgOC44NzRoLTYuMjVxLTIzLjk3LTIuMDY0LTM4LjAwNC0yMS40M1EuOTcxIDY3LjA1Ni0uMDU0IDUzLjE4di02LjQ3M0MxLjM2MiAzMC43ODEgOC41MDMgMTguMTQ4IDIxLjM3IDguODE3IDI5LjA0NyAzLjU2MiAzNy41MjcuNjA0IDQ2LjgyMS0uMDU2IiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZWNlY2VjO2ZpbGwtb3BhY2l0eToxIi8+PHBhdGggZD0iTTQ3LjI2NiAyLjk1N3EyMi41My0uNjUgMzcuNzc3IDE1LjczOGE0OS43IDQ5LjcgMCAwIDEgNi44NjcgMTAuMTU3cS00MS45NjQuMjIyLTgzLjkzIDAgOS43NS0xOC42MTYgMzAuMDI0LTI0LjM4N2E2MSA2MSAwIDAgMSA5LjI2Mi0xLjUwOCIgc3R5bGU9InN0cm9rZTpub25lO2ZpbGwtcnVsZTpldmVub2RkO2ZpbGw6IzE5MTkxOTtmaWxsLW9wYWNpdHk6MSIvPjxwYXRoIGQ9Ik03Ljk4IDcwLjkyNmMyNy45NzctLjAzNSA1NS45NTQgMCA4My45My4xMTNRODMuNDI2IDg3LjQ3MyA2Ni4xMyA5NC4wODZxLTE4LjgxIDYuNTQ0LTM2LjgzMi0xLjg5OC0xNC4yMDMtNy4wOS0yMS4zMTctMjEuMjYyIiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZjlhZjAwO2ZpbGwtb3BhY2l0eToxIi8+PC9zdmc+" alt="LINUX DO" /></a>
+  <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX-DO-FFB003.svg?logo=data:image/svg+xml;base64,DQo8c3ZnIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgd2lkdGg9IjEwMCIgaGVpZ2h0PSIxMDAiPjxwYXRoIGQ9Ik00Ni44Mi0uMDU1aDYuMjVxMjMuOTY5IDIuMDYyIDM4IDIxLjQyNmM1LjI1OCA3LjY3NiA4LjIxNSAxNi4xNTYgOC44NzUgMjUuNDV2Ni4yNXEtMi4wNjQgMjMuOTY4LTIxLjQzIDM4LTExLjUxMiA3Ljg4NS0yNS40NDUgOC44NzRoLTYuMjVxLTIzLjk3LTIuMDY0LTM4LjAwNC0yMS40M1EuOTcxIDY3LjA1Ni0uMDU0IDUzLjE4di02LjQ3M0MxLjM2MiAzMC43ODEgOC41MDMgMTguMTQ4IDIxLjM3IDguODE3IDI5LjA0NyAzLjU2MiAzNy41MjcuNjA0IDQ2LjgyMS0uMDU2IiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZWNlY2VjO2ZpbGwtb3BhY2l0eToxIi8+PHBhdGggZD0iTTQ3LjI2NiAyLjk1N3EyMi41My0uNjUgMzcuNzc3IDE1LjczOGE0OS43IDQ5LjcgMCAwIDEgNi44NjcgMTAuMTU3cS00MS45NjQuMjIyLTgzLjkzIDAgOS43NS0xOC42MTYgMzAuMDI0LTI0LjM4N2E2MSA2MSAwIDAgMSA5LjI2Mi0xLjUwOCIgc3R5bGU9InN0cm9rZTpub25lO2ZpbGwtcnVsZTpldmVub2RkO2ZpbGw6IzE5MTkxOTtmaWxsLW9wYWNpdHk6MSIvPjxwYXRoIGQ9Ik03Ljk4IDcwLjkyNmMyNy45NzctLjAzNSA1NS45NTQgMCA4My45My4xMTNRODMuNDI2IDg3LjQ3MyA2Ni4xMyA5NC4wODZxLTE4LjgxIDYuNTQ0LTM2LjgzMi0xLjg5OC0xNC4yMDMtNy4wOS0yMS4zMTctMjEuMjYyIiBzdHlsZT0ic3Ryb2tlOm5vbmU7ZmlsbC1ydWxlOmV2ZW5vZGQ7ZmlsbDojZjlhZjAwO2ZpbGwtb3BhY2l0eToxIi8+PC9zdmc+" alt="LINUX DO" /></a>
 </p>
 
-<img src="assets/screenshot/aiMerge.png" alt="AI Dedup: smart merge of similar articles" width="880" />
+<img src="assets/screenshot/reader-bilingual.webp" alt="Papr three-pane reader: bilingual view, theme-token highlights, Topics, and AI Triage" width="880" />
 
 </div>
 
@@ -26,10 +26,12 @@ Upstream [l0ng-ai/papr](https://github.com/l0ng-ai/papr) went dormant after v0.1
 
 ## What is Papr
 
-Two front-ends sharing **one local SQLite database** — your data never leaves your machine, no account, no cloud:
+A multi-surface reader and agent companion sharing **one local SQLite database** — your data never leaves your machine, no account, no cloud:
 
-- **A desktop reader** — fast, native, offline-first (Tauri + Rust + React).
-- **The `papr` CLI** — lets AI agents (Claude Code, Codex, …) drive your feeds straight from the shell. [Jump to it ↓](#papr--your-feeds-handed-to-your-agent)
+- **Desktop reader** — fast, native, offline-first (Tauri v2 + Rust + React 19).
+- **`papr` CLI & MCP server** — lets AI clients and autonomous agents (Claude Desktop, Cursor, Windsurf, Claude Code, Codex, OpenCode) query and work your feeds over the shell or MCP (`stdio` / Streamable HTTP). [Jump to it ↓](#papr--your-feeds-handed-to-ai-agents--mcp-clients)
+- **LAN Mobile Web + PWA** — pair your phone over LAN to read and write straight against the same local database with bilingual reading, highlights, AI briefings, and dedup.
+- **Browser extension (MV3)** — zero-permission feed finder for RSS/Atom/JSON, YouTube, Reddit, and Mastodon with one-click `papr://` subscribe.
 
 Inherited from upstream, out of the box: feeds & folders (OPML), Smart Views, auto-tagging, full-text extraction, inline AI summary / ask-the-article / digest, an audio player, FreshRSS / Miniflux / Google Reader sync, link-based dedup, a browser extension, and the agent-facing `papr-cli`.
 
@@ -37,34 +39,67 @@ Inherited from upstream, out of the box: feeds & folders (OPML), Smart Views, au
 
 ## Fork Enhancements
 
-The core enhancements over upstream, following the storyline "subscribe → read → AI → multi-device & export" (each item cites its PR as evidence):
+The core user-facing enhancements over upstream, organized from AI & agents to podcasts/video, reading experience, discovery/automation, and multi-device workflows:
 
-### 🧩 1. AI Dedup — Smart Merge of Similar Articles ([#30](https://github.com/AmintaCCCP/papr/pull/30), [#31](https://github.com/AmintaCCCP/papr/pull/31), [#32](https://github.com/AmintaCCCP/papr/pull/32))
+### 🔌 1. AI Clients & MCP Server (`stdio` + Streamable HTTP) ([#70](https://github.com/AmintaCCCP/papr/pull/70), [#116](https://github.com/AmintaCCCP/papr/pull/116), [#125](https://github.com/AmintaCCCP/papr/pull/125))
 
-- Run a two-stage LLM pipeline (cluster first, merge second) with a configurable candidate limit (`dedup_max_candidates`, 10–1000) that collapses similar unread articles into one lossless long-form piece — no information dropped.
-- Browse results in a dedicated **AI Dedup** smart view in the sidebar (with secondary dedup disabled inside it across desktop, web, CLI, and PWA, plus scoped AI assistant context) and step through them with **Prev / Next** navigation on the post-dedup bar.
-- Mark the original articles as read automatically once merged, and undo merges per article or revert an entire batch.
-- Follow embedded `papr://` citations back to any source article, with the back-stack and scroll position preserved.
-- Complement upstream's link-based Smart Dedup with semantic deduplication for "same story, different outlets".
+- **Built-in MCP JSON-RPC 2.0 server**: supports both `stdio` (default) and **Streamable HTTP** (`POST/GET/DELETE /mcp`, bound to `127.0.0.1:14321/mcp` by default with strict `Host` and `Origin` validation against DNS rebinding).
+- **Read-only by default, writes on demand**: `--read-only` exposes read-only search, reading, briefing, topic, and highlight tools/resources; `--allow-writes` explicitly enables marking articles, tagging, creating highlights, and refreshing feeds.
+- **Interactive AI Clients setup**: in **Settings → Integrations → AI Clients (MCP)**, auto-detect `papr` CLI and installed clients to connect or repair **Claude Desktop, Cursor, Windsurf** (MCP server) and **Claude Code, Codex, OpenCode** (SessionStart hooks) in one click, toggle the built-in desktop **Local HTTP server**, and copy ready-to-paste stdio or HTTP JSON snippets.
 
-*The hero image above shows this feature.*
+<p align="center">
+  <img src="assets/screenshot/mcp-clients.webp" alt="Interactive AI Clients (MCP) setup and built-in Streamable HTTP server in Settings" width="840" />
+</p>
 
-### 📰 2. AI Briefing ([#17](https://github.com/AmintaCCCP/papr/pull/17), [#3](https://github.com/AmintaCCCP/papr/pull/3))
+### 🎙️ 2. Podcast Discovery, Listen-and-Read & Local/Cloud ASR Fallback ([#124](https://github.com/AmintaCCCP/papr/pull/124), [#129](https://github.com/AmintaCCCP/papr/pull/129))
 
-- Generate structured briefings for the last **24 hours / 3 days / 7 days**, auto-grouped by topic, with clickable citations back to the source articles.
-- Scope each briefing freely: everything, a single feed, or a whole folder; revisit past briefings anytime.
-- Hand the entire briefing to the global AI assistant with one click (**Follow up**).
-- Get a fully reworked inline AI summary card and a visual prompt editor ([#3](https://github.com/AmintaCCCP/papr/pull/3)), plus **Ask AI** on any text selection in the reader ([#15](https://github.com/AmintaCCCP/papr/pull/15)).
+- **Discovery & Podcasting 2.0**: search Apple Podcasts / iTunes, resolve show URLs and `feed://` / `podcast://` / `pcast://` / `itpc://` schemes, and parse `<podcast:transcript>` (WebVTT, SRT, JSON).
+- **Listen-and-read study workspace**: click-to-seek timestamped transcript cues, one-click **bilingual subtitles**, AI-generated **Episode Guide** (chapters & takeaways) and **Deep Read** study panels, plus dedicated Podcast settings.
+- **Local & Cloud ASR transcript fallback**: when an episode has no official `<podcast:transcript>` (official transcripts are always preferred first), transcribe audio on demand:
+  - **Local on-device default (audio stays local)**: runs **Qwen3-ASR 0.6B GGUF** via the prebuilt CrispASR binary with an isolated audio decode worker (`symphonia`, with `ffmpeg` fallback).
+  - **Configurable Cloud ASR**: built-in presets for **Doubao, SiliconFlow, Groq, OpenAI**, and **Custom OpenAI-compatible** endpoints with chunked uploads, retry backoff, and cancellation.
+
+<p align="center">
+  <img src="assets/screenshot/podcast-study.webp" alt="Podcast listen-and-read workspace with Episode Guide, Transcript, and Deep Read" width="840" />
+</p>
+
+### 📺 3. YouTube Captions, Inline Transcript Bar & Native Child Webview Player ([#75](https://github.com/AmintaCCCP/papr/pull/75), [#114](https://github.com/AmintaCCCP/papr/pull/114), [#128](https://github.com/AmintaCCCP/papr/pull/128), [#130](https://github.com/AmintaCCCP/papr/pull/130))
+
+- **Native Rust caption extractor**: parses YouTube caption tracks (preferring manual captions and your target language) into timestamped paragraphs ready for FTS5 search and AI summaries.
+- **Inline transcript bar & docked mini-player**: inspect and click-to-seek captions inline inside the reader, with an automatic **docked mini-player** when scrolling through the transcript.
+- **Native child Webview player**: hosts YouTube embeds in an isolated native child Webview over a loopback HTTP bridge to eliminate macOS WKWebView Error 153 with clean lifecycle management.
+
+### 📖 4. Reader Typography, Bilingual Mode, Highlights Library & Read-Aloud ([#71](https://github.com/AmintaCCCP/papr/pull/71)–[#74](https://github.com/AmintaCCCP/papr/pull/74), [#77](https://github.com/AmintaCCCP/papr/pull/77), [#108](https://github.com/AmintaCCCP/papr/pull/108)–[#110](https://github.com/AmintaCCCP/papr/pull/110), [#113](https://github.com/AmintaCCCP/papr/pull/113), [#127](https://github.com/AmintaCCCP/papr/pull/127))
+
+- **Live typography & desktop local font picker**: tune font size, line height, and reading width live; pick any installed system font on desktop via pure-Rust `fontdb` (with keyboard navigation) and automatic safe fallback stacks on mobile.
+- **Block-aligned bilingual reading & rich rendering**: toggle `Original | Bilingual | Translation` inline with stacked bilingual list titles; lazy-load syntax highlighting (`highlight.js`) and math (`KaTeX`).
+- **Outline, Highlights library & Read-Aloud**: article outline (TOC), scroll progress bar, and back-to-top; dedicated **Highlights library** with Markdown / Obsidian vault export and smart jump-to-highlight; zero-key **Web Speech read-aloud** integrated with Reader & PlayerBar (bilingual-aware).
+- **Editorial Quiet polish**: WCAG 2.2 AA contrast-calibrated theme-token highlight washes, softened decorative borders, and thin auto-hiding scrollbars.
+
+### 🧩 5. AI Dedup — Smart Merge of Similar Articles ([#30](https://github.com/AmintaCCCP/papr/pull/30)–[#32](https://github.com/AmintaCCCP/papr/pull/32), [#89](https://github.com/AmintaCCCP/papr/pull/89))
+
+- Run a two-stage LLM + hybrid cross-lingual pre-clustering pipeline (with configurable `dedup_max_candidates`, 10–1000) that merges similar unread articles into one lossless long-form piece, marking originals read with per-article or full-batch undo.
+- Browse results in a dedicated **AI Dedup** smart view with **Prev / Next** navigation and clickable `papr://` citations back to source articles (preserving back-stack and scroll position).
+
+<p align="center">
+  <img src="assets/screenshot/aiMerge.png" alt="AI Dedup: smart merge of similar articles" width="840" />
+</p>
+
+### 🗂️ 6. Topics, Non-Destructive AI Triage & Hybrid Semantic Search ([#35](https://github.com/AmintaCCCP/papr/pull/35), [#36](https://github.com/AmintaCCCP/papr/pull/36), [#38](https://github.com/AmintaCCCP/papr/pull/38))
+
+- **Topics (zero-LLM local categorization)**: hybrid matcher combining muted-tag exclusion, seed-tag intersection, title fallback, and local vector z-score sensitivity; includes 30-day **Topic Health Check**, **14/30-day timeline view** (`T` key, `M` to pin milestones, AI synthesis), and `+1.0` pin boost in triage & briefings.
+- **Non-destructive AI Triage & interest profile**: LLM scores articles and Rust combines them with your deterministic interest profile; low-score items collapse into a review drawer (never auto-deleted or auto-marked read) with one-click **Rescue** and `All | Pick | Untriaged | Low` filter pills.
+- **Hybrid semantic search & CJK trigram FTS5**: combines CJK trigram FTS5 with offline multilingual ONNX embeddings (`multilingual-e5-small`, on targets other than Intel macOS & Linux) or Ollama embeddings via **Hybrid RRF**, plus a **Related Articles** strip while reading.
+
+### 📰 7. AI Briefing, Global AI Assistant & Zero-Key Ollama / Budget Guardrails ([#3](https://github.com/AmintaCCCP/papr/pull/3), [#15](https://github.com/AmintaCCCP/papr/pull/15), [#17](https://github.com/AmintaCCCP/papr/pull/17), [#33](https://github.com/AmintaCCCP/papr/pull/33))
+
+- **AI Briefing**: generate structured **24h / 3-day / 7-day** briefings scoped to all feeds, one feed, or a folder, with clickable citations and one-click **Follow up** into the global assistant; includes reworked inline summary cards, a visual prompt editor, and selection **Ask AI**.
+- **Global AI Assistant sidebar**: persistent right-hand sidebar with cross-library read-only retrieval tools, explicit `+ Context` scoping, and timeline batch summarization.
+- **Zero-key Ollama, Fast/Strong routing & budget guardrails**: auto-probe local Ollama models (`/api/tags`), route tasks across Fast/Strong models, and enforce monthly spend limits with soft warnings, hard blocks (with **Allow Once**), token ledger, and CSV export.
 
 <p align="center">
   <img src="assets/screenshot/aiBriefing.png" alt="AI Briefing" width="840" />
 </p>
-
-### 🤖 3. AI Assistant — Global Sidebar ([#17](https://github.com/AmintaCCCP/papr/pull/17))
-
-- Keep a persistent AI sidebar on the right that goes beyond the current article: read-only retrieval tools search across your subscriptions, folders, tags, highlights, and notes.
-- Attach context explicitly with `+ Context`: scope exactly what the model can see, by feed / folder / tag.
-- Summarize whole timeline batches in one pass.
 
 <table>
   <tr>
@@ -73,98 +108,48 @@ The core enhancements over upstream, following the storyline "subscribe → read
   </tr>
 </table>
 
-### 🎯 4. Non-Destructive AI Triage & Interest Profile ([#36](https://github.com/AmintaCCCP/papr/pull/36))
+### ⚙️ 8. Discovery, CSS Selector HTML Feeds, Rule Engine & Built-in Parsers ([#5](https://github.com/AmintaCCCP/papr/pull/5)–[#16](https://github.com/AmintaCCCP/papr/pull/16), [#19](https://github.com/AmintaCCCP/papr/pull/19), [#68](https://github.com/AmintaCCCP/papr/pull/68), [#76](https://github.com/AmintaCCCP/papr/pull/76), [#78](https://github.com/AmintaCCCP/papr/pull/78), [#117](https://github.com/AmintaCCCP/papr/pull/117), [#121](https://github.com/AmintaCCCP/papr/pull/121))
 
-- Score incoming articles without FOMO: the LLM outputs a 0–10 base score, tags, and a short reason, which Rust combines with your deterministic local interest profile.
-- Never auto-delete or auto-mark read: low-score items collapse into a review drawer with one-click **Rescue** and batch mark-read (with 6-second undo).
-- Filter the list with `All | Pick | Untriaged | Low` pills, or drive triage from the CLI with `papr triage` and `papr list --triage`.
+- **Unified 5-tab Add Source & CSS selector HTML feed engine**: subscribe to RSS, podcasts, social profiles, RSSHub routes, or turn any non-RSS web page into a feed with auto-suggested CSS selectors and live preview.
+- **When / Then rule engine & timed mute rules**: compose AND / OR condition groups with regex, text rewrites, and open-time actions (auto-translate, auto-summarize, auto full-text, open original); supports **timed mute rules**, tag / desktop notification / webhook actions, **immediate unread mute backfill with undo toast**, and a webhook jump button.
+- **Built-in social parsers & fetch hardening**: native X (Twitter, incl. long-form Articles), Xiaohongshu (anonymous or cookie), and Kuaishou parsers; per-site serial jittered fetching, rustls, and WAF cookie-challenge fallback.
+- **Local RSSHub engine & route marketplace**: installs `rsshub@latest` via Bun + npm in **standard** or **browser** (bundled headless Chromium) mode with China mirror support; offline catalog of **4,000+ routes** with full GFM Markdown route & parameter descriptions.
+- **Keyless full-text translation**: Google batch endpoint, Bing / Edge keyless API, and DeepSeek with per-feed auto-translation.
 
-### 🗂️ 5. Topics — Automatic Topic Categorization ([#38](https://github.com/AmintaCCCP/papr/pull/38))
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshot/rule.png" alt="When/Then rule engine with open-time actions" /></td>
+    <td width="50%"><img src="assets/screenshot/rsshub.png" alt="Local RSSHub engine and route marketplace" /></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshot/scraper.png" alt="Built-in parsers and fetch hardening" /></td>
+    <td width="50%"><img src="assets/screenshot/translate.png" alt="Keyless full-text translation" /></td>
+  </tr>
+</table>
 
-- Automatically collect matching articles into sidebar **Topics** with **zero LLM calls** using a local hybrid matcher: muted-tag exclusion, seed-tag intersection (broad tags with ≥10% library DF and ≥5 articles cannot admit alone), literal title fallback when untagged, and relative z-score local vector matching (Loose / Balanced / Strict sensitivity), with live 30-day match preview and pin-to-briefing boost.
-- Browse matched articles with evidence/briefing filters and match-reason badges, run **Topic Health Check** (30-day Top 15 contributing tags with broad-seed warnings and one-click mute or promote-to-seed), explore a **14/30-day timeline view** (`T` key) with pinned milestones (`M` key) and AI synthesis, and drag-reorder sidebar topics (with 6-second undo).
-- Inspect topics from the CLI via `papr topics` and `papr list --topic`.
+### 📤 9. Eagle One-Click Image Saving & Export Integrations ([#1](https://github.com/AmintaCCCP/papr/pull/1), [#31](https://github.com/AmintaCCCP/papr/pull/31), [#126](https://github.com/AmintaCCCP/papr/pull/126))
 
-### 🔍 6. Hybrid Semantic Search & CJK Trigram FTS5 ([#35](https://github.com/AmintaCCCP/papr/pull/35))
-
-- Search Chinese, Japanese, and Korean content accurately with CJK trigram FTS5 full-text indexing.
-- Combine lexical FTS5 with vector similarity via **Hybrid RRF (Reciprocal Rank Fusion)**, powered by offline multilingual ONNX embeddings (`multilingual-e5-small`, enabled on targets other than Intel macOS & Linux glibc 2.35) or an Ollama embedding backend.
-- Index articles automatically in the background and surface a **Related Articles** strip while reading.
-
-### 🎛️ 7. Zero-Key Ollama, Fast/Strong Routing & Budget Guardrails ([#33](https://github.com/AmintaCCCP/papr/pull/33))
-
-- Connect to local loopback Ollama instances with zero API keys (`/api/tags` probe).
-- Route AI tasks across **Fast** and **Strong** models by task type so lightweight operations stay snappy and deep synthesis uses your best model.
-- Guard monthly spend with soft warnings, hard blocks (with a one-time **Allow Once** bypass), a token usage ledger with CSV export, and `papr ai status` / `papr ai usage` CLI commands.
-
-### ⚙️ 8. Rule Engine — When / Then Automation ([#12](https://github.com/AmintaCCCP/papr/pull/12), [#13](https://github.com/AmintaCCCP/papr/pull/13))
-
-- Compose rules from AND / OR condition groups across title, author, content, URL, or any field, with full regex support.
-- Rewrite text: apply exact replacements to matched titles / summaries / bodies, with backfill over existing articles.
-- Trigger open-time actions — auto-translate, auto-summarize, auto full-text, or open the original — the moment a matched article opens.
-
-<p align="center">
-  <img src="assets/screenshot/rule.png" alt="When/Then rule engine with open-time actions" width="760" />
-</p>
-
-### 📡 9. Built-in Parsers & Fetch Hardening ([#5](https://github.com/AmintaCCCP/papr/pull/5), [#10](https://github.com/AmintaCCCP/papr/pull/10), [#14](https://github.com/AmintaCCCP/papr/pull/14), [#15](https://github.com/AmintaCCCP/papr/pull/15), [#9](https://github.com/AmintaCCCP/papr/pull/9), [#16](https://github.com/AmintaCCCP/papr/pull/16))
-
-- Parse X (Twitter) natively via the official GraphQL API — tweet cards, videos, retweets / quotes, pinned tweets, and full-text X long-form Articles.
-- Parse Xiaohongshu (RED) natively — anonymous mode works without cookies; an optional login cookie unlocks full text, image sets, and videos.
-- Parse Kuaishou natively over its live GraphQL endpoint, with cookie support and clear risk-control diagnostics.
-- Harden fetching: per-site serial requests with jittered pacing, rustls + browser User-Agent + WAF cookie-challenge fallback for the stubborn feeds.
-
-<p align="center">
-  <img src="assets/screenshot/scraper.png" alt="Built-in parsers and fetch hardening" width="760" />
-</p>
-
-### 🌐 10. Local RSSHub Engine & Route Marketplace ([#6](https://github.com/AmintaCCCP/papr/pull/6), [#7](https://github.com/AmintaCCCP/papr/pull/7), [#8](https://github.com/AmintaCCCP/papr/pull/8), [#19](https://github.com/AmintaCCCP/papr/pull/19))
-
-- Install `rsshub@latest` live via Bun + npm with one-click updates — replacing the stale prebuilt CI engine and public-instance rate limits.
-- Switch between **standard** and **browser** modes: the latter bundles a headless Chromium, so anti-bot routes run without a system Chrome.
-- Browse an offline marketplace of **4,000+ routes** with search, category filters, pre-filled parameter forms, and one-click test / install / subscribe.
-- Configure the npm China mirror out of the box for smooth installs in mainland China.
-
-<p align="center">
-  <img src="assets/screenshot/rsshub.png" alt="Local RSSHub engine and route marketplace" width="760" />
-</p>
-
-### 🌍 11. Keyless Full-Text Translation ([#4](https://github.com/AmintaCCCP/papr/pull/4), [#2](https://github.com/AmintaCCCP/papr/pull/2), [#9](https://github.com/AmintaCCCP/papr/pull/9))
-
-- Translate through Google's batch endpoint, the Bing / Edge keyless API, or DeepSeek — no API keys required.
-- Translate both titles and bodies; enable per-feed auto-translation for hands-free reading.
-
-<p align="center">
-  <img src="assets/screenshot/translate.png" alt="Keyless full-text translation" width="760" />
-</p>
-
-### 📱 12. Mobile Web + PWA ([#18](https://github.com/AmintaCCCP/papr/pull/18), [#20](https://github.com/AmintaCCCP/papr/pull/20), [#31](https://github.com/AmintaCCCP/papr/pull/31))
-
-- Start the LAN web server on your desktop and pair your phone via QR code + token (with persistent token/URL pairing so you don't have to re-pair) — reading and writing straight against the same local database, with no cloud relay.
-- Add to the iPhone home screen (PWA) and get a mobile bottom toolbar with safe-area layout: translate, summarize, save, copy link, open in browser (with back-button support), trigger/cancel AI dedup, and export integrations.
-
-<p align="center">
-  <img src="assets/screenshot/mobile.png" alt="Mobile web reader and PWA" width="760" />
-</p>
-
-### 📤 13. One-Click Export & Integrations ([#1](https://github.com/AmintaCCCP/papr/pull/1), [#31](https://github.com/AmintaCCCP/papr/pull/31))
-
-- Send articles to **Cubox, Readwise Reader, Instapaper, Outline, Readeck, Zotero, and Obsidian** straight from the toolbar, with 24 built-in preset icons or custom image uploads (up to 150 KB).
-- Build custom webhooks and URL schemes with full HTTP method support, custom headers, and 8 template variables — optionally attaching the AI summary as the description, generated on demand.
+- **Zero-config Eagle integration**: connects to local Eagle (`http://localhost:41595`, customizable) out of the box; adds a floating **Save to Eagle** button on image hover, right-click image context menu, Lightbox action, and toolbar batch save for all images in an article.
+- **One-click export & custom webhooks**: send articles to **Eagle, Cubox, Readwise Reader, Instapaper, Outline, Readeck, Zotero, and Obsidian**, with 24 preset icons or custom icon uploads (≤150 KB), plus custom HTTP webhooks and URL schemes (8 template variables, optional on-demand AI summary).
 
 <p align="center">
   <img src="assets/screenshot/integration.png" alt="One-click export and integrations" width="760" />
 </p>
 
-### 📥 14. Folo Shared-List Import ([#11](https://github.com/AmintaCCCP/papr/pull/11))
+### 📱 10. Mobile Web + PWA Parity ([#18](https://github.com/AmintaCCCP/papr/pull/18), [#20](https://github.com/AmintaCCCP/papr/pull/20), [#61](https://github.com/AmintaCCCP/papr/pull/61), [#67](https://github.com/AmintaCCCP/papr/pull/67), [#115](https://github.com/AmintaCCCP/papr/pull/115))
 
-- Import shared Folo lists with one CLI command, `papr folo import <share-link>`, previewing and batch-importing them into a folder.
-- Auto-rewrite `rsshub://twitter/user/*` routes to the native X parser so imported feeds just work.
+- Start the LAN web server from desktop with persistent token/URL pairing, in-app QR refresh, and a disconnect/retry banner — reading and writing directly against your local SQLite database with no cloud relay.
+- Aligned with Editorial Quiet and a 6-slot reader bar: **bilingual reading mode**, **Highlights & annotations**, working `papr://` **citations**, AI summary/briefing/dedup, Eagle & export integrations, safe custom font fallback, and accessibility remediation.
 
-### ✨ 15. UX & Engineering ([#25](https://github.com/AmintaCCCP/papr/pull/25), [#21](https://github.com/AmintaCCCP/papr/pull/21), [#37](https://github.com/AmintaCCCP/papr/pull/37), [#39](https://github.com/AmintaCCCP/papr/pull/39), and the dependency series #22–#24, #26–#29, [#34](https://github.com/AmintaCCCP/papr/pull/34))
+<p align="center">
+  <img src="assets/screenshot/mobile-pwa.webp" alt="Mobile web reader and PWA with bilingual reading, AI summary, and 6-slot reader bar" width="320" />
+</p>
 
-- Polish five UX details ([#25](https://github.com/AmintaCCCP/papr/pull/25)): list scroll retention, briefing typography, Folo-style empty states, mobile quick switching, and updates pointed at this repository.
-- Speed up and harden CI ([#21](https://github.com/AmintaCCCP/papr/pull/21), [#37](https://github.com/AmintaCCCP/papr/pull/37) parallel macOS builds & runner retries, [#39](https://github.com/AmintaCCCP/papr/pull/39) Vitest virtualizer teardown fix); clear dependency-security debt (#22–#24, #26–#29, [#34](https://github.com/AmintaCCCP/papr/pull/34), incl. rustls 0.23.46, ammonia 4.1.4, cookie 0.18.3).
+### 🧩 11. Browser Extension, Command Palette & Folo Import ([#11](https://github.com/AmintaCCCP/papr/pull/11), [#111](https://github.com/AmintaCCCP/papr/pull/111), [#112](https://github.com/AmintaCCCP/papr/pull/112))
+
+- **Browser Extension (Manifest V3)**: zero-permission feed finder with Editorial Quiet popup UI, improved detection & `papr://` handoff lifecycle. See [extension/README.md](extension/README.md).
+- **Command Palette & unified shortcuts**: centralized shortcut registry (`Cmd/Ctrl+K` search & commands, `Cmd/Ctrl+J` AI assistant, `Cmd/Ctrl+,` settings) and unified overlay Escape stack.
+- **Folo shared-list import**: `papr folo import <share-link>` previews and batch-imports shared Folo lists into a folder, auto-rewriting `rsshub://twitter/user/*` to the native X parser.
 
 ## Fork vs Upstream
 
@@ -172,22 +157,31 @@ This fork fully inherits every upstream capability; the table below summarizes t
 
 | Capability | Upstream l0ng-ai/papr | This fork |
 | --- | --- | --- |
-| Desktop reader, Smart Views, auto-tagging, full-text extraction, audio player, sync, CLI, browser extension | ✅ | ✅ fully inherited |
-| Inline AI summary / ask-the-article / digest | ✅ | ✅ plus a reworked summary card ([#3](https://github.com/AmintaCCCP/papr/pull/3)) |
-| AI dedup & merge (semantic, LLM) | ❌ (link-based dedup only) | ✅ [#30](https://github.com/AmintaCCCP/papr/pull/30), [#31](https://github.com/AmintaCCCP/papr/pull/31), [#32](https://github.com/AmintaCCCP/papr/pull/32) |
-| Non-destructive AI triage & interest profile | ❌ | ✅ [#36](https://github.com/AmintaCCCP/papr/pull/36) |
-| Topics — automatic topic categorization (zero-LLM, 14/30-day timeline) | ❌ | ✅ [#38](https://github.com/AmintaCCCP/papr/pull/38) |
-| Hybrid semantic search (CJK trigram FTS5 + ONNX/Ollama RRF) | ❌ (basic FTS only) | ✅ [#35](https://github.com/AmintaCCCP/papr/pull/35) |
-| Zero-key Ollama, Fast/Strong routing & budget guardrails | ❌ | ✅ [#33](https://github.com/AmintaCCCP/papr/pull/33) |
-| AI Briefing page (time windows / scope / topics / history / follow-up) | ⚠️ partial (basic digest) | ✅ [#17](https://github.com/AmintaCCCP/papr/pull/17), [#3](https://github.com/AmintaCCCP/papr/pull/3) |
-| Global AI assistant sidebar (cross-library retrieval) | ⚠️ partial (current article only) | ✅ [#17](https://github.com/AmintaCCCP/papr/pull/17) |
-| When / Then rule engine + open-time actions | ❌ | ✅ [#12](https://github.com/AmintaCCCP/papr/pull/12), [#13](https://github.com/AmintaCCCP/papr/pull/13) |
-| Built-in X / Xiaohongshu / Kuaishou parsers | ❌ | ✅ [#5](https://github.com/AmintaCCCP/papr/pull/5), [#10](https://github.com/AmintaCCCP/papr/pull/10), [#14](https://github.com/AmintaCCCP/papr/pull/14), [#15](https://github.com/AmintaCCCP/papr/pull/15) |
-| Local RSSHub engine + route marketplace | ❌ | ✅ [#6](https://github.com/AmintaCCCP/papr/pull/6), [#7](https://github.com/AmintaCCCP/papr/pull/7), [#8](https://github.com/AmintaCCCP/papr/pull/8), [#19](https://github.com/AmintaCCCP/papr/pull/19) |
-| Keyless translation + per-feed auto-translate | ⚠️ partial (basic translation, flaky keyless channels) | ✅ [#2](https://github.com/AmintaCCCP/papr/pull/2), [#4](https://github.com/AmintaCCCP/papr/pull/4), [#9](https://github.com/AmintaCCCP/papr/pull/9) |
-| LAN mobile web + PWA | ❌ | ✅ [#18](https://github.com/AmintaCCCP/papr/pull/18), [#20](https://github.com/AmintaCCCP/papr/pull/20), [#31](https://github.com/AmintaCCCP/papr/pull/31) |
-| Export integrations (Cubox / Readwise / … / webhooks) | ❌ | ✅ [#1](https://github.com/AmintaCCCP/papr/pull/1), [#31](https://github.com/AmintaCCCP/papr/pull/31) |
-| Folo shared-list import | ❌ | ✅ [#11](https://github.com/AmintaCCCP/papr/pull/11) |
+| Desktop reader, Smart Views, auto-tagging, full-text extraction, sync, CLI, browser extension | ✅ | ✅ fully inherited & refined |
+| AI Clients setup & MCP server (`stdio` + Streamable HTTP) | ❌ | ✅ [#70](https://github.com/AmintaCCCP/papr/pull/70), [#116](https://github.com/AmintaCCCP/papr/pull/116), [#125](https://github.com/AmintaCCCP/papr/pull/125) |
+| Podcast discovery, bilingual subtitles, Episode Guide / Deep Read & local/cloud ASR | ⚠️ basic audio player only | ✅ [#124](https://github.com/AmintaCCCP/papr/pull/124), [#129](https://github.com/AmintaCCCP/papr/pull/129) |
+| YouTube caption extractor, inline transcript bar, docked mini-player & native Webview | ❌ | ✅ [#75](https://github.com/AmintaCCCP/papr/pull/75), [#114](https://github.com/AmintaCCCP/papr/pull/114), [#128](https://github.com/AmintaCCCP/papr/pull/128), [#130](https://github.com/AmintaCCCP/papr/pull/130) |
+| Bilingual reader, local system font picker, Highlights library, outline & Web Speech TTS | ❌ | ✅ [#71](https://github.com/AmintaCCCP/papr/pull/71)–[#74](https://github.com/AmintaCCCP/papr/pull/74), [#77](https://github.com/AmintaCCCP/papr/pull/77), [#108](https://github.com/AmintaCCCP/papr/pull/108), [#127](https://github.com/AmintaCCCP/papr/pull/127) |
+| AI dedup & merge (semantic + cross-lingual pre-clustering + smart view) | ❌ (link-based dedup only) | ✅ [#30](https://github.com/AmintaCCCP/papr/pull/30)–[#32](https://github.com/AmintaCCCP/papr/pull/32), [#89](https://github.com/AmintaCCCP/papr/pull/89) |
+| Topics (zero-LLM categorization / 14-day timeline) & non-destructive AI triage | ❌ | ✅ [#36](https://github.com/AmintaCCCP/papr/pull/36), [#38](https://github.com/AmintaCCCP/papr/pull/38) |
+| Hybrid semantic search (CJK trigram FTS5 + ONNX / Ollama RRF) | ⚠️ basic FTS only | ✅ [#35](https://github.com/AmintaCCCP/papr/pull/35) |
+| AI Briefing, global AI assistant sidebar, zero-key Ollama & budget guardrails | ⚠️ basic summary / Q&A | ✅ [#3](https://github.com/AmintaCCCP/papr/pull/3), [#17](https://github.com/AmintaCCCP/papr/pull/17), [#33](https://github.com/AmintaCCCP/papr/pull/33) |
+| When / Then rule engine, timed mute rules & CSS selector HTML feeds | ❌ | ✅ [#12](https://github.com/AmintaCCCP/papr/pull/12), [#13](https://github.com/AmintaCCCP/papr/pull/13), [#76](https://github.com/AmintaCCCP/papr/pull/76), [#78](https://github.com/AmintaCCCP/papr/pull/78), [#117](https://github.com/AmintaCCCP/papr/pull/117) |
+| Built-in X / Xiaohongshu / Kuaishou parsers, local RSSHub & route marketplace | ❌ | ✅ [#5](https://github.com/AmintaCCCP/papr/pull/5)–[#16](https://github.com/AmintaCCCP/papr/pull/16), [#19](https://github.com/AmintaCCCP/papr/pull/19), [#121](https://github.com/AmintaCCCP/papr/pull/121) |
+| Eagle one-click image saving & export integrations (Cubox / Readwise / Obsidian / webhooks) | ❌ | ✅ [#1](https://github.com/AmintaCCCP/papr/pull/1), [#31](https://github.com/AmintaCCCP/papr/pull/31), [#126](https://github.com/AmintaCCCP/papr/pull/126) |
+| LAN Mobile Web + PWA (bilingual mode, highlights, citations, AI briefing/dedup) | ❌ | ✅ [#18](https://github.com/AmintaCCCP/papr/pull/18), [#20](https://github.com/AmintaCCCP/papr/pull/20), [#61](https://github.com/AmintaCCCP/papr/pull/61), [#67](https://github.com/AmintaCCCP/papr/pull/67), [#115](https://github.com/AmintaCCCP/papr/pull/115) |
+
+## Architecture & Packages
+
+| Path | Role |
+| --- | --- |
+| `src/` | React 19 + TypeScript + Vite desktop UI (Editorial Quiet design system) |
+| `src-tauri/` | Tauri v2 desktop host, IPC commands, native child Webview bridge, export integrations, and LAN mobile web server |
+| `src-tauri/mobile-web/` | Embedded zero-build Mobile Web + PWA served directly by `web_server.rs` |
+| `crates/papr-core/` | Shared Rust library used by both desktop and CLI: SQLite storage, ingestion/parsers, AI pipelines, MCP (`stdio` & HTTP), podcast/ASR, YouTube captions, hybrid search, system font discovery |
+| `crates/papr-cli/` | Agent-facing `papr` CLI and standalone MCP server |
+| `extension/` | Zero-permission Manifest V3 browser extension (Chrome / Edge / Brave / Firefox) |
+| `skills/papr-rss/` | On-demand Agent Skill for Claude Code, Codex, and compatible agents |
 
 ## Install
 
@@ -203,9 +197,7 @@ Official builds are published on this repository's **[Releases](https://github.c
 
 ### Verify downloads
 
-Every release publishes a `SHA256SUMS.txt` checksum manifest and GitHub SLSA build provenance attestations covering all desktop installers and `papr` CLI archives.
-
-Verify a downloaded file against `SHA256SUMS.txt`:
+Every release publishes a `SHA256SUMS.txt` checksum manifest and GitHub SLSA build provenance attestations covering all desktop installers and `papr` CLI archives:
 
 ```sh
 # Linux
@@ -213,17 +205,14 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 # macOS
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-```
 
-Verify GitHub build provenance with the [GitHub CLI](https://cli.github.com/):
-
-```sh
+# Build provenance via GitHub CLI (https://cli.github.com/)
 gh attestation verify <downloaded-file> --repo AmintaCCCP/papr
 ```
 
-### Build from source
+### Build & test from source
 
-Prerequisites: Node.js + pnpm and the Rust toolchain (standard Tauri requirements).
+Prerequisites: Node.js 22+, pnpm 9+, and the Rust toolchain (standard Tauri requirements).
 
 ```sh
 pnpm install            # install frontend dependencies
@@ -232,25 +221,33 @@ pnpm tauri dev          # run the desktop app in dev mode
 pnpm tauri build        # package the desktop app
 ```
 
-CLI build and tests:
+CLI build, quality checks, and tests:
 
 ```sh
 cargo build --release -p papr-cli   # build the CLI
 
-pnpm test               # frontend tests
-cargo test --workspace  # Rust tests
+# Frontend checks & tests (CI parity)
+pnpm check                          # Biome lint + format
+pnpm check:tokens                   # design token verification
+pnpm build                          # TypeScript type-check + Vite build
+pnpm test                           # Vitest frontend tests
+
+# Rust checks & tests (CI parity)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-## `papr` — Your Feeds, Handed to Your Agent
+## `papr` — Your Feeds, Handed to AI Agents & MCP Clients
 
-This is what makes Papr different. `papr` is a command-line companion built **for autonomous agents** to drive over the shell. Point your agent at it and it can work your feeds with no GUI:
+`papr` is a command-line companion and MCP server built **for autonomous agents and AI desktop clients**, backed by the exact same `papr-core` library and local SQLite database as the desktop app:
 
-- **Read** — `feeds`, `list` (`--topic`, `--triage`), `topics`, `read`, full-text & hybrid `search`
-- **Triage** — `mark` read/star/later, `triage`, `extract` full text, `refresh`
-- **Manage** — subscriptions, folders, tags, rules, highlights, OPML, `folo import`, `ai status|usage`
-- **Sync** — FreshRSS / Miniflux
+- **Read & Search** — `feeds`, `list` (`--topic`, `--triage`), `read`, hybrid/exact/semantic `search`, `related`, `index`
+- **Triage & Organize** — `mark`, `mark-all`, `triage`, `topics`, `extract`, `refresh`
+- **Manage & Import** — subscriptions, folders, tags, rules, highlights, newsletters, OPML, `folo import`, `ai status|usage`
+- **Sync & Connect** — FreshRSS / Miniflux `sync`, `setup`, `mcp`
 
-Run bare `papr` and it prints your unread dashboard *plus the next useful commands*, so the agent orients with zero manual. Output is [TOON](https://toonformat.dev) — ~40% fewer tokens than JSON — with definitive counts and structured exit codes.
+Run bare `papr` and it prints your unread dashboard *plus the next useful commands*, so an agent orients with zero manual. Output is [TOON](https://toonformat.dev) — ~40% fewer tokens than JSON — with definitive counts and structured exit codes.
 
 ```console
 $ papr
@@ -261,15 +258,34 @@ articles[10]{id,feed,title,flags,date}:
 help[4]: Run `papr read <id>` to read an article's full text, ...
 ```
 
-### Hand it to your agent — one line
+### Run as an MCP server (`stdio` / Streamable HTTP)
 
-The bundled **[`papr-rss` skill](skills/papr-rss/SKILL.md)** loads *on demand* when an agent recognizes a feed-related task, so it costs nothing until you use it. Install it with [`skills`](https://github.com/vercel-labs/skills):
+```sh
+# stdio transport (read-only by default; ideal for Claude Desktop / Cursor / Windsurf)
+papr mcp --read-only
+
+# Opt-in write tools (marking articles, tagging, creating highlights, refreshing)
+papr mcp --allow-writes
+
+# Streamable HTTP transport (defaults to http://127.0.0.1:14321/mcp)
+papr mcp --transport http --host 127.0.0.1 --port 14321
+```
+
+You can also start/stop the built-in desktop MCP HTTP server and connect clients interactively from **Settings → Integrations → AI Clients (MCP)**, or wire configs from the CLI:
+
+```sh
+papr setup --app mcp               # wire up Claude Desktop / Cursor / Windsurf
+papr setup --app all               # wire up MCP clients + SessionStart hooks
+papr setup --app mcp --print       # print a copyable JSON config snippet only
+```
+
+### Install the Agent Skill — one line
+
+The bundled **[`papr-rss` skill](skills/papr-rss/SKILL.md)** loads *on demand* when an agent recognizes a feed-related task, costing zero context until used:
 
 ```sh
 npx skills add https://github.com/AmintaCCCP/papr/tree/main/skills/papr-rss
 ```
-
-Want the agent *proactively* aware of your feeds every conversation? `papr setup` wires up an ambient SessionStart hook (Claude Code, Codex, OpenCode).
 
 ### Install the CLI
 
@@ -281,29 +297,26 @@ CLI builds are attached to this repository's **[Releases](https://github.com/Ami
 | **Windows** | Download `papr-<target>.zip`, unzip, drop `papr.exe` on your `PATH` |
 | **Any** | `cargo build --release -p papr-cli` |
 
-> Full command reference, agent setup, and install options → [docs/cli.md](docs/cli.md)
+> Full command reference, MCP setup, and agent install options → [docs/cli.md](docs/cli.md)
 
 ## Enhancement PR Index
 
 <details>
-<summary>Expand for the full list of enhancement PRs relative to upstream (v0.16.1 baseline)</summary>
+<summary>Expand for the user-facing enhancement PRs relative to upstream (v0.16.1 baseline)</summary>
 
 | Area | PRs |
 | --- | --- |
-| AI reading experience & dedup merge | [#3](https://github.com/AmintaCCCP/papr/pull/3), [#15](https://github.com/AmintaCCCP/papr/pull/15), [#30](https://github.com/AmintaCCCP/papr/pull/30), [#31](https://github.com/AmintaCCCP/papr/pull/31), [#32](https://github.com/AmintaCCCP/papr/pull/32) |
-| AI triage, Topics & hybrid search | [#35](https://github.com/AmintaCCCP/papr/pull/35), [#36](https://github.com/AmintaCCCP/papr/pull/36), [#38](https://github.com/AmintaCCCP/papr/pull/38) |
-| AI routing, Ollama & budget guardrails | [#33](https://github.com/AmintaCCCP/papr/pull/33) |
-| Global AI assistant & briefing | [#17](https://github.com/AmintaCCCP/papr/pull/17) |
-| Rule engine | [#12](https://github.com/AmintaCCCP/papr/pull/12), [#13](https://github.com/AmintaCCCP/papr/pull/13) |
-| Built-in parsers | [#5](https://github.com/AmintaCCCP/papr/pull/5), [#10](https://github.com/AmintaCCCP/papr/pull/10), [#14](https://github.com/AmintaCCCP/papr/pull/14), [#15](https://github.com/AmintaCCCP/papr/pull/15) |
-| Local RSSHub | [#6](https://github.com/AmintaCCCP/papr/pull/6), [#7](https://github.com/AmintaCCCP/papr/pull/7), [#8](https://github.com/AmintaCCCP/papr/pull/8), [#19](https://github.com/AmintaCCCP/papr/pull/19) |
-| Fetch & subscription hardening | [#9](https://github.com/AmintaCCCP/papr/pull/9), [#16](https://github.com/AmintaCCCP/papr/pull/16) |
-| Translation | [#2](https://github.com/AmintaCCCP/papr/pull/2), [#4](https://github.com/AmintaCCCP/papr/pull/4), [#9](https://github.com/AmintaCCCP/papr/pull/9) |
-| Mobile | [#18](https://github.com/AmintaCCCP/papr/pull/18), [#20](https://github.com/AmintaCCCP/papr/pull/20), [#31](https://github.com/AmintaCCCP/papr/pull/31) |
-| Export integrations | [#1](https://github.com/AmintaCCCP/papr/pull/1), [#31](https://github.com/AmintaCCCP/papr/pull/31) |
-| Folo import | [#11](https://github.com/AmintaCCCP/papr/pull/11) |
-| UX polish | [#25](https://github.com/AmintaCCCP/papr/pull/25) |
-| CI & dependency security | [#21](https://github.com/AmintaCCCP/papr/pull/21), #22–#24, #26–#29, [#34](https://github.com/AmintaCCCP/papr/pull/34), [#37](https://github.com/AmintaCCCP/papr/pull/37), [#39](https://github.com/AmintaCCCP/papr/pull/39) (rustls 0.23.46, ammonia 4.1.4, cookie 0.18.3, …) |
+| AI Clients & MCP server (`stdio` + Streamable HTTP) | [#70](https://github.com/AmintaCCCP/papr/pull/70), [#116](https://github.com/AmintaCCCP/papr/pull/116), [#125](https://github.com/AmintaCCCP/papr/pull/125) |
+| Podcast discovery, bilingual subtitles, Episode Guide / Deep Read & ASR | [#124](https://github.com/AmintaCCCP/papr/pull/124), [#129](https://github.com/AmintaCCCP/papr/pull/129) |
+| YouTube captions, inline transcript bar, mini-player & native Webview | [#75](https://github.com/AmintaCCCP/papr/pull/75), [#114](https://github.com/AmintaCCCP/papr/pull/114), [#128](https://github.com/AmintaCCCP/papr/pull/128), [#130](https://github.com/AmintaCCCP/papr/pull/130) |
+| Reader typography, local font picker, bilingual view, outline, highlights & TTS | [#71](https://github.com/AmintaCCCP/papr/pull/71)–[#74](https://github.com/AmintaCCCP/papr/pull/74), [#77](https://github.com/AmintaCCCP/papr/pull/77), [#108](https://github.com/AmintaCCCP/papr/pull/108)–[#110](https://github.com/AmintaCCCP/papr/pull/110), [#113](https://github.com/AmintaCCCP/papr/pull/113), [#127](https://github.com/AmintaCCCP/papr/pull/127) |
+| AI dedup & merge, Topics, AI triage & hybrid semantic search | [#30](https://github.com/AmintaCCCP/papr/pull/30)–[#32](https://github.com/AmintaCCCP/papr/pull/32), [#35](https://github.com/AmintaCCCP/papr/pull/35), [#36](https://github.com/AmintaCCCP/papr/pull/36), [#38](https://github.com/AmintaCCCP/papr/pull/38), [#89](https://github.com/AmintaCCCP/papr/pull/89) |
+| Global AI assistant, briefings, Ollama routing & budget guardrails | [#3](https://github.com/AmintaCCCP/papr/pull/3), [#15](https://github.com/AmintaCCCP/papr/pull/15), [#17](https://github.com/AmintaCCCP/papr/pull/17), [#33](https://github.com/AmintaCCCP/papr/pull/33) |
+| Discovery, CSS selector HTML feeds & rule engine | [#12](https://github.com/AmintaCCCP/papr/pull/12), [#13](https://github.com/AmintaCCCP/papr/pull/13), [#68](https://github.com/AmintaCCCP/papr/pull/68), [#69](https://github.com/AmintaCCCP/papr/pull/69), [#76](https://github.com/AmintaCCCP/papr/pull/76), [#78](https://github.com/AmintaCCCP/papr/pull/78), [#117](https://github.com/AmintaCCCP/papr/pull/117) |
+| Built-in social parsers, local RSSHub & keyless translation | [#2](https://github.com/AmintaCCCP/papr/pull/2), [#4](https://github.com/AmintaCCCP/papr/pull/4)–[#10](https://github.com/AmintaCCCP/papr/pull/10), [#14](https://github.com/AmintaCCCP/papr/pull/14)–[#16](https://github.com/AmintaCCCP/papr/pull/16), [#19](https://github.com/AmintaCCCP/papr/pull/19), [#121](https://github.com/AmintaCCCP/papr/pull/121) |
+| Eagle image saving & export integrations | [#1](https://github.com/AmintaCCCP/papr/pull/1), [#31](https://github.com/AmintaCCCP/papr/pull/31), [#126](https://github.com/AmintaCCCP/papr/pull/126) |
+| Mobile Web + PWA parity | [#18](https://github.com/AmintaCCCP/papr/pull/18), [#20](https://github.com/AmintaCCCP/papr/pull/20), [#61](https://github.com/AmintaCCCP/papr/pull/61), [#67](https://github.com/AmintaCCCP/papr/pull/67), [#115](https://github.com/AmintaCCCP/papr/pull/115) |
+| Browser extension, Command Palette, Folo import & accessibility | [#11](https://github.com/AmintaCCCP/papr/pull/11), [#25](https://github.com/AmintaCCCP/papr/pull/25), [#79](https://github.com/AmintaCCCP/papr/pull/79), [#84](https://github.com/AmintaCCCP/papr/pull/84), [#86](https://github.com/AmintaCCCP/papr/pull/86), [#111](https://github.com/AmintaCCCP/papr/pull/111), [#112](https://github.com/AmintaCCCP/papr/pull/112) |
 
 </details>
 
