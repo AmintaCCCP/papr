@@ -3306,6 +3306,23 @@ fn insert_article_row_with_raw_body(
         ],
     )?;
     if n == 0 {
+        // Duplicate (feed_id, guid): backfill podcast metadata that this
+        // already-stored row may predate (or that the feed only just added).
+        // Keeps read/star state and everything else untouched.
+        tx.execute(
+            "UPDATE articles
+                SET duration_secs = COALESCE(duration_secs, ?3),
+                    transcript_url = COALESCE(transcript_url, ?4),
+                    transcript_type = COALESCE(transcript_type, ?5)
+              WHERE feed_id = ?1 AND guid = ?2",
+            params![
+                feed_id,
+                a.guid,
+                a.duration_secs,
+                a.transcript_url,
+                a.transcript_type
+            ],
+        )?;
         return Ok(None);
     }
     let id = tx.last_insert_rowid();

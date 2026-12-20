@@ -58,8 +58,8 @@ describe("AddFeedDialog Podcasts tab", () => {
         feedUrl: "https://feed.syntax.fm/rss",
         artworkUrl: "https://example.com/syntax.jpg",
         description: "Technology",
-        episodeCount: 820,
-        collectionUrl: "https://podcasts.apple.com/us/podcast/id1253186678",
+        genre: "Technology",
+        trackCount: 820,
       },
     ]);
     mockAddFeed.mockResolvedValue({

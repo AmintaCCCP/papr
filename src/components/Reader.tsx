@@ -1714,6 +1714,7 @@ function Reader({ onToast }: Props) {
     mutationFn: (articleId: number) => api.fetchPodcastTranscript(articleId),
     onSuccess: (_res, articleId) => {
       void qc.invalidateQueries({ queryKey: ["article", articleId] });
+      if (useUi.getState().selectedArticleId !== articleId) return;
       setShowExtracted(true);
       setPodcastView("transcript");
     },
@@ -4364,6 +4365,7 @@ function Reader({ onToast }: Props) {
                 ref={bodyRef}
               >
                 <PodcastStudyPanel
+                  key={`${a.id}-${podcastView}`}
                   kind={podcastView}
                   article={a}
                   audioTrack={primaryAudioTrack}

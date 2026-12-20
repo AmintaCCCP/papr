@@ -77,7 +77,7 @@ export default function PodcastStudyPanel({
     setFailed(false);
     setNeedsAiConfig(false);
     setText(cachedText);
-  }, [cachedText]);
+  }, [article.id, kind, cachedText]);
 
   const startGeneration = useCallback(() => {
     const run = ++runRef.current;

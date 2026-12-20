@@ -738,9 +738,9 @@ export default function AddFeedDialog({
                       }}
                       addLabel={t("addFeed.discoverAdd")}
                       episodesLabel={
-                        p.episodeCount != null
+                        p.trackCount != null
                           ? t("addFeed.podcastEpisodes", {
-                              count: p.episodeCount,
+                              count: p.trackCount,
                             })
                           : null
                       }

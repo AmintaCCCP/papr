@@ -167,8 +167,8 @@ export interface PodcastSearchResult {
   feedUrl: string;
   artworkUrl: string | null;
   description: string | null;
-  episodeCount: number | null;
-  collectionUrl: string | null;
+  genre: string | null;
+  trackCount: number | null;
 }
 
 /** One parsed timestamped cue from a podcast transcript (mirrors models::PodcastTranscriptCue). */

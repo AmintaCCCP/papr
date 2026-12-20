@@ -634,11 +634,13 @@ export default function PlayerBar() {
                         /\.(mp3|m4a|ogg|opus|wav|aac)(\?|$)/i.test(enc.url),
                     );
                     if (!audio) return;
-                    // Only start if user hasn't manually switched tracks in the meantime.
+                    // Only start if the finished audio track is still the one
+                    // loaded — the user may have closed the player, switched
+                    // articles or started TTS while we were fetching.
                     const cur = usePlayer.getState().track;
                     if (
-                      cur &&
-                      cur.kind === "audio" &&
+                      !cur ||
+                      cur.kind !== "audio" ||
                       cur.articleId !== finishedId
                     ) {
                       return;
