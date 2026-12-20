@@ -183,7 +183,8 @@ function render(feeds) {
     copyBtn.textContent = copyLabel;
     let copyTimer = 0;
     copyBtn.addEventListener("click", () => {
-      copyText(feed.feedUrl).then(() => {
+      copyText(feed.feedUrl).then((ok) => {
+        if (!ok) return;
         copyBtn.textContent = copiedLabel;
         copyBtn.classList.add("is-copied");
         clearTimeout(copyTimer);
