@@ -8,7 +8,7 @@
 // `crate::ingestion`, etc. unchanged.
 pub use papr_core::{
     ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp, mcp_setup, models, opml,
-    sanitize, search, sync, topics, triage,
+    podcast_asr, sanitize, search, sync, topics, triage,
 };
 
 mod ai_pipelines;
@@ -354,6 +354,13 @@ pub fn run() {
             commands::smart_counts,
             commands::extract_fulltext,
             commands::fetch_podcast_transcript,
+            commands::get_podcast_asr_status,
+            commands::download_podcast_asr_model,
+            commands::delete_podcast_asr_model,
+            commands::get_podcast_asr_config,
+            commands::save_podcast_asr_config,
+            commands::transcribe_podcast_audio,
+            commands::cancel_podcast_asr,
             commands::fetch_image,
             commands::save_image,
             commands::import_opml,

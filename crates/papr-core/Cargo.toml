@@ -64,6 +64,12 @@ pulldown-cmark = { version = "0.12", default-features = false, features = ["html
 # no browser automation or heavy runtimes are pulled in.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
+# Podcast ASR: archive extraction for CrispASR releases, base64 WAV encoding for
+# Doubao Cloud ASR, and pure-Rust audio decoding to 16 kHz mono PCM.
+flate2 = "1"
+tar = "0.4"
+base64 = "0.23.1"
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "ogg", "vorbis", "wav", "flac", "pcm", "adpcm"] }
 
 # Unix only: `sysconf(_SC_ARG_MAX)` sizes the engine child's environment
 # budget to what execve on this kernel actually accepts (RLIMIT_STACK can

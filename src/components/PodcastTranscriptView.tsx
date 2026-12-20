@@ -6,9 +6,15 @@ import {
   findActiveCueIndex,
   formatTimestamp,
 } from "../lib/podcast";
+import {
+  asrStageLabelKey,
+  formatBytesCompact,
+  formatElapsed,
+} from "../lib/podcastAsr";
+import { dispatchOpenSettings } from "../lib/settingsNav";
 import { type AudioTrack, usePlayer } from "../player";
 import type { ReaderTranslationMode } from "../store";
-import type { PodcastTranscriptCue } from "../types";
+import type { PodcastAsrProgressEvent, PodcastTranscriptCue } from "../types";
 import Icon from "./Icon";
 import PodcastSelectionBar from "./PodcastSelectionBar";
 
@@ -25,6 +31,25 @@ interface Props {
   onTranslateTranscript?: () => void;
   autoFollowDefault?: boolean;
   scrollContainerRef: React.RefObject<HTMLElement | null>;
+  /** True when the episode has an official `<podcast:transcript>` URL in RSS. */
+  hasOfficialTranscript?: boolean;
+  /** Load official `<podcast:transcript>` when present. */
+  onLoadOfficialTranscript?: () => void;
+  loadingOfficialTranscript?: boolean;
+  /** Active ASR engine label shown in the fallback state (e.g. Local · Qwen3-ASR 0.6B). */
+  asrEngineLabel?: string;
+  /** True when Cloud ASR is active and missing a required API key / base URL. */
+  asrNeedsConfig?: boolean;
+  /** True while audio transcription is currently running. */
+  asrRunning?: boolean;
+  /** Live stage/progress event emitted by the Rust ASR pipeline. */
+  asrProgress?: PodcastAsrProgressEvent | null;
+  /** Error message from the most recent failed ASR attempt. */
+  asrError?: string | null;
+  /** Start speech-to-text transcription for this episode. */
+  onStartAsr?: () => void;
+  /** Cancel the active speech-to-text run. */
+  onCancelAsr?: () => void;
 }
 
 /** Highlight case-insensitive occurrences of `query` within `text`. */
@@ -83,6 +108,16 @@ export default function PodcastTranscriptView({
   onTranslateTranscript,
   autoFollowDefault = true,
   scrollContainerRef,
+  hasOfficialTranscript = false,
+  onLoadOfficialTranscript,
+  loadingOfficialTranscript = false,
+  asrEngineLabel,
+  asrNeedsConfig = false,
+  asrRunning = false,
+  asrProgress = null,
+  asrError = null,
+  onStartAsr,
+  onCancelAsr,
 }: Props) {
   const { t } = useTranslation();
   const playerTrack = usePlayer((s) => s.track);
@@ -215,6 +250,133 @@ export default function PodcastTranscriptView({
         (prev + delta + matchingCueIndices.length) % matchingCueIndices.length,
     );
   };
+
+  if (cues.length === 0) {
+    const pct = Math.round(
+      Math.max(0, Math.min(1, asrProgress?.progress ?? 0)) * 100,
+    );
+    const hasBytes =
+      typeof asrProgress?.downloadedBytes === "number" &&
+      asrProgress.downloadedBytes > 0;
+    const bytesSummary = hasBytes
+      ? asrProgress?.totalBytes
+        ? `${formatBytesCompact(asrProgress.downloadedBytes ?? 0)} / ${formatBytesCompact(asrProgress.totalBytes)}`
+        : formatBytesCompact(asrProgress?.downloadedBytes ?? 0)
+      : null;
+
+    return (
+      <div className="podcast-transcript-shell" ref={shellRef}>
+        <div className="podcast-asr-empty">
+          <div className="podcast-asr-empty-head">
+            <span className="podcast-asr-badge">
+              <Icon name="headphones" size={13} />
+              <span>
+                {hasOfficialTranscript
+                  ? t("reader.podcastOfficialTranscript")
+                  : (asrEngineLabel ?? t("reader.podcastAsrEngineLocal"))}
+              </span>
+            </span>
+          </div>
+
+          <h3 className="podcast-asr-title">
+            {hasOfficialTranscript
+              ? t("reader.podcastLoadTranscript")
+              : t("reader.podcastAsrFallbackTitle")}
+          </h3>
+          <p className="podcast-asr-desc">
+            {hasOfficialTranscript
+              ? t("reader.podcastOfficialTranscriptDesc")
+              : t("reader.podcastAsrFallbackDesc")}
+          </p>
+
+          {asrRunning ? (
+            <div className="podcast-asr-progress-box" aria-live="polite">
+              <div className="podcast-asr-progress-meta">
+                <span className="podcast-asr-stage">
+                  {t(asrStageLabelKey(asrProgress?.stage ?? "transcribing"))}
+                </span>
+                <span className="podcast-asr-stats">
+                  {bytesSummary ? `${bytesSummary} · ` : ""}
+                  {pct > 0 ? `${pct}% · ` : ""}
+                  {formatElapsed(asrProgress?.elapsedSecs ?? 0)}
+                </span>
+              </div>
+              <div
+                className="podcast-asr-progress-track"
+                role="progressbar"
+                aria-valuenow={pct}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div
+                  className="podcast-asr-progress-fill"
+                  style={{ width: `${Math.max(pct, 4)}%` }}
+                />
+              </div>
+              <div className="podcast-asr-actions">
+                <button
+                  type="button"
+                  className="podcast-asr-btn secondary"
+                  onClick={onCancelAsr}
+                >
+                  {t("reader.podcastAsrCancel")}
+                </button>
+              </div>
+            </div>
+          ) : hasOfficialTranscript && onLoadOfficialTranscript ? (
+            <div className="podcast-asr-actions">
+              <button
+                type="button"
+                className="podcast-asr-btn primary"
+                disabled={loadingOfficialTranscript}
+                onClick={onLoadOfficialTranscript}
+              >
+                <Icon name="text" size={14} />
+                <span>
+                  {loadingOfficialTranscript
+                    ? t("reader.podcastLoadingTranscript")
+                    : t("reader.podcastLoadTranscript")}
+                </span>
+              </button>
+            </div>
+          ) : (
+            <>
+              {asrNeedsConfig && (
+                <p className="podcast-asr-warn">
+                  {t("reader.podcastAsrMissingConfig")}
+                </p>
+              )}
+              {asrError && (
+                <p className="podcast-asr-error" role="alert">
+                  {asrError}
+                </p>
+              )}
+              <div className="podcast-asr-actions">
+                {onStartAsr && !asrNeedsConfig && (
+                  <button
+                    type="button"
+                    className="podcast-asr-btn primary"
+                    onClick={onStartAsr}
+                  >
+                    <Icon name="sparkle" size={14} />
+                    <span>{t("reader.podcastAsrTranscribe")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`podcast-asr-btn ${asrNeedsConfig ? "primary" : "secondary"}`}
+                  onClick={() => dispatchOpenSettings("podcast")}
+                >
+                  <Icon name="settings" size={13} />
+                  <span>{t("reader.podcastAsrOpenSettings")}</span>
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="podcast-transcript-shell" ref={shellRef}>

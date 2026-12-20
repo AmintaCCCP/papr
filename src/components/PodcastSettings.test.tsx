@@ -1,7 +1,14 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "../api";
 import i18n from "../i18n";
 import { useUi } from "../store";
 import { useToasts } from "../toast";
@@ -25,6 +32,43 @@ vi.mock("../api", async (importOriginal) => {
     getSetting: vi.fn(async () => null),
     setSetting: vi.fn(async () => undefined),
     refreshTray: vi.fn(async () => undefined),
+    getPodcastAsrStatus: vi.fn(async () => ({
+      binaryInstalled: false,
+      modelInstalled: false,
+      modelSizeBytes: null,
+      modelDir: "/tmp/papr/asr/models",
+      expectedModelSizeBytes: 960_000_000,
+      modelId: "cstr/qwen3-asr-0.6b-GGUF",
+      modelFile: "qwen3-asr-0.6b-q8_0.gguf",
+    })),
+    getPodcastAsrConfig: vi.fn(async () => ({
+      mode: "local" as const,
+      language: "auto",
+      cloudProvider: "doubao" as const,
+      cloudBaseUrl:
+        "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
+      cloudModel: "bigmodel",
+      hasCloudApiKey: false,
+    })),
+    savePodcastAsrConfig: vi.fn(async (input) => ({
+      mode: input.mode,
+      language: input.language,
+      cloudProvider: input.cloudProvider,
+      cloudBaseUrl: input.cloudBaseUrl,
+      cloudModel: input.cloudModel,
+      hasCloudApiKey: input.cloudApiKey !== undefined,
+    })),
+    downloadPodcastAsrModel: vi.fn(async () => ({
+      binaryInstalled: true,
+      modelInstalled: true,
+      modelSizeBytes: 960_000_000,
+      modelDir: "/tmp/papr/asr/models",
+      expectedModelSizeBytes: 960_000_000,
+      modelId: "cstr/qwen3-asr-0.6b-GGUF",
+      modelFile: "qwen3-asr-0.6b-q8_0.gguf",
+    })),
+    deletePodcastAsrModel: vi.fn(async () => undefined),
+    cancelPodcastAsr: vi.fn(async () => false),
   };
 });
 
@@ -45,6 +89,7 @@ function renderPodcastSettings() {
 
 beforeEach(async () => {
   localStorage.clear();
+  vi.clearAllMocks();
   await i18n.changeLanguage("en");
   useToasts.getState().clear();
   useUi.getState().setPref({
@@ -55,6 +100,9 @@ beforeEach(async () => {
     podcastAutoPlayNext: true,
     podcastDefaultTab: "transcript",
     podcastStudyTabsEnabled: true,
+    podcastAsrMode: "local",
+    podcastAsrLanguage: "auto",
+    podcastAsrCloudProvider: "doubao",
   });
 });
 
@@ -72,12 +120,16 @@ describe("Podcast Settings", () => {
     expect(initial.podcastAutoPlayNext).toBe(true);
     expect(initial.podcastDefaultTab).toBe("transcript");
     expect(initial.podcastStudyTabsEnabled).toBe(true);
+    expect(initial.podcastAsrMode).toBe("local");
+    expect(initial.podcastAsrLanguage).toBe("auto");
+    expect(initial.podcastAsrCloudProvider).toBe("doubao");
 
     renderPodcastSettings();
 
     expect(screen.getByText("Subtitles & Transcript")).toBeTruthy();
     expect(screen.getByText("Guided Reading & Deep Read")).toBeTruthy();
     expect(screen.getByText("Playback")).toBeTruthy();
+    expect(screen.getByText("Audio Transcription (ASR)")).toBeTruthy();
 
     // Toggle Auto-translate podcast transcripts ON
     const switches = screen.getAllByRole("checkbox");
@@ -93,14 +145,87 @@ describe("Podcast Settings", () => {
 
     // Change default subtitle display mode to Bilingual
     const selects = screen.getAllByRole("combobox");
-    expect(selects).toHaveLength(2);
+    expect(selects).toHaveLength(3);
     fireEvent.change(selects[0], { target: { value: "bilingual" } });
     expect(useUi.getState().prefs.podcastSubtitleMode).toBe("bilingual");
     expect(localStorage.getItem("pref.podcastSubtitleMode")).toBe("bilingual");
 
-    // Change default podcast reading tab to Guide
-    fireEvent.change(selects[1], { target: { value: "guide" } });
+    // Change default podcast reading tab to Guide (selects[1] is ASR language)
+    fireEvent.change(selects[2], { target: { value: "guide" } });
     expect(useUi.getState().prefs.podcastDefaultTab).toBe("guide");
     expect(localStorage.getItem("pref.podcastDefaultTab")).toBe("guide");
+  });
+
+  it("switches between Local and Cloud ASR presets and persists provider config", async () => {
+    renderPodcastSettings();
+
+    await waitFor(() => {
+      expect(api.getPodcastAsrConfig).toHaveBeenCalled();
+    });
+    expect(screen.getByText("Qwen3-ASR 0.6B (GGUF · Q8_0)")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Download Model" })).toBeTruthy();
+
+    // Switch to Cloud API mode
+    fireEvent.click(screen.getByRole("button", { name: "Cloud API" }));
+    await waitFor(() => {
+      expect(useUi.getState().prefs.podcastAsrMode).toBe("cloud");
+      expect(screen.getByText("Cloud ASR provider")).toBeTruthy();
+    });
+
+    // Select Groq preset (selects[2] is cloud ASR provider)
+    const selects = screen.getAllByRole("combobox");
+    expect(selects.length).toBeGreaterThanOrEqual(4);
+    fireEvent.change(selects[2], { target: { value: "groq" } });
+
+    await waitFor(() => {
+      expect(api.savePodcastAsrConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mode: "cloud",
+          cloudProvider: "groq",
+          cloudBaseUrl: "https://api.groq.com/openai/v1",
+          cloudModel: "whisper-large-v3-turbo",
+        }),
+      );
+    });
+
+    // API key input starts masked and can be revealed
+    const keyInput = screen.getByPlaceholderText(
+      "Paste your API key…",
+    ) as HTMLInputElement;
+    expect(keyInput.type).toBe("password");
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    expect(keyInput.type).toBe("text");
+    fireEvent.change(keyInput, { target: { value: "gsk_test_123" } });
+    fireEvent.blur(keyInput);
+
+    await waitFor(() => {
+      expect(api.savePodcastAsrConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cloudProvider: "groq",
+          cloudApiKey: "gsk_test_123",
+        }),
+      );
+    });
+    // Once saved, the write-only key is cleared from the input and only the
+    // saved marker is shown.
+    await waitFor(() => {
+      expect(keyInput.value).toBe("");
+      expect(keyInput.placeholder).toBe("Saved — paste a new key to replace…");
+    });
+  });
+
+  it("localizes Audio Transcription settings in Chinese and Japanese", async () => {
+    await i18n.changeLanguage("zh");
+    const { unmount } = renderPodcastSettings();
+    expect(screen.getByText("音频转录 (ASR)")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "本地（离线）" })).toBeTruthy();
+    unmount();
+
+    await i18n.changeLanguage("ja");
+    renderPodcastSettings();
+    expect(screen.getByText("音声文字起こし (ASR)")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "ローカル（オンデバイス）" }),
+    ).toBeTruthy();
   });
 });

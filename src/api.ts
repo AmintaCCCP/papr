@@ -34,6 +34,10 @@ import type {
   NewsletterInput,
   OllamaModelInfo,
   ParserTestResult,
+  PodcastAsrConfig,
+  PodcastAsrConfigInput,
+  PodcastAsrProgressEvent,
+  PodcastAsrStatus,
   PodcastSearchResult,
   PodcastTranscriptResult,
   RefreshProgress,
@@ -166,6 +170,56 @@ export const searchPodcasts = (query: string, lang: string) =>
 /** Fetch, parse, and cache a podcast episode's `<podcast:transcript>` cues. */
 export const fetchPodcastTranscript = (articleId: number) =>
   invoke<PodcastTranscriptResult>("fetch_podcast_transcript", { articleId });
+
+/** Inspect local Qwen3-ASR 0.6B model & CrispASR binary install status. */
+export const getPodcastAsrStatus = () =>
+  invoke<PodcastAsrStatus>("get_podcast_asr_status");
+
+/** Download the CrispASR binary and Qwen3-ASR 0.6B GGUF model on demand. */
+export function downloadPodcastAsrModel(
+  runId: string,
+  onEvent?: (ev: PodcastAsrProgressEvent) => void,
+): Promise<PodcastAsrStatus> {
+  const channel = new Channel<PodcastAsrProgressEvent>();
+  if (onEvent) channel.onmessage = onEvent;
+  return invoke<PodcastAsrStatus>("download_podcast_asr_model", {
+    runId,
+    onEvent: channel,
+  });
+}
+
+/** Delete cached local Qwen3-ASR model and CrispASR binary files. */
+export const deletePodcastAsrModel = () =>
+  invoke<PodcastAsrStatus>("delete_podcast_asr_model");
+
+/** Read persisted Podcast ASR configuration from SQLite settings. */
+export const getPodcastAsrConfig = () =>
+  invoke<PodcastAsrConfig>("get_podcast_asr_config");
+
+/** Save Podcast ASR configuration (mode, language, cloud provider & key). */
+export const savePodcastAsrConfig = (config: PodcastAsrConfigInput) =>
+  invoke<PodcastAsrConfig>("save_podcast_asr_config", { config });
+
+/** Transcribe a podcast episode's audio into Papr's transcript HTML format. */
+export function transcribePodcastAudio(
+  articleId: number,
+  runId: string,
+  onEvent?: (ev: PodcastAsrProgressEvent) => void,
+  forceAsr?: boolean,
+): Promise<PodcastTranscriptResult> {
+  const channel = new Channel<PodcastAsrProgressEvent>();
+  if (onEvent) channel.onmessage = onEvent;
+  return invoke<PodcastTranscriptResult>("transcribe_podcast_audio", {
+    articleId,
+    runId,
+    forceAsr: forceAsr ?? null,
+    onEvent: channel,
+  });
+}
+
+/** Cancel an active podcast ASR transcription or model download run. */
+export const cancelPodcastAsr = (runId: string) =>
+  invoke<void>("cancel_podcast_asr", { runId });
 export const deleteFeed = (id: number) => invoke<void>("delete_feed", { id });
 export const moveFeed = (id: number, folderId: number | null) =>
   invoke<void>("move_feed", { id, folderId });

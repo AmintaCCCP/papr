@@ -24,7 +24,7 @@ feed-rs = "2"
 # timeout on www.torrentmac.net), while rustls negotiates cleanly with both.
 # Native roots keep system-trusted CAs — a local MITM proxy's root (e.g.
 # Surge's generated CA, installed into the macOS keychain) still verifies.
-reqwest = { version = "0.12", features = ["gzip", "brotli", "json", "cookies", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", features = ["gzip", "brotli", "json", "cookies", "multipart", "rustls-tls-native-roots"] }
 tokio = { version = "1", features = ["full"] }
 scraper = "0.21"
 ego-tree = "0.9"
