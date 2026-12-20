@@ -291,6 +291,22 @@ describe("Podcast Settings", () => {
       ).toBe("42");
     });
 
+    // When real Content-Length is smaller than an earlier estimate, done must be clamped to total.
+    emitProgress?.({
+      runId: "r1",
+      stage: "downloading_model",
+      progress: 1.0,
+      downloadedBytes: 300 * 1024 * 1024,
+      totalBytes: 300 * 1024 * 1024,
+      elapsedSecs: 4,
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("progressbar").getAttribute("aria-valuenow"),
+      ).toBe("100");
+      expect(screen.getByText("300 MB / 300 MB · 100%")).toBeTruthy();
+    });
+
     resolveDownload({
       binaryInstalled: true,
       modelInstalled: true,

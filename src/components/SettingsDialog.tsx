@@ -1286,7 +1286,7 @@ function PodcastSection() {
             const done = ev.downloadedBytes;
             const total = ev.totalBytes;
             setDownloadBytes((prev) => ({
-              done: prev ? Math.max(prev.done, done) : done,
+              done: Math.min(total, prev ? Math.max(prev.done, done) : done),
               total,
             }));
           }
