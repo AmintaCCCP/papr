@@ -73,8 +73,10 @@ bytes = "1"
 
 # The desktop bundle is size-optimized and stripped; the agent CLI inherits the
 # same release profile (one static binary to drop on an agent's PATH).
+# ThinLTO + 4 codegen units parallelizes LLVM codegen and cross-crate LTO
+# across multi-core CI runners while preserving nearly all size savings.
 [profile.release]
-codegen-units = 1
-lto = true
+codegen-units = 4
+lto = "thin"
 opt-level = "s"
 strip = true
