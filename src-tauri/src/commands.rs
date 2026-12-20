@@ -2,13 +2,13 @@
 //! All SQL is delegated to `db`; commands only orchestrate.
 
 use crate::ai::{self, AiConfig, AiEvent};
+#[cfg(test)]
+use crate::ai_pipelines::resolve_stage1_for_candidates;
+use crate::ai_pipelines::response_language;
 use crate::ai_pipelines::{
     self, BriefingOutcome, BriefingRequest, DedupAiPolicy, DedupRequest, DedupRunGuard, DedupSink,
     TranslateBudgetPolicy, TranslateRequest,
 };
-#[cfg(test)]
-use crate::ai_pipelines::resolve_stage1_for_candidates;
-use crate::ai_pipelines::response_language;
 use crate::db::{self};
 use crate::error::{AppError, AppResult};
 use crate::extraction;
@@ -19,13 +19,13 @@ use crate::ingestion::rsshub;
 use crate::ingestion::sources::{self, Normalized};
 use crate::ingestion::{fetch, html_selector, parse};
 
-use crate::folo;
 use crate::embeddings::EmbeddingSettings;
+use crate::folo;
 use crate::models::*;
-use crate::search::{self, HybridSearchHit, RelatedArticle, SearchMode};
 use crate::opml;
 use crate::sanitize;
 use crate::scheduler;
+use crate::search::{self, HybridSearchHit, RelatedArticle, SearchMode};
 use crate::state::AppState;
 use crate::translate;
 use papr_core::podcast;
@@ -80,7 +80,10 @@ pub async fn rename_folder(state: State<'_, AppState>, id: i64, name: String) ->
 
 #[tauri::command]
 pub async fn delete_folder(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    state.db.write(move |conn| db::delete_folder(conn, id)).await
+    state
+        .db
+        .write(move |conn| db::delete_folder(conn, id))
+        .await
 }
 
 // ─────────────────────────── feeds ───────────────────────────
@@ -160,8 +163,13 @@ where
         return Err(AppError::code("alreadySubscribed"));
     }
     let feed_id = db::insert_feed(
-        &tx, &input.feed_url, input.site_url.as_deref(), &input.title,
-        input.description.as_deref(), input.source_type, input.folder_id,
+        &tx,
+        &input.feed_url,
+        input.site_url.as_deref(),
+        &input.title,
+        input.description.as_deref(),
+        input.source_type,
+        input.folder_id,
     )?;
     if let Some(fav) = &input.favicon_url {
         db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
@@ -177,7 +185,9 @@ where
             };
             if let Some(id) = db::insert_article_with_effects(&tx, feed_id, article, &effects)? {
                 landed.push(id);
-                if let Some(p) = db::PostCommitRuleEffect::from_effects(id, &article.title, &effects) {
+                if let Some(p) =
+                    db::PostCommitRuleEffect::from_effects(id, &article.title, &effects)
+                {
                     post_effects.push(p);
                 }
             }
@@ -185,7 +195,12 @@ where
         (landed, post_effects)
     } else {
         let s = db::upsert_articles_in_tx(
-            &tx, feed_id, input.articles, dedup, &rules, db::BatchErrorMode::FailFast,
+            &tx,
+            feed_id,
+            input.articles,
+            dedup,
+            &rules,
+            db::BatchErrorMode::FailFast,
         )?;
         (Vec::new(), s.post_effects)
     };
@@ -373,18 +388,22 @@ pub async fn add_feed(
     let persisted = state
         .db
         .write(move |conn| {
-            persist_subscription(conn, PersistSubscription {
-                feed_url,
-                site_url: parsed.site_url,
-                title,
-                description: parsed.description,
-                favicon_url: favicon,
-                source_type,
-                folder_id,
-                articles: &parsed.articles,
-                check_duplicate: true,
-                defer_topic_matching: false,
-            }, |_, _| {})
+            persist_subscription(
+                conn,
+                PersistSubscription {
+                    feed_url,
+                    site_url: parsed.site_url,
+                    title,
+                    description: parsed.description,
+                    favicon_url: favicon,
+                    source_type,
+                    folder_id,
+                    articles: &parsed.articles,
+                    check_duplicate: true,
+                    defer_topic_matching: false,
+                },
+                |_, _| {},
+            )
         })
         .await?;
     crate::integrations::spawn_post_commit_rule_effects(&app, persisted.post_effects);
@@ -449,22 +468,16 @@ pub async fn add_html_selector_feed(
         .await?;
 
     let client = state.http();
-    let (bytes, doc_url, etag, last_modified) = match fetch::conditional_get(
-        &client,
-        &normalized.target_url,
-        None,
-        None,
-    )
-    .await?
-    {
-        fetch::Fetched::Body {
-            bytes,
-            doc_url,
-            etag,
-            last_modified,
-        } => (bytes, doc_url, etag, last_modified),
-        fetch::Fetched::NotModified => return Err(AppError::code("htmlNoItemsMatched")),
-    };
+    let (bytes, doc_url, etag, last_modified) =
+        match fetch::conditional_get(&client, &normalized.target_url, None, None).await? {
+            fetch::Fetched::Body {
+                bytes,
+                doc_url,
+                etag,
+                last_modified,
+            } => (bytes, doc_url, etag, last_modified),
+            fetch::Fetched::NotModified => return Err(AppError::code("htmlNoItemsMatched")),
+        };
 
     let html = fetch::decode_html(&bytes, None);
     let extracted = html_selector::extract_articles(&html, &doc_url, &normalized)?;
@@ -629,22 +642,30 @@ async fn add_x_feed(
         "" => handle.clone(),
         name => name.to_string(),
     };
-    let articles: Vec<db::NewArticle> = page.tweets.iter().map(parsers::x::tweet_to_article).collect();
+    let articles: Vec<db::NewArticle> = page
+        .tweets
+        .iter()
+        .map(parsers::x::tweet_to_article)
+        .collect();
     let persisted = state
         .db
         .write(move |conn| {
-            persist_subscription(conn, PersistSubscription {
-                site_url: Some(feed_url_owned.clone()),
-                feed_url: feed_url_owned,
-                title: feed_title,
-                description: page.profile.bio,
-                favicon_url: page.profile.avatar,
-                source_type: SourceType::X,
-                folder_id,
-                articles: &articles,
-                check_duplicate: false,
-                defer_topic_matching: true,
-            }, |tx, _| parser_state.save(tx))
+            persist_subscription(
+                conn,
+                PersistSubscription {
+                    site_url: Some(feed_url_owned.clone()),
+                    feed_url: feed_url_owned,
+                    title: feed_title,
+                    description: page.profile.bio,
+                    favicon_url: page.profile.avatar,
+                    source_type: SourceType::X,
+                    folder_id,
+                    articles: &articles,
+                    check_duplicate: false,
+                    defer_topic_matching: true,
+                },
+                |tx, _| parser_state.save(tx),
+            )
         })
         .await?;
     crate::integrations::spawn_post_commit_rule_effects(app, persisted.post_effects);
@@ -712,8 +733,12 @@ async fn add_xiaohongshu_feed(
     feed_url: &str,
     folder_id: Option<i64>,
 ) -> AppResult<Feed> {
-    check_subscription_gate(&state.db, SubscriptionGate::Parser(parsers::XIAOHONGSHU), feed_url)
-        .await?;
+    check_subscription_gate(
+        &state.db,
+        SubscriptionGate::Parser(parsers::XIAOHONGSHU),
+        feed_url,
+    )
+    .await?;
     let cookie = state
         .db
         .read(|conn| parsers::cookie_credentials(conn, parsers::XIAOHONGSHU))
@@ -775,26 +800,30 @@ async fn add_xiaohongshu_feed(
     state
         .db
         .write(move |conn| {
-            persist_subscription(conn, PersistSubscription {
-                site_url: Some(feed_url_owned.clone()),
-                feed_url: feed_url_owned,
-                title: page.profile.nickname,
-                description: page.profile.desc,
-                favicon_url: page.profile.avatar,
-                source_type: SourceType::Xiaohongshu,
-                folder_id,
-                articles: &articles,
-                check_duplicate: false,
-                defer_topic_matching: false,
-            }, |tx, feed_id| {
-                if !deferred.is_empty() {
-                    let mut st = parsers::xiaohongshu::XhsState::load(tx);
-                    for note in deferred {
-                        st.enqueue(feed_id, note);
+            persist_subscription(
+                conn,
+                PersistSubscription {
+                    site_url: Some(feed_url_owned.clone()),
+                    feed_url: feed_url_owned,
+                    title: page.profile.nickname,
+                    description: page.profile.desc,
+                    favicon_url: page.profile.avatar,
+                    source_type: SourceType::Xiaohongshu,
+                    folder_id,
+                    articles: &articles,
+                    check_duplicate: false,
+                    defer_topic_matching: false,
+                },
+                |tx, feed_id| {
+                    if !deferred.is_empty() {
+                        let mut st = parsers::xiaohongshu::XhsState::load(tx);
+                        for note in deferred {
+                            st.enqueue(feed_id, note);
+                        }
+                        st.save(tx);
                     }
-                    st.save(tx);
-                }
-            })
+                },
+            )
             .map(|p| p.feed)
         })
         .await
@@ -809,8 +838,12 @@ async fn add_kuaishou_feed(
     feed_url: &str,
     folder_id: Option<i64>,
 ) -> AppResult<Feed> {
-    check_subscription_gate(&state.db, SubscriptionGate::Parser(parsers::KUAISHOU), feed_url)
-        .await?;
+    check_subscription_gate(
+        &state.db,
+        SubscriptionGate::Parser(parsers::KUAISHOU),
+        feed_url,
+    )
+    .await?;
     let cookie = state
         .db
         .read(|conn| parsers::cookie_credentials(conn, parsers::KUAISHOU))
@@ -835,18 +868,22 @@ async fn add_kuaishou_feed(
     state
         .db
         .write(move |conn| {
-            persist_subscription(conn, PersistSubscription {
-                site_url: Some(feed_url_owned.clone()),
-                feed_url: feed_url_owned,
-                title: page.profile.name,
-                description: page.profile.bio,
-                favicon_url: page.profile.avatar,
-                source_type: SourceType::Kuaishou,
-                folder_id,
-                articles: &articles,
-                check_duplicate: false,
-                defer_topic_matching: false,
-            }, |_, _| {})
+            persist_subscription(
+                conn,
+                PersistSubscription {
+                    site_url: Some(feed_url_owned.clone()),
+                    feed_url: feed_url_owned,
+                    title: page.profile.name,
+                    description: page.profile.bio,
+                    favicon_url: page.profile.avatar,
+                    source_type: SourceType::Kuaishou,
+                    folder_id,
+                    articles: &articles,
+                    check_duplicate: false,
+                    defer_topic_matching: false,
+                },
+                |_, _| {},
+            )
             .map(|p| p.feed)
         })
         .await
@@ -1117,7 +1154,9 @@ async fn add_rsshub_feed(
 ) -> AppResult<Feed> {
     // Engine + duplicate checks come from the read pool; only the persist
     // step takes the writer.
-    let gate = SubscriptionGate::RsshubEngine { installed: state.engine.installed() };
+    let gate = SubscriptionGate::RsshubEngine {
+        installed: state.engine.installed(),
+    };
     check_subscription_gate(&state.db, gate, feed_url).await?;
     let route = rsshub::route_from_url(feed_url)
         .filter(|r| !r.is_empty())
@@ -1169,18 +1208,22 @@ async fn add_rsshub_feed(
     state
         .db
         .write(move |conn| {
-            persist_subscription(conn, PersistSubscription {
-                feed_url: feed_url_owned,
-                site_url: None,
-                title,
-                description: parsed.description,
-                favicon_url: None,
-                source_type: SourceType::Rsshub,
-                folder_id,
-                articles: &parsed.articles,
-                check_duplicate: false,
-                defer_topic_matching: false,
-            }, |_, _| {})
+            persist_subscription(
+                conn,
+                PersistSubscription {
+                    feed_url: feed_url_owned,
+                    site_url: None,
+                    title,
+                    description: parsed.description,
+                    favicon_url: None,
+                    source_type: SourceType::Rsshub,
+                    folder_id,
+                    articles: &parsed.articles,
+                    check_duplicate: false,
+                    defer_topic_matching: false,
+                },
+                |_, _| {},
+            )
             .map(|p| p.feed)
         })
         .await
@@ -1229,10 +1272,7 @@ pub async fn test_parser(
             .await
             .map_err(parsers::x::XError::into_app_error)?;
             parser_state.enriched_articles = enriched_before;
-            state
-                .db
-                .write(move |conn| parser_state.save(conn))
-                .await;
+            state.db.write(move |conn| parser_state.save(conn)).await;
             Ok(ParserTestResult {
                 article_count: page.tweets.len(),
             })
@@ -1612,6 +1652,7 @@ pub async fn refresh_feeds(
 // ─────────────────────────── articles ───────────────────────────
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn list_articles(
     state: State<'_, AppState>,
     query: ArticleQuery,
@@ -1703,11 +1744,7 @@ pub async fn mark_read(app: AppHandle, id: i64, read: bool) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub async fn mark_articles_read(
-    app: AppHandle,
-    ids: Vec<i64>,
-    read: bool,
-) -> AppResult<usize> {
+pub async fn mark_articles_read(app: AppHandle, ids: Vec<i64>, read: bool) -> AppResult<usize> {
     let changed = {
         let state = app.state::<AppState>();
         let n = state
@@ -1855,7 +1892,13 @@ pub(crate) async fn extract_fulltext_with_state(
                 None if transcript_url.is_some() => None,
                 None => return Err(AppError::code("noArticleUrl")),
             };
-            Ok::<_, AppError>((url, is_youtube, preferred_lang, transcript_url, transcript_type))
+            Ok::<_, AppError>((
+                url,
+                is_youtube,
+                preferred_lang,
+                transcript_url,
+                transcript_type,
+            ))
         })
         .await?;
 
@@ -2342,10 +2385,7 @@ pub async fn save_text_file(
 
 #[tauri::command]
 pub async fn get_setting(state: State<'_, AppState>, key: String) -> AppResult<Option<String>> {
-    state
-        .db
-        .read(move |conn| db::get_setting(conn, &key))
-        .await
+    state.db.read(move |conn| db::get_setting(conn, &key)).await
 }
 
 #[tauri::command]
@@ -2407,7 +2447,8 @@ pub async fn set_setting(
 /// The built-in article-summary system prompt. Settings shows it as the
 /// prompt editor's placeholder; `ai_summarize` uses it whenever the user
 /// hasn't saved a custom `ai_summary_prompt`.
-pub(crate) const DEFAULT_SUMMARY_PROMPT: &str = "You are a sharp news editor. Summarize the article so a reader can \
+pub(crate) const DEFAULT_SUMMARY_PROMPT: &str =
+    "You are a sharp news editor. Summarize the article so a reader can \
      decide whether to read it in full.\n\n\
      Format the response in markdown using exactly this shape:\n\
      **TL;DR** — One sentence capturing the single most important point.\n\n\
@@ -2585,10 +2626,7 @@ pub async fn embedding_get_status(
 }
 
 #[tauri::command]
-pub async fn embedding_download_model(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> AppResult<()> {
+pub async fn embedding_download_model(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
     let manager = state.embeddings.clone();
     tauri::async_runtime::spawn(async move {
         let emitter = app.clone();
@@ -2671,7 +2709,11 @@ pub struct ResolvedAiCall {
 /// Read one model slot's settings. `prefix` is `""` for Strong (the legacy
 /// `ai_*` keys) or `"ai_fast_"` for Fast.
 fn read_ai_slot(conn: &rusqlite::Connection, prefix: &str) -> AppResult<AiConfig> {
-    let key = |name: &str| db::get_setting(conn, &format!("{prefix}{name}")).ok().flatten();
+    let key = |name: &str| {
+        db::get_setting(conn, &format!("{prefix}{name}"))
+            .ok()
+            .flatten()
+    };
     // The prefix names the routing slot; the ledger records this tier.
     let tier = if prefix == "ai_fast_" {
         AiTier::Fast
@@ -2720,8 +2762,15 @@ fn monthly_cap_exceeded(conn: &rusqlite::Connection) -> Option<(f64, f64)> {
 /// call continues.
 pub(crate) enum TranslationBudgetAction {
     Continue,
-    SwitchLocal { cfg: AiConfig, used: f64, limit: f64 },
-    Block { used: f64, limit: f64 },
+    SwitchLocal {
+        cfg: AiConfig,
+        used: f64,
+        limit: f64,
+    },
+    Block {
+        used: f64,
+        limit: f64,
+    },
 }
 
 /// Apply the budget policy at a translation checkpoint. Unlike the initial
@@ -2780,7 +2829,7 @@ pub(crate) fn apply_translation_budget_action<R: Runtime>(
             // next checkpoint sees `is_local` and stops re-checking.
             *backend = translate::Backend::Llm(cfg.clone());
             if let Some(s) = stamp.as_mut() {
-                s.to_local(&cfg);
+                s.switch_to_local(&cfg);
             }
             // Push the fallback verdict on the same channel the block path
             // uses, so the banner flips to `exceeded_fallback` instead of
@@ -2956,7 +3005,7 @@ impl UsageStamp {
 
     /// Re-point the stamp at a local slot after a `fallback_local` switch, so
     /// the remaining calls are billed (as free) to the model actually used.
-    fn to_local(&mut self, cfg: &AiConfig) {
+    fn switch_to_local(&mut self, cfg: &AiConfig) {
         self.provider = cfg.provider_str();
         self.model = cfg.model().to_string();
         self.is_local = cfg.is_local();
@@ -3012,7 +3061,8 @@ impl UsageStamp {
         status: &'static str,
     ) {
         let stamp = self.clone();
-        db.write(move |conn| stamp.record(conn, usage, status)).await;
+        db.write(move |conn| stamp.record(conn, usage, status))
+            .await;
     }
 }
 
@@ -3261,9 +3311,7 @@ pub(crate) fn build_translate_selection(
         // The LAN/web-server translate path is not budget-gated (see PR scope):
         // resolve with the one-shot bypass so it keeps its pre-budget behaviour
         // instead of failing once the desktop's monthly cap is reached.
-        _ => translate::Selection::Llm(
-            resolve_ai_for_task(conn, AiTaskKind::Translate, true)?.cfg,
-        ),
+        _ => translate::Selection::Llm(resolve_ai_for_task(conn, AiTaskKind::Translate, true)?.cfg),
     })
 }
 
@@ -3283,8 +3331,7 @@ pub(crate) fn build_translate_selection_for_ui(
         "bing" => (translate::Selection::Bing, None),
         "deepl" => (translate::Selection::Deepl, None),
         _ => {
-            let resolved =
-                resolve_for_ui(app, conn, AiTaskKind::Translate, bypass_budget_once)?;
+            let resolved = resolve_for_ui(app, conn, AiTaskKind::Translate, bypass_budget_once)?;
             let stamp = UsageStamp::new(&resolved);
             (translate::Selection::Llm(resolved.cfg), Some(stamp))
         }
@@ -3335,7 +3382,11 @@ pub async fn ai_test(
             } else {
                 ""
             };
-            let stored = |key: &str| db::get_setting(conn, &format!("{prefix}{key}")).ok().flatten();
+            let stored = |key: &str| {
+                db::get_setting(conn, &format!("{prefix}{key}"))
+                    .ok()
+                    .flatten()
+            };
             let tier = if prefix == "ai_fast_" {
                 AiTier::Fast
             } else {
@@ -3421,8 +3472,15 @@ pub async fn ai_summarize(
 
     let http = state.http();
     let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &user, &on_token, ai::MAX_TOKENS).await;
+    let result = stream_to_channel(
+        &http,
+        &resolved.cfg,
+        &system,
+        &user,
+        &on_token,
+        ai::MAX_TOKENS,
+    )
+    .await;
     let outcome = match result {
         Ok(outcome) => {
             let status = if outcome.completed { "ok" } else { "cancelled" };
@@ -3547,8 +3605,15 @@ async fn run_podcast_study_generation(
 
     let http = state.http();
     let stamp = UsageStamp::new(&resolved);
-    let result =
-        stream_to_channel(&http, &resolved.cfg, &system, &context, &on_token, max_tokens).await;
+    let result = stream_to_channel(
+        &http,
+        &resolved.cfg,
+        &system,
+        &context,
+        &on_token,
+        max_tokens,
+    )
+    .await;
     let outcome = match result {
         Ok(outcome) => {
             let status = if outcome.completed { "ok" } else { "cancelled" };
@@ -3708,9 +3773,15 @@ pub async fn ai_rate_articles(
     // pretty-prints, and a truncated array can never parse, so give it the
     // chat budget instead.
     let stamp = UsageStamp::new(&resolved);
-    let outcome =
-        ai::complete_chat_cancellable(&http, &resolved.cfg, &system, &user, ai::CHAT_MAX_TOKENS, None)
-            .await;
+    let outcome = ai::complete_chat_cancellable(
+        &http,
+        &resolved.cfg,
+        &system,
+        &user,
+        ai::CHAT_MAX_TOKENS,
+        None,
+    )
+    .await;
     match &outcome {
         Ok(o) => {
             let status = if o.completed { "ok" } else { "cancelled" };
@@ -3783,12 +3854,10 @@ fn parse_ai_ratings(text: &str) -> Option<Vec<AiRating>> {
                 // decimal: `(v * 10).round() / 10` sheds float dust like
                 // 7.4999999 and micro-noise like 7.123456 alike. Only real
                 // scores pass through; `null` and non-finite junk drop.
-                r.score
-                    .filter(|s| s.is_finite())
-                    .map(|s| AiRating {
-                        id: r.id,
-                        score: Some((s.clamp(0.0, 10.0) * 10.0).round() / 10.0),
-                    })
+                r.score.filter(|s| s.is_finite()).map(|s| AiRating {
+                    id: r.id,
+                    score: Some((s.clamp(0.0, 10.0) * 10.0).round() / 10.0),
+                })
             })
             .filter(|r| seen.insert(r.id))
             .collect(),
@@ -3812,7 +3881,11 @@ const CHAT_QUESTION_BUDGET: usize = 4000;
 // ── Global AI assistant (multi-turn, read-only tools, sessions, briefings) ───
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "kind"
+)]
 pub enum AiContextRef {
     Article {
         article_id: i64,
@@ -3995,7 +4068,10 @@ fn execute_readonly_tool(
             let Some(article_id) = args["article_id"].as_i64() else {
                 return ("Error: missing article_id".into(), "missing id".into());
             };
-            match (db::get_article(conn, article_id), db::article_text(conn, article_id)) {
+            match (
+                db::get_article(conn, article_id),
+                db::article_text(conn, article_id),
+            ) {
                 (Ok(detail), Ok((title, body))) => {
                     let payload = serde_json::json!({
                         "id": detail.id,
@@ -4203,7 +4279,10 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                         for (aid, title, day, snippet, _) in rows {
                             out.push_str(&format!(
                                 "- [id={}] ({}) {}: {}\n",
-                                aid, day, title, truncate(&snippet, 120)
+                                aid,
+                                day,
+                                title,
+                                truncate(&snippet, 120)
                             ));
                         }
                     }
@@ -4213,9 +4292,16 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     // AI-merged digests live in hidden virtual feeds, so the
                     // recent-articles tool (which lists real feeds) would miss
                     // them and show every other article instead.
-                    if let Ok(hits) =
-                        db::list_articles_with_triage(conn, &ArticleQuery::AiDedup, false, None, false, 10, 0, TriageFilter::All)
-                    {
+                    if let Ok(hits) = db::list_articles_with_triage(
+                        conn,
+                        &ArticleQuery::AiDedup,
+                        false,
+                        None,
+                        false,
+                        10,
+                        0,
+                        TriageFilter::All,
+                    ) {
                         for h in hits {
                             out.push_str(&format!(
                                 "- [id={}] [{}] {}: {}\n",
@@ -4235,9 +4321,9 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                     ArticleQuery::Unread => (None, None, None, true, false, false),
                     ArticleQuery::Starred => (None, None, None, false, true, false),
                     ArticleQuery::ReadLater => (None, None, None, false, false, true),
-                    ArticleQuery::All
-                    | ArticleQuery::AiDedup
-                    | ArticleQuery::Topic(_) => (None, None, None, false, false, false),
+                    ArticleQuery::All | ArticleQuery::AiDedup | ArticleQuery::Topic(_) => {
+                        (None, None, None, false, false, false)
+                    }
                 };
                 if let Ok(hits) = db::tool_list_recent_articles(
                     conn, fid, foid, tid, unread, starred, read_later, None, 10,
@@ -4254,7 +4340,10 @@ fn build_context_block(conn: &rusqlite::Connection, contexts: &[AiContextRef]) -
                 }
             }
             AiContextRef::Topic { topic_id, name } => {
-                out.push_str(&format!("\n### Attached Topic Swimlane: \"{}\" (topic_id={})\n", name, topic_id));
+                out.push_str(&format!(
+                    "\n### Attached Topic Swimlane: \"{}\" (topic_id={})\n",
+                    name, topic_id
+                ));
                 if let Ok(rows) = db::topic_summary_rows(conn, *topic_id, 14, 10) {
                     for (aid, title, day, snippet, _) in rows {
                         out.push_str(&format!(
@@ -4339,11 +4428,13 @@ pub async fn ai_global_chat(
         &app,
         &state,
         &cancel_flag,
-        session_id.as_deref(),
-        &contexts,
-        &history,
-        &question,
-        bypass_budget_once.unwrap_or(false),
+        GlobalChatParams {
+            session_id: session_id.as_deref(),
+            contexts: &contexts,
+            history: &history,
+            question: &question,
+            bypass_budget_once: bypass_budget_once.unwrap_or(false),
+        },
         &on_token,
     )
     .await;
@@ -4359,17 +4450,28 @@ fn escape_context_boundary(raw: &str) -> String {
         .replace('>', "&gt;")
 }
 
+struct GlobalChatParams<'a> {
+    session_id: Option<&'a str>,
+    contexts: &'a [AiContextRef],
+    history: &'a [ChatTurn],
+    question: &'a str,
+    bypass_budget_once: bool,
+}
+
 async fn ai_global_chat_inner(
     app: &AppHandle,
     state: &State<'_, AppState>,
     cancel: &std::sync::Arc<ai::CancelSignal>,
-    session_id: Option<&str>,
-    contexts: &[AiContextRef],
-    history: &[ChatTurn],
-    question: &str,
-    bypass_budget_once: bool,
+    params: GlobalChatParams<'_>,
     on_token: &Channel<AiEvent>,
 ) -> AppResult<()> {
+    let GlobalChatParams {
+        session_id,
+        contexts,
+        history,
+        question,
+        bypass_budget_once,
+    } = params;
     let app_db = app.clone();
     let contexts_db = contexts.to_vec();
     let (resolved, lang, context_text) = state
@@ -4559,7 +4661,9 @@ async fn ai_global_chat_inner(
         } else {
             "error"
         };
-        stamp.record_pool(&state.db, outcome.usage, round_status).await;
+        stamp
+            .record_pool(&state.db, outcome.usage, round_status)
+            .await;
 
         if !outcome.text.is_empty() {
             if !all_text.is_empty() && !all_text.ends_with('\n') {
@@ -4579,9 +4683,8 @@ async fn ai_global_chat_inner(
             break;
         }
         if !allow_tool_calls {
-            let err = AppError::other(
-                "AI reached tool-call limit without producing a final answer",
-            );
+            let err =
+                AppError::other("AI reached tool-call limit without producing a final answer");
             let _ = on_token.send(AiEvent::Error(err.to_string()));
             return Err(err);
         }
@@ -4946,7 +5049,13 @@ pub async fn translate_article_preview(
     };
     enum PreviewLookup {
         Cached(ArticlePreviewTranslation),
-        Translate(String, String, translate::Selection, Option<UsageStamp>, String),
+        Translate(
+            String,
+            String,
+            translate::Selection,
+            Option<UsageStamp>,
+            String,
+        ),
     }
     let app_db = app.clone();
     let engine_db = engine.clone();
@@ -4971,8 +5080,7 @@ pub async fn translate_article_preview(
                 }));
             }
             let (title, body) = db::article_preview_text(conn, article_id)?;
-            let (sel, stamp) =
-                build_translate_selection_for_ui(&app_db, conn, &engine_db, bypass)?;
+            let (sel, stamp) = build_translate_selection_for_ui(&app_db, conn, &engine_db, bypass)?;
             Ok(PreviewLookup::Translate(
                 title,
                 truncate(body.trim(), db::PREVIEW_SNIPPET_CHARS),
@@ -5068,7 +5176,6 @@ pub async fn translate_article_preview(
 #[tauri::command]
 pub async fn ai_translate(
     app: AppHandle,
-    _state: State<'_, AppState>,
     article_id: i64,
     lang: String,
     engine: String,
@@ -5474,8 +5581,7 @@ pub async fn update_topic(
     let topic = state
         .db
         .write(move |conn| {
-            let before =
-                db::get_topic(conn, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
+            let before = db::get_topic(conn, id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
             let old_text = topics::build_topic_embed_text(
                 &before.name,
                 &before.description,
@@ -5589,9 +5695,7 @@ pub async fn topic_suggest_tags(
         .collect::<Vec<_>>();
     state
         .db
-        .read(move |conn| {
-            db::suggest_tags(conn, query.as_deref(), &selected, limit.unwrap_or(40))
-        })
+        .read(move |conn| db::suggest_tags(conn, query.as_deref(), &selected, limit.unwrap_or(40)))
         .await
 }
 
@@ -5631,8 +5735,8 @@ pub async fn topic_toggle_tag_rule(
             // `before_centroid` to detect a concurrent centroid refresh.
             let tx = conn.unchecked_transaction()?;
             let conn = &tx;
-            let before = db::get_topic(conn, topic_id)?
-                .ok_or_else(|| AppError::code("topicNotFound"))?;
+            let before =
+                db::get_topic(conn, topic_id)?.ok_or_else(|| AppError::code("topicNotFound"))?;
             Ok::<_, AppError>((before, db::topic_centroid(conn, topic_id)?))
         })
         .await?;
@@ -5701,7 +5805,8 @@ pub async fn topic_toggle_tag_rule(
         .read(move |conn| topics::compute_health(conn, topic_id, topics::HEALTH_WINDOW_DAYS))
         .await;
     // Distinct from a rule failure: by now the rule is saved and announced.
-    report.map_err(|e| AppError::other(format!("tag rule saved, but its health report failed: {e}")))
+    report
+        .map_err(|e| AppError::other(format!("tag rule saved, but its health report failed: {e}")))
 }
 
 #[tauri::command]
@@ -5838,10 +5943,7 @@ pub async fn set_tag_color(state: State<'_, AppState>, id: i64, color: String) -
 
 #[tauri::command]
 pub async fn delete_tag(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    state
-        .db
-        .write(move |conn| db::delete_tag(conn, id))
-        .await
+    state.db.write(move |conn| db::delete_tag(conn, id)).await
 }
 
 /// Attach or detach a tag from one article.
@@ -5961,10 +6063,7 @@ pub async fn update_rule(
 
 #[tauri::command]
 pub async fn delete_rule(state: State<'_, AppState>, id: i64) -> AppResult<()> {
-    state
-        .db
-        .write(move |conn| db::delete_rule(conn, id))
-        .await
+    state.db.write(move |conn| db::delete_rule(conn, id)).await
 }
 
 /// Apply a rule's action to the already-stored articles it matches and return
@@ -5981,8 +6080,14 @@ pub async fn apply_rule_to_existing(
     action_config: Option<RuleActionConfig>,
 ) -> AppResult<usize> {
     let action_config = normalize_rule_action_config(&action, action_config);
-    validate_rule_parts(&conditions, &action, &rewrites, action_config.as_ref(), None)
-        .map_err(AppError::code)?;
+    validate_rule_parts(
+        &conditions,
+        &action,
+        &rewrites,
+        action_config.as_ref(),
+        None,
+    )
+    .map_err(AppError::code)?;
     state
         .db
         .write(move |conn| {
@@ -6327,8 +6432,7 @@ static TRIAGE_CANCELLED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> 
 
 /// Process-wide single-flight gate: two triage loops would double-spend the
 /// model budget and interleave writes for the same articles.
-static TRIAGE_RUNNING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static TRIAGE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct TriageRunGuard;
 
@@ -6359,10 +6463,7 @@ fn triage_is_cancelled(run_id: &str) -> bool {
 
 /// Cancel an in-flight triage run. Completed batches stay persisted.
 #[tauri::command]
-pub async fn triage_cancel_run(
-    state: State<'_, AppState>,
-    run_id: String,
-) -> AppResult<()> {
+pub async fn triage_cancel_run(state: State<'_, AppState>, run_id: String) -> AppResult<()> {
     if let Ok(mut set) = TRIAGE_CANCELLED.lock() {
         set.insert(run_id.clone());
     }
@@ -6448,9 +6549,7 @@ pub(crate) async fn run_triage_batch_inner(
         let app_db = app.clone();
         let resolved = match state
             .db
-            .read(move |conn| {
-                resolve_for_ui(&app_db, conn, AiTaskKind::Triage, bypass_budget_once)
-            })
+            .read(move |conn| resolve_for_ui(&app_db, conn, AiTaskKind::Triage, bypass_budget_once))
             .await
         {
             Ok(r) => r,
@@ -6752,9 +6851,9 @@ fn bump_article_tags(conn: &rusqlite::Connection, article_id: i64, delta: f64) {
     match db::article_ai_tags(conn, article_id) {
         Ok(tags) => {
             for (norm, display) in tags {
-                if let Err(e) = db::bump_interest_signal(
-                    conn, &norm, &display, delta, "learned", -3.0, 3.0,
-                ) {
+                if let Err(e) =
+                    db::bump_interest_signal(conn, &norm, &display, delta, "learned", -3.0, 3.0)
+                {
                     log::debug!("interest signal bump failed: {e}");
                 }
             }
@@ -6824,7 +6923,7 @@ mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
-    use tauri::{Listener, test::mock_app};
+    use tauri::{test::mock_app, Listener};
 
     // --- summary prompt: custom-prompt fallback + language directive ---
 
@@ -6907,7 +7006,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             got.iter().map(|r| (r.id, r.score)).collect::<Vec<_>>(),
-            vec![(1, Some(7.3)), (2, Some(3.1)), (3, Some(10.0)), (4, Some(0.0))]
+            vec![
+                (1, Some(7.3)),
+                (2, Some(3.1)),
+                (3, Some(10.0)),
+                (4, Some(0.0))
+            ]
         );
     }
 
@@ -7004,10 +7108,13 @@ mod tests {
                 snippet: String::new(),
             },
         ];
-        let got = complete_ratings(&articles, vec![AiRating {
-            id: 1,
-            score: Some(2.0),
-        }]);
+        let got = complete_ratings(
+            &articles,
+            vec![AiRating {
+                id: 1,
+                score: Some(2.0),
+            }],
+        );
         assert_eq!(
             got.iter().map(|r| (r.id, r.score)).collect::<Vec<_>>(),
             vec![(1, Some(2.0)), (2, None)]
@@ -7032,7 +7139,10 @@ mod tests {
     fn sanitize_rate_text_caps_length_in_chars() {
         // The cap counts characters, never splitting a UTF-8 boundary, so a
         // giant feed title cannot dominate the request.
-        assert_eq!(sanitize_rate_text(&"x".repeat(300), 120).chars().count(), 120);
+        assert_eq!(
+            sanitize_rate_text(&"x".repeat(300), 120).chars().count(),
+            120
+        );
         assert_eq!(sanitize_rate_text("éééé", 3), "ééé");
     }
 
@@ -7551,17 +7661,27 @@ mod tests {
         assert!(matches!(backend, translate::Backend::Llm(ref cfg) if !cfg.is_local()));
 
         // Title: still under the cap, so the cloud runs and books the overflow.
-        assert!(
-            apply_translation_budget(&conn, &mut backend, &mut stamp, false, None::<&AppHandle>).is_none()
-        );
+        assert!(apply_translation_budget(
+            &conn,
+            &mut backend,
+            &mut stamp,
+            false,
+            None::<&AppHandle>
+        )
+        .is_none());
 
         spend(&conn, 0.02);
 
         // Next batch: over the cap, a local slot exists, so the call switches
         // to the local model instead of returning `aiBudgetExceeded`.
-        assert!(
-            apply_translation_budget(&conn, &mut backend, &mut stamp, false, None::<&AppHandle>).is_none()
-        );
+        assert!(apply_translation_budget(
+            &conn,
+            &mut backend,
+            &mut stamp,
+            false,
+            None::<&AppHandle>
+        )
+        .is_none());
         // Both the metadata and the model actually called must be local.
         assert!(stamp.as_ref().unwrap().is_local);
         assert!(matches!(backend, translate::Backend::Llm(ref cfg) if cfg.is_local()));
@@ -7601,7 +7721,14 @@ mod tests {
         });
         let mut backend = translate::Backend::Llm(read_ai_slot(&conn, "").unwrap());
         let mut stamp = stamp;
-        assert!(apply_translation_budget(&conn, &mut backend, &mut stamp, false, Some(app.handle())).is_none());
+        assert!(apply_translation_budget(
+            &conn,
+            &mut backend,
+            &mut stamp,
+            false,
+            Some(app.handle())
+        )
+        .is_none());
 
         let got = seen.lock().unwrap();
         assert_eq!(got.len(), 1);
@@ -7629,10 +7756,14 @@ mod tests {
         });
         let mut backend = translate::Backend::Llm(read_ai_slot(&conn, "").unwrap());
         let mut stamp = stamp;
-        assert!(matches!(
-            apply_translation_budget(&conn, &mut backend, &mut stamp, false, None::<&AppHandle>),
-            Some(_)
-        ));
+        assert!(apply_translation_budget(
+            &conn,
+            &mut backend,
+            &mut stamp,
+            false,
+            None::<&AppHandle>
+        )
+        .is_some());
     }
 
     #[test]
@@ -7654,10 +7785,14 @@ mod tests {
         let mut backend = translate::Backend::Llm(read_ai_slot(&conn, "").unwrap());
         let mut stamp = stamp;
         // A local slot exists, but `block` must not use it.
-        assert!(matches!(
-            apply_translation_budget(&conn, &mut backend, &mut stamp, false, None::<&AppHandle>),
-            Some(_)
-        ));
+        assert!(apply_translation_budget(
+            &conn,
+            &mut backend,
+            &mut stamp,
+            false,
+            None::<&AppHandle>
+        )
+        .is_some());
         assert!(!stamp.as_ref().unwrap().is_local);
     }
 
@@ -7673,13 +7808,14 @@ mod tests {
         .await
         .unwrap();
         assert!(got.is_none());
-        assert!(!called.get(), "stage 1 resolved with fewer than 2 candidates");
+        assert!(
+            !called.get(),
+            "stage 1 resolved with fewer than 2 candidates"
+        );
 
         // With work to do the resolver runs and its result is carried out.
-        let got = resolve_stage1_for_candidates(2, || async {
-            Err(AppError::code("resolverRan"))
-        })
-        .await;
+        let got =
+            resolve_stage1_for_candidates(2, || async { Err(AppError::code("resolverRan")) }).await;
         assert_eq!(got.err().unwrap().code_str(), "resolverRan");
     }
 
@@ -7715,18 +7851,36 @@ mod tests {
 
     fn sample_article(guid: &str, title: &str) -> db::NewArticle {
         db::NewArticle {
-            guid: guid.into(), url: Some(format!("https://example.com/{guid}")), title: title.into(),
-            author: None, summary: Some(format!("Summary for {title}")), content_html: None,
-            body_text: String::new(), image_url: None, published_at: None, enclosures: Vec::new(),
+            guid: guid.into(),
+            url: Some(format!("https://example.com/{guid}")),
+            title: title.into(),
+            author: None,
+            summary: Some(format!("Summary for {title}")),
+            content_html: None,
+            body_text: String::new(),
+            image_url: None,
+            published_at: None,
+            enclosures: Vec::new(),
             ..Default::default()
         }
     }
 
-    fn sample_sub<'a>(feed_url: &str, source_type: SourceType, articles: &'a [db::NewArticle]) -> PersistSubscription<'a> {
+    fn sample_sub<'a>(
+        feed_url: &str,
+        source_type: SourceType,
+        articles: &'a [db::NewArticle],
+    ) -> PersistSubscription<'a> {
         PersistSubscription {
-            feed_url: feed_url.into(), site_url: Some(feed_url.into()), title: "Feed".into(),
-            description: Some("Desc".into()), favicon_url: Some("https://example.com/fav.ico".into()),
-            source_type, folder_id: None, articles, check_duplicate: false, defer_topic_matching: false,
+            feed_url: feed_url.into(),
+            site_url: Some(feed_url.into()),
+            title: "Feed".into(),
+            description: Some("Desc".into()),
+            favicon_url: Some("https://example.com/fav.ico".into()),
+            source_type,
+            folder_id: None,
+            articles,
+            check_duplicate: false,
+            defer_topic_matching: false,
         }
     }
 
@@ -7734,23 +7888,56 @@ mod tests {
     fn subscription_gate_enforces_readiness_before_duplicate() {
         let conn = crate::db::open(Path::new(":memory:")).unwrap();
         let x_url = "https://x.com/alice";
-        db::insert_feed(&conn, x_url, Some(x_url), "Alice", None, SourceType::X, None).unwrap();
+        db::insert_feed(
+            &conn,
+            x_url,
+            Some(x_url),
+            "Alice",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
 
-        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), x_url).unwrap_err();
+        let err =
+            check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), x_url)
+                .unwrap_err();
         assert_eq!(err.code_str(), "parserDisabled");
 
         db::set_setting(&conn, "parsers", r#"{"x":{"enabled":true}}"#).unwrap();
-        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), x_url).unwrap_err();
+        let err =
+            check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), x_url)
+                .unwrap_err();
         assert_eq!(err.code_str(), "alreadySubscribed");
-        check_subscription_gate_on_conn(&conn, SubscriptionGate::Parser(parsers::X), "https://x.com/bob").unwrap();
+        check_subscription_gate_on_conn(
+            &conn,
+            SubscriptionGate::Parser(parsers::X),
+            "https://x.com/bob",
+        )
+        .unwrap();
 
         let rh_url = "rsshub://github/trending/daily";
         db::insert_feed(&conn, rh_url, None, "GH", None, SourceType::Rsshub, None).unwrap();
-        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::RsshubEngine { installed: false }, rh_url).unwrap_err();
+        let err = check_subscription_gate_on_conn(
+            &conn,
+            SubscriptionGate::RsshubEngine { installed: false },
+            rh_url,
+        )
+        .unwrap_err();
         assert_eq!(err.code_str(), rsshub::engine::CODE_ENGINE_MISSING);
-        let err = check_subscription_gate_on_conn(&conn, SubscriptionGate::RsshubEngine { installed: true }, rh_url).unwrap_err();
+        let err = check_subscription_gate_on_conn(
+            &conn,
+            SubscriptionGate::RsshubEngine { installed: true },
+            rh_url,
+        )
+        .unwrap_err();
         assert_eq!(err.code_str(), "alreadySubscribed");
-        check_subscription_gate_on_conn(&conn, SubscriptionGate::RsshubEngine { installed: true }, "rsshub://github/trending/weekly").unwrap();
+        check_subscription_gate_on_conn(
+            &conn,
+            SubscriptionGate::RsshubEngine { installed: true },
+            "rsshub://github/trending/weekly",
+        )
+        .unwrap();
     }
 
     #[test]
@@ -7763,17 +7950,36 @@ mod tests {
         let std_feed = persist_subscription(&conn, input, |_, _| {}).unwrap().feed;
         assert_eq!(std_feed.unread_count, 2);
         assert!(std_feed.last_fetched_at.is_some());
-        assert_eq!(std_feed.favicon_url.as_deref(), Some("https://example.com/fav.ico"));
+        assert_eq!(
+            std_feed.favicon_url.as_deref(),
+            Some("https://example.com/fav.ico")
+        );
 
         let mut dup_input = sample_sub("https://example.com/feed.xml", SourceType::Rss, &[]);
         dup_input.check_duplicate = true;
-        assert_eq!(persist_subscription(&conn, dup_input, |_, _| {}).err().unwrap().code_str(), "alreadySubscribed");
+        assert_eq!(
+            persist_subscription(&conn, dup_input, |_, _| {})
+                .err()
+                .unwrap()
+                .code_str(),
+            "alreadySubscribed"
+        );
 
         let mut rh_input = sample_sub("rsshub://demo/route", SourceType::Rsshub, &articles[..1]);
         rh_input.site_url = None;
         rh_input.favicon_url = None;
-        let rh = persist_subscription(&conn, rh_input, |_, _| {}).unwrap().feed;
-        assert_eq!((rh.site_url, rh.favicon_url, rh.source_type.as_str(), rh.unread_count), (None, None, "rsshub", 1));
+        let rh = persist_subscription(&conn, rh_input, |_, _| {})
+            .unwrap()
+            .feed;
+        assert_eq!(
+            (
+                rh.site_url,
+                rh.favicon_url,
+                rh.source_type.as_str(),
+                rh.unread_count
+            ),
+            (None, None, "rsshub", 1)
+        );
     }
 
     #[test]
@@ -7794,18 +8000,30 @@ mod tests {
         assert_eq!(x_feed.unread_count, 1);
         assert!(x_feed.last_fetched_at.is_some());
 
-        let xhs_input = sample_sub("https://www.xiaohongshu.com/user/profile/123", SourceType::Xiaohongshu, &articles);
+        let xhs_input = sample_sub(
+            "https://www.xiaohongshu.com/user/profile/123",
+            SourceType::Xiaohongshu,
+            &articles,
+        );
         let xhs_feed = persist_subscription(&conn, xhs_input, |tx, fid| {
             let mut st = parsers::xiaohongshu::XhsState::load(tx);
-            st.enqueue(fid, parsers::xiaohongshu::XhsPendingNote {
-                note_id: "n1".into(),
-                xsec_token: None,
-                guid: "xhs:123:n1".into(),
-            });
+            st.enqueue(
+                fid,
+                parsers::xiaohongshu::XhsPendingNote {
+                    note_id: "n1".into(),
+                    xsec_token: None,
+                    guid: "xhs:123:n1".into(),
+                },
+            );
             st.save(tx);
         })
         .unwrap()
         .feed;
-        assert_eq!(parsers::xiaohongshu::XhsState::load(&conn).take(xhs_feed.id, 10).len(), 1);
+        assert_eq!(
+            parsers::xiaohongshu::XhsState::load(&conn)
+                .take(xhs_feed.id, 10)
+                .len(),
+            1
+        );
     }
 }

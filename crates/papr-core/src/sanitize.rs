@@ -354,8 +354,7 @@ fn filter_ai_merged_attrs(html: &str) -> String {
                 element!("a[href]", |el| {
                     if let Some(href) = el.get_attribute("href") {
                         let lower = href.trim().to_ascii_lowercase();
-                        if lower.starts_with("papr:") && !is_valid_papr_article_href(href.trim())
-                        {
+                        if lower.starts_with("papr:") && !is_valid_papr_article_href(href.trim()) {
                             el.remove_attribute("href");
                         }
                     }
@@ -366,10 +365,7 @@ fn filter_ai_merged_attrs(html: &str) -> String {
                 // at best and a confusing fetch attempt at worst.
                 element!("img, source, video", |el| {
                     for attr in ["src", "poster"] {
-                        if el
-                            .get_attribute(attr)
-                            .is_some_and(|v| is_papr_url(&v))
-                        {
+                        if el.get_attribute(attr).is_some_and(|v| is_papr_url(&v)) {
                             el.remove_attribute(attr);
                         }
                     }
@@ -386,8 +382,7 @@ fn filter_ai_merged_attrs(html: &str) -> String {
                 }),
                 element!("a[data-ai-position]", |el| {
                     if let Some(pos) = el.get_attribute("data-ai-position") {
-                        if pos.trim().is_empty()
-                            || !pos.trim().bytes().all(|b| b.is_ascii_digit())
+                        if pos.trim().is_empty() || !pos.trim().bytes().all(|b| b.is_ascii_digit())
                         {
                             el.remove_attribute("data-ai-position");
                         }
@@ -996,12 +991,18 @@ mod tests {
             kept.contains(r#"href="papr://article/42""#),
             "article link stripped: {kept}"
         );
-        assert!(kept.contains(r#"class="ai-cite""#), "ai class stripped: {kept}");
+        assert!(
+            kept.contains(r#"class="ai-cite""#),
+            "ai class stripped: {kept}"
+        );
         assert!(
             kept.contains(r#"data-source-url="https://a.com/post""#),
             "data-source-url stripped: {kept}"
         );
-        assert!(kept.contains("https://a.com/1.png"), "img src stripped: {kept}");
+        assert!(
+            kept.contains("https://a.com/1.png"),
+            "img src stripped: {kept}"
+        );
         assert!(
             kept.contains("<section"),
             "references section stripped: {kept}"
@@ -1025,7 +1026,10 @@ mod tests {
             !stripped.contains(r#"href="papr://article/12ab""#),
             "non-numeric article id survived: {stripped}"
         );
-        assert!(!stripped.contains("evil-btn"), "foreign class survived: {stripped}");
+        assert!(
+            !stripped.contains("evil-btn"),
+            "foreign class survived: {stripped}"
+        );
         assert!(
             !stripped.contains("javascript:"),
             "javascript: data-source-url survived: {stripped}"
@@ -1201,8 +1205,14 @@ mod tests {
         assert!(!out.contains("onclick"), "{out}");
         assert!(!out.contains("<script"), "{out}");
         assert!(!out.contains("steal()"), "{out}");
-        assert!(!out.contains("data-yt-start"), "invalid start attrs survived: {out}");
-        assert!(!out.contains(r#"type="submit""#), "submit type survived: {out}");
+        assert!(
+            !out.contains("data-yt-start"),
+            "invalid start attrs survived: {out}"
+        );
+        assert!(
+            !out.contains(r#"type="submit""#),
+            "submit type survived: {out}"
+        );
         assert!(out.contains(r#"type="button""#), "{out}");
         assert!(out.contains("Safe text"), "{out}");
     }

@@ -1,6 +1,6 @@
 //! Repeatable before-and-after benchmark comparing legacy eager full-body
 //! `db::list_dedup_candidates` against two-phase `db::list_dedup_stage1_candidates`
-//! + shortlisted `db::load_dedup_candidates_by_ids` on 1,000 unread articles
+//! and shortlisted `db::load_dedup_candidates_by_ids` on 1,000 unread articles
 //! with realistic HTML bodies.
 //!
 //! Run with:
@@ -57,10 +57,8 @@ fn median(mut samples: Vec<Duration>) -> Duration {
 }
 
 fn main() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "papr-bench-dedup-stage1-{}",
-        std::process::id()
-    ));
+    let tmp_dir =
+        std::env::temp_dir().join(format!("papr-bench-dedup-stage1-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
     let db_path = tmp_dir.join("bench.db");
     let _ = std::fs::remove_file(&db_path);
@@ -88,7 +86,8 @@ fn main() {
         "Full reader-extracted article body with detailed benchmarks, methodology, and quotes from maintainers. "
             .repeat(120)
     );
-    let summary = "Concise RSS feed summary describing the announcement and key takeaways. ".repeat(12);
+    let summary =
+        "Concise RSS feed summary describing the announcement and key takeaways. ".repeat(12);
     let body_text = format!(
         "   \n  {}",
         "Plain-text body extracted for full-text search and Stage 1 lead generation with realistic paragraph prose. "

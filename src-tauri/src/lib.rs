@@ -6,7 +6,10 @@
 // `papr-core` (shared with the agent CLI). Re-export them under their original
 // crate paths so the rest of the app keeps referring to `crate::db`,
 // `crate::ingestion`, etc. unchanged.
-pub use papr_core::{ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp_setup, models, opml, sanitize, search, sync, topics, triage};
+pub use papr_core::{
+    ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp_setup, models, opml,
+    sanitize, search, sync, topics, triage,
+};
 
 mod ai_pipelines;
 mod backing;

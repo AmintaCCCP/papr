@@ -39,12 +39,10 @@ fn trace_callback(sql: &str) {
             s.in_outer_tx = false;
         } else if upper.starts_with("SAVEPOINT") {
             s.savepoint_depth += 1;
-        } else if upper.starts_with("RELEASE") {
-            if s.savepoint_depth > 0 {
-                s.savepoint_depth -= 1;
-                if !s.in_outer_tx && s.savepoint_depth == 0 {
-                    s.outer_commits += 1;
-                }
+        } else if upper.starts_with("RELEASE") && s.savepoint_depth > 0 {
+            s.savepoint_depth -= 1;
+            if !s.in_outer_tx && s.savepoint_depth == 0 {
+                s.outer_commits += 1;
             }
         }
         if trimmed.contains("FROM article_ai_tags GROUP BY tag_norm") {
@@ -83,7 +81,7 @@ fn make_article(guid: &str, title: &str, published_at: &str) -> db::NewArticle {
         image_url: None,
         published_at: Some(published_at.to_string()),
         enclosures: Vec::new(),
-            ..Default::default()
+        ..Default::default()
     }
 }
 
@@ -480,7 +478,11 @@ fn batched_and_single_article_pipelines_are_exact_equivalents() {
     // --- 1. Ingestion equivalence (including in-window, out-of-window, title match) ---
     let ingest_articles = vec![
         make_article("eq-1", "Rust Systems deep dive", "2026-12-15T12:00:00Z"),
-        make_article("eq-2", "Compilers optimization guide", "2026-12-15T12:00:00Z"),
+        make_article(
+            "eq-2",
+            "Compilers optimization guide",
+            "2026-12-15T12:00:00Z",
+        ),
         make_article("eq-3", "Old Rust Systems article", "2025-01-01T12:00:00Z"), // out-of-window
         make_article("eq-4", "Neutral headline", "2026-12-15T12:00:00Z"),
         make_article("eq-5", "Another neutral headline", "2026-12-15T12:00:00Z"),
@@ -493,7 +495,8 @@ fn batched_and_single_article_pipelines_are_exact_equivalents() {
             single_new += 1;
         }
     }
-    let batch_new = upsert_articles_chunk(&conn_batch, feed_batch, &ingest_articles, true, &[], "rss");
+    let batch_new =
+        upsert_articles_chunk(&conn_batch, feed_batch, &ingest_articles, true, &[], "rss");
     assert_eq!(single_new, batch_new);
     assert_eq!(
         snapshot_topic_articles(&conn_single),
@@ -893,14 +896,9 @@ fn batch_upsert_and_parser_refresh_sql_trace_regression_and_benchmark() {
     // 2b. Shared batch parser refresh helper with touch_feed in same transaction (after)
     reset_stats();
     let t0 = Instant::now();
-    let refresh_summary = db::refresh_parser_articles_batch(
-        &conn_after,
-        feed_after,
-        &refreshed_articles,
-        &[],
-        true,
-    )
-    .unwrap();
+    let refresh_summary =
+        db::refresh_parser_articles_batch(&conn_after, feed_after, &refreshed_articles, &[], true)
+            .unwrap();
     let refresh_after_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let refresh_after_stats = read_stats();
     assert_eq!(refresh_summary.updated, batch_size);
@@ -1001,7 +999,10 @@ fn batch_upsert_and_parser_refresh_error_modes_and_isolation() {
         &[],
         db::BatchErrorMode::FailFast,
     );
-    assert!(err.is_err(), "FailFast must propagate the first article error");
+    assert!(
+        err.is_err(),
+        "FailFast must propagate the first article error"
+    );
     let ff_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM articles WHERE guid LIKE 'ff-%'",
@@ -1042,14 +1043,9 @@ fn batch_upsert_and_parser_refresh_error_modes_and_isolation() {
     let mut good_refresh = make_article("ok-2", "Topic Lane 3 updated ok2", "2026-12-15T12:00:00Z");
     good_refresh.body_text = "Updated body 2".to_string();
     reset_stats();
-    let refresh_summary = db::refresh_parser_articles_batch(
-        &conn,
-        feed_id,
-        &[bad_refresh, good_refresh],
-        &[],
-        true,
-    )
-    .unwrap();
+    let refresh_summary =
+        db::refresh_parser_articles_batch(&conn, feed_id, &[bad_refresh, good_refresh], &[], true)
+            .unwrap();
     let refresh_stats = read_stats();
     assert_eq!(refresh_summary.updated, 1);
     assert_eq!(refresh_summary.failed, 1);

@@ -81,7 +81,10 @@ pub fn contains_cjk(s: &str) -> bool {
 }
 
 fn is_porter_indexable(term: &str) -> bool {
-    !contains_cjk(term) && term.chars().any(|c| c.is_alphabetic() || c.is_ascii_digit())
+    !contains_cjk(term)
+        && term
+            .chars()
+            .any(|c| c.is_alphabetic() || c.is_ascii_digit())
 }
 
 fn fts_phrase(input: &str) -> String {
@@ -93,7 +96,11 @@ fn trigram_query_terms(terms: &[&str]) -> String {
     if terms.is_empty() {
         "\"\"".into()
     } else {
-        terms.iter().map(|t| fts_phrase(t)).collect::<Vec<_>>().join(" ")
+        terms
+            .iter()
+            .map(|t| fts_phrase(t))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -294,7 +301,9 @@ pub fn lexical_search_ranked(
     };
     let mut stmt = conn.prepare(&plan.sql)?;
     let ids = stmt
-        .query_map(rusqlite::params_from_iter(plan.params), |r| r.get::<_, i64>(0))?
+        .query_map(rusqlite::params_from_iter(plan.params), |r| {
+            r.get::<_, i64>(0)
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(ids
         .into_iter()
@@ -987,9 +996,9 @@ mod tests {
     fn vector_ranks_honour_the_mode_similarity_threshold() {
         let query = [1.0f32, 0.0];
         let vecs = vec![
-            (1, vec![1.0f32, 0.0]),          // 1.00
-            (2, vec![0.50f32, 0.8660254]),   // 0.50
-            (3, vec![0.30f32, 0.9539392]),   // 0.30
+            (1, vec![1.0f32, 0.0]),        // 1.00
+            (2, vec![0.50f32, 0.8660254]), // 0.50
+            (3, vec![0.30f32, 0.9539392]), // 0.30
         ];
         let hybrid = vector_ranks_for_query(&query, &vecs, 10, HYBRID_VECTOR_MIN_SIMILARITY);
         assert_eq!(
@@ -1069,13 +1078,17 @@ mod tests {
         let model = "test-model";
         seed_vector(&conn, target, model, &[1.0f32, 0.0]);
         seed_vector(&conn, other, model, &[1.0f32, 0.0]);
-        assert!(!related_articles(&conn, model, target, 5).unwrap().is_empty());
+        assert!(!related_articles(&conn, model, target, 5)
+            .unwrap()
+            .is_empty());
 
         // Extraction rewrites the text the vector was computed from. Until the
         // indexer re-embeds it, the stored vector describes the old article, so
         // its neighbours must not be shown.
         db::set_extracted_html(&conn, target, "<p>a rewritten body</p>", None).unwrap();
-        assert!(related_articles(&conn, model, target, 5).unwrap().is_empty());
+        assert!(related_articles(&conn, model, target, 5)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1092,11 +1105,17 @@ mod tests {
         seed_vector(&conn, near, model, &[0.9, 0.435889]);
         seed_vector(&conn, far, model, &[0.8, 0.6]);
         let ranks = |limit| {
-            vector_ranks_from_index(&conn, model, &[1.0f32, 0.0], limit, HYBRID_VECTOR_MIN_SIMILARITY)
-                .unwrap()
-                .into_iter()
-                .map(|(id, _, _)| id)
-                .collect::<Vec<_>>()
+            vector_ranks_from_index(
+                &conn,
+                model,
+                &[1.0f32, 0.0],
+                limit,
+                HYBRID_VECTOR_MIN_SIMILARITY,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect::<Vec<_>>()
         };
         let related = |target| {
             related_articles(&conn, model, target, 5)

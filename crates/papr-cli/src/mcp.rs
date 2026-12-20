@@ -1225,7 +1225,9 @@ fn tool_get_briefing(path: &Path, args: &Value) -> Result<Value, ToolErr> {
     let full = opt_bool(args, "full")?.unwrap_or(true);
     let conn = open_ro(path)?;
     if !table_exists(&conn, "ai_briefings") {
-        return Err(ToolErr::Runtime("No briefings table in this database".into()));
+        return Err(ToolErr::Runtime(
+            "No briefings table in this database".into(),
+        ));
     }
     let found = match id {
         Some(target) => conn
@@ -1333,9 +1335,7 @@ fn tool_get_stats(path: &Path) -> Result<Value, ToolErr> {
     let starred = count_articles(&conn, &ArticleQuery::Starred, false).map_err(db_err)?;
     let read_later = count_articles(&conn, &ArticleQuery::ReadLater, false).map_err(db_err)?;
     let total_articles = count_articles(&conn, &ArticleQuery::All, false).map_err(db_err)?;
-    let highlights_count = db::list_all_highlights(&conn)
-        .map(|h| h.len())
-        .unwrap_or(0);
+    let highlights_count = db::list_all_highlights(&conn).map(|h| h.len()).unwrap_or(0);
     let briefings_count: i64 = if table_exists(&conn, "ai_briefings") {
         conn.query_row("SELECT COUNT(*) FROM ai_briefings", [], |r| r.get(0))
             .unwrap_or(0)
@@ -1366,9 +1366,8 @@ fn tool_mark_articles(path: &Path, args: &Value) -> Result<Value, ToolErr> {
             "Invalid state `{state}` (expected read|unread|star|unstar|later|unlater)"
         )));
     }
-    let ids = opt_i64_array(args, "ids")?.ok_or_else(|| {
-        ToolErr::InvalidParams("Missing required array parameter `ids`".into())
-    })?;
+    let ids = opt_i64_array(args, "ids")?
+        .ok_or_else(|| ToolErr::InvalidParams("Missing required array parameter `ids`".into()))?;
     if ids.is_empty() {
         return Err(ToolErr::InvalidParams("`ids` must not be empty".into()));
     }
@@ -1465,7 +1464,9 @@ fn tool_attach_tag(path: &Path, args: &Value) -> Result<Value, ToolErr> {
         (None, Some(name)) => {
             let trimmed = name.trim();
             if trimmed.is_empty() {
-                return Err(ToolErr::InvalidParams("`tag_name` must not be empty".into()));
+                return Err(ToolErr::InvalidParams(
+                    "`tag_name` must not be empty".into(),
+                ));
             }
             let existing = db::list_tags(&conn)
                 .map_err(db_err)?
@@ -1666,7 +1667,12 @@ fn resource_overview(path: &Path) -> Result<Value, ToolErr> {
 fn parse_uri_id(uri: &str, prefix: &str) -> Result<i64, (i64, String)> {
     uri.strip_prefix(prefix)
         .and_then(|s| s.parse::<i64>().ok())
-        .ok_or_else(|| (JSONRPC_INVALID_PARAMS, format!("Invalid resource URI: {uri}")))
+        .ok_or_else(|| {
+            (
+                JSONRPC_INVALID_PARAMS,
+                format!("Invalid resource URI: {uri}"),
+            )
+        })
 }
 
 // ───────────────────────────── parameter helpers ─────────────────────────────
@@ -1877,8 +1883,11 @@ mod tests {
         }
         drop(art_stmt);
         drop(emb_stmt);
-        tx.execute("INSERT INTO articles_fts(articles_fts) VALUES('rebuild')", [])
-            .unwrap();
+        tx.execute(
+            "INSERT INTO articles_fts(articles_fts) VALUES('rebuild')",
+            [],
+        )
+        .unwrap();
         tx.commit().unwrap();
         (target_id, model_id)
     }
@@ -1945,7 +1954,7 @@ mod tests {
                     image_url: None,
                     published_at: Some("2026-06-20T10:00:00Z".into()),
                     enclosures: vec![],
-            ..Default::default()
+                    ..Default::default()
                 },
                 false,
                 &[],

@@ -83,10 +83,7 @@ pub fn parse_apple_podcasts_url(url: &Url) -> Option<ApplePodcastRef> {
         return None;
     }
 
-    let segments: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
         return None;
     }
@@ -172,10 +169,7 @@ pub fn normalize_ximalaya_url(url: &Url) -> Option<String> {
     if host != "ximalaya.com" && !host.ends_with(".ximalaya.com") {
         return None;
     }
-    let segments: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segments.len() >= 2 && segments[0].eq_ignore_ascii_case("album") {
         let raw_id = segments[1].trim_end_matches(".xml");
         if !raw_id.is_empty() && raw_id.bytes().all(|b| b.is_ascii_digit()) {
@@ -194,10 +188,7 @@ pub fn parse_xiaoyuzhou_podcast_id(url: &Url) -> Option<String> {
     if host != "xiaoyuzhoufm.com" && !host.ends_with(".xiaoyuzhoufm.com") {
         return None;
     }
-    let segments: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
     if segments.len() >= 2 && segments[0].eq_ignore_ascii_case("podcast") {
         let id = segments[1];
         if id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -256,12 +247,11 @@ pub fn unwrap_xiaoyuzhou_audio_url(raw: &str) -> String {
         .or_else(|| after_scheme.find("https%3a%2f%2f"))
         .or_else(|| after_scheme.find("http%3a%2f%2f"))
     {
-        if let Ok(decoded) = url::form_urlencoded::parse(
-            format!("u={}", &after_scheme[idx..]).as_bytes(),
-        )
-        .find(|(k, _)| k == "u")
-        .map(|(_, v)| v.into_owned())
-        .ok_or(())
+        if let Ok(decoded) =
+            url::form_urlencoded::parse(format!("u={}", &after_scheme[idx..]).as_bytes())
+                .find(|(k, _)| k == "u")
+                .map(|(_, v)| v.into_owned())
+                .ok_or(())
         {
             if decoded.starts_with("http://") || decoded.starts_with("https://") {
                 return decoded;
@@ -319,7 +309,11 @@ pub fn parse_xiaoyuzhou_html(html: &str, page_url: &str) -> AppResult<ParsedFeed
     let mut has_audio_enclosure = false;
 
     for ep in &episodes {
-        let Some(eid) = ep.get("eid").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        let Some(eid) = ep
+            .get("eid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         let ep_title = ep
@@ -424,7 +418,13 @@ fn extract_xiaoyuzhou_image(val: Option<&Value>) -> Option<String> {
             return Some(t.to_string());
         }
     }
-    for key in ["picUrl", "largePicUrl", "middlePicUrl", "smallPicUrl", "thumbnailUrl"] {
+    for key in [
+        "picUrl",
+        "largePicUrl",
+        "middlePicUrl",
+        "smallPicUrl",
+        "thumbnailUrl",
+    ] {
         if let Some(s) = v.get(key).and_then(Value::as_str) {
             let t = s.trim();
             if !t.is_empty() {
@@ -565,8 +565,8 @@ pub async fn search_itunes_podcasts(
         return Ok(Vec::new());
     }
     let cc = country.unwrap_or("us");
-    let mut url = Url::parse("https://itunes.apple.com/search")
-        .expect("itunes search URL is valid");
+    let mut url =
+        Url::parse("https://itunes.apple.com/search").expect("itunes search URL is valid");
     url.query_pairs_mut()
         .append_pair("media", "podcast")
         .append_pair("entity", "podcast")
@@ -702,8 +702,8 @@ fn extract_podcast_xml_metadata_str(xml: &str) -> PodcastXmlMeta {
         let item_lower = &lower[body_start..body_end];
 
         let guid = extract_tag_text(item_xml, item_lower, "guid").map(|s| decode_entities(&s));
-        let enclosure_url = extract_tag_attr(item_xml, item_lower, "enclosure", "url")
-            .map(|s| decode_entities(&s));
+        let enclosure_url =
+            extract_tag_attr(item_xml, item_lower, "enclosure", "url").map(|s| decode_entities(&s));
         let duration_secs = extract_tag_text(item_xml, item_lower, "itunes:duration")
             .and_then(|s| parse_itunes_duration(&s));
         let image_url = extract_itunes_image(item_xml);
@@ -807,11 +807,7 @@ fn parse_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
 
     while let Some(rel) = lower[pos..].find(&needle) {
         let abs = pos + rel;
-        let prev_ok = abs == 0
-            || matches!(
-                bytes[abs - 1],
-                b' ' | b'\t' | b'\r' | b'\n' | b'<'
-            );
+        let prev_ok = abs == 0 || matches!(bytes[abs - 1], b' ' | b'\t' | b'\r' | b'\n' | b'<');
         let after_name = abs + needle.len();
         if prev_ok {
             let rest = &tag[after_name..];
@@ -933,10 +929,10 @@ pub fn parse_podcast_json(input: &str) -> AppResult<Vec<PodcastTranscriptCue>> {
 
     let mut cues = Vec::with_capacity(segments.len());
     for seg in segments {
-        let start_sec = json_time_secs(seg.get("startTime").or_else(|| seg.get("start")))
-            .unwrap_or(0.0);
-        let end_sec = json_time_secs(seg.get("endTime").or_else(|| seg.get("end")))
-            .unwrap_or(start_sec);
+        let start_sec =
+            json_time_secs(seg.get("startTime").or_else(|| seg.get("start"))).unwrap_or(0.0);
+        let end_sec =
+            json_time_secs(seg.get("endTime").or_else(|| seg.get("end"))).unwrap_or(start_sec);
         let raw_text = seg
             .get("body")
             .or_else(|| seg.get("text"))
@@ -1391,10 +1387,7 @@ mod tests {
             normalize_podcast_scheme("feed://https://example.com/feed").as_deref(),
             Some("https://example.com/feed")
         );
-        assert_eq!(
-            normalize_podcast_scheme("https://example.com/feed"),
-            None
-        );
+        assert_eq!(normalize_podcast_scheme("https://example.com/feed"), None);
     }
 
     #[test]
@@ -1407,9 +1400,8 @@ mod tests {
                 country: Some("us".into()),
             })
         );
-        let u2 =
-            Url::parse("https://podcasts.apple.com/cn/podcast/some-show/id123456789?i=100065")
-                .unwrap();
+        let u2 = Url::parse("https://podcasts.apple.com/cn/podcast/some-show/id123456789?i=100065")
+            .unwrap();
         assert_eq!(
             parse_apple_podcasts_url(&u2),
             Some(ApplePodcastRef {
@@ -1480,8 +1472,8 @@ mod tests {
 
     #[test]
     fn parses_xiaoyuzhou_url_unwraps_dts_and_extracts_next_data() {
-        let u = Url::parse("https://www.xiaoyuzhoufm.com/podcast/6021f949a789fca4eff4492c")
-            .unwrap();
+        let u =
+            Url::parse("https://www.xiaoyuzhoufm.com/podcast/6021f949a789fca4eff4492c").unwrap();
         assert_eq!(
             parse_xiaoyuzhou_podcast_id(&u).as_deref(),
             Some("6021f949a789fca4eff4492c")

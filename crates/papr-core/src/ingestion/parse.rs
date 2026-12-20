@@ -278,10 +278,7 @@ fn match_podcast_item_meta<'a>(
     if items.is_empty() {
         return None;
     }
-    if let Some(m) = items
-        .iter()
-        .find(|m| m.guid.as_deref() == Some(guid))
-    {
+    if let Some(m) = items.iter().find(|m| m.guid.as_deref() == Some(guid)) {
         return Some(m);
     }
     if let Some(enc_url) = e

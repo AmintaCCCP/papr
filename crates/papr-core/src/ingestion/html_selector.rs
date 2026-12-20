@@ -113,9 +113,8 @@ fn parse_selector(field: &str, raw: &str) -> AppResult<Selector> {
             format!("{field} cannot be empty"),
         ));
     }
-    Selector::parse(raw).map_err(|_| {
-        AppError::coded_detail("htmlInvalidSelector", format!("{field} ({raw})"))
-    })
+    Selector::parse(raw)
+        .map_err(|_| AppError::coded_detail("htmlInvalidSelector", format!("{field} ({raw})")))
 }
 
 /// Validate a recipe's URL and compile all CSS selectors with
@@ -187,11 +186,7 @@ fn extract_from_document(
     let favicon_url = extract_favicon(document, base_url.as_ref());
     let sanitizer = sanitize::FeedSanitizer::new(Some(doc_url));
 
-    let link_attr = compiled
-        .normalized
-        .link_attr
-        .as_deref()
-        .unwrap_or("href");
+    let link_attr = compiled.normalized.link_attr.as_deref().unwrap_or("href");
 
     let mut articles = Vec::new();
     let mut seen_guids = HashSet::new();
@@ -468,9 +463,13 @@ fn suggest_recipes_from_document(document: &Html, doc_url: &str) -> Vec<HtmlSele
             total_title_len += title.chars().count();
             titles.push(title);
 
-            if let Some(u) =
-                extract_item_url(*item, title_el, link_sel.as_ref(), "href", base_url.as_ref())
-            {
+            if let Some(u) = extract_item_url(
+                *item,
+                title_el,
+                link_sel.as_ref(),
+                "href",
+                base_url.as_ref(),
+            ) {
                 urls.insert(u);
             }
             if let Some(sel) = summary_sel.as_ref() {
@@ -552,7 +551,7 @@ fn suggest_recipes_from_document(document: &Html, doc_url: &str) -> Vec<HtmlSele
         ));
     }
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     // Deduplicate candidates that extract the exact same title list.
     let mut seen_title_sets: HashSet<Vec<String>> = HashSet::new();
@@ -1090,11 +1089,15 @@ mod tests {
     #[test]
     fn validates_only_http_and_https_urls() {
         assert_eq!(
-            validate_http_url("https://example.com/blog").unwrap().as_str(),
+            validate_http_url("https://example.com/blog")
+                .unwrap()
+                .as_str(),
             "https://example.com/blog"
         );
         assert_eq!(
-            validate_http_url("http://localhost:8080/news").unwrap().as_str(),
+            validate_http_url("http://localhost:8080/news")
+                .unwrap()
+                .as_str(),
             "http://localhost:8080/news"
         );
         assert_eq!(
@@ -1110,7 +1113,11 @@ mod tests {
             "ftp://example.com/feed",
         ] {
             let err = validate_http_url(bad).unwrap_err();
-            assert_eq!(err.code_str(), "htmlInvalidUrl", "expected rejection for {bad}");
+            assert_eq!(
+                err.code_str(),
+                "htmlInvalidUrl",
+                "expected rejection for {bad}"
+            );
         }
     }
 
@@ -1152,7 +1159,8 @@ mod tests {
             .as_deref()
             .is_some_and(|s| s.contains("dedicated writer pool")));
 
-        let changelog = preview_html(CHANGELOG_HTML, "https://widget.test/changelog/", None).unwrap();
+        let changelog =
+            preview_html(CHANGELOG_HTML, "https://widget.test/changelog/", None).unwrap();
         assert_eq!(changelog.total_items, 2);
         assert_eq!(
             changelog.samples[0].url.as_deref(),

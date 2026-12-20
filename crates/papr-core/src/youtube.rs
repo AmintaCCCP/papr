@@ -73,14 +73,12 @@ pub fn extract_video_id(raw_url: &str) -> Option<String> {
         }
     }
 
-    let segments: Vec<&str> = url
-        .path_segments()?
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segments.len() >= 2 && matches!(segments[0], "embed" | "shorts" | "live" | "v") {
-        if is_valid_video_id(segments[1]) {
-            return Some(segments[1].to_string());
-        }
+    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.len() >= 2
+        && matches!(segments[0], "embed" | "shorts" | "live" | "v")
+        && is_valid_video_id(segments[1])
+    {
+        return Some(segments[1].to_string());
     }
     None
 }
@@ -276,7 +274,7 @@ pub fn select_best_track<'a>(
     preferred_lang: Option<&str>,
 ) -> Option<&'a CaptionTrack> {
     let pref = preferred_lang
-        .map(|s| normalize_lang_tag(s))
+        .map(normalize_lang_tag)
         .filter(|s| !s.is_empty());
 
     tracks
@@ -515,7 +513,8 @@ pub fn group_cues_into_paragraphs(cues: &[CaptionCue]) -> Vec<TranscriptParagrap
             let elapsed = cue.start_ms.saturating_sub(start_ms);
             let ends_sentence = ends_with_sentence_punct(&buf);
             let should_break = gap >= GAP_BREAK_MS
-                || (ends_sentence && (buf.chars().count() >= SOFT_CHAR_LIMIT || elapsed >= SOFT_DURATION_MS))
+                || (ends_sentence
+                    && (buf.chars().count() >= SOFT_CHAR_LIMIT || elapsed >= SOFT_DURATION_MS))
                 || buf.chars().count() >= HARD_CHAR_LIMIT
                 || elapsed >= HARD_DURATION_MS;
 
@@ -531,10 +530,8 @@ pub fn group_cues_into_paragraphs(cues: &[CaptionCue]) -> Vec<TranscriptParagrap
         if cur_start_ms.is_none() {
             cur_start_ms = Some(cue.start_ms);
         }
-        if !buf.is_empty() {
-            if needs_space_between(&buf, text) {
-                buf.push(' ');
-            }
+        if !buf.is_empty() && needs_space_between(&buf, text) {
+            buf.push(' ');
         }
         buf.push_str(text);
         prev_end_ms = cue.start_ms.saturating_add(cue.dur_ms);
@@ -714,7 +711,10 @@ mod tests {
             extract_video_id("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ").as_deref(),
             Some("dQw4w9WgXcQ")
         );
-        assert_eq!(extract_video_id("https://example.com/watch?v=dQw4w9WgXcQ"), None);
+        assert_eq!(
+            extract_video_id("https://example.com/watch?v=dQw4w9WgXcQ"),
+            None
+        );
     }
 
     #[test]
@@ -888,8 +888,14 @@ mod tests {
         assert!(html.contains(r#"data-yt-start="10""#), "{html}");
         assert!(html.contains(">0:00</button>"), "{html}");
         assert!(html.contains(">0:10</button>"), "{html}");
-        assert!(!html.contains("<script>"), "raw script tag survived: {html}");
-        assert!(html.contains("&lt;script&gt;"), "escaped literal text missing: {html}");
+        assert!(
+            !html.contains("<script>"),
+            "raw script tag survived: {html}"
+        );
+        assert!(
+            html.contains("&lt;script&gt;"),
+            "escaped literal text missing: {html}"
+        );
     }
 
     #[test]
@@ -989,7 +995,9 @@ mod tests {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let matched = routes.iter().find(|(prefix, _, _)| path.starts_with(prefix));
+                    let matched = routes
+                        .iter()
+                        .find(|(prefix, _, _)| path.starts_with(prefix));
                     let (status, ct, body) = match matched {
                         Some((_, ct, body)) => ("200 OK", ct.as_str(), body.as_str()),
                         None => ("404 Not Found", "text/plain", "not found"),
@@ -1029,9 +1037,13 @@ mod tests {
         .await;
 
         let http = fetch::build_client(10, "none");
-        let err = fetch_and_extract_transcript(&http, &format!("{uncaptioned_base}/watch?v=none"), Some("en"))
-            .await
-            .unwrap_err();
+        let err = fetch_and_extract_transcript(
+            &http,
+            &format!("{uncaptioned_base}/watch?v=none"),
+            Some("en"),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.to_string(), "youtubeNoCaptions");
 
         // Serve captioned watch page + timedtext JSON3.
