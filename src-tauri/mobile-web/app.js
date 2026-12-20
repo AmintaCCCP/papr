@@ -2514,6 +2514,7 @@
       readerCustomFont:
         typeof src.readerCustomFont === "string"
           ? src.readerCustomFont
+              // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally strip ASCII control characters from custom font names
               .replace(/[\x00-\x1f\x7f;{}\\"'`()<>]/g, "")
               .trim()
               .slice(0, 80)

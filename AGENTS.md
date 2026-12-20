@@ -8,6 +8,8 @@ Run these commands from the repository root before committing or opening a pull 
 
 ### Lint & Format (Biome)
 
+Biome (`biome.json`) checks TypeScript/JavaScript in `src/**`, `extension/**`, and `scripts/**`, desktop CSS (`src/**/*.css`), and the embedded mobile PWA (`src-tauri/mobile-web/**/*.{js,css}`).
+
 - **Run all Biome checks (lint + format + import sorting):**
   ```bash
   pnpm check
@@ -93,3 +95,8 @@ If hooks are not installed yet, run `pnpm prepare`.
 
 - `extension/src/detect.js` must remain a classic browser / CommonJS dual-mode script with no ES module `import` or `export` syntax.
 - `biome.json` includes an override for `extension/**` that declares the `chrome` and `PaprDetect` globals and allows CommonJS syntax.
+
+## Mobile PWA Constraints
+
+- `src-tauri/mobile-web/app.js` must remain a plain browser script wrapped in its existing IIFE with no ES module `import` or `export` syntax, because `src-tauri/src/web_server.rs` embeds it verbatim via `include_str!`.
+- `src-tauri/mobile-web/styles.css` keeps intentional iOS standalone viewport-height fallbacks (`100%`/`100dvh`, `100vh`/`100lvh`) annotated with targeted `biome-ignore lint/suspicious/noDuplicateProperties` comments rather than disabling the rule globally.
