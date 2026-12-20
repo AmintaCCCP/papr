@@ -893,14 +893,40 @@ async fn serve_articles(
     }
 }
 
-async fn serve_highlights(db: &db::DbPool) -> Resp {
-    match db.read(db::list_all_highlights).await {
+async fn serve_highlights(db: &db::DbPool, params: &HashMap<String, String>) -> Resp {
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let offset = params
+        .get("offset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    match db
+        .read(move |conn| db::list_all_highlights_page(conn, limit, offset))
+        .await
+    {
         Ok(list) => json_resp(StatusCode::OK, &list),
         Err(e) => err_resp(e),
     }
 }
 
 async fn serve_article_highlights(db: &db::DbPool, article_id: i64) -> Resp {
+    match db
+        .read(move |conn| db::article_exists(conn, article_id))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return json_resp(
+                StatusCode::NOT_FOUND,
+                &json!({ "error": "article not found" }),
+            )
+        }
+        Err(e) => return err_resp(e),
+    }
     match db
         .read(move |conn| db::list_highlights(conn, article_id))
         .await
@@ -1489,7 +1515,7 @@ async fn handle_request(
         // ── Highlights (read-only) ──
         (Method::GET, "/api/highlights") => {
             let state = app.state::<AppState>();
-            serve_highlights(&state.db).await
+            serve_highlights(&state.db, &params).await
         }
 
         // ── Dynamic /api/articles/:id... routes ──
@@ -2399,7 +2425,7 @@ mod tests {
         assert_eq!(boot["counts"]["highlights"].as_i64(), Some(2));
 
         // GET /api/highlights returns both highlights with article metadata.
-        let all_resp = serve_highlights(&pool).await;
+        let all_resp = serve_highlights(&pool, &HashMap::new()).await;
         assert_eq!(all_resp.status(), StatusCode::OK);
         let all_bytes = http_body_util::BodyExt::collect(all_resp.into_body())
             .await
@@ -2413,6 +2439,19 @@ mod tests {
                 && h["articleTitle"].as_str() == Some("First Article")
                 && h["note"].as_str() == Some("Great queue insight")
         }));
+
+        // The endpoint is bounded: limit/offset return one page of the list.
+        let mut page_params = HashMap::new();
+        page_params.insert("limit".to_string(), "1".to_string());
+        page_params.insert("offset".to_string(), "1".to_string());
+        let page_resp = serve_highlights(&pool, &page_params).await;
+        assert_eq!(page_resp.status(), StatusCode::OK);
+        let page_bytes = http_body_util::BodyExt::collect(page_resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let page_json: Value = serde_json::from_slice(&page_bytes).unwrap();
+        assert_eq!(page_json.as_array().map(Vec::len), Some(1));
 
         // GET /api/articles/:id/highlights returns only highlights for that article.
         let one_resp = serve_article_highlights(&pool, art2_id).await;
@@ -2429,6 +2468,10 @@ mod tests {
             one_arr[0]["quote"].as_str(),
             Some("Backpressure prevents broker exhaustion.")
         );
+
+        // A non-existent article is a 404, not an empty success payload.
+        let missing = serve_article_highlights(&pool, 99_999_999).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
         drop(pool);
         let _ = std::fs::remove_file(&db_path);

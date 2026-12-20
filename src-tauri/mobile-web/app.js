@@ -535,6 +535,8 @@
     highlightsOpen: false,
     highlights: [],
     loadingHighlights: false,
+    highlightsLoadingMore: false,
+    highlightsHasMore: false,
     highlightsError: null,
   };
   applyDocumentLang(state.lang);
@@ -3132,6 +3134,7 @@
   );
   let highlightsEntryPushed = false;
   let highlightsListSeq = 0;
+  const HIGHLIGHTS_PAGE_SIZE = 50;
   let highlightsBackPending = false;
   let highlightsPendingNav = null;
 
@@ -3182,16 +3185,32 @@
     loadHighlights();
   }
 
-  async function loadHighlights() {
+  async function loadHighlights(reset = true) {
     const seq = ++highlightsListSeq;
-    state.loadingHighlights = true;
-    state.highlightsError = null;
-    if (state.highlights.length === 0) renderHighlights();
+    const offset = reset ? 0 : state.highlights.length;
+    if (reset) {
+      state.loadingHighlights = true;
+      state.highlightsError = null;
+      if (state.highlights.length === 0) renderHighlights();
+    } else {
+      state.highlightsLoadingMore = true;
+      renderHighlights();
+    }
     try {
-      const list = await apiFetch("/api/highlights");
+      const list = await apiFetch(
+        `/api/highlights?limit=${HIGHLIGHTS_PAGE_SIZE}&offset=${offset}`,
+      );
       if (seq !== highlightsListSeq) return;
-      state.highlights = Array.isArray(list) ? list : [];
-      state.counts.highlights = state.highlights.length;
+      const items = Array.isArray(list) ? list : [];
+      if (reset) {
+        state.highlights = items;
+      } else {
+        const seen = new Set(state.highlights.map((h) => h.id));
+        state.highlights = state.highlights.concat(
+          items.filter((h) => !seen.has(h.id)),
+        );
+      }
+      state.highlightsHasMore = items.length === HIGHLIGHTS_PAGE_SIZE;
       renderDrawer();
     } catch (e) {
       if (seq === highlightsListSeq && !e.authCancelled) {
@@ -3200,6 +3219,7 @@
     } finally {
       if (seq === highlightsListSeq) {
         state.loadingHighlights = false;
+        state.highlightsLoadingMore = false;
         renderHighlights();
       }
     }
@@ -3258,6 +3278,11 @@
         </button>`;
       })
       .join("");
+    if (state.highlightsHasMore) {
+      box.innerHTML += `<button type="button" id="highlights-load-more-btn" class="load-more-btn"${
+        state.highlightsLoadingMore ? ' disabled aria-busy="true"' : ""
+      }>${escapeHtml(tr("loadMore"))}</button>`;
+    }
   }
 
   function bindEvents() {
@@ -3377,6 +3402,10 @@
       if (!(target instanceof Element)) return;
       if (target.closest("#highlights-retry-btn")) {
         loadHighlights();
+        return;
+      }
+      if (target.closest("#highlights-load-more-btn")) {
+        loadHighlights(false);
         return;
       }
       const card = target.closest(".highlight-card");

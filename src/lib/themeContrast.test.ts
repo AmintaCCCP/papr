@@ -1,6 +1,7 @@
 // @ts-expect-error @types/node is not installed in tsconfig.json
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { HIGHLIGHT_COLORS } from "./highlightColors";
 
 const readRepoFile = (relFromHere: string): string =>
   readFileSync(new URL(relFromHere, import.meta.url), "utf8");
@@ -326,6 +327,26 @@ describe("WCAG 2.2 contrast helpers", () => {
       parseColor("#4DA3FF"),
     );
     expect(frostDarkActive).toBeGreaterThanOrEqual(7.4);
+  });
+});
+
+describe("Highlight colour token mapping", () => {
+  it("maps every highlight palette key to its own light and dark theme token", () => {
+    expect(HIGHLIGHT_COLORS.map((c) => c.key)).toEqual([
+      "yellow",
+      "green",
+      "blue",
+      "pink",
+      "purple",
+    ]);
+    for (const { key, bg } of HIGHLIGHT_COLORS) {
+      expect(bg).toBe(`var(--hl-${key}-bg)`);
+      // One definition in :root (light) and one in [data-mode="dark"] — a
+      // swapped or missing token would leave one of the modes unstyled.
+      expect(
+        stylesCss.match(new RegExp(`--hl-${key}-bg\\s*:`, "g")),
+      ).toHaveLength(2);
+    }
   });
 });
 

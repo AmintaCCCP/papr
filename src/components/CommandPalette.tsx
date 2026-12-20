@@ -242,6 +242,7 @@ export default function CommandPalette({
   // would let the user pick a command that silently does nothing — so hide it
   // when there is no article to summarise.
   const hasArticle = useUi((s) => s.selectedArticleId != null);
+  const readerCaps = useUi((s) => s.readerCapabilities);
   const searchMode = useUi((s) => s.prefs.searchMode);
   const setPref = useUi((s) => s.setPref);
   const [query, setQuery] = useState("");
@@ -320,6 +321,11 @@ export default function CommandPalette({
     for (const a of COMMAND_ACTIONS) {
       // Skip article-scoped actions when nothing is open — they would no-op.
       if (a.articleScoped && !hasArticle) continue;
+      // …and the reader actions whose precondition is currently false
+      // (web view, no outline, or no translatable text) — also a silent no-op.
+      if (a.action === "reader-read-aloud" && !readerCaps.readAloud) continue;
+      if (a.action === "reader-outline" && !readerCaps.outline) continue;
+      if (a.action === "reader-translate" && !readerCaps.translate) continue;
       const label = t(a.labelKey);
       if (q && !label.toLowerCase().includes(q)) continue;
       out.push({
@@ -372,6 +378,7 @@ export default function CommandPalette({
   }, [
     debounced,
     hasArticle,
+    readerCaps,
     feeds.data,
     articleResults.data,
     onAction,
