@@ -3754,6 +3754,7 @@ function Reader({ onToast }: Props) {
           feedTitle={a.feedTitle}
           onClose={() => setMutePopover(null)}
           onMuted={({ phrase, ruleId, affectedArticleIds }) => {
+            actions.refreshAfterBulk();
             const text =
               affectedArticleIds.length > 0
                 ? t("reader.mutedPhraseHiddenToast", {
@@ -3761,39 +3762,45 @@ function Reader({ onToast }: Props) {
                     count: affectedArticleIds.length,
                   })
                 : t("reader.mutedPhraseToast", { phrase });
-            let undone = false;
-            useToasts.getState().push({
-              text,
-              tone: "default",
-              priority: "undo",
-              duration: UNDO_MS,
-              action: {
-                label: t("common.undo"),
-                run: () => {
-                  if (undone) return;
-                  undone = true;
-                  void (async () => {
-                    try {
-                      await api.deleteRule(ruleId);
-                      if (affectedArticleIds.length > 0) {
-                        await api.markArticlesRead(affectedArticleIds, false);
+            const showUndoToast = () => {
+              let undone = false;
+              useToasts.getState().push({
+                text,
+                tone: "default",
+                priority: "undo",
+                duration: UNDO_MS,
+                action: {
+                  label: t("common.undo"),
+                  run: () => {
+                    if (undone) return;
+                    undone = true;
+                    void (async () => {
+                      try {
+                        // Restore articles before deleting the rule: if the
+                        // restore fails, the rule is still there and the
+                        // undo can be retried without leaving read articles
+                        // behind a deleted mute rule.
+                        if (affectedArticleIds.length > 0) {
+                          await api.markArticlesRead(affectedArticleIds, false);
+                        }
+                        await api.deleteRule(ruleId);
+                        qc.invalidateQueries({ queryKey: ["rules"] });
+                        qc.invalidateQueries({ queryKey: ["ruleActions"] });
+                        actions.refreshAfterBulk();
+                      } catch (e) {
+                        reportError(e);
+                        showUndoToast();
                       }
-                      qc.invalidateQueries({ queryKey: ["rules"] });
-                      qc.invalidateQueries({ queryKey: ["ruleActions"] });
-                      qc.invalidateQueries({ queryKey: ["articles"] });
-                      qc.invalidateQueries({ queryKey: ["counts"] });
-                      qc.invalidateQueries({ queryKey: ["feeds"] });
-                    } catch (e) {
-                      reportError(e);
-                    }
-                  })();
+                    })();
+                  },
                 },
-              },
-              secondaryAction: {
-                label: t("reader.manageFilters"),
-                run: () => dispatchOpenSettings("filters"),
-              },
-            });
+                secondaryAction: {
+                  label: t("reader.manageFilters"),
+                  run: () => dispatchOpenSettings("filters"),
+                },
+              });
+            };
+            showUndoToast();
           }}
         />
       )}

@@ -198,7 +198,18 @@ describe("Reader phrase mute undo toast", () => {
           "articles",
           "counts",
           "feeds",
+          "folders",
+          "topics",
+          "topic-articles",
+          "article",
+          "search",
+          "cp-search",
         ]),
+      );
+      // Restoring unread state must happen before the mute rule is deleted,
+      // so a failed restore can be retried without losing the rule.
+      expect(h.markArticlesRead.mock.invocationCallOrder[0]).toBeLessThan(
+        h.deleteRule.mock.invocationCallOrder[0],
       );
     } finally {
       window.removeEventListener(SETTINGS_OPEN_EVENT, onOpenSettings);

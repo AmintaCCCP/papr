@@ -102,13 +102,29 @@ export default function MutePhrasePopover({
 
       let affectedArticleIds: number[] = [];
       if (backfillUnread) {
-        affectedArticleIds = await api.markRuleMatchesRead(
-          scopeFeedId,
-          conditions,
-        );
-        qc.invalidateQueries({ queryKey: ["articles"] });
-        qc.invalidateQueries({ queryKey: ["counts"] });
-        qc.invalidateQueries({ queryKey: ["feeds"] });
+        try {
+          affectedArticleIds = await api.markRuleMatchesRead(
+            scopeFeedId,
+            conditions,
+          );
+          qc.invalidateQueries({ queryKey: ["articles"] });
+          qc.invalidateQueries({ queryKey: ["counts"] });
+          qc.invalidateQueries({ queryKey: ["feeds"] });
+        } catch (e) {
+          // The skip rule was created but the immediate backfill failed.
+          // Hand the created rule to the Undo toast anyway (it can remove it)
+          // and surface the error — leaving the popover open would make a
+          // retry create a duplicate rule.
+          reportError(e);
+          onMuted({
+            phrase: trimmed,
+            ruleId,
+            affectedArticleIds: [],
+            backfilled: false,
+          });
+          onClose();
+          return;
+        }
       }
       onMuted({
         phrase: trimmed,

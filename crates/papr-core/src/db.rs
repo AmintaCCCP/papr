@@ -5670,27 +5670,6 @@ pub fn rule_actions_for_article(conn: &Connection, article_id: i64) -> AppResult
     Ok(actions)
 }
 
-/// Apply a saved rule's action to the articles already in the store that it
-/// matches — the one-time backfill run when a rule is created or edited so it
-/// affects the existing backlog, not only articles fetched afterwards. Returns
-/// the number of articles acted on.
-///
-/// `skip` *deletes* its matches — the stored-article equivalent of dropping the
-/// article at ingestion. FK `ON DELETE CASCADE` (enclosures, highlights, tags)
-/// and the `articles_fts_ad` trigger keep dependent rows and the FTS index in
-/// sync, the same path retention cleanup relies on. `read` / `star` set the
-/// matching flag and skip rows that already carry it, so the returned count is
-/// the number of rows actually changed — and so does `rewrite`, whose
-/// changed-row set is tracked explicitly (`INSTR` containment, the same
-/// literal containment `REPLACE()` applies). `rewrite` replaces literal from→to
-/// pairs in the matched articles' text (title / summary / HTML body / plain
-/// body), the stored twin of [`apply_rewrites`] at ingestion; no UPDATE
-/// trigger keeps `articles_fts` fresh, so the matched rows' FTS entries are
-/// rebuilt from the updated columns afterwards. The open-time actions
-/// (`translate` / `summarize` / `fulltext` / `open_original`) fall to the
-/// catch-all and backfill nothing: they are reader behaviours resolved at
-/// open time ([`rule_actions_for_article`]), which by design covers the
-/// existing backlog the moment the rules change.
 /// Mark matching *unread* articles as read (never deleting them) and return
 /// the exact article IDs that transitioned from unread to read so callers can
 /// offer a lossless Undo that leaves previously-read articles untouched.
@@ -5734,6 +5713,28 @@ pub fn mark_rule_matches_read(
     tx.commit()?;
     Ok(ids)
 }
+
+/// Apply a saved rule's action to the articles already in the store that it
+/// matches — the one-time backfill run when a rule is created or edited so it
+/// affects the existing backlog, not only articles fetched afterwards. Returns
+/// the number of articles acted on.
+///
+/// `skip` *deletes* its matches — the stored-article equivalent of dropping the
+/// article at ingestion. FK `ON DELETE CASCADE` (enclosures, highlights, tags)
+/// and the `articles_fts_ad` trigger keep dependent rows and the FTS index in
+/// sync, the same path retention cleanup relies on. `read` / `star` set the
+/// matching flag and skip rows that already carry it, so the returned count is
+/// the number of rows actually changed — and so does `rewrite`, whose
+/// changed-row set is tracked explicitly (`INSTR` containment, the same
+/// literal containment `REPLACE()` applies). `rewrite` replaces literal from→to
+/// pairs in the matched articles' text (title / summary / HTML body / plain
+/// body), the stored twin of [`apply_rewrites`] at ingestion; no UPDATE
+/// trigger keeps `articles_fts` fresh, so the matched rows' FTS entries are
+/// rebuilt from the updated columns afterwards. The open-time actions
+/// (`translate` / `summarize` / `fulltext` / `open_original`) fall to the
+/// catch-all and backfill nothing: they are reader behaviours resolved at
+/// open time ([`rule_actions_for_article`]), which by design covers the
+/// existing backlog the moment the rules change.
 
 pub fn apply_rule_to_existing(
     conn: &Connection,
