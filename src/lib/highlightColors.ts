@@ -46,9 +46,3 @@ export function highlightColorKey(key: string): string {
   return (HIGHLIGHT_COLORS.find((c) => c.key === key) ?? HIGHLIGHT_COLORS[0])
     .key;
 }
-
-/** Resolve a stored highlight colour key to its CSS variable background wash. */
-export function highlightBg(key: string): string {
-  return (HIGHLIGHT_COLORS.find((c) => c.key === key) ?? HIGHLIGHT_COLORS[0])
-    .bg;
-}

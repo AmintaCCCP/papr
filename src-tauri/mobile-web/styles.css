@@ -6,18 +6,18 @@
   --bg-surface: #f7f3eb;
   --text: #1a1816;
   --text-muted: #6f6a61;
-  --text-faint: #736E65;
+  --text-faint: #736e65;
   --border: rgba(20, 18, 16, 0.09);
   --border-strong: rgba(20, 18, 16, 0.14);
-  --control-border: rgba(31, 29, 26, 0.50);
+  --control-border: rgba(31, 29, 26, 0.5);
   --scrollbar-thumb: rgba(20, 18, 16, 0.18);
   --scrollbar-thumb-hover: rgba(20, 18, 16, 0.32);
   --hover: rgba(20, 18, 16, 0.04);
   --selected: rgba(20, 18, 16, 0.06);
-  --accent: #AE4F30;
+  --accent: #ae4f30;
   --accent-soft: rgba(168, 78, 50, 0.11);
   --on-accent: #fbf9f3;
-  --star: #B57400;
+  --star: #b57400;
   --shadow: 0 12px 32px rgba(26, 24, 22, 0.14);
   --toast-bg: rgba(26, 24, 22, 0.92);
   --toast-text: #fbf9f3;
@@ -27,8 +27,12 @@
   --hl-blue: #3872a8;
   --hl-pink: #b84a68;
   --hl-purple: #7d58a8;
-  --ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans", "Noto Sans CJK SC", "Noto Sans", Roboto, sans-serif;
-  --serif: Georgia, "Iowan Old Style", "Songti SC", "Hiragino Mincho ProN", "Noto Serif CJK SC", "Noto Serif", serif;
+  --ui:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    "Hiragino Sans", "Noto Sans CJK SC", "Noto Sans", Roboto, sans-serif;
+  --serif:
+    Georgia, "Iowan Old Style", "Songti SC", "Hiragino Mincho ProN",
+    "Noto Serif CJK SC", "Noto Serif", serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --reader-font: var(--serif);
   --reader-size: 17px;
@@ -51,11 +55,11 @@
     --bg-surface: #252628;
     --text: #ebe7e4;
     --text-muted: #9c9892;
-    --text-faint: #95918A;
+    --text-faint: #95918a;
     --border: rgba(246, 240, 238, 0.09);
     --border-strong: rgba(246, 240, 238, 0.15);
     --control-border: rgba(255, 255, 255, 0.39);
-    --scrollbar-thumb: rgba(246, 240, 238, 0.20);
+    --scrollbar-thumb: rgba(246, 240, 238, 0.2);
     --scrollbar-thumb-hover: rgba(246, 240, 238, 0.34);
     --hover: rgba(246, 240, 238, 0.05);
     --selected: rgba(246, 240, 238, 0.09);
@@ -138,6 +142,7 @@ body {
   padding: 0;
   width: 100%;
   height: 100%;
+  /* biome-ignore lint/suspicious/noDuplicateProperties: 100% fallback for browsers without dvh support */
   height: 100dvh;
   overflow: hidden;
   background: var(--bg);
@@ -162,6 +167,7 @@ body {
   inset: 0;
   width: 100%;
   height: 100%;
+  /* biome-ignore lint/suspicious/noDuplicateProperties: 100% fallback for browsers without dvh support */
   height: 100dvh;
   overflow: hidden;
   background: var(--bg);
@@ -172,6 +178,7 @@ body {
   body,
   .app-shell {
     height: 100vh;
+    /* biome-ignore lint/suspicious/noDuplicateProperties: 100vh fallback for iOS standalone PWA without lvh support */
     height: 100lvh;
   }
 
@@ -184,6 +191,7 @@ html.is-standalone,
 html.is-standalone body,
 html.is-standalone .app-shell {
   height: 100vh;
+  /* biome-ignore lint/suspicious/noDuplicateProperties: 100vh fallback for iOS standalone PWA without lvh support */
   height: 100lvh;
 }
 
@@ -219,7 +227,8 @@ html.is-standalone .app-shell {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: calc(8px + var(--safe-top)) calc(8px + var(--safe-right)) 8px calc(8px + var(--safe-left));
+  padding: calc(8px + var(--safe-top)) calc(8px + var(--safe-right)) 8px
+    calc(8px + var(--safe-left));
   background: var(--bg);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -366,14 +375,17 @@ html.is-standalone .app-shell {
 .article-card {
   display: flex;
   gap: 12px;
-  padding: 14px calc(16px + var(--safe-right)) 14px calc(16px + var(--safe-left));
+  padding: 14px calc(16px + var(--safe-right)) 14px
+    calc(16px + var(--safe-left));
   margin-bottom: 0;
   border-radius: 0;
   background: transparent;
   border: none;
   border-bottom: 1px solid var(--border);
   cursor: pointer;
-  transition: opacity 0.15s ease, background-color 0.12s ease;
+  transition:
+    opacity 0.15s ease,
+    background-color 0.12s ease;
 }
 
 .article-card:active {
@@ -545,7 +557,8 @@ html.is-standalone .app-shell {
   flex: 1;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  padding: 10px 10px calc(24px + var(--safe-bottom)) calc(10px + var(--safe-left));
+  padding: 10px 10px calc(24px + var(--safe-bottom))
+    calc(10px + var(--safe-left));
 }
 
 .nav-section-title {
@@ -699,7 +712,8 @@ html.is-standalone .app-shell {
   /* The bottom bar is a flex sibling, so the scroll box already ends above
      it, and the bar's own padding carries --safe-bottom. Adding the inset here
      again left a dead strip above the bar on notched devices. */
-  padding: 18px calc(18px + var(--safe-right)) 32px calc(18px + var(--safe-left));
+  padding: 18px calc(18px + var(--safe-right)) 32px
+    calc(18px + var(--safe-left));
 }
 
 .reader-back-to-top {
@@ -720,7 +734,10 @@ html.is-standalone .app-shell {
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: transform 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+  transition:
+    transform 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease;
 }
 
 .reader-back-to-top:active {
@@ -1060,7 +1077,9 @@ html.is-standalone .app-shell {
   color: var(--text-muted);
   cursor: pointer;
 }
-.reader-nav-btn:active { transform: scale(0.92); }
+.reader-nav-btn:active {
+  transform: scale(0.92);
+}
 .reader-nav-btn:disabled {
   opacity: 0.3;
   pointer-events: none;
@@ -1074,7 +1093,8 @@ html.is-standalone .app-shell {
   gap: 4px;
   /* safe-area inset lives *inside* the bar so its background reaches the
      screen edge while the buttons stay above the home indicator. */
-  padding: 6px calc(8px + var(--safe-right)) max(8px, var(--safe-bottom)) calc(8px + var(--safe-left));
+  padding: 6px calc(8px + var(--safe-right)) max(8px, var(--safe-bottom))
+    calc(8px + var(--safe-left));
   background: var(--bg);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
@@ -1098,7 +1118,9 @@ html.is-standalone .app-shell {
   font-weight: 500;
   line-height: 1.2;
   cursor: pointer;
-  transition: background-color 0.15s ease, color 0.15s ease;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
 }
 
 .bar-btn span {
@@ -1146,7 +1168,8 @@ html.is-standalone .app-shell {
   background: var(--bg);
   border-top-left-radius: 20px;
   border-top-right-radius: 20px;
-  padding: 10px calc(16px + var(--safe-right)) calc(18px + var(--safe-bottom)) calc(16px + var(--safe-left));
+  padding: 10px calc(16px + var(--safe-right)) calc(18px + var(--safe-bottom))
+    calc(16px + var(--safe-left));
   box-shadow: var(--shadow);
   max-height: 75dvh;
   display: flex;
@@ -1285,7 +1308,8 @@ html.is-standalone .app-shell {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 10px calc(12px + var(--safe-right)) 10px calc(12px + var(--safe-left));
+  padding: 10px calc(12px + var(--safe-right)) 10px
+    calc(12px + var(--safe-left));
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -1367,7 +1391,8 @@ html.is-standalone .app-shell {
   gap: 8px;
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
-  padding: 10px calc(12px + var(--safe-right)) 10px calc(12px + var(--safe-left));
+  padding: 10px calc(12px + var(--safe-right)) 10px
+    calc(12px + var(--safe-left));
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
@@ -1410,7 +1435,8 @@ html.is-standalone .app-shell {
   flex: 1;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  padding: 16px calc(20px + var(--safe-right)) calc(28px + var(--safe-bottom)) calc(20px + var(--safe-left));
+  padding: 16px calc(20px + var(--safe-right)) calc(28px + var(--safe-bottom))
+    calc(20px + var(--safe-left));
   font-family: var(--serif);
   line-height: 1.72;
   font-size: 16.5px;
@@ -1467,7 +1493,8 @@ html.is-standalone .app-shell {
   min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  padding: 12px calc(16px + var(--safe-right)) calc(28px + var(--safe-bottom)) calc(16px + var(--safe-left));
+  padding: 12px calc(16px + var(--safe-right)) calc(28px + var(--safe-bottom))
+    calc(16px + var(--safe-left));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1583,8 +1610,13 @@ html.is-standalone .app-shell {
 }
 
 @keyframes pulse-dot {
-  0%, 100% { opacity: 0.35; }
-  50% { opacity: 1; }
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 .connection-text {
@@ -1619,7 +1651,8 @@ html.is-standalone .app-shell {
 .skeleton-card {
   display: flex;
   gap: 12px;
-  padding: 14px calc(16px + var(--safe-right)) 14px calc(16px + var(--safe-left));
+  padding: 14px calc(16px + var(--safe-right)) 14px
+    calc(16px + var(--safe-left));
   margin-bottom: 0;
   border-radius: 0;
   background: transparent;
@@ -1665,8 +1698,13 @@ html.is-standalone .app-shell {
 }
 
 @keyframes skeleton-pulse {
-  0%, 100% { opacity: 0.55; }
-  50% { opacity: 1; }
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 /* ── Persistent Error / Reconnect / Pair State Card ── */
