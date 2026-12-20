@@ -8,9 +8,9 @@
 use crate::ai::{self, CancelSignal};
 use crate::commands::{
     apply_translation_budget_action, blocked_budget_status, build_translate_selection,
-    build_translate_selection_for_ui, emit_budget_status, escape_preview_text,
-    resolve_for_ui, text_for_selector, translate_target_lang, translation_budget_action,
-    usage_status, ResolvedAiCall, TranslateEvent, UsageStamp,
+    build_translate_selection_for_ui, emit_budget_status, escape_preview_text, resolve_for_ui,
+    text_for_selector, translate_target_lang, translation_budget_action, usage_status,
+    ResolvedAiCall, TranslateEvent, UsageStamp,
 };
 use crate::db;
 use crate::dedup;
@@ -83,7 +83,10 @@ pub(crate) fn response_language(conn: &rusqlite::Connection) -> &'static str {
 /// Patch the tracked LAN dedup job if it is still the same run (a superseded
 /// run must never overwrite a newer one's progress).
 pub(crate) fn dedup_patch_job(state: &AppState, run_id: &str, f: impl FnOnce(&mut DedupWebJob)) {
-    let mut guard = state.dedup_web_job.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = state
+        .dedup_web_job
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(job) = guard.as_mut() {
         if job.run_id == run_id {
             f(job);
@@ -357,9 +360,7 @@ async fn check_translation_budget(
     let stamp_check = stamp.clone();
     let action = state
         .db
-        .read(move |conn| {
-            translation_budget_action(conn, stamp_check.as_ref(), bypass_budget_once)
-        })
+        .read(move |conn| translation_budget_action(conn, stamp_check.as_ref(), bypass_budget_once))
         .await;
     if let Some((used, limit)) = apply_translation_budget_action(action, backend, stamp, Some(app))
     {
@@ -442,9 +443,16 @@ pub(crate) async fn run_translation(
                 .unwrap_or_else(|| "llm".to_string());
             let (sel, stamp) = match budget {
                 TranslateBudgetPolicy::UiBudgeted { bypass_budget_once } => {
-                    build_translate_selection_for_ui(&app_db, conn, &engine_str, bypass_budget_once)?
+                    build_translate_selection_for_ui(
+                        &app_db,
+                        conn,
+                        &engine_str,
+                        bypass_budget_once,
+                    )?
                 }
-                TranslateBudgetPolicy::Bypassed => (build_translate_selection(conn, &engine_str)?, None),
+                TranslateBudgetPolicy::Bypassed => {
+                    (build_translate_selection(conn, &engine_str)?, None)
+                }
             };
             Ok(PrepResult::Ready {
                 source_html,
@@ -718,11 +726,7 @@ pub(crate) async fn run_translation(
                     .db
                     .write(move |conn| {
                         db::upsert_translation_blocks(
-                            conn,
-                            article_id,
-                            &target_cp,
-                            &hash_cp,
-                            &pairs_cp,
+                            conn, article_id, &target_cp, &hash_cp, &pairs_cp,
                         )
                     })
                     .await?;

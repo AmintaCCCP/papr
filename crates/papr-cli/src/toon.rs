@@ -29,7 +29,7 @@ pub fn render(value: &Value) -> String {
 }
 
 /// An insertion-ordered TOON object under construction. Wraps a `serde_json`
-/// object map; `set` appends a field, `into_toon` encodes the whole document.
+/// object map; `set` appends a field, `to_toon` encodes the whole document.
 #[derive(Default)]
 pub struct Doc(Map<String, Value>);
 
@@ -59,7 +59,7 @@ impl Doc {
     /// Encode the assembled object as TOON. Takes `&self` (it only reads) so a
     /// handler can either build statement-by-statement on a `let mut d` or
     /// terminate a `Doc::new().set(..).set(..)` chain — both compile.
-    pub fn into_toon(&self) -> String {
+    pub fn to_toon(&self) -> String {
         render(&Value::Object(self.0.clone()))
     }
 }
@@ -75,7 +75,7 @@ mod tests {
         d.set("unread", 206)
             .set("starred", 17)
             .set("db", "~/x/papr.db");
-        assert_eq!(d.into_toon(), "unread: 206\nstarred: 17\ndb: ~/x/papr.db\n");
+        assert_eq!(d.to_toon(), "unread: 206\nstarred: 17\ndb: ~/x/papr.db\n");
     }
 
     #[test]
@@ -86,7 +86,7 @@ mod tests {
         let mut d = Doc::new();
         d.set("title", "42").set("flag", "true").set("name", "null");
         assert_eq!(
-            d.into_toon(),
+            d.to_toon(),
             "title: \"42\"\nflag: \"true\"\nname: \"null\"\n"
         );
     }
@@ -102,7 +102,7 @@ mod tests {
             ]),
         );
         assert_eq!(
-            d.into_toon(),
+            d.to_toon(),
             "articles[2]{id,title,flags}:\n  1,A,unread\n  2,\"B, C\",read\n"
         );
     }
@@ -111,28 +111,25 @@ mod tests {
     fn empty_array_states_zero_count() {
         let mut d = Doc::new();
         d.set("feeds", json!([]));
-        assert_eq!(d.into_toon(), "feeds[0]:\n");
+        assert_eq!(d.to_toon(), "feeds[0]:\n");
     }
 
     #[test]
     fn help_is_omitted_when_empty_and_listed_when_present() {
         let mut empty = Doc::new();
         empty.set("ok", "done").help(vec![]);
-        assert_eq!(empty.into_toon(), "ok: done\n");
+        assert_eq!(empty.to_toon(), "ok: done\n");
 
         let mut with = Doc::new();
         with.set("count", 1)
             .help(vec!["Run `papr read <id>`".to_string()]);
-        assert_eq!(
-            with.into_toon(),
-            "count: 1\nhelp[1]: Run `papr read <id>`\n"
-        );
+        assert_eq!(with.to_toon(), "count: 1\nhelp[1]: Run `papr read <id>`\n");
     }
 
     #[test]
     fn none_renders_as_null() {
         let mut d = Doc::new();
         d.set("author", Value::Null).set("title", "Hi");
-        assert_eq!(d.into_toon(), "author: null\ntitle: Hi\n");
+        assert_eq!(d.to_toon(), "author: null\ntitle: Hi\n");
     }
 }

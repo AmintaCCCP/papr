@@ -6,8 +6,8 @@
 //! and tray/badge updates — while the actual fetch/parse/ingest pipeline lives
 //! in `papr-core` so the agent CLI can drive the same code headlessly.
 
-use crate::error::AppResult;
 use crate::embeddings::{self, EmbeddingSettings};
+use crate::error::AppResult;
 use crate::ingestion::refresh;
 use crate::models::RefreshProgress;
 use crate::state::AppState;
@@ -216,10 +216,7 @@ pub async fn refresh_all(
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app.state::<AppState>();
-                let run_id = format!(
-                    "auto-{}",
-                    chrono::Utc::now().timestamp_millis()
-                );
+                let run_id = format!("auto-{}", chrono::Utc::now().timestamp_millis());
                 match crate::commands::run_triage_batch_inner(
                     &app,
                     state.inner(),
@@ -422,10 +419,7 @@ pub fn spawn_embedding_indexer(app: AppHandle) {
             // stale. The inference-free cleanup for a disabled engine still
             // runs: nothing else would retire its stale centroids.
             let settings = state.db.read(EmbeddingSettings::from_conn).await;
-            let (disabled, paused) = (
-                settings.engine == "disabled",
-                state.embeddings.is_paused(),
-            );
+            let (disabled, paused) = (settings.engine == "disabled", state.embeddings.is_paused());
             if paused && !disabled {
                 return;
             }
