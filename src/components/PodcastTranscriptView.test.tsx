@@ -227,4 +227,136 @@ describe("PodcastTranscriptView", () => {
       screen.queryByRole("button", { name: /Translate transcript/i }),
     ).toBeNull();
   });
+
+  it("prioritizes official RSS transcript when present and does not offer ASR", () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    const onLoadOfficial = vi.fn();
+    const onStartAsr = vi.fn();
+
+    render(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={[]}
+          audioTrack={track}
+          translationMode="original"
+          translatedBlocks={{}}
+          scrollContainerRef={scrollRef}
+          hasOfficialTranscript={true}
+          onLoadOfficialTranscript={onLoadOfficial}
+          onStartAsr={onStartAsr}
+        />
+      </div>,
+    );
+
+    expect(screen.getByText("Official RSS Transcript")).toBeTruthy();
+    const loadBtn = screen.getByRole("button", { name: "Load transcript" });
+    fireEvent.click(loadBtn);
+    expect(onLoadOfficial).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryByRole("button", { name: "Transcribe Audio" }),
+    ).toBeNull();
+  });
+
+  it("shows Editorial Quiet ASR fallback when episode has no official transcript", () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    const onStartAsr = vi.fn();
+    const dispatchSpy = vi.spyOn(window, "dispatchEvent");
+
+    render(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={[]}
+          audioTrack={track}
+          translationMode="original"
+          translatedBlocks={{}}
+          scrollContainerRef={scrollRef}
+          hasOfficialTranscript={false}
+          asrEngineLabel="Local · Qwen3-ASR 0.6B"
+          onStartAsr={onStartAsr}
+        />
+      </div>,
+    );
+
+    expect(screen.getByText("Local · Qwen3-ASR 0.6B")).toBeTruthy();
+    expect(
+      screen.getByText("No official transcript in this feed"),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Transcribe Audio" }));
+    expect(onStartAsr).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Transcription Settings" }),
+    );
+    expect(dispatchSpy).toHaveBeenCalled();
+  });
+
+  it("shows live ASR progress bar and cancel control while transcribing", () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    const onCancelAsr = vi.fn();
+
+    render(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={[]}
+          audioTrack={track}
+          translationMode="original"
+          translatedBlocks={{}}
+          scrollContainerRef={scrollRef}
+          hasOfficialTranscript={false}
+          asrRunning={true}
+          asrProgress={{
+            runId: "asr-test-1",
+            stage: "transcribing",
+            progress: 0.42,
+            message: "Chunk 2 / 5",
+            elapsedSecs: 12,
+          }}
+          onCancelAsr={onCancelAsr}
+        />
+      </div>,
+    );
+
+    expect(screen.getByText("Transcribing audio…")).toBeTruthy();
+    expect(screen.getByText(/42%/)).toBeTruthy();
+    expect(screen.getByRole("progressbar")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onCancelAsr).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows missing config warning and settings shortcut when cloud API key is missing", () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    const dispatchSpy = vi.spyOn(window, "dispatchEvent");
+
+    render(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={[]}
+          audioTrack={track}
+          translationMode="original"
+          translatedBlocks={{}}
+          scrollContainerRef={scrollRef}
+          hasOfficialTranscript={false}
+          asrEngineLabel="Cloud API · Groq (Whisper)"
+          asrNeedsConfig={true}
+        />
+      </div>,
+    );
+
+    expect(
+      screen.getByText(/Cloud ASR needs an API key before transcribing/i),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Transcribe Audio" }),
+    ).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Transcription Settings" }),
+    );
+    expect(dispatchSpy).toHaveBeenCalled();
+  });
 });

@@ -52,6 +52,13 @@ import {
   parserReady,
 } from "../lib/parsers";
 import { modCombo } from "../lib/platform";
+import {
+  ASR_LANGUAGE_OPTIONS,
+  asrStageLabelKey,
+  CLOUD_ASR_PRESETS,
+  formatBytesCompact,
+  getCloudAsrPreset,
+} from "../lib/podcastAsr";
 import { qrSvgDataUrl } from "../lib/qrcode";
 import {
   computeExpiresAt,
@@ -1126,8 +1133,158 @@ function ReadingSection({ onToast }: { onToast: (m: string) => void }) {
 
 function PodcastSection() {
   const { t } = useTranslation();
+  const qc = useQueryClient();
   const prefs = useUi((s) => s.prefs);
   const setPref = useUi((s) => s.setPref);
+
+  const { data: asrStatus, refetch: refetchAsrStatus } = useQuery({
+    queryKey: ["podcast-asr-status"],
+    queryFn: () => api.getPodcastAsrStatus(),
+    staleTime: 15_000,
+  });
+
+  const { data: asrConfig } = useQuery({
+    queryKey: ["podcast-asr-config"],
+    queryFn: () => api.getPodcastAsrConfig(),
+    staleTime: 15_000,
+  });
+
+  const [cloudBaseUrl, setCloudBaseUrl] = useState("");
+  const [cloudModel, setCloudModel] = useState("");
+  const [cloudApiKey, setCloudApiKey] = useState("");
+  const [showCloudKey, setShowCloudKey] = useState(false);
+  const [savingAsr, setSavingAsr] = useState(false);
+  const [downloadingModel, setDownloadingModel] = useState(false);
+  const [downloadRunId, setDownloadRunId] = useState<string | null>(null);
+  const [downloadStage, setDownloadStage] =
+    useState<string>("downloading_model");
+  const [downloadPct, setDownloadPct] = useState<number>(0);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+
+  const activeMode = asrConfig?.mode ?? prefs.podcastAsrMode;
+  const activeLanguage = asrConfig?.language ?? prefs.podcastAsrLanguage;
+  const activeProvider =
+    asrConfig?.cloudProvider ?? prefs.podcastAsrCloudProvider;
+  const activePreset = getCloudAsrPreset(activeProvider);
+
+  useEffect(() => {
+    if (!asrConfig) return;
+    setCloudBaseUrl(asrConfig.cloudBaseUrl ?? "");
+    setCloudModel(asrConfig.cloudModel ?? "");
+    setCloudApiKey(asrConfig.cloudApiKey ?? "");
+    setPref({
+      podcastAsrMode: asrConfig.mode,
+      podcastAsrLanguage: asrConfig.language,
+      podcastAsrCloudProvider: asrConfig.cloudProvider,
+    });
+  }, [asrConfig, setPref]);
+
+  const persistAsrConfig = async (
+    next: Partial<{
+      mode: "local" | "cloud";
+      language: string;
+      cloudProvider: "doubao" | "siliconflow" | "groq" | "openai" | "custom";
+      cloudBaseUrl: string;
+      cloudModel: string;
+      cloudApiKey: string;
+    }>,
+  ) => {
+    const mode = next.mode ?? activeMode;
+    const language = next.language ?? activeLanguage;
+    const cloudProvider = next.cloudProvider ?? activeProvider;
+    const baseUrl = next.cloudBaseUrl ?? cloudBaseUrl;
+    const model = next.cloudModel ?? cloudModel;
+    const apiKey = next.cloudApiKey ?? cloudApiKey;
+    setPref({
+      podcastAsrMode: mode,
+      podcastAsrLanguage: language,
+      podcastAsrCloudProvider: cloudProvider,
+    });
+    qc.setQueryData(["podcast-asr-config"], {
+      mode,
+      language,
+      cloudProvider,
+      cloudBaseUrl: baseUrl,
+      cloudModel: model,
+      cloudApiKey: apiKey,
+    });
+    setSavingAsr(true);
+    try {
+      const saved = await api.savePodcastAsrConfig({
+        mode,
+        language,
+        cloudProvider,
+        cloudBaseUrl: baseUrl,
+        cloudModel: model,
+        ...(next.cloudApiKey !== undefined
+          ? { cloudApiKey: next.cloudApiKey }
+          : {}),
+      });
+      qc.setQueryData(["podcast-asr-config"], saved);
+    } catch {
+      // Non-fatal in mock/offline tests; localStorage prefs remain updated.
+    } finally {
+      setSavingAsr(false);
+    }
+  };
+
+  const handleProviderChange = (
+    provider: "doubao" | "siliconflow" | "groq" | "openai" | "custom",
+  ) => {
+    const preset = getCloudAsrPreset(provider);
+    setCloudBaseUrl(preset.baseUrl);
+    setCloudModel(preset.defaultModel);
+    setCloudApiKey("");
+    void persistAsrConfig({
+      cloudProvider: provider,
+      cloudBaseUrl: preset.baseUrl,
+      cloudModel: preset.defaultModel,
+    });
+  };
+
+  const handleDownloadModel = async () => {
+    if (downloadingModel) return;
+    const runId = `asr-model-${Date.now()}`;
+    setDownloadingModel(true);
+    setDownloadRunId(runId);
+    setDownloadStage("downloading_binary");
+    setDownloadPct(0);
+    setDownloadError(null);
+    try {
+      const status = await api.downloadPodcastAsrModel(runId, (ev) => {
+        setDownloadStage(ev.stage);
+        setDownloadPct(Math.round(Math.max(0, Math.min(1, ev.progress)) * 100));
+      });
+      qc.setQueryData(["podcast-asr-status"], status);
+    } catch (err) {
+      const isCancelled =
+        typeof err === "object" &&
+        err !== null &&
+        "code" in err &&
+        (err as { code?: string }).code === "asrCancelled";
+      if (!isCancelled) {
+        setDownloadError(errorText(err));
+      }
+    } finally {
+      setDownloadingModel(false);
+      setDownloadRunId(null);
+      void refetchAsrStatus();
+    }
+  };
+
+  const handleCancelDownload = () => {
+    if (!downloadRunId) return;
+    void api.cancelPodcastAsr(downloadRunId);
+  };
+
+  const handleDeleteModel = async () => {
+    try {
+      const status = await api.deletePodcastAsrModel();
+      qc.setQueryData(["podcast-asr-status"], status);
+    } catch (err) {
+      setDownloadError(errorText(err));
+    }
+  };
 
   return (
     <>
@@ -1167,6 +1324,210 @@ function PodcastSection() {
             onChange={(v) => setPref({ podcastAutoFollow: v })}
           />
         </Row>
+      </div>
+
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.podcast.asrGroup")}
+        </h3>
+        <Row
+          label={t("settings.podcast.asrMode")}
+          desc={t("settings.podcast.asrModeDesc")}
+        >
+          <div className="seg">
+            <button
+              type="button"
+              aria-pressed={activeMode === "local"}
+              className={activeMode === "local" ? "on" : ""}
+              onClick={() => void persistAsrConfig({ mode: "local" })}
+            >
+              {t("settings.podcast.asrModeLocal")}
+            </button>
+            <button
+              type="button"
+              aria-pressed={activeMode === "cloud"}
+              className={activeMode === "cloud" ? "on" : ""}
+              onClick={() => void persistAsrConfig({ mode: "cloud" })}
+            >
+              {t("settings.podcast.asrModeCloud")}
+            </button>
+          </div>
+        </Row>
+
+        <Row
+          label={t("settings.podcast.asrLanguage")}
+          desc={t("settings.podcast.asrLanguageDesc")}
+        >
+          <Select<string>
+            value={activeLanguage}
+            options={ASR_LANGUAGE_OPTIONS.map((opt) => ({
+              value: opt.value,
+              label: t(opt.labelKey),
+            }))}
+            onChange={(v) => void persistAsrConfig({ language: v })}
+          />
+        </Row>
+
+        {activeMode === "local" ? (
+          <div className="settings-asr-card">
+            <div className="settings-asr-card-head">
+              <div>
+                <div className="settings-asr-card-title">
+                  {t("settings.podcast.asrLocalModelTitle")}
+                </div>
+                <div className="settings-asr-card-desc">
+                  {t("settings.podcast.asrLocalModelDesc")}
+                </div>
+              </div>
+              <span
+                className={`settings-asr-status-pill${asrStatus?.modelInstalled ? " is-ready" : ""}`}
+              >
+                {asrStatus?.modelInstalled
+                  ? t("settings.podcast.asrModelInstalled", {
+                      size: formatBytesCompact(asrStatus.modelSizeBytes),
+                    })
+                  : t("settings.podcast.asrModelNotInstalled")}
+              </span>
+            </div>
+
+            {downloadingModel && (
+              <div className="settings-asr-progress">
+                <div className="settings-asr-progress-meta">
+                  <span>{t(asrStageLabelKey(downloadStage))}</span>
+                  <span>{downloadPct}%</span>
+                </div>
+                <div
+                  className="podcast-asr-progress-track"
+                  role="progressbar"
+                  aria-valuenow={downloadPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                >
+                  <div
+                    className="podcast-asr-progress-fill"
+                    style={{ width: `${Math.max(downloadPct, 4)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {downloadError && (
+              <div className="settings-asr-error" role="alert">
+                {downloadError}
+              </div>
+            )}
+
+            <div className="settings-asr-card-actions">
+              {downloadingModel ? (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={handleCancelDownload}
+                >
+                  {t("reader.podcastAsrCancel")}
+                </button>
+              ) : asrStatus?.modelInstalled ? (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleDeleteModel()}
+                >
+                  {t("settings.podcast.asrDeleteModel")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => void handleDownloadModel()}
+                >
+                  {t("settings.podcast.asrDownloadModel")}
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="settings-asr-cloud">
+            <Row
+              label={t("settings.podcast.asrCloudProvider")}
+              desc={t("settings.podcast.asrCloudProviderDesc")}
+            >
+              <Select<"doubao" | "siliconflow" | "groq" | "openai" | "custom">
+                value={activeProvider}
+                options={CLOUD_ASR_PRESETS.map((p) => ({
+                  value: p.id,
+                  label: t(p.labelKey),
+                }))}
+                onChange={handleProviderChange}
+              />
+            </Row>
+            <Row
+              label={t("settings.podcast.asrCloudBaseUrl")}
+              desc={t("settings.podcast.asrCloudBaseUrlDesc")}
+            >
+              <input
+                type="text"
+                className="s-input"
+                value={cloudBaseUrl}
+                placeholder={
+                  activePreset.baseUrl || "https://api.example.com/v1"
+                }
+                onChange={(e) => setCloudBaseUrl(e.target.value)}
+                onBlur={() => void persistAsrConfig({ cloudBaseUrl })}
+                {...NO_AUTOCORRECT}
+              />
+            </Row>
+            <Row
+              label={t("settings.podcast.asrCloudModel")}
+              desc={t("settings.podcast.asrCloudModelDesc")}
+            >
+              <>
+                <input
+                  type="text"
+                  className="s-input"
+                  list={`asr-models-${activeProvider}`}
+                  value={cloudModel}
+                  placeholder={activePreset.defaultModel || "whisper-1"}
+                  onChange={(e) => setCloudModel(e.target.value)}
+                  onBlur={() => void persistAsrConfig({ cloudModel })}
+                  {...NO_AUTOCORRECT}
+                />
+                {activePreset.models.length > 0 && (
+                  <datalist id={`asr-models-${activeProvider}`}>
+                    {activePreset.models.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
+                )}
+              </>
+            </Row>
+            <Row
+              label={t("settings.podcast.asrCloudApiKey")}
+              desc={t("settings.podcast.asrCloudApiKeyDesc")}
+            >
+              <div className="settings-asr-key-wrap">
+                <input
+                  type={showCloudKey ? "text" : "password"}
+                  className="s-input"
+                  value={cloudApiKey}
+                  placeholder={t("settings.podcast.asrCloudApiKeyPlaceholder")}
+                  onChange={(e) => setCloudApiKey(e.target.value)}
+                  onBlur={() => void persistAsrConfig({ cloudApiKey })}
+                  disabled={savingAsr}
+                  {...NO_AUTOCORRECT}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setShowCloudKey((v) => !v)}
+                >
+                  {showCloudKey
+                    ? t("settings.podcast.asrHideKey")
+                    : t("settings.podcast.asrShowKey")}
+                </button>
+              </div>
+            </Row>
+          </div>
+        )}
       </div>
 
       <div className="settings-group">

@@ -1985,6 +1985,239 @@ pub async fn fetch_podcast_transcript(
     Ok(PodcastTranscriptResult { html, cues })
 }
 
+/// Inspect local Qwen3-ASR 0.6B model & CrispASR binary install status.
+#[tauri::command]
+pub async fn get_podcast_asr_status(
+    state: State<'_, AppState>,
+) -> AppResult<papr_core::podcast_asr::PodcastAsrStatus> {
+    let models_dir = state.models_dir.clone();
+    tokio::task::spawn_blocking(move || papr_core::podcast_asr::inspect_asr_status(&models_dir))
+        .await
+        .map_err(|e| AppError::other(format!("asr status task: {e}")))
+}
+
+/// Download the CrispASR binary and Qwen3-ASR 0.6B GGUF model on demand
+/// (`hf-mirror.com` first, falling back to `huggingface.co`), emitting live
+/// progress events via `on_event` and the `"podcast-asr-progress"` Tauri event.
+#[tauri::command]
+pub async fn download_podcast_asr_model(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+    on_event: Channel<papr_core::podcast_asr::PodcastAsrProgressEvent>,
+) -> AppResult<papr_core::podcast_asr::PodcastAsrStatus> {
+    use papr_core::podcast_asr::{self, PodcastAsrProgressEvent};
+    let cancel = state.register_asr_run(&run_id);
+    let http = state.http();
+    let models_dir = state.models_dir.clone();
+    let started = std::time::Instant::now();
+
+    let emit =
+        |stage: &str, progress: f64, done: Option<u64>, total: Option<u64>, msg: Option<String>| {
+            let ev = PodcastAsrProgressEvent {
+                run_id: run_id.clone(),
+                stage: stage.to_string(),
+                progress: progress.clamp(0.0, 1.0),
+                downloaded_bytes: done,
+                total_bytes: total,
+                elapsed_secs: started.elapsed().as_secs_f64(),
+                message: msg,
+            };
+            let _ = on_event.send(ev.clone());
+            let _ = app.emit("podcast-asr-progress", ev);
+        };
+
+    let res = async {
+        podcast_asr::ensure_crispasr_binary(&http, &models_dir, &cancel, |done, total| {
+            let pct = total
+                .filter(|&t| t > 0)
+                .map(|t| done as f64 / t as f64)
+                .unwrap_or(0.0);
+            emit("downloading_binary", pct, Some(done), total, None);
+        })
+        .await?;
+        podcast_asr::ensure_qwen3_model(&http, &models_dir, &cancel, |done, total| {
+            let pct = total
+                .filter(|&t| t > 0)
+                .map(|t| done as f64 / t as f64)
+                .unwrap_or(0.0);
+            emit("downloading_model", pct, Some(done), total, None);
+        })
+        .await?;
+        Ok::<_, AppError>(())
+    }
+    .await;
+
+    state.finish_asr_run(&run_id, &cancel);
+
+    match res {
+        Ok(()) => {
+            emit("completed", 1.0, None, None, None);
+            let dir = state.models_dir.clone();
+            tokio::task::spawn_blocking(move || podcast_asr::inspect_asr_status(&dir))
+                .await
+                .map_err(|e| AppError::other(format!("asr status task: {e}")))
+        }
+        Err(AppError::Coded("asrCancelled")) => {
+            emit("cancelled", 0.0, None, None, None);
+            Err(AppError::code("asrCancelled"))
+        }
+        Err(err) => {
+            emit("error", 0.0, None, None, Some(err.to_string()));
+            Err(err)
+        }
+    }
+}
+
+/// Delete cached local Qwen3-ASR model and CrispASR binary files.
+#[tauri::command]
+pub async fn delete_podcast_asr_model(
+    state: State<'_, AppState>,
+) -> AppResult<papr_core::podcast_asr::PodcastAsrStatus> {
+    let models_dir = state.models_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        papr_core::podcast_asr::delete_local_asr_assets(&models_dir)
+    })
+    .await
+    .map_err(|e| AppError::other(format!("delete asr model task: {e}")))?
+}
+
+/// Read persisted Podcast ASR configuration (mode, language, cloud provider).
+#[tauri::command]
+pub async fn get_podcast_asr_config(
+    state: State<'_, AppState>,
+) -> AppResult<papr_core::podcast_asr::PodcastAsrConfig> {
+    Ok(state.db.read(papr_core::podcast_asr::load_asr_config).await)
+}
+
+/// Save Podcast ASR configuration (mode, language, cloud provider, base URL,
+/// model, and optional API key) into SQLite settings.
+#[tauri::command]
+pub async fn save_podcast_asr_config(
+    state: State<'_, AppState>,
+    config: papr_core::podcast_asr::PodcastAsrConfigInput,
+) -> AppResult<papr_core::podcast_asr::PodcastAsrConfig> {
+    state
+        .db
+        .write(move |conn| papr_core::podcast_asr::save_asr_config(conn, &config))
+        .await
+}
+
+/// Transcribe a podcast episode's audio into Papr's `<section class="podcast-transcript">`
+/// HTML format and persist via `db::set_extracted_html`.
+///
+/// Always prefers an official `<podcast:transcript>` from RSS when present
+/// unless `force_asr` is explicitly `true`.
+#[tauri::command]
+pub async fn transcribe_podcast_audio(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+    run_id: String,
+    force_asr: Option<bool>,
+    on_event: Channel<papr_core::podcast_asr::PodcastAsrProgressEvent>,
+) -> AppResult<PodcastTranscriptResult> {
+    use papr_core::podcast_asr::{self, PodcastAsrProgressEvent, TranscriptSourceDecision};
+
+    let (transcript_url, transcript_type, audio_url, cfg) = state
+        .db
+        .read(move |conn| {
+            let detail = db::get_article(conn, article_id)?;
+            let audio = detail
+                .enclosures
+                .iter()
+                .find(|e| {
+                    e.mime_type
+                        .as_deref()
+                        .is_some_and(|m| m.to_ascii_lowercase().starts_with("audio"))
+                })
+                .map(|e| e.url.clone());
+            let cfg = podcast_asr::load_asr_config(conn);
+            Ok::<_, AppError>((detail.transcript_url, detail.transcript_type, audio, cfg))
+        })
+        .await?;
+
+    let decision = podcast_asr::decide_transcript_source(
+        transcript_url.as_deref(),
+        transcript_type.as_deref(),
+        audio_url.as_deref(),
+        force_asr.unwrap_or(false),
+    )?;
+
+    let http = state.http();
+    let (html, cues) = match decision {
+        TranscriptSourceDecision::Official { url, mime_type } => {
+            podcast::fetch_and_parse_transcript(&http, &url, mime_type.as_deref()).await?
+        }
+        TranscriptSourceDecision::Asr { audio_url } => {
+            let cancel = state.register_asr_run(&run_id);
+            let models_dir = state.models_dir.clone();
+            let started = std::time::Instant::now();
+            let run_id_ev = run_id.clone();
+            let res = podcast_asr::transcribe_audio_url(
+                &http,
+                &models_dir,
+                &audio_url,
+                &cfg,
+                &run_id,
+                Arc::clone(&cancel),
+                |ev| {
+                    let _ = on_event.send(ev.clone());
+                    let _ = app.emit("podcast-asr-progress", ev);
+                },
+            )
+            .await;
+            state.finish_asr_run(&run_id, &cancel);
+            match res {
+                Ok(pair) => pair,
+                Err(AppError::Coded("asrCancelled")) => {
+                    let ev = PodcastAsrProgressEvent {
+                        run_id: run_id_ev,
+                        stage: "cancelled".to_string(),
+                        progress: 0.0,
+                        downloaded_bytes: None,
+                        total_bytes: None,
+                        elapsed_secs: started.elapsed().as_secs_f64(),
+                        message: None,
+                    };
+                    let _ = on_event.send(ev.clone());
+                    let _ = app.emit("podcast-asr-progress", ev);
+                    return Err(AppError::code("asrCancelled"));
+                }
+                Err(err) => {
+                    let ev = PodcastAsrProgressEvent {
+                        run_id: run_id_ev,
+                        stage: "error".to_string(),
+                        progress: 0.0,
+                        downloaded_bytes: None,
+                        total_bytes: None,
+                        elapsed_secs: started.elapsed().as_secs_f64(),
+                        message: Some(err.to_string()),
+                    };
+                    let _ = on_event.send(ev.clone());
+                    let _ = app.emit("podcast-asr-progress", ev);
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    let html_for_db = html.clone();
+    state
+        .db
+        .write(move |conn| db::set_extracted_html(conn, article_id, &html_for_db, None))
+        .await?;
+
+    Ok(PodcastTranscriptResult { html, cues })
+}
+
+/// Cancel an active podcast ASR transcription or model download run.
+#[tauri::command]
+pub async fn cancel_podcast_asr(state: State<'_, AppState>, run_id: String) -> AppResult<()> {
+    state.cancel_asr_run(&run_id);
+    Ok(())
+}
+
 // ─────────────────────────── image download ───────────────────────────
 
 /// A mainstream browser User-Agent. Some image hosts gate on it in addition to

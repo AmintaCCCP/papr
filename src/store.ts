@@ -11,6 +11,8 @@ import type {
   ArticleQuery,
   ArticleSummary,
   BudgetStatus,
+  PodcastAsrCloudProvider,
+  PodcastAsrMode,
   SearchMode,
   TriageFilter,
 } from "./types";
@@ -270,6 +272,12 @@ export interface Prefs {
   podcastDefaultTab: PodcastTab;
   /** Enable AI Guided Reading (导读) and Deep Read (精读) tabs for podcast episodes. */
   podcastStudyTabsEnabled: boolean;
+  /** Podcast audio transcription (ASR) mode: local on-device vs cloud. */
+  podcastAsrMode: PodcastAsrMode;
+  /** Language hint for podcast audio transcription (`auto`, `zh`, `en`, `ja`, etc.). */
+  podcastAsrLanguage: string;
+  /** Selected cloud ASR provider preset when `podcastAsrMode === "cloud"`. */
+  podcastAsrCloudProvider: PodcastAsrCloudProvider;
 }
 
 const ls = {
@@ -638,6 +646,9 @@ const PREF_KEYS: (keyof Prefs)[] = [
   "podcastAutoPlayNext",
   "podcastDefaultTab",
   "podcastStudyTabsEnabled",
+  "podcastAsrMode",
+  "podcastAsrLanguage",
+  "podcastAsrCloudProvider",
 ];
 
 /** Mirror the active palette + mode into the backend settings table so the Rust
@@ -765,6 +776,17 @@ function loadPrefs(): Prefs {
       "transcript",
     ),
     podcastStudyTabsEnabled: ls.bool("pref.podcastStudyTabsEnabled", true),
+    podcastAsrMode: ls.oneOf<PodcastAsrMode>(
+      "pref.podcastAsrMode",
+      ["local", "cloud"],
+      "local",
+    ),
+    podcastAsrLanguage: ls.get("pref.podcastAsrLanguage", "auto"),
+    podcastAsrCloudProvider: ls.oneOf<PodcastAsrCloudProvider>(
+      "pref.podcastAsrCloudProvider",
+      ["doubao", "siliconflow", "groq", "openai", "custom"],
+      "doubao",
+    ),
   };
 }
 

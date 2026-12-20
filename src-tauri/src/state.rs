@@ -273,6 +273,8 @@ pub struct AppState {
     /// cancels any in-flight run for it and duplicate run_ids never clobber
     /// each other on cleanup.
     ai_cancels: std::sync::Mutex<AiCancelMap>,
+    /// Active podcast ASR transcription and model download runs, keyed by run_id.
+    asr_cancels: std::sync::Mutex<HashMap<String, Arc<CancelSignal>>>,
     /// Single-flight lock for AI deduplication runs: `compare_exchange(false,
     /// true)` admits exactly one run at a time; the command releases it through
     /// a RAII guard, so early errors, cancellation and panics can never strand
@@ -316,6 +318,7 @@ impl AppState {
             engine,
             pending_deep_link: std::sync::Mutex::new(None),
             ai_cancels: std::sync::Mutex::new(HashMap::new()),
+            asr_cancels: std::sync::Mutex::new(HashMap::new()),
             dedup_running: Arc::new(AtomicBool::new(false)),
             dedup_web_job: std::sync::Mutex::new(None),
             web_server: std::sync::Mutex::new(None),
@@ -391,6 +394,35 @@ impl AppState {
     pub fn finish_ai_run(&self, run_id: &str, sig: &Arc<CancelSignal>) {
         let mut map = self.ai_cancels.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((current, _)) = map.get(run_id) {
+            if Arc::ptr_eq(current, sig) {
+                map.remove(run_id);
+            }
+        }
+    }
+
+    pub fn register_asr_run(&self, run_id: &str) -> Arc<CancelSignal> {
+        let sig = Arc::new(CancelSignal::new());
+        let mut map = self.asr_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.insert(run_id.to_string(), Arc::clone(&sig)) {
+            prev.cancel();
+        }
+        sig
+    }
+
+    pub fn cancel_asr_run(&self, run_id: &str) {
+        if let Some(sig) = self
+            .asr_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(run_id)
+        {
+            sig.cancel();
+        }
+    }
+
+    pub fn finish_asr_run(&self, run_id: &str, sig: &Arc<CancelSignal>) {
+        let mut map = self.asr_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = map.get(run_id) {
             if Arc::ptr_eq(current, sig) {
                 map.remove(run_id);
             }

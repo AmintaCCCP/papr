@@ -1001,3 +1001,60 @@ export interface McpHttpServerStatus {
   url: string;
   allowWrites: boolean;
 }
+
+// ── Podcast Audio ASR (mirrors papr_core::podcast_asr) ──
+
+export type PodcastAsrMode = "local" | "cloud";
+
+export type PodcastAsrCloudProvider =
+  "doubao" | "siliconflow" | "groq" | "openai" | "custom";
+
+export type PodcastAsrStage =
+  | "downloading_binary"
+  | "downloading_model"
+  | "downloading_audio"
+  | "decoding"
+  | "transcribing"
+  | "completed"
+  | "error"
+  | "cancelled";
+
+export interface PodcastAsrConfig {
+  mode: PodcastAsrMode;
+  language: string;
+  cloudProvider: PodcastAsrCloudProvider;
+  cloudBaseUrl: string;
+  cloudModel: string;
+  cloudApiKey: string;
+  hasCloudApiKey: boolean;
+}
+
+export interface PodcastAsrConfigInput {
+  mode: PodcastAsrMode;
+  language: string;
+  cloudProvider: PodcastAsrCloudProvider;
+  cloudBaseUrl: string;
+  cloudModel: string;
+  cloudApiKey?: string;
+}
+
+export interface PodcastAsrStatus {
+  modelId: string;
+  modelFile: string;
+  modelInstalled: boolean;
+  modelSizeBytes: number;
+  modelExpectedMb: number;
+  binaryInstalled: boolean;
+  platformSupported: boolean;
+  ffmpegAvailable: boolean;
+}
+
+export interface PodcastAsrProgressEvent {
+  runId: string;
+  stage: PodcastAsrStage;
+  progress: number;
+  downloadedBytes?: number | null;
+  totalBytes?: number | null;
+  elapsedSecs: number;
+  message?: string | null;
+}

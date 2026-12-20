@@ -43,6 +43,7 @@ import {
   parseChaptersFromShowNotes,
   parseTranscriptCuesFromHtml,
 } from "../lib/podcast";
+import { formatAsrEngineSummary, getCloudAsrPreset } from "../lib/podcastAsr";
 import {
   enhanceArticleHtml,
   hasCodeBlocks,
@@ -69,7 +70,11 @@ import {
 } from "../store";
 import { reportError, toast, UNDO_MS, useToasts } from "../toast";
 import { useTranslationJobs } from "../translation";
-import type { ArticleDetail, Highlight } from "../types";
+import type {
+  ArticleDetail,
+  Highlight,
+  PodcastAsrProgressEvent,
+} from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
@@ -1738,6 +1743,94 @@ function Reader({ onToast }: Props) {
       onToast(errorText(err));
     },
   });
+
+  const { data: podcastAsrConfig } = useQuery({
+    queryKey: ["podcast-asr-config"],
+    queryFn: () => api.getPodcastAsrConfig(),
+    enabled: Boolean(primaryAudioTrack),
+    staleTime: 30_000,
+  });
+
+  const [asrState, setAsrState] = useState<{
+    articleId: number;
+    runId: string;
+    running: boolean;
+    progress: PodcastAsrProgressEvent | null;
+    error: string | null;
+  } | null>(null);
+
+  const asrActiveForThis = asrState?.articleId === a?.id;
+  const asrRunningForThis = Boolean(asrActiveForThis && asrState?.running);
+  const effectiveAsrMode = podcastAsrConfig?.mode ?? prefs.podcastAsrMode;
+  const effectiveAsrCloudProvider =
+    podcastAsrConfig?.cloudProvider ?? prefs.podcastAsrCloudProvider;
+  const asrEngineLabel = useMemo(
+    () =>
+      formatAsrEngineSummary(effectiveAsrMode, effectiveAsrCloudProvider, t),
+    [effectiveAsrMode, effectiveAsrCloudProvider, t],
+  );
+  const asrNeedsConfig = useMemo(() => {
+    if (effectiveAsrMode !== "cloud" || !podcastAsrConfig) return false;
+    const preset = getCloudAsrPreset(podcastAsrConfig.cloudProvider);
+    if (!podcastAsrConfig.cloudBaseUrl.trim()) return true;
+    if (preset.needsKey && !podcastAsrConfig.hasCloudApiKey) return true;
+    return false;
+  }, [effectiveAsrMode, podcastAsrConfig]);
+
+  const startPodcastAsr = useCallback(async () => {
+    if (!a || !primaryAudioTrack) return;
+    if (asrState?.running) return;
+    const articleId = a.id;
+    const runId = `asr-${articleId}-${Date.now()}`;
+    setPodcastView("transcript");
+    setAsrState({
+      articleId,
+      runId,
+      running: true,
+      progress: {
+        runId,
+        stage: "downloading_audio",
+        progress: 0,
+        elapsedSecs: 0,
+      },
+      error: null,
+    });
+    try {
+      await api.transcribePodcastAudio(articleId, runId, (ev) => {
+        setAsrState((prev) =>
+          prev && prev.runId === runId ? { ...prev, progress: ev } : prev,
+        );
+      });
+      setAsrState((prev) => (prev?.runId === runId ? null : prev));
+      void qc.invalidateQueries({ queryKey: ["article", articleId] });
+      if (useUi.getState().selectedArticleId === articleId) {
+        setShowExtracted(true);
+        setPodcastView("transcript");
+      }
+    } catch (err) {
+      const msg = errorText(err);
+      const isCancelled =
+        typeof err === "object" &&
+        err !== null &&
+        "code" in err &&
+        (err as { code?: string }).code === "asrCancelled";
+      if (isCancelled) {
+        setAsrState((prev) => (prev?.runId === runId ? null : prev));
+      } else {
+        setAsrState((prev) =>
+          prev && prev.runId === runId
+            ? { ...prev, running: false, error: msg }
+            : prev,
+        );
+        onToast(msg);
+      }
+    }
+  }, [a, primaryAudioTrack, asrState?.running, qc, onToast]);
+
+  const cancelPodcastAsrRun = useCallback(() => {
+    if (!asrState?.running) return;
+    void api.cancelPodcastAsr(asrState.runId);
+  }, [asrState]);
 
   const bodyHtml = useMemo(() => {
     const raw = displayBody || noContentHtml;
@@ -4331,68 +4424,60 @@ function Reader({ onToast }: Props) {
                       </div>
                     )}
 
-                    {i === 0 &&
-                      (hasPodcastTranscript ||
-                        prefs.podcastStudyTabsEnabled) && (
-                        <div
-                          className="podcast-view-seg"
-                          role="tablist"
-                          aria-label={t("reader.podcastViewMode")}
+                    {i === 0 && (
+                      <div
+                        className="podcast-view-seg"
+                        role="tablist"
+                        aria-label={t("reader.podcastViewMode")}
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={podcastView === "shownotes"}
+                          className={podcastView === "shownotes" ? "on" : ""}
+                          onClick={() => {
+                            setPodcastView("shownotes");
+                            setShowExtracted(false);
+                          }}
                         >
-                          <button
-                            type="button"
-                            role="tab"
-                            aria-selected={podcastView === "shownotes"}
-                            className={podcastView === "shownotes" ? "on" : ""}
-                            onClick={() => {
-                              setPodcastView("shownotes");
-                              setShowExtracted(false);
-                            }}
-                          >
-                            {t("reader.podcastShowNotes")}
-                          </button>
-                          {hasPodcastTranscript && (
+                          {t("reader.podcastShowNotes")}
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={podcastView === "transcript"}
+                          className={podcastView === "transcript" ? "on" : ""}
+                          onClick={() => {
+                            setPodcastView("transcript");
+                            if (hasPodcastTranscript) setShowExtracted(true);
+                          }}
+                        >
+                          {t("reader.podcastTranscript")}
+                        </button>
+                        {prefs.podcastStudyTabsEnabled && (
+                          <>
                             <button
                               type="button"
                               role="tab"
-                              aria-selected={podcastView === "transcript"}
-                              className={
-                                podcastView === "transcript" ? "on" : ""
-                              }
-                              onClick={() => {
-                                setPodcastView("transcript");
-                                setShowExtracted(true);
-                              }}
+                              aria-selected={podcastView === "guide"}
+                              className={podcastView === "guide" ? "on" : ""}
+                              onClick={() => setPodcastView("guide")}
                             >
-                              {t("reader.podcastTranscript")}
+                              {t("reader.podcastGuide")}
                             </button>
-                          )}
-                          {prefs.podcastStudyTabsEnabled && (
-                            <>
-                              <button
-                                type="button"
-                                role="tab"
-                                aria-selected={podcastView === "guide"}
-                                className={podcastView === "guide" ? "on" : ""}
-                                onClick={() => setPodcastView("guide")}
-                              >
-                                {t("reader.podcastGuide")}
-                              </button>
-                              <button
-                                type="button"
-                                role="tab"
-                                aria-selected={podcastView === "deepread"}
-                                className={
-                                  podcastView === "deepread" ? "on" : ""
-                                }
-                                onClick={() => setPodcastView("deepread")}
-                              >
-                                {t("reader.podcastDeepRead")}
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      )}
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={podcastView === "deepread"}
+                              className={podcastView === "deepread" ? "on" : ""}
+                              onClick={() => setPodcastView("deepread")}
+                            >
+                              {t("reader.podcastDeepRead")}
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    )}
 
                     {i === 0 && canLoadPodcastTranscript && (
                       <button
@@ -4409,6 +4494,29 @@ function Reader({ onToast }: Props) {
                         </span>
                       </button>
                     )}
+
+                    {i === 0 &&
+                      !hasPodcastTranscript &&
+                      !canLoadPodcastTranscript && (
+                        <button
+                          type="button"
+                          className="episode-action-btn"
+                          onClick={() => {
+                            if (asrRunningForThis || asrNeedsConfig) {
+                              setPodcastView("transcript");
+                            } else {
+                              void startPodcastAsr();
+                            }
+                          }}
+                        >
+                          <Icon name="sparkle" size={12} />
+                          <span>
+                            {asrRunningForThis
+                              ? t("reader.podcastAsrTranscribingShort")
+                              : t("reader.podcastAsrTranscribe")}
+                          </span>
+                        </button>
+                      )}
                   </div>
                 </div>
               );
@@ -4528,7 +4636,8 @@ function Reader({ onToast }: Props) {
                   showInlineTimestamps={prefs.podcastShowInlineTimestamps}
                 />
               </div>
-            ) : hasPodcastTranscript && podcastView === "transcript" ? (
+            ) : (hasPodcastTranscript || Boolean(primaryAudioTrack)) &&
+              podcastView === "transcript" ? (
               <div
                 className="article-body podcast-transcript-body"
                 ref={bodyRef}
@@ -4549,6 +4658,20 @@ function Reader({ onToast }: Props) {
                   onSelectTranslationMode={selectPodcastSubtitleMode}
                   autoFollowDefault={prefs.podcastAutoFollow}
                   scrollContainerRef={scrollRef}
+                  hasOfficialTranscript={Boolean(a.transcriptUrl)}
+                  onLoadOfficialTranscript={() =>
+                    loadPodcastTranscript.mutate(a.id)
+                  }
+                  loadingOfficialTranscript={loadPodcastTranscript.isPending}
+                  asrEngineLabel={asrEngineLabel}
+                  asrNeedsConfig={asrNeedsConfig}
+                  asrRunning={asrRunningForThis}
+                  asrProgress={
+                    asrActiveForThis ? (asrState?.progress ?? null) : null
+                  }
+                  asrError={asrActiveForThis ? (asrState?.error ?? null) : null}
+                  onStartAsr={() => void startPodcastAsr()}
+                  onCancelAsr={cancelPodcastAsrRun}
                 />
               </div>
             ) : (
