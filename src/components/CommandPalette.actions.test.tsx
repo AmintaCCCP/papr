@@ -54,7 +54,16 @@ function renderPalette(onAction = vi.fn<(a: CommandAction) => void>()) {
 describe("CommandPalette actions & cross-platform hints", () => {
   beforeEach(() => {
     localStorage.clear();
-    useUi.setState({ selectedArticleId: null });
+    useUi.setState({
+      selectedArticleId: null,
+      readerCapabilities: {
+        readAloud: false,
+        outline: false,
+        translate: false,
+        articleId: null,
+        mounted: false,
+      },
+    });
   });
 
   afterEach(() => {
@@ -85,7 +94,16 @@ describe("CommandPalette actions & cross-platform hints", () => {
   });
 
   it("shows all article-scoped reading commands when an article is selected and dispatches onAction", () => {
-    useUi.setState({ selectedArticleId: 42 });
+    useUi.setState({
+      selectedArticleId: 42,
+      readerCapabilities: {
+        readAloud: true,
+        outline: true,
+        translate: true,
+        articleId: 42,
+        mounted: true,
+      },
+    });
     const onAction = vi.fn<(a: CommandAction) => void>();
     renderPalette(onAction);
 
@@ -104,6 +122,58 @@ describe("CommandPalette actions & cross-platform hints", () => {
       fireEvent.click(option);
       expect(onAction).toHaveBeenCalledWith(action);
     }
+  });
+
+  it("hides reader actions whose capability is currently unavailable", () => {
+    useUi.setState({
+      selectedArticleId: 42,
+      readerCapabilities: {
+        readAloud: true,
+        outline: false,
+        translate: true,
+        articleId: 42,
+        mounted: true,
+      },
+    });
+    renderPalette();
+
+    expect(screen.getByText("Read article aloud")).toBeTruthy();
+    expect(screen.getByText("Toggle translation / bilingual")).toBeTruthy();
+    expect(screen.queryByText("Toggle article outline")).toBeNull();
+  });
+
+  it("does not hide reader commands for another article's stale capabilities", () => {
+    useUi.setState({
+      selectedArticleId: 42,
+      readerCapabilities: {
+        readAloud: false,
+        outline: false,
+        translate: false,
+        articleId: 7,
+        mounted: true,
+      },
+    });
+    renderPalette();
+    expect(screen.getByText("Read article aloud")).toBeTruthy();
+    expect(screen.getByText("Toggle article outline")).toBeTruthy();
+    expect(screen.getByText("Toggle translation / bilingual")).toBeTruthy();
+  });
+
+  it("does not hide reader commands while Reader is unmounted (briefing)", () => {
+    useUi.setState({
+      selectedArticleId: 42,
+      readerCapabilities: {
+        readAloud: false,
+        outline: false,
+        translate: false,
+        articleId: 42,
+        mounted: false,
+      },
+    });
+    renderPalette();
+    expect(screen.getByText("Read article aloud")).toBeTruthy();
+    expect(screen.getByText("Toggle article outline")).toBeTruthy();
+    expect(screen.getByText("Toggle translation / bilingual")).toBeTruthy();
   });
 
   it("formats modifier hints via formatShortcutKeys for both macOS and Windows/Linux", () => {

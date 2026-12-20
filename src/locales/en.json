@@ -798,6 +798,9 @@
         "copyConfigTitle": "Copy JSON config",
         "copyJson": "Copy JSON",
         "copied": "Copied",
+        "copyFailed": "Could not copy to clipboard",
+        "statusLoadFailed": "Could not load MCP setup status",
+        "snippetLoadFailed": "Could not load the MCP config snippet",
         "restartNote": "Restart Claude Desktop, Cursor, or Windsurf after connecting.",
         "loading": "Detecting installed AI clients…",
         "refresh": "Refresh"

@@ -51,6 +51,19 @@ brew install l0ng-ai/papr/papr-cli
 drop `papr` anywhere on your `PATH`. The macOS builds are Developer ID signed and
 notarized.
 
+**Verify release archive** — download `SHA256SUMS.txt` alongside your `papr-<target>` archive and verify both its SHA-256 checksum and GitHub SLSA build provenance:
+
+```sh
+# Linux
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# macOS
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+
+# Build provenance (requires GitHub CLI)
+gh attestation verify papr-<target>.tar.gz --repo AmintaCCCP/papr
+```
+
 **From source:**
 
 ```sh

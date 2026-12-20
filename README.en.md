@@ -201,6 +201,26 @@ Official builds are published on this repository's **[Releases](https://github.c
 
 > The desktop app ships with built-in auto-update pointed at this repository — install once and future versions arrive automatically.
 
+### Verify downloads
+
+Every release publishes a `SHA256SUMS.txt` checksum manifest and GitHub SLSA build provenance attestations covering all desktop installers and `papr` CLI archives.
+
+Verify a downloaded file against `SHA256SUMS.txt`:
+
+```sh
+# Linux
+sha256sum -c SHA256SUMS.txt --ignore-missing
+
+# macOS
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+```
+
+Verify GitHub build provenance with the [GitHub CLI](https://cli.github.com/):
+
+```sh
+gh attestation verify <downloaded-file> --repo AmintaCCCP/papr
+```
+
 ### Build from source
 
 Prerequisites: Node.js + pnpm and the Rust toolchain (standard Tauri requirements).
