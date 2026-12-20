@@ -808,6 +808,7 @@ async fn download_file_resumable(
         };
 
         let status = resp.status();
+        let mut expected_range_end: Option<u64> = None;
         let (mut file, mut downloaded, expected_total) =
             if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && existing_len > 0 {
                 let header_total = resp
@@ -841,7 +842,7 @@ async fn download_file_resumable(
                     .get(reqwest::header::CONTENT_RANGE)
                     .and_then(|v| v.to_str().ok())
                     .and_then(parse_content_range);
-                let Some((start, _end, range_total)) = parsed else {
+                let Some((start, end, range_total)) = parsed else {
                     // Missing/invalid Content-Range on 206: truncate and restart from 0.
                     let _ = tokio::fs::remove_file(&part).await;
                     clean_resets_used += 1;
@@ -873,6 +874,7 @@ async fn download_file_resumable(
                         )));
                     }
                 }
+                expected_range_end = Some(end);
                 let file = tokio::fs::OpenOptions::new()
                     .write(true)
                     .append(true)
@@ -971,7 +973,8 @@ async fn download_file_resumable(
             }
         }
 
-        if let Some(expected) = expected_total {
+        let required_total = expected_total.or(expected_range_end.map(|e| e.saturating_add(1)));
+        if let Some(expected) = required_total {
             if downloaded < expected {
                 // Premature EOF: preserve .part and retry from `downloaded`.
                 let last_err =
@@ -1225,6 +1228,17 @@ fn extract_tar_gz_safely(file: std::fs::File, dest: &Path) -> AppResult<()> {
     Ok(())
 }
 
+/// Acquire the ASR asset lock while remaining responsive to cancellation.
+async fn acquire_asset_lock(
+    cancel: &CancelSignal,
+) -> AppResult<tokio::sync::MutexGuard<'static, ()>> {
+    let lock: &'static tokio::sync::Mutex<()> = &ASR_ASSET_LOCK;
+    tokio::select! {
+        guard = lock.lock() => Ok(guard),
+        _ = cancel.cancelled() => Err(AppError::code("asrCancelled")),
+    }
+}
+
 /// Ensure the CrispASR binary for this platform is installed under `models_dir/asr/bin`.
 pub async fn ensure_crispasr_binary(
     client: &Client,
@@ -1235,7 +1249,7 @@ pub async fn ensure_crispasr_binary(
     if let Some(bin) = find_crispasr(models_dir) {
         return Ok(bin);
     }
-    let _guard = ASR_ASSET_LOCK.lock().await;
+    let _guard = acquire_asset_lock(cancel).await?;
     if let Some(bin) = find_crispasr(models_dir) {
         return Ok(bin);
     }
@@ -1318,7 +1332,7 @@ pub async fn ensure_qwen3_model(
     if is_valid_gguf_file(&dest, QWEN3_MIN_BYTES) {
         return Ok(dest);
     }
-    let _guard = ASR_ASSET_LOCK.lock().await;
+    let _guard = acquire_asset_lock(cancel).await?;
     if is_valid_gguf_file(&dest, QWEN3_MIN_BYTES) {
         return Ok(dest);
     }
