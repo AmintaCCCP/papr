@@ -918,3 +918,42 @@ export interface TopicMatch {
   matchScore: number;
   matchSource: "tag" | "vector" | "both";
 }
+
+// ── AI clients (MCP setup) ──
+
+export type McpClientId =
+  "claude-desktop" | "cursor" | "windsurf" | "claude" | "codex" | "opencode";
+
+export type McpIntegrationKind = "mcp-server" | "session-start-hook";
+
+export type McpAccessMode = "read-only" | "allow-writes";
+
+export type McpClientState =
+  "configured" | "needs-update" | "not-configured" | "not-installed";
+
+export interface McpClientStatus {
+  id: McpClientId;
+  kind: McpIntegrationKind;
+  configPath: string;
+  installed: boolean;
+  configured: boolean;
+  binaryValid: boolean;
+  needsUpdate: boolean;
+  status: McpClientState;
+  accessMode: McpAccessMode | null;
+  configuredCommand: string | null;
+  configError: string | null;
+}
+
+export interface McpSetupStatus {
+  cliDetected: boolean;
+  cliPath: string | null;
+  clients: McpClientStatus[];
+}
+
+export interface McpConnectResult {
+  action: string;
+  configPath: string;
+  detail: string;
+  status: McpSetupStatus;
+}

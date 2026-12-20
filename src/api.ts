@@ -27,6 +27,9 @@ import type {
   HtmlSelectorRecipe,
   HybridSearchHit,
   InterestSignal,
+  McpClientId,
+  McpConnectResult,
+  McpSetupStatus,
   NewsletterInput,
   OllamaModelInfo,
   ParserTestResult,
@@ -883,3 +886,10 @@ export const topicUnpinMilestone = (topicId: number, articleId: number) =>
   invoke<void>("topic_unpin_milestone", { topicId, articleId });
 export const topicBuildTimelinePrompt = (topicId: number, days: number) =>
   invoke<string>("topic_build_timeline_prompt", { topicId, days });
+
+// ── AI clients (MCP setup) ──
+export const mcpGetStatus = () => invoke<McpSetupStatus>("mcp_get_status");
+export const mcpConnectClient = (client: McpClientId, allowWrites: boolean) =>
+  invoke<McpConnectResult>("mcp_connect_client", { client, allowWrites });
+export const mcpGetConfigSnippet = (allowWrites: boolean) =>
+  invoke<string>("mcp_get_config_snippet", { allowWrites });

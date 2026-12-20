@@ -96,6 +96,7 @@ import ConfirmDialog from "./ConfirmDialog";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
+import McpClientsGroup from "./McpClientsGroup";
 import SemanticSettingsSection from "./SemanticSettingsSection";
 import { Row, Segmented, Select, Slider, Toggle } from "./SettingsControls";
 import TriageDedupSettingsSection from "./TriageDedupSettingsSection";
@@ -2750,6 +2751,8 @@ function IntegrationsSection() {
 
   return (
     <>
+      <McpClientsGroup />
+
       <div className="settings-group">
         <h3 className="settings-group-title">
           {t("settings.integrations.general")}

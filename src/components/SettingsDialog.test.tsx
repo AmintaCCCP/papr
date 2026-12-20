@@ -48,6 +48,15 @@ const h = vi.hoisted(() => {
     importOpml: vi.fn(async () => 4),
     exportOpml: vi.fn(async () => "<opml/>"),
     saveTextFile: vi.fn(async () => true),
+    mcpGetStatus: vi.fn(async () => ({
+      cliDetected: true,
+      cliPath: "/usr/local/bin/papr",
+      clients: [],
+    })),
+    mcpGetConfigSnippet: vi.fn(
+      async (allowWrites: boolean) =>
+        `{\n  "mcpServers": {\n    "papr": {\n      "command": "/usr/local/bin/papr",\n      "args": ["mcp", "${allowWrites ? "--allow-writes" : "--read-only"}"]\n    }\n  }\n}`,
+    ),
   };
 });
 
@@ -77,6 +86,8 @@ vi.mock("../api", async (importOriginal) => {
     rsshubRoutesInstalled: h.rsshubRoutesInstalled,
     importOpml: h.importOpml,
     exportOpml: h.exportOpml,
+    mcpGetStatus: h.mcpGetStatus,
+    mcpGetConfigSnippet: h.mcpGetConfigSnippet,
   };
 });
 
