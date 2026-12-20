@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import { useUi } from "../store";
@@ -60,6 +66,7 @@ vi.mock("../api", async (importOriginal) => {
     listArticles: vi.fn(async () => []),
     articleIndex: vi.fn(async () => null),
     setSetting: vi.fn(async () => {}),
+    refreshTray: vi.fn(async () => {}),
     getRelatedArticles: vi.fn(async () => []),
   };
 });
@@ -73,6 +80,60 @@ globalThis.ResizeObserver ??= class {
   disconnect() {}
 } as unknown as typeof ResizeObserver;
 
+type MockIoCallback = (entries: IntersectionObserverEntry[]) => void;
+
+class MockIntersectionObserver {
+  static instances: MockIntersectionObserver[] = [];
+  callback: MockIoCallback;
+  observed: Element[] = [];
+  constructor(cb: MockIoCallback) {
+    this.callback = cb;
+    MockIntersectionObserver.instances.push(this);
+  }
+  observe(el: Element) {
+    this.observed.push(el);
+  }
+  unobserve() {}
+  disconnect() {
+    this.observed = [];
+  }
+  trigger(isIntersecting: boolean, bottom = isIntersecting ? 100 : -40) {
+    const target = this.observed[0];
+    if (!target) return;
+    this.callback([
+      {
+        target,
+        isIntersecting,
+        boundingClientRect: {
+          top: bottom - 300,
+          bottom,
+          left: 0,
+          right: 600,
+          width: 600,
+          height: 300,
+          x: 0,
+          y: bottom - 300,
+          toJSON: () => ({}),
+        },
+        rootBounds: {
+          top: 0,
+          bottom: 800,
+          left: 0,
+          right: 800,
+          width: 800,
+          height: 800,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        },
+        intersectionRect: {} as DOMRectReadOnly,
+        intersectionRatio: isIntersecting ? 1 : 0,
+        time: 0,
+      } as IntersectionObserverEntry,
+    ]);
+  }
+}
+
 const renderWithQc = (ui: React.ReactElement) => {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -81,9 +142,25 @@ const renderWithQc = (ui: React.ReactElement) => {
 };
 
 describe("Reader YouTube jump-to-time transcript", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    MockIntersectionObserver.instances = [];
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 1024,
+    });
+  });
 
   beforeEach(() => {
+    MockIntersectionObserver.instances = [];
+    globalThis.IntersectionObserver =
+      MockIntersectionObserver as unknown as typeof IntersectionObserver;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 1280,
+    });
     h.getArticle.mockReset();
     h.extractFulltext.mockReset();
     h.openUrl.mockClear();
@@ -225,5 +302,338 @@ describe("Reader YouTube jump-to-time transcript", () => {
       }),
       "https://www.youtube-nocookie.com",
     );
+  });
+
+  it("loads transcript from the inline bar with loading state and toggles description in sync with toolbar", async () => {
+    const unextracted = {
+      ...h.youtubeArticleWithTranscript,
+      id: 503,
+      extractedHtml: null,
+    };
+    let extracted = false;
+    let resolveExtract: ((val: string) => void) | null = null;
+    h.getArticle.mockImplementation(async () =>
+      extracted ? { ...h.youtubeArticleWithTranscript, id: 503 } : unextracted,
+    );
+    h.extractFulltext.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          resolveExtract = (val: string) => {
+            extracted = true;
+            resolve(val);
+          };
+        }),
+    );
+    useUi.setState({ selectedArticleId: 503 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    // Inline bar renders directly below .reader-yt-slot in idle state.
+    const loadBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn).not.toBeNull();
+      expect(btn?.textContent).toBe("Load transcript");
+      return btn as HTMLButtonElement;
+    });
+    const slot = container.querySelector(".reader-yt-slot");
+    expect(slot?.nextElementSibling?.classList.contains("reader-yt-bar")).toBe(
+      true,
+    );
+
+    // Click Load transcript -> enters loading state with disabled + aria-busy.
+    fireEvent.click(loadBtn);
+    await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn?.disabled).toBe(true);
+      expect(btn?.getAttribute("aria-busy")).toBe("true");
+      expect(btn?.textContent).toBe("Loading transcript…");
+    });
+    expect(h.extractFulltext).toHaveBeenCalledWith(503);
+
+    // Resolve extraction -> bar switches to Showing transcript / Show description.
+    await act(async () => {
+      resolveExtract?.(h.youtubeArticleWithTranscript.extractedHtml);
+    });
+    await waitFor(() => {
+      const bar = container.querySelector(".reader-yt-bar");
+      expect(bar?.getAttribute("data-state")).toBe("showing");
+      expect(bar?.textContent).toContain("Showing transcript");
+      const status = bar?.querySelector(".reader-yt-bar-status");
+      expect(status?.getAttribute("role")).toBe("status");
+      expect(status?.getAttribute("aria-live")).toBe("polite");
+      expect(bar?.querySelector(".reader-yt-bar-action")?.textContent).toBe(
+        "Show description",
+      );
+    });
+
+    // Clicking Show description toggles back to Transcript ready / Show transcript,
+    // staying synchronized with the toolbar toggle button.
+    const showDescBtn = container.querySelector<HTMLButtonElement>(
+      ".reader-yt-bar .reader-yt-bar-action",
+    )!;
+    fireEvent.click(showDescBtn);
+    await waitFor(() => {
+      const bar = container.querySelector(".reader-yt-bar");
+      expect(bar?.getAttribute("data-state")).toBe("ready");
+      expect(bar?.textContent).toContain("Transcript ready");
+      expect(bar?.querySelector(".reader-yt-bar-action")?.textContent).toBe(
+        "Show transcript",
+      );
+      const tbBtn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Toggle transcript / description"]',
+      );
+      expect(tbBtn?.getAttribute("aria-pressed")).toBe("false");
+    });
+  });
+
+  it("shows No captions available and retryable error states while preserving description", async () => {
+    const noCaptionsArticle = {
+      ...h.youtubeArticleWithTranscript,
+      id: 504,
+      extractedHtml: null,
+    };
+    h.getArticle.mockResolvedValue(noCaptionsArticle);
+    h.extractFulltext.mockRejectedValueOnce({ code: "youtubeNoCaptions" });
+    useUi.setState({ selectedArticleId: 504 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const loadBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(loadBtn);
+
+    await waitFor(() => {
+      const bar = container.querySelector(".reader-yt-bar");
+      expect(bar?.getAttribute("data-state")).toBe("empty");
+      expect(bar?.textContent).toContain("No captions available");
+      expect(container.querySelector(".article-body")?.textContent).toContain(
+        "Short RSS description.",
+      );
+    });
+
+    // Switch to another video that fails with a transient error -> Retry works.
+    const failingArticle = {
+      ...h.youtubeArticleWithTranscript,
+      id: 505,
+      extractedHtml: null,
+    };
+    let retried = false;
+    h.getArticle.mockImplementation(async () =>
+      retried ? { ...h.youtubeArticleWithTranscript, id: 505 } : failingArticle,
+    );
+    h.extractFulltext
+      .mockRejectedValueOnce(new Error("network timeout"))
+      .mockImplementationOnce(async () => {
+        retried = true;
+        return h.youtubeArticleWithTranscript.extractedHtml;
+      });
+    act(() => {
+      useUi.setState({ selectedArticleId: 505 });
+    });
+
+    const loadBtn2 = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn?.textContent).toBe("Load transcript");
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(loadBtn2);
+
+    const retryBtn = await waitFor(() => {
+      const bar = container.querySelector(".reader-yt-bar");
+      expect(bar?.getAttribute("data-state")).toBe("error");
+      expect(bar?.textContent).toContain("Could not load transcript");
+      const btn = bar?.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar-action",
+      );
+      expect(btn?.textContent).toBe("Retry");
+      return btn as HTMLButtonElement;
+    });
+
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(
+        container.querySelector(".reader-yt-bar")?.getAttribute("data-state"),
+      ).toBe("showing");
+    });
+  });
+
+  it("docks without remounting the iframe, supports dismiss/cue re-dock, return-to-top, and resets on article switch", async () => {
+    const secondArticle = {
+      ...h.youtubeArticleWithTranscript,
+      id: 507,
+      title: "Second Talk",
+      url: "https://www.youtube.com/watch?v=9bZkp7q19f0",
+    };
+    h.getArticle.mockImplementation(async (id: number) =>
+      id === 507 ? secondArticle : h.youtubeArticleWithTranscript,
+    );
+    useUi.setState({ selectedArticleId: 501 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    // Open the loaded transcript via the inline bar.
+    const showTranscriptBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn?.textContent).toBe("Show transcript");
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(showTranscriptBtn);
+
+    await waitFor(() => {
+      expect(
+        container.querySelector('button[data-yt-start="42"]'),
+      ).not.toBeNull();
+    });
+
+    const iframeBefore = container.querySelector("iframe.reader-yt-frame");
+    expect(iframeBefore).not.toBeNull();
+    const postMessage = vi.fn();
+    Object.defineProperty(iframeBefore, "contentWindow", {
+      configurable: true,
+      value: { postMessage },
+    });
+
+    // Simulate scrolling past the inline video slot.
+    const observer =
+      MockIntersectionObserver.instances[
+        MockIntersectionObserver.instances.length - 1
+      ];
+    expect(observer).toBeDefined();
+    act(() => {
+      observer.trigger(false, -120);
+    });
+
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector(".reader-yt-slot")
+          ?.classList.contains("is-docked"),
+      ).toBe(true);
+    });
+
+    // Exact same iframe DOM node is preserved (no reload / unmount).
+    const iframeAfter = container.querySelector("iframe.reader-yt-frame");
+    expect(iframeAfter).toBe(iframeBefore);
+
+    // Dismissing hides the floating overlay.
+    const dismissBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Hide mini-player"]',
+    )!;
+    fireEvent.click(dismissBtn);
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector(".reader-yt-slot")
+          ?.classList.contains("is-docked"),
+      ).toBe(false);
+    });
+
+    // Clicking a timestamp cue while scrolled down re-enables docking,
+    // seeks the player, updates the mini-player header, and keeps scrollTop intact.
+    const scroller = container.querySelector<HTMLDivElement>(".reader-scroll")!;
+    scroller.scrollTop = 640;
+    const tsBtn = container.querySelector<HTMLButtonElement>(
+      'button[data-yt-start="42"]',
+    )!;
+    fireEvent.click(tsBtn);
+
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector(".reader-yt-slot")
+          ?.classList.contains("is-docked"),
+      ).toBe(true);
+      expect(
+        container.querySelector(".reader-yt-mini-status")?.textContent,
+      ).toBe("Playing 00:42");
+    });
+    expect(scroller.scrollTop).toBe(640);
+    expect(postMessage).toHaveBeenCalledWith(
+      JSON.stringify({
+        event: "command",
+        func: "seekTo",
+        args: [42, true],
+      }),
+      "https://www.youtube-nocookie.com",
+    );
+
+    // Return to top button scrolls back to the video slot.
+    const slot = container.querySelector<HTMLDivElement>(".reader-yt-slot")!;
+    const scrollIntoViewSpy = vi.fn();
+    slot.scrollIntoView = scrollIntoViewSpy;
+    const returnBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Return to top"]',
+    )!;
+    fireEvent.click(returnBtn);
+    expect(scrollIntoViewSpy).toHaveBeenCalled();
+
+    // Switching to another article resets docking cleanly.
+    act(() => {
+      useUi.setState({ selectedArticleId: 507 });
+    });
+    await waitFor(() => {
+      expect(
+        container.querySelector("iframe.reader-yt-frame")?.getAttribute("src"),
+      ).toContain("9bZkp7q19f0");
+      expect(
+        container
+          .querySelector(".reader-yt-slot")
+          ?.classList.contains("is-docked"),
+      ).toBe(false);
+    });
+  });
+
+  it("disables floating docking on narrow viewports", async () => {
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      writable: true,
+      value: 760,
+    });
+    h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
+    useUi.setState({ selectedArticleId: 501 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const showTranscriptBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn?.textContent).toBe("Show transcript");
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(showTranscriptBtn);
+
+    await waitFor(() => {
+      expect(
+        container.querySelector('button[data-yt-start="42"]'),
+      ).not.toBeNull();
+    });
+
+    const observer =
+      MockIntersectionObserver.instances[
+        MockIntersectionObserver.instances.length - 1
+      ];
+    act(() => {
+      observer.trigger(false, -120);
+    });
+
+    expect(
+      container
+        .querySelector(".reader-yt-slot")
+        ?.classList.contains("is-docked"),
+    ).toBe(false);
   });
 });
