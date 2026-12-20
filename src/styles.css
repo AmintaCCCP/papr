@@ -46,6 +46,13 @@
   /* the toast pill inverts per theme, so its alert icon must invert too */
   --toast-alert: oklch(0.72 0.16 30);
 
+  /* article highlight washes — light mode */
+  --hl-yellow-bg: oklch(0.92 0.13 95 / 0.55);
+  --hl-green-bg: oklch(0.90 0.12 150 / 0.55);
+  --hl-blue-bg: oklch(0.90 0.09 240 / 0.55);
+  --hl-pink-bg: oklch(0.90 0.10 350 / 0.55);
+  --hl-purple-bg: oklch(0.89 0.10 305 / 0.55);
+
   /* warm-tinted elevation — a paper UI casts warm shadows, never neutral black */
   --shadow-raise: 0 1px 2px oklch(0.15 0.03 50 / 0.18);
   --shadow-pop: 0 14px 38px oklch(0.15 0.03 50 / 0.17);
@@ -102,6 +109,13 @@
   --success-soft: oklch(0.30 0.06 150);
   --warn: oklch(0.70 0.16 40);
   --toast-alert: oklch(0.50 0.17 28);
+
+  /* article highlight washes — dark mode (WCAG AA on Paper/Frost, AAA on Contrast) */
+  --hl-yellow-bg: oklch(0.54 0.13 95 / 0.45);
+  --hl-green-bg: oklch(0.52 0.12 150 / 0.45);
+  --hl-blue-bg: oklch(0.52 0.10 240 / 0.45);
+  --hl-pink-bg: oklch(0.52 0.11 350 / 0.45);
+  --hl-purple-bg: oklch(0.50 0.11 305 / 0.45);
 
   /* syntax highlighting — Editorial Quiet, dark */
   --hljs-comment: oklch(0.58 0.012 55);
@@ -1909,7 +1923,7 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
   font-weight: 600;
 }
 .article-body .yt-cue-text {
-  font-family: var(--serif);
+  font-family: var(--reader-font);
   color: var(--ink);
   min-width: 0;
 }
@@ -5668,8 +5682,26 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 /* Persisted highlight marks laid over the article body. */
 .article-body mark[data-hl] {
   color: inherit;
+  background-color: var(--hl-yellow-bg);
+  border-radius: 2px;
+  cursor: pointer;
   padding: 0.05em 0;
   transition: filter 0.12s ease;
+}
+.article-body mark[data-hl][data-hl-color="yellow"] {
+  background-color: var(--hl-yellow-bg);
+}
+.article-body mark[data-hl][data-hl-color="green"] {
+  background-color: var(--hl-green-bg);
+}
+.article-body mark[data-hl][data-hl-color="blue"] {
+  background-color: var(--hl-blue-bg);
+}
+.article-body mark[data-hl][data-hl-color="pink"] {
+  background-color: var(--hl-pink-bg);
+}
+.article-body mark[data-hl][data-hl-color="purple"] {
+  background-color: var(--hl-purple-bg);
 }
 .article-body mark[data-hl]:hover { filter: brightness(0.94); }
 /* A highlight carrying a note gets a small dotted underline affordance. */
