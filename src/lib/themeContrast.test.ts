@@ -22,6 +22,7 @@ type PaletteName = "paper" | "frost" | "contrast";
 type ModeName = "light" | "dark";
 
 const WCAG_TEXT_AA = 4.5;
+const WCAG_TEXT_AAA = 7.0;
 const WCAG_NON_TEXT_AA = 3.0;
 const DARK_INVERTED_MIN = 6.0;
 
@@ -448,6 +449,26 @@ describe("Desktop theme tokens (WCAG 2.2 AA)", () => {
             min: WCAG_TEXT_AA,
           },
         );
+      }
+
+      // Article highlight washes composited over --reader
+      const highlightBgTokens = [
+        "--hl-yellow-bg",
+        "--hl-green-bg",
+        "--hl-blue-bg",
+        "--hl-pink-bg",
+        "--hl-purple-bg",
+      ] as const;
+      const highlightMin =
+        palette === "contrast" ? WCAG_TEXT_AAA : WCAG_TEXT_AA;
+      for (const hlToken of highlightBgTokens) {
+        checks.push({
+          label: `${palette}/${mode} --ink on ${hlToken} (--reader)`,
+          fg: t["--ink"],
+          bg: t[hlToken],
+          bgBase: t["--reader"],
+          min: highlightMin,
+        });
       }
 
       assertContrastChecks(checks);
