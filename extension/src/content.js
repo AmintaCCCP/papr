@@ -137,7 +137,10 @@
   }
 
   // Clean up observers, listeners, and timers when the page is torn down.
-  window.addEventListener("pagehide", () => {
+  window.addEventListener("pagehide", (event) => {
+    // A persisted page is entering the back/forward cache, not going away —
+    // keep its listeners and interval alive for the restore.
+    if (event.persisted) return;
     if (observer) observer.disconnect();
     window.removeEventListener("popstate", invalidateAndReport);
     window.removeEventListener("hashchange", invalidateAndReport);

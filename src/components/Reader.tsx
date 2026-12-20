@@ -1626,17 +1626,9 @@ function Reader({ onToast }: Props) {
       readAloud: canReadAloud,
       outline: canToggleOutline,
       translate: canToggleTranslate,
+      articleId: a?.id ?? null,
     });
-  }, [canReadAloud, canToggleOutline, canToggleTranslate]);
-  useEffect(
-    () => () =>
-      useUi.getState().setReaderCapabilities({
-        readAloud: false,
-        outline: false,
-        translate: false,
-      }),
-    [],
-  );
+  }, [a?.id, canReadAloud, canToggleOutline, canToggleTranslate]);
 
   const activeArticleId = a?.id ?? null;
   // Stop stale TTS playback when the open article's visible body changes

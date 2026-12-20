@@ -403,6 +403,8 @@ interface UiState {
     readAloud: boolean;
     outline: boolean;
     translate: boolean;
+    /** The article these flags were computed for (null when none). */
+    articleId: number | null;
   };
   /** A covering modal (subscribe / settings / explore …) is open. The reader's
    *  original-page view is a native child webview that floats above the whole
@@ -761,7 +763,12 @@ export const useUi = create<UiState>((set, get) => ({
   aiPendingPrompt: null,
   importanceOrder: null,
   readerView: "reader",
-  readerCapabilities: { readAloud: false, outline: false, translate: false },
+  readerCapabilities: {
+    readAloud: false,
+    outline: false,
+    translate: false,
+    articleId: null,
+  },
   topicViewMode:
     localStorage.getItem("topicViewMode") === "timeline" ? "timeline" : "list",
   topicDetailItems: null,

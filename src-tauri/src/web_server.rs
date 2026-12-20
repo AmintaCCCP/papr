@@ -915,23 +915,19 @@ async fn serve_highlights(db: &db::DbPool, params: &HashMap<String, String>) -> 
 
 async fn serve_article_highlights(db: &db::DbPool, article_id: i64) -> Resp {
     match db
-        .read(move |conn| db::article_exists(conn, article_id))
+        .read(move |conn| {
+            if !db::article_exists(conn, article_id)? {
+                return Ok(None);
+            }
+            Ok(Some(db::list_highlights(conn, article_id)?))
+        })
         .await
     {
-        Ok(true) => {}
-        Ok(false) => {
-            return json_resp(
-                StatusCode::NOT_FOUND,
-                &json!({ "error": "article not found" }),
-            )
-        }
-        Err(e) => return err_resp(e),
-    }
-    match db
-        .read(move |conn| db::list_highlights(conn, article_id))
-        .await
-    {
-        Ok(list) => json_resp(StatusCode::OK, &list),
+        Ok(Some(list)) => json_resp(StatusCode::OK, &list),
+        Ok(None) => json_resp(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "article not found" }),
+        ),
         Err(e) => err_resp(e),
     }
 }

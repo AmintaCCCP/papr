@@ -537,6 +537,7 @@
     loadingHighlights: false,
     highlightsLoadingMore: false,
     highlightsHasMore: false,
+    highlightsNextOffset: 0,
     highlightsError: null,
   };
   applyDocumentLang(state.lang);
@@ -3187,21 +3188,29 @@
 
   async function loadHighlights(reset = true) {
     const seq = ++highlightsListSeq;
-    const offset = reset ? 0 : state.highlights.length;
+    const offset = reset ? 0 : state.highlightsNextOffset;
     if (reset) {
       state.loadingHighlights = true;
       state.highlightsError = null;
-      if (state.highlights.length === 0) renderHighlights();
+      renderHighlights();
     } else {
       state.highlightsLoadingMore = true;
       renderHighlights();
     }
     try {
-      const list = await apiFetch(
-        `/api/highlights?limit=${HIGHLIGHTS_PAGE_SIZE}&offset=${offset}`,
+      const raw = await apiFetch(
+        `/api/highlights?limit=${HIGHLIGHTS_PAGE_SIZE + 1}&offset=${offset}`,
       );
       if (seq !== highlightsListSeq) return;
-      const items = Array.isArray(list) ? list : [];
+      const rows = Array.isArray(raw) ? raw : [];
+      // The extra row tells us whether another page exists without an empty
+      // trailing "Load more" click, and without relying on the deduped display
+      // length (concurrent inserts could otherwise leave the offset stalled).
+      const hasMore = rows.length > HIGHLIGHTS_PAGE_SIZE;
+      const items = hasMore ? rows.slice(0, HIGHLIGHTS_PAGE_SIZE) : rows;
+      state.highlightsNextOffset = offset + items.length;
+      state.highlightsHasMore = hasMore;
+      state.highlightsError = null;
       if (reset) {
         state.highlights = items;
       } else {
@@ -3210,11 +3219,13 @@
           items.filter((h) => !seen.has(h.id)),
         );
       }
-      state.highlightsHasMore = items.length === HIGHLIGHTS_PAGE_SIZE;
       renderDrawer();
     } catch (e) {
       if (seq === highlightsListSeq && !e.authCancelled) {
         state.highlightsError = formatApiError(e);
+        if (!reset && state.highlights.length > 0) {
+          showToast(state.highlightsError);
+        }
       }
     } finally {
       if (seq === highlightsListSeq) {
@@ -3280,7 +3291,9 @@
       .join("");
     if (state.highlightsHasMore) {
       box.innerHTML += `<button type="button" id="highlights-load-more-btn" class="load-more-btn"${
-        state.highlightsLoadingMore ? ' disabled aria-busy="true"' : ""
+        state.highlightsLoadingMore || state.loadingHighlights
+          ? ' disabled aria-busy="true"'
+          : ""
       }>${escapeHtml(tr("loadMore"))}</button>`;
     }
   }

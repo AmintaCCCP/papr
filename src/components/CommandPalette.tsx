@@ -243,6 +243,9 @@ export default function CommandPalette({
   // when there is no article to summarise.
   const hasArticle = useUi((s) => s.selectedArticleId != null);
   const readerCaps = useUi((s) => s.readerCapabilities);
+  const readerCapsMatch = useUi(
+    (s) => s.readerCapabilities.articleId === s.selectedArticleId,
+  );
   const searchMode = useUi((s) => s.prefs.searchMode);
   const setPref = useUi((s) => s.setPref);
   const [query, setQuery] = useState("");
@@ -323,9 +326,11 @@ export default function CommandPalette({
       if (a.articleScoped && !hasArticle) continue;
       // …and the reader actions whose precondition is currently false
       // (web view, no outline, or no translatable text) — also a silent no-op.
-      if (a.action === "reader-read-aloud" && !readerCaps.readAloud) continue;
-      if (a.action === "reader-outline" && !readerCaps.outline) continue;
-      if (a.action === "reader-translate" && !readerCaps.translate) continue;
+      if (readerCapsMatch) {
+        if (a.action === "reader-read-aloud" && !readerCaps.readAloud) continue;
+        if (a.action === "reader-outline" && !readerCaps.outline) continue;
+        if (a.action === "reader-translate" && !readerCaps.translate) continue;
+      }
       const label = t(a.labelKey);
       if (q && !label.toLowerCase().includes(q)) continue;
       out.push({
@@ -379,6 +384,7 @@ export default function CommandPalette({
     debounced,
     hasArticle,
     readerCaps,
+    readerCapsMatch,
     feeds.data,
     articleResults.data,
     onAction,

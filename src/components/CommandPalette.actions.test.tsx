@@ -60,6 +60,7 @@ describe("CommandPalette actions & cross-platform hints", () => {
         readAloud: false,
         outline: false,
         translate: false,
+        articleId: null,
       },
     });
   });
@@ -94,7 +95,12 @@ describe("CommandPalette actions & cross-platform hints", () => {
   it("shows all article-scoped reading commands when an article is selected and dispatches onAction", () => {
     useUi.setState({
       selectedArticleId: 42,
-      readerCapabilities: { readAloud: true, outline: true, translate: true },
+      readerCapabilities: {
+        readAloud: true,
+        outline: true,
+        translate: true,
+        articleId: 42,
+      },
     });
     const onAction = vi.fn<(a: CommandAction) => void>();
     renderPalette(onAction);
@@ -119,13 +125,34 @@ describe("CommandPalette actions & cross-platform hints", () => {
   it("hides reader actions whose capability is currently unavailable", () => {
     useUi.setState({
       selectedArticleId: 42,
-      readerCapabilities: { readAloud: true, outline: false, translate: true },
+      readerCapabilities: {
+        readAloud: true,
+        outline: false,
+        translate: true,
+        articleId: 42,
+      },
     });
     renderPalette();
 
     expect(screen.getByText("Read article aloud")).toBeTruthy();
     expect(screen.getByText("Toggle translation / bilingual")).toBeTruthy();
     expect(screen.queryByText("Toggle article outline")).toBeNull();
+  });
+
+  it("does not hide reader commands for another article's stale capabilities", () => {
+    useUi.setState({
+      selectedArticleId: 42,
+      readerCapabilities: {
+        readAloud: false,
+        outline: false,
+        translate: false,
+        articleId: 7,
+      },
+    });
+    renderPalette();
+    expect(screen.getByText("Read article aloud")).toBeTruthy();
+    expect(screen.getByText("Toggle article outline")).toBeTruthy();
+    expect(screen.getByText("Toggle translation / bilingual")).toBeTruthy();
   });
 
   it("formats modifier hints via formatShortcutKeys for both macOS and Windows/Linux", () => {

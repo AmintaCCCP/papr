@@ -206,7 +206,7 @@ export default function McpClientsGroup() {
             <span className="mcp-cli-path">
               {t("settings.integrations.mcp.loading")}
             </span>
-          ) : statusQ.isError ? (
+          ) : statusQ.isError && !statusQ.data ? (
             <div className="mcp-cli-missing" role="alert">
               <div className="mcp-cli-missing-title">
                 <span className="mcp-dot warn" aria-hidden="true" />
@@ -351,7 +351,7 @@ export default function McpClientsGroup() {
 
         {jsonExpanded && (
           <div className="mcp-json-body">
-            {snippetQ.isError ? (
+            {snippetQ.isError && !snippetQ.data ? (
               <div className="mcp-feedback error" role="alert">
                 <Icon name="alert" size={14} />
                 <span>
