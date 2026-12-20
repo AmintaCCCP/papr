@@ -142,7 +142,7 @@ describe("CommandPalette actions & cross-platform hints", () => {
     expect(screen.queryByText("Toggle article outline")).toBeNull();
   });
 
-  it("hides reader commands for capabilities that belong to another article", () => {
+  it("does not hide reader commands for another article's stale capabilities", () => {
     useUi.setState({
       selectedArticleId: 42,
       readerCapabilities: {
@@ -154,12 +154,12 @@ describe("CommandPalette actions & cross-platform hints", () => {
       },
     });
     renderPalette();
-    expect(screen.queryByText("Read article aloud")).toBeNull();
-    expect(screen.queryByText("Toggle article outline")).toBeNull();
-    expect(screen.queryByText("Toggle translation / bilingual")).toBeNull();
+    expect(screen.getByText("Read article aloud")).toBeTruthy();
+    expect(screen.getByText("Toggle article outline")).toBeTruthy();
+    expect(screen.getByText("Toggle translation / bilingual")).toBeTruthy();
   });
 
-  it("hides reader commands while Reader is unmounted", () => {
+  it("does not hide reader commands while Reader is unmounted (briefing)", () => {
     useUi.setState({
       selectedArticleId: 42,
       readerCapabilities: {
@@ -171,9 +171,9 @@ describe("CommandPalette actions & cross-platform hints", () => {
       },
     });
     renderPalette();
-    expect(screen.queryByText("Read article aloud")).toBeNull();
-    expect(screen.queryByText("Toggle article outline")).toBeNull();
-    expect(screen.queryByText("Toggle translation / bilingual")).toBeNull();
+    expect(screen.getByText("Read article aloud")).toBeTruthy();
+    expect(screen.getByText("Toggle article outline")).toBeTruthy();
+    expect(screen.getByText("Toggle translation / bilingual")).toBeTruthy();
   });
 
   it("formats modifier hints via formatShortcutKeys for both macOS and Windows/Linux", () => {

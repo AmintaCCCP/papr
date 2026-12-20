@@ -359,6 +359,16 @@ describe("Highlight colour token mapping", () => {
         ).toBeTruthy();
       }
     }
+    // A merged lookup would silently keep the :root value if the dark block
+    // stopped declaring the token, so assert both base blocks directly.
+    const lightRoot = parseCustomProps(extractRuleBlock(stylesCss, ":root"));
+    const darkRoot = parseCustomProps(
+      extractRuleBlock(stylesCss, '[data-mode="dark"]'),
+    );
+    for (const { key } of HIGHLIGHT_COLORS) {
+      expect(lightRoot[`--hl-${key}-bg`], `:root --hl-${key}-bg`).toBeTruthy();
+      expect(darkRoot[`--hl-${key}-bg`], `dark --hl-${key}-bg`).toBeTruthy();
+    }
   });
 });
 

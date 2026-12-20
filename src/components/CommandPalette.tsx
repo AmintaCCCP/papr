@@ -243,9 +243,10 @@ export default function CommandPalette({
   // when there is no article to summarise.
   const hasArticle = useUi((s) => s.selectedArticleId != null);
   // Reader publishes these flags only while it is mounted and only for the
-  // selected article. While it is unmounted (e.g. the briefing view) the
-  // dispatched reader events have no listener, so the reader actions stay
-  // hidden until Reader republishes fresh capabilities after a remount.
+  // selected article. While it is unmounted (e.g. the briefing view),
+  // App.handleCommand closes the briefing and dispatches the event after the
+  // remount, so keep the commands available instead of filtering on a stale
+  // snapshot.
   const readerCaps = useUi((s) => s.readerCapabilities);
   const readerCapsMatch = useUi(
     (s) =>
@@ -330,15 +331,13 @@ export default function CommandPalette({
     for (const a of COMMAND_ACTIONS) {
       // Skip article-scoped actions when nothing is open — they would no-op.
       if (a.articleScoped && !hasArticle) continue;
-      // …and the reader actions until a mounted Reader has published fresh
-      // capabilities for this article (web view, no outline, or no
-      // translatable text would otherwise silently no-op).
-      if (a.action === "reader-read-aloud") {
-        if (!readerCapsMatch || !readerCaps.readAloud) continue;
-      } else if (a.action === "reader-outline") {
-        if (!readerCapsMatch || !readerCaps.outline) continue;
-      } else if (a.action === "reader-translate") {
-        if (!readerCapsMatch || !readerCaps.translate) continue;
+      // …and (when Reader is mounted for the selected article) the reader
+      // actions whose precondition is currently false (web view, no outline,
+      // or no translatable text) — those would also silently no-op.
+      if (readerCapsMatch) {
+        if (a.action === "reader-read-aloud" && !readerCaps.readAloud) continue;
+        if (a.action === "reader-outline" && !readerCaps.outline) continue;
+        if (a.action === "reader-translate" && !readerCaps.translate) continue;
       }
       const label = t(a.labelKey);
       if (q && !label.toLowerCase().includes(q)) continue;

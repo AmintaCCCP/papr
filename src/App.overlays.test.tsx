@@ -20,6 +20,7 @@ import { useUi } from "./store";
 
 const h = vi.hoisted(() => ({
   activeOverlay: null as null | "outline" | "typography" | "lightbox" | "mute",
+  readAloudCalls: 0,
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -118,6 +119,14 @@ function OutlineBody({ onClose }: { onClose: () => void }) {
 function MockReaderHost() {
   const [overlay, setOverlay] = useState(h.activeOverlay);
   const typoAnchorRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const onReadAloud = () => {
+      h.readAloudCalls += 1;
+    };
+    window.addEventListener("papr:reader-read-aloud", onReadAloud);
+    return () =>
+      window.removeEventListener("papr:reader-read-aloud", onReadAloud);
+  }, []);
   return (
     <main data-testid="mock-reader">
       <button ref={typoAnchorRef} type="button" data-testid="typo-trigger">
@@ -309,6 +318,37 @@ describe("App overlay guards and Escape isolation", () => {
     });
     await waitFor(() => {
       expect(screen.queryByTestId("mock-settings")).toBeNull();
+    });
+  });
+
+  it("keeps reader palette commands usable from the briefing view and runs them after Reader remounts", async () => {
+    h.readAloudCalls = 0;
+    const { container } = renderApp();
+
+    await waitFor(() => {
+      expect(screen.getByTestId("mock-reader")).toBeTruthy();
+    });
+
+    // App's startup `select` resets the selection/transient view flags, so set
+    // up the briefing after mount. It replaces Reader: no listener exists now.
+    act(() => {
+      useUi.setState({ selectedArticleId: 10 });
+      useUi.getState().setBriefingOpen(true);
+    });
+    await waitFor(() => {
+      expect(container.querySelector('[data-testid="mock-reader"]')).toBeNull();
+    });
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const item = await screen.findByText("Read article aloud");
+    fireEvent.click(item);
+
+    // handleCommand closes the briefing; Reader remounts and its listener
+    // receives the dispatched event on the next tick.
+    await waitFor(() => {
+      expect(useUi.getState().briefingOpen).toBe(false);
+      expect(screen.getByTestId("mock-reader")).toBeTruthy();
+      expect(h.readAloudCalls).toBe(1);
     });
   });
 });
