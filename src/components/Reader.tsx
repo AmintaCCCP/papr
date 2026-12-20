@@ -1763,6 +1763,7 @@ function Reader({ onToast }: Props) {
     progress: PodcastAsrProgressEvent | null;
     error: string | null;
   } | null>(null);
+  const asrRunRef = useRef<{ articleId: number; runId: string } | null>(null);
 
   const asrActiveForThis = asrState?.articleId === a?.id;
   const asrRunningForThis = Boolean(asrActiveForThis && asrState?.running);
@@ -1784,9 +1785,15 @@ function Reader({ onToast }: Props) {
 
   const startPodcastAsr = useCallback(async () => {
     if (!a || !primaryAudioTrack) return;
-    if (asrState?.running) return;
+    const existing = asrRunRef.current;
+    if (existing) {
+      if (existing.articleId === a.id) return;
+      asrRunRef.current = null;
+      void api.cancelPodcastAsr(existing.runId);
+    }
     const articleId = a.id;
     const runId = `asr-${articleId}-${Date.now()}`;
+    asrRunRef.current = { articleId, runId };
     setPodcastView("transcript");
     setAsrState({
       articleId,
@@ -1802,17 +1809,23 @@ function Reader({ onToast }: Props) {
     });
     try {
       await api.transcribePodcastAudio(articleId, runId, (ev) => {
+        if (asrRunRef.current?.runId !== runId) return;
         setAsrState((prev) =>
-          prev && prev.runId === runId ? { ...prev, progress: ev } : prev,
+          prev?.runId === runId ? { ...prev, progress: ev } : prev,
         );
       });
-      setAsrState((prev) => (prev?.runId === runId ? null : prev));
       void qc.invalidateQueries({ queryKey: ["article", articleId] });
+      if (asrRunRef.current?.runId === runId) {
+        asrRunRef.current = null;
+        setAsrState((prev) => (prev?.runId === runId ? null : prev));
+      }
       if (useUi.getState().selectedArticleId === articleId) {
         setShowExtracted(true);
         setPodcastView("transcript");
       }
     } catch (err) {
+      if (asrRunRef.current?.runId !== runId) return;
+      asrRunRef.current = null;
       const msg = errorText(err);
       const isCancelled =
         typeof err === "object" &&
@@ -1830,12 +1843,32 @@ function Reader({ onToast }: Props) {
         onToast(msg);
       }
     }
-  }, [a, primaryAudioTrack, asrState?.running, qc, onToast]);
+  }, [a, primaryAudioTrack, qc, onToast]);
 
   const cancelPodcastAsrRun = useCallback(() => {
-    if (!asrState?.running) return;
-    void api.cancelPodcastAsr(asrState.runId);
-  }, [asrState]);
+    const active = asrRunRef.current;
+    if (!active) return;
+    void api.cancelPodcastAsr(active.runId);
+  }, []);
+
+  const asrArticleId = a?.id ?? null;
+  useEffect(() => {
+    const active = asrRunRef.current;
+    if (!active || active.articleId === asrArticleId) return;
+    asrRunRef.current = null;
+    void api.cancelPodcastAsr(active.runId);
+    setAsrState((prev) => (prev?.runId === active.runId ? null : prev));
+  }, [asrArticleId]);
+
+  useEffect(
+    () => () => {
+      const active = asrRunRef.current;
+      if (!active) return;
+      asrRunRef.current = null;
+      void api.cancelPodcastAsr(active.runId);
+    },
+    [],
+  );
 
   const bodyHtml = useMemo(() => {
     const raw = displayBody || noContentHtml;

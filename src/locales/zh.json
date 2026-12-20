@@ -679,6 +679,7 @@
       "asrCloudApiKey": "API Key",
       "asrCloudApiKeyDesc": "仅保存在本地 Papr 数据库中。豆包支持直接填 API Key 或 AppId:AccessKey。",
       "asrCloudApiKeyPlaceholder": "粘贴你的 API Key…",
+      "asrCloudApiKeySavedPlaceholder": "已保存 — 粘贴新 Key 可替换…",
       "asrShowKey": "显示",
       "asrHideKey": "隐藏"
     },

@@ -48,7 +48,7 @@ vi.mock("../api", async (importOriginal) => {
       cloudBaseUrl:
         "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
       cloudModel: "bigmodel",
-      cloudApiKey: "",
+      hasCloudApiKey: false,
     })),
     savePodcastAsrConfig: vi.fn(async (input) => ({
       mode: input.mode,
@@ -56,7 +56,7 @@ vi.mock("../api", async (importOriginal) => {
       cloudProvider: input.cloudProvider,
       cloudBaseUrl: input.cloudBaseUrl,
       cloudModel: input.cloudModel,
-      cloudApiKey: input.cloudApiKey ?? "",
+      hasCloudApiKey: input.cloudApiKey !== undefined,
     })),
     downloadPodcastAsrModel: vi.fn(async () => ({
       binaryInstalled: true,
@@ -205,6 +205,12 @@ describe("Podcast Settings", () => {
           cloudApiKey: "gsk_test_123",
         }),
       );
+    });
+    // Once saved, the write-only key is cleared from the input and only the
+    // saved marker is shown.
+    await waitFor(() => {
+      expect(keyInput.value).toBe("");
+      expect(keyInput.placeholder).toBe("Saved — paste a new key to replace…");
     });
   });
 

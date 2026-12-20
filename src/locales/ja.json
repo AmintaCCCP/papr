@@ -679,6 +679,7 @@
       "asrCloudApiKey": "API キー",
       "asrCloudApiKeyDesc": "ローカルの Papr データベースに保存されます。Doubao は AppKey または AppId:AccessKey に対応します。",
       "asrCloudApiKeyPlaceholder": "API キーを貼り付け…",
+      "asrCloudApiKeySavedPlaceholder": "保存済み — 新しいキーを貼り付けて置き換え…",
       "asrShowKey": "表示",
       "asrHideKey": "非表示"
     },

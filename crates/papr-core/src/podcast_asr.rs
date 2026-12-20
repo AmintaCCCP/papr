@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -48,6 +48,14 @@ pub const QWEN3_ASR_REPO: &str = "cstr/qwen3-asr-0.6b-GGUF";
 pub const QWEN3_ASR_FILE: &str = "qwen3-asr-0.6b-q8_0.gguf";
 pub const QWEN3_ASR_SIZE_MB: u32 = 960;
 const QWEN3_MIN_BYTES: u64 = 300 * 1_048_576;
+/// Upper bound for the Qwen3-ASR GGUF download (expected size is ~960 MiB).
+const QWEN3_MAX_BYTES: u64 = 1280 * 1_048_576;
+/// Maximum encoded 16 kHz mono WAV chunk uploaded to a cloud ASR provider.
+const MAX_CLOUD_CHUNK_BYTES: usize = 20 * 1024 * 1024;
+
+/// Serializes binary/model installs so concurrent downloads cannot race.
+static ASR_ASSET_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 /// CrispASR release version used for local Qwen3-ASR inference.
 pub const CRISPASR_VERSION: &str = "v0.8.54";
@@ -186,6 +194,8 @@ pub struct PodcastAsrConfig {
     pub cloud_provider: String,
     pub cloud_base_url: String,
     pub cloud_model: String,
+    /// Write-only secret: never serialized back to the frontend.
+    #[serde(skip_serializing, default)]
     pub cloud_api_key: String,
     /// True when the active cloud provider has a non-empty API key saved.
     pub has_cloud_api_key: bool,
@@ -281,10 +291,15 @@ pub fn load_asr_config(conn: &Connection) -> PodcastAsrConfig {
         .filter(|s| !s.is_empty() || cloud_provider == "custom")
         .unwrap_or_else(|| preset.default_model.to_string());
 
+    // An explicitly stored empty per-provider key must not resurrect the legacy
+    // shared key after the user clears it.
     let cloud_api_key = read(&provider_key_setting(&cloud_provider))
-        .or_else(|| read(SETTING_ASR_LEGACY_KEY))
         .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            read(SETTING_ASR_LEGACY_KEY)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        });
     let has_cloud_api_key = !cloud_api_key.is_empty();
 
     PodcastAsrConfig {
@@ -487,20 +502,25 @@ pub fn model_download_urls(mirror_first: bool) -> [String; 2] {
     ]
 }
 
-/// Validate a GGUF file by checking its `GGUF` 4-byte magic header and minimum
-/// byte size.
+/// Validate a GGUF file by checking its `GGUF` magic header, supported format
+/// version (1–3), and minimum byte size.
 pub fn is_valid_gguf_file(path: &Path, min_bytes: u64) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if meta.len() < min_bytes {
+    if meta.len() < min_bytes || meta.len() < 8 {
         return false;
     }
-    let mut magic = [0u8; 4];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok()
-        && &magic == b"GGUF"
+    let mut header = [0u8; 8];
+    if std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_err()
+        || &header[0..4] != b"GGUF"
+    {
+        return false;
+    }
+    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    matches!(version, 1..=3)
 }
 
 fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
@@ -665,6 +685,96 @@ async fn download_file_streaming(
     Ok(())
 }
 
+fn is_safe_archive_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+fn write_extracted_file(mut reader: impl Read, out: &Path, mode: Option<u32>) -> AppResult<()> {
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| AppError::other(format!("create extract dir: {e}")))?;
+    }
+    let mut file = std::fs::File::create(out)
+        .map_err(|e| AppError::other(format!("create extracted file: {e}")))?;
+    std::io::copy(&mut reader, &mut file)
+        .map_err(|e| AppError::other(format!("extract file: {e}")))?;
+    file.flush()
+        .map_err(|e| AppError::other(format!("flush extracted file: {e}")))?;
+    #[cfg(not(unix))]
+    let _ = mode;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(out, std::fs::Permissions::from_mode(mode & 0o777))
+            .map_err(|e| AppError::other(format!("set extracted permissions: {e}")))?;
+    }
+    Ok(())
+}
+
+fn extract_zip_safely(file: std::fs::File, dest: &Path) -> AppResult<()> {
+    let mut zip = zip::ZipArchive::new(file)
+        .map_err(|e| AppError::other(format!("open crispasr zip: {e}")))?;
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| AppError::other(format!("read crispasr zip entry: {e}")))?;
+        let rel = entry
+            .enclosed_name()
+            .map(|p| p.to_path_buf())
+            .filter(|p| is_safe_archive_path(p))
+            .ok_or_else(|| AppError::other("crispasr zip contains an unsafe path"))?;
+        let mode = entry.unix_mode();
+        if mode.is_some_and(|m| m & 0o170000 == 0o120000) {
+            return Err(AppError::other("crispasr zip contains a symbolic link"));
+        }
+        let out = dest.join(rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out)
+                .map_err(|e| AppError::other(format!("create zip dir: {e}")))?;
+        } else {
+            write_extracted_file(&mut entry, &out, mode)?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_tar_gz_safely(file: std::fs::File, dest: &Path) -> AppResult<()> {
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(gz);
+    let entries = archive
+        .entries()
+        .map_err(|e| AppError::other(format!("read crispasr tar.gz: {e}")))?;
+    for entry in entries {
+        let mut entry = entry
+            .map_err(|e| AppError::other(format!("read crispasr tar.gz entry: {e}")))?;
+        let entry_type = entry.header().entry_type();
+        if !entry_type.is_file() && !entry_type.is_dir() {
+            return Err(AppError::other(
+                "crispasr tar.gz contains a link or special file",
+            ));
+        }
+        let rel = entry
+            .path()
+            .map_err(|e| AppError::other(format!("read crispasr tar.gz path: {e}")))?
+            .into_owned();
+        if !is_safe_archive_path(&rel) {
+            return Err(AppError::other("crispasr tar.gz contains an unsafe path"));
+        }
+        let out = dest.join(rel);
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&out)
+                .map_err(|e| AppError::other(format!("create tar dir: {e}")))?;
+        } else {
+            let mode = entry.header().mode().ok();
+            write_extracted_file(&mut entry, &out, mode)?;
+        }
+    }
+    Ok(())
+}
+
 /// Ensure the CrispASR binary for this platform is installed under `models_dir/asr/bin`.
 pub async fn ensure_crispasr_binary(
     client: &Client,
@@ -672,6 +782,10 @@ pub async fn ensure_crispasr_binary(
     cancel: &CancelSignal,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> AppResult<PathBuf> {
+    if let Some(bin) = find_crispasr(models_dir) {
+        return Ok(bin);
+    }
+    let _guard = ASR_ASSET_LOCK.lock().await;
     if let Some(bin) = find_crispasr(models_dir) {
         return Ok(bin);
     }
@@ -691,26 +805,37 @@ pub async fn ensure_crispasr_binary(
     .await?;
 
     let dest = crispasr_install_dir(models_dir);
+    let bin_root = asr_root_dir(models_dir).join("bin");
     let archive_clone = archive_path.clone();
     let dest_clone = dest.clone();
     tokio::task::spawn_blocking(move || -> AppResult<()> {
-        let _ = std::fs::remove_dir_all(&dest_clone);
-        std::fs::create_dir_all(&dest_clone)
-            .map_err(|e| AppError::other(format!("create crispasr dir: {e}")))?;
+        std::fs::create_dir_all(&bin_root)
+            .map_err(|e| AppError::other(format!("create crispasr bin root: {e}")))?;
+        let temp_dir = bin_root.join(format!("extract-{}", generate_uuid_v4()));
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|e| AppError::other(format!("create crispasr temp dir: {e}")))?;
+        let _temp_guard = TempPathGuard::dir(temp_dir.clone());
         let file = std::fs::File::open(&archive_clone)
             .map_err(|e| AppError::other(format!("open crispasr archive: {e}")))?;
         if archive_clone.extension().is_some_and(|e| e == "zip") {
-            let mut zip = zip::ZipArchive::new(file)
-                .map_err(|e| AppError::other(format!("open crispasr zip: {e}")))?;
-            zip.extract(&dest_clone)
-                .map_err(|e| AppError::other(format!("extract crispasr zip: {e}")))?;
+            extract_zip_safely(file, &temp_dir)?;
         } else {
-            let gz = flate2::read::GzDecoder::new(file);
-            let mut archive = tar::Archive::new(gz);
-            archive
-                .unpack(&dest_clone)
-                .map_err(|e| AppError::other(format!("extract crispasr tar.gz: {e}")))?;
+            extract_tar_gz_safely(file, &temp_dir)?;
         }
+        let _staged = find_file_recursive(&temp_dir, &exe_name("crispasr"))
+            .filter(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+            .ok_or_else(|| {
+                AppError::coded_detail(
+                    "asrBinaryInstallFailed",
+                    "crispasr binary missing from extracted archive",
+                )
+            })?;
+        if dest_clone.exists() {
+            std::fs::remove_dir_all(&dest_clone)
+                .map_err(|e| AppError::other(format!("clean crispasr dir: {e}")))?;
+        }
+        std::fs::rename(&temp_dir, &dest_clone)
+            .map_err(|e| AppError::other(format!("install crispasr dir: {e}")))?;
         Ok(())
     })
     .await
@@ -743,13 +868,26 @@ pub async fn ensure_qwen3_model(
     if is_valid_gguf_file(&dest, QWEN3_MIN_BYTES) {
         return Ok(dest);
     }
+    let _guard = ASR_ASSET_LOCK.lock().await;
+    if is_valid_gguf_file(&dest, QWEN3_MIN_BYTES) {
+        return Ok(dest);
+    }
     let urls = model_download_urls(true);
     let mut last_err = String::new();
     for url in &urls {
         if cancel.is_cancelled() {
             return Err(AppError::code("asrCancelled"));
         }
-        match download_file_streaming(client, url, &dest, None, cancel, &mut on_progress).await {
+        match download_file_streaming(
+            client,
+            url,
+            &dest,
+            Some(QWEN3_MAX_BYTES),
+            cancel,
+            &mut on_progress,
+        )
+        .await
+        {
             Ok(()) => {
                 if is_valid_gguf_file(&dest, QWEN3_MIN_BYTES) {
                     return Ok(dest);
@@ -1097,8 +1235,9 @@ async fn transcode_with_ffmpeg(
     let mut stderr_lines = BufReader::new(child.stderr.take().expect("piped stderr")).lines();
     let mut last_err = String::new();
     let status = loop {
-        if cancel.is_cancelled() {
+                if cancel.is_cancelled() {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             return Err(AppError::code("asrCancelled"));
         }
         tokio::select! {
@@ -1110,6 +1249,7 @@ async fn transcode_with_ffmpeg(
             }
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
                 return Err(AppError::code("asrCancelled"));
             }
         }
@@ -1167,6 +1307,7 @@ pub async fn decode_audio_to_16k_wav(
                     let status = loop {
                         if cancel.is_cancelled() {
                             let _ = child.kill().await;
+                            let _ = child.wait().await;
                             return Err(AppError::code("asrCancelled"));
                         }
                         tokio::select! {
@@ -1178,6 +1319,7 @@ pub async fn decode_audio_to_16k_wav(
                             }
                             _ = cancel.cancelled() => {
                                 let _ = child.kill().await;
+                                let _ = child.wait().await;
                                 return Err(AppError::code("asrCancelled"));
                             }
                         }
@@ -1426,6 +1568,7 @@ pub async fn run_crispasr_local(
     loop {
         if cancel.is_cancelled() {
             let _ = child.kill().await;
+            let _ = child.wait().await;
             return Err(AppError::code("asrCancelled"));
         }
         tokio::select! {
@@ -1446,12 +1589,14 @@ pub async fn run_crispasr_local(
                     Ok(None) => break,
                     Err(e) => {
                         let _ = child.kill().await;
+                        let _ = child.wait().await;
                         return Err(AppError::coded_detail("asrLocalFailed", format!("read crispasr stderr: {e}")));
                     }
                 }
             }
             _ = cancel.cancelled() => {
                 let _ = child.kill().await;
+                let _ = child.wait().await;
                 return Err(AppError::code("asrCancelled"));
             }
         }
@@ -1499,11 +1644,23 @@ pub fn chunk_pcm_samples(
     sample_rate: u32,
     chunk_secs: f64,
 ) -> Vec<(f64, f64, usize, usize)> {
+    chunk_pcm_samples_bounded(samples, sample_rate, chunk_secs, usize::MAX)
+}
+
+fn chunk_pcm_samples_bounded(
+    samples: &[f32],
+    sample_rate: u32,
+    chunk_secs: f64,
+    max_wav_bytes: usize,
+) -> Vec<(f64, f64, usize, usize)> {
     if samples.is_empty() {
         return Vec::new();
     }
     let sr = sample_rate.max(1) as usize;
-    let chunk_len = ((chunk_secs.max(4.0)) * (sr as f64)).round() as usize;
+    let duration_len = ((chunk_secs.max(4.0)) * (sr as f64)).round() as usize;
+    // 44-byte WAV header + 2 bytes per mono 16-bit sample.
+    let byte_bounded_len = (max_wav_bytes.saturating_sub(44) / 2).max(1);
+    let chunk_len = duration_len.min(byte_bounded_len).max(1);
     let mut chunks = Vec::new();
     let mut start = 0usize;
     while start < samples.len() {
@@ -1614,7 +1771,16 @@ pub fn parse_openai_asr_response(
             return Ok(cues);
         }
     }
-    let text = root["text"].as_str().unwrap_or("").trim();
+    let text = root
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            AppError::coded_detail(
+                "asrCloudFailed",
+                "ASR response is missing text and segments",
+            )
+        })?
+        .trim();
     if text.is_empty() {
         return Ok(Vec::new());
     }
@@ -1635,6 +1801,15 @@ pub async fn recognize_cloud_chunk(
     chunk_len_sec: f64,
     cancel: &CancelSignal,
 ) -> AppResult<Vec<PodcastTranscriptCue>> {
+    if wav_bytes.len() > MAX_CLOUD_CHUNK_BYTES {
+        return Err(AppError::coded_detail(
+            "asrCloudFailed",
+            format!(
+                "audio chunk exceeds the {} byte upload limit",
+                MAX_CLOUD_CHUNK_BYTES
+            ),
+        ));
+    }
     let preset = cloud_asr_preset(&cfg.cloud_provider);
     let key = cfg.cloud_api_key.trim();
     let base_url = cfg.cloud_base_url.trim();
@@ -1650,6 +1825,7 @@ pub async fn recognize_cloud_chunk(
         if cancel.is_cancelled() {
             return Err(AppError::code("asrCancelled"));
         }
+        let mut retry_after: Option<Duration> = None;
         let resp_res = if preset.protocol == "doubao" {
             let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
             let model_name = if cfg.cloud_model.trim().is_empty() {
@@ -1666,7 +1842,13 @@ pub async fn recognize_cloud_chunk(
                 .header("X-Api-Sequence", "-1")
                 .json(&json!({
                     "user": { "uid": "papr" },
-                    "audio": { "data": audio_b64 },
+                    "audio": {
+                        "data": audio_b64,
+                        "format": "wav",
+                        "rate": ASR_SAMPLE_RATE,
+                        "bits": 16,
+                        "channel": 1
+                    },
                     "request": {
                         "model_name": model_name,
                         "enable_itn": true,
@@ -1759,12 +1941,26 @@ pub async fn recognize_cloud_chunk(
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
+                retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map(|secs| Duration::from_secs(secs.clamp(1, 30)));
                 let body = resp.text().await.unwrap_or_default();
 
                 if !status.is_success() {
                     let detail: String = body.chars().take(200).collect();
                     if status.as_u16() == 401 || status.as_u16() == 403 {
-                        return Err(AppError::code("asrAuthFailed"));
+                        let detail = if detail.trim().is_empty() {
+                            api_msg
+                        } else {
+                            detail
+                        };
+                        return Err(AppError::coded_detail(
+                            "asrAuthFailed",
+                            format!("HTTP {status}: {detail}"),
+                        ));
                     }
                     if status.is_client_error() && status.as_u16() != 429 {
                         return Err(AppError::coded_detail(
@@ -1796,7 +1992,7 @@ pub async fn recognize_cloud_chunk(
         }
 
         if attempt < 2 {
-            let backoff = Duration::from_millis(800 * (attempt + 1));
+            let backoff = retry_after.unwrap_or_else(|| Duration::from_millis(800 * (attempt + 1)));
             tokio::select! {
                 _ = tokio::time::sleep(backoff) => {}
                 _ = cancel.cancelled() => return Err(AppError::code("asrCancelled")),
@@ -1817,7 +2013,12 @@ pub async fn transcribe_cloud_samples(
     mut on_progress: impl FnMut(f64),
 ) -> AppResult<Vec<PodcastTranscriptCue>> {
     let preset = cloud_asr_preset(&cfg.cloud_provider);
-    let chunks = chunk_pcm_samples(samples, ASR_SAMPLE_RATE, preset.chunk_secs);
+    let chunks = chunk_pcm_samples_bounded(
+        samples,
+        ASR_SAMPLE_RATE,
+        preset.chunk_secs,
+        MAX_CLOUD_CHUNK_BYTES,
+    );
     let total = chunks.len().max(1);
     let mut all_cues = Vec::new();
     for (idx, (offset, dur, s_idx, e_idx)) in chunks.into_iter().enumerate() {
@@ -2104,6 +2305,9 @@ mod tests {
         assert!((sf_cues[1].end_sec - 40.0).abs() < 1e-6);
         assert_eq!(sf_cues[0].text, "First sentence.");
         assert_eq!(sf_cues[1].text, "Second sentence.");
+
+        let malformed = parse_openai_asr_response(r#"{"error":"unexpected"}"#, 0.0, 20.0);
+        assert!(malformed.is_err());
     }
 
     #[test]
@@ -2216,6 +2420,29 @@ mod tests {
         let debug_str = format!("{saved:?}");
         assert!(!debug_str.contains("sk-super-secret-key"));
         assert!(debug_str.contains("<redacted>"));
+        let json = serde_json::to_value(&saved).unwrap();
+        assert!(json.get("cloudApiKey").is_none());
+        assert_eq!(
+            json.get("hasCloudApiKey").and_then(Value::as_bool),
+            Some(true)
+        );
+
+        // Clearing a provider key must not fall back to the legacy shared key.
+        db::set_setting(&conn, SETTING_ASR_LEGACY_KEY, "legacy-key").unwrap();
+        let cleared = save_asr_config(
+            &conn,
+            &PodcastAsrConfigInput {
+                mode: "cloud".to_string(),
+                language: "zh".to_string(),
+                cloud_provider: "siliconflow".to_string(),
+                cloud_base_url: "https://api.siliconflow.cn/v1".to_string(),
+                cloud_model: "Qwen/Qwen3-ASR-1.7B".to_string(),
+                cloud_api_key: Some(String::new()),
+            },
+        )
+        .unwrap();
+        assert!(!cleared.has_cloud_api_key);
+        assert!(cleared.cloud_api_key.is_empty());
     }
 
     #[test]
@@ -2229,5 +2456,20 @@ mod tests {
         let bad = dir.path().join("bad.gguf");
         std::fs::write(&bad, b"NOT_GGUF_DATA").unwrap();
         assert!(!is_valid_gguf_file(&bad, 4));
+
+        let bad_version = dir.path().join("bad-version.gguf");
+        std::fs::write(&bad_version, b"GGUF\x09\x00\x00\x00payload").unwrap();
+        assert!(!is_valid_gguf_file(&bad_version, 8));
+    }
+
+    #[test]
+    fn cloud_chunks_respect_byte_cap() {
+        let samples = vec![0.0f32; 5_000];
+        let chunks = chunk_pcm_samples_bounded(&samples, 1_000, 600.0, 2_048);
+        assert!(chunks.len() > 1);
+        for (_, _, start, end) in chunks {
+            let wav_len = 44 + (end - start) * 2;
+            assert!(wav_len <= 2_048);
+        }
     }
 }

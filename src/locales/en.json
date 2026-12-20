@@ -679,6 +679,7 @@
       "asrCloudApiKey": "API Key",
       "asrCloudApiKeyDesc": "Stored locally in your Papr database. For Doubao, use AppKey or AppId:AccessKey.",
       "asrCloudApiKeyPlaceholder": "Paste your API key…",
+      "asrCloudApiKeySavedPlaceholder": "Saved — paste a new key to replace…",
       "asrShowKey": "Show",
       "asrHideKey": "Hide"
     },

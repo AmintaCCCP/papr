@@ -1025,7 +1025,6 @@ export interface PodcastAsrConfig {
   cloudProvider: PodcastAsrCloudProvider;
   cloudBaseUrl: string;
   cloudModel: string;
-  cloudApiKey: string;
   hasCloudApiKey: boolean;
 }
 

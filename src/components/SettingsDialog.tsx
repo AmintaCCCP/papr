@@ -88,6 +88,7 @@ import {
 import { reportError, toast } from "../toast";
 import type {
   Feed,
+  PodcastAsrConfig,
   RsshubEngineUpdateInfo,
   Rule,
   RuleAction,
@@ -1152,6 +1153,7 @@ function PodcastSection() {
   const [cloudBaseUrl, setCloudBaseUrl] = useState("");
   const [cloudModel, setCloudModel] = useState("");
   const [cloudApiKey, setCloudApiKey] = useState("");
+  const [cloudKeyDirty, setCloudKeyDirty] = useState(false);
   const [showCloudKey, setShowCloudKey] = useState(false);
   const [savingAsr, setSavingAsr] = useState(false);
   const [downloadingModel, setDownloadingModel] = useState(false);
@@ -1171,7 +1173,9 @@ function PodcastSection() {
     if (!asrConfig) return;
     setCloudBaseUrl(asrConfig.cloudBaseUrl ?? "");
     setCloudModel(asrConfig.cloudModel ?? "");
-    setCloudApiKey(asrConfig.cloudApiKey ?? "");
+    // The API key is write-only: the backend returns only hasCloudApiKey.
+    setCloudApiKey("");
+    setCloudKeyDirty(false);
     setPref({
       podcastAsrMode: asrConfig.mode,
       podcastAsrLanguage: asrConfig.language,
@@ -1194,20 +1198,26 @@ function PodcastSection() {
     const cloudProvider = next.cloudProvider ?? activeProvider;
     const baseUrl = next.cloudBaseUrl ?? cloudBaseUrl;
     const model = next.cloudModel ?? cloudModel;
-    const apiKey = next.cloudApiKey ?? cloudApiKey;
     setPref({
       podcastAsrMode: mode,
       podcastAsrLanguage: language,
       podcastAsrCloudProvider: cloudProvider,
     });
-    qc.setQueryData(["podcast-asr-config"], {
-      mode,
-      language,
-      cloudProvider,
-      cloudBaseUrl: baseUrl,
-      cloudModel: model,
-      cloudApiKey: apiKey,
-    });
+    qc.setQueryData<PodcastAsrConfig>(["podcast-asr-config"], (prev) =>
+      prev
+        ? {
+            ...prev,
+            mode,
+            language,
+            cloudProvider,
+            cloudBaseUrl: baseUrl,
+            cloudModel: model,
+            ...(next.cloudApiKey !== undefined
+              ? { hasCloudApiKey: next.cloudApiKey.trim().length > 0 }
+              : {}),
+          }
+        : prev,
+    );
     setSavingAsr(true);
     try {
       const saved = await api.savePodcastAsrConfig({
@@ -1221,6 +1231,10 @@ function PodcastSection() {
           : {}),
       });
       qc.setQueryData(["podcast-asr-config"], saved);
+      if (next.cloudApiKey !== undefined) {
+        setCloudApiKey("");
+        setCloudKeyDirty(false);
+      }
     } catch {
       // Non-fatal in mock/offline tests; localStorage prefs remain updated.
     } finally {
@@ -1235,6 +1249,7 @@ function PodcastSection() {
     setCloudBaseUrl(preset.baseUrl);
     setCloudModel(preset.defaultModel);
     setCloudApiKey("");
+    setCloudKeyDirty(false);
     void persistAsrConfig({
       cloudProvider: provider,
       cloudBaseUrl: preset.baseUrl,
@@ -1509,9 +1524,20 @@ function PodcastSection() {
                   type={showCloudKey ? "text" : "password"}
                   className="s-input"
                   value={cloudApiKey}
-                  placeholder={t("settings.podcast.asrCloudApiKeyPlaceholder")}
-                  onChange={(e) => setCloudApiKey(e.target.value)}
-                  onBlur={() => void persistAsrConfig({ cloudApiKey })}
+                  placeholder={
+                    asrConfig?.hasCloudApiKey
+                      ? t("settings.podcast.asrCloudApiKeySavedPlaceholder")
+                      : t("settings.podcast.asrCloudApiKeyPlaceholder")
+                  }
+                  onChange={(e) => {
+                    setCloudApiKey(e.target.value);
+                    setCloudKeyDirty(true);
+                  }}
+                  onBlur={() => {
+                    if (cloudKeyDirty || cloudApiKey !== "") {
+                      void persistAsrConfig({ cloudApiKey });
+                    }
+                  }}
                   disabled={savingAsr}
                   {...NO_AUTOCORRECT}
                 />
