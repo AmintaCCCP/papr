@@ -23,6 +23,7 @@ pub mod ingestion;
 pub mod mcp_setup;
 pub mod models;
 pub mod opml;
+pub mod podcast;
 pub mod sanitize;
 pub mod search;
 pub mod sync;

@@ -40,6 +40,20 @@ pub enum Normalized {
         /// The short link to resolve (redirect-following GET).
         short_url: String,
     },
+    /// The URL is an Apple Podcasts link (`podcasts.apple.com/.../id<num>`)
+    /// whose RSS `feedUrl` must be looked up via the iTunes Lookup API.
+    NeedsApplePodcastsResolution {
+        /// Numeric Apple Podcasts show ID.
+        id: String,
+        /// Optional 2-letter storefront country code extracted from the URL.
+        country: Option<String>,
+    },
+    /// The URL is a Xiaoyuzhou podcast page (`xiaoyuzhoufm.com/podcast/<24-hex>`)
+    /// whose metadata and episodes are parsed from SSR `__NEXT_DATA__`.
+    NeedsXiaoyuzhouResolution {
+        /// Canonical Xiaoyuzhou podcast page URL.
+        page_url: String,
+    },
     /// Not a recognized special source — hand back to the normal feed /
     /// auto-discovery flow untouched.
     Untouched,
@@ -114,6 +128,43 @@ pub fn normalize_source(input: &str) -> Normalized {
     if super::parsers::kuaishou::is_kuaishou_short_url(&url) {
         return Normalized::NeedsKuaishouResolution {
             short_url: url.to_string(),
+        };
+    }
+    // Podcast platforms: Apple Podcasts, Xiaoyuzhou (小宇宙), Ximalaya (喜马拉雅).
+    if let Some(apple) = crate::podcast::parse_apple_podcasts_url(&url) {
+        return Normalized::NeedsApplePodcastsResolution {
+            id: apple.id,
+            country: apple.country,
+        };
+    }
+    if let Some(xyz_id) = crate::podcast::parse_xiaoyuzhou_podcast_id(&url) {
+        return Normalized::NeedsXiaoyuzhouResolution {
+            page_url: crate::podcast::canonical_xiaoyuzhou_url(&xyz_id),
+        };
+    }
+    if let Some(ximalaya_rss) = crate::podcast::normalize_ximalaya_url(&url) {
+        return Normalized::Feed {
+            url: ximalaya_rss,
+            source_type: SourceType::Podcast,
+        };
+    }
+    // Podcast-specific URL schemes (`podcast://`, `pcast://`, `itpc://`,
+    // `feed://`, `feeds://`) normalize to `https://` before feed resolution.
+    if let Some(scheme_normalized) = crate::podcast::normalize_podcast_scheme(trimmed) {
+        let is_podcast_scheme = ["podcast://", "podcasts://", "pcast://", "itpc://"]
+            .iter()
+            .any(|s| {
+                trimmed
+                    .get(..s.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(s))
+            });
+        return Normalized::Feed {
+            url: scheme_normalized,
+            source_type: if is_podcast_scheme {
+                SourceType::Podcast
+            } else {
+                SourceType::Rss
+            },
         };
     }
 

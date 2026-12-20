@@ -198,6 +198,7 @@ pub fn email_to_article(raw: &[u8]) -> Option<ParsedEmail> {
         image_url: None,
         published_at,
         enclosures,
+        ..Default::default()
     };
 
     Some(ParsedEmail {

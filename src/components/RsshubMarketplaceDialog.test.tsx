@@ -66,6 +66,11 @@ const h = vi.hoisted(() => ({
   })),
   listFeeds: vi.fn(async () => []),
   rsshubRouteSetEnabled: vi.fn(async () => {}),
+  openUrl: vi.fn(async () => {}),
+}));
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: h.openUrl,
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -264,5 +269,137 @@ describe("RsshubMarketplaceDialog", () => {
     });
     expect(onToast).not.toHaveBeenCalled();
     useToasts.getState().clear();
+  });
+
+  it("renders GFM tables, links, lists, inline code, and sanitizes XSS in route and parameter descriptions", async () => {
+    const mdCatalog: RsshubCatalog = {
+      generatedAt: "2026-01-01T00:00:00Z",
+      namespaces: {
+        netease: {
+          name: "网易新闻",
+          url: "https://news.163.com",
+          categories: ["traditional-media"],
+          heat: 900,
+          routes: {
+            "/163/news/rank/:category/:type?": {
+              path: "news/rank/:category/:type?",
+              name: "排行榜",
+              example: "/163/news/rank/whole/click",
+              description: [
+                "::: tip",
+                "See [RSSHub Docs](https://docs.rsshub.app/routes/traditional-media) for `category` values.",
+                ":::",
+                "",
+                "| Category | Value |",
+                "| --- | --- |",
+                "| All | `whole` |",
+                "| Tech | `tech` |",
+                "",
+                "- Supports **daily** ranking",
+                '<script>alert("xss")</script>',
+                "[Bad Link](javascript:alert(1))",
+              ].join("\n"),
+              parameters: {
+                category:
+                  "\n| Key | Meaning |\n| --- | --- |\n| `whole` | All news |",
+                type: "Use `click` or `cmt`.",
+              },
+              features: {
+                requireConfig: [
+                  {
+                    name: "NETEASE_COOKIE",
+                    optional: true,
+                    description:
+                      "Copy from `document.cookie` after [logging in](https://news.163.com).",
+                  },
+                ],
+                requirePuppeteer: false,
+                antiCrawler: false,
+                supportBT: false,
+                supportPodcast: false,
+                supportScihub: false,
+              },
+            },
+          },
+        },
+      },
+    };
+
+    h.openUrl.mockClear();
+    h.rsshubMarketplaceCatalog.mockResolvedValueOnce(mdCatalog);
+    h.rsshubRoutesInstalled.mockResolvedValueOnce([]);
+
+    const { container } = renderDialog();
+    const row = await waitFor(() => {
+      const el = container.querySelector(".rsshub-row");
+      expect(el).toBeTruthy();
+      return el!;
+    });
+    fireEvent.click(row);
+
+    const detail = container.querySelector(".rsshub-detail");
+    const desc = detail?.querySelector(".rsshub-detail-desc");
+    if (!detail || !desc) throw new Error("expected detail and description");
+    expect(desc.classList.contains("rsshub-md")).toBe(true);
+
+    // GFM table is rendered inside the horizontal scroll wrapper, not raw pipe syntax
+    const tableWrap = desc.querySelector(".rsshub-md-table-wrap");
+    const table = tableWrap?.querySelector("table");
+    if (!table) throw new Error("expected wrapped table");
+    expect(
+      Array.from(table.querySelectorAll("thead th")).map(
+        (th) => th.textContent,
+      ),
+    ).toEqual(["Category", "Value"]);
+    expect(table.querySelector("tbody td code")?.textContent).toBe("whole");
+    expect(desc.textContent).not.toContain("| --- |");
+    expect(desc.textContent).not.toContain("::: tip");
+
+    // Admonition converted to blockquote, list and bold rendered
+    expect(desc.querySelector("blockquote")).toBeTruthy();
+    expect(desc.querySelector("ul li strong")?.textContent).toBe("daily");
+
+    // XSS stripped: no script tag, javascript: href removed
+    expect(detail.querySelector("script")).toBeNull();
+    const badLink = Array.from(desc.querySelectorAll("a")).find(
+      (a) => a.textContent === "Bad Link",
+    );
+    expect(badLink?.getAttribute("href")).toBeNull();
+
+    // External link has safe rel and opens via Tauri opener on click
+    const docsLink = Array.from(desc.querySelectorAll("a")).find(
+      (a) => a.textContent === "RSSHub Docs",
+    );
+    if (!docsLink) throw new Error("expected RSSHub Docs link");
+    expect(docsLink.getAttribute("href")).toBe(
+      "https://docs.rsshub.app/routes/traditional-media",
+    );
+    expect(docsLink.getAttribute("rel")).toBe("noopener noreferrer nofollow");
+    fireEvent.click(docsLink);
+    expect(h.openUrl).toHaveBeenCalledWith(
+      "https://docs.rsshub.app/routes/traditional-media",
+    );
+
+    // Parameter table description renders as formatted table and is not stuffed into input placeholder
+    const fieldHints = detail.querySelectorAll(".rsshub-field-hint.rsshub-md");
+    expect(fieldHints.length).toBe(3); // 2 params + 1 env var
+    expect(
+      fieldHints[0].querySelector(".rsshub-md-table-wrap table"),
+    ).toBeTruthy();
+    const categoryInput = detail.querySelectorAll(
+      ".rsshub-field input",
+    )[0] as HTMLInputElement;
+    expect(categoryInput.placeholder).toBe("");
+
+    // Inline code in param & env descriptions
+    expect(fieldHints[1].querySelector("code")?.textContent).toBe("click");
+    expect(fieldHints[2].querySelector("code")?.textContent).toBe(
+      "document.cookie",
+    );
+    const envLink = fieldHints[2].querySelector("a");
+    if (!envLink) throw new Error("expected env link");
+    expect(envLink.getAttribute("href")).toBe("https://news.163.com");
+    fireEvent.click(envLink);
+    expect(h.openUrl).toHaveBeenCalledWith("https://news.163.com/");
   });
 });

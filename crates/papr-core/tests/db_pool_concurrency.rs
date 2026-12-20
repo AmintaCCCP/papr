@@ -29,6 +29,7 @@ fn make_article(idx: usize) -> NewArticle {
             idx % 24
         )),
         enclosures: Vec::new(),
+        ..Default::default()
     }
 }
 
