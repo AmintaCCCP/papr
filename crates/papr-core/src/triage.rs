@@ -56,7 +56,12 @@ pub fn normalize_tag(raw: &str) -> Option<(String, String)> {
     // Truncation can leave a trailing space (`24 a's` + ` b`), and that space
     // would make the key differ from a later re-normalization that trims it.
     // Trim again after the cap so both passes produce the same key.
-    let cleaned: String = rest.chars().take(24).collect::<String>().trim_end().to_string();
+    let cleaned: String = rest
+        .chars()
+        .take(24)
+        .collect::<String>()
+        .trim_end()
+        .to_string();
     if cleaned.is_empty() {
         return None;
     }
@@ -94,7 +99,11 @@ pub fn sanitize_reason(raw: &str) -> String {
         .collect();
     let flat = flat.trim();
     let cap = if has_cjk(flat) { 25 } else { 60 };
-    flat.chars().take(cap).collect::<String>().trim().to_string()
+    flat.chars()
+        .take(cap)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn sanitize_field(raw: &str, cap: usize) -> String {
@@ -143,7 +152,8 @@ pub fn compute_final_score(
         matched += 1;
     }
     let interest_delta = (sum / matched.max(1) as f64).clamp(-2.5, 2.5);
-    let final_score = round1((base_score + interest_delta + feed_bonus + topic_bonus).clamp(0.0, 10.0));
+    let final_score =
+        round1((base_score + interest_delta + feed_bonus + topic_bonus).clamp(0.0, 10.0));
     (interest_delta, final_score)
 }
 
@@ -382,9 +392,15 @@ pub fn apply_triage_results(
                 .iter()
                 .filter_map(|t| normalize_tag(t).map(|(n, _)| n))
                 .collect();
-            let topic_bonus = matcher.pinned_topic_bonus_for_tags(&tx, article.id, &topic_tag_norms);
-            let (interest_delta, final_score) =
-                compute_final_score(item.base_score, &item.tags, &signals, feed_bonus, topic_bonus);
+            let topic_bonus =
+                matcher.pinned_topic_bonus_for_tags(&tx, article.id, &topic_tag_norms);
+            let (interest_delta, final_score) = compute_final_score(
+                item.base_score,
+                &item.tags,
+                &signals,
+                feed_bonus,
+                topic_bonus,
+            );
             // A user rescue is sticky: never let a retry relabel it `low`.
             let rescued = db::article_triage_meta(&tx, article.id)?
                 .map(|m| m.user_rescued)
@@ -597,8 +613,16 @@ mod tests {
     #[test]
     fn triage_never_marks_low_articles_as_read() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let id = add_article(&conn, feed, "low", "Low value");
         let mut map = HashMap::new();
         map.insert(id, parsed(1.2, "spam"));
@@ -613,14 +637,22 @@ mod tests {
         .unwrap();
         assert_eq!(stats.low, 1);
         assert_eq!(triage_meta(&conn, id).status, "low");
-        assert_eq!(db::get_article(&conn, id).unwrap().is_read, false);
+        assert!(!db::get_article(&conn, id).unwrap().is_read);
     }
 
     #[test]
     fn triage_parse_fail_open_keeps_missing_and_malformed_visible() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let a = add_article(&conn, feed, "a", "A");
         let b = add_article(&conn, feed, "b", "B");
         let expected: HashSet<i64> = [a, b].into_iter().collect();
@@ -644,8 +676,17 @@ mod tests {
         assert_eq!(stats.done, 1);
         assert_eq!(stats.failed, 1);
         assert_eq!(triage_meta(&conn, b).status, "failed");
-        let listed = db::list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 50, 0, TriageFilter::All)
-            .unwrap();
+        let listed = db::list_articles_with_triage(
+            &conn,
+            &ArticleQuery::All,
+            false,
+            None,
+            false,
+            50,
+            0,
+            TriageFilter::All,
+        )
+        .unwrap();
         let ids: HashSet<i64> = listed.iter().map(|x| x.id).collect();
         assert!(ids.contains(&a) && ids.contains(&b));
     }
@@ -696,8 +737,16 @@ mod tests {
     #[test]
     fn triage_rescue_updates_status_boosts_signals_and_recomputes_unread() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let low = add_article(&conn, feed, "low", "Woodworking");
         let other = add_article(&conn, feed, "other", "More woodworking");
         let mut map = HashMap::new();
@@ -740,7 +789,10 @@ mod tests {
         signals.insert("manual".into(), (2.0, "manual".into(), 120.0));
         let (learned_delta, _) =
             compute_final_score(0.0, &["learned".to_string()], &signals, 0.0, 0.0);
-        assert!((learned_delta - 1.0).abs() < 1e-9, "learned={learned_delta}");
+        assert!(
+            (learned_delta - 1.0).abs() < 1e-9,
+            "learned={learned_delta}"
+        );
         let (manual_delta, _) =
             compute_final_score(0.0, &["manual".to_string()], &signals, 0.0, 0.0);
         assert!((manual_delta - 2.0).abs() < 1e-9, "manual={manual_delta}");
@@ -749,8 +801,16 @@ mod tests {
     #[test]
     fn triage_starred_view_never_hides_low_score_articles() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let id = add_article(&conn, feed, "starred", "Starred low");
         db::set_starred(&conn, id, true).unwrap();
         let mut map = HashMap::new();
@@ -764,9 +824,17 @@ mod tests {
             DEFAULT_LOW_THRESHOLD,
         )
         .unwrap();
-        let listed =
-            db::list_articles_with_triage(&conn, &ArticleQuery::Starred, false, None, false, 50, 0, TriageFilter::All)
-                .unwrap();
+        let listed = db::list_articles_with_triage(
+            &conn,
+            &ArticleQuery::Starred,
+            false,
+            None,
+            false,
+            50,
+            0,
+            TriageFilter::All,
+        )
+        .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, id);
         // A leftover pill filter must not hide a saved article either.
@@ -796,7 +864,7 @@ mod tests {
             normalize_tag("\u{0}#Rust"),
             Some(("rust".to_string(), "Rust".to_string()))
         );
-        assert_eq!(sanitize_reason("line1\nline2\tcontrol").contains('\n'), false);
+        assert!(!sanitize_reason("line1\nline2\tcontrol").contains('\n'));
         let long = "中".repeat(40);
         assert_eq!(sanitize_reason(&long).chars().count(), 25);
     }
@@ -834,7 +902,10 @@ mod tests {
         let raw = format!("{} b", "a".repeat(23));
         let (key, display) = normalize_tag(&raw).unwrap();
         let expected = "a".repeat(23);
-        assert_eq!((key.as_str(), display.as_str()), (expected.as_str(), expected.as_str()));
+        assert_eq!(
+            (key.as_str(), display.as_str()),
+            (expected.as_str(), expected.as_str())
+        );
         // Re-normalizing the saved display must be a no-op (stable key).
         assert_eq!(normalize_tag(&display), Some((expected.clone(), expected)));
         // The leading-`#` rule still holds.
@@ -847,8 +918,16 @@ mod tests {
     #[test]
     fn pinned_bonus_ignores_matches_outside_the_rematch_window() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let article = add_article(&conn, feed, "aging", "Aging");
         let topic = db::create_topic(
             &conn,
@@ -885,7 +964,10 @@ mod tests {
         .unwrap();
         assert_eq!(recompute_article_triage_score(&conn, article).unwrap(), 1);
         let single = triage_meta(&conn, article).final_score.unwrap();
-        assert!(single < scored, "out-of-window membership kept its bonus: {single} vs {scored}");
+        assert!(
+            single < scored,
+            "out-of-window membership kept its bonus: {single} vs {scored}"
+        );
         recompute_unread_triage_scores(&conn).unwrap();
         let bulk = triage_meta(&conn, article).final_score.unwrap();
         assert_eq!(bulk, single, "single-article and bulk rescore must agree");
@@ -894,8 +976,16 @@ mod tests {
     #[test]
     fn web_unfiltered_list_never_hides_low_articles() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let id = add_article(&conn, feed, "low-web", "Low web");
         let mut map = HashMap::new();
         map.insert(id, parsed(1.0, "noise"));
@@ -909,7 +999,8 @@ mod tests {
         )
         .unwrap();
         // The LAN web client calls the 7-arg list, which must NOT fold.
-        let listed = db::list_articles(&conn, &ArticleQuery::All, false, None, false, 50, 0).unwrap();
+        let listed =
+            db::list_articles(&conn, &ArticleQuery::All, false, None, false, 50, 0).unwrap();
         assert_eq!(listed.len(), 1, "mobile list must never lose a low row");
         // The desktop triage-aware list does fold it.
         let folded = db::list_articles_with_triage(
@@ -929,8 +1020,16 @@ mod tests {
     #[test]
     fn triage_topic_bonus_and_membership_commit_together() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let id = add_article(&conn, feed, "t-topic", "Some title");
         let no_tags: Vec<String> = Vec::new();
         let topic = db::create_topic(
@@ -1000,8 +1099,16 @@ mod tests {
     #[test]
     fn dismiss_never_queues_ai_merged_sync_rows() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let merged = add_article(&conn, feed, "merged", "Merged");
         let normal = add_article(&conn, feed, "normal", "Normal");
         conn.execute(
@@ -1025,15 +1132,19 @@ mod tests {
         let changed = db::dismiss_low_triage_articles(&conn, &[merged, normal], true).unwrap();
         assert_eq!(changed, 2);
         let queued: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sync_queue WHERE article_id = ?1", [merged], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM sync_queue WHERE article_id = ?1",
+                [merged],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(queued, 0, "ai_merged has no remote row to sync");
         let normal_queued: i64 = conn
-            .query_row("SELECT COUNT(*) FROM sync_queue WHERE article_id = ?1", [normal], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT COUNT(*) FROM sync_queue WHERE article_id = ?1",
+                [normal],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(normal_queued, 1);
     }
@@ -1041,8 +1152,16 @@ mod tests {
     #[test]
     fn rescued_status_is_sticky_against_retriage() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let id = add_article(&conn, feed, "rescue", "Rescue");
         let mut low = HashMap::new();
         low.insert(id, parsed(1.0, "noise"));
@@ -1059,8 +1178,16 @@ mod tests {
     #[test]
     fn article_index_matches_the_visible_triage_filter() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let high = add_article(&conn, feed, "high", "High");
         let low = add_article(&conn, feed, "low", "Low");
         let mut hmap = HashMap::new();
@@ -1071,19 +1198,40 @@ mod tests {
         apply_triage_results(&conn, &[input(low, "Low")], &lmap, "m", 7.5, 4.0).unwrap();
         // Folded `All`: the low row is not in the list, so it has no index.
         assert_eq!(
-            db::article_index(&conn, &ArticleQuery::All, false, false, low, Some(TriageFilter::All))
-                .unwrap(),
+            db::article_index(
+                &conn,
+                &ArticleQuery::All,
+                false,
+                false,
+                low,
+                Some(TriageFilter::All)
+            )
+            .unwrap(),
             None
         );
         assert_eq!(
-            db::article_index(&conn, &ArticleQuery::All, false, false, high, Some(TriageFilter::All))
-                .unwrap(),
+            db::article_index(
+                &conn,
+                &ArticleQuery::All,
+                false,
+                false,
+                high,
+                Some(TriageFilter::All)
+            )
+            .unwrap(),
             Some(0)
         );
         // Low pill: now it is position 0.
         assert_eq!(
-            db::article_index(&conn, &ArticleQuery::All, false, false, low, Some(TriageFilter::Low))
-                .unwrap(),
+            db::article_index(
+                &conn,
+                &ArticleQuery::All,
+                false,
+                false,
+                low,
+                Some(TriageFilter::Low)
+            )
+            .unwrap(),
             Some(0)
         );
     }
@@ -1091,8 +1239,16 @@ mod tests {
     #[test]
     fn recompute_skips_unchanged_rows_and_preserves_updated_at() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let a = add_article(&conn, feed, "a", "Rust systems");
         let b = add_article(&conn, feed, "b", "Gardening");
         let mut map = HashMap::new();
@@ -1146,8 +1302,16 @@ mod tests {
     #[test]
     fn recompute_rollback_inside_outer_transaction_reverts_changes() {
         let conn = test_conn();
-        let feed = db::insert_feed(&conn, "https://e.com/f", None, "F", None, SourceType::Rss, None)
-            .unwrap();
+        let feed = db::insert_feed(
+            &conn,
+            "https://e.com/f",
+            None,
+            "F",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
         let a = add_article(&conn, feed, "a", "Rust systems");
         let mut map = HashMap::new();
         map.insert(a, parsed(6.0, "rust"));

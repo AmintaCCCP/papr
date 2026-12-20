@@ -12,7 +12,6 @@ mod toon;
 
 use clap::{Parser, Subcommand};
 use papr_core::ai;
-use papr_core::triage;
 use papr_core::db;
 use papr_core::embeddings::{self, EmbeddingManager, EmbeddingSettings};
 use papr_core::ingestion::{fetch, parse, refresh};
@@ -20,6 +19,7 @@ use papr_core::models::{ArticleQuery, RuleCondition, RuleRewrite, TriageFilter};
 use papr_core::search::{self, SearchMode};
 use papr_core::sync;
 use papr_core::topics;
+use papr_core::triage;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -850,7 +850,7 @@ fn mask_secret(value: &str) -> String {
 /// A single-line confirmation, carried in an `ok` field so an agent reads the
 /// outcome from a stable key; idempotent mutations acknowledge and exit 0.
 fn ok_line(text: String) -> Result<String, AxiError> {
-    Ok(Doc::new().set("ok", text).into_toon())
+    Ok(Doc::new().set("ok", text).to_toon())
 }
 
 // ───────────────────────────── commands ─────────────────────────────
@@ -859,7 +859,8 @@ fn ok_line(text: String) -> Result<String, AxiError> {
 /// agent can act immediately (content first: live state, not a manual).
 fn cmd_home(path: &Path) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
-    let (unread, starred, later, _ai_dedup, _highlights) = db::smart_counts(&conn).map_err(db_err)?;
+    let (unread, starred, later, _ai_dedup, _highlights) =
+        db::smart_counts(&conn).map_err(db_err)?;
     let feeds = db::list_feeds(&conn).map_err(db_err)?;
 
     // Most recent unread first. Low-score rows are folded into the review
@@ -868,16 +869,37 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
     // query exactly like `cmd_list`.
     let has_triage = table_exists(&conn, "article_triage");
     let visible_unread = if has_triage {
-        db::list_articles_with_triage(&conn, &ArticleQuery::All, true, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
+        db::list_articles_with_triage(
+            &conn,
+            &ArticleQuery::All,
+            true,
+            None,
+            false,
+            10,
+            0,
+            TriageFilter::All,
+        )
+        .map_err(db_err)?
     } else {
         db::list_articles(&conn, &ArticleQuery::All, true, None, false, 10, 0).map_err(db_err)?
     };
     let inbox_clear = unread == 0;
     let recent = if inbox_clear {
         if has_triage {
-            db::list_articles_with_triage(&conn, &ArticleQuery::All, false, None, false, 10, 0, TriageFilter::All).map_err(db_err)?
+            db::list_articles_with_triage(
+                &conn,
+                &ArticleQuery::All,
+                false,
+                None,
+                false,
+                10,
+                0,
+                TriageFilter::All,
+            )
+            .map_err(db_err)?
         } else {
-            db::list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0).map_err(db_err)?
+            db::list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0)
+                .map_err(db_err)?
         }
     } else {
         visible_unread
@@ -917,7 +939,7 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
         "Run `papr refresh` to fetch new articles".into(),
     ]);
     d.help(help);
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 fn cmd_feeds(path: &Path) -> Result<String, AxiError> {
@@ -931,7 +953,7 @@ fn cmd_feeds(path: &Path) -> Result<String, AxiError> {
         d.help(vec![
             "Run `papr subscribe <url>` to add your first feed".into()
         ]);
-        return Ok(d.into_toon());
+        return Ok(d.to_toon());
     }
 
     let total_unread: i64 = feeds.iter().map(|f| f.unread_count).sum();
@@ -967,7 +989,7 @@ fn cmd_feeds(path: &Path) -> Result<String, AxiError> {
         "Run `papr refresh --feed <id>` to fetch one feed".into(),
         "Run `papr subscribe <url>` to add a feed".into(),
     ]);
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 fn cmd_list(path: &Path, args: ListArgs) -> Result<String, AxiError> {
@@ -1058,7 +1080,7 @@ fn cmd_list(path: &Path, args: ListArgs) -> Result<String, AxiError> {
         help
     };
     d.help(help);
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 fn cmd_read(path: &Path, args: ReadArgs) -> Result<String, AxiError> {
@@ -1109,7 +1131,7 @@ fn cmd_read(path: &Path, args: ReadArgs) -> Result<String, AxiError> {
         let mut d = Doc::new();
         d.set("articles", json!([]));
         d.help(vec!["Run `papr list` to find article ids".into()]);
-        return Ok(d.into_toon());
+        return Ok(d.to_toon());
     }
 
     let batch = ids.len() > 1;
@@ -1159,7 +1181,7 @@ fn cmd_read(path: &Path, args: ReadArgs) -> Result<String, AxiError> {
             "Run `papr read <id> --full` to see the complete text".into()
         ]);
     }
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 async fn cmd_search(
@@ -1258,7 +1280,7 @@ async fn cmd_search(
     } else {
         "Run `papr read <id>` or `papr related <id>` to continue".into()
     }]);
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 fn mode_str(mode: SearchMode) -> &'static str {
@@ -1305,7 +1327,7 @@ fn cmd_related(path: &Path, id: i64, limit: i64, json: bool) -> Result<String, A
     } else {
         "Run `papr read <id>` to open a related article".into()
     }]);
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
@@ -1347,7 +1369,7 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
             d.help(vec![
                 "Download the built-in model in Settings → AI → Local semantic index".into(),
             ]);
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
         IndexCmd::Rebuild => {
             let conn = open_rw(path)?;
@@ -1461,7 +1483,7 @@ async fn cmd_index(path: &Path, cmd: IndexCmd) -> Result<String, AxiError> {
             d.set("model", settings.model_id());
             d.set("indexed", indexed);
             d.help(vec!["Run `papr search <query>` to use the vectors".into()]);
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
     }
 }
@@ -1504,7 +1526,7 @@ fn cmd_mark(path: &Path, state: &str, ids: &[i64]) -> Result<String, AxiError> {
         };
         rows.push(json!({ "id": id, "result": outcome }));
     }
-    Ok(Doc::new().set("marked", Value::Array(rows)).into_toon())
+    Ok(Doc::new().set("marked", Value::Array(rows)).to_toon())
 }
 
 fn cmd_topics(path: &Path, cmd: TopicsCmd) -> Result<String, AxiError> {
@@ -1533,7 +1555,7 @@ fn cmd_topics(path: &Path, cmd: TopicsCmd) -> Result<String, AxiError> {
                     "Run `papr topics health <id>` to inspect its contributing tags".into(),
                 ]);
             }
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
         TopicsCmd::Create {
             name,
@@ -1559,7 +1581,10 @@ fn cmd_topics(path: &Path, cmd: TopicsCmd) -> Result<String, AxiError> {
             // One transaction for the insert, the rematch and the re-score: a
             // failure in a later step rolls the topic back too, so a retry
             // cannot leave a half-built or duplicated topic.
-            let tx = conn.unchecked_transaction().map_err(papr_core::error::AppError::Db).map_err(db_err)?;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(papr_core::error::AppError::Db)
+                .map_err(db_err)?;
             let id = db::create_topic(
                 &tx,
                 &db::TopicWrite {
@@ -1576,10 +1601,15 @@ fn cmd_topics(path: &Path, cmd: TopicsCmd) -> Result<String, AxiError> {
             let matched =
                 topics::rematch_topic(&tx, id, topics::REMATCH_WINDOW_DAYS).map_err(db_err)?;
             triage::recompute_unread_triage_scores(&tx).map_err(db_err)?;
-            tx.commit().map_err(papr_core::error::AppError::Db).map_err(db_err)?;
+            tx.commit()
+                .map_err(papr_core::error::AppError::Db)
+                .map_err(db_err)?;
             let mut d = Doc::new();
-            d.set("created", json!({ "id": id, "name": normalized.name, "matches": matched }));
-            Ok(d.into_toon())
+            d.set(
+                "created",
+                json!({ "id": id, "name": normalized.name, "matches": matched }),
+            );
+            Ok(d.to_toon())
         }
         TopicsCmd::Health { topic_id, days } => {
             let conn = open_ro(path)?;
@@ -1609,7 +1639,7 @@ fn cmd_topics(path: &Path, cmd: TopicsCmd) -> Result<String, AxiError> {
                 })
                 .collect();
             d.set("topTags", Value::Array(rows));
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
         TopicsCmd::Timeline { topic_id, days } => {
             let conn = open_ro(path)?;
@@ -1635,7 +1665,7 @@ fn cmd_topics(path: &Path, cmd: TopicsCmd) -> Result<String, AxiError> {
                 })
                 .collect();
             d.set("days", Value::Array(rows));
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
         TopicsCmd::Pin {
             topic_id,
@@ -1645,14 +1675,14 @@ fn cmd_topics(path: &Path, cmd: TopicsCmd) -> Result<String, AxiError> {
             let conn = open_rw(path)?;
             let note = note.unwrap_or_default();
             let note: String = note.trim().chars().take(100).collect();
-            let m = db::upsert_topic_milestone(&conn, topic_id, article_id, &note)
-                .map_err(db_err)?;
+            let m =
+                db::upsert_topic_milestone(&conn, topic_id, article_id, &note).map_err(db_err)?;
             let mut d = Doc::new();
             d.set(
                 "pinned",
                 json!({ "topicId": m.topic_id, "articleId": m.article_id, "note": m.note }),
             );
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
     }
 }
@@ -1671,7 +1701,7 @@ fn cmd_tags(path: &Path) -> Result<String, AxiError> {
             "Run `papr list --tag <id>` to list a tag's articles".into()
         ]);
     }
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 async fn cmd_subscribe(path: &Path, url: &str, folder: Option<i64>) -> Result<String, AxiError> {
@@ -1712,15 +1742,13 @@ async fn cmd_subscribe(path: &Path, url: &str, folder: Option<i64>) -> Result<St
         d.help(vec![format!(
             "Run `papr list --feed {existing}` to read it"
         )]);
-        return Ok(d.into_toon());
+        return Ok(d.to_toon());
     }
 
     let source_type =
         parse::refine_source_type(papr_core::models::SourceType::Rss, &parsed, &feed_url);
     let title = parsed.title.clone().unwrap_or_else(|| feed_url.clone());
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| db_err(e.into()))?;
+    let tx = conn.unchecked_transaction().map_err(|e| db_err(e.into()))?;
     let feed_id = db::insert_feed(
         &tx,
         &feed_url,
@@ -1768,7 +1796,7 @@ async fn cmd_subscribe(path: &Path, url: &str, folder: Option<i64>) -> Result<St
         format!("Run `papr list --feed {feed_id}` to read it"),
         format!("Run `papr refresh --feed {feed_id}` to fetch more later"),
     ]);
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 async fn cmd_refresh(
@@ -1820,7 +1848,7 @@ async fn cmd_refresh(
     if summary.new_articles > 0 {
         d.help(vec!["Run `papr list` to see what's new".into()]);
     }
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 // ─────────────────────────────── sync ───────────────────────────────
@@ -1850,7 +1878,7 @@ async fn cmd_sync(path: &Path, cmd: SyncCmd) -> Result<String, AxiError> {
                     ]);
                 }
             }
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
         SyncCmd::Connect {
             url,
@@ -1864,7 +1892,7 @@ async fn cmd_sync(path: &Path, cmd: SyncCmd) -> Result<String, AxiError> {
             let mut d = Doc::new();
             d.set("ok", format!("connected to {url}"));
             d.help(vec!["Run `papr sync run` to reconcile now".into()]);
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
         SyncCmd::Disconnect { yes } => {
             require_yes(yes, "sync disconnect", "papr sync disconnect")?;
@@ -1877,15 +1905,13 @@ async fn cmd_sync(path: &Path, cmd: SyncCmd) -> Result<String, AxiError> {
                 let mut d = Doc::new();
                 d.set("ok", "not connected (no-op)");
                 d.help(vec!["Run `papr sync connect ...` first".into()]);
-                return Ok(d.into_toon());
+                return Ok(d.to_toon());
             }
             eprintln!("syncing…");
             let n = sync::sync_now(&pool, &client)
                 .await
                 .map_err(|e| clean_err("sync failed", e))?;
-            Ok(Doc::new()
-                .set("sync", json!({ "reconciled": n }))
-                .into_toon())
+            Ok(Doc::new().set("sync", json!({ "reconciled": n })).to_toon())
         }
     }
 }
@@ -1933,13 +1959,9 @@ async fn cmd_extract(path: &Path, id: i64) -> Result<String, AxiError> {
     let client = http_client()?;
     let (cleaned, image) = if detail.source_type == "youtube" {
         let preferred_lang = db::get_setting(&conn, "language").ok().flatten();
-        papr_core::youtube::fetch_and_extract_transcript(
-            &client,
-            &url,
-            preferred_lang.as_deref(),
-        )
-        .await
-        .map_err(|e| AxiError::runtime(format!("extraction failed: {e}")))?
+        papr_core::youtube::fetch_and_extract_transcript(&client, &url, preferred_lang.as_deref())
+            .await
+            .map_err(|e| AxiError::runtime(format!("extraction failed: {e}")))?
     } else {
         let (bytes, _e, final_url) = fetch::get(&client, &url)
             .await
@@ -1957,7 +1979,7 @@ async fn cmd_extract(path: &Path, id: i64) -> Result<String, AxiError> {
     d.help(vec![format!(
         "Run `papr read {id} --full` to read the extracted text"
     )]);
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 fn cmd_folders(path: &Path) -> Result<String, AxiError> {
@@ -1978,7 +2000,7 @@ fn cmd_folders(path: &Path) -> Result<String, AxiError> {
             "Run `papr list --folder <id>` to list a folder's articles".into(),
         ]);
     }
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 fn cmd_folder(path: &Path, cmd: FolderCmd) -> Result<String, AxiError> {
@@ -2127,7 +2149,7 @@ fn cmd_rules(path: &Path) -> Result<String, AxiError> {
     } else {
         "Run `papr rule disable <id>` to turn a rule off".into()
     }]);
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 fn cmd_rule(path: &Path, cmd: RuleCmd) -> Result<String, AxiError> {
@@ -2230,7 +2252,7 @@ fn cmd_highlights(path: &Path, article: Option<i64>) -> Result<String, AxiError>
             })
         })
         .collect();
-    Ok(Doc::new().set("highlights", Value::Array(rows)).into_toon())
+    Ok(Doc::new().set("highlights", Value::Array(rows)).to_toon())
 }
 
 fn cmd_highlight(path: &Path, cmd: HighlightCmd) -> Result<String, AxiError> {
@@ -2299,7 +2321,7 @@ fn cmd_newsletters(path: &Path) -> Result<String, AxiError> {
                 .into(),
         ]);
     }
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 fn cmd_newsletter(path: &Path, cmd: NewsletterCmd) -> Result<String, AxiError> {
@@ -2337,7 +2359,7 @@ fn cmd_newsletter(path: &Path, cmd: NewsletterCmd) -> Result<String, AxiError> {
             d.help(vec![format!(
                 "Run `papr refresh --feed {id}` to poll it now"
             )]);
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
         NewsletterCmd::Remove { feed_id, yes } => {
             require_yes(
@@ -2394,7 +2416,7 @@ fn cmd_opml(path: &Path, cmd: OpmlCmd) -> Result<String, AxiError> {
             if added > 0 {
                 d.help(vec!["Run `papr refresh` to fetch the imported feeds".into()]);
             }
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
         OpmlCmd::Export { out } => {
             let conn = open_ro(path)?;
@@ -2447,8 +2469,7 @@ async fn cmd_folo_import(path: &Path, cmd: FoloCmd) -> Result<String, AxiError> 
         .await
         .map_err(|e| folo_err(e, token_from_arg))?;
     let (rows, unsupported) = papr_core::folo::to_imported(&list, !no_map_twitter, None);
-    let (added, skipped) =
-        papr_core::folo::import_feeds(&conn, &rows, folder).map_err(db_err)?;
+    let (added, skipped) = papr_core::folo::import_feeds(&conn, &rows, folder).map_err(db_err)?;
 
     let mut d = Doc::new();
     let mut import = serde_json::Map::new();
@@ -2481,14 +2502,12 @@ async fn cmd_folo_import(path: &Path, cmd: FoloCmd) -> Result<String, AxiError> 
             .is_some_and(|s| s.eq_ignore_ascii_case("rsshub://"))
     });
     if kept_engine_routes {
-        help.push(
-            "`rsshub://` feeds fetch through the desktop app's local RSSHub engine".into(),
-        );
+        help.push("`rsshub://` feeds fetch through the desktop app's local RSSHub engine".into());
     }
     if !help.is_empty() {
         d.help(help);
     }
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 /// Translate Folo-fetch failures into actionable CLI messages — coded core
@@ -2502,7 +2521,8 @@ fn folo_err(e: papr_core::error::AppError, from_arg: bool) -> AxiError {
             "not a Folo list reference",
             vec![
                 "Pass a share link like https://app.folo.is/share/lists/<id> \
-(or the bare list id)".into(),
+(or the bare list id)"
+                    .into(),
             ],
         ),
         AppError::Coded("foloListNotFound") => AxiError::runtime(
@@ -2514,12 +2534,14 @@ fn folo_err(e: papr_core::error::AppError, from_arg: bool) -> AxiError {
                 vec![
                     "Check the --token value".into(),
                     "Drop --token to fall back to the stored folo_token setting \
-(or anonymous access when none is stored)".into(),
+(or anonymous access when none is stored)"
+                        .into(),
                 ]
             } else {
                 vec![
                     "The stored folo_token setting was rejected — clear it with \
-`papr settings set folo_token \"\"` and retry without --token".into(),
+`papr settings set folo_token \"\"` and retry without --token"
+                        .into(),
                     "Or set a fresh token with `papr settings set folo_token <token>`".into(),
                 ]
             },
@@ -2541,7 +2563,7 @@ fn cmd_settings(path: &Path, cmd: SettingsCmd) -> Result<String, AxiError> {
                 Some(v) => d.set(&key, v),
                 None => d.set(&key, Value::Null),
             };
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
         SettingsCmd::Set { key, value } => {
             let conn = open_rw(path)?;
@@ -2602,7 +2624,7 @@ fn triage_run_status(conn: &Connection) -> Result<String, AxiError> {
         "Run `papr triage run --limit 40` to triage pending articles".into(),
         "Run `papr triage rescue <id>` to rescue a low-score article".into(),
     ]);
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
@@ -2620,10 +2642,16 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             }
             let mut d = Doc::new();
             d.set("rescued", id);
-            d.set("tags", serde_json::Value::Array(tags.into_iter().map(Value::String).collect()));
-            Ok(d.into_toon())
+            d.set(
+                "tags",
+                serde_json::Value::Array(tags.into_iter().map(Value::String).collect()),
+            );
+            Ok(d.to_toon())
         }
-        TriageCmd::Run { limit, retry_failed } => {
+        TriageCmd::Run {
+            limit,
+            retry_failed,
+        } => {
             let conn = open_rw(path)?;
             let cfg = triage_ai_config(&conn)?;
             // A failed ledger read must abort the budget decision, never count
@@ -2632,8 +2660,7 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                 if cfg.is_local() {
                     return Ok(());
                 }
-                let budget_limit =
-                    db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
+                let budget_limit = db::setting_parsed::<f64>(conn, "ai_budget_monthly_usd", 0.0);
                 if budget_limit <= 0.0 {
                     return Ok(());
                 }
@@ -2648,14 +2675,9 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
             };
             check_budget(&conn)?;
             let limit = limit.clamp(1, triage::MAX_TRIAGE_LIMIT);
-            let items = db::pending_triage_articles(
-                &conn,
-                &ArticleQuery::All,
-                true,
-                retry_failed,
-                limit,
-            )
-            .map_err(db_err)?;
+            let items =
+                db::pending_triage_articles(&conn, &ArticleQuery::All, true, retry_failed, limit)
+                    .map_err(db_err)?;
             if items.is_empty() {
                 return ok_line("no pending articles to triage".into());
             }
@@ -2671,15 +2693,10 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                 check_budget(&conn)?;
                 let (system, user) = triage::build_triage_messages(batch);
                 let started = std::time::Instant::now();
-                let (text, usage) = ai::complete_chat_usage(
-                    &client,
-                    &cfg,
-                    &system,
-                    &user,
-                    ai::CHAT_MAX_TOKENS,
-                )
-                .await
-                .map_err(|e| AxiError::runtime(format!("AI request failed: {e}")))?;
+                let (text, usage) =
+                    ai::complete_chat_usage(&client, &cfg, &system, &user, ai::CHAT_MAX_TOKENS)
+                        .await
+                        .map_err(|e| AxiError::runtime(format!("AI request failed: {e}")))?;
                 let cost = ai::estimate_cost_usd(
                     &model,
                     cfg.is_local(),
@@ -2703,16 +2720,14 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                     },
                 )
                 .map_err(db_err)?;
-                let expected: std::collections::HashSet<i64> =
-                    batch.iter().map(|a| a.id).collect();
+                let expected: std::collections::HashSet<i64> = batch.iter().map(|a| a.id).collect();
                 let parsed = triage::parse_triage_llm_json(&text, &expected);
                 // Read thresholds at commit time: the user may have changed
                 // them while this batch was in flight.
                 let (high_th, low_th) = triage::triage_thresholds(&conn);
-                let stats = triage::apply_triage_results(
-                    &conn, batch, &parsed, &model, high_th, low_th,
-                )
-                .map_err(db_err)?;
+                let stats =
+                    triage::apply_triage_results(&conn, batch, &parsed, &model, high_th, low_th)
+                        .map_err(db_err)?;
                 done += batch.len();
                 high += stats.high;
                 low += stats.low;
@@ -2730,7 +2745,7 @@ async fn cmd_triage(path: &Path, cmd: TriageCmd) -> Result<String, AxiError> {
                     "Run `papr triage rescue <id>` to rescue one".into(),
                 ]);
             }
-            Ok(d.into_toon())
+            Ok(d.to_toon())
         }
     }
 }
@@ -2777,24 +2792,20 @@ async fn cmd_ai(path: &Path, cmd: AiCmd) -> Result<String, AxiError> {
                 .and_then(|slot| slot["base_url"].as_str())
                 .map(str::to_string);
             let ollama = match http_client() {
-                Ok(client) => match ai::detect_ollama_models(
-                    &client,
-                    ollama_base.as_deref(),
-                    false,
-                )
-                .await
-                {
-                    Ok(models) => json!({
-                        "reachable": true,
-                        "base_url": ollama_base.unwrap_or_else(|| "http://127.0.0.1:11434".into()),
-                        "model_count": models.len(),
-                    }),
-                    Err(e) => json!({
-                        "reachable": false,
-                        "base_url": ollama_base.unwrap_or_else(|| "http://127.0.0.1:11434".into()),
-                        "error": e.to_string(),
-                    }),
-                },
+                Ok(client) => {
+                    match ai::detect_ollama_models(&client, ollama_base.as_deref(), false).await {
+                        Ok(models) => json!({
+                            "reachable": true,
+                            "base_url": ollama_base.unwrap_or_else(|| "http://127.0.0.1:11434".into()),
+                            "model_count": models.len(),
+                        }),
+                        Err(e) => json!({
+                            "reachable": false,
+                            "base_url": ollama_base.unwrap_or_else(|| "http://127.0.0.1:11434".into()),
+                            "error": e.to_string(),
+                        }),
+                    }
+                }
                 Err(e) => json!({ "reachable": false, "error": e.message }),
             };
 
@@ -2818,7 +2829,7 @@ async fn cmd_ai(path: &Path, cmd: AiCmd) -> Result<String, AxiError> {
                         "exceeded_policy": policy,
                     }),
                 )
-                .into_toon())
+                .to_toon())
         }
         AiCmd::Usage { days, json } => {
             let conn = open_ro(path)?;
@@ -2851,7 +2862,7 @@ async fn cmd_ai(path: &Path, cmd: AiCmd) -> Result<String, AxiError> {
                 .set("est_usd", round6(summary.cloud_estimated_usd))
                 .set("monthly_limit_usd", round6(summary.monthly_limit_usd))
                 .set("by_task", Value::from(tasks))
-                .into_toon())
+                .to_toon())
         }
     }
 }
@@ -2864,7 +2875,8 @@ fn round6(v: f64) -> f64 {
 fn cmd_stats(path: &Path) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
     let (bytes, articles, feeds) = db::storage_stats(&conn).map_err(db_err)?;
-    let (unread, starred, later, _ai_dedup, _highlights) = db::smart_counts(&conn).map_err(db_err)?;
+    let (unread, starred, later, _ai_dedup, _highlights) =
+        db::smart_counts(&conn).map_err(db_err)?;
     Ok(Doc::new()
         .set(
             "stats",
@@ -2877,7 +2889,7 @@ fn cmd_stats(path: &Path) -> Result<String, AxiError> {
                 "read_later": later,
             }),
         )
-        .into_toon())
+        .to_toon())
 }
 
 fn cmd_admin(path: &Path, cmd: AdminCmd) -> Result<String, AxiError> {
@@ -3381,7 +3393,7 @@ fn render_error(e: &AxiError) -> String {
     let mut d = Doc::new();
     d.set("error", e.message.clone());
     d.help(e.help.clone());
-    d.into_toon()
+    d.to_toon()
 }
 
 #[cfg(test)]

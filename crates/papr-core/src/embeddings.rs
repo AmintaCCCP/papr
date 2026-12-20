@@ -23,9 +23,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
 #[cfg(feature = "builtin-embeddings")]
 use std::sync::Mutex;
+use std::sync::{Arc, RwLock};
 use tokio::io::AsyncWriteExt;
 
 /// Stable id stored in `article_embeddings.model_id` for the built-in engine.
@@ -169,12 +169,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// The text handed to the model for one article: title + source + the first
 /// 1200 characters of body. One article = one vector (no chunking). The
 /// `passage:` prefix is E5-specific; Ollama models must get the raw text.
-pub fn build_passage_input(
-    title: &str,
-    feed_title: &str,
-    body_text: &str,
-    is_e5: bool,
-) -> String {
+pub fn build_passage_input(title: &str, feed_title: &str, body_text: &str, is_e5: bool) -> String {
     let body = truncate_chars(body_text.trim(), 1200);
     if is_e5 {
         format!("passage: {title} — {feed_title}\n{body}")
@@ -207,9 +202,9 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
         return 0.0;
     }
     let mut acc = [0.0f32; 8];
-    let mut chunks_a = a.chunks_exact(8);
-    let mut chunks_b = b.chunks_exact(8);
-    for (ca, cb) in chunks_a.by_ref().zip(chunks_b.by_ref()) {
+    let (chunks_a, rem_a) = a.as_chunks::<8>();
+    let (chunks_b, rem_b) = b.as_chunks::<8>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
         acc[0] += ca[0] * cb[0];
         acc[1] += ca[1] * cb[1];
         acc[2] += ca[2] * cb[2];
@@ -220,7 +215,7 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
         acc[7] += ca[7] * cb[7];
     }
     let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7]);
-    for (x, y) in chunks_a.remainder().iter().zip(chunks_b.remainder()) {
+    for (x, y) in rem_a.iter().zip(rem_b.iter()) {
         sum += x * y;
     }
     sum
@@ -432,9 +427,9 @@ fn environment() -> AppResult<ort::environment::Environment> {
     // concurrent callers wait for the first result; on a real failure the slot
     // stays empty, so the next call retries.
     static ENV: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
-    let mut slot = ENV.lock().map_err(|_| {
-        AppError::other("ONNX Runtime init lock poisoned")
-    })?;
+    let mut slot = ENV
+        .lock()
+        .map_err(|_| AppError::other("ONNX Runtime init lock poisoned"))?;
     if let Some(env) = slot.as_ref() {
         return Ok(env.clone());
     }
@@ -1438,7 +1433,10 @@ mod tests {
         let first = content_hash_for_embedding("Title", "Feed", "old body");
         let second = content_hash_for_embedding("Title", "Feed", "new body");
         assert_ne!(first, second);
-        assert_eq!(first, content_hash_for_embedding("Title", "Feed", "old body"));
+        assert_eq!(
+            first,
+            content_hash_for_embedding("Title", "Feed", "old body")
+        );
         // A feed rename changes the passage input, so the hash must change too.
         assert_ne!(
             first,

@@ -669,10 +669,7 @@ fn char_to_byte(boundaries: &[(usize, usize)], offset: usize) -> Option<usize> {
 }
 
 fn byte_to_char(boundaries: &[(usize, usize)], byte: usize) -> Option<usize> {
-    boundaries
-        .iter()
-        .find(|(_, b)| *b == byte)
-        .map(|(c, _)| *c)
+    boundaries.iter().find(|(_, b)| *b == byte).map(|(c, _)| *c)
 }
 
 /// Convert UTF-16 code-unit offsets (DraftJS `content_state` `entityRanges` /
@@ -1258,7 +1255,7 @@ fn card_head(
 /// default allow-list, so this needs no extra permission.
 fn nested_block(tweet: &XNestedTweet) -> String {
     format!(
-        r#"<blockquote class="x-quote">{}{}</blockquote>"#,
+        r#"<blockquote class="x-quote">{}<div class="x-tweet-body">{}</div></blockquote>"#,
         card_head(
             tweet.author_name.as_deref(),
             tweet.handle.as_deref(),
@@ -1266,7 +1263,7 @@ fn nested_block(tweet: &XNestedTweet) -> String {
             tweet.published_at.as_deref(),
             None,
         ),
-        format!(r#"<div class="x-tweet-body">{}</div>"#, tweet.content_html)
+        tweet.content_html,
     )
 }
 
@@ -1823,9 +1820,10 @@ fn is_tco_url(url: &str) -> bool {
         return false;
     };
     !path.is_empty()
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'?' | b'=' | b'&' | b'%' | b'.'))
+        && path.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'/' | b'?' | b'=' | b'&' | b'%' | b'.')
+        })
 }
 
 /// The `data.expanded_url` (or `data.url`) of the LINK entity registered under `key`.
@@ -1868,7 +1866,9 @@ fn render_block_text(
         } else if is_code {
             escape_html_text(text)
         } else {
-            escape_html_text(text).replace("\r\n", "<br/>").replace('\n', "<br/>")
+            escape_html_text(text)
+                .replace("\r\n", "<br/>")
+                .replace('\n', "<br/>")
         };
     }
     ranges.sort_by_key(|(s, e, _)| (*s, std::cmp::Reverse(*e)));
@@ -2512,8 +2512,8 @@ pub async fn extract_query_ids(client: &Client, auth_token: &str, ct0: &str) -> 
         &[("User-Agent".into(), X_USER_AGENT.into())],
     )
     .await?;
-    Ok(extract_query_ids_from_bundle(&main_js)
-        .ok_or_else(|| XError::Parse("queryId: bundle carries no operations".into()))?)
+    extract_query_ids_from_bundle(&main_js)
+        .ok_or_else(|| XError::Parse("queryId: bundle carries no operations".into()))
 }
 
 /// Resolve queryIds: cache → live extraction (writes the cache) → fallback.
@@ -3018,10 +3018,9 @@ mod tests {
         assert_eq!(t.handle, "jack");
         assert_eq!(t.url, "https://x.com/jack/status/111");
         assert!(t.content_html.starts_with(r#"<div class="x-tweet">"#));
-        assert!(
-            t.content_html
-                .contains(r#"<span class="x-handle">@jack</span>"#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"<span class="x-handle">@jack</span>"#));
         assert!(t.content_html.contains(
             r#"<a class="x-permalink" href="https://x.com/jack/status/111">2026-09-13</a>"#
         ));
@@ -3044,10 +3043,9 @@ mod tests {
         // Photo tweet: media placeholder dropped from text, <img> appended.
         let t = &tweets[1];
         assert!(!t.content_html.contains("t.co/pic"));
-        assert!(
-            t.content_html
-                .contains(r#"<img src="https://pbs.twimg.com/media/abc.jpg""#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"<img src="https://pbs.twimg.com/media/abc.jpg""#));
         assert_eq!(t.text, "pic");
         assert_eq!(
             t.image_url.as_deref(),
@@ -3056,10 +3054,9 @@ mod tests {
 
         // Video tweet: highest-bitrate mp4 wins; m3u8 ignored.
         let t = &tweets[2];
-        assert!(
-            t.content_html
-                .contains(r#"<video src="https://video.twimg.com/high.mp4""#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"<video src="https://video.twimg.com/high.mp4""#));
         assert_eq!(
             t.video_url.as_deref(),
             Some("https://video.twimg.com/high.mp4")
@@ -3086,11 +3083,9 @@ mod tests {
         let tweets = parse_user_tweets_json(body, "jack").unwrap();
         assert_eq!(tweets.len(), 1);
         assert_eq!(tweets[0].id, "555");
-        assert!(
-            tweets[0]
-                .content_html
-                .contains(r#"<div class="x-tweet-body">nested text</div>"#)
-        );
+        assert!(tweets[0]
+            .content_html
+            .contains(r#"<div class="x-tweet-body">nested text</div>"#));
     }
 
     /// A retweet entry: the timeline entry belongs to the retweeter, the
@@ -3108,10 +3103,9 @@ mod tests {
 
         // The retweeter owns the entry, marked with the RT chip...
         assert!(t.content_html.contains(r#"<span class="x-chip">RT</span>"#));
-        assert!(
-            t.content_html
-                .contains(r#"<span class="x-handle">@jack</span>"#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"<span class="x-handle">@jack</span>"#));
         assert!(t.retweeted.is_some());
         // ...and the redundant "RT @...: " body is gone: exactly one body
         // renders, and it is the nested one.
@@ -3126,10 +3120,9 @@ mod tests {
         assert_eq!(nested.author_name.as_deref(), Some("Display Name"));
         assert_eq!(nested.url, "https://x.com/origauthor/status/900");
         assert!(t.content_html.contains(r#"<blockquote class="x-quote">"#));
-        assert!(
-            t.content_html
-                .contains(r#"href="https://x.com/origauthor/status/900">2026-09-12</a>"#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"href="https://x.com/origauthor/status/900">2026-09-12</a>"#));
         assert!(
             t.content_html
                 .contains(r#"original words <a href="https://example.com/orig" data-orig-text="https://t.co/orig">"#)
@@ -3156,10 +3149,9 @@ mod tests {
         // The author's own words stay visible above the quoted block.
         assert_eq!(t.content_html.matches("x-tweet-body").count(), 2);
         assert!(t.content_html.contains("my commentary"));
-        assert!(
-            t.content_html
-                .contains(r#"href="https://x.com/quotedperson/status/777">2026-09-11</a>"#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"href="https://x.com/quotedperson/status/777">2026-09-11</a>"#));
         // A quote is not a retweet: no RT chip, and the snippet keeps the
         // author's commentary.
         assert!(!t.content_html.contains("x-chip"));
@@ -3274,10 +3266,9 @@ mod tests {
         let t = &tweets[0];
         assert!(t.content_html.contains("note full text"));
         assert!(!t.content_html.contains("t.co/pic"));
-        assert!(
-            t.content_html
-                .contains(r#"<img src="https://pbs.twimg.com/media/fallback.jpg""#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"<img src="https://pbs.twimg.com/media/fallback.jpg""#));
         assert_eq!(
             t.image_url.as_deref(),
             Some("https://pbs.twimg.com/media/fallback.jpg")
@@ -3342,10 +3333,9 @@ mod tests {
         let tweets = parse_user_tweets_json(&body, "jack").unwrap();
         let t = &tweets[0];
         assert!(t.content_html.contains("我自己的推荐语"));
-        assert!(
-            !t.content_html
-                .contains("<a href=\"https://x.com/jack/status/903\">标题</a>")
-        );
+        assert!(!t
+            .content_html
+            .contains("<a href=\"https://x.com/jack/status/903\">标题</a>"));
         assert_eq!(t.text, "我自己的推荐语");
     }
 
@@ -3374,10 +3364,9 @@ mod tests {
         let tweets = parse_user_tweets_json(&body, "jack").unwrap();
         let t = &tweets[0];
         assert!(t.text.contains("推荐阅读"));
-        assert!(
-            !t.content_html
-                .contains("<a href=\"https://x.com/jack/status/904\">标题</a>")
-        );
+        assert!(!t
+            .content_html
+            .contains("<a href=\"https://x.com/jack/status/904\">标题</a>"));
     }
 
     #[test]
@@ -3411,10 +3400,9 @@ mod tests {
         assert_eq!(t.id, "905");
         assert!(t.content_html.contains("wrapped 的完整长文正文"));
         assert!(!t.content_html.contains("截断的开头"));
-        assert!(
-            t.content_html
-                .contains(r#"<span class="x-handle">@jack</span>"#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"<span class="x-handle">@jack</span>"#));
         assert_eq!(t.url, "https://x.com/jack/status/905");
     }
 
@@ -3486,11 +3474,9 @@ mod tests {
         let t = &tweets[0];
         let nested = t.retweeted.as_ref().unwrap();
         assert_eq!(nested.id, "900");
-        assert!(
-            nested
-                .content_html
-                .contains("<a href=\"https://x.com/origauthor/status/900\">原文标题</a>")
-        );
+        assert!(nested
+            .content_html
+            .contains("<a href=\"https://x.com/origauthor/status/900\">原文标题</a>"));
         assert!(!nested.content_html.contains("t.co/art"));
         assert_eq!(t.text, "原文标题");
     }
@@ -3523,10 +3509,9 @@ mod tests {
         assert_eq!(tweets.len(), 1);
         let t = &tweets[0];
         assert_eq!(t.text, "空正文标题");
-        assert!(
-            t.content_html
-                .contains("<a href=\"https://x.com/jack/status/908\">空正文标题</a>")
-        );
+        assert!(t
+            .content_html
+            .contains("<a href=\"https://x.com/jack/status/908\">空正文标题</a>"));
     }
 
     #[test]
@@ -3562,10 +3547,9 @@ mod tests {
         let t = &tweets[0];
         assert!(!t.content_html.contains("t.co/pic"));
         assert!(!t.text.contains("t.co/pic"));
-        assert!(
-            t.content_html
-                .contains(r#"<img src="https://pbs.twimg.com/media/only-ext.jpg""#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"<img src="https://pbs.twimg.com/media/only-ext.jpg""#));
     }
 
     #[test]
@@ -3596,14 +3580,17 @@ mod tests {
             href: Some("https://example.com".into()),
         }];
         let html = render_tweet_html(full_text, &entities, &[]);
-        assert!(html.starts_with("😀 <a href=\"https://example.com\">https://example.com</a>i there"));
+        assert!(
+            html.starts_with("😀 <a href=\"https://example.com\">https://example.com</a>i there")
+        );
         let text = tweet_plain_text(full_text, &entities);
         assert_eq!(text, "😀 https://example.comi there");
 
         // Regression from live payload: multiple astral emojis before a t.co
         // link must slice the exact t.co range rather than shifting left by the
         // extra UTF-16 surrogate units.
-        let live_text = "感谢 @quanruzhuoxiu   ，我们持续发货🚢\n\n关注我们 👉 https://t.co/WtckFYQ20q";
+        let live_text =
+            "感谢 @quanruzhuoxiu   ，我们持续发货🚢\n\n关注我们 👉 https://t.co/WtckFYQ20q";
         let live_entities = vec![TextEntity {
             start: 37,
             end: 60,
@@ -3745,7 +3732,7 @@ mod tests {
         );
         assert!(state.enriched_for("dick").is_empty());
         // The emptied entry disappears from the blob (no pending candidates).
-        assert!(state.enriched_articles.get("dick").is_none());
+        assert!(!state.enriched_articles.contains_key("dick"));
         // Pruning an unknown handle is a no-op.
         state.prune_enriched_to_page("nope", &["x"], false);
         assert!(state.enriched_for("nope").is_empty());
@@ -3824,10 +3811,9 @@ mod tests {
         assert!(quoted.content_html.contains("quoted words"));
         // The quoted media renders inside the nested block, and the outer
         // commentary stays visible above it.
-        assert!(
-            t.content_html
-                .contains(r#"<img src="https://pbs.twimg.com/media/q.jpg""#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"<img src="https://pbs.twimg.com/media/q.jpg""#));
         assert!(t.content_html.contains("my commentary"));
     }
 
@@ -3950,27 +3936,21 @@ mod tests {
         assert!(article.html.contains("<p>开头<strong>一段</strong></p>"));
         assert!(article.html.contains("<h3>小节标题</h3>"));
         // The blockquote's LINK entity renders as an anchor.
-        assert!(
-            article
-                .html
-                .contains(r#"<blockquote><a href="https://example.com/x">点这里</a></blockquote>"#)
-        );
+        assert!(article
+            .html
+            .contains(r#"<blockquote><a href="https://example.com/x">点这里</a></blockquote>"#));
         // Atomic MEDIA resolves through mediaItems → media_entities.
-        assert!(
-            article
-                .html
-                .contains(r#"<img src="https://pbs.twimg.com/media/inline.jpg""#)
-        );
+        assert!(article
+            .html
+            .contains(r#"<img src="https://pbs.twimg.com/media/inline.jpg""#));
         // The GIF ships as a muted looping mp4 with its poster frame.
         assert!(article.html.contains(
             r#"<video src="https://video.twimg.com/tweet_video/g.mp4" poster="https://pbs.twimg.com/tweet_video_thumb/g.jpg" playsinline loop muted preload="none"></video>"#
         ));
         // Consecutive list items group into one <ul>, and the divider renders.
-        assert!(
-            article
-                .html
-                .contains("<ul><li>列表甲</li><li>列表乙</li></ul>")
-        );
+        assert!(article
+            .html
+            .contains("<ul><li>列表甲</li><li>列表乙</li></ul>"));
         assert!(article.html.contains("<hr/>"));
 
         // The plain text: paragraphs in order, the link expanded, no
@@ -4060,20 +4040,18 @@ mod tests {
         // Card head stays; the body carries the linked title, the cover and
         // the rendered blocks.
         assert!(t.content_html.starts_with(r#"<div class="x-tweet">"#));
-        assert!(
-            t.content_html
-                .contains(r#"<span class="x-handle">@jack</span>"#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"<span class="x-handle">@jack</span>"#));
         assert!(t.content_html.contains(
             r#"<a class="x-article-title" href="https://x.com/jack/status/962">深度长文标题</a>"#
         ));
         assert!(t.content_html.contains(
             r#"<img class="x-article-cover" src="https://pbs.twimg.com/media/cover.jpg""#
         ));
-        assert!(
-            t.content_html
-                .contains(r#"<div class="x-article-body"><p>开头"#)
-        );
+        assert!(t
+            .content_html
+            .contains(r#"<div class="x-article-body"><p>开头"#));
 
         // The snippet reads title + article text; the thumbnail is the cover.
         assert!(t.text.starts_with("深度长文标题\n\n开头一段"));
@@ -4135,7 +4113,11 @@ mod tests {
         let styled = "第一行\n第二行";
         let html_styled = render_block_text(
             styled,
-            vec![(0, styled.chars().map(char::len_utf16).sum(), BlockRange::Bold)],
+            vec![(
+                0,
+                styled.chars().map(char::len_utf16).sum(),
+                BlockRange::Bold,
+            )],
             false,
             false,
         );
@@ -4202,8 +4184,8 @@ mod tests {
         })
         .to_string();
 
-        let tweets = parse_user_tweets_json_with_profile(&body, "jack", Some("  Jack Dorsey  "))
-            .unwrap();
+        let tweets =
+            parse_user_tweets_json_with_profile(&body, "jack", Some("  Jack Dorsey  ")).unwrap();
         assert_eq!(tweets.len(), 4);
         for t in &tweets {
             assert_eq!(t.author_name.as_deref(), Some("Jack Dorsey"));
@@ -4340,7 +4322,8 @@ mod tests {
             1
         );
         assert!(!overlap_html.contains("https://example.comabc"));
-        assert!(overlap_html.contains(r#"<a href="https://example.org" data-orig-text="https://t.co/xyz">"#));
+        assert!(overlap_html
+            .contains(r#"<a href="https://example.org" data-orig-text="https://t.co/xyz">"#));
         let visible_overlap = crate::sanitize::html_to_text(&overlap_html);
         assert!(!visible_overlap.contains("t.co"));
         assert!(!overlap_plain.contains("t.co"));
@@ -4371,7 +4354,8 @@ mod tests {
             ], "media_entities": []}
         });
         let (labeled_html, _) = render_content_state(&labeled_state).unwrap();
-        assert!(labeled_html.contains(r#"<a href="https://example.com">https://t.co/abc (备用入口)</a>"#));
+        assert!(labeled_html
+            .contains(r#"<a href="https://example.com">https://t.co/abc (备用入口)</a>"#));
         assert!(labeled_html.contains(r#"<a href="https://example.net" data-orig-text="https://t.co/def">https://example.net</a>"#));
     }
 }

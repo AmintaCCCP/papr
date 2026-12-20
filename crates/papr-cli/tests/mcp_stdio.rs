@@ -224,9 +224,8 @@ impl McpClient {
         let mut line = String::new();
         let n = self.reader.read_line(&mut line).unwrap();
         assert!(n > 0, "unexpected EOF waiting for JSON-RPC response");
-        serde_json::from_str(line.trim()).unwrap_or_else(|e| {
-            panic!("stdout line was not valid JSON-RPC: {e}\nline: {line:?}")
-        })
+        serde_json::from_str(line.trim())
+            .unwrap_or_else(|e| panic!("stdout line was not valid JSON-RPC: {e}\nline: {line:?}"))
     }
 
     fn close(mut self) -> (std::process::ExitStatus, String) {
@@ -284,10 +283,7 @@ fn stdio_handshake_tool_listing_and_read_only_enforcement() {
     // 3. tools/list in read-only mode omits all write tools and provides strict JSON schemas.
     let tools_resp = client.request(3, "tools/list", json!({}));
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    let names: Vec<&str> = tools
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "list_feeds",
         "list_articles",
@@ -362,11 +358,7 @@ fn read_tools_and_resources_return_accurate_data() {
     let mut client = McpClient::spawn(&seeded.db_path, &[]);
 
     // list_feeds
-    let feeds = parse_tool_json(&client.request(
-        1,
-        "tools/call",
-        json!({ "name": "list_feeds" }),
-    ));
+    let feeds = parse_tool_json(&client.request(1, "tools/call", json!({ "name": "list_feeds" })));
     assert_eq!(feeds["feed_count"], 1);
     assert_eq!(feeds["total_unread"], 2);
     assert_eq!(feeds["by_folder"]["Engineering"][0]["id"], seeded.feed_id);
@@ -410,11 +402,8 @@ fn read_tools_and_resources_return_accurate_data() {
     assert_eq!(search["matches"][0]["id"], seeded.article2_id);
 
     // list_briefings & get_briefing
-    let briefings = parse_tool_json(&client.request(
-        6,
-        "tools/call",
-        json!({ "name": "list_briefings" }),
-    ));
+    let briefings =
+        parse_tool_json(&client.request(6, "tools/call", json!({ "name": "list_briefings" })));
     assert_eq!(briefings["count"], 1);
     assert_eq!(briefings["briefings"][0]["id"], seeded.briefing_id);
 
@@ -439,11 +428,8 @@ fn read_tools_and_resources_return_accurate_data() {
     assert_eq!(highlights["highlights"][0]["id"], seeded.highlight_id);
 
     // list_topics
-    let topics = parse_tool_json(&client.request(
-        9,
-        "tools/call",
-        json!({ "name": "list_topics" }),
-    ));
+    let topics =
+        parse_tool_json(&client.request(9, "tools/call", json!({ "name": "list_topics" })));
     assert_eq!(topics["count"], 1);
     assert_eq!(topics["topics"][0]["id"], seeded.topic_id);
 
@@ -458,14 +444,13 @@ fn read_tools_and_resources_return_accurate_data() {
     assert!(uris.contains(&"papr://overview"));
     assert!(uris.contains(&"papr://briefings/latest"));
 
-    let overview_resp = client.request(
-        11,
-        "resources/read",
-        json!({ "uri": "papr://overview" }),
-    );
-    let overview_json: Value =
-        serde_json::from_str(overview_resp["result"]["contents"][0]["text"].as_str().unwrap())
-            .unwrap();
+    let overview_resp = client.request(11, "resources/read", json!({ "uri": "papr://overview" }));
+    let overview_json: Value = serde_json::from_str(
+        overview_resp["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(overview_json["stats"]["unread"], 2);
     assert_eq!(overview_json["stats"]["briefings"], 1);
 
@@ -474,9 +459,12 @@ fn read_tools_and_resources_return_accurate_data() {
         "resources/read",
         json!({ "uri": format!("papr://article/{}", seeded.article2_id) }),
     );
-    let article_json: Value =
-        serde_json::from_str(article_res["result"]["contents"][0]["text"].as_str().unwrap())
-            .unwrap();
+    let article_json: Value = serde_json::from_str(
+        article_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(article_json["title"], "SQLite WAL Mode Deep Dive");
 
     let missing_res = client.request(
@@ -561,7 +549,9 @@ fn allow_writes_mode_mutates_library_and_coexists_with_concurrent_writer() {
     ));
     assert_eq!(tagged["attached"], true);
 
-    writer_handle.join().expect("concurrent writer thread panicked");
+    writer_handle
+        .join()
+        .expect("concurrent writer thread panicked");
 
     // Verify all mutations persisted cleanly.
     let conn = db::open_reader(&seeded.db_path).unwrap();
@@ -663,11 +653,7 @@ fn briefing_lookup_and_stats_cover_more_than_the_list_window() {
     assert_eq!(briefing["id"], oldest_id);
     assert_eq!(briefing["title"], "Briefing 0");
 
-    let stats = parse_tool_json(&client.request(
-        2,
-        "tools/call",
-        json!({ "name": "get_stats" }),
-    ));
+    let stats = parse_tool_json(&client.request(2, "tools/call", json!({ "name": "get_stats" })));
     assert_eq!(stats["briefings"], 105);
 
     let (status, _) = client.close();

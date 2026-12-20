@@ -255,7 +255,11 @@ fn empty_missing_duplicate_and_chunked_hydration_edge_cases() {
             tx.execute(
                 "INSERT INTO article_ai_tags (article_id, tag_norm, tag_display)
                  VALUES (?1, ?2, ?3)",
-                params![article_id, format!("a-second-{idx}"), format!("Second {idx}")],
+                params![
+                    article_id,
+                    format!("a-second-{idx}"),
+                    format!("Second {idx}")
+                ],
             )
             .unwrap();
         }

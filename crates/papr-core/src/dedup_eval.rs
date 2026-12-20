@@ -30,10 +30,10 @@
 use crate::ai::DEDUP_CLUSTER_MAX_TOKENS;
 use crate::db::{DedupCandidateRow, DedupStage1Candidate};
 use crate::dedup::{
-    PreclusterConfig, ValidatedCluster, build_stage1_batch_prompt, build_stage1_user_prompt,
-    merge_validated_clusters, plan_stage1_batches, stage1_batch_max_tokens,
+    build_stage1_batch_prompt, build_stage1_user_prompt, merge_validated_clusters,
+    plan_stage1_batches, stage1_batch_max_tokens, PreclusterConfig, ValidatedCluster,
 };
-use crate::embeddings::{BUILTIN_E5_DIM, dot_product, l2_normalize};
+use crate::embeddings::{dot_product, l2_normalize, BUILTIN_E5_DIM};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -1100,7 +1100,10 @@ fn unordered_pairs(ids: &[i64]) -> HashSet<(i64, i64)> {
     pairs
 }
 
-pub fn score_clusters(dataset: &[EvalArticle], predicted: &[ValidatedCluster]) -> ClusteringMetrics {
+pub fn score_clusters(
+    dataset: &[EvalArticle],
+    predicted: &[ValidatedCluster],
+) -> ClusteringMetrics {
     let mut truth_groups: HashMap<String, Vec<i64>> = HashMap::new();
     let mut truth_label_of: HashMap<i64, String> = HashMap::new();
     let mut lang_of: HashMap<i64, &'static str> = HashMap::new();
@@ -1115,7 +1118,10 @@ pub fn score_clusters(dataset: &[EvalArticle], predicted: &[ValidatedCluster]) -
             .truth_cluster
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("singleton:{}", art.row.id));
-        truth_groups.entry(label.clone()).or_default().push(art.row.id);
+        truth_groups
+            .entry(label.clone())
+            .or_default()
+            .push(art.row.id);
         truth_label_of.insert(art.row.id, label);
     }
 
@@ -1155,9 +1161,9 @@ pub fn score_clusters(dataset: &[EvalArticle], predicted: &[ValidatedCluster]) -
     }
     // Every unclustered article is its own singleton cluster in the partition.
     for art in dataset {
-        if !pred_cluster_of.contains_key(&art.row.id) {
+        if let std::collections::hash_map::Entry::Vacant(e) = pred_cluster_of.entry(art.row.id) {
             let c_idx = pred_partition.len();
-            pred_cluster_of.insert(art.row.id, c_idx);
+            e.insert(c_idx);
             pred_partition.push(vec![art.row.id]);
         }
     }
@@ -1465,10 +1471,8 @@ pub fn evaluate_hybrid(
             .iter()
             .filter_map(|id| row_by_id.get(id).copied().cloned())
             .collect();
-        let projected_batch: Vec<DedupStage1Candidate> = batch_rows
-            .iter()
-            .map(DedupStage1Candidate::from)
-            .collect();
+        let projected_batch: Vec<DedupStage1Candidate> =
+            batch_rows.iter().map(DedupStage1Candidate::from).collect();
         let prompt = build_stage1_batch_prompt(&projected_batch, batch.lead_chars);
         input_tokens += estimate_tokens(&prompt);
         let (clusters, out_toks, truncated) =
@@ -1495,8 +1499,7 @@ pub fn evaluate_hybrid(
         candidate_count: dataset.len(),
         embedded_count: plan.embedded_count,
         pruned_singletons: plan.pruned_singleton_ids.len(),
-        singleton_pruning_rate: (plan.pruned_singleton_ids.len() as f64)
-            / (true_singletons as f64),
+        singleton_pruning_rate: (plan.pruned_singleton_ids.len() as f64) / (true_singletons as f64),
         stage1_batches: plan.batches.len(),
         max_batch_size: plan
             .batches
@@ -1631,11 +1634,19 @@ mod tests {
         let vecs = generate_narrow_cone_vectors(&ds, 42);
         let (mean, sd) = pairwise_cosine_stats(&vecs);
         // Confirm our synthetic cone matches empirical e5-small anisotropy (~0.841 ± 0.031).
-        assert!(mean > 0.78 && mean < 0.90, "expected narrow cone mean, got {mean}");
+        assert!(
+            mean > 0.78 && mean < 0.90,
+            "expected narrow cone mean, got {mean}"
+        );
         assert!(sd > 0.01 && sd < 0.08, "expected narrow cone sd, got {sd}");
 
         let base = evaluate_baseline(&ds);
-        let hybrid = evaluate_hybrid("hybrid_calibrated", &ds, &vecs, &PreclusterConfig::default());
+        let hybrid = evaluate_hybrid(
+            "hybrid_calibrated",
+            &ds,
+            &vecs,
+            &PreclusterConfig::default(),
+        );
         let fallback = evaluate_hybrid(
             "disabled_embeddings_fallback",
             &ds,
@@ -1682,6 +1693,10 @@ mod tests {
         );
         assert!(hybrid.max_batch_size <= crate::dedup::STAGE1_MAX_BATCH_SIZE);
         assert!(hybrid.pruned_singletons > 0);
-        assert!(hybrid.pairwise_f1 > 0.85, "got F1={:.3}", hybrid.pairwise_f1);
+        assert!(
+            hybrid.pairwise_f1 > 0.85,
+            "got F1={:.3}",
+            hybrid.pairwise_f1
+        );
     }
 }
