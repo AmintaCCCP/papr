@@ -362,6 +362,9 @@ describe("Reader YouTube jump-to-time transcript", () => {
       const bar = container.querySelector(".reader-yt-bar");
       expect(bar?.getAttribute("data-state")).toBe("showing");
       expect(bar?.textContent).toContain("Showing transcript");
+      const status = bar?.querySelector(".reader-yt-bar-status");
+      expect(status?.getAttribute("role")).toBe("status");
+      expect(status?.getAttribute("aria-live")).toBe("polite");
       expect(bar?.querySelector(".reader-yt-bar-action")?.textContent).toBe(
         "Show description",
       );

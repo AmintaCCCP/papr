@@ -3497,6 +3497,12 @@ button.art:focus-visible { outline: 2px solid var(--accent); outline-offset: -2p
 .reader-content {
   animation: rc-in .3s ease-out;
 }
+/* While the mini-player is docked, the article must not create a transform
+   containing block for the fixed-position player (rc-in is only .3s but deep
+   scroll restores can dock inside that window). */
+.reader-scroll.has-yt-docked .reader-content {
+  animation: none;
+}
 @keyframes rc-in {
   0%   { transform: translateY(8px); }
   100% { transform: none; }
@@ -8977,4 +8983,3 @@ mark.hl-mark-pulse {
   animation: hl-mark-pulse 1.3s ease-out;
   border-radius: 2px;
 }
-

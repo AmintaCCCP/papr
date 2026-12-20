@@ -2234,7 +2234,6 @@ function Reader({ onToast }: Props) {
         if (!entry) return;
         if (entry.isIntersecting) {
           setYtSlotAbove(false);
-          setYtMiniDismissed(false);
         } else {
           const rootTop = entry.rootBounds?.top ?? 0;
           setYtSlotAbove(entry.boundingClientRect.bottom <= rootTop);
@@ -3538,7 +3537,11 @@ function Reader({ onToast }: Props) {
                       className={`reader-yt-bar reader-yt-bar--${barState}`}
                       data-state={barState}
                     >
-                      <span className="reader-yt-bar-status">
+                      <span
+                        className="reader-yt-bar-status"
+                        role="status"
+                        aria-live="polite"
+                      >
                         <span
                           className="reader-yt-bar-dot"
                           aria-hidden="true"
