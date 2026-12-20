@@ -113,7 +113,11 @@ pub(crate) async fn run_integration_with_state(
     // receives is a real summary instead of the plain-text excerpt fallback.
     // A failure fails the whole send loudly rather than silently saving a
     // non-summary description.
+    // Eagle only sends image URLs; it ignores the description entirely. Skip
+    // the on-demand AI summary so "use AI summary as description" cannot make
+    // an Eagle image save fail or stall on a needless LLM call.
     if use_ai_summary
+        && kind != "eagle"
         && article
             .ai_summary
             .as_deref()
@@ -1334,8 +1338,9 @@ fn build_eagle_payload(
 
 /// Validate Eagle's JSON response (`{ "status": "success" }`).
 fn parse_eagle_response(body: &str) -> AppResult<()> {
-    let v = parse_json(body)
-        .ok_or_else(|| AppError::coded_detail("eagleFailed", "Eagle returned a non-JSON response"))?;
+    let v = parse_json(body).ok_or_else(|| {
+        AppError::coded_detail("eagleFailed", "Eagle returned a non-JSON response")
+    })?;
     if v.get("status").and_then(Value::as_str) == Some("success") {
         return Ok(());
     }
@@ -1358,11 +1363,7 @@ fn parse_eagle_response(body: &str) -> AppResult<()> {
 }
 
 /// POST a prepared payload to Eagle's `/api/item/addFromURLs` endpoint.
-async fn send_to_eagle(
-    client: &Client,
-    endpoint: Option<&str>,
-    payload: &Value,
-) -> AppResult<()> {
+async fn send_to_eagle(client: &Client, endpoint: Option<&str>, payload: &Value) -> AppResult<()> {
     let url = eagle_add_from_urls_endpoint(endpoint)?;
     let local_client = if is_loopback_url(&url) {
         reqwest::Client::builder()
@@ -1873,9 +1874,15 @@ mod tests {
         );
         assert!(eagle_add_from_urls_endpoint(Some("ftp://localhost:41595")).is_err());
         assert!(eagle_add_from_urls_endpoint(Some("not-a-url")).is_err());
-        assert!(is_loopback_url("http://localhost:41595/api/item/addFromURLs"));
-        assert!(is_loopback_url("http://127.0.0.1:41595/api/item/addFromURLs"));
-        assert!(!is_loopback_url("https://eagle.example.com/api/item/addFromURLs"));
+        assert!(is_loopback_url(
+            "http://localhost:41595/api/item/addFromURLs"
+        ));
+        assert!(is_loopback_url(
+            "http://127.0.0.1:41595/api/item/addFromURLs"
+        ));
+        assert!(!is_loopback_url(
+            "https://eagle.example.com/api/item/addFromURLs"
+        ));
     }
 
     #[test]
@@ -1989,8 +1996,8 @@ mod tests {
         assert!(parse_eagle_response(r#"{"status":"success"}"#).is_ok());
         assert!(parse_eagle_response(r#"{"status":"success","data":["id1"]}"#).is_ok());
 
-        let err = parse_eagle_response(r#"{"status":"error","message":"Library not open"}"#)
-            .unwrap_err();
+        let err =
+            parse_eagle_response(r#"{"status":"error","message":"Library not open"}"#).unwrap_err();
         assert_eq!(err.code_str(), "eagleFailed");
         assert!(err.to_string().contains("Library not open"));
 
