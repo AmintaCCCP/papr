@@ -411,7 +411,11 @@ fn cookie_assignments(scripts: &[&str], scheme_https: bool) -> Vec<(String, Stri
             let Some(after) = after_kw[name.len()..].trim_start().strip_prefix('=') else {
                 continue;
             };
-            if let Some(close) = after.trim_start().strip_prefix('[').and_then(|b| b.find(']')) {
+            if let Some(close) = after
+                .trim_start()
+                .strip_prefix('[')
+                .and_then(|b| b.find(']'))
+            {
                 // `NAME=["str","str",…]` — comma-separated string literals
                 // only; one non-literal fails the whole array.
                 let body = &after.trim_start()[1..1 + close];
@@ -924,8 +928,7 @@ pub async fn get(client: &Client, url: &str) -> AppResult<(Vec<u8>, Option<Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        charset_from_content_type, charset_from_html, decode_html, js_redirect_target,
-        ChallengeHop,
+        charset_from_content_type, charset_from_html, decode_html, js_redirect_target, ChallengeHop,
     };
 
     #[test]
@@ -940,8 +943,9 @@ mod tests {
         assert_eq!(
             js_redirect_target(page, "https://www.freedidi.com/feed"),
             Some(ChallengeHop {
-                target: "https://www.freedidi.com/feed?_hgk=j9eff67319cf33ad0.1794633424.GVaSebtYlv"
-                    .into(),
+                target:
+                    "https://www.freedidi.com/feed?_hgk=j9eff67319cf33ad0.1794633424.GVaSebtYlv"
+                        .into(),
                 cookies: vec![],
             })
         );
@@ -969,10 +973,16 @@ mod tests {
         assert_eq!(js_redirect_target(cross, "https://example.com/feed"), None);
         let loopback =
             b"<html><script>location.replace('http://127.0.0.1:9222/admin')</script></html>";
-        assert_eq!(js_redirect_target(loopback, "https://example.com/feed"), None);
+        assert_eq!(
+            js_redirect_target(loopback, "https://example.com/feed"),
+            None
+        );
         let downgraded =
             b"<html><script>location.replace('http://example.com/feed')</script></html>";
-        assert_eq!(js_redirect_target(downgraded, "https://example.com/feed"), None);
+        assert_eq!(
+            js_redirect_target(downgraded, "https://example.com/feed"),
+            None
+        );
     }
 
     #[test]
@@ -1019,7 +1029,10 @@ location.replace(location.href)</script></html>";
         let with_method = b"<html><script>var p=[\"x\"];\
 document.cookie=\"a=\"+p[0]+\"; path=/\";\
 location.replace(location.href.split('?')[0])</script></html>";
-        assert_eq!(js_redirect_target(with_method, "https://example.com/feed"), None);
+        assert_eq!(
+            js_redirect_target(with_method, "https://example.com/feed"),
+            None
+        );
         let typo = b"<html><script>var p=[\"x\"];document.cookie=\"a=\"+p[0]+\"; path=/\";\
 location.replace(location.hrefs)</script></html>";
         assert_eq!(js_redirect_target(typo, "https://example.com/feed"), None);
@@ -1045,7 +1058,10 @@ location.replace(location.href)</script></html>";
         let stale_array = b"<html><script>var p=[\"old\"];var p=[unknown()];\
 document.cookie=\"a=\"+p[0]+\"; path=/\";\
 location.replace(location.href)</script></html>";
-        assert_eq!(js_redirect_target(stale_array, "https://example.com/feed"), None);
+        assert_eq!(
+            js_redirect_target(stale_array, "https://example.com/feed"),
+            None
+        );
         // A successful re-declaration still overwrites.
         let redone = b"<html><script>var p=[\"old\"];var p=[\"new\"];\
 document.cookie=\"a=\"+p[0]+\"; path=/\";\
@@ -1090,7 +1106,10 @@ location.replace(location.href)</script></html>";
         let hop = js_redirect_target(bare, "https://example.com/feed").expect("challenge");
         assert_eq!(
             hop.cookies,
-            vec![("hg_pass".to_string(), "s4b9a83ced553a27f.1794935".to_string())]
+            vec![(
+                "hg_pass".to_string(),
+                "s4b9a83ced553a27f.1794935".to_string()
+            )]
         );
         // A name re-set by a later assignment keeps the last value, in
         // first-seen order.
@@ -1113,7 +1132,10 @@ location.replace(location.href)</script></html>";
         let control = b"<html><script>var p=[\"1\\n2\"];\
 document.cookie=\"a=\"+p[0]+\"; path=/\";\
 location.replace(location.href)</script></html>";
-        assert_eq!(js_redirect_target(control, "https://example.com/feed"), None);
+        assert_eq!(
+            js_redirect_target(control, "https://example.com/feed"),
+            None
+        );
     }
 
     #[test]

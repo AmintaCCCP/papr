@@ -572,9 +572,8 @@ impl EngineManager {
         struct NpmLatest {
             version: String,
         }
-        let parsed: NpmLatest = serde_json::from_slice(&buf).map_err(|e| {
-            AppError::other(format!("rsshub engine: parse registry metadata: {e}"))
-        })?;
+        let parsed: NpmLatest = serde_json::from_slice(&buf)
+            .map_err(|e| AppError::other(format!("rsshub engine: parse registry metadata: {e}")))?;
         let latest_version = parsed.version.trim().to_string();
         if latest_version.is_empty() {
             return Err(AppError::other(
@@ -941,7 +940,9 @@ pub fn loopback_client() -> &'static reqwest::Client {
 const ENGINE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn is_regular_file(path: &Path) -> bool {
-    path.symlink_metadata().map(|m| m.is_file()).unwrap_or(false)
+    path.symlink_metadata()
+        .map(|m| m.is_file())
+        .unwrap_or(false)
 }
 
 fn is_executable_regular_file(path: &Path) -> bool {
@@ -1088,9 +1089,8 @@ fn swap_browser_dir_and_manifest(
 
     let had_browser = browser_dir.exists();
     if had_browser {
-        std::fs::rename(&browser_dir, &backup_browser).map_err(|e| {
-            AppError::other(format!("rsshub engine: backup existing browser: {e}"))
-        })?;
+        std::fs::rename(&browser_dir, &backup_browser)
+            .map_err(|e| AppError::other(format!("rsshub engine: backup existing browser: {e}")))?;
     }
 
     if let Err(e) = std::fs::rename(staging_browser, &browser_dir)
@@ -1534,7 +1534,9 @@ async fn read_bun_version(bun_bin: &Path) -> AppResult<String> {
     }
     let ver = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if ver.is_empty() {
-        return Err(AppError::other("rsshub engine: bun --version returned empty"));
+        return Err(AppError::other(
+            "rsshub engine: bun --version returned empty",
+        ));
     }
     Ok(ver)
 }
@@ -1749,9 +1751,10 @@ fn extract_bun_from_zip(zip_path: &Path, dest_bin: &Path, expected_name: &str) -
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755)).map_err(
-                    |e| AppError::other(format!("rsshub engine: chmod bun binary: {e}")),
-                )?;
+                std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| {
+                        AppError::other(format!("rsshub engine: chmod bun binary: {e}"))
+                    })?;
             }
             if dest_bin.symlink_metadata().is_ok() {
                 let _ = std::fs::remove_file(dest_bin);
@@ -2011,7 +2014,10 @@ mod tests {
     fn extract_bun_from_zip_extracts_only_bun_and_guards_zip_slip() {
         let root = temp_root("zip-extract");
         let zip_path = root.join("bun.zip");
-        let dest_bin = root.join("install").join("bin").join(EngineManager::bun_filename());
+        let dest_bin = root
+            .join("install")
+            .join("bin")
+            .join(EngineManager::bun_filename());
 
         let good_zip = make_zip_bytes(&[
             ("bun-darwin-aarch64/README.md", b"ignored"),
@@ -2026,13 +2032,11 @@ mod tests {
         assert!(!root.join("install").join("bin").join("README.md").exists());
 
         // Zip-slip / path traversal entry must be rejected.
-        let evil_zip = make_zip_bytes(&[(
-            &format!("../../{}", EngineManager::bun_filename()),
-            b"evil",
-        )]);
+        let evil_zip =
+            make_zip_bytes(&[(&format!("../../{}", EngineManager::bun_filename()), b"evil")]);
         std::fs::write(&zip_path, evil_zip).unwrap();
-        let err = extract_bun_from_zip(&zip_path, &dest_bin, EngineManager::bun_filename())
-            .unwrap_err();
+        let err =
+            extract_bun_from_zip(&zip_path, &dest_bin, EngineManager::bun_filename()).unwrap_err();
         assert!(err.to_string().contains("unsafe path"));
 
         std::fs::remove_dir_all(&root).unwrap();
@@ -2045,7 +2049,8 @@ mod tests {
         let install_root = root.join("install");
         std::fs::create_dir_all(install_root.join("bin")).unwrap();
 
-        let fake_bun = "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.2.3\"; exit 0; fi\n";
+        let fake_bun =
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.2.3\"; exit 0; fi\n";
         let good_zip_bytes = make_zip_bytes(&[(
             &format!("bun-linux-x64/{}", EngineManager::bun_filename()),
             fake_bun.as_bytes(),
@@ -2254,7 +2259,15 @@ mod tests {
             .await
             .unwrap();
         let none_str = String::from_utf8_lossy(&out_none.stdout);
-        for key in ["HTTP_PROXY=", "HTTPS_PROXY=", "ALL_PROXY=", "http_proxy=", "https_proxy=", "all_proxy=", "PROXY_URI="] {
+        for key in [
+            "HTTP_PROXY=",
+            "HTTPS_PROXY=",
+            "ALL_PROXY=",
+            "http_proxy=",
+            "https_proxy=",
+            "all_proxy=",
+            "PROXY_URI=",
+        ] {
             assert!(!none_str.contains(key), "unexpected {key} in None mode");
         }
     }
@@ -2283,12 +2296,20 @@ mod tests {
         let client = reqwest::Client::new();
 
         // An npm spec (alias / remote source) is rejected before reaching bun.
-        for bad in ["npm:evil@1.0.0", "git+https://evil", "file:/tmp/x", "2.5.0/x"] {
+        for bad in [
+            "npm:evil@1.0.0",
+            "git+https://evil",
+            "file:/tmp/x",
+            "2.5.0/x",
+        ] {
             let err = mgr
                 .install_or_update(&client, false, &EngineProxyMode::None, Some(bad))
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("invalid rsshub version"), "{bad}: {err}");
+            assert!(
+                err.to_string().contains("invalid rsshub version"),
+                "{bad}: {err}"
+            );
         }
 
         // Confirmed 2.6.0 but the registry resolved 2.5.0.
@@ -2390,7 +2411,8 @@ mod tests {
             Some(dir.join("browser").to_str().unwrap())
         );
         assert_eq!(
-            env.get("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD").map(String::as_str),
+            env.get("PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD")
+                .map(String::as_str),
             Some("1")
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2537,9 +2559,15 @@ mod tests {
             build_bun_download_sources("bun-darwin-aarch64.zip", true, Some(("bun-v1.4.5", &sha)));
         assert_eq!(cn_verified.len(), 2);
         assert!(cn_verified[0].url.starts_with(BUN_CN_MIRROR_PREFIX));
-        assert_eq!(cn_verified[0].expected_sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            cn_verified[0].expected_sha256.as_deref(),
+            Some(sha.as_str())
+        );
         assert!(cn_verified[1].url.starts_with(BUN_GITHUB_TAG_DOWNLOAD_BASE));
-        assert_eq!(cn_verified[1].expected_sha256.as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            cn_verified[1].expected_sha256.as_deref(),
+            Some(sha.as_str())
+        );
 
         // Without an official SHA-256, CN mirror must be skipped.
         let cn_unverified = build_bun_download_sources("bun-darwin-aarch64.zip", true, None);
@@ -2566,27 +2594,25 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             listener.set_nonblocking(true).unwrap();
             let (tx, rx) = std::sync::mpsc::channel();
-            let handle = std::thread::spawn(move || {
-                loop {
-                    if rx.try_recv().is_ok() {
-                        return;
+            let handle = std::thread::spawn(move || loop {
+                if rx.try_recv().is_ok() {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let _ = std::io::Read::read(&mut stream, &mut buf);
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
+                        let _ = std::io::Write::write_all(&mut stream, &body);
                     }
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let mut buf = [0u8; 4096];
-                            let _ = std::io::Read::read(&mut stream, &mut buf);
-                            let head = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            let _ = std::io::Write::write_all(&mut stream, head.as_bytes());
-                            let _ = std::io::Write::write_all(&mut stream, &body);
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => return,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
                     }
+                    Err(_) => return,
                 }
             });
             TinyServer {

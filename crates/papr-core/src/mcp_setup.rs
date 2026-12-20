@@ -533,28 +533,15 @@ fn inspect_one_client(
             path_env,
         ),
         IntegrationKind::SessionStartHook => match target {
-            ClientTarget::Claude => inspect_claude_code_client(
-                &config_file,
-                collapsed,
-                installed,
-                cli_path,
-                path_env,
-            ),
-            ClientTarget::Codex => inspect_codex_client(
-                home,
-                &config_file,
-                collapsed,
-                installed,
-                cli_path,
-                path_env,
-            ),
-            ClientTarget::OpenCode => inspect_opencode_client(
-                &config_file,
-                collapsed,
-                installed,
-                cli_path,
-                path_env,
-            ),
+            ClientTarget::Claude => {
+                inspect_claude_code_client(&config_file, collapsed, installed, cli_path, path_env)
+            }
+            ClientTarget::Codex => {
+                inspect_codex_client(home, &config_file, collapsed, installed, cli_path, path_env)
+            }
+            ClientTarget::OpenCode => {
+                inspect_opencode_client(&config_file, collapsed, installed, cli_path, path_env)
+            }
             _ => unreachable!(),
         },
     }
@@ -779,8 +766,8 @@ fn inspect_codex_client(
         if let Some(cmd) = h.get("command").and_then(|c| c.as_str()) {
             if is_papr_command(cmd) {
                 let binary_valid = is_configured_command_valid(cmd, path_env, cli_path);
-                let cfg_text = std::fs::read_to_string(home.join(".codex/config.toml"))
-                    .unwrap_or_default();
+                let cfg_text =
+                    std::fs::read_to_string(home.join(".codex/config.toml")).unwrap_or_default();
                 let hooks_feature_enabled = ensure_codex_hooks(&cfg_text).is_none();
                 status.configured = true;
                 status.configured_command = Some(cmd.to_string());
@@ -993,8 +980,7 @@ fn install_codex_at(home: &Path, bin: &str) -> Result<InstallResult, String> {
         if text.trim().is_empty() {
             json!({})
         } else {
-            serde_json::from_str(&text)
-                .map_err(|e| format!("hooks.json is not valid JSON: {e}"))?
+            serde_json::from_str(&text).map_err(|e| format!("hooks.json is not valid JSON: {e}"))?
         }
     } else {
         json!({})
@@ -1151,8 +1137,7 @@ fn install_mcp_json_at(
     let collapsed = collapse_path_with_home(file, home);
 
     let mut root: Value = if file.exists() {
-        let text =
-            std::fs::read_to_string(file).map_err(|e| format!("read {collapsed}: {e}"))?;
+        let text = std::fs::read_to_string(file).map_err(|e| format!("read {collapsed}: {e}"))?;
         if text.trim().is_empty() {
             json!({})
         } else {
@@ -1177,8 +1162,8 @@ fn install_mcp_json_at(
         mcp_server_entry(bin, allow_writes, db_override),
     );
 
-    let pretty = serde_json::to_string_pretty(&root)
-        .map_err(|e| format!("serialize {collapsed}: {e}"))?;
+    let pretty =
+        serde_json::to_string_pretty(&root).map_err(|e| format!("serialize {collapsed}: {e}"))?;
     std::fs::write(file, pretty + "\n").map_err(|e| format!("write {collapsed}: {e}"))?;
 
     let action = if existed { "updated" } else { "installed" };
@@ -1304,11 +1289,8 @@ mod tests {
 
     #[test]
     fn mcp_snippet_includes_optional_db_override() {
-        let snippet = mcp_config_snippet(
-            "papr",
-            false,
-            Some(std::path::Path::new("/tmp/custom.db")),
-        );
+        let snippet =
+            mcp_config_snippet("papr", false, Some(std::path::Path::new("/tmp/custom.db")));
         assert_eq!(snippet["mcpServers"]["papr"]["command"], "papr");
         assert_eq!(
             snippet["mcpServers"]["papr"]["args"],
@@ -1328,7 +1310,14 @@ mod tests {
         // Cursor: installed & configured (read-only) with valid binary.
         install_client_at(home, ClientTarget::Cursor, &cli_str, false, None).unwrap();
         // Windsurf: installed & configured with stale binary path -> NeedsUpdate.
-        install_client_at(home, ClientTarget::Windsurf, "/nonexistent/papr", true, None).unwrap();
+        install_client_at(
+            home,
+            ClientTarget::Windsurf,
+            "/nonexistent/papr",
+            true,
+            None,
+        )
+        .unwrap();
         // Claude Code: installed & configured with valid binary.
         install_client_at(home, ClientTarget::Claude, &cli_str, false, None).unwrap();
         // Codex: installed directory only, not configured yet.
@@ -1340,14 +1329,7 @@ mod tests {
         assert_eq!(report.cli_path.as_deref(), Some(cli_str.as_str()));
         assert_eq!(report.clients.len(), 6);
 
-        let by_id = |id: ClientTarget| {
-            report
-                .clients
-                .iter()
-                .find(|c| c.id == id)
-                .unwrap()
-                .clone()
-        };
+        let by_id = |id: ClientTarget| report.clients.iter().find(|c| c.id == id).unwrap().clone();
 
         let cursor = by_id(ClientTarget::Cursor);
         assert!(cursor.installed);
@@ -1403,7 +1385,11 @@ mod tests {
         assert_eq!(codex1.status, ClientState::Configured);
 
         // Disabling [features].hooks in config.toml should trigger NeedsUpdate.
-        std::fs::write(home.join(".codex/config.toml"), "[features]\nhooks = false\n").unwrap();
+        std::fs::write(
+            home.join(".codex/config.toml"),
+            "[features]\nhooks = false\n",
+        )
+        .unwrap();
         let report2 = inspect_clients_with(home, Some(&cli_str), None, false);
         let codex2 = report2
             .clients
@@ -1454,8 +1440,14 @@ mod tests {
         let broken = "{ not valid json";
         std::fs::write(&file, broken).unwrap();
 
-        let err = install_client_at(home, ClientTarget::Cursor, "/usr/local/bin/papr", false, None)
-            .unwrap_err();
+        let err = install_client_at(
+            home,
+            ClientTarget::Cursor,
+            "/usr/local/bin/papr",
+            false,
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("not valid JSON"));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
 

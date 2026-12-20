@@ -39,9 +39,9 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(not(unix))]
 use std::net::UdpSocket;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -304,7 +304,8 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
             if existing.port == port {
                 let mut pc = existing.pair_code.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
-                let pair = active_pair_code(&pc, now).unwrap_or_else(|| mint_pair_code(&mut pc, now));
+                let pair =
+                    active_pair_code(&pc, now).unwrap_or_else(|| mint_pair_code(&mut pc, now));
                 return Ok(build_status(
                     true,
                     port,
@@ -480,7 +481,9 @@ pub async fn web_server_status(state: State<'_, AppState>) -> AppResult<WebServe
 }
 
 #[tauri::command]
-pub async fn web_server_refresh_pair_code(state: State<'_, AppState>) -> AppResult<WebServerStatus> {
+pub async fn web_server_refresh_pair_code(
+    state: State<'_, AppState>,
+) -> AppResult<WebServerStatus> {
     let _op = state.web_server_lock.lock().await;
     let refreshed = {
         let guard = state.web_server.lock().unwrap_or_else(|e| e.into_inner());
@@ -509,7 +512,10 @@ pub async fn web_server_start(
 }
 
 #[tauri::command]
-pub async fn web_server_stop(app: AppHandle, state: State<'_, AppState>) -> AppResult<WebServerStatus> {
+pub async fn web_server_stop(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<WebServerStatus> {
     let _op = state.web_server_lock.lock().await;
     // Persist the disabled flag first: if that write fails we return an error
     // and leave the server running, so runtime and saved state still agree —
@@ -611,7 +617,9 @@ fn is_global_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn validate_and_resolve_public_url(raw: &str) -> AppResult<(url::Url, String, Vec<SocketAddr>)> {
+async fn validate_and_resolve_public_url(
+    raw: &str,
+) -> AppResult<(url::Url, String, Vec<SocketAddr>)> {
     let parsed = url::Url::parse(raw).map_err(|_| AppError::other("Invalid image URL"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(AppError::other("Unsupported image URL scheme"));
@@ -620,7 +628,10 @@ async fn validate_and_resolve_public_url(raw: &str) -> AppResult<(url::Url, Stri
         .host_str()
         .ok_or_else(|| AppError::other("Image URL missing host"))?
         .to_string();
-    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") || host.ends_with(".local") {
+    if host.eq_ignore_ascii_case("localhost")
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
         return Err(AppError::other("Localhost image URL blocked"));
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
@@ -943,7 +954,9 @@ fn parse_query_params(raw: Option<&str>) -> HashMap<String, String> {
     map
 }
 
-async fn read_json_body<T: for<'de> Deserialize<'de>>(req: Request<Incoming>) -> Result<T, AppError> {
+async fn read_json_body<T: for<'de> Deserialize<'de>>(
+    req: Request<Incoming>,
+) -> Result<T, AppError> {
     let is_json = req
         .headers()
         .get(header::CONTENT_TYPE)
@@ -1001,7 +1014,10 @@ fn sniff_image_mime(bytes: &[u8], url: &str) -> &'static str {
         let trimmed = std::str::from_utf8(&bytes[..bytes.len().min(256)])
             .unwrap_or("")
             .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-        if trimmed.starts_with("<svg") || trimmed.starts_with("<?xml") || url.to_ascii_lowercase().contains(".svg") {
+        if trimmed.starts_with("<svg")
+            || trimmed.starts_with("<?xml")
+            || url.to_ascii_lowercase().contains(".svg")
+        {
             "image/svg+xml"
         } else {
             "application/octet-stream"
@@ -1024,7 +1040,10 @@ fn dedup_err_resp(err: AppError) -> Resp {
         "dedupAlreadyRunning" => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     };
-    json_resp(status, &json!({ "error": err.to_string(), "code": err.code_str() }))
+    json_resp(
+        status,
+        &json!({ "error": err.to_string(), "code": err.code_str() }),
+    )
 }
 
 /// Start a dedup run and return its id. Returns as soon as the job is
@@ -1082,7 +1101,10 @@ async fn dedup_start(
     let run_id = random_code(24);
     let cancel = Arc::new(papr_core::ai::CancelSignal::new());
     {
-        let mut job = state.dedup_web_job.lock().unwrap_or_else(|e| e.into_inner());
+        let mut job = state
+            .dedup_web_job
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         *job = Some(DedupWebJob {
             run_id: run_id.clone(),
             cancel: Arc::clone(&cancel),
@@ -1103,7 +1125,8 @@ async fn dedup_start(
     let guard = DedupRunGuard(Arc::clone(&state.dedup_running));
     tauri::async_runtime::spawn(async move {
         let _guard = guard; // releases the lock when this task ends, however it ends
-        let result = dedup_run_web(app_task.clone(), run_id_task.clone(), query, cancel.clone()).await;
+        let result =
+            dedup_run_web(app_task.clone(), run_id_task.clone(), query, cancel.clone()).await;
         let state = app_task.state::<AppState>();
         match result {
             Ok(()) => {}
@@ -1130,7 +1153,10 @@ async fn dedup_start(
 
 fn dedup_status(app: &AppHandle, run_id: &str) -> Option<Value> {
     let state = app.state::<AppState>();
-    let job = state.dedup_web_job.lock().unwrap_or_else(|e| e.into_inner());
+    let job = state
+        .dedup_web_job
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let job = job.as_ref().filter(|j| j.run_id == run_id)?;
     Some(json!({
         "phase": job.phase.as_str(),
@@ -1253,9 +1279,19 @@ async fn handle_request(
     if method == Method::GET {
         match path.as_str() {
             "/" | "/index.html" => {
-                return Ok(text_resp(StatusCode::OK, "text/html; charset=utf-8", INDEX_HTML));
+                return Ok(text_resp(
+                    StatusCode::OK,
+                    "text/html; charset=utf-8",
+                    INDEX_HTML,
+                ));
             }
-            "/styles.css" => return Ok(text_resp(StatusCode::OK, "text/css; charset=utf-8", STYLES_CSS)),
+            "/styles.css" => {
+                return Ok(text_resp(
+                    StatusCode::OK,
+                    "text/css; charset=utf-8",
+                    STYLES_CSS,
+                ))
+            }
             "/app.js" => {
                 return Ok(text_resp(
                     StatusCode::OK,
@@ -1271,16 +1307,32 @@ async fn handle_request(
                 ))
             }
             "/apple-touch-icon.png" => {
-                return Ok(asset_resp("image/png", APPLE_TOUCH_ICON_PNG, "public, max-age=86400"))
+                return Ok(asset_resp(
+                    "image/png",
+                    APPLE_TOUCH_ICON_PNG,
+                    "public, max-age=86400",
+                ))
             }
             "/icon-128.png" => {
-                return Ok(asset_resp("image/png", ICON_128_PNG, "public, max-age=86400"))
+                return Ok(asset_resp(
+                    "image/png",
+                    ICON_128_PNG,
+                    "public, max-age=86400",
+                ))
             }
             "/icon-512.png" => {
-                return Ok(asset_resp("image/png", ICON_512_PNG, "public, max-age=86400"))
+                return Ok(asset_resp(
+                    "image/png",
+                    ICON_512_PNG,
+                    "public, max-age=86400",
+                ))
             }
             "/icon.svg" => {
-                return Ok(asset_resp("image/svg+xml", ICON_SVG, "public, max-age=86400"))
+                return Ok(asset_resp(
+                    "image/svg+xml",
+                    ICON_SVG,
+                    "public, max-age=86400",
+                ))
             }
             _ => {}
         }
@@ -1305,7 +1357,10 @@ async fn handle_request(
                     serde_json::to_vec(&json!({ "token": expected_token })).unwrap(),
                 )))
                 .unwrap(),
-            Ok(_) => json_resp(StatusCode::UNAUTHORIZED, &json!({ "error": "Invalid or expired pairing code" })),
+            Ok(_) => json_resp(
+                StatusCode::UNAUTHORIZED,
+                &json!({ "error": "Invalid or expired pairing code" }),
+            ),
             Err(e) => err_resp(e),
         });
     }
@@ -1367,7 +1422,11 @@ async fn handle_request(
         // ── Image proxy (SSRF-safe + SVG sandboxed + private cache) ──
         (Method::GET, "/api/image") => {
             let Some(url) = params.get("url").cloned().filter(|u| !u.is_empty()) else {
-                return Ok(text_resp(StatusCode::BAD_REQUEST, "text/plain", "missing url"));
+                return Ok(text_resp(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain",
+                    "missing url",
+                ));
             };
             let page_url = params.get("pageUrl").cloned();
             match fetch_public_image_bytes(&url, page_url.as_deref()).await {
@@ -1415,10 +1474,7 @@ async fn handle_request(
             };
             match dedup_status(&app, run_id) {
                 Some(v) => json_resp(StatusCode::OK, &v),
-                None => json_resp(
-                    StatusCode::NOT_FOUND,
-                    &json!({ "error": "unknown runId" }),
-                ),
+                None => json_resp(StatusCode::NOT_FOUND, &json!({ "error": "unknown runId" })),
             }
         }
         (Method::POST, "/api/dedup/cancel") => {
@@ -1444,10 +1500,9 @@ async fn handle_request(
                             sig.cancel();
                             json_resp(StatusCode::OK, &json!({ "ok": true }))
                         }
-                        None => json_resp(
-                            StatusCode::NOT_FOUND,
-                            &json!({ "error": "unknown runId" }),
-                        ),
+                        None => {
+                            json_resp(StatusCode::NOT_FOUND, &json!({ "error": "unknown runId" }))
+                        }
                     }
                 }
                 Err(e) => err_resp(e),
@@ -1704,7 +1759,9 @@ fn builtin_ready(key: &str, cfg: &Value) -> bool {
                 && clean_opt(cfg.get("token")).is_some()
                 && clean_opt(cfg.get("collection")).is_some()
         }
-        "readeck" => clean_opt(cfg.get("endpoint")).is_some() && clean_opt(cfg.get("token")).is_some(),
+        "readeck" => {
+            clean_opt(cfg.get("endpoint")).is_some() && clean_opt(cfg.get("token")).is_some()
+        }
         "zotero" => clean_opt(cfg.get("userId")).is_some() && clean_opt(cfg.get("token")).is_some(),
         "obsidian" => clean_opt(cfg.get("vaultPath")).is_some(),
         _ => false,
@@ -1755,7 +1812,11 @@ fn safe_integration_list(raw: Option<&str>) -> Value {
     json!({ "useAiSummary": use_ai_summary, "items": items })
 }
 
-async fn api_run_integration(app: &AppHandle, article_id: i64, target_id: &str) -> AppResult<Value> {
+async fn api_run_integration(
+    app: &AppHandle,
+    article_id: i64,
+    target_id: &str,
+) -> AppResult<Value> {
     let state = app.state::<AppState>();
     let target_id = target_id.to_string();
     let (kind, use_ai_summary, config) = state
@@ -1846,7 +1907,13 @@ fn reader_typography_setting(conn: &rusqlite::Connection) -> Value {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, ';' | '{' | '}' | '\\' | '"' | '\'' | '`' | '(' | ')' | '<' | '>'))
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    ';' | '{' | '}' | '\\' | '"' | '\'' | '`' | '(' | ')' | '<' | '>'
+                )
+        })
         .take(80)
         .collect::<String>()
         .trim()
@@ -1896,46 +1963,46 @@ fn reader_typography_setting(conn: &rusqlite::Connection) -> Value {
 
 async fn api_bootstrap_from_pool(db: &db::DbPool) -> AppResult<Value> {
     db.read(|conn| -> AppResult<Value> {
-            let folders = db::list_folders(conn)?;
-            let feeds = db::list_feeds(conn)?;
-            let (unread, starred, read_later, ai_dedup, highlights) = db::smart_counts(conn)?;
-            let language = db::get_setting(conn, "language")
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "zh".to_string());
-            let translate_engine = db::get_setting(conn, "translate_engine")
-                .ok()
-                .flatten()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "llm".to_string());
-            let translate_target_lang = translate_target_lang(conn);
-            let integrations_raw = db::get_setting(conn, "integrations").ok().flatten();
-            let integrations = safe_integration_list(integrations_raw.as_deref());
-            let reader_typography = reader_typography_setting(conn);
+        let folders = db::list_folders(conn)?;
+        let feeds = db::list_feeds(conn)?;
+        let (unread, starred, read_later, ai_dedup, highlights) = db::smart_counts(conn)?;
+        let language = db::get_setting(conn, "language")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "zh".to_string());
+        let translate_engine = db::get_setting(conn, "translate_engine")
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "llm".to_string());
+        let translate_target_lang = translate_target_lang(conn);
+        let integrations_raw = db::get_setting(conn, "integrations").ok().flatten();
+        let integrations = safe_integration_list(integrations_raw.as_deref());
+        let reader_typography = reader_typography_setting(conn);
 
-            Ok(json!({
-                "folders": folders,
-                "feeds": feeds,
-                "counts": {
-                    "unread": unread,
-                    "starred": starred,
-                    "readLater": read_later,
-                    "aiDedup": ai_dedup,
-                    "highlights": highlights,
-                },
-                "language": language,
-                "translateEngine": translate_engine,
-                "translateTargetLang": translate_target_lang,
-                "integrations": integrations,
-                "readerTypography": reader_typography,
-                // The SPA hides the dedup button unless the desktop owner opted in.
-                "dedupEnabled": db::get_setting(conn, "lan_dedup_enabled")
-                    .ok()
-                    .flatten()
-                    .is_some_and(|v| v == "1"),
-            }))
-        })
-        .await
+        Ok(json!({
+            "folders": folders,
+            "feeds": feeds,
+            "counts": {
+                "unread": unread,
+                "starred": starred,
+                "readLater": read_later,
+                "aiDedup": ai_dedup,
+                "highlights": highlights,
+            },
+            "language": language,
+            "translateEngine": translate_engine,
+            "translateTargetLang": translate_target_lang,
+            "integrations": integrations,
+            "readerTypography": reader_typography,
+            // The SPA hides the dedup button unless the desktop owner opted in.
+            "dedupEnabled": db::get_setting(conn, "lan_dedup_enabled")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v == "1"),
+        }))
+    })
+    .await
 }
 
 async fn api_summarize(app: &AppHandle, article_id: i64) -> AppResult<String> {
@@ -2161,13 +2228,30 @@ mod tests {
         assert_eq!(code2.len(), 12);
         assert_eq!(secs2, PAIR_CODE_TTL.as_secs());
 
-        let status = build_status(true, DEFAULT_PORT, Some("stable-token-12345678".into()), Some((code2.clone(), secs2)));
+        let status = build_status(
+            true,
+            DEFAULT_PORT,
+            Some("stable-token-12345678".into()),
+            Some((code2.clone(), secs2)),
+        );
         assert!(status.running);
         assert_eq!(status.token.as_deref(), Some("stable-token-12345678"));
-        assert_eq!(status.pair_code_expires_in_secs, Some(PAIR_CODE_TTL.as_secs()));
-        assert!(status.url.as_deref().unwrap().contains(&format!("?pair={code2}")));
+        assert_eq!(
+            status.pair_code_expires_in_secs,
+            Some(PAIR_CODE_TTL.as_secs())
+        );
+        assert!(status
+            .url
+            .as_deref()
+            .unwrap()
+            .contains(&format!("?pair={code2}")));
 
-        let consumed_status = build_status(true, DEFAULT_PORT, Some("stable-token-12345678".into()), None);
+        let consumed_status = build_status(
+            true,
+            DEFAULT_PORT,
+            Some("stable-token-12345678".into()),
+            None,
+        );
         assert_eq!(consumed_status.pair_code_expires_in_secs, None);
         assert!(!consumed_status.url.as_deref().unwrap().contains("?pair="));
 
@@ -2193,10 +2277,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let db_path = std::env::temp_dir().join(format!(
-            "papr-web-etag-{}-{nanos}.db",
-            std::process::id()
-        ));
+        let db_path =
+            std::env::temp_dir().join(format!("papr-web-etag-{}-{nanos}.db", std::process::id()));
         let pool = db::DbPool::open_with_readers(&db_path, 2).unwrap();
 
         // 1. Initial GET /api/bootstrap -> 200 OK with weak ETag and Cache-Control: no-cache.

@@ -25,13 +25,13 @@
 use crate::db;
 use crate::error::{AppError, AppResult};
 use crate::ingestion::fetch;
-use crate::ingestion::parsers::x;
 use crate::ingestion::parse;
+use crate::ingestion::parsers::x;
 use crate::ingestion::rsshub;
 use crate::opml::ImportedFeed;
-use reqwest::Client;
 use reqwest::header::ACCEPT;
 use reqwest::header::AUTHORIZATION;
+use reqwest::Client;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use url::Url;
@@ -226,15 +226,22 @@ pub async fn fetch_list(client: &Client, input: &str, token: Option<&str>) -> Ap
         }
         StatusCode::NOT_FOUND => return Err(AppError::code("foloListNotFound")),
         s if !s.is_success() => {
-            return Err(AppError::other(format!("folo api error: HTTP {}", s.as_u16())));
+            return Err(AppError::other(format!(
+                "folo api error: HTTP {}",
+                s.as_u16()
+            )));
         }
         _ => {}
     }
     let bytes = fetch::read_capped(resp).await?;
     let parsed: ListsResponse = serde_json::from_slice(&bytes)
         .map_err(|e| AppError::other(format!("invalid folo response: {e}")))?;
-    let data = parsed.data.ok_or_else(|| AppError::code("foloListNotFound"))?;
-    let list = data.list.ok_or_else(|| AppError::code("foloListNotFound"))?;
+    let data = parsed
+        .data
+        .ok_or_else(|| AppError::code("foloListNotFound"))?;
+    let list = data
+        .list
+        .ok_or_else(|| AppError::code("foloListNotFound"))?;
     let feeds: Vec<FoloFeed> = list
         .feeds
         .into_iter()
@@ -332,7 +339,11 @@ fn map_twitter_route(route: &str) -> Option<String> {
 /// the preview card and the import rows so the two never disagree.
 pub fn display_title(feed: &FoloFeed) -> &str {
     let title = feed.title.trim();
-    if title.is_empty() { feed.url.as_str() } else { title }
+    if title.is_empty() {
+        feed.url.as_str()
+    } else {
+        title
+    }
 }
 
 /// Convert a fetched list into OPML-shaped rows ready for
@@ -411,7 +422,9 @@ pub fn import_feeds(
 
 #[cfg(test)]
 mod tests {
-    use super::{convert_feed_url, parse_list_ref, to_imported, FeedConversion, FoloFeed, FoloList};
+    use super::{
+        convert_feed_url, parse_list_ref, to_imported, FeedConversion, FoloFeed, FoloList,
+    };
 
     #[test]
     fn parses_share_links() {
@@ -458,7 +471,10 @@ mod tests {
     fn rejects_non_list_input() {
         assert_eq!(parse_list_ref(""), None);
         assert_eq!(parse_list_ref("https://github.com/RSSNext/Folo"), None);
-        assert_eq!(parse_list_ref("https://app.folo.is/share/lists/abc123"), None);
+        assert_eq!(
+            parse_list_ref("https://app.folo.is/share/lists/abc123"),
+            None
+        );
         assert_eq!(parse_list_ref("follow://add?type=list"), None);
         assert_eq!(parse_list_ref("xurl://twitter/user/a"), None);
         assert_eq!(parse_list_ref("12345"), None);
@@ -508,9 +524,7 @@ mod tests {
         // engine route, query included.
         assert_eq!(
             convert_feed_url("rsshub://twitter/user/shao__meng?exclude_replies=1", true),
-            FeedConversion::Keep(
-                "rsshub://twitter/user/shao__meng?exclude_replies=1".to_string()
-            )
+            FeedConversion::Keep("rsshub://twitter/user/shao__meng?exclude_replies=1".to_string())
         );
         // Same for fragments — the rewrite must not strip them either.
         assert_eq!(

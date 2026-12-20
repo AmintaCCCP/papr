@@ -55,6 +55,21 @@ pnpm test
 
 The Cargo workspace root (`Cargo.toml`) includes three members: `src-tauri`, `crates/papr-core`, and `crates/papr-cli`. Run these commands from the repository root before committing or opening a pull request. The GitHub Actions `rust` job in `.github/workflows/ci.yml` enforces these checks across all workspace members.
 
+### Format & Lint (rustfmt + Clippy)
+
+- **Check formatting across all workspace crates without modifying files:**
+  ```bash
+  cargo fmt --all -- --check
+  ```
+- **Auto-format all Rust files in place:**
+  ```bash
+  cargo fmt --all
+  ```
+- **Run Clippy across all workspace crates and targets (treating warnings as errors):**
+  ```bash
+  cargo clippy --workspace --all-targets -- -D warnings
+  ```
+
 ### Compile & Test
 
 - **Type-check and compile all targets across the workspace (binaries, libraries, tests, examples):**
@@ -71,7 +86,9 @@ The Cargo workspace root (`Cargo.toml`) includes three members: `src-tauri`, `cr
 The `rust` job in `.github/workflows/ci.yml` executes:
 
 ```bash
+cargo fmt --all -- --check
 cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 

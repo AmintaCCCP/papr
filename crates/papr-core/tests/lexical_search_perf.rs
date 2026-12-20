@@ -118,7 +118,10 @@ fn lexical_and_exact_title_20k_benchmark() {
 
     let mixed_med = measure_median(runs, || {
         let hits = search::lexical_search_ranked(&conn, "芯片 AI", 20).unwrap();
-        assert_eq!(hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![chip_ai_id]);
+        assert_eq!(
+            hits.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![chip_ai_id]
+        );
     });
 
     eprintln!(

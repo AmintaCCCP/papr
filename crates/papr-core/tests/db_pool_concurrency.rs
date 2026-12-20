@@ -14,14 +14,20 @@ fn make_article(idx: usize) -> NewArticle {
         url: Some(format!("https://example.com/articles/{idx}")),
         title: format!("Article #{idx}: Async SQLite Pool Concurrency"),
         author: Some("Bench Author".to_string()),
-        summary: Some(format!("Summary for article {idx} discussing Rust and SQLite WAL.")),
+        summary: Some(format!(
+            "Summary for article {idx} discussing Rust and SQLite WAL."
+        )),
         content_html: Some(format!("<p>Body content for article {idx}</p>")),
         body_text: format!(
             "Body content for article {idx}. {}",
             "Lorem ipsum dolor sit amet, consectetur adipiscing elit. ".repeat(8)
         ),
         image_url: None,
-        published_at: Some(format!("2026-04-{:02}T{:02}:00:00+00:00", (idx % 28) + 1, idx % 24)),
+        published_at: Some(format!(
+            "2026-04-{:02}T{:02}:00:00+00:00",
+            (idx % 28) + 1,
+            idx % 24
+        )),
         enclosures: Vec::new(),
     }
 }
@@ -134,7 +140,11 @@ async fn raii_guards_return_connections_on_error_panic_and_cancellation() {
 
     // 1. Error path (reader + writer)
     let read_err = pool
-        .read(|conn| conn.query_row("SELECT * FROM nonexistent_table", [], |r| r.get::<_, i64>(0)))
+        .read(|conn| {
+            conn.query_row("SELECT * FROM nonexistent_table", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        })
         .await;
     assert!(read_err.is_err());
     assert_eq!(pool.available_readers(), pool.reader_count());
@@ -439,7 +449,7 @@ fn tokio_runtime_stays_responsive_during_vacuum_and_embedding_counts() {
 
         // Run vacuum + multiple concurrent embedding_counts calls via DbPool.
         let (vac_res, c1, c2, c3) = tokio::join!(
-            pool.write(|conn| db::vacuum(conn)),
+            pool.write(db::vacuum),
             pool.read(|conn| db::embedding_counts(conn, "bench-model", 0)),
             pool.read(|conn| db::embedding_counts(conn, "bench-model", 0)),
             pool.read(|conn| db::embedding_counts(conn, "bench-model", 0)),
@@ -454,7 +464,10 @@ fn tokio_runtime_stays_responsive_during_vacuum_and_embedding_counts() {
         stop.store(true, Ordering::Relaxed);
         let (ticks, max_jitter) = ticker.await.unwrap();
 
-        assert!(ticks >= 3, "expected ticker to run during DB work, got {ticks} ticks");
+        assert!(
+            ticks >= 3,
+            "expected ticker to run during DB work, got {ticks} ticks"
+        );
         assert!(
             max_jitter < Duration::from_millis(100),
             "Tokio runtime timer jitter was {max_jitter:?} (expected < 100ms)"

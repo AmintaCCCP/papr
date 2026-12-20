@@ -61,7 +61,7 @@ pub fn run(
         "Run `papr setup --print` to print a copyable MCP JSON snippet".into(),
         "Run `papr` to preview the SessionStart unread dashboard".into(),
     ]);
-    Ok(d.into_toon())
+    Ok(d.to_toon())
 }
 
 /// The command an integration should invoke. Prefer the bare name `papr` when it
