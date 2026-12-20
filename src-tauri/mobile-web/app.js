@@ -73,15 +73,18 @@
       briefingAiNotConfigured: "电脑端尚未配置 AI 服务",
       briefingAiEmpty: "AI 返回了空内容，请重试",
       briefingAiIncomplete: "AI 输出被截断，请重试",
-      briefingAiBudget: "本月 AI 预算已用完。请在电脑端调整预算，或等待预算重置",
+      briefingAiBudget:
+        "本月 AI 预算已用完。请在电脑端调整预算，或等待预算重置",
       briefingDays: "近 {{n}} 天",
       briefingDayOne: "近 1 天",
       expandFolder: "展开文件夹",
       collapseFolder: "折叠文件夹",
       pairTitle: "连接电脑端 Papr",
       pairExpiredTitle: "配对二维码已过期",
-      pairExpiredDesc: "该配对码已过期或已被使用。请在电脑端「设置 → 同步」点击「刷新二维码」重新扫码，或粘贴 20 位访问 Token。",
-      pairAuthDesc: "当前会话需要重新配对。请在电脑端「设置 → 同步」刷新二维码，或粘贴 20 位访问 Token。",
+      pairExpiredDesc:
+        "该配对码已过期或已被使用。请在电脑端「设置 → 同步」点击「刷新二维码」重新扫码，或粘贴 20 位访问 Token。",
+      pairAuthDesc:
+        "当前会话需要重新配对。请在电脑端「设置 → 同步」刷新二维码，或粘贴 20 位访问 Token。",
       pairTokenLabel: "访问 Token",
       pairTokenPlaceholder: "输入 20 位访问 Token",
       pairSubmit: "验证并连接",
@@ -99,9 +102,11 @@
       readerLoadErrorTitle: "无法加载文章内容",
       markAllTitle: "全部标为已读",
       markAllConfirmBtn: "确认标为已读",
-      errNetworkOffline: "无法连接电脑端，请确认桌面应用正在运行且处于同一局域网",
+      errNetworkOffline:
+        "无法连接电脑端，请确认桌面应用正在运行且处于同一局域网",
       errTimeout: "请求超时，电脑端可能已休眠或网络较慢",
-      errNoAiKey: "电脑端尚未配置 AI 服务，请在「设置 → AI 与模型」中填写 API Key",
+      errNoAiKey:
+        "电脑端尚未配置 AI 服务，请在「设置 → AI 与模型」中填写 API Key",
       errNoArticleBody: "该文章没有可供处理的正文内容",
       errAiEmpty: "AI 返回了空内容，请重试",
       errAiIncomplete: "AI 输出被截断，请重试",
@@ -209,23 +214,28 @@
       briefingAiNotConfigured: "No AI provider is set up on the desktop",
       briefingAiEmpty: "The AI returned nothing. Try again",
       briefingAiIncomplete: "The AI reply was cut off. Try again",
-      briefingAiBudget: "This month's AI budget is used up. Change the budget on the desktop, or wait for it to reset",
+      briefingAiBudget:
+        "This month's AI budget is used up. Change the budget on the desktop, or wait for it to reset",
       briefingDays: "Last {{n}} days",
       briefingDayOne: "Last 1 day",
       expandFolder: "Expand folder",
       collapseFolder: "Collapse folder",
       pairTitle: "Pair with desktop Papr",
       pairExpiredTitle: "Pairing code expired",
-      pairExpiredDesc: "This QR pairing code has expired or was already used. Click Refresh QR code in desktop Settings → Sync to scan a new one, or paste the 20-character access token below.",
-      pairAuthDesc: "Your session needs to be paired again. Refresh the QR code in desktop Settings → Sync, or paste the 20-character access token below.",
+      pairExpiredDesc:
+        "This QR pairing code has expired or was already used. Click Refresh QR code in desktop Settings → Sync to scan a new one, or paste the 20-character access token below.",
+      pairAuthDesc:
+        "Your session needs to be paired again. Refresh the QR code in desktop Settings → Sync, or paste the 20-character access token below.",
       pairTokenLabel: "Access token",
       pairTokenPlaceholder: "Paste 20-character token",
       pairSubmit: "Connect",
       pairValidating: "Verifying…",
       pairTokenRequired: "Please enter the access token",
-      pairTokenInvalid: "Invalid token. Check the access token in desktop Settings → Sync.",
+      pairTokenInvalid:
+        "Invalid token. Check the access token in desktop Settings → Sync.",
       pairNeededTitle: "Pairing required",
-      pairNeededDesc: "Scan a fresh QR code from desktop Settings or enter your access token.",
+      pairNeededDesc:
+        "Scan a fresh QR code from desktop Settings or enter your access token.",
       pairOpenBtn: "Enter token",
       offlineBanner: "Desktop host unreachable — Papr may be asleep or stopped",
       reconnectingBanner: "Reconnecting to desktop…",
@@ -235,16 +245,22 @@
       readerLoadErrorTitle: "Couldn't load article",
       markAllTitle: "Mark all as read",
       markAllConfirmBtn: "Mark all read",
-      errNetworkOffline: "Could not reach desktop Papr. Make sure it is running on the same network.",
-      errTimeout: "Request timed out. The desktop host may be asleep or unreachable.",
-      errNoAiKey: "No AI provider is configured on desktop. Add an API key in Settings → AI & Models.",
+      errNetworkOffline:
+        "Could not reach desktop Papr. Make sure it is running on the same network.",
+      errTimeout:
+        "Request timed out. The desktop host may be asleep or unreachable.",
+      errNoAiKey:
+        "No AI provider is configured on desktop. Add an API key in Settings → AI & Models.",
       errNoArticleBody: "This article has no body text to process.",
       errAiEmpty: "The AI returned an empty response. Try again.",
       errAiIncomplete: "The AI reply was cut off. Try again.",
-      errAiBudget: "This month's AI budget is used up. Adjust the budget on desktop or wait for it to reset.",
+      errAiBudget:
+        "This month's AI budget is used up. Adjust the budget on desktop or wait for it to reset.",
       errArticleChanged: "The article changed while processing. Try again.",
-      errNoExtractableContent: "Couldn't extract readable content from this page.",
-      errIntegrationUnknown: "This integration is disabled or no longer configured.",
+      errNoExtractableContent:
+        "Couldn't extract readable content from this page.",
+      errIntegrationUnknown:
+        "This integration is disabled or no longer configured.",
       errUnauthorized: "Unauthorized — please pair again.",
       more: "More",
       moreActions: "More Actions",
@@ -328,15 +344,18 @@
       dedupMerged: "{{count}} 件のダイジェストを統合しました",
       dedupNoSimilar: "類似記事は見つかりませんでした",
       dedupFailed: "重複整理に失敗しました",
-      dedupUnsupported: "スター付きとあとで読むでは AI 重複整理を利用できません",
+      dedupUnsupported:
+        "スター付きとあとで読むでは AI 重複整理を利用できません",
       dedupRunning: "重複整理はすでに実行中です",
       dedupCancelled: "重複整理をキャンセルしました",
-      dedupSearchBlocked: "検索中は重複整理を実行できません。検索をクリアしてください",
+      dedupSearchBlocked:
+        "検索中は重複整理を実行できません。検索をクリアしてください",
       dedupDisabled: "モバイル Web の AI 重複整理が無効になっています",
       briefing: "AI ブリーフィング",
       briefingGenerate: "生成",
       briefingGenerating: "生成中…",
-      briefingEmpty: "まだブリーフィングがありません。上の「生成」を押してください。",
+      briefingEmpty:
+        "まだブリーフィングがありません。上の「生成」を押してください。",
       briefingNoArticles: "この範囲に最近の記事がありません",
       briefingScopeAll: "すべての記事",
       briefingScopeUnread: "未読",
@@ -344,26 +363,33 @@
       briefingScopeLabel: "ブリーフィングの範囲",
       briefingAiNotConfigured: "PC 側で AI が設定されていません",
       briefingAiEmpty: "AI の応答が空でした。もう一度お試しください",
-      briefingAiIncomplete: "AI の応答が途中で切れました。もう一度お試しください",
-      briefingAiBudget: "今月の AI 予算を使い切りました。PC 側で予算を変更するか、リセットまでお待ちください",
+      briefingAiIncomplete:
+        "AI の応答が途中で切れました。もう一度お試しください",
+      briefingAiBudget:
+        "今月の AI 予算を使い切りました。PC 側で予算を変更するか、リセットまでお待ちください",
       briefingDays: "過去 {{n}} 日",
       briefingDayOne: "過去 1 日",
       expandFolder: "フォルダを展開",
       collapseFolder: "フォルダを折りたたむ",
       pairTitle: "PC 版 Papr とペアリング",
       pairExpiredTitle: "ペアリングコードの期限切れ",
-      pairExpiredDesc: "この QR ペアリングコードは期限切れまたは使用済みです。PC 側の「設定 → 同期」で「QR コードを更新」を押して再スキャンするか、20 文字のアクセス Token を貼り付けてください。",
-      pairAuthDesc: "再ペアリングが必要です。PC 側の「設定 → 同期」で QR コードを更新するか、20 文字のアクセス Token を貼り付けてください。",
+      pairExpiredDesc:
+        "この QR ペアリングコードは期限切れまたは使用済みです。PC 側の「設定 → 同期」で「QR コードを更新」を押して再スキャンするか、20 文字のアクセス Token を貼り付けてください。",
+      pairAuthDesc:
+        "再ペアリングが必要です。PC 側の「設定 → 同期」で QR コードを更新するか、20 文字のアクセス Token を貼り付けてください。",
       pairTokenLabel: "アクセス Token",
       pairTokenPlaceholder: "20 文字の Token を入力",
       pairSubmit: "接続",
       pairValidating: "確認中…",
       pairTokenRequired: "アクセス Token を入力してください",
-      pairTokenInvalid: "Token が無効です。PC 側の「設定 → 同期」でアクセス Token を確認してください",
+      pairTokenInvalid:
+        "Token が無効です。PC 側の「設定 → 同期」でアクセス Token を確認してください",
       pairNeededTitle: "ペアリングが必要です",
-      pairNeededDesc: "PC 側の設定から新しい QR コードを読み取るか、アクセス Token を入力してください。",
+      pairNeededDesc:
+        "PC 側の設定から新しい QR コードを読み取るか、アクセス Token を入力してください。",
       pairOpenBtn: "Token を入力",
-      offlineBanner: "PC 版 Papr に接続できません（スリープ中または停止中の可能性があります）",
+      offlineBanner:
+        "PC 版 Papr に接続できません（スリープ中または停止中の可能性があります）",
       reconnectingBanner: "PC に再接続中…",
       retry: "再試行",
       retrying: "再試行中…",
@@ -371,14 +397,19 @@
       readerLoadErrorTitle: "記事を読み込めませんでした",
       markAllTitle: "すべて既読にする",
       markAllConfirmBtn: "すべて既読にする",
-      errNetworkOffline: "PC 版 Papr に接続できませんでした。同じネットワーク上で起動しているか確認してください。",
-      errTimeout: "リクエストがタイムアウトしました。PC がスリープ中か応答していない可能性があります。",
-      errNoAiKey: "PC 側で AI サービスが未設定です。「設定 → AI とモデル」で API キーを設定してください。",
+      errNetworkOffline:
+        "PC 版 Papr に接続できませんでした。同じネットワーク上で起動しているか確認してください。",
+      errTimeout:
+        "リクエストがタイムアウトしました。PC がスリープ中か応答していない可能性があります。",
+      errNoAiKey:
+        "PC 側で AI サービスが未設定です。「設定 → AI とモデル」で API キーを設定してください。",
       errNoArticleBody: "この記事には処理できる本文がありません。",
       errAiEmpty: "AI の応答が空でした。もう一度お試しください。",
       errAiIncomplete: "AI の応答が途中で切れました。もう一度お試しください。",
-      errAiBudget: "今月の AI 予算を使い切りました。PC 側で予算を変更するか、リセットまでお待ちください。",
-      errArticleChanged: "処理中に記事の内容が変更されました。もう一度お試しください。",
+      errAiBudget:
+        "今月の AI 予算を使い切りました。PC 側で予算を変更するか、リセットまでお待ちください。",
+      errArticleChanged:
+        "処理中に記事の内容が変更されました。もう一度お試しください。",
       errNoExtractableContent: "このページから本文を抽出できませんでした。",
       errIntegrationUnknown: "この連携は無効か設定が変更されています。",
       errUnauthorized: "認証が必要です。再ペアリングしてください。",
@@ -482,9 +513,10 @@
       const saved = normalizeLang(localStorage.getItem(LANG_KEY));
       if (saved && I18N[saved]) return saved;
     } catch {}
-    const candidates = Array.isArray(navigator.languages) && navigator.languages.length
-      ? navigator.languages
-      : [navigator.language];
+    const candidates =
+      Array.isArray(navigator.languages) && navigator.languages.length
+        ? navigator.languages
+        : [navigator.language];
     for (const c of candidates) {
       const norm = normalizeLang(c);
       if (norm && I18N[norm]) return norm;
@@ -497,7 +529,8 @@
     } catch {}
   }
   function applyDocumentLang(lang) {
-    document.documentElement.lang = lang === "zh" ? "zh-CN" : lang === "ja" ? "ja" : "en";
+    document.documentElement.lang =
+      lang === "zh" ? "zh-CN" : lang === "ja" ? "ja" : "en";
   }
 
   const state = {
@@ -570,7 +603,10 @@
     }
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), actionHref ? 5000 : 2400);
+    toastTimer = setTimeout(
+      () => el.classList.add("hidden"),
+      actionHref ? 5000 : 2400,
+    );
   }
 
   const TOKEN_KEY = "papr_mobile_token";
@@ -628,13 +664,17 @@
     if (/\bnoArticles\b/.test(raw)) return tr("briefingNoArticles");
     if (/\bdedupUnsupportedScope\b/.test(raw)) return tr("dedupUnsupported");
     if (/\bdedupAlreadyRunning\b/.test(raw)) return tr("dedupRunning");
-    if (/\bdedupDisabledOnLan\b|\baiConsentRequired\b/.test(raw)) return tr("dedupDisabled");
-    if (/\bnoExtractableContent\b/.test(raw)) return tr("errNoExtractableContent");
+    if (/\bdedupDisabledOnLan\b|\baiConsentRequired\b/.test(raw))
+      return tr("dedupDisabled");
+    if (/\bnoExtractableContent\b/.test(raw))
+      return tr("errNoExtractableContent");
     if (/\bnoArticleUrl\b/.test(raw)) return tr("noUrl");
     if (/\bintegrationUnknown\b/.test(raw)) return tr("errIntegrationUnknown");
-    if (/\bUnauthorized\b/i.test(raw) || err.status === 401) return tr("errUnauthorized");
+    if (/\bUnauthorized\b/i.test(raw) || err.status === 401)
+      return tr("errUnauthorized");
     if (/AbortError|timed?\s*out/i.test(raw)) return tr("errTimeout");
-    if (/Failed to fetch|NetworkError|Load failed/i.test(raw)) return tr("errNetworkOffline");
+    if (/Failed to fetch|NetworkError|Load failed/i.test(raw))
+      return tr("errNetworkOffline");
     return raw;
   }
 
@@ -648,7 +688,9 @@
     const isOffline = state.connection === "offline";
     const isReconnecting = state.connection === "reconnecting";
     const visible = isOffline || isReconnecting;
-    const text = isReconnecting ? tr("reconnectingBanner") : tr("offlineBanner");
+    const text = isReconnecting
+      ? tr("reconnectingBanner")
+      : tr("offlineBanner");
     const btnLabel = isReconnecting ? tr("retrying") : tr("retry");
     for (const id of ids) {
       const el = $(id);
@@ -671,8 +713,13 @@
     renderConnectionBanners();
   }
 
-  async function fetchWithTimeout(url, options = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
-    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  async function fetchWithTimeout(
+    url,
+    options = {},
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  ) {
+    const controller =
+      typeof AbortController !== "undefined" ? new AbortController() : null;
     let timedOut = false;
     let timer = null;
     if (controller && timeoutMs > 0) {
@@ -689,9 +736,15 @@
       return res;
     } catch (e) {
       if (timedOut || (e && e.name === "AbortError")) {
-        throw makeApiError("Request timeout", { isNetwork: true, isTimeout: true });
+        throw makeApiError("Request timeout", {
+          isNetwork: true,
+          isTimeout: true,
+        });
       }
-      throw makeApiError("Network error", { isNetwork: true, isTimeout: false });
+      throw makeApiError("Network error", {
+        isNetwork: true,
+        isTimeout: false,
+      });
     } finally {
       if (timer) clearTimeout(timer);
     }
@@ -723,11 +776,15 @@
     const submitEl = $("pair-submit");
     const cancelEl = $("pair-cancel");
     if (!titleEl) return;
-    titleEl.textContent = pairReason === "expired" ? tr("pairExpiredTitle") : tr("pairTitle");
-    descEl.textContent = pairReason === "expired" ? tr("pairExpiredDesc") : tr("pairAuthDesc");
+    titleEl.textContent =
+      pairReason === "expired" ? tr("pairExpiredTitle") : tr("pairTitle");
+    descEl.textContent =
+      pairReason === "expired" ? tr("pairExpiredDesc") : tr("pairAuthDesc");
     labelEl.textContent = tr("pairTokenLabel");
     inputEl.placeholder = tr("pairTokenPlaceholder");
-    submitEl.textContent = pairSubmitting ? tr("pairValidating") : tr("pairSubmit");
+    submitEl.textContent = pairSubmitting
+      ? tr("pairValidating")
+      : tr("pairSubmit");
     submitEl.disabled = pairSubmitting;
     cancelEl.textContent = tr("cancel");
   }
@@ -1025,7 +1082,12 @@
     const map = {};
     if (Array.isArray(translatedBlocks)) {
       for (const b of translatedBlocks) {
-        if (b && typeof b.key === "string" && typeof b.html === "string" && b.html.trim()) {
+        if (
+          b &&
+          typeof b.key === "string" &&
+          typeof b.html === "string" &&
+          b.html.trim()
+        ) {
           map[b.key] = b.html;
         }
       }
@@ -1039,14 +1101,19 @@
 
   function hasTranslatedBlocks(article) {
     if (!article) return false;
-    return Object.keys(buildTranslatedBlocksMap(article.translatedBlocks)).length > 0;
+    return (
+      Object.keys(buildTranslatedBlocksMap(article.translatedBlocks)).length > 0
+    );
   }
 
   function bilingualUnwrapSingleContainers(root) {
     let nodes = Array.from(root.childNodes);
     while (true) {
       const elems = nodes.filter((n) => n.nodeType === Node.ELEMENT_NODE);
-      if (elems.length === 1 && BILINGUAL_UNWRAP_TAGS.has(elems[0].tagName.toLowerCase())) {
+      if (
+        elems.length === 1 &&
+        BILINGUAL_UNWRAP_TAGS.has(elems[0].tagName.toLowerCase())
+      ) {
         nodes = Array.from(elems[0].childNodes);
       } else {
         break;
@@ -1061,7 +1128,10 @@
         if ((child.textContent || "").trim().length > 0) return true;
       } else if (child.nodeType === Node.ELEMENT_NODE) {
         const tag = child.tagName.toLowerCase();
-        if (!BILINGUAL_SKIP_TEXT_TAGS.has(tag) && bilingualHasTranslatableText(child)) {
+        if (
+          !BILINGUAL_SKIP_TEXT_TAGS.has(tag) &&
+          bilingualHasTranslatableText(child)
+        ) {
           return true;
         }
       }
@@ -1074,9 +1144,14 @@
     const frag = parser.parseFromString(translatedHtml, "text/html");
     const elems = Array.from(frag.body.children);
     const nonWsText = Array.from(frag.body.childNodes).some(
-      (n) => n.nodeType === Node.TEXT_NODE && (n.textContent || "").trim() !== "",
+      (n) =>
+        n.nodeType === Node.TEXT_NODE && (n.textContent || "").trim() !== "",
     );
-    if (!nonWsText && elems.length === 1 && elems[0].tagName.toLowerCase() === expectedTag) {
+    if (
+      !nonWsText &&
+      elems.length === 1 &&
+      elems[0].tagName.toLowerCase() === expectedTag
+    ) {
       return elems[0].innerHTML;
     }
     return translatedHtml;
@@ -1087,7 +1162,10 @@
     wrap.className = "papr-bilingual-tr";
     wrap.dataset.bilingualKey = key;
     if (/^h[1-6]$/.test(sourceTag)) {
-      wrap.classList.add("papr-bilingual-heading", `papr-bilingual-${sourceTag}`);
+      wrap.classList.add(
+        "papr-bilingual-heading",
+        `papr-bilingual-${sourceTag}`,
+      );
       wrap.innerHTML = bilingualUnwrapMatchingTag(translatedHtml, sourceTag);
     } else if (sourceTag === "li") {
       wrap.classList.add("papr-bilingual-li");
@@ -1105,7 +1183,8 @@
   }
 
   function interleaveBilingualHtml(sourceHtml, blocks) {
-    if (!sourceHtml || !blocks || Object.keys(blocks).length === 0) return sourceHtml;
+    if (!sourceHtml || !blocks || Object.keys(blocks).length === 0)
+      return sourceHtml;
     const doc = new DOMParser().parseFromString(sourceHtml, "text/html");
     const tweetBodies = Array.from(doc.body.querySelectorAll(".x-tweet-body"));
     if (tweetBodies.length > 0) {
@@ -1197,23 +1276,26 @@
   }
 
   function inlineMd(s) {
-    return s
-      .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
-      // Only in-app citations and http(s) links become anchors; anything else
-      // stays plain text, so a feed cannot inject a javascript: URL.
-      .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, text, href) => {
-        if (!/^(https?:\/\/|papr:\/\/article\/\d+$)/i.test(href)) return text;
-        const target = /^https?:/i.test(href)
-          ? ' target="_blank" rel="noopener noreferrer"'
-          : "";
-        return `<a href="${href}"${target}>${text}</a>`;
-      });
+    return (
+      s
+        .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        // Only in-app citations and http(s) links become anchors; anything else
+        // stays plain text, so a feed cannot inject a javascript: URL.
+        .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, text, href) => {
+          if (!/^(https?:\/\/|papr:\/\/article\/\d+$)/i.test(href)) return text;
+          const target = /^https?:/i.test(href)
+            ? ' target="_blank" rel="noopener noreferrer"'
+            : "";
+          return `<a href="${href}"${target}>${text}</a>`;
+        })
+    );
   }
 
   function getActiveIntegrations() {
     const raw = state.integrations;
-    if (!raw || !Array.isArray(raw.items)) return { useAiSummary: false, items: [] };
+    if (!raw || !Array.isArray(raw.items))
+      return { useAiSummary: false, items: [] };
     const names = BUILTIN_NAMES[state.lang] || BUILTIN_NAMES.en;
     const items = raw.items.map((item) => ({
       id: item.id,
@@ -1242,11 +1324,17 @@
     document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
       const f = btn.dataset.font;
       btn.textContent =
-        f === "sans" ? tr("typoSans") : f === "mono" ? tr("typoMono") : tr("typoSerif");
+        f === "sans"
+          ? tr("typoSans")
+          : f === "mono"
+            ? tr("typoMono")
+            : tr("typoSerif");
     });
     document.querySelectorAll("#typo-align-pills .typo-pill").forEach((btn) => {
       btn.textContent =
-        btn.dataset.align === "justify" ? tr("typoAlignJustify") : tr("typoAlignLeft");
+        btn.dataset.align === "justify"
+          ? tr("typoAlignJustify")
+          : tr("typoAlignLeft");
     });
     $("dedup-cancel-btn").textContent = tr("cancel");
     for (const [id, key] of [
@@ -1364,9 +1452,18 @@
     return span;
   }
 
-  function patchFolderGroupEl(groupEl, folder, folderFeeds, isCollapsed, isActive) {
+  function patchFolderGroupEl(
+    groupEl,
+    folder,
+    folderFeeds,
+    isCollapsed,
+    isActive,
+  ) {
     const hasFeeds = folderFeeds.length > 0;
-    const unread = folderFeeds.reduce((sum, f) => sum + (f.unreadCount || 0), 0);
+    const unread = folderFeeds.reduce(
+      (sum, f) => sum + (f.unreadCount || 0),
+      0,
+    );
 
     let rowEl = groupEl.querySelector(":scope > .nav-folder-row");
     if (!rowEl) {
@@ -1379,7 +1476,9 @@
     const firstEl = rowEl.firstElementChild;
     if (hasFeeds) {
       let toggleBtn =
-        firstEl && firstEl.classList.contains("nav-folder-toggle") ? firstEl : null;
+        firstEl && firstEl.classList.contains("nav-folder-toggle")
+          ? firstEl
+          : null;
       if (!toggleBtn) {
         toggleBtn = createFolderToggleEl(folder.id);
         if (firstEl && firstEl.classList.contains("nav-folder-spacer")) {
@@ -1393,7 +1492,9 @@
       if (toggleBtn.getAttribute("aria-expanded") !== expanded) {
         toggleBtn.setAttribute("aria-expanded", expanded);
       }
-      const toggleLabel = isCollapsed ? tr("expandFolder") : tr("collapseFolder");
+      const toggleLabel = isCollapsed
+        ? tr("expandFolder")
+        : tr("collapseFolder");
       if (toggleBtn.getAttribute("aria-label") !== toggleLabel) {
         toggleBtn.setAttribute("aria-label", toggleLabel);
       }
@@ -1486,7 +1587,11 @@
       { kind: "unread", label: tr("unread"), count: state.counts.unread },
       { kind: "all", label: tr("all"), count: "" },
       { kind: "starred", label: tr("starred"), count: state.counts.starred },
-      { kind: "readLater", label: tr("readLater"), count: state.counts.readLater },
+      {
+        kind: "readLater",
+        label: tr("readLater"),
+        count: state.counts.readLater,
+      },
       { kind: "aiDedup", label: tr("dedup"), count: state.counts.aiDedup },
     ];
     for (const s of smart) {
@@ -1531,7 +1636,8 @@
       for (const folder of state.folders) {
         const folderFeeds = state.feeds.filter((f) => f.folderId === folder.id);
         const hasFeeds = folderFeeds.length > 0;
-        const isCollapsed = hasFeeds && Boolean(state.collapsedFolders[String(folder.id)]);
+        const isCollapsed =
+          hasFeeds && Boolean(state.collapsedFolders[String(folder.id)]);
         const key = `folder:${folder.id}`;
         let groupEl = existing.get(key);
         if (!groupEl) {
@@ -1565,7 +1671,12 @@
         const key = `feed:${feed.id}`;
         let itemEl = existing.get(key);
         if (!itemEl) itemEl = createNavButton("feed", feed.id, "");
-        patchNavButton(itemEl, feed.title, feed.unreadCount, isAct("feed", feed.id));
+        patchNavButton(
+          itemEl,
+          feed.title,
+          feed.unreadCount,
+          isAct("feed", feed.id),
+        );
         desired.push(itemEl);
       }
     }
@@ -1659,7 +1770,8 @@
         bookmarkEl.remove();
       }
 
-      if (timeEl) setTextIfChanged(timeEl, relTime(a.publishedAt || a.fetchedAt));
+      if (timeEl)
+        setTextIfChanged(timeEl, relTime(a.publishedAt || a.fetchedAt));
     }
 
     if (body) {
@@ -1813,12 +1925,18 @@
     const progressEl = $("reader-progress");
     const topBtn = $("reader-back-to-top");
     if (!scrollEl || !fillEl || !progressEl || !topBtn) return;
-    const maxScroll = Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight);
+    const maxScroll = Math.max(
+      0,
+      scrollEl.scrollHeight - scrollEl.clientHeight,
+    );
     const pct =
-      maxScroll > 0 ? Math.min(100, Math.max(0, (scrollEl.scrollTop / maxScroll) * 100)) : 0;
+      maxScroll > 0
+        ? Math.min(100, Math.max(0, (scrollEl.scrollTop / maxScroll) * 100))
+        : 0;
     fillEl.style.width = `${pct.toFixed(1)}%`;
     progressEl.setAttribute("aria-valuenow", String(Math.round(pct)));
-    const showTop = maxScroll > 0 && scrollEl.scrollTop >= scrollEl.clientHeight;
+    const showTop =
+      maxScroll > 0 && scrollEl.scrollTop >= scrollEl.clientHeight;
     topBtn.classList.toggle("hidden", !showTop);
   }
 
@@ -1845,7 +1963,9 @@
     state.translationMode = mode;
 
     const sourceHtml =
-      a.extractedHtml || a.contentHtml || `<p>${escapeHtml(a.summary || "")}</p>`;
+      a.extractedHtml ||
+      a.contentHtml ||
+      `<p>${escapeHtml(a.summary || "")}</p>`;
     let rawBody = sourceHtml;
     if (mode === "bilingual") {
       rawBody = interleaveBilingualHtml(sourceHtml, blocksMap);
@@ -1856,8 +1976,10 @@
 
     const origTitle = (a.title || "").trim() || tr("untitled");
     const trTitle = (a.translatedTitle || "").trim();
-    const showStackedTitle = mode === "bilingual" && Boolean(trTitle) && trTitle !== origTitle;
-    const primaryTitle = mode === "translation" && trTitle ? trTitle : origTitle;
+    const showStackedTitle =
+      mode === "bilingual" && Boolean(trTitle) && trTitle !== origTitle;
+    const primaryTitle =
+      mode === "translation" && trTitle ? trTitle : origTitle;
     const titleHtml = showStackedTitle
       ? `<h1 class="reader-title has-bilingual-sub">${escapeHtml(origTitle)}</h1>
          <p class="reader-title-tr">${escapeHtml(trTitle)}</p>`
@@ -1881,9 +2003,13 @@
     if (a.author) bylineParts.push(escapeHtml(a.author));
     if (a.publishedAt) bylineParts.push(escapeHtml(relTime(a.publishedAt)));
     if (mode === "bilingual") {
-      bylineParts.push(`<span class="reader-badge">${escapeHtml(tr("bilingualBadge"))}</span>`);
+      bylineParts.push(
+        `<span class="reader-badge">${escapeHtml(tr("bilingualBadge"))}</span>`,
+      );
     } else if (mode === "translation" && hasTranslation) {
-      bylineParts.push(`<span class="reader-badge">${escapeHtml(tr("translatedBadge"))}</span>`);
+      bylineParts.push(
+        `<span class="reader-badge">${escapeHtml(tr("translatedBadge"))}</span>`,
+      );
     }
 
     $("reader-article").innerHTML = `
@@ -1909,10 +2035,10 @@
     trBtn.querySelector("span").textContent = state.translating
       ? tr("translating")
       : mode === "bilingual"
-      ? tr("bilingual")
-      : mode === "translation"
-      ? tr("translation")
-      : tr("translate");
+        ? tr("bilingual")
+        : mode === "translation"
+          ? tr("translation")
+          : tr("translate");
     trBtn.disabled = state.translating;
 
     const sumBtn = $("btn-summarize");
@@ -1976,7 +2102,8 @@
       $("current-category-title").textContent = currentCategoryLabel();
       return { ok: true, notModified: false };
     } catch (e) {
-      if (!silent && !e.authCancelled && !e.isNetwork) showToast(formatApiError(e));
+      if (!silent && !e.authCancelled && !e.isNetwork)
+        showToast(formatApiError(e));
       return { ok: false, notModified: false };
     }
   }
@@ -2000,7 +2127,8 @@
       limit: String(limit),
       offset: String(offset),
     });
-    if (state.query.value != null) params.set("value", String(state.query.value));
+    if (state.query.value != null)
+      params.set("value", String(state.query.value));
     if (state.search.trim()) params.set("search", state.search.trim());
     return params;
   }
@@ -2022,7 +2150,11 @@
     return rows;
   }
 
-  async function loadArticles(reset = true, preserveScroll = false, silent = false) {
+  async function loadArticles(
+    reset = true,
+    preserveScroll = false,
+    silent = false,
+  ) {
     if (!reset && loadingMore) return false;
     const seq = reset ? ++listSeq : listSeq;
     if (reset) {
@@ -2034,8 +2166,11 @@
     } else {
       loadingMore = true;
     }
-    const offset = reset ? 0 : state.articles.filter(matchesCurrentQuery).length;
-    const count = reset && preserveScroll ? Math.max(40, state.articles.length) : 40;
+    const offset = reset
+      ? 0
+      : state.articles.filter(matchesCurrentQuery).length;
+    const count =
+      reset && preserveScroll ? Math.max(40, state.articles.length) : 40;
     const queryKey = currentQueryKey();
 
     try {
@@ -2049,7 +2184,9 @@
         $("article-list").scrollTop = preserveScroll ? prevScroll : 0;
       } else {
         const seen = new Set(state.articles.map((a) => a.id));
-        state.articles = state.articles.concat(rows.filter((a) => !seen.has(a.id)));
+        state.articles = state.articles.concat(
+          rows.filter((a) => !seen.has(a.id)),
+        );
       }
       state.hasMore = rows.length === count;
       state.loadingList = false;
@@ -2088,7 +2225,9 @@
   // stack. Seeded from history.state so a reload with the reader open still
   // knows to pop it. `closeReader` and `popstate` both clear it exactly once,
   // so the stack never keeps a dangling entry.
-  let readerHistoryEntry = Boolean(window.history.state && window.history.state.paprReader);
+  let readerHistoryEntry = Boolean(
+    window.history.state && window.history.state.paprReader,
+  );
   // Whether *this* page load pushed that entry. After a reload it did not, so
   // history.back() would leave the app instead of popping our own entry.
   let readerEntryPushed = false;
@@ -2177,7 +2316,8 @@
           .catch((e) => {
             if (readMutSeq.get(id) === mutSeq) {
               patchLocalArticle(id, { isRead: false });
-              if (state.currentArticle && state.currentArticle.id === id) renderReader();
+              if (state.currentArticle && state.currentArticle.id === id)
+                renderReader();
               if (!e.authCancelled) showToast(formatApiError(e));
             }
           });
@@ -2200,7 +2340,9 @@
   }
 
   function patchLocalArticle(id, patch) {
-    state.articles = state.articles.map((x) => (x.id === id ? { ...x, ...patch } : x));
+    state.articles = state.articles.map((x) =>
+      x.id === id ? { ...x, ...patch } : x,
+    );
     if (state.currentArticle && state.currentArticle.id === id) {
       state.currentArticle = { ...state.currentArticle, ...patch };
     }
@@ -2355,7 +2497,8 @@
   }
 
   function normalizeMobileFont(f) {
-    if (f === "sans" || f === "hyperlegible" || f === "system-sans") return "sans";
+    if (f === "sans" || f === "hyperlegible" || f === "system-sans")
+      return "sans";
     if (f === "mono") return "mono";
     return "serif";
   }
@@ -2370,11 +2513,19 @@
           : b.readerFont,
       readerCustomFont:
         typeof src.readerCustomFont === "string"
-          ? src.readerCustomFont.replace(/[\x00-\x1f\x7f;{}\\"'`()<>]/g, "").trim().slice(0, 80)
+          ? src.readerCustomFont
+              .replace(/[\x00-\x1f\x7f;{}\\"'`()<>]/g, "")
+              .trim()
+              .slice(0, 80)
           : b.readerCustomFont,
       readerSize: clampNum(src.readerSize, 14, 24, b.readerSize),
       readerLeading: clampNum(src.readerLeading, 130, 200, b.readerLeading),
-      readerParagraphGap: clampNum(src.readerParagraphGap, 60, 200, b.readerParagraphGap),
+      readerParagraphGap: clampNum(
+        src.readerParagraphGap,
+        60,
+        200,
+        b.readerParagraphGap,
+      ),
       readerAlign:
         src.readerAlign === "justify"
           ? "justify"
@@ -2422,9 +2573,15 @@
     root.setProperty("--reader-font", stack);
     root.setProperty("--reader-size", `${t.readerSize}px`);
     root.setProperty("--reader-leading", String(t.readerLeading / 100));
-    root.setProperty("--reader-paragraph-gap", `${(t.readerParagraphGap / 100).toFixed(2)}em`);
+    root.setProperty(
+      "--reader-paragraph-gap",
+      `${(t.readerParagraphGap / 100).toFixed(2)}em`,
+    );
     root.setProperty("--reader-align", t.readerAlign);
-    root.setProperty("--reader-hyphens", t.readerAlign === "justify" ? "auto" : "manual");
+    root.setProperty(
+      "--reader-hyphens",
+      t.readerAlign === "justify" ? "auto" : "manual",
+    );
     syncTypographySheetControls(t);
   }
 
@@ -2436,7 +2593,8 @@
     $("typo-leading-range").value = String(t.readerLeading);
     $("typo-leading-val").textContent = `${t.readerLeading}%`;
     $("typo-gap-range").value = String(t.readerParagraphGap);
-    $("typo-gap-val").textContent = `${(t.readerParagraphGap / 100).toFixed(2)}em`;
+    $("typo-gap-val").textContent =
+      `${(t.readerParagraphGap / 100).toFixed(2)}em`;
     document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
       const active = btn.dataset.font === t.readerFont;
       btn.classList.toggle("active", active);
@@ -2602,10 +2760,12 @@
     } else {
       list.innerHTML = items
         .map(
-          (item) => `<button type="button" class="sheet-item" data-id="${escapeHtml(item.id)}">
+          (
+            item,
+          ) => `<button type="button" class="sheet-item" data-id="${escapeHtml(item.id)}">
             <span>${escapeHtml(item.name)}</span>
             <span class="sheet-item-trailing">→</span>
-          </button>`
+          </button>`,
         )
         .join("");
       list.querySelectorAll(".sheet-item").forEach((btn) => {
@@ -2621,7 +2781,11 @@
               timeoutMs: LONG_TIMEOUT_MS,
             });
             if (res && res.clientOpen && res.url) {
-              showToast(tr("sentTo", { name: item.name }), res.url, tr("openApp"));
+              showToast(
+                tr("sentTo", { name: item.name }),
+                res.url,
+                tr("openApp"),
+              );
               window.location.href = res.url;
             } else {
               showToast(tr("sentTo", { name: item.name }));
@@ -2772,7 +2936,7 @@
         tr("dedupMerging", {
           done: s.doneClusters || 0,
           total: s.clusterCount || 0,
-        })
+        }),
       );
     }
   }
@@ -2781,9 +2945,12 @@
     if (state.dedupRunId !== runId) return;
     let s;
     try {
-      s = await apiFetch(`/api/dedup/status?runId=${encodeURIComponent(runId)}`, {
-        silentAuth: true,
-      });
+      s = await apiFetch(
+        `/api/dedup/status?runId=${encodeURIComponent(runId)}`,
+        {
+          silentAuth: true,
+        },
+      );
     } catch (e) {
       // A 404 "unknown runId" is terminal: the job is gone (app restarted, or a
       // newer run replaced it). Any other failure is transient — the server
@@ -2818,7 +2985,7 @@
         showToast(
           merged > 0
             ? tr("dedupMerged", { count: merged })
-            : tr("dedupNoSimilar")
+            : tr("dedupNoSimilar"),
         );
       }
       await loadBootstrap(true);
@@ -2895,7 +3062,9 @@
   // app. `fromHistory` means the browser already popped our entry.
   // Seeded from history.state so a reload while the briefing is open still
   // knows its entry is on the stack (and does not push a second one).
-  let briefingHistoryEntry = Boolean(window.history.state && window.history.state.paprBriefing);
+  let briefingHistoryEntry = Boolean(
+    window.history.state && window.history.state.paprBriefing,
+  );
   // Whether *this* page load created that entry. After a reload it did not, so
   // history.back() below would leave the app instead of popping our entry.
   let briefingEntryPushed = false;
@@ -2935,7 +3104,8 @@
     // A reader or highlights entry pushed by this page load becomes the
     // briefing entry, so it is replaced instead of racing an async history.back().
     const reuseReaderEntry = readerHistoryEntry && readerEntryPushed;
-    const reuseHighlightsEntry = highlightsHistoryEntry && highlightsEntryPushed;
+    const reuseHighlightsEntry =
+      highlightsHistoryEntry && highlightsEntryPushed;
     closeReader(reuseReaderEntry);
     if (state.highlightsOpen || reuseHighlightsEntry) {
       hideHighlights(true);
@@ -2967,12 +3137,15 @@
       if (seq !== briefingListSeq) return;
       state.briefings = Array.isArray(list) ? list : [];
       if (!state.briefings.some((b) => b.id === state.briefingId)) {
-        state.briefingId = state.briefings.length ? state.briefings[0].id : null;
+        state.briefingId = state.briefings.length
+          ? state.briefings[0].id
+          : null;
       }
     } catch (e) {
       // Keep the list already on screen (for example the briefing the POST
       // just returned); only the newest request shows the error.
-      if (seq === briefingListSeq && !e.authCancelled) showToast(formatApiError(e));
+      if (seq === briefingListSeq && !e.authCancelled)
+        showToast(formatApiError(e));
       return;
     }
     renderBriefing();
@@ -2983,10 +3156,16 @@
   function currentBriefingScope() {
     const value = state.briefingScope;
     if (value === "unread" || value === "starred") return value;
-    if (value.startsWith("folder:") && state.folders.some((f) => `folder:${f.id}` === value)) {
+    if (
+      value.startsWith("folder:") &&
+      state.folders.some((f) => `folder:${f.id}` === value)
+    ) {
       return value;
     }
-    if (value.startsWith("feed:") && state.feeds.some((f) => `feed:${f.id}` === value)) {
+    if (
+      value.startsWith("feed:") &&
+      state.feeds.some((f) => `feed:${f.id}` === value)
+    ) {
       return value;
     }
     return "all";
@@ -3021,7 +3200,7 @@
     select.innerHTML = options
       .map(
         (o) =>
-          `<option value="${escapeHtml(o.value)}"${o.value === state.briefingScope ? " selected" : ""}>${escapeHtml(o.label)}</option>`
+          `<option value="${escapeHtml(o.value)}"${o.value === state.briefingScope ? " selected" : ""}>${escapeHtml(o.label)}</option>`,
       )
       .join("");
     select.setAttribute("aria-label", tr("briefingScopeLabel"));
@@ -3063,7 +3242,8 @@
       });
     });
 
-    const active = state.briefings.find((b) => b.id === state.briefingId) || null;
+    const active =
+      state.briefings.find((b) => b.id === state.briefingId) || null;
     const content = $("briefing-content");
     if (!active) {
       content.innerHTML = `<div class="empty-state">${escapeHtml(tr("briefingEmpty"))}</div>`;
@@ -3072,7 +3252,7 @@
     content.innerHTML = `
       <h2 class="briefing-title">${escapeHtml(active.title)}</h2>
       <div class="briefing-meta">${escapeHtml(
-        `${active.scopeLabel} · ${active.articleCount}`
+        `${active.scopeLabel} · ${active.articleCount}`,
       )}</div>
       <div class="briefing-prose">${renderMarkdown(active.content || "")}</div>`;
     content.scrollTop = 0;
@@ -3508,10 +3688,13 @@
       a.rel = "noopener noreferrer";
     });
 
-    $("reader-scroll").addEventListener("scroll", updateReaderScrollUi, { passive: true });
+    $("reader-scroll").addEventListener("scroll", updateReaderScrollUi, {
+      passive: true,
+    });
     $("reader-back-to-top").addEventListener("click", () => {
       const reduceMotion =
-        window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        window.matchMedia &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       $("reader-scroll").scrollTo({
         top: 0,
         behavior: reduceMotion ? "auto" : "smooth",
@@ -3573,7 +3756,8 @@
       } catch (e) {
         if (readMutSeq.get(targetId) === mutSeq) {
           patchLocalArticle(targetId, { isRead: prev });
-          if (state.currentArticle && state.currentArticle.id === targetId) renderReader();
+          if (state.currentArticle && state.currentArticle.id === targetId)
+            renderReader();
         }
         if (!e.authCancelled) showToast(formatApiError(e));
       }
@@ -3590,7 +3774,8 @@
           method: "POST",
           timeoutMs: LONG_TIMEOUT_MS,
         });
-        if (!state.currentArticle || state.currentArticle.id !== targetId) return;
+        if (!state.currentArticle || state.currentArticle.id !== targetId)
+          return;
         state.currentArticle.extractedHtml = res.html;
         state.translationMode = "original";
         renderReader();
@@ -3611,8 +3796,8 @@
           state.translationMode === "original"
             ? "bilingual"
             : state.translationMode === "bilingual"
-            ? "translation"
-            : "original";
+              ? "translation"
+              : "original";
         renderReader();
         return;
       }
@@ -3632,18 +3817,25 @@
             ...(upgradeLegacy ? { force: true } : {}),
           }),
         });
-        if (!state.currentArticle || state.currentArticle.id !== targetId) return;
+        if (!state.currentArticle || state.currentArticle.id !== targetId)
+          return;
         state.currentArticle.translatedHtml = res.translatedHtml;
         state.currentArticle.translatedTitle = res.translatedTitle;
         state.currentArticle.translatedLang = res.translatedLang;
-        state.currentArticle.translatedBlocks = Array.isArray(res.translatedBlocks)
+        state.currentArticle.translatedBlocks = Array.isArray(
+          res.translatedBlocks,
+        )
           ? res.translatedBlocks
           : [];
         state.translationMode = hasTranslatedBlocks(state.currentArticle)
           ? "bilingual"
           : "translation";
       } catch (e) {
-        if (state.currentArticle && state.currentArticle.id === targetId && !e.authCancelled) {
+        if (
+          state.currentArticle &&
+          state.currentArticle.id === targetId &&
+          !e.authCancelled
+        ) {
           showToast(formatApiError(e));
         }
       } finally {
@@ -3669,11 +3861,16 @@
           method: "POST",
           timeoutMs: LONG_TIMEOUT_MS,
         });
-        if (!state.currentArticle || state.currentArticle.id !== targetId) return;
+        if (!state.currentArticle || state.currentArticle.id !== targetId)
+          return;
         state.currentArticle.aiSummary = res.summary;
         $("reader-scroll").scrollTo({ top: 0, behavior: "smooth" });
       } catch (e) {
-        if (state.currentArticle && state.currentArticle.id === targetId && !e.authCancelled) {
+        if (
+          state.currentArticle &&
+          state.currentArticle.id === targetId &&
+          !e.authCancelled
+        ) {
           showToast(formatApiError(e));
         }
       } finally {
@@ -3703,7 +3900,8 @@
       } catch (e) {
         if (starMutSeq.get(targetId) === mutSeq) {
           patchLocalArticle(targetId, { isStarred: prev });
-          if (state.currentArticle && state.currentArticle.id === targetId) renderReader();
+          if (state.currentArticle && state.currentArticle.id === targetId)
+            renderReader();
         }
         if (!e.authCancelled) showToast(formatApiError(e));
       }
@@ -3715,12 +3913,14 @@
     $("typo-reset-btn").addEventListener("click", resetMobileTypography);
     document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (btn.dataset.font) updateMobileTypography({ readerFont: btn.dataset.font });
+        if (btn.dataset.font)
+          updateMobileTypography({ readerFont: btn.dataset.font });
       });
     });
     document.querySelectorAll("#typo-align-pills .typo-pill").forEach((btn) => {
       btn.addEventListener("click", () => {
-        if (btn.dataset.align) updateMobileTypography({ readerAlign: btn.dataset.align });
+        if (btn.dataset.align)
+          updateMobileTypography({ readerAlign: btn.dataset.align });
       });
     });
     $("typo-size-range").addEventListener("input", (e) => {
@@ -3752,8 +3952,12 @@
       }
     });
 
-    $("confirm-backdrop").addEventListener("click", () => closeConfirmSheet(false));
-    $("confirm-cancel").addEventListener("click", () => closeConfirmSheet(false));
+    $("confirm-backdrop").addEventListener("click", () =>
+      closeConfirmSheet(false),
+    );
+    $("confirm-cancel").addEventListener("click", () =>
+      closeConfirmSheet(false),
+    );
     $("confirm-ok").addEventListener("click", () => closeConfirmSheet(true));
 
     $("pair-form").addEventListener("submit", submitPairForm);
