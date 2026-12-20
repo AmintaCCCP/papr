@@ -14,7 +14,7 @@ import {
   type HighlightAnchor,
   type ScoredAnchorRange,
 } from "./anchor";
-import { highlightBg } from "./highlightColors";
+import { highlightColorKey } from "./highlightColors";
 
 /** A text node plus the running plain-text offset at which it starts. */
 interface TextSpan {
@@ -91,9 +91,7 @@ function wrapRange(
     // Highlights that resolve to exactly the same range share one mark; keep
     // every id so none of them is silently dropped from the database view.
     if (ids.length > 1) mark.dataset.hlIds = ids.join(",");
-    mark.style.backgroundColor = highlightBg(primary.color);
-    mark.style.borderRadius = "2px";
-    mark.style.cursor = "pointer";
+    mark.dataset.hlColor = highlightColorKey(primary.color);
     if (group.some((h) => h.note.trim())) mark.dataset.note = "1";
     try {
       range.surroundContents(mark);

@@ -19,6 +19,7 @@ pub mod error;
 pub mod extraction;
 pub mod folo;
 pub mod ingestion;
+pub mod mcp_setup;
 pub mod models;
 pub mod opml;
 pub mod sanitize;

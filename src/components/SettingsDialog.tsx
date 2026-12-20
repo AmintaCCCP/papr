@@ -40,6 +40,7 @@ import {
   WEBHOOK_METHODS,
 } from "../lib/integrations";
 import { importOpmlFile } from "../lib/opml";
+import { registerOverlayEscape } from "../lib/overlay";
 import {
   PARSER_FIELDS,
   PARSER_KEYS,
@@ -95,6 +96,7 @@ import ConfirmDialog from "./ConfirmDialog";
 import FeedAvatar from "./FeedAvatar";
 import Icon, { type IconName } from "./Icon";
 import { IntegrationIcon } from "./IntegrationIcon";
+import McpClientsGroup from "./McpClientsGroup";
 import SemanticSettingsSection from "./SemanticSettingsSection";
 import { Row, Segmented, Select, Slider, Toggle } from "./SettingsControls";
 import TriageDedupSettingsSection from "./TriageDedupSettingsSection";
@@ -161,6 +163,10 @@ export default function SettingsDialog({
   // filter when focus is not inside a text field. `isComposingKey` skips keys
   // belonging to an active IME composition.
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(() => {
+      if (windowRef.current?.querySelector(".modal-backdrop")) return;
+      onClose();
+    });
     const onKey = (e: KeyboardEvent) => {
       if (isComposingKey(e) || e.defaultPrevented) return;
       if (e.key === "Escape") {
@@ -191,7 +197,10 @@ export default function SettingsDialog({
       }
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      unregisterEscape();
+    };
   }, [onClose]);
 
   const cur = getSettingsSection(section);
@@ -272,7 +281,12 @@ export default function SettingsDialog({
   };
 
   return (
-    <div className="settings-backdrop" {...useBackdropClose(onClose)}>
+    <div
+      className="settings-backdrop"
+      data-papr-overlay="modal"
+      data-papr-overlay-id="settings"
+      {...useBackdropClose(onClose)}
+    >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="settings-window"
@@ -2741,6 +2755,8 @@ function IntegrationsSection() {
 
   return (
     <>
+      <McpClientsGroup />
+
       <div className="settings-group">
         <h3 className="settings-group-title">
           {t("settings.integrations.general")}
@@ -3215,13 +3231,17 @@ function ParserSettingsModal({
   // `isComposingKey` guard skips the Escape that only cancels an IME
   // candidate window (cookie fields are the place users type CJK notes).
   useEffect(() => {
+    const unregisterEscape = registerOverlayEscape(onClose);
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
       e.preventDefault();
       onClose();
     };
     window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      unregisterEscape();
+    };
   }, [onClose]);
 
   const runTest = async () => {
@@ -3258,7 +3278,11 @@ function ParserSettingsModal({
   };
 
   return (
-    <div className="modal-backdrop" {...useBackdropClose(onClose)}>
+    <div
+      className="modal-backdrop"
+      data-papr-overlay="modal"
+      {...useBackdropClose(onClose)}
+    >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
         className="modal"

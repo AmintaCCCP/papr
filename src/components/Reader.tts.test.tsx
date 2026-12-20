@@ -12,10 +12,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import { usePlayer } from "../player";
 import { useUi } from "../store";
+import { useTranslationJobs } from "../translation";
 import type { ArticleDetail } from "../types";
 
 const mocks = vi.hoisted(() => ({
   article: null as ArticleDetail | null,
+  highlights: [
+    {
+      id: 7,
+      articleId: 42,
+      quote: "saved highlight",
+      prefix: "First sentence with ",
+      suffix: " inside.",
+      textOffset: 20,
+      color: "yellow",
+      note: "",
+      createdAt: 1_700_000_000,
+    },
+  ] as unknown[],
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -23,24 +37,16 @@ vi.mock("../api", async (importOriginal) => {
   return {
     ...actual,
     getArticle: vi.fn(async () => mocks.article),
-    getSetting: vi.fn(async () => null),
+    getSetting: vi.fn(async (key: string) => {
+      if (key === "translate_target_lang") return "zh";
+      if (key === "translate_engine") return "llm";
+      return null;
+    }),
     setSetting: vi.fn(async () => {}),
     refreshTray: vi.fn(async () => {}),
     listFeeds: vi.fn(async () => []),
     articleRuleActions: vi.fn(async () => []),
-    listHighlights: vi.fn(async () => [
-      {
-        id: 7,
-        articleId: 42,
-        quote: "saved highlight",
-        prefix: "First sentence with ",
-        suffix: " inside.",
-        textOffset: 20,
-        color: "yellow",
-        note: "",
-        createdAt: 1_700_000_000,
-      },
-    ]),
+    listHighlights: vi.fn(async () => mocks.highlights),
     listArticleTopics: vi.fn(async () => []),
     getRelatedArticles: vi.fn(async () => []),
     listTags: vi.fn(async () => []),
@@ -98,7 +104,22 @@ describe("Reader Read Aloud integration", () => {
   beforeEach(() => {
     localStorage.clear();
     usePlayer.getState().close();
+    useTranslationJobs.setState({ jobs: {} });
+    useUi.getState().setPref({ translationDisplayMode: "bilingual" });
     useUi.setState({ selectedArticleId: 42 });
+    mocks.highlights = [
+      {
+        id: 7,
+        articleId: 42,
+        quote: "saved highlight",
+        prefix: "First sentence with ",
+        suffix: " inside.",
+        textOffset: 20,
+        color: "yellow",
+        note: "",
+        createdAt: 1_700_000_000,
+      },
+    ];
     mocks.article = makeArticle();
   });
 
@@ -156,6 +177,270 @@ describe("Reader Read Aloud integration", () => {
       fireEvent.click(p2);
     });
     expect(usePlayer.getState().sentenceIndex).toBe(1);
+    expect(usePlayer.getState().playing).toBe(true);
+  });
+
+  it("speaks only .papr-bilingual-tr blocks under targetLang in bilingual articles and aligns click-to-jump", async () => {
+    mocks.highlights = [];
+    mocks.article = makeArticle({
+      contentHtml:
+        "<p>First English paragraph.</p><p>Second English paragraph.</p>",
+      translatedHtml: "<p>第一段中文。</p><p>第二段中文。</p>",
+      translatedLang: "zh",
+      translatedTitle: "中文标题",
+      translatedBlocks: [
+        { key: "b0", html: "<p>第一段中文。</p>" },
+        { key: "b1", html: "<p>第二段中文。</p>" },
+      ],
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <Reader onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".tr-seg")).not.toBeNull();
+    });
+    const segButtons = Array.from(container.querySelectorAll(".tr-seg button"));
+    fireEvent.click(segButtons[1]); // Bilingual
+
+    await waitFor(() => {
+      expect(container.querySelectorAll(".papr-bilingual-tr").length).toBe(2);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+
+    const state = usePlayer.getState();
+    expect(state.track?.kind).toBe("tts");
+    expect(state.playing).toBe(true);
+    if (state.track?.kind === "tts") {
+      expect(state.track.lang).toBe("zh");
+      expect(state.track.sentences).toEqual(["第一段中文。", "第二段中文。"]);
+    }
+
+    // Click the second translated block -> jumps to sentence index 1.
+    const trBlocks = container.querySelectorAll(".papr-bilingual-tr");
+    await act(async () => {
+      fireEvent.click(trBlocks[1]);
+    });
+    expect(usePlayer.getState().sentenceIndex).toBe(1);
+  });
+
+  it("speaks only translated tweet blocks under targetLang in bilingual tweet cards", async () => {
+    mocks.highlights = [];
+    mocks.article = makeArticle({
+      contentHtml:
+        '<div class="x-tweet"><div class="x-tweet-head"><span class="x-author"><strong>Jack</strong><span class="x-handle">@jack</span></span></div><div class="x-tweet-body">Hello from X.</div></div>',
+      translatedHtml:
+        '<div class="x-tweet"><div class="x-tweet-head"><span class="x-author"><strong>Jack</strong><span class="x-handle">@jack</span></span></div><div class="x-tweet-body">来自 X 的问候。</div></div>',
+      translatedLang: "zh",
+      translatedBlocks: [{ key: "t0", html: "来自 X 的问候。" }],
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <Reader onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".tr-seg")).not.toBeNull();
+    });
+    const segButtons = Array.from(container.querySelectorAll(".tr-seg button"));
+    fireEvent.click(segButtons[1]); // Bilingual
+
+    await waitFor(() => {
+      expect(
+        container.querySelector(".papr-bilingual-tweet-tr"),
+      ).not.toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    const state = usePlayer.getState();
+    expect(state.track?.kind).toBe("tts");
+    if (state.track?.kind === "tts") {
+      expect(state.track.lang).toBe("zh");
+      expect(state.track.sentences).toEqual(["来自 X 的问候。"]);
+    }
+  });
+
+  it("falls back to source text with lang undefined when bilingual mode is active before blocks arrive", async () => {
+    mocks.highlights = [];
+    mocks.article = makeArticle({
+      contentHtml: "<p>Original source sentence.</p>",
+      translatedHtml: null,
+      translatedLang: null,
+      translatedBlocks: [],
+    });
+    useTranslationJobs.setState({
+      jobs: {
+        42: {
+          status: "translating",
+          done: 0,
+          total: 2,
+          html: "",
+          blocks: {},
+          title: "",
+          lang: "zh",
+          engine: "llm",
+          token: 1,
+        },
+      },
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <Reader onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".tr-seg")).not.toBeNull();
+    });
+    const segButtons = Array.from(container.querySelectorAll(".tr-seg button"));
+    fireEvent.click(segButtons[1]); // Bilingual while streaming with no blocks yet
+
+    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    const state = usePlayer.getState();
+    expect(state.track?.kind).toBe("tts");
+    if (state.track?.kind === "tts") {
+      expect(state.track.lang).toBeUndefined();
+      expect(state.track.sentences).toEqual(["Original source sentence."]);
+    }
+  });
+
+  it("stops stale TTS when switching between Original, Bilingual, Translation, and Extracted Full Text", async () => {
+    mocks.highlights = [];
+    mocks.article = makeArticle({
+      contentHtml: "<p>Original summary sentence.</p>",
+      extractedHtml: "<p>Extracted full text sentence.</p>",
+      translatedHtml: "<p>纯译文句子。</p>",
+      translatedLang: "zh",
+      translatedBlocks: [{ key: "b0", html: "<p>双语译文句子。</p>" }],
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <Reader onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".tr-seg")).not.toBeNull();
+    });
+
+    // Start TTS in Original view.
+    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    expect(usePlayer.getState().track?.kind).toBe("tts");
+    expect(
+      screen
+        .getByRole("button", { name: "Pause read aloud" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+
+    // Switch Original -> Bilingual -> stops stale TTS and resets toolbar button.
+    const segButtons = Array.from(container.querySelectorAll(".tr-seg button"));
+    fireEvent.click(segButtons[1]);
+    await waitFor(() => {
+      expect(usePlayer.getState().track).toBeNull();
+      expect(usePlayer.getState().playing).toBe(false);
+    });
+    expect(
+      screen
+        .getByRole("button", { name: "Read aloud" })
+        .getAttribute("aria-pressed"),
+    ).toBe("false");
+
+    // Start TTS in Bilingual, then switch to Translation -> stops stale TTS.
+    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    expect(usePlayer.getState().track?.kind).toBe("tts");
+    fireEvent.click(segButtons[2]);
+    await waitFor(() => {
+      expect(usePlayer.getState().track).toBeNull();
+    });
+
+    // Start TTS in Translation, then switch to Original -> stops stale TTS.
+    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    expect(usePlayer.getState().track?.kind).toBe("tts");
+    fireEvent.click(segButtons[0]);
+    await waitFor(() => {
+      expect(usePlayer.getState().track).toBeNull();
+    });
+
+    // Start TTS in Original, then toggle Extracted Full Text -> stops stale TTS.
+    fireEvent.click(screen.getByRole("button", { name: "Read aloud" }));
+    expect(usePlayer.getState().track?.kind).toBe("tts");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Toggle full text / summary" }),
+    );
+    await waitFor(() => {
+      expect(usePlayer.getState().track).toBeNull();
+    });
+  });
+
+  it("leaves podcast audio and other articles' TTS uninterrupted when switching views", async () => {
+    mocks.highlights = [];
+    mocks.article = makeArticle({
+      contentHtml: "<p>Original body.</p>",
+      translatedHtml: "<p>译文正文。</p>",
+      translatedLang: "zh",
+      translatedBlocks: [{ key: "b0", html: "<p>译文正文。</p>" }],
+    });
+
+    // 1. Podcast audio on the same article stays active across view switches.
+    usePlayer.getState().play({
+      kind: "audio",
+      articleId: 42,
+      title: "Episode 1",
+      feedTitle: "Podcast",
+      src: "https://example.com/ep1.mp3",
+    });
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <Reader onToast={() => {}} />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".tr-seg")).not.toBeNull();
+    });
+    const segButtons = Array.from(container.querySelectorAll(".tr-seg button"));
+    fireEvent.click(segButtons[1]); // Bilingual
+    expect(usePlayer.getState().track?.kind).toBe("audio");
+    expect(usePlayer.getState().playing).toBe(true);
+
+    // 2. TTS belonging to a different article stays active across view switches.
+    act(() => {
+      usePlayer.getState().play({
+        kind: "tts",
+        articleId: 999,
+        title: "Other Article",
+        feedTitle: "Other Feed",
+        sentences: ["Other sentence."],
+        bodyVersion: "<p>Other sentence.</p>",
+      });
+    });
+    fireEvent.click(segButtons[2]); // Translation
+    expect(usePlayer.getState().track?.kind).toBe("tts");
+    expect(usePlayer.getState().track?.articleId).toBe(999);
     expect(usePlayer.getState().playing).toBe(true);
   });
 });

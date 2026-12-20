@@ -81,6 +81,7 @@ export default function ContextMenu({
   return (
     <div
       className="ctx-menu"
+      data-papr-overlay="menu"
       ref={ref}
       role="menu"
       style={{ left: pos.left, top: pos.top }}

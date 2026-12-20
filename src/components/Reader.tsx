@@ -17,8 +17,9 @@ import { useAutoTranslateOnOpen } from "../hooks/useAutoTranslate";
 import { LANGUAGES } from "../i18n";
 import { interleaveBilingualHtml } from "../lib/bilingualHtml";
 import { currentListKey, loadedListRows } from "../lib/currentList";
-import { errorText } from "../lib/errors";
+import { errorCode, errorText } from "../lib/errors";
 import { fullDate } from "../lib/feedMeta";
+import { probeHighlightVariant } from "../lib/highlightProbe";
 import { imageDataUrl } from "../lib/imageBytes";
 import { isComposingKey } from "../lib/ime";
 import {
@@ -27,6 +28,7 @@ import {
   parseIntegrations,
 } from "../lib/integrations";
 import { renderMarkdown } from "../lib/markdown";
+import { registerOverlayEscape } from "../lib/overlay";
 import {
   isParserSourceType,
   PARSER_META,
@@ -58,7 +60,7 @@ import {
 } from "../store";
 import { reportError, toast, UNDO_MS, useToasts } from "../toast";
 import { useTranslationJobs } from "../translation";
-import type { ArticleDetail } from "../types";
+import type { ArticleDetail, Highlight } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
@@ -85,6 +87,17 @@ function youtubeId(url: string | null): string | null {
   const m =
     url.match(/[?&]v=([\w-]{11})/) || url.match(/youtu\.be\/([\w-]{11})/);
   return m ? m[1] : null;
+}
+
+function formatYtTimestamp(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return hrs > 0
+    ? `${hrs}:${pad(mins)}:${pad(secs)}`
+    : `${pad(mins)}:${pad(secs)}`;
 }
 
 const IMAGE_PROXY_HOST_RE = /(?:cdnfile|rssfile)\.sspai\.com/i;
@@ -397,6 +410,12 @@ function Reader({ onToast }: Props) {
   // way — the in-frame hint points those back to "open in browser".
   const readerView = useUi((s) => s.readerView);
   const setReaderView = useUi((s) => s.setReaderView);
+  const pendingHighlightScroll = useUi((s) => s.pendingHighlightScroll);
+  const highlightJumpArticleRef = useRef<number | null>(null);
+  const probedHighlightArticleRef = useRef<number | null>(null);
+  if (id != null && pendingHighlightScroll?.articleId === id) {
+    highlightJumpArticleRef.current = id;
+  }
   const [tagPick, setTagPick] = useState<{ x: number; y: number } | null>(null);
   const [mutePopover, setMutePopover] = useState<{
     phrase: string;
@@ -454,8 +473,20 @@ function Reader({ onToast }: Props) {
   const typoBtnRef = useRef<HTMLButtonElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const ytSlotRef = useRef<HTMLDivElement>(null);
   const ytIframeRef = useRef<HTMLIFrameElement>(null);
   const [activeYtSec, setActiveYtSec] = useState<number | null>(null);
+  const [ytSlotAbove, setYtSlotAbove] = useState(false);
+  const [ytMiniDismissed, setYtMiniDismissed] = useState(false);
+  const [ytDockAllowed, setYtDockAllowed] = useState(true);
+  const [ytMiniPos, setYtMiniPos] = useState<{
+    right: number;
+    bottom: number;
+  } | null>(null);
+  const [ytExtractIssue, setYtExtractIssue] = useState<{
+    articleId: number;
+    kind: "no_captions" | "error";
+  } | null>(null);
   // Preserves the active text selection (or right-clicked link visual state)
   // across WKWebView's right-mousedown / contextmenu / right-mouseup cycle.
   const ctxSavedRangeRef = useRef<Range | null>(null);
@@ -948,6 +979,9 @@ function Reader({ onToast }: Props) {
     setHeroStatus("loading");
     setHeroDataUrl(null);
     setWebviewState("loading");
+    setYtSlotAbove(false);
+    setYtMiniDismissed(false);
+    setYtExtractIssue(null);
     scrollMarkedRef.current = null;
     // The summary card is per-article: close it so the next article starts
     // fresh (the auto-summarize preference re-opens it below when enabled).
@@ -966,6 +1000,11 @@ function Reader({ onToast }: Props) {
     // the effect applies it). The auto-translate marker lives in
     // useAutoTranslateOnOpen and resets with its view state there.
     openModeAppliedRef.current = null;
+    highlightJumpArticleRef.current =
+      id != null && useUi.getState().pendingHighlightScroll?.articleId === id
+        ? id
+        : null;
+    probedHighlightArticleRef.current = null;
     // Scroll is NOT reset here — the layout effect below owns it in one place,
     // so a "return to previous article" restore (booked as
     // pendingRestoreScrollTop) can't be raced back to 0 after paint.
@@ -1008,9 +1047,25 @@ function Reader({ onToast }: Props) {
     if (!a || openMode === undefined || openModeAppliedRef.current === a.id)
       return;
     openModeAppliedRef.current = a.id;
-    if (openMode === "web" && a.url) setReaderView("web");
-    else setShowExtracted(openMode === "extracted");
+    const keepReaderForHighlight =
+      useUi.getState().pendingHighlightScroll?.articleId === a.id ||
+      highlightJumpArticleRef.current === a.id;
+    if (openMode === "web" && a.url) {
+      if (!keepReaderForHighlight) setReaderView("web");
+    } else if (probedHighlightArticleRef.current !== a.id) {
+      setShowExtracted(openMode === "extracted");
+    }
   }, [a, openMode]);
+
+  useEffect(() => {
+    if (
+      a &&
+      pendingHighlightScroll?.articleId === a.id &&
+      readerView !== "reader"
+    ) {
+      setReaderView("reader");
+    }
+  }, [a, pendingHighlightScroll, readerView, setReaderView]);
 
   // Drive the native original-page child webview (page_view.rs) while in web
   // mode. It floats above the DOM, so we measure the host rect and keep the
@@ -1226,16 +1281,34 @@ function Reader({ onToast }: Props) {
   // extracted" while reading an unrelated, un-extracted article.
   const extract = useMutation({
     mutationFn: (articleId: number) => api.extractFulltext(articleId),
-    onSuccess: (_data, articleId) => {
+    onMutate: (articleId) => {
+      setYtExtractIssue((prev) =>
+        prev?.articleId === articleId ? null : prev,
+      );
+    },
+    onSuccess: (data, articleId) => {
       qc.invalidateQueries({ queryKey: ["article", articleId] });
       // Only the article still on screen should flip into the extracted view
       // and surface the toast.
       if (useUi.getState().selectedArticleId === articleId) {
+        if (typeof data === "string" && data.trim().length === 0) {
+          setYtExtractIssue({ articleId, kind: "no_captions" });
+          return;
+        }
+        setYtExtractIssue(null);
         setShowExtracted(true);
         onToast(t("reader.fullTextExtracted"));
       }
     },
-    onError: (e) => reportError(e),
+    onError: (e, articleId) => {
+      if (useUi.getState().selectedArticleId === articleId) {
+        setYtExtractIssue({
+          articleId,
+          kind: errorCode(e) === "youtubeNoCaptions" ? "no_captions" : "error",
+        });
+      }
+      reportError(e);
+    },
   });
 
   // The default translation target + engine, switched inline from the toolbar
@@ -1428,6 +1501,43 @@ function Reader({ onToast }: Props) {
             ? `<p><em>${t("reader.translating")}</em></p>`
             : baseBody);
   const preparedBody = useMemo(() => rewriteTcoLinkText(body), [body]);
+  const probeHighlightVariantForArticle = useCallback(
+    (hl: Highlight): boolean => {
+      if (!a || hl.articleId !== a.id) return false;
+      const matched = probeHighlightVariant({
+        anchor: {
+          quote: hl.quote,
+          prefix: hl.prefix,
+          suffix: hl.suffix,
+          textOffset: hl.textOffset,
+        },
+        currentShowExtracted: showExtracted,
+        currentTranslationMode: translationMode,
+        feedHtml: a.contentHtml || "",
+        extractedHtml: hasExtracted ? a.extractedHtml || "" : "",
+        translatedHtml: translatedBody,
+        translatedBlocks,
+        transformHtml: rewriteTcoLinkText,
+      });
+      if (!matched) return false;
+      probedHighlightArticleRef.current = a.id;
+      if (matched.showExtracted !== showExtracted) {
+        setShowExtracted(matched.showExtracted);
+      }
+      if (matched.translationMode !== translationMode) {
+        setTranslationMode(matched.translationMode);
+      }
+      return true;
+    },
+    [
+      a,
+      hasExtracted,
+      showExtracted,
+      translationMode,
+      translatedBody,
+      translatedBlocks,
+    ],
+  );
   const rawDisplayBody =
     proxiedBody?.source === preparedBody ? proxiedBody.html : preparedBody;
   const displayBody =
@@ -1467,7 +1577,22 @@ function Reader({ onToast }: Props) {
     () => ({ __html: displayBody || noContentHtml }),
     [displayBody, noContentHtml],
   );
-  const ttsLangHint = isTranslatedView ? targetLang : undefined;
+  const hasBilingualBlocksInBody =
+    translationMode === "bilingual" &&
+    bilingualBody.includes("papr-bilingual-tr");
+  const isShowingTranslatedBody =
+    translationMode === "bilingual"
+      ? hasBilingualBlocksInBody || (!translating && Boolean(translatedBody))
+      : translationMode === "translation" && Boolean(translatedBody);
+  const ttsLangHint = isShowingTranslatedBody ? targetLang : undefined;
+  const ttsExtractOptions = useMemo(
+    () => ({
+      bilingualFilter: hasBilingualBlocksInBody
+        ? ("translated" as const)
+        : ("all" as const),
+    }),
+    [hasBilingualBlocksInBody],
+  );
   const ttsBodyKey = preparedBody;
   const hasReadableText = useMemo(() => {
     if (!preparedBody) return false;
@@ -1491,6 +1616,21 @@ function Reader({ onToast }: Props) {
     playerTrack.articleId === a.id &&
     playerTrack.bodyVersion === ttsBodyKey;
 
+  const activeArticleId = a?.id ?? null;
+  // Stop stale TTS playback when the open article's visible body changes
+  // (e.g. Original / Bilingual / Translation / Extracted Full Text) while
+  // leaving podcast tracks and other articles' TTS sessions untouched.
+  useEffect(() => {
+    if (
+      playerTrack?.kind === "tts" &&
+      activeArticleId !== null &&
+      playerTrack.articleId === activeArticleId &&
+      playerTrack.bodyVersion !== ttsBodyKey
+    ) {
+      usePlayer.getState().close();
+    }
+  }, [playerTrack, activeArticleId, ttsBodyKey]);
+
   const startOrToggleReadAloud = () => {
     if (!a || !hasReadableText) return;
     if (readerView === "web") {
@@ -1498,10 +1638,16 @@ function Reader({ onToast }: Props) {
     }
     const sentences =
       readerView === "reader" && bodyRef.current
-        ? extractSentencesFromElement(bodyRef.current, ttsLangHint).map(
-            (s) => s.text,
-          )
-        : extractSentencesFromHtml(preparedBody, ttsLangHint);
+        ? extractSentencesFromElement(
+            bodyRef.current,
+            ttsLangHint,
+            ttsExtractOptions,
+          ).map((s) => s.text)
+        : extractSentencesFromHtml(
+            preparedBody,
+            ttsLangHint,
+            ttsExtractOptions,
+          );
     if (sentences.length === 0) return;
     playTrack({
       kind: "tts",
@@ -1533,7 +1679,11 @@ function Reader({ onToast }: Props) {
     if (!el) return;
 
     const rebuild = () => {
-      ttsSentencesRef.current = extractSentencesFromElement(el, ttsLangHint);
+      ttsSentencesRef.current = extractSentencesFromElement(
+        el,
+        ttsLangHint,
+        ttsExtractOptions,
+      );
       setTtsDomVersion((v) => v + 1);
     };
     rebuild();
@@ -1554,7 +1704,14 @@ function Reader({ onToast }: Props) {
       clearTtsHighlight();
       clearTtsOverlay();
     };
-  }, [isTtsForArticle, readerView, displayBody, ttsLangHint, clearTtsOverlay]);
+  }, [
+    isTtsForArticle,
+    readerView,
+    displayBody,
+    ttsLangHint,
+    ttsExtractOptions,
+    clearTtsOverlay,
+  ]);
 
   // Highlight the active sentence non-destructively (CSS Custom Highlight API
   // with coordinate-overlay fallback) and smoothly auto-scroll it into view.
@@ -1575,7 +1732,11 @@ function Reader({ onToast }: Props) {
       !candidate.startNode.isConnected ||
       !candidate.endNode.isConnected
     ) {
-      sentences = extractSentencesFromElement(el, ttsLangHint);
+      sentences = extractSentencesFromElement(
+        el,
+        ttsLangHint,
+        ttsExtractOptions,
+      );
       ttsSentencesRef.current = sentences;
     }
     const active = sentences[ttsSentenceIndex];
@@ -1648,6 +1809,7 @@ function Reader({ onToast }: Props) {
     playerPlaying,
     ttsDomVersion,
     ttsLangHint,
+    ttsExtractOptions,
     clearTtsOverlay,
   ]);
   // Whether the body already opens with its own image/video — if so, the hero
@@ -1953,13 +2115,10 @@ function Reader({ onToast }: Props) {
   // Dismiss the outline popover on Escape or outside click.
   useEffect(() => {
     if (!outlineOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setOutlineOpen(false);
-        outlineBtnRef.current?.focus();
-      }
-    };
+    const unregisterEscape = registerOverlayEscape(() => {
+      setOutlineOpen(false);
+      outlineBtnRef.current?.focus();
+    });
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (!target) return;
@@ -1971,13 +2130,74 @@ function Reader({ onToast }: Props) {
       }
       setOutlineOpen(false);
     };
-    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("mousedown", onMouseDown);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
+      unregisterEscape();
       window.removeEventListener("mousedown", onMouseDown);
     };
   }, [outlineOpen]);
+
+  // Listen for article-scoped Command Palette actions dispatched from App.tsx.
+  const readerCmdRef = useRef({
+    readAloud: () => {},
+    toggleOutline: () => {},
+    toggleTypography: () => {},
+    toggleTranslate: () => {},
+  });
+  readerCmdRef.current = {
+    readAloud: () => {
+      startOrToggleReadAloud();
+    },
+    toggleOutline: () => {
+      if (readerView === "web") return;
+      if (outlineHeadingsRef.current.length >= 2) {
+        setOutlineOpen((v) => !v);
+      }
+    },
+    toggleTypography: () => {
+      if (!a) return;
+      setTypoOpen((v) => !v);
+    },
+    toggleTranslate: () => {
+      if (!a || !canTranslate) return;
+      if (isTranslatedView) {
+        setTranslationMode("original");
+      } else if (cachedValid) {
+        setTranslationMode(preferredTranslationMode);
+      } else {
+        startTranslate(a.id, targetLang, engine, false);
+        setTranslationMode((cur) =>
+          cur === "original" ? preferredTranslationMode : cur,
+        );
+      }
+    },
+  };
+
+  useEffect(() => {
+    const onReadAloud = () => readerCmdRef.current.readAloud();
+    const onToggleOutline = () => readerCmdRef.current.toggleOutline();
+    const onToggleTypography = () => readerCmdRef.current.toggleTypography();
+    const onToggleTranslate = () => readerCmdRef.current.toggleTranslate();
+    window.addEventListener("papr:reader-read-aloud", onReadAloud);
+    window.addEventListener("papr:reader-toggle-outline", onToggleOutline);
+    window.addEventListener(
+      "papr:reader-toggle-typography",
+      onToggleTypography,
+    );
+    window.addEventListener("papr:reader-toggle-translate", onToggleTranslate);
+    return () => {
+      window.removeEventListener("papr:reader-read-aloud", onReadAloud);
+      window.removeEventListener("papr:reader-toggle-outline", onToggleOutline);
+      window.removeEventListener(
+        "papr:reader-toggle-typography",
+        onToggleTypography,
+      );
+      window.removeEventListener(
+        "papr:reader-toggle-translate",
+        onToggleTranslate,
+      );
+    };
+  }, []);
 
   const onScroll = () => {
     syncScrollState();
@@ -2158,6 +2378,112 @@ function Reader({ onToast }: Props) {
     setActiveYtSec(null);
   }, [a?.id]);
 
+  const ytId = a?.sourceType === "youtube" ? youtubeId(a.url) : null;
+  const hasYtTranscript =
+    Boolean(ytId) &&
+    hasExtracted &&
+    showExtracted &&
+    (/\byt-transcript\b/.test(displayBody) ||
+      /\byt-transcript\b/.test(baseBody));
+  const ytDocked = Boolean(
+    ytId &&
+      readerView !== "web" &&
+      hasYtTranscript &&
+      ytSlotAbove &&
+      !ytMiniDismissed &&
+      ytDockAllowed,
+  );
+
+  // Observe the inline YouTube video slot inside the reader scroll container so
+  // we can dock the existing iframe when scrolled past while reading a transcript.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-attach observer when the YouTube article or reader view mounts
+  useEffect(() => {
+    const slot = ytSlotRef.current;
+    const scroller = scrollRef.current;
+    if (!ytId || readerView === "web" || !slot || !scroller) {
+      setYtSlotAbove(false);
+      return;
+    }
+    if (typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        if (entry.isIntersecting) {
+          setYtSlotAbove(false);
+        } else {
+          const rootTop = entry.rootBounds?.top ?? 0;
+          setYtSlotAbove(entry.boundingClientRect.bottom <= rootTop);
+        }
+      },
+      { root: scroller, threshold: 0 },
+    );
+    observer.observe(slot);
+    return () => observer.disconnect();
+  }, [ytId, readerView, a?.id]);
+
+  // Keep the docked mini-player pinned to the bottom-right corner of the reader
+  // pane (even when AI chat or the audio player bar resizes the layout) and
+  // disable floating docking on narrow viewports where it would cover prose.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure when reader layout or docking state changes
+  useEffect(() => {
+    if (!ytId || readerView === "web") return;
+    const syncDockMetrics = () => {
+      const scroller = scrollRef.current;
+      const scrollerWidth = scroller?.clientWidth ?? 0;
+      const allowed =
+        window.innerWidth >= 900 &&
+        (scrollerWidth === 0 || scrollerWidth >= 520);
+      setYtDockAllowed(allowed);
+      if (scroller) {
+        const rect = scroller.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          setYtMiniPos({
+            right: Math.max(
+              20,
+              Math.round(window.innerWidth - rect.right + 20),
+            ),
+            bottom: Math.max(
+              20,
+              Math.round(window.innerHeight - rect.bottom + 20),
+            ),
+          });
+        } else {
+          setYtMiniPos(null);
+        }
+      }
+    };
+    syncDockMetrics();
+    window.addEventListener("resize", syncDockMetrics);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && scrollRef.current) {
+      ro = new ResizeObserver(syncDockMetrics);
+      ro.observe(scrollRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", syncDockMetrics);
+      ro?.disconnect();
+    };
+  }, [ytId, readerView, a?.id, ytDocked]);
+
+  const handleYtReturnToTop = useCallback(() => {
+    const slot = ytSlotRef.current;
+    if (slot && typeof slot.scrollIntoView === "function") {
+      slot.scrollIntoView({
+        behavior: reduceMotion ? "instant" : "smooth",
+        block: "start",
+      });
+      return;
+    }
+    const el = scrollRef.current;
+    if (!el) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: 0, behavior: reduceMotion ? "instant" : "smooth" });
+    } else {
+      el.scrollTop = 0;
+    }
+  }, [reduceMotion]);
+
   // Keep the rendered transcript DOM's `.is-active` class synchronized with
   // `activeYtSec` whenever the active cue or sanitized body HTML changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-apply active cue class whenever displayBody re-renders
@@ -2189,6 +2515,7 @@ function Reader({ onToast }: Props) {
         if (Number.isFinite(seconds) && seconds >= 0) {
           e.preventDefault();
           setActiveYtSec(seconds);
+          setYtMiniDismissed(false);
           seekYoutubePlayer(seconds);
           return;
         }
@@ -2229,7 +2556,11 @@ function Reader({ onToast }: Props) {
       if (!sel || sel.isCollapsed) {
         let sentences = ttsSentencesRef.current;
         if (sentences.length === 0 || !sentences[0].startNode.isConnected) {
-          sentences = extractSentencesFromElement(root, ttsLangHint);
+          sentences = extractSentencesFromElement(
+            root,
+            ttsLangHint,
+            ttsExtractOptions,
+          );
           ttsSentencesRef.current = sentences;
         }
         const hit = findSentenceAtPoint(
@@ -2527,7 +2858,6 @@ function Reader({ onToast }: Props) {
     }
   };
 
-  const ytId = a.sourceType === "youtube" ? youtubeId(a.url) : null;
   // (`isXPost` is computed above, alongside the body selection it also gates:
   // an X article is a single rendered tweet card, so the generic title line —
   // which would only repeat the handle — is dropped below as well.)
@@ -2736,6 +3066,7 @@ function Reader({ onToast }: Props) {
           onMutePhrase={(phrase, pos) =>
             setMutePopover({ phrase, x: pos.x, y: pos.y })
           }
+          onProbeHighlightVariant={probeHighlightVariantForArticle}
         />
         {readerView !== "web" && outlineHeadings.length >= 2 && (
           <button
@@ -2825,6 +3156,7 @@ function Reader({ onToast }: Props) {
           id="reader-outline-popover"
           ref={outlinePopoverRef}
           className="reader-outline"
+          data-papr-overlay="popover"
           aria-label={t("reader.outlineLabel")}
         >
           <div className="reader-outline-header">
@@ -2918,7 +3250,7 @@ function Reader({ onToast }: Props) {
       ) : (
         // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
         <div
-          className="reader-scroll"
+          className={`reader-scroll${ytDocked ? " has-yt-docked" : ""}`}
           ref={scrollRef}
           onScroll={onScroll}
           onMouseDownCapture={(e) => {
@@ -3301,25 +3633,143 @@ function Reader({ onToast }: Props) {
             <AISummary article={a} />
 
             {ytId ? (
-              <iframe
-                ref={ytIframeRef}
-                className="reader-yt-frame"
-                // Privacy-enhanced host: YouTube sets no tracking cookies
-                // until the viewer actually starts the video. `enablejsapi=1`
-                // allows jump-to-time `seekTo` commands via `postMessage`
-                // without reloading the iframe or reader.
-                src={`https://www.youtube-nocookie.com/embed/${ytId}?enablejsapi=1&rel=0`}
-                title={a.title}
-                referrerPolicy="strict-origin-when-cross-origin"
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-                onLoad={() => {
-                  ytIframeRef.current?.contentWindow?.postMessage(
-                    JSON.stringify({ event: "listening" }),
-                    "https://www.youtube-nocookie.com",
+              <>
+                <div
+                  ref={ytSlotRef}
+                  className={`reader-yt-slot${ytDocked ? " is-docked" : ""}`}
+                >
+                  <div
+                    className="reader-yt-player"
+                    style={
+                      ytDocked && ytMiniPos
+                        ? { right: ytMiniPos.right, bottom: ytMiniPos.bottom }
+                        : undefined
+                    }
+                  >
+                    <div className="reader-yt-mini-head" hidden={!ytDocked}>
+                      <span className="reader-yt-mini-status">
+                        {activeYtSec !== null
+                          ? t("reader.ytMiniPlaying", {
+                              time: formatYtTimestamp(activeYtSec),
+                            })
+                          : t("reader.ytMiniLabel")}
+                      </span>
+                      <div className="reader-yt-mini-actions">
+                        <button
+                          type="button"
+                          className="reader-yt-mini-btn"
+                          title={t("reader.ytMiniReturnTop")}
+                          aria-label={t("reader.ytMiniReturnTop")}
+                          onClick={handleYtReturnToTop}
+                        >
+                          <Icon name="arrow-up" size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="reader-yt-mini-btn"
+                          title={t("reader.ytMiniDismiss")}
+                          aria-label={t("reader.ytMiniDismiss")}
+                          onClick={() => setYtMiniDismissed(true)}
+                        >
+                          <Icon name="x" size={14} />
+                        </button>
+                      </div>
+                    </div>
+                    <iframe
+                      key="yt-iframe"
+                      ref={ytIframeRef}
+                      className="reader-yt-frame"
+                      // Privacy-enhanced host: YouTube sets no tracking cookies
+                      // until the viewer actually starts the video. `enablejsapi=1`
+                      // allows jump-to-time `seekTo` commands via `postMessage`
+                      // without reloading the iframe or reader.
+                      src={`https://www.youtube-nocookie.com/embed/${ytId}?enablejsapi=1&rel=0`}
+                      title={a.title}
+                      referrerPolicy="strict-origin-when-cross-origin"
+                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                      allowFullScreen
+                      onLoad={() => {
+                        ytIframeRef.current?.contentWindow?.postMessage(
+                          JSON.stringify({ event: "listening" }),
+                          "https://www.youtube-nocookie.com",
+                        );
+                      }}
+                    />
+                  </div>
+                </div>
+                {(() => {
+                  const isLoadingTranscript =
+                    extract.isPending && extract.variables === a.id;
+                  const issueForArticle =
+                    ytExtractIssue?.articleId === a.id
+                      ? ytExtractIssue.kind
+                      : null;
+                  const barState = isLoadingTranscript
+                    ? "loading"
+                    : hasExtracted
+                      ? showExtracted
+                        ? "showing"
+                        : "ready"
+                      : issueForArticle === "no_captions"
+                        ? "empty"
+                        : issueForArticle === "error"
+                          ? "error"
+                          : "idle";
+                  return (
+                    <div
+                      className={`reader-yt-bar reader-yt-bar--${barState}`}
+                      data-state={barState}
+                    >
+                      <span
+                        className="reader-yt-bar-status"
+                        role="status"
+                        aria-live="polite"
+                      >
+                        <span
+                          className="reader-yt-bar-dot"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {barState === "showing"
+                            ? t("reader.ytTranscriptShowing")
+                            : barState === "ready"
+                              ? t("reader.ytTranscriptReady")
+                              : barState === "empty"
+                                ? t("reader.ytNoCaptions")
+                                : barState === "error"
+                                  ? t("reader.ytTranscriptFailed")
+                                  : t("reader.ytTranscriptLabel")}
+                        </span>
+                      </span>
+                      {barState !== "empty" && (
+                        <button
+                          type="button"
+                          className="reader-yt-bar-action"
+                          disabled={
+                            extract.isPending || (!hasExtracted && !a.url)
+                          }
+                          aria-busy={isLoadingTranscript || undefined}
+                          onClick={() =>
+                            hasExtracted
+                              ? setShowExtracted((v) => !v)
+                              : extract.mutate(a.id)
+                          }
+                        >
+                          {isLoadingTranscript
+                            ? t("reader.ytLoadingTranscript")
+                            : barState === "showing"
+                              ? t("reader.ytShowDescription")
+                              : barState === "ready"
+                                ? t("reader.ytShowTranscript")
+                                : barState === "error"
+                                  ? t("reader.ytRetryTranscript")
+                                  : t("reader.ytLoadTranscript")}
+                        </button>
+                      )}
+                    </div>
                   );
-                }}
-              />
+                })()}
+              </>
             ) : (
               a.imageUrl &&
               // Skip the hero when the body already embeds the same image, so
@@ -3559,7 +4009,7 @@ function Reader({ onToast }: Props) {
         </div>
       )}
 
-      {readerView !== "web" && showBackToTop && (
+      {readerView !== "web" && showBackToTop && !ytDocked && (
         <button
           type="button"
           className="reader-back-to-top"

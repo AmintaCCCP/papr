@@ -4824,6 +4824,9 @@ pub fn set_extracted_html(
     tx.execute(
         "UPDATE articles
             SET extracted_html = ?2,
+                translated_html = NULL,
+                translated_lang = NULL,
+                translated_title = NULL,
                 image_url = CASE
                     WHEN ?3 IS NOT NULL AND (image_url IS NULL OR trim(image_url) = '')
                     THEN ?3
@@ -4831,6 +4834,12 @@ pub fn set_extracted_html(
                 END
          WHERE id = ?1",
         params![id, html, image_url],
+    )?;
+    // Block translations were aligned against the previous body; keeping them
+    // would interleave stale translations into the newly extracted text.
+    tx.execute(
+        "DELETE FROM article_translation_blocks WHERE article_id = ?1",
+        params![id],
     )?;
     let title: String = tx.query_row(
         "SELECT title FROM articles WHERE id = ?1",
@@ -10649,6 +10658,35 @@ mod tests {
         assert_eq!(after.translated_html.as_deref(), Some("<p>translation</p>"));
         assert_eq!(after.translated_lang.as_deref(), Some("en"));
         assert_eq!(after.translated_title, None);
+    }
+
+    #[test]
+    fn set_extracted_html_clears_translations_bound_to_the_old_body() {
+        let (conn, id) = test_db();
+        upsert_translation_blocks(
+            &conn,
+            id,
+            "zh",
+            "hash-v1",
+            &[TranslatedBlock {
+                key: "b0".into(),
+                html: "<p>旧译文</p>".into(),
+            }],
+        )
+        .unwrap();
+        set_translation(&conn, id, "<p>旧译文</p>", "zh", Some("旧标题")).unwrap();
+
+        set_extracted_html(&conn, id, "<p>new full text</p>", None).unwrap();
+
+        let after = get_article(&conn, id).unwrap();
+        assert_eq!(after.translated_html, None);
+        assert_eq!(after.translated_lang, None);
+        assert_eq!(after.translated_title, None);
+        assert!(
+            get_translation_blocks(&conn, id, "zh", None)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

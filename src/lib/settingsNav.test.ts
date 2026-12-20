@@ -57,6 +57,25 @@ describe("settingsNav", () => {
     expect(matchesSettingsFilter(semantic, "e5", "Semantic Search", "")).toBe(
       true,
     );
+    const integrations = getSettingsSection("integrations");
+    expect(matchesSettingsFilter(integrations, "mcp", "Integrations", "")).toBe(
+      true,
+    );
+    expect(
+      matchesSettingsFilter(integrations, "claude", "Integrations", ""),
+    ).toBe(true);
+    expect(
+      matchesSettingsFilter(integrations, "cursor", "Integrations", ""),
+    ).toBe(true);
+    expect(
+      matchesSettingsFilter(integrations, "windsurf", "Integrations", ""),
+    ).toBe(true);
+    expect(
+      matchesSettingsFilter(integrations, "codex", "Integrations", ""),
+    ).toBe(true);
+    expect(
+      matchesSettingsFilter(integrations, "opencode", "Integrations", ""),
+    ).toBe(true);
     expect(
       matchesSettingsFilter(reading, "zzzz-no-match", "Reading", "Body font"),
     ).toBe(false);

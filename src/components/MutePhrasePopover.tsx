@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { registerOverlayEscape } from "../lib/overlay";
 import {
   computeExpiresAt,
   RULE_DURATION_PRESETS,
@@ -58,22 +59,15 @@ export default function MutePhrasePopover({
   }, [x, y]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
+    const unregisterEscape = registerOverlayEscape(onClose);
     const onDown = (e: MouseEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) {
         onClose();
       }
     };
-    window.addEventListener("keydown", onKey, true);
     window.addEventListener("mousedown", onDown, true);
     return () => {
-      window.removeEventListener("keydown", onKey, true);
+      unregisterEscape();
       window.removeEventListener("mousedown", onDown, true);
     };
   }, [onClose]);
@@ -143,6 +137,7 @@ export default function MutePhrasePopover({
     <div
       ref={ref}
       className="mute-popover"
+      data-papr-overlay="popover"
       role="dialog"
       aria-label={t("reader.mutePopoverTitle")}
       style={{ left: place.left, top: place.top }}
