@@ -2586,11 +2586,22 @@ function Reader({ onToast }: Props) {
   const useYtBridge = shouldUseYoutubeEmbedBridge();
   const ytEmbedOriginQuery = useQuery({
     queryKey: ["youtube-embed-origin"],
-    queryFn: api.getYoutubeEmbedOrigin,
+    queryFn: async () => {
+      try {
+        return await api.getYoutubeEmbedOrigin();
+      } catch (err) {
+        console.error(
+          "[papr] YouTube embed bridge failed; falling back to direct embed:",
+          err,
+        );
+        throw err;
+      }
+    },
     enabled: Boolean(ytId) && useYtBridge,
     staleTime: Number.POSITIVE_INFINITY,
     gcTime: Number.POSITIVE_INFINITY,
-    retry: false,
+    retry: 1,
+    retryDelay: 50,
   });
   const ytBridgePending = useYtBridge && ytEmbedOriginQuery.isPending;
   const ytEmbed = ytId

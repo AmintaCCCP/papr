@@ -3,14 +3,17 @@
 //! In production Tauri builds on macOS (`WKWebView`) and Linux (`WebKitGTK`),
 //! the main window loads from the custom `tauri://localhost` origin. WebKit
 //! strips the `Referer` header on cross-origin requests from custom schemes to
-//! `https://`, which causes YouTube's embedded player (`youtube-nocookie.com/embed`)
-//! to reject playback with **Error 153 ("Video player configuration error")**.
+//! `https://`, which causes YouTube's embedded player to reject playback with
+//! **Error 153 ("Video player configuration error")**.
 //!
-//! Serving a tiny, locked-down wrapper page from `http://127.0.0.1:<ephemeral-port>`
-//! gives YouTube's inner iframe a valid HTTP `Referer: http://127.0.0.1:<port>/`
-//! and matching `origin` query parameter while keeping the listener strictly on
-//! loopback, validating the 11-character video ID, enforcing a strict CSP, and
-//! relaying allowlisted IFrame Player API `postMessage` commands (`listening`,
+//! Serving a tiny, locked-down wrapper page from `http://localhost:<ephemeral-port>`
+//! (bound strictly to loopback on IPv4 `127.0.0.1` and best-effort IPv6 `[::1]`
+//! so macOS `localhost` resolution connects immediately) with
+//! `Referrer-Policy: origin` gives YouTube's inner iframe a valid HTTP
+//! `Referer: http://localhost:<port>/` plus matching `origin` and
+//! `widget_referrer` query parameters. The bridge validates the 11-character
+//! video ID, enforces a strict CSP, blocks DNS rebinding via `Host` checks,
+//! and relays allowlisted IFrame Player API `postMessage` commands (`listening`,
 //! `seekTo`, `playVideo`, `pauseVideo`) for transcript jump-to-time.
 
 use crate::error::{AppError, AppResult};
@@ -23,17 +26,17 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::convert::Infallible;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 
 const MAX_CONNECTIONS: usize = 16;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-const YOUTUBE_EMBED_HOST: &str = "https://www.youtube-nocookie.com";
-const BRIDGE_CSP: &str = "default-src 'none'; frame-src https://www.youtube-nocookie.com; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+const YOUTUBE_EMBED_HOST: &str = "https://www.youtube.com";
+const BRIDGE_CSP: &str = "default-src 'none'; frame-src https://www.youtube.com; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
 pub struct YoutubeEmbedHandle {
     pub port: u16,
@@ -55,25 +58,27 @@ pub fn is_allowed_host(host: Option<&str>, port: u16) -> bool {
         return false;
     };
     let normalized = raw.trim().to_ascii_lowercase();
-    normalized == format!("127.0.0.1:{port}")
-        || normalized == format!("localhost:{port}")
-        || normalized == "127.0.0.1"
+    normalized == format!("localhost:{port}")
+        || normalized == format!("127.0.0.1:{port}")
+        || normalized == format!("[::1]:{port}")
         || normalized == "localhost"
+        || normalized == "127.0.0.1"
+        || normalized == "[::1]"
 }
 
-/// Render the minimal HTML wrapper page served at `http://127.0.0.1:<port>/embed/<video_id>`.
+/// Render the minimal HTML wrapper page served at `http://localhost:<port>/embed/<video_id>`.
 pub fn render_embed_html(video_id: &str, port: u16) -> String {
     debug_assert!(is_valid_video_id(video_id));
-    let origin_encoded = format!("http%3A%2F%2F127.0.0.1%3A{port}");
+    let origin_encoded = format!("http%3A%2F%2Flocalhost%3A{port}");
     let embed_src = format!(
-        "{YOUTUBE_EMBED_HOST}/embed/{video_id}?enablejsapi=1&rel=0&origin={origin_encoded}"
+        "{YOUTUBE_EMBED_HOST}/embed/{video_id}?enablejsapi=1&rel=0&origin={origin_encoded}&widget_referrer={origin_encoded}"
     );
     format!(
         r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="referrer" content="origin">
 <style>
 html, body, iframe {{
   margin: 0;
@@ -91,7 +96,7 @@ html, body, iframe {{
 <iframe
   id="yt-player"
   src="{embed_src}"
-  referrerpolicy="strict-origin-when-cross-origin"
+  referrerpolicy="origin"
   allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
   allowfullscreen
 ></iframe>
@@ -205,7 +210,7 @@ pub fn build_response(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
-        .header("Referrer-Policy", "strict-origin-when-cross-origin")
+        .header("Referrer-Policy", "origin")
         .header("X-Content-Type-Options", "nosniff")
         .header("Content-Security-Policy", BRIDGE_CSP)
         .body(Full::new(body))
@@ -223,7 +228,41 @@ async fn handle_request(
     Ok(build_response(req.method(), req.uri().path(), host, port))
 }
 
-async fn serve_loop(listener: TcpListener, port: u16, mut shutdown_rx: watch::Receiver<bool>) {
+fn spawn_connection(stream: TcpStream, port: u16, permits: &Arc<Semaphore>) {
+    let Ok(permit) = Arc::clone(permits).try_acquire_owned() else {
+        drop(stream);
+        return;
+    };
+    let io = TokioIo::new(stream);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let service = service_fn(move |req| handle_request(req, port));
+        if let Err(err) = http1::Builder::new()
+            .timer(TokioTimer::new())
+            .header_read_timeout(HEADER_READ_TIMEOUT)
+            .serve_connection(io, service)
+            .await
+        {
+            log::debug!("YouTube embed bridge connection closed: {err}");
+        }
+    });
+}
+
+async fn accept_optional(
+    listener: Option<&TcpListener>,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match listener {
+        Some(l) => l.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn serve_loop(
+    ipv4_listener: TcpListener,
+    ipv6_listener: Option<TcpListener>,
+    port: u16,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         tokio::select! {
@@ -232,38 +271,24 @@ async fn serve_loop(listener: TcpListener, port: u16, mut shutdown_rx: watch::Re
                     break;
                 }
             }
-            accepted = listener.accept() => {
-                let (stream, _) = match accepted {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        log::warn!("YouTube embed bridge accept failed: {e}");
-                        continue;
-                    }
-                };
-                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                    drop(stream);
-                    continue;
-                };
-                let io = TokioIo::new(stream);
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let service = service_fn(move |req| handle_request(req, port));
-                    if let Err(err) = http1::Builder::new()
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(HEADER_READ_TIMEOUT)
-                        .serve_connection(io, service)
-                        .await
-                    {
-                        log::debug!("YouTube embed bridge connection closed: {err}");
-                    }
-                });
+            accepted = ipv4_listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => spawn_connection(stream, port, &permits),
+                    Err(e) => log::warn!("YouTube embed bridge IPv4 accept failed: {e}"),
+                }
+            }
+            accepted = accept_optional(ipv6_listener.as_ref()) => {
+                match accepted {
+                    Ok((stream, _)) => spawn_connection(stream, port, &permits),
+                    Err(e) => log::warn!("YouTube embed bridge IPv6 accept failed: {e}"),
+                }
             }
         }
     }
 }
 
 /// Lazily start (or reuse) the loopback HTTP embed bridge and return its origin
-/// (`http://127.0.0.1:<port>`).
+/// (`http://localhost:<port>`).
 #[tauri::command]
 pub async fn get_youtube_embed_origin(
     app: AppHandle,
@@ -272,7 +297,7 @@ pub async fn get_youtube_embed_origin(
     {
         let guard = state.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = guard.as_ref() {
-            return Ok(format!("http://127.0.0.1:{}", handle.port));
+            return Ok(format!("http://localhost:{}", handle.port));
         }
     }
 
@@ -280,23 +305,40 @@ pub async fn get_youtube_embed_origin(
     {
         let guard = state.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = guard.as_ref() {
-            return Ok(format!("http://127.0.0.1:{}", handle.port));
+            return Ok(format!("http://localhost:{}", handle.port));
         }
     }
 
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-    let listener = TcpListener::bind(addr)
+    let ipv4_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let ipv4_listener = TcpListener::bind(ipv4_addr)
         .await
         .map_err(|e| AppError::other(format!("Failed to bind YouTube embed bridge: {e}")))?;
-    let port = listener
+    let port = ipv4_listener
         .local_addr()
         .map_err(|e| AppError::other(format!("Failed to read YouTube embed bridge port: {e}")))?
         .port();
 
+    // Best-effort IPv6 loopback listener on the same ephemeral port so macOS
+    // `localhost` resolution (which often tries `::1` before `127.0.0.1`)
+    // connects immediately without waiting for IPv6 fallback.
+    let ipv6_addr = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let ipv6_listener = match TcpListener::bind(ipv6_addr).await {
+        Ok(l) => Some(l),
+        Err(e) => {
+            log::debug!("YouTube embed bridge IPv6 loopback bind skipped on port {port}: {e}");
+            None
+        }
+    };
+
+    log::info!(
+        "YouTube embed bridge listening on http://localhost:{port} (ipv6={})",
+        ipv6_listener.is_some()
+    );
+
     let (tx, rx) = watch::channel(false);
     let app_clone = app.clone();
     let join = tauri::async_runtime::spawn(async move {
-        serve_loop(listener, port, rx).await;
+        serve_loop(ipv4_listener, ipv6_listener, port, rx).await;
         let st = app_clone.state::<AppState>();
         let mut guard = st.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_some_and(|h| h.port == port) {
@@ -313,7 +355,7 @@ pub async fn get_youtube_embed_origin(
         });
     }
 
-    Ok(format!("http://127.0.0.1:{port}"))
+    Ok(format!("http://localhost:{port}"))
 }
 
 /// Stop the loopback YouTube embed bridge synchronously during app exit.
@@ -336,7 +378,6 @@ mod tests {
     use super::*;
     use http_body_util::BodyExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
 
     #[test]
     fn video_id_validation_accepts_valid_and_rejects_malicious() {
@@ -355,7 +396,9 @@ mod tests {
         assert!(is_allowed_host(Some("127.0.0.1:45678"), 45678));
         assert!(is_allowed_host(Some("localhost:45678"), 45678));
         assert!(is_allowed_host(Some("LOCALHOST:45678"), 45678));
+        assert!(is_allowed_host(Some("[::1]:45678"), 45678));
         assert!(is_allowed_host(Some("127.0.0.1"), 45678));
+        assert!(is_allowed_host(Some("[::1]"), 45678));
         assert!(!is_allowed_host(Some("127.0.0.1:9999"), 45678));
         assert!(!is_allowed_host(Some("evil.example:45678"), 45678));
         assert!(!is_allowed_host(None, 45678));
@@ -366,7 +409,7 @@ mod tests {
         let resp = build_response(
             &Method::GET,
             "/embed/dQw4w9WgXcQ",
-            Some("127.0.0.1:43210"),
+            Some("localhost:43210"),
             43210,
         );
         assert_eq!(resp.status(), StatusCode::OK);
@@ -374,7 +417,7 @@ mod tests {
             resp.headers()
                 .get("Referrer-Policy")
                 .and_then(|v| v.to_str().ok()),
-            Some("strict-origin-when-cross-origin")
+            Some("origin")
         );
         assert_eq!(
             resp.headers()
@@ -392,9 +435,9 @@ mod tests {
         let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let html = std::str::from_utf8(&body_bytes).unwrap();
         assert!(html.contains(
-            "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0&origin=http%3A%2F%2F127.0.0.1%3A43210"
+            "https://www.youtube.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0&origin=http%3A%2F%2Flocalhost%3A43210&widget_referrer=http%3A%2F%2Flocalhost%3A43210"
         ));
-        assert!(html.contains(r#"referrerpolicy="strict-origin-when-cross-origin""#));
+        assert!(html.contains(r#"referrerpolicy="origin""#));
         assert!(html.contains("seekTo"));
         assert!(html.contains("playVideo"));
     }
@@ -409,7 +452,7 @@ mod tests {
             build_response(
                 &Method::POST,
                 "/embed/dQw4w9WgXcQ",
-                Some("127.0.0.1:43210"),
+                Some("localhost:43210"),
                 43210
             )
             .status(),
@@ -419,7 +462,7 @@ mod tests {
             build_response(
                 &Method::GET,
                 "/other/dQw4w9WgXcQ",
-                Some("127.0.0.1:43210"),
+                Some("localhost:43210"),
                 43210
             )
             .status(),
@@ -429,7 +472,7 @@ mod tests {
             build_response(
                 &Method::GET,
                 "/embed/not-valid",
-                Some("127.0.0.1:43210"),
+                Some("localhost:43210"),
                 43210
             )
             .status(),
@@ -444,13 +487,13 @@ mod tests {
             .unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = watch::channel(false);
-        let server = tokio::spawn(serve_loop(listener, port, rx));
+        let server = tokio::spawn(serve_loop(listener, None, port, rx));
 
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
             .await
             .unwrap();
         let req = format!(
-            "GET /embed/dQw4w9WgXcQ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            "GET /embed/dQw4w9WgXcQ HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
         );
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut raw = String::new();
@@ -458,12 +501,11 @@ mod tests {
 
         assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
         assert!(
-            raw.to_ascii_lowercase()
-                .contains("referrer-policy: strict-origin-when-cross-origin"),
+            raw.to_ascii_lowercase().contains("referrer-policy: origin"),
             "{raw}"
         );
         assert!(
-            raw.contains("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0&origin=http%3A%2F%2F127.0.0.1%3A"),
+            raw.contains("https://www.youtube.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0&origin=http%3A%2F%2Flocalhost%3A"),
             "{raw}"
         );
 

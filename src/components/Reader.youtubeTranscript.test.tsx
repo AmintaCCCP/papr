@@ -647,7 +647,7 @@ describe("Reader YouTube jump-to-time transcript", () => {
   it("loads the loopback HTTP embed bridge in Tauri and relays seekTo postMessages to its origin", async () => {
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
     h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
-    h.getYoutubeEmbedOrigin.mockResolvedValue("http://127.0.0.1:45123");
+    h.getYoutubeEmbedOrigin.mockResolvedValue("http://localhost:45123");
     useUi.setState({ selectedArticleId: 501 });
 
     const { container } = renderWithQc(<Reader onToast={() => {}} />);
@@ -659,7 +659,7 @@ describe("Reader YouTube jump-to-time transcript", () => {
     });
 
     expect(iframe.getAttribute("src")).toBe(
-      "http://127.0.0.1:45123/embed/dQw4w9WgXcQ",
+      "http://localhost:45123/embed/dQw4w9WgXcQ",
     );
 
     const postMessage = vi.fn();
@@ -671,7 +671,7 @@ describe("Reader YouTube jump-to-time transcript", () => {
     fireEvent.load(iframe);
     expect(postMessage).toHaveBeenCalledWith(
       JSON.stringify({ event: "listening" }),
-      "http://127.0.0.1:45123",
+      "http://localhost:45123",
     );
 
     const toggleBtn = await waitFor(() => {
@@ -698,7 +698,7 @@ describe("Reader YouTube jump-to-time transcript", () => {
         func: "seekTo",
         args: [42, true],
       }),
-      "http://127.0.0.1:45123",
+      "http://localhost:45123",
     );
     expect(postMessage).toHaveBeenCalledWith(
       JSON.stringify({
@@ -706,26 +706,35 @@ describe("Reader YouTube jump-to-time transcript", () => {
         func: "playVideo",
         args: [],
       }),
-      "http://127.0.0.1:45123",
+      "http://localhost:45123",
     );
   });
 
-  it("falls back to direct youtube-nocookie embed if bridge origin fails", async () => {
-    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
-    h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
-    h.getYoutubeEmbedOrigin.mockRejectedValue(new Error("bind failed"));
-    useUi.setState({ selectedArticleId: 501 });
+  it("logs an error and falls back to direct youtube-nocookie embed if bridge origin fails", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+      h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
+      h.getYoutubeEmbedOrigin.mockRejectedValue(new Error("bind failed"));
+      useUi.setState({ selectedArticleId: 501 });
 
-    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+      const { container } = renderWithQc(<Reader onToast={() => {}} />);
 
-    const iframe = await waitFor(() => {
-      const el = container.querySelector("iframe.reader-yt-frame");
-      expect(el).not.toBeNull();
-      return el as HTMLIFrameElement;
-    });
+      const iframe = await waitFor(() => {
+        const el = container.querySelector("iframe.reader-yt-frame");
+        expect(el).not.toBeNull();
+        return el as HTMLIFrameElement;
+      });
 
-    expect(iframe.getAttribute("src")).toBe(
-      "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0",
-    );
+      expect(iframe.getAttribute("src")).toBe(
+        "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0",
+      );
+      expect(errSpy).toHaveBeenCalledWith(
+        "[papr] YouTube embed bridge failed; falling back to direct embed:",
+        expect.any(Error),
+      );
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
