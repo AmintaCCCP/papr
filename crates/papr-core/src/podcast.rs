@@ -346,7 +346,7 @@ pub fn parse_xiaoyuzhou_html(html: &str, page_url: &str) -> AppResult<ParsedFeed
         let summary = ep
             .get("description")
             .and_then(Value::as_str)
-            .map(|s| sanitize::html_to_text(s))
+            .map(sanitize::html_to_text)
             .filter(|s| !s.is_empty())
             .or_else(|| (!body_text.is_empty()).then(|| body_text.clone()));
 
