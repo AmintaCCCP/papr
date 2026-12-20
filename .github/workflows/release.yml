@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.19.0; defaults to ref name when dispatched from a tag)"
+        required: false
+        type: string
 
 jobs:
   # Build the web frontend once and hand it to every platform leg, instead of
@@ -14,16 +19,51 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      release_tag: ${{ steps.resolve-tag.outputs.release_tag }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Resolve and validate release tag
+        id: resolve-tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+          else
+            echo "::error::workflow_dispatch from a branch requires a 'tag' input (e.g. v0.19.0)"
+            exit 1
+          fi
+
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.+-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$tag': expected a v-prefixed semantic version (e.g. v0.19.0)"
+            exit 1
+          fi
+
+          tauri_version=$(jq -er '.version' src-tauri/tauri.conf.json)
+          if [ "${tag#v}" != "$tauri_version" ]; then
+            echo "::error::Release tag '$tag' does not match src-tauri/tauri.conf.json version '$tauri_version' (expected 'v$tauri_version')"
+            exit 1
+          fi
+
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v5
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
         with:
           version: 9
 
       - name: Setup Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
           cache: pnpm
@@ -35,7 +75,7 @@ jobs:
         run: pnpm build
 
       - name: Upload frontend dist
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: frontend-dist
           path: dist
@@ -67,12 +107,12 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
     steps: &release-steps
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # tauri.conf.json points frontendDist at ../dist; the build below disables
       # beforeBuildCommand so this vendored copy is what gets bundled.
       - name: Download frontend dist
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: frontend-dist
           path: dist
@@ -84,21 +124,21 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v5
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
         with:
           version: 9
 
       - name: Setup Node
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
           cache: pnpm
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Rust build
-        uses: swatinem/rust-cache@v2
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: .
           key: ${{ matrix.cli_target }}
@@ -164,7 +204,7 @@ jobs:
       # "Resolve signing environment" step above, never straight from secrets,
       # so an unset secret stays unset instead of arriving as an empty string.
       - name: Build and release
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         # GITHUB_ENV already passes the resolved signing vars to every later
         # step; do not re-map env.X here — an empty evaluation still defines
         # the variable as an empty string, which tauri-bundler treats as
@@ -172,8 +212,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Papr ${{ github.ref_name }}"
+          tagName: ${{ needs.frontend.outputs.release_tag }}
+          releaseName: "Papr ${{ needs.frontend.outputs.release_tag }}"
           releaseBody: "See the assets below to download and install this version."
           releaseDraft: true
           prerelease: false
@@ -261,7 +301,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Passed through env, not interpolated into the script, so a crafted
           # tag name can't break out into shell syntax (template injection).
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.release_tag }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -297,29 +337,63 @@ jobs:
     steps: *release-steps
 
   finalize-appimage:
-    needs: [release, release-macos]
+    needs: [frontend, release, release-macos]
     runs-on: ubuntu-22.04
     timeout-minutes: 40
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@v5
+
+      - name: Resolve signing environment
+        id: signing
+        shell: bash
+        env:
+          IN_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          IN_SIGNING_KEY_PW: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export_value() {
+            {
+              echo "$2<<__SECRET_EOF__"
+              printf '%s\n' "$1"
+              echo "__SECRET_EOF__"
+            } >> "$GITHUB_ENV"
+          }
+
+          if [ -n "$IN_SIGNING_KEY" ]; then
+            export_value "$IN_SIGNING_KEY" TAURI_SIGNING_PRIVATE_KEY
+            export_value "$IN_SIGNING_KEY_PW" TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+            echo "signing_enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signing_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::TAURI_SIGNING_PRIVATE_KEY is not configured; skipping AppImage re-signing and updater manifest rebuild"
+          fi
+
+      - name: Install pnpm
+        if: steps.signing.outputs.signing_enabled == 'true'
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5
         with:
           version: 9
-      - uses: actions/setup-node@v5
+
+      - name: Setup Node
+        if: steps.signing.outputs.signing_enabled == 'true'
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
+
+      - name: Install dependencies
+        if: steps.signing.outputs.signing_enabled == 'true'
+        run: pnpm install --frozen-lockfile
 
       - name: Download Linux AppImage
         id: download
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.release_tag }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -398,10 +472,9 @@ jobs:
           rm -f appimagetool
 
       - name: Re-sign repacked AppImage
+        if: steps.signing.outputs.signing_enabled == 'true'
         env:
           APPIMAGE_PATH: ${{ steps.download.outputs.appimage }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           # Repacking changed the bytes, so the signature tauri-action produced
@@ -409,9 +482,10 @@ jobs:
           pnpm tauri signer sign "$APPIMAGE_PATH"
 
       - name: Rebuild updater manifest and upload release assets
+        if: steps.signing.outputs.signing_enabled == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.release_tag }}
           GH_REPO: ${{ github.repository }}
           APPIMAGE_PATH: ${{ steps.download.outputs.appimage }}
           APPIMAGE_NAME: ${{ steps.download.outputs.appname }}
@@ -429,3 +503,58 @@ jobs:
           gh release upload "$RELEASE_TAG" \
             "$APPIMAGE_PATH" "$APPIMAGE_PATH.sig" latest.json \
             --clobber --repo "$GH_REPO"
+
+      - name: Upload repacked AppImage (unsigned)
+        if: steps.signing.outputs.signing_enabled != 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.release_tag }}
+          GH_REPO: ${{ github.repository }}
+          APPIMAGE_PATH: ${{ steps.download.outputs.appimage }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" "$APPIMAGE_PATH" --clobber --repo "$GH_REPO"
+
+  publish-integrity:
+    needs: [frontend, finalize-appimage]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download finalized release assets and generate SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.release_tag }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          gh release download "$RELEASE_TAG" --dir release-assets --clobber --repo "$GH_REPO"
+          rm -f release-assets/SHA256SUMS.txt
+
+          cd release-assets
+          mapfile -t files < <(find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' | LC_ALL=C sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no release assets downloaded for $RELEASE_TAG"
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: release-assets/*
+
+      - name: Upload SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.frontend.outputs.release_tag }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" release-assets/SHA256SUMS.txt --clobber --repo "$GH_REPO"
