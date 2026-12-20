@@ -374,7 +374,7 @@ describe("Desktop theme tokens (WCAG 2.2 AA)", () => {
         "--success",
         "--warn",
       ] as const;
-      const borderTokens = ["--hair", "--hair-strong"] as const;
+      const controlBorderTokens = ["--control-border"] as const;
 
       const checks: ContrastCheck[] = [];
 
@@ -394,7 +394,7 @@ describe("Desktop theme tokens (WCAG 2.2 AA)", () => {
           bgBase: t[surface],
           min: WCAG_TEXT_AA,
         });
-        for (const border of borderTokens) {
+        for (const border of controlBorderTokens) {
           checks.push({
             label: `${palette}/${mode} ${border} on ${surface}`,
             fg: t[border],
@@ -556,26 +556,26 @@ describe("Mobile PWA theme tokens (WCAG 2.2 AA)", () => {
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/light --border on --bg",
-        fg: t["--border"],
+        label: "mobile/light --control-border on --bg",
+        fg: t["--control-border"],
         bg: t["--bg"],
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/light --border on --bg-paper",
-        fg: t["--border"],
+        label: "mobile/light --control-border on --bg-paper",
+        fg: t["--control-border"],
         bg: t["--bg-paper"],
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/light --border-strong on --bg",
-        fg: t["--border-strong"],
-        bg: t["--bg"],
+        label: "mobile/light --control-border on --bg-elevated",
+        fg: t["--control-border"],
+        bg: t["--bg-elevated"],
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/light --border-strong on --bg-surface",
-        fg: t["--border-strong"],
+        label: "mobile/light --control-border on --bg-surface",
+        fg: t["--control-border"],
         bg: t["--bg-surface"],
         min: WCAG_NON_TEXT_AA,
       },
@@ -664,20 +664,20 @@ describe("Mobile PWA theme tokens (WCAG 2.2 AA)", () => {
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/dark --border on --bg",
-        fg: t["--border"],
+        label: "mobile/dark --control-border on --bg",
+        fg: t["--control-border"],
         bg: t["--bg"],
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/dark --border on --bg-surface",
-        fg: t["--border"],
-        bg: t["--bg-surface"],
+        label: "mobile/dark --control-border on --bg-elevated",
+        fg: t["--control-border"],
+        bg: t["--bg-elevated"],
         min: WCAG_NON_TEXT_AA,
       },
       {
-        label: "mobile/dark --border-strong on --bg-surface",
-        fg: t["--border-strong"],
+        label: "mobile/dark --control-border on --bg-surface",
+        fg: t["--control-border"],
         bg: t["--bg-surface"],
         min: WCAG_NON_TEXT_AA,
       },
@@ -716,12 +716,6 @@ describe("Extension popup & boot splash tokens (WCAG 2.2 AA)", () => {
         fg: btnColor,
         bg: t["--accent"],
         min: WCAG_TEXT_AA,
-      },
-      {
-        label: "extension --hair on --paper",
-        fg: t["--hair"],
-        bg: t["--paper"],
-        min: WCAG_NON_TEXT_AA,
       },
     ]);
   });

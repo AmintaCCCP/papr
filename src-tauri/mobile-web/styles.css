@@ -7,8 +7,11 @@
   --text: #1a1816;
   --text-muted: #6f6a61;
   --text-faint: #736E65;
-  --border: rgba(31, 29, 26, 0.50);
-  --border-strong: rgba(31, 29, 26, 0.58);
+  --border: rgba(20, 18, 16, 0.09);
+  --border-strong: rgba(20, 18, 16, 0.14);
+  --control-border: rgba(31, 29, 26, 0.50);
+  --scrollbar-thumb: rgba(20, 18, 16, 0.18);
+  --scrollbar-thumb-hover: rgba(20, 18, 16, 0.32);
   --hover: rgba(20, 18, 16, 0.04);
   --selected: rgba(20, 18, 16, 0.06);
   --accent: #AE4F30;
@@ -44,8 +47,11 @@
     --text: #ebe7e4;
     --text-muted: #9c9892;
     --text-faint: #95918A;
-    --border: rgba(255, 255, 255, 0.39);
-    --border-strong: rgba(255, 255, 255, 0.48);
+    --border: rgba(246, 240, 238, 0.09);
+    --border-strong: rgba(246, 240, 238, 0.15);
+    --control-border: rgba(255, 255, 255, 0.39);
+    --scrollbar-thumb: rgba(246, 240, 238, 0.20);
+    --scrollbar-thumb-hover: rgba(246, 240, 238, 0.34);
     --hover: rgba(246, 240, 238, 0.05);
     --selected: rgba(246, 240, 238, 0.09);
     --accent: #da8564;
@@ -62,6 +68,48 @@
 * {
   box-sizing: border-box;
   -webkit-tap-highlight-color: transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 999px;
+  transition: background-color 0.2s ease;
+}
+
+.is-scrolling::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+}
+
+*::-webkit-scrollbar-thumb:hover,
+.is-scrolling::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+  }
+
+  .is-scrolling {
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *::-webkit-scrollbar-thumb {
+    transition: none;
+  }
 }
 
 html,
@@ -232,7 +280,7 @@ html.is-standalone .app-shell {
   width: 100%;
   height: 36px;
   border-radius: 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   background: var(--bg-elevated);
   color: var(--text);
   padding: 0 12px;
@@ -1503,7 +1551,7 @@ html.is-standalone .app-shell {
   width: 100%;
   height: 44px;
   border-radius: 10px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   background: var(--bg-surface);
   color: var(--text);
   padding: 0 12px;
