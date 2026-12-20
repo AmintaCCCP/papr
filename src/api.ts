@@ -106,6 +106,34 @@ export const saveImage = (url: string, pageUrl?: string | null) =>
 export const getYoutubeEmbedOrigin = () =>
   invoke<string>("get_youtube_embed_origin");
 
+export interface YoutubeViewBoundsPayload {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+}
+
+/** Open (or navigate and reposition) the native child webview hosting the
+ *  loopback YouTube embed page (`http://localhost:<port>/embed/<videoId>`). */
+export const openYoutubeView = (videoId: string, b: YoutubeViewBoundsPayload) =>
+  invoke<void>("open_youtube_view", { videoId, ...b });
+
+/** Reposition, resize, and toggle visibility of the YouTube child webview. */
+export const setYoutubeViewBounds = (b: YoutubeViewBoundsPayload) =>
+  invoke<void>("set_youtube_view_bounds", { ...b });
+
+/** Show or hide the YouTube child webview without tearing it down. */
+export const setYoutubeViewVisible = (visible: boolean) =>
+  invoke<void>("set_youtube_view_visible", { visible });
+
+/** Seek and resume playback in the YouTube child webview (transcript jump). */
+export const seekYoutubeView = (seconds: number) =>
+  invoke<void>("seek_youtube_view", { seconds });
+
+/** Tear down the YouTube child webview. */
+export const closeYoutubeView = () => invoke<void>("close_youtube_view");
+
 // ── feeds ──
 export const listFeeds = () => invoke<Feed[]>("list_feeds");
 export const addFeed = (url: string, folderId: number | null) =>

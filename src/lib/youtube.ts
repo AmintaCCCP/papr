@@ -62,6 +62,81 @@ export function shouldUseYoutubeEmbedBridge(): boolean {
   return Boolean(protocol && protocol !== "http:" && protocol !== "https:");
 }
 
+/**
+ * Whether the reader should host the YouTube player in a native Tauri child
+ * `Webview` (`WebviewUrl::External("http://localhost:<port>/embed/<id>")`)
+ * rather than an `<iframe>` inside the `tauri://localhost` main document.
+ *
+ * On macOS `WKWebView`, nesting `http://localhost` -> `https://www.youtube.com`
+ * inside a `tauri://localhost` top-level document still triggers YouTube Error
+ * 153 because `ancestorOrigins` contains `tauri://localhost` and WebKit applies
+ * custom-scheme top-frame policies. Loading the loopback bridge page in a
+ * native child webview gives it `http://localhost:<port>` as its true top-level
+ * origin.
+ */
+export function shouldUseNativeYoutubeView(): boolean {
+  if (typeof window === "undefined") return false;
+  return "__TAURI_INTERNALS__" in window;
+}
+
+export interface RectLike {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface YoutubeViewBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+}
+
+const MIN_VISIBLE_YT_DIM = 48;
+
+/**
+ * Compute the logical window coordinates and visibility for the native YouTube
+ * child webview from the player slot rect, the reader scroll-container clip
+ * rect, viewport dimensions, docking state, and whether any DOM overlay covers
+ * the reader.
+ */
+export function computeYoutubeViewBounds(
+  frameRect: RectLike,
+  clipRect: RectLike | null,
+  viewport: { width: number; height: number },
+  docked: boolean,
+  overlayOpen: boolean,
+): YoutubeViewBounds {
+  if (overlayOpen) {
+    return { x: 0, y: 0, width: 0, height: 0, visible: false };
+  }
+  const vpRight = Math.max(0, viewport.width);
+  const vpBottom = Math.max(0, viewport.height);
+  const clipLeft = !docked && clipRect ? Math.max(0, clipRect.left) : 0;
+  const clipTop = !docked && clipRect ? Math.max(0, clipRect.top) : 0;
+  const clipRight =
+    !docked && clipRect ? Math.min(vpRight, clipRect.right) : vpRight;
+  const clipBottom =
+    !docked && clipRect ? Math.min(vpBottom, clipRect.bottom) : vpBottom;
+
+  const left = Math.max(frameRect.left, clipLeft);
+  const top = Math.max(frameRect.top, clipTop);
+  const right = Math.min(frameRect.right, clipRight);
+  const bottom = Math.min(frameRect.bottom, clipBottom);
+  const width = Math.max(0, Math.round(right - left));
+  const height = Math.max(0, Math.round(bottom - top));
+  const visible = width >= MIN_VISIBLE_YT_DIM && height >= MIN_VISIBLE_YT_DIM;
+  return {
+    x: Math.round(left),
+    y: Math.round(top),
+    width,
+    height,
+    visible,
+  };
+}
+
 export interface YoutubeEmbedConfig {
   src: string;
   targetOrigin: string;

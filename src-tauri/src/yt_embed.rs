@@ -1,20 +1,24 @@
-//! Loopback-only HTTP bridge for embedded YouTube videos in the Tauri desktop app.
+//! Loopback-only HTTP bridge + native child Webview for embedded YouTube
+//! videos in the Tauri desktop app.
 //!
 //! In production Tauri builds on macOS (`WKWebView`) and Linux (`WebKitGTK`),
 //! the main window loads from the custom `tauri://localhost` origin. WebKit
 //! strips the `Referer` header on cross-origin requests from custom schemes to
-//! `https://`, which causes YouTube's embedded player to reject playback with
-//! **Error 153 ("Video player configuration error")**.
+//! `https://`, and YouTube's embed player also rejects nested iframes whose
+//! `ancestorOrigins` chain includes a non-HTTP(S) `tauri://localhost` top-level
+//! document, triggering **Error 153 ("Video player configuration error")**.
 //!
-//! Serving a tiny, locked-down wrapper page from `http://localhost:<ephemeral-port>`
-//! (bound strictly to loopback on IPv4 `127.0.0.1` and best-effort IPv6 `[::1]`
-//! so macOS `localhost` resolution connects immediately) with
-//! `Referrer-Policy: origin` gives YouTube's inner iframe a valid HTTP
-//! `Referer: http://localhost:<port>/` plus matching `origin` and
-//! `widget_referrer` query parameters. The bridge validates the 11-character
-//! video ID, enforces a strict CSP, blocks DNS rebinding via `Host` checks,
-//! and relays allowlisted IFrame Player API `postMessage` commands (`listening`,
-//! `seekTo`, `playVideo`, `pauseVideo`) for transcript jump-to-time.
+//! To eliminate `tauri://localhost` from the embed's frame hierarchy entirely,
+//! the desktop app hosts a tiny, locked-down wrapper page from
+//! `http://localhost:<ephemeral-port>/embed/<video_id>` inside a native Tauri
+//! child `Webview` (`label = "yt-player"`, `WebviewUrl::External(...)`)
+//! positioned over the reader's player slot (mirroring `page_view.rs`). The
+//! child webview has `http://localhost:<port>` as its true top-level origin,
+//! sends `Referer: http://localhost:<port>/` with matching `origin` and
+//! `widget_referrer` parameters, has zero Tauri IPC capabilities (capabilities
+//! are scoped strictly to `windows: ["main"]`), enforces a strict CSP and
+//! loopback-only `Host` check, and exposes `window.__paprYtSeek(seconds)` for
+//! transcript jump-to-time via `seek_youtube_view`.
 
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -29,10 +33,15 @@ use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Manager, State};
+use tauri::webview::{Color, WebviewBuilder};
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, State, WebviewUrl};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 
+/// Label of the single, reused native child webview hosting the YouTube player.
+/// Not listed in `capabilities/default.json` (which is scoped to `["main"]`),
+/// so remote content cannot invoke any Tauri IPC commands.
+const YT_WEBVIEW_LABEL: &str = "yt-player";
 const MAX_CONNECTIONS: usize = 16;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const YOUTUBE_EMBED_HOST: &str = "https://www.youtube.com";
@@ -156,6 +165,13 @@ html, body, iframe {{
       }}
     }});
   }}
+
+  window.__paprYtSeek = function (seconds) {{
+    if (typeof seconds !== "number" || !Number.isFinite(seconds)) return;
+    var clamped = Math.max(0, seconds);
+    sendToPlayer(JSON.stringify({{ event: "command", func: "seekTo", args: [clamped, true] }}));
+    sendToPlayer(JSON.stringify({{ event: "command", func: "playVideo", args: [] }}));
+  }};
 
   window.addEventListener("message", function (event) {{
     if (event.source !== window.parent) return;
@@ -287,17 +303,12 @@ async fn serve_loop(
     }
 }
 
-/// Lazily start (or reuse) the loopback HTTP embed bridge and return its origin
-/// (`http://localhost:<port>`).
-#[tauri::command]
-pub async fn get_youtube_embed_origin(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> AppResult<String> {
+/// Lazily start (or reuse) the loopback HTTP embed bridge and return its bound port.
+async fn ensure_bridge_port(app: &AppHandle, state: &AppState) -> AppResult<u16> {
     {
         let guard = state.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = guard.as_ref() {
-            return Ok(format!("http://localhost:{}", handle.port));
+            return Ok(handle.port);
         }
     }
 
@@ -305,7 +316,7 @@ pub async fn get_youtube_embed_origin(
     {
         let guard = state.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = guard.as_ref() {
-            return Ok(format!("http://localhost:{}", handle.port));
+            return Ok(handle.port);
         }
     }
 
@@ -355,7 +366,141 @@ pub async fn get_youtube_embed_origin(
         });
     }
 
+    Ok(port)
+}
+
+/// Lazily start (or reuse) the loopback HTTP embed bridge and return its origin
+/// (`http://localhost:<port>`).
+#[tauri::command]
+pub async fn get_youtube_embed_origin(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<String> {
+    let port = ensure_bridge_port(&app, &state).await?;
     Ok(format!("http://localhost:{port}"))
+}
+
+/// Open (or navigate and reposition) the native child `Webview` hosting the
+/// loopback YouTube embed page at `http://localhost:<port>/embed/<video_id>`.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn open_youtube_view(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_id: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> AppResult<()> {
+    if !is_valid_video_id(&video_id) {
+        return Err(AppError::other("Invalid YouTube video ID"));
+    }
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err(AppError::other("Invalid YouTube player bounds"));
+    }
+
+    let port = ensure_bridge_port(&app, &state).await?;
+    let parsed: url::Url = format!("http://localhost:{port}/embed/{video_id}")
+        .parse()
+        .map_err(|e| AppError::other(format!("Invalid YouTube embed URL: {e}")))?;
+
+    let position = LogicalPosition::new(x.max(0.0), y.max(0.0));
+    let size = LogicalSize::new(width.max(1.0), height.max(1.0));
+    let should_show = visible && width >= 1.0 && height >= 1.0;
+
+    let view = if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
+        view.navigate(parsed)
+            .map_err(|e| AppError::other(e.to_string()))?;
+        view.set_position(position)
+            .map_err(|e| AppError::other(e.to_string()))?;
+        view.set_size(size)
+            .map_err(|e| AppError::other(e.to_string()))?;
+        view
+    } else {
+        let window = app
+            .get_window("main")
+            .ok_or_else(|| AppError::other("main window not found"))?;
+        let builder = WebviewBuilder::new(YT_WEBVIEW_LABEL, WebviewUrl::External(parsed))
+            .background_color(Color(0, 0, 0, 255));
+        window
+            .add_child(builder, position, size)
+            .map_err(|e| AppError::other(e.to_string()))?
+    };
+
+    if should_show {
+        view.show().map_err(|e| AppError::other(e.to_string()))?;
+    } else {
+        view.hide().map_err(|e| AppError::other(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Reposition, resize, and toggle visibility of the YouTube child webview.
+#[tauri::command]
+pub async fn set_youtube_view_bounds(
+    app: AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    visible: bool,
+) -> AppResult<()> {
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err(AppError::other("Invalid YouTube player bounds"));
+    }
+    if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
+        if !visible || width < 1.0 || height < 1.0 {
+            view.hide().map_err(|e| AppError::other(e.to_string()))?;
+        } else {
+            view.set_position(LogicalPosition::new(x, y))
+                .map_err(|e| AppError::other(e.to_string()))?;
+            view.set_size(LogicalSize::new(width, height))
+                .map_err(|e| AppError::other(e.to_string()))?;
+            view.show().map_err(|e| AppError::other(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Show or hide the YouTube child webview without tearing it down.
+#[tauri::command]
+pub async fn set_youtube_view_visible(app: AppHandle, visible: bool) -> AppResult<()> {
+    if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
+        if visible {
+            view.show().map_err(|e| AppError::other(e.to_string()))?;
+        } else {
+            view.hide().map_err(|e| AppError::other(e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Seek and resume playback in the YouTube child webview (transcript jump-to-time).
+#[tauri::command]
+pub async fn seek_youtube_view(app: AppHandle, seconds: f64) -> AppResult<()> {
+    if !seconds.is_finite() {
+        return Err(AppError::other("Invalid seek timestamp"));
+    }
+    let clamped = seconds.max(0.0);
+    if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
+        view.eval(format!(
+            "if (typeof window.__paprYtSeek === 'function') window.__paprYtSeek({clamped});"
+        ))
+        .map_err(|e| AppError::other(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Tear down the YouTube child webview (left YouTube article, switched to web
+/// view, or reader unmounted).
+#[tauri::command]
+pub async fn close_youtube_view(app: AppHandle) -> AppResult<()> {
+    if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
+        view.close().map_err(|e| AppError::other(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Stop the loopback YouTube embed bridge synchronously during app exit.
@@ -438,6 +583,7 @@ mod tests {
             "https://www.youtube.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0&origin=http%3A%2F%2Flocalhost%3A43210&widget_referrer=http%3A%2F%2Flocalhost%3A43210"
         ));
         assert!(html.contains(r#"referrerpolicy="origin""#));
+        assert!(html.contains("window.__paprYtSeek"));
         assert!(html.contains("seekTo"));
         assert!(html.contains("playVideo"));
     }

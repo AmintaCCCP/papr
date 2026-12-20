@@ -488,6 +488,11 @@ pub fn run() {
             web_server::web_server_stop,
             web_server::web_server_refresh_pair_code,
             yt_embed::get_youtube_embed_origin,
+            yt_embed::open_youtube_view,
+            yt_embed::set_youtube_view_bounds,
+            yt_embed::set_youtube_view_visible,
+            yt_embed::seek_youtube_view,
+            yt_embed::close_youtube_view,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Papr")

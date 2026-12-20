@@ -29,7 +29,7 @@ import {
   parseIntegrations,
 } from "../lib/integrations";
 import { renderMarkdown } from "../lib/markdown";
-import { registerOverlayEscape } from "../lib/overlay";
+import { hasActiveOverlay, registerOverlayEscape } from "../lib/overlay";
 import {
   isParserSourceType,
   PARSER_META,
@@ -62,8 +62,11 @@ import {
 } from "../lib/tts";
 import {
   buildYoutubeEmbedConfig,
+  computeYoutubeViewBounds,
   extractYoutubeId,
+  shouldUseNativeYoutubeView,
   shouldUseYoutubeEmbedBridge,
+  type YoutubeViewBounds,
 } from "../lib/youtube";
 import { type AudioTrack, usePlayer } from "../player";
 import {
@@ -495,7 +498,11 @@ function Reader({ onToast }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const ytSlotRef = useRef<HTMLDivElement>(null);
+  const ytFrameHostRef = useRef<HTMLDivElement>(null);
   const ytIframeRef = useRef<HTMLIFrameElement>(null);
+  const ytLifecycleChainRef = useRef<Promise<void>>(Promise.resolve());
+  const ytSyncBoundsRef = useRef<((immediate?: boolean) => void) | null>(null);
+  const [ytNativeFailed, setYtNativeFailed] = useState(false);
   const [activeYtSec, setActiveYtSec] = useState<number | null>(null);
   const [ytSlotAbove, setYtSlotAbove] = useState(false);
   const [ytMiniDismissed, setYtMiniDismissed] = useState(false);
@@ -2583,7 +2590,8 @@ function Reader({ onToast }: Props) {
   }, [a, undoingMerge, actions, onToast, t]);
 
   const ytId = a?.sourceType === "youtube" ? extractYoutubeId(a.url) : null;
-  const useYtBridge = shouldUseYoutubeEmbedBridge();
+  const useNativeYtView = shouldUseNativeYoutubeView() && !ytNativeFailed;
+  const useYtBridge = !useNativeYtView && shouldUseYoutubeEmbedBridge();
   const ytEmbedOriginQuery = useQuery({
     queryKey: ["youtube-embed-origin"],
     queryFn: async () => {
@@ -2618,6 +2626,10 @@ function Reader({ onToast }: Props) {
   // falls through to the link handler (in-page anchors, external links).
   const seekYoutubePlayer = useCallback(
     (seconds: number) => {
+      if (useNativeYtView) {
+        api.seekYoutubeView(seconds).catch(() => {});
+        return;
+      }
       const win = ytIframeRef.current?.contentWindow;
       if (!win || !ytTargetOrigin) return;
       win.postMessage(
@@ -2637,13 +2649,15 @@ function Reader({ onToast }: Props) {
         ytTargetOrigin,
       );
     },
-    [ytTargetOrigin],
+    [useNativeYtView, ytTargetOrigin],
   );
 
-  // Reset the active transcript cue when switching articles.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset cue highlight whenever the displayed article changes
+  // Reset the active transcript cue and native-webview fallback flag when
+  // switching articles.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset state whenever the displayed article changes
   useEffect(() => {
     setActiveYtSec(null);
+    setYtNativeFailed(false);
   }, [a?.id]);
 
   const hasYtTranscript =
@@ -2660,6 +2674,161 @@ function Reader({ onToast }: Props) {
       !ytMiniDismissed &&
       ytDockAllowed,
   );
+  const ytOverlayOpen =
+    overlayOpen ||
+    lightbox != null ||
+    outlineOpen ||
+    typoOpen ||
+    mutePopover != null;
+  const ytOverlayOpenRef = useRef(ytOverlayOpen);
+  ytOverlayOpenRef.current = ytOverlayOpen;
+  const ytDockedRef = useRef(ytDocked);
+  ytDockedRef.current = ytDocked;
+
+  // Drive the native YouTube child webview (`yt_embed.rs`) in Tauri desktop
+  // builds so `http://localhost:<port>/embed/<id>` runs as a true top-level
+  // document without a `tauri://localhost` ancestor (which triggers YouTube
+  // Error 153 in macOS WKWebView). Bounds are intersected against
+  // `.reader-scroll` while inline (or the viewport while docked) and hidden
+  // whenever scrolled off-screen or covered by any modal/menu/popover/lightbox.
+  useEffect(() => {
+    if (!useNativeYtView || !ytId || readerView === "web") return;
+    const host = ytFrameHostRef.current;
+    if (!host) return;
+
+    const scroller = scrollRef.current;
+    const playerEl = host.parentElement;
+    let open = false;
+    let cancelled = false;
+    let rafId: number | null = null;
+    let lastBounds: YoutubeViewBounds | null = null;
+
+    const measureBounds = (): YoutubeViewBounds => {
+      const frameRect = host.getBoundingClientRect();
+      const clipRect = scroller?.getBoundingClientRect() ?? null;
+      const anyOverlay = ytOverlayOpenRef.current || hasActiveOverlay();
+      return computeYoutubeViewBounds(
+        frameRect,
+        clipRect,
+        { width: window.innerWidth, height: window.innerHeight },
+        ytDockedRef.current,
+        anyOverlay,
+      );
+    };
+
+    const sendBoundsNow = () => {
+      if (!open || cancelled) return;
+      const next = measureBounds();
+      if (
+        lastBounds &&
+        lastBounds.x === next.x &&
+        lastBounds.y === next.y &&
+        lastBounds.width === next.width &&
+        lastBounds.height === next.height &&
+        lastBounds.visible === next.visible
+      ) {
+        return;
+      }
+      lastBounds = next;
+      api.setYoutubeViewBounds(next).catch(() => {});
+    };
+
+    const scheduleSync = (immediate = false) => {
+      if (immediate) {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        sendBoundsNow();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        sendBoundsNow();
+      });
+    };
+
+    ytSyncBoundsRef.current = scheduleSync;
+
+    const initialBounds = measureBounds();
+    lastBounds = initialBounds;
+    ytLifecycleChainRef.current = ytLifecycleChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        if (cancelled) return;
+        await api.openYoutubeView(ytId, initialBounds);
+        if (cancelled) {
+          await api.closeYoutubeView().catch(() => {});
+          return;
+        }
+        open = true;
+        sendBoundsNow();
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error(
+          "[papr] Native YouTube child webview failed; falling back to iframe:",
+          err,
+        );
+        setYtNativeFailed(true);
+      });
+
+    const onLayoutEvent = () => scheduleSync(false);
+    scroller?.addEventListener("scroll", onLayoutEvent, { passive: true });
+    window.addEventListener("resize", onLayoutEvent);
+    playerEl?.addEventListener("animationend", onLayoutEvent);
+
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(onLayoutEvent)
+        : null;
+    ro?.observe(host);
+    if (scroller) ro?.observe(scroller);
+
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(onLayoutEvent)
+        : null;
+    if (mo && document.body) {
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data-papr-overlay"],
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      ytSyncBoundsRef.current = null;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      scroller?.removeEventListener("scroll", onLayoutEvent);
+      window.removeEventListener("resize", onLayoutEvent);
+      playerEl?.removeEventListener("animationend", onLayoutEvent);
+      ro?.disconnect();
+      mo?.disconnect();
+      ytLifecycleChainRef.current = ytLifecycleChainRef.current
+        .catch(() => {})
+        .then(() => api.closeYoutubeView().catch(() => {}));
+    };
+  }, [useNativeYtView, ytId, readerView]);
+
+  // Immediately hide/show or reposition the native YouTube child webview when
+  // overlays or mini-player docking state changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: state values intentionally trigger bounds/visibility sync
+  useEffect(() => {
+    if (!useNativeYtView || !ytId || readerView === "web") return;
+    ytSyncBoundsRef.current?.(ytOverlayOpen);
+  }, [
+    useNativeYtView,
+    ytId,
+    readerView,
+    ytOverlayOpen,
+    ytDocked,
+    ytMiniPos,
+    ytMiniDismissed,
+  ]);
 
   // Observe the inline YouTube video slot inside the reader scroll container so
   // we can dock the existing iframe when scrolled past while reading a transcript.
@@ -4074,7 +4243,13 @@ function Reader({ onToast }: Props) {
                         </button>
                       </div>
                     </div>
-                    {ytBridgePending || !ytEmbed ? (
+                    {useNativeYtView ? (
+                      <div
+                        ref={ytFrameHostRef}
+                        className="reader-yt-frame"
+                        data-yt-native="true"
+                      />
+                    ) : ytBridgePending || !ytEmbed ? (
                       <div className="reader-yt-frame" aria-busy="true" />
                     ) : (
                       <iframe
@@ -4082,9 +4257,8 @@ function Reader({ onToast }: Props) {
                         ref={ytIframeRef}
                         className="reader-yt-frame"
                         // Privacy-enhanced host (routed through the local
-                        // loopback HTTP bridge in Tauri so YouTube receives a
-                        // valid HTTP Referer and avoids Error 153 under
-                        // `tauri://localhost`). `enablejsapi=1` allows
+                        // loopback HTTP bridge when falling back from the
+                        // native child webview). `enablejsapi=1` allows
                         // jump-to-time `seekTo` commands via `postMessage`
                         // without reloading the iframe or reader.
                         src={ytEmbed.src}
