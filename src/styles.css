@@ -2445,6 +2445,41 @@ button.art:focus-visible {
 .reader-yt-bar--error .reader-yt-bar-status {
   color: var(--danger);
 }
+.reader-yt-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.reader-yt-bar-util {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 3px 7px;
+  border-radius: 5px;
+  font-family: var(--ui);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
+}
+.reader-yt-bar-util-icon {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+}
+.reader-yt-bar-util:hover,
+.reader-yt-bar-util:focus-visible {
+  color: var(--ink);
+  background: var(--hover);
+  outline: none;
+}
 .reader-yt-bar-action {
   appearance: none;
   border: 0;

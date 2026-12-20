@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   memo,
@@ -508,6 +509,9 @@ function Reader({ onToast }: Props) {
   const ytLifecycleChainRef = useRef<Promise<void>>(Promise.resolve());
   const ytSyncBoundsRef = useRef<((immediate?: boolean) => void) | null>(null);
   const [ytNativeFailed, setYtNativeFailed] = useState(false);
+  const [ytSignedIn, setYtSignedIn] = useState(false);
+  const ytSignedInRef = useRef(false);
+  ytSignedInRef.current = ytSignedIn;
   const [activeYtSec, setActiveYtSec] = useState<number | null>(null);
   const [ytSlotAbove, setYtSlotAbove] = useState(false);
   const [ytMiniDismissed, setYtMiniDismissed] = useState(false);
@@ -2961,6 +2965,58 @@ function Reader({ onToast }: Props) {
     ytMiniDismissed,
   ]);
 
+  // Track YouTube session state in Tauri desktop builds and react when the
+  // in-app `yt-signin` window completes sign-in or closes.
+  useEffect(() => {
+    if (!tauriDesktop || !ytId) return;
+    let active = true;
+    void api
+      .getYoutubeAuthStatus()
+      .then((signedIn) => {
+        if (active) setYtSignedIn(Boolean(signedIn));
+      })
+      .catch(() => {});
+
+    let unlisten: (() => void) | null = null;
+    void listen<{ signedIn?: boolean }>("youtube-auth-changed", (event) => {
+      if (!active) return;
+      const next = Boolean(event.payload?.signedIn);
+      const prev = ytSignedInRef.current;
+      setYtSignedIn(next);
+      if (next && !prev) {
+        onToast(t("reader.ytSignedInToast"));
+      }
+    })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [tauriDesktop, ytId, onToast, t]);
+
+  const handleYoutubeSignin = useCallback(() => {
+    void api.openYoutubeSignin().catch((err) => {
+      console.error("[papr] YouTube sign-in window failed:", err);
+      onToast(t("reader.ytSignInFailed"));
+    });
+  }, [onToast, t]);
+
+  const handleYoutubeReload = useCallback(() => {
+    if (ytNativeFailed) {
+      setYtNativeFailed(false);
+      return;
+    }
+    enqueueYtLifecycle(() => api.reloadYoutubeView().catch(() => {}));
+  }, [ytNativeFailed, enqueueYtLifecycle]);
+
   // Observe the inline YouTube video slot inside the reader scroll container so
   // we can dock the existing iframe when scrolled past while reading a transcript.
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-attach observer when the YouTube article or reader view mounts
@@ -4471,31 +4527,60 @@ function Reader({ onToast }: Props) {
                                   : t("reader.ytTranscriptLabel")}
                         </span>
                       </span>
-                      {barState !== "empty" && (
-                        <button
-                          type="button"
-                          className="reader-yt-bar-action"
-                          disabled={
-                            extract.isPending || (!hasExtracted && !a.url)
-                          }
-                          aria-busy={isLoadingTranscript || undefined}
-                          onClick={() =>
-                            hasExtracted
-                              ? setShowExtracted((v) => !v)
-                              : extract.mutate(a.id)
-                          }
-                        >
-                          {isLoadingTranscript
-                            ? t("reader.ytLoadingTranscript")
-                            : barState === "showing"
-                              ? t("reader.ytShowDescription")
-                              : barState === "ready"
-                                ? t("reader.ytShowTranscript")
-                                : barState === "error"
-                                  ? t("reader.ytRetryTranscript")
-                                  : t("reader.ytLoadTranscript")}
-                        </button>
-                      )}
+                      <div className="reader-yt-bar-actions">
+                        {tauriDesktop && (
+                          <>
+                            <button
+                              type="button"
+                              className="reader-yt-bar-util"
+                              title={
+                                ytSignedIn
+                                  ? t("reader.ytAccountHint")
+                                  : t("reader.ytSignInHint")
+                              }
+                              onClick={handleYoutubeSignin}
+                            >
+                              {ytSignedIn
+                                ? t("reader.ytSignedIn")
+                                : t("reader.ytSignIn")}
+                            </button>
+                            <button
+                              type="button"
+                              className="reader-yt-bar-util reader-yt-bar-util-icon"
+                              title={t("reader.ytReloadPlayer")}
+                              aria-label={t("reader.ytReloadPlayer")}
+                              onClick={handleYoutubeReload}
+                            >
+                              <Icon name="refresh" size={13} />
+                            </button>
+                          </>
+                        )}
+                        {barState !== "empty" && (
+                          <button
+                            type="button"
+                            className="reader-yt-bar-action"
+                            disabled={
+                              extract.isPending || (!hasExtracted && !a.url)
+                            }
+                            aria-busy={isLoadingTranscript || undefined}
+                            onClick={() =>
+                              hasExtracted
+                                ? setShowExtracted((v) => !v)
+                                : extract.mutate(a.id)
+                            }
+                          >
+                            {isLoadingTranscript
+                              ? t("reader.ytLoadingTranscript")
+                              : barState === "showing"
+                                ? t("reader.ytShowDescription")
+                                : barState === "ready"
+                                  ? t("reader.ytShowTranscript")
+                                  : barState === "error"
+                                    ? t("reader.ytRetryTranscript")
+                                    : t("reader.ytLoadTranscript")}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })()}

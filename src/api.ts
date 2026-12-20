@@ -138,6 +138,18 @@ export const seekYoutubeView = (seconds: number) =>
 /** Tear down the YouTube child webview. */
 export const closeYoutubeView = () => invoke<void>("close_youtube_view");
 
+/** Reload the active YouTube child webview. */
+export const reloadYoutubeView = () => invoke<void>("reload_youtube_view");
+
+/** Open (or focus) the in-app YouTube sign-in window sharing the player's
+ *  persistent WebView cookie store. */
+export const openYoutubeSignin = () => invoke<void>("open_youtube_signin");
+
+/** Check whether Papr's shared WebView cookie store currently holds a signed-in
+ *  YouTube/Google session cookie. */
+export const getYoutubeAuthStatus = () =>
+  invoke<boolean>("get_youtube_auth_status");
+
 // ── feeds ──
 export const listFeeds = () => invoke<Feed[]>("list_feeds");
 export const addFeed = (url: string, folderId: number | null) =>

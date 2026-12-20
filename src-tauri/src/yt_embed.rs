@@ -30,12 +30,19 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use serde::Serialize;
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::webview::{Color, WebviewBuilder};
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, State, WebviewUrl};
+use tauri::webview::{
+    Color, NewWindowResponse, PageLoadEvent, WebviewBuilder, WebviewWindowBuilder,
+};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WindowEvent,
+};
+use tauri_plugin_opener::OpenerExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 
@@ -44,10 +51,192 @@ use tokio::sync::{watch, Semaphore};
 /// `webviews: ["main"]`), so remote content cannot invoke any Tauri IPC
 /// commands.
 const YT_WEBVIEW_LABEL: &str = "yt-player";
+/// Label of the dedicated YouTube/Google sign-in window sharing the default
+/// persistent WebView cookie store with `yt-player`. Also omitted from
+/// `capabilities/default.json`, so remote pages have zero Tauri IPC access.
+const YT_SIGNIN_WINDOW_LABEL: &str = "yt-signin";
+const YT_AUTH_CHANGED_EVENT: &str = "youtube-auth-changed";
 const MAX_CONNECTIONS: usize = 16;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const YOUTUBE_EMBED_HOST: &str = "https://www.youtube.com";
+const YOUTUBE_COOKIE_URL: &str = "https://www.youtube.com/";
+const YOUTUBE_SIGNIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2F";
+const YOUTUBE_ACCOUNT_CHOOSER_URL: &str = "https://accounts.google.com/AccountChooser?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F";
 const BRIDGE_CSP: &str = "default-src 'none'; frame-src https://www.youtube.com; frame-ancestors 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+
+/// Payload emitted on [`YT_AUTH_CHANGED_EVENT`] whenever YouTube sign-in state
+/// may have changed (auto-completed sign-in or closed sign-in window).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YoutubeAuthChangedPayload {
+    pub signed_in: bool,
+}
+
+/// Standard desktop browser User-Agent used for `yt-player` and `yt-signin`.
+///
+/// Default embedded WebView User-Agents (notably macOS `WKWebView`, which omits
+/// `Version/... Safari/605.1.15`) are rejected by Google Sign-In with
+/// `403: disallowed_useragent` and trigger stricter YouTube bot checks.
+pub fn youtube_browser_user_agent() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+    }
+}
+
+/// Action taken when `yt-player` requests opening a new window (`target="_blank"` / `window.open`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerNewWindowAction {
+    OpenSignin(url::Url),
+    OpenExternal(url::Url),
+    Deny,
+}
+
+/// Action taken when `yt-player` initiates a navigation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlayerNavigationAction {
+    RedirectToSignin(url::Url),
+    Allow,
+    Deny,
+}
+
+fn is_youtube_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "youtube.com" || h == "www.youtube.com" || h == "m.youtube.com"
+}
+
+fn is_google_accounts_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "accounts.google.com" || h == "accounts.youtube.com"
+}
+
+/// Whether `url` is an interactive Google/YouTube sign-in page (as opposed to
+/// background iframes like `accounts.google.com/RotateCookiesPage` or
+/// `www.youtube.com/embed/...`).
+pub fn is_youtube_interactive_signin_url(url: &url::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let path = url.path().to_ascii_lowercase();
+    if host.eq_ignore_ascii_case("accounts.google.com") {
+        return path.starts_with("/servicelogin")
+            || path.starts_with("/v3/signin")
+            || path.starts_with("/interactivelogin")
+            || path.starts_with("/accountchooser")
+            || path.starts_with("/signin")
+            || path.starts_with("/o/oauth2");
+    }
+    if is_youtube_host(host) {
+        return path == "/signin" || path.starts_with("/signin/");
+    }
+    false
+}
+
+/// Whether `url` is allowed as the initial URL of the `yt-signin` window.
+pub fn is_allowed_signin_start_url(url: &url::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    is_google_accounts_host(host) || is_youtube_host(host)
+}
+
+/// Resolve the starting URL for the `yt-signin` window, falling back to the
+/// canonical Google/YouTube ServiceLogin URL (or AccountChooser when already
+/// signed in) if no valid target URL was provided.
+pub fn resolve_signin_url(target: Option<url::Url>, already_signed_in: bool) -> url::Url {
+    if let Some(url) = target {
+        if is_allowed_signin_start_url(&url) {
+            return url;
+        }
+    }
+    let fallback = if already_signed_in {
+        YOUTUBE_ACCOUNT_CHOOSER_URL
+    } else {
+        YOUTUBE_SIGNIN_URL
+    };
+    url::Url::parse(fallback).expect("valid static YouTube sign-in URL")
+}
+
+/// Whether `url` is a post-sign-in YouTube destination indicating Google has
+/// redirected back to YouTube after completing authentication.
+pub fn is_youtube_post_signin_url(url: &url::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !is_youtube_host(host) {
+        return false;
+    }
+    let path = url.path().to_ascii_lowercase();
+    !(path == "/signin"
+        || path.starts_with("/signin/")
+        || path == "/logout"
+        || path.starts_with("/logout/")
+        || path.starts_with("/servicelogin"))
+}
+
+/// Classify a `window.open` / `target="_blank"` request from `yt-player`.
+pub fn classify_player_new_window(url: &url::Url) -> PlayerNewWindowAction {
+    if is_youtube_interactive_signin_url(url) {
+        return PlayerNewWindowAction::OpenSignin(url.clone());
+    }
+    if matches!(url.scheme(), "http" | "https") {
+        return PlayerNewWindowAction::OpenExternal(url.clone());
+    }
+    PlayerNewWindowAction::Deny
+}
+
+/// Classify a navigation request inside `yt-player`.
+///
+/// Interactive sign-in URLs are intercepted and routed to `yt-signin` because
+/// `accounts.google.com` forbids framing (`X-Frame-Options: DENY`). Background
+/// iframes (`RotateCookiesPage`, `www.youtube.com/embed/...`, `about:blank`,
+/// loopback bridge) are allowed through untouched.
+pub fn classify_player_navigation(url: &url::Url) -> PlayerNavigationAction {
+    if is_youtube_interactive_signin_url(url) {
+        return PlayerNavigationAction::RedirectToSignin(url.clone());
+    }
+    if matches!(url.scheme(), "http" | "https" | "about" | "blob" | "data") {
+        return PlayerNavigationAction::Allow;
+    }
+    PlayerNavigationAction::Deny
+}
+
+/// Check whether a list of `(cookie_name, cookie_value)` pairs contains an
+/// authenticated Google/YouTube session cookie.
+pub fn has_youtube_auth_cookie_names<'a>(
+    cookies: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> bool {
+    cookies.into_iter().any(|(name, value)| {
+        !value.trim().is_empty()
+            && matches!(
+                name,
+                "SID"
+                    | "__Secure-1PSID"
+                    | "__Secure-3PSID"
+                    | "SAPISID"
+                    | "__Secure-1PAPISID"
+                    | "__Secure-3PAPISID"
+                    | "LOGIN_INFO"
+            )
+    })
+}
 
 pub struct YoutubeEmbedHandle {
     pub port: u16,
@@ -443,8 +632,47 @@ pub async fn open_youtube_view(
         let window = app
             .get_window("main")
             .ok_or_else(|| AppError::other("main window not found"))?;
+        let app_nav = app.clone();
+        let app_popup = app.clone();
         let builder = WebviewBuilder::new(YT_WEBVIEW_LABEL, WebviewUrl::External(parsed))
-            .background_color(Color(0, 0, 0, 255));
+            .background_color(Color(0, 0, 0, 255))
+            .user_agent(youtube_browser_user_agent())
+            .on_navigation(move |url| match classify_player_navigation(url) {
+                PlayerNavigationAction::RedirectToSignin(signin_url) => {
+                    let app_task = app_nav.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(err) = open_youtube_signin_window(&app_task, Some(signin_url)) {
+                            log::warn!("Failed to open YouTube sign-in window: {err}");
+                        }
+                    });
+                    false
+                }
+                PlayerNavigationAction::Allow => true,
+                PlayerNavigationAction::Deny => false,
+            })
+            .on_new_window(move |url, _features| {
+                match classify_player_new_window(&url) {
+                    PlayerNewWindowAction::OpenSignin(signin_url) => {
+                        let app_task = app_popup.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(err) =
+                                open_youtube_signin_window(&app_task, Some(signin_url))
+                            {
+                                log::warn!("Failed to open YouTube sign-in window: {err}");
+                            }
+                        });
+                    }
+                    PlayerNewWindowAction::OpenExternal(ext_url) => {
+                        if let Err(err) =
+                            app_popup.opener().open_url(ext_url.as_str(), None::<&str>)
+                        {
+                            log::warn!("Failed to open external YouTube link: {err}");
+                        }
+                    }
+                    PlayerNewWindowAction::Deny => {}
+                }
+                NewWindowResponse::Deny
+            });
         window
             .add_child(builder, position, size)
             .map_err(|e| AppError::other(e.to_string()))?
@@ -522,6 +750,136 @@ pub async fn close_youtube_view(app: AppHandle) -> AppResult<()> {
         view.close().map_err(|e| AppError::other(e.to_string()))?;
     }
     Ok(())
+}
+
+/// Reload the active YouTube child webview (e.g. after signing in or if the
+/// embedded player gets stuck).
+#[tauri::command]
+pub async fn reload_youtube_view(app: AppHandle) -> AppResult<()> {
+    reload_player_if_open(&app);
+    Ok(())
+}
+
+fn check_youtube_signed_in(app: &AppHandle) -> bool {
+    let Ok(cookie_url) = url::Url::parse(YOUTUBE_COOKIE_URL) else {
+        return false;
+    };
+    let webview = app
+        .get_webview(YT_WEBVIEW_LABEL)
+        .or_else(|| app.get_webview("main"));
+    let Some(view) = webview else {
+        return false;
+    };
+    match view.cookies_for_url(cookie_url) {
+        Ok(cookies) => has_youtube_auth_cookie_names(cookies.iter().map(|c| (c.name(), c.value()))),
+        Err(err) => {
+            log::debug!("Failed to inspect YouTube cookies: {err}");
+            false
+        }
+    }
+}
+
+fn reload_player_if_open(app: &AppHandle) {
+    if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
+        if let Err(err) = view.reload() {
+            log::debug!("Failed to reload YouTube child webview: {err}");
+        }
+    }
+}
+
+fn emit_youtube_auth_changed(app: &AppHandle, signed_in: bool) {
+    let _ = app.emit(
+        YT_AUTH_CHANGED_EVENT,
+        YoutubeAuthChangedPayload { signed_in },
+    );
+}
+
+/// Open (or focus and navigate) the dedicated in-app YouTube sign-in window
+/// sharing the default persistent WebView cookie store with `yt-player`.
+fn open_youtube_signin_window(app: &AppHandle, target_url: Option<url::Url>) -> AppResult<()> {
+    let already_signed_in = check_youtube_signed_in(app);
+    let url = resolve_signin_url(target_url.clone(), already_signed_in);
+
+    if let Some(existing) = app.get_webview_window(YT_SIGNIN_WINDOW_LABEL) {
+        if target_url.is_some() {
+            let _ = existing.navigate(url);
+        }
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let handled = Arc::new(AtomicBool::new(false));
+    let handled_page = Arc::clone(&handled);
+    let app_page = app.clone();
+    let app_popup = app.clone();
+
+    let win = WebviewWindowBuilder::new(app, YT_SIGNIN_WINDOW_LABEL, WebviewUrl::External(url))
+        .title("Sign in to YouTube")
+        .inner_size(520.0, 680.0)
+        .min_inner_size(400.0, 520.0)
+        .center()
+        .user_agent(youtube_browser_user_agent())
+        .on_navigation(|nav_url| matches!(nav_url.scheme(), "http" | "https" | "about"))
+        .on_new_window(move |popup_url, _features| {
+            if matches!(popup_url.scheme(), "http" | "https") {
+                let _ = app_popup
+                    .opener()
+                    .open_url(popup_url.as_str(), None::<&str>);
+            }
+            NewWindowResponse::Deny
+        })
+        .on_page_load(move |window, payload| {
+            if payload.event() != PageLoadEvent::Finished {
+                return;
+            }
+            if !is_youtube_post_signin_url(payload.url()) {
+                return;
+            }
+            let Ok(cookie_url) = url::Url::parse(YOUTUBE_COOKIE_URL) else {
+                return;
+            };
+            let signed_in = window
+                .cookies_for_url(cookie_url)
+                .map(|cookies| {
+                    has_youtube_auth_cookie_names(cookies.iter().map(|c| (c.name(), c.value())))
+                })
+                .unwrap_or(false);
+            if signed_in && !handled_page.swap(true, Ordering::SeqCst) {
+                reload_player_if_open(&app_page);
+                emit_youtube_auth_changed(&app_page, true);
+                let _ = window.close();
+            }
+        })
+        .build()
+        .map_err(|e| AppError::other(format!("Failed to open YouTube sign-in window: {e}")))?;
+
+    let app_close = app.clone();
+    let handled_close = Arc::clone(&handled);
+    win.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed) && !handled_close.swap(true, Ordering::SeqCst) {
+            let signed_in = check_youtube_signed_in(&app_close);
+            reload_player_if_open(&app_close);
+            emit_youtube_auth_changed(&app_close, signed_in);
+        }
+    });
+
+    Ok(())
+}
+
+/// Open (or focus) the in-app YouTube sign-in window so the user can
+/// authenticate inside Papr's shared WebView cookie store.
+#[tauri::command]
+pub async fn open_youtube_signin(app: AppHandle) -> AppResult<()> {
+    open_youtube_signin_window(&app, None)
+}
+
+/// Check whether Papr's shared WebView cookie store currently holds a signed-in
+/// YouTube/Google session cookie.
+#[tauri::command]
+pub async fn get_youtube_auth_status(app: AppHandle) -> AppResult<bool> {
+    Ok(check_youtube_signed_in(&app))
 }
 
 /// Stop the loopback YouTube embed bridge synchronously during app exit.
@@ -680,5 +1038,176 @@ mod tests {
 
         let _ = tx.send(true);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn youtube_browser_user_agent_looks_like_standard_desktop_browser() {
+        let ua = youtube_browser_user_agent();
+        assert!(ua.starts_with("Mozilla/5.0 "));
+        assert!(ua.contains("Safari/"));
+    }
+
+    #[test]
+    fn interactive_signin_url_matches_login_and_skips_background_frames() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        assert!(is_youtube_interactive_signin_url(&u(
+            "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F"
+        )));
+        assert!(is_youtube_interactive_signin_url(&u(
+            "https://accounts.google.com/v3/signin/identifier?service=youtube"
+        )));
+        assert!(is_youtube_interactive_signin_url(&u(
+            "https://accounts.google.com/AccountChooser?service=youtube"
+        )));
+        assert!(is_youtube_interactive_signin_url(&u(
+            "https://www.youtube.com/signin?action_handle_signin=true"
+        )));
+
+        // Background / normal embed frames must NOT be intercepted.
+        assert!(!is_youtube_interactive_signin_url(&u(
+            "https://accounts.google.com/RotateCookiesPage?origin=https://www.youtube.com"
+        )));
+        assert!(!is_youtube_interactive_signin_url(&u(
+            "https://www.youtube.com/embed/dQw4w9WgXcQ?enablejsapi=1"
+        )));
+        assert!(!is_youtube_interactive_signin_url(&u(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        )));
+        assert!(!is_youtube_interactive_signin_url(&u(
+            "http://accounts.google.com/ServiceLogin"
+        )));
+        assert!(!is_youtube_interactive_signin_url(&u(
+            "https://evil.example/ServiceLogin"
+        )));
+    }
+
+    #[test]
+    fn classify_player_new_window_routes_auth_external_and_denies_unsafe() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        let signin = u("https://accounts.google.com/ServiceLogin?service=youtube");
+        assert_eq!(
+            classify_player_new_window(&signin),
+            PlayerNewWindowAction::OpenSignin(signin)
+        );
+
+        let watch = u("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(
+            classify_player_new_window(&watch),
+            PlayerNewWindowAction::OpenExternal(watch)
+        );
+
+        assert_eq!(
+            classify_player_new_window(&u("javascript:alert(1)")),
+            PlayerNewWindowAction::Deny
+        );
+        assert_eq!(
+            classify_player_new_window(&u("file:///etc/passwd")),
+            PlayerNewWindowAction::Deny
+        );
+        assert_eq!(
+            classify_player_new_window(&u("tauri://localhost/")),
+            PlayerNewWindowAction::Deny
+        );
+    }
+
+    #[test]
+    fn classify_player_navigation_intercepts_signin_and_allows_embed_frames() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        let signin = u("https://www.youtube.com/signin?next=%2F");
+        assert_eq!(
+            classify_player_navigation(&signin),
+            PlayerNavigationAction::RedirectToSignin(signin)
+        );
+
+        assert_eq!(
+            classify_player_navigation(&u("http://localhost:43210/embed/dQw4w9WgXcQ")),
+            PlayerNavigationAction::Allow
+        );
+        assert_eq!(
+            classify_player_navigation(&u(
+                "https://www.youtube.com/embed/dQw4w9WgXcQ?enablejsapi=1"
+            )),
+            PlayerNavigationAction::Allow
+        );
+        assert_eq!(
+            classify_player_navigation(&u(
+                "https://accounts.google.com/RotateCookiesPage?origin=https://www.youtube.com"
+            )),
+            PlayerNavigationAction::Allow
+        );
+        assert_eq!(
+            classify_player_navigation(&u("about:blank")),
+            PlayerNavigationAction::Allow
+        );
+        assert_eq!(
+            classify_player_navigation(&u("file:///tmp/evil.html")),
+            PlayerNavigationAction::Deny
+        );
+        assert_eq!(
+            classify_player_navigation(&u("tauri://localhost/")),
+            PlayerNavigationAction::Deny
+        );
+    }
+
+    #[test]
+    fn resolve_signin_url_validates_target_and_falls_back() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        let custom = u("https://accounts.google.com/ServiceLogin?service=youtube&hl=zh-CN");
+        assert_eq!(resolve_signin_url(Some(custom.clone()), false), custom);
+
+        // Untrusted host or non-https falls back to canonical Google sign-in.
+        assert_eq!(
+            resolve_signin_url(Some(u("https://evil.example/login")), false).as_str(),
+            YOUTUBE_SIGNIN_URL
+        );
+        assert_eq!(
+            resolve_signin_url(Some(u("http://accounts.google.com/ServiceLogin")), false).as_str(),
+            YOUTUBE_SIGNIN_URL
+        );
+        // When already signed in and no target is specified, open AccountChooser.
+        assert_eq!(
+            resolve_signin_url(None, true).as_str(),
+            YOUTUBE_ACCOUNT_CHOOSER_URL
+        );
+    }
+
+    #[test]
+    fn post_signin_url_detects_youtube_landing_pages() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        assert!(is_youtube_post_signin_url(&u("https://www.youtube.com/")));
+        assert!(is_youtube_post_signin_url(&u(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        )));
+        assert!(is_youtube_post_signin_url(&u("https://m.youtube.com/")));
+
+        assert!(!is_youtube_post_signin_url(&u(
+            "https://www.youtube.com/signin"
+        )));
+        assert!(!is_youtube_post_signin_url(&u(
+            "https://www.youtube.com/logout"
+        )));
+        assert!(!is_youtube_post_signin_url(&u(
+            "https://accounts.google.com/ServiceLogin"
+        )));
+        assert!(!is_youtube_post_signin_url(&u("http://www.youtube.com/")));
+    }
+
+    #[test]
+    fn auth_cookie_detection_distinguishes_authenticated_and_anonymous_sessions() {
+        assert!(has_youtube_auth_cookie_names([("SID", "abc123")]));
+        assert!(has_youtube_auth_cookie_names([
+            ("VISITOR_INFO1_LIVE", "anon"),
+            ("__Secure-3PSID", "g.a000..."),
+        ]));
+        assert!(has_youtube_auth_cookie_names([("LOGIN_INFO", "AFmmF2...")]));
+
+        // Anonymous or empty cookies must not be treated as signed in.
+        assert!(!has_youtube_auth_cookie_names([
+            ("VISITOR_INFO1_LIVE", "anon"),
+            ("CONSENT", "YES+"),
+            ("PREF", "tz=UTC"),
+        ]));
+        assert!(!has_youtube_auth_cookie_names([("SID", "   ")]));
+        assert!(!has_youtube_auth_cookie_names(std::iter::empty()));
     }
 }
