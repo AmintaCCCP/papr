@@ -53,6 +53,11 @@ interface Props {
   bodyVersion: string;
   /** Optional handler to open the timed mute popover for the selected phrase. */
   onMutePhrase?: (phrase: string, pos: { x: number; y: number }) => void;
+  /** Called when a pending highlight jump cannot find its `<mark>` in the
+   *  currently rendered body. Return `true` if the host switched to another
+   *  available body variant so this layer should wait for the updated DOM;
+   *  return `false` if no variant contains the highlight. */
+  onProbeHighlightVariant?: (highlight: Highlight) => boolean;
 }
 
 /** The floating colour toolbar's anchor point (viewport coordinates). */
@@ -77,6 +82,7 @@ export default function HighlightLayer({
   bodyRef,
   bodyVersion,
   onMutePhrase,
+  onProbeHighlightVariant,
 }: Props) {
   const { t } = useTranslation();
   const [highlights, setHighlights] = useState<Highlight[]>([]);
@@ -123,17 +129,59 @@ export default function HighlightLayer({
       null)
     : null;
 
-  // Load the article's stored highlights.
-  const reload = () => {
+  const activeArticleIdRef = useRef(articleId);
+  activeArticleIdRef.current = articleId;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const loadSeqRef = useRef(0);
+  const [loadedArticleId, setLoadedArticleId] = useState<number | null>(null);
+  const probedJumpRef = useRef<{ nonce: number; bodyVersion: string } | null>(
+    null,
+  );
+
+  // Load the article's stored highlights, discarding stale responses from
+  // earlier articles or superseded requests.
+  const reload = (targetArticleId = activeArticleIdRef.current) => {
+    const seq = ++loadSeqRef.current;
     api
-      .listHighlights(articleId)
-      .then(setHighlights)
-      .catch(() => setHighlights([]));
+      .listHighlights(targetArticleId)
+      .then((rows) => {
+        if (
+          !mountedRef.current ||
+          loadSeqRef.current !== seq ||
+          activeArticleIdRef.current !== targetArticleId
+        ) {
+          return;
+        }
+        setHighlights(rows);
+        setLoadedArticleId(targetArticleId);
+      })
+      .catch((e) => {
+        if (
+          !mountedRef.current ||
+          loadSeqRef.current !== seq ||
+          activeArticleIdRef.current !== targetArticleId
+        ) {
+          return;
+        }
+        reportError(e);
+        const pending = useUi.getState().pendingHighlightScroll;
+        if (pending && pending.articleId === targetArticleId) {
+          useUi.getState().consumePendingHighlightScroll();
+        }
+      });
   };
   // biome-ignore lint/correctness/useExhaustiveDependencies: reload when article changes
   useEffect(() => {
     setHighlights([]);
-    reload();
+    setLoadedArticleId(null);
+    probedJumpRef.current = null;
+    reload(articleId);
     setEditing(null);
     setExportOpen(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -143,7 +191,7 @@ export default function HighlightLayer({
   // biome-ignore lint/correctness/useExhaustiveDependencies: intentional revision sync
   useEffect(() => {
     if (highlightsRevision === 0) return;
-    reload();
+    reload(articleId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [highlightsRevision]);
 
@@ -209,7 +257,8 @@ export default function HighlightLayer({
   }, [visibleHighlights, bodyVersion]);
 
   // Scroll to and pulse a highlight mark when opened from the Highlights view.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: bodyVersion triggers scroll after body DOM swap
+  // If the target mark is absent from the initial body DOM, probe alternate
+  // available body variants before reporting that the passage is missing.
   useEffect(() => {
     if (
       !pendingHighlightScroll ||
@@ -217,8 +266,9 @@ export default function HighlightLayer({
     ) {
       return;
     }
+    if (loadedArticleId !== articleId) return;
     const el = bodyRef.current;
-    if (!el || visibleHighlights.length === 0) return;
+    if (!el) return;
     const targetId = String(pendingHighlightScroll.highlightId);
     const marks = Array.from(el.querySelectorAll<HTMLElement>("mark[data-hl]"));
     const match = marks.find((m) => {
@@ -228,25 +278,55 @@ export default function HighlightLayer({
       }
       return false;
     });
-    if (!match) return;
-    consumePendingHighlightScroll();
-    match.scrollIntoView?.({ behavior: "smooth", block: "center" });
-    match.classList.remove("hl-mark-pulse");
-    // Force reflow so re-clicking the same highlight re-triggers the pulse.
-    void match.offsetWidth;
-    match.classList.add("hl-mark-pulse");
-    const tm = window.setTimeout(
-      () => match.classList.remove("hl-mark-pulse"),
-      1400,
+    if (match) {
+      probedJumpRef.current = null;
+      consumePendingHighlightScroll();
+      match.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      match.classList.remove("hl-mark-pulse");
+      // Force reflow so re-clicking the same highlight re-triggers the pulse.
+      void match.offsetWidth;
+      match.classList.add("hl-mark-pulse");
+      const tm = window.setTimeout(
+        () => match.classList.remove("hl-mark-pulse"),
+        1400,
+      );
+      return () => window.clearTimeout(tm);
+    }
+
+    const probed = probedJumpRef.current;
+    if (probed && probed.nonce === pendingHighlightScroll.nonce) {
+      if (probed.bodyVersion === bodyVersion) return;
+      probedJumpRef.current = null;
+      consumePendingHighlightScroll();
+      onToast?.(t("highlights.jumpNotFound"));
+      return;
+    }
+
+    const targetHl = visibleHighlights.find(
+      (h) => h.id === pendingHighlightScroll.highlightId,
     );
-    return () => window.clearTimeout(tm);
+    if (targetHl && onProbeHighlightVariant?.(targetHl)) {
+      probedJumpRef.current = {
+        nonce: pendingHighlightScroll.nonce,
+        bodyVersion,
+      };
+      return;
+    }
+
+    probedJumpRef.current = null;
+    consumePendingHighlightScroll();
+    onToast?.(t("highlights.jumpNotFound"));
   }, [
     articleId,
     bodyRef,
     bodyVersion,
+    loadedArticleId,
     visibleHighlights,
     pendingHighlightScroll,
     consumePendingHighlightScroll,
+    onProbeHighlightVariant,
+    onToast,
+    t,
   ]);
 
   // Show the colour toolbar when the user finishes a selection in the body.
@@ -356,10 +436,18 @@ export default function HighlightLayer({
           .then(() => bumpHighlights())
           .catch(reportError);
       },
-      revert: () =>
-        setHighlights((prev) =>
-          [...prev, hl].sort((a, b) => a.textOffset - b.textOffset),
-        ),
+      revert: () => {
+        if (
+          !mountedRef.current ||
+          activeArticleIdRef.current !== hl.articleId
+        ) {
+          return;
+        }
+        setHighlights((prev) => {
+          if (prev.some((h) => h.id === hl.id)) return prev;
+          return [...prev, hl].sort((a, b) => a.textOffset - b.textOffset);
+        });
+      },
     });
   };
 

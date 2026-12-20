@@ -1353,6 +1353,7 @@
     "exportObsidianDone": "已将 {{count}} 条高亮导出到 {{file}}",
     "obsidianNoVault": "请先在 设置 → 集成 中配置 Obsidian 仓库路径",
     "loadError": "无法加载高亮标注",
+    "jumpNotFound": "当前文章正文中未找到该高亮段落",
     "emptyTitle": "还没有高亮标注",
     "emptyHint": "阅读文章时选中任意段落即可高亮并添加笔记。",
     "noMatchesTitle": "没有匹配的高亮",
