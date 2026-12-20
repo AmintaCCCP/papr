@@ -82,6 +82,23 @@ function sanitizeElement(el: Element) {
 
   const tag = el.tagName.toLowerCase();
 
+  // GFM task lists emit `<input type="checkbox" disabled checked>`. Keep only
+  // that inert, display-only form (no name/value/form); every other input is
+  // still dropped.
+  if (tag === "input") {
+    const type = (el.getAttribute("type") ?? "").toLowerCase();
+    if (type === "checkbox" && el.hasAttribute("disabled")) {
+      for (const attr of Array.from(el.attributes)) {
+        if (
+          !["type", "checked", "disabled"].includes(attr.name.toLowerCase())
+        ) {
+          el.removeAttribute(attr.name);
+        }
+      }
+      return;
+    }
+  }
+
   if (DROP_TAGS.has(tag)) {
     el.remove();
     return;

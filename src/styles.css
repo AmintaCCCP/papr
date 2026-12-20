@@ -6251,6 +6251,14 @@ svg.spinning {
 .rsshub-md td:last-child {
   border-right: 0;
 }
+.rsshub-md th[align="center"],
+.rsshub-md td[align="center"] {
+  text-align: center;
+}
+.rsshub-md th[align="right"],
+.rsshub-md td[align="right"] {
+  text-align: right;
+}
 .rsshub-md tbody tr:last-child td {
   border-bottom: 0;
 }
@@ -6265,7 +6273,7 @@ svg.spinning {
 .rsshub-md th code {
   white-space: nowrap;
 }
-rsshub-detail-warn,
+.rsshub-detail-warn,
 .rsshub-detail-note {
   display: flex;
   align-items: flex-start;

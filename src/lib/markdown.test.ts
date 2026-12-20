@@ -125,4 +125,18 @@ describe("renderRsshubMarkdown", () => {
     expect(quote?.textContent).not.toContain(":::");
     expect(doc.querySelector("pre code")?.textContent).toContain("::: tip");
   });
+
+  it("keeps GFM task list checkboxes in an inert disabled form", () => {
+    const doc = new DOMParser().parseFromString(
+      renderRsshubMarkdown("- [x] done\n- [ ] todo"),
+      "text/html",
+    );
+    const boxes = doc.querySelectorAll<HTMLInputElement>(
+      'input[type="checkbox"][disabled]',
+    );
+    expect(boxes.length).toBe(2);
+    expect(boxes[0].hasAttribute("checked")).toBe(true);
+    expect(boxes[1].hasAttribute("checked")).toBe(false);
+    expect(boxes[0].getAttribute("name")).toBeNull();
+  });
 });
