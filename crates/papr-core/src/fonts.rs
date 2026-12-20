@@ -60,9 +60,35 @@ pub fn normalize_font_family_names<'a>(raw: impl IntoIterator<Item = &'a str>) -
 pub fn list_system_fonts() -> Vec<String> {
     let mut db = fontdb::Database::new();
     db.load_system_fonts();
-    let raw = db
-        .faces()
-        .flat_map(|face| face.families.iter().map(|(name, _)| name.as_str()));
+    let mut raw: Vec<&str> = Vec::new();
+    for face in db.faces() {
+        // A face that exposes an OS-private name (macOS `.SF NS`, Windows
+        // vertical `@SimSun`) is a hidden/system face — skip the whole face so
+        // its localized aliases (e.g. "System Font") don't leak into the picker.
+        if face
+            .families
+            .iter()
+            .any(|(name, _)| name.trim().starts_with('.') || name.trim().starts_with('@'))
+        {
+            continue;
+        }
+        // fontdb surfaces the English-US name first when the face has one.
+        // Take just that single localized family name so aliases are not listed
+        // as separate picker entries.
+        let chosen = face
+            .families
+            .iter()
+            .find(|(_, lang)| {
+                matches!(
+                    lang,
+                    fontdb::Language::English_UnitedStates | fontdb::Language::Unknown
+                )
+            })
+            .or_else(|| face.families.first());
+        if let Some((name, _)) = chosen {
+            raw.push(name.as_str());
+        }
+    }
     normalize_font_family_names(raw)
 }
 

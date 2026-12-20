@@ -2626,38 +2626,34 @@
     }
     if (t.readerFont === "custom") {
       const families = parseCustomFontFamilies(t.readerCustomFont);
-      const availableNamed = [];
-      let fallbackPill = "serif";
-      let fallbackVar = "var(--serif)";
-      let fallbackHintSet = false;
+      const parts = [];
+      let activePill = "serif";
+      let hitGeneric = false;
 
       for (const family of families) {
         const lower = family.toLowerCase();
         if (MOBILE_GENERIC_FONT_FAMILIES.has(lower)) {
-          if (!fallbackHintSet) {
-            if (MOBILE_SANS_GENERICS.has(lower)) {
-              fallbackPill = "sans";
-              fallbackVar = "var(--ui)";
-            } else if (MOBILE_MONO_GENERICS.has(lower)) {
-              fallbackPill = "mono";
-              fallbackVar = "var(--mono)";
-            }
-            fallbackHintSet = true;
+          // Emit the mapped variable at the first generic, in its original
+          // position, and stop — the desktop chain also stops at the generic.
+          if (MOBILE_SANS_GENERICS.has(lower)) {
+            activePill = "sans";
+            parts.push("var(--ui)");
+          } else if (MOBILE_MONO_GENERICS.has(lower)) {
+            activePill = "mono";
+            parts.push("var(--mono)");
+          } else {
+            parts.push("var(--serif)");
           }
-          continue;
+          hitGeneric = true;
+          break;
         }
         if (isMobileFontAvailable(family)) {
-          availableNamed.push(family);
+          parts.push(`"${family}"`);
         }
       }
 
-      if (availableNamed.length > 0) {
-        return {
-          stack: `${availableNamed.map((f) => `"${f}"`).join(", ")}, ${fallbackVar}`,
-          activePill: fallbackPill,
-        };
-      }
-      return { stack: fallbackVar, activePill: fallbackPill };
+      if (!hitGeneric) parts.push("var(--serif)");
+      return { stack: parts.join(", "), activePill };
     }
     return { stack: "var(--serif)", activePill: "serif" };
   }
