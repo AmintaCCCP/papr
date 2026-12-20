@@ -2719,7 +2719,9 @@ function Reader({ onToast }: Props) {
     }
   }, [a, undoingMerge, actions, onToast, t]);
 
-  const ytId = a?.sourceType === "youtube" ? extractYoutubeId(a.url) : null;
+  const ytUrlId = extractYoutubeId(a?.url ?? null);
+  const ytId = a?.sourceType === "youtube" ? ytUrlId : null;
+  const isYoutubeArticle = Boolean(ytId || ytUrlId);
   const tauriDesktop = shouldUseNativeYoutubeView();
   const useNativeYtView = tauriDesktop && !ytNativeFailed;
   const useYtBridge = !tauriDesktop && shouldUseYoutubeEmbedBridge();
@@ -2968,7 +2970,7 @@ function Reader({ onToast }: Props) {
   // Track YouTube session state in Tauri desktop builds and react when the
   // in-app `yt-signin` window completes sign-in or closes.
   useEffect(() => {
-    if (!tauriDesktop || !ytId) return;
+    if (!tauriDesktop || !isYoutubeArticle) return;
     let active = true;
     void api
       .getYoutubeAuthStatus()
@@ -3000,7 +3002,7 @@ function Reader({ onToast }: Props) {
       active = false;
       unlisten?.();
     };
-  }, [tauriDesktop, ytId, onToast, t]);
+  }, [tauriDesktop, isYoutubeArticle, onToast, t]);
 
   const handleYoutubeSignin = useCallback(() => {
     void api.openYoutubeSignin().catch((err) => {
@@ -3747,6 +3749,31 @@ function Reader({ onToast }: Props) {
           </button>
         )}
         <div className="tb-btn spacer" />
+        {tauriDesktop && isYoutubeArticle && (
+          <>
+            <button
+              type="button"
+              className={`tb-btn tb-yt-signin${ytSignedIn ? " is-signed-in" : ""}`}
+              title={
+                ytSignedIn
+                  ? t("reader.ytAccountHint")
+                  : t("reader.ytSignInHint")
+              }
+              onClick={handleYoutubeSignin}
+            >
+              {ytSignedIn ? t("reader.ytSignedIn") : t("reader.ytSignIn")}
+            </button>
+            <button
+              type="button"
+              className="tb-btn"
+              title={t("reader.ytReloadPlayer")}
+              aria-label={t("reader.ytReloadPlayer")}
+              onClick={handleYoutubeReload}
+            >
+              <Icon name="refresh" size={15} />
+            </button>
+          </>
+        )}
         <button
           ref={typoBtnRef}
           type="button"
@@ -3861,6 +3888,31 @@ function Reader({ onToast }: Props) {
         <div className="reader-webview">
           <div className="reader-webview-bar">
             <span className="reader-webview-url">{a.url}</span>
+            {tauriDesktop && isYoutubeArticle && (
+              <>
+                <button
+                  type="button"
+                  className="reader-yt-bar-util"
+                  title={
+                    ytSignedIn
+                      ? t("reader.ytAccountHint")
+                      : t("reader.ytSignInHint")
+                  }
+                  onClick={handleYoutubeSignin}
+                >
+                  {ytSignedIn ? t("reader.ytSignedIn") : t("reader.ytSignIn")}
+                </button>
+                <button
+                  type="button"
+                  className="reader-yt-bar-util reader-yt-bar-util-icon"
+                  title={t("reader.ytReloadPlayer")}
+                  aria-label={t("reader.ytReloadPlayer")}
+                  onClick={handleYoutubeReload}
+                >
+                  <Icon name="refresh" size={13} />
+                </button>
+              </>
+            )}
             <button
               type="button"
               className="reader-webview-open"
