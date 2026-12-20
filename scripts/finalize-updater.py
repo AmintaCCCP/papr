@@ -12,8 +12,16 @@ manifest = json.loads(manifest_path.read_text())
 assert manifest["version"].removeprefix("v") == version
 platforms = {}
 for keys, filename in [
-    (["darwin-aarch64", "darwin-aarch64-app"], "Papr_aarch64.app.tar.gz"),
-    (["darwin-x86_64", "darwin-x86_64-app"], "Papr_x64.app.tar.gz"),
+    # tauri-apps/tauri-action v1 now inserts the app version into `.app.tar.gz`
+    # asset names: `Papr_<version>_<arch>.app.tar.gz`.
+    (
+        ["darwin-aarch64", "darwin-aarch64-app"],
+        f"Papr_{version}_aarch64.app.tar.gz",
+    ),
+    (
+        ["darwin-x86_64", "darwin-x86_64-app"],
+        f"Papr_{version}_x64.app.tar.gz",
+    ),
     (["linux-x86_64", "linux-x86_64-appimage"], f"Papr_{version}_amd64.AppImage"),
     (["linux-x86_64-deb"], f"Papr_{version}_amd64.deb"),
     (["linux-x86_64-rpm"], f"Papr-{version}-1.x86_64.rpm"),
