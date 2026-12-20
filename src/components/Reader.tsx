@@ -29,7 +29,7 @@ import {
   parseIntegrations,
 } from "../lib/integrations";
 import { renderMarkdown } from "../lib/markdown";
-import { registerOverlayEscape } from "../lib/overlay";
+import { hasActiveOverlay, registerOverlayEscape } from "../lib/overlay";
 import {
   isParserSourceType,
   PARSER_META,
@@ -60,6 +60,14 @@ import {
   hasReadableTextInElement,
   hasReadableTextInHtml,
 } from "../lib/tts";
+import {
+  buildYoutubeEmbedConfig,
+  computeYoutubeViewBounds,
+  extractYoutubeId,
+  shouldUseNativeYoutubeView,
+  shouldUseYoutubeEmbedBridge,
+  type YoutubeViewBounds,
+} from "../lib/youtube";
 import { type AudioTrack, usePlayer } from "../player";
 import {
   type PodcastTab,
@@ -92,13 +100,6 @@ interface Props {
  *  cost (the backend gives the call the 2048-token chat budget for it). Rows
  *  beyond the scored slice keep their own relative order (applyIdOrder). */
 const IMPORTANCE_SCORE_LIMIT = 40;
-
-function youtubeId(url: string | null): string | null {
-  if (!url) return null;
-  const m =
-    url.match(/[?&]v=([\w-]{11})/) || url.match(/youtu\.be\/([\w-]{11})/);
-  return m ? m[1] : null;
-}
 
 function formatYtTimestamp(totalSeconds: number): string {
   const s = Math.max(0, Math.floor(totalSeconds));
@@ -497,7 +498,11 @@ function Reader({ onToast }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const ytSlotRef = useRef<HTMLDivElement>(null);
+  const ytFrameHostRef = useRef<HTMLDivElement>(null);
   const ytIframeRef = useRef<HTMLIFrameElement>(null);
+  const ytLifecycleChainRef = useRef<Promise<void>>(Promise.resolve());
+  const ytSyncBoundsRef = useRef<((immediate?: boolean) => void) | null>(null);
+  const [ytNativeFailed, setYtNativeFailed] = useState(false);
   const [activeYtSec, setActiveYtSec] = useState<number | null>(null);
   const [ytSlotAbove, setYtSlotAbove] = useState(false);
   const [ytMiniDismissed, setYtMiniDismissed] = useState(false);
@@ -2584,39 +2589,77 @@ function Reader({ onToast }: Props) {
     }
   }, [a, undoingMerge, actions, onToast, t]);
 
+  const ytId = a?.sourceType === "youtube" ? extractYoutubeId(a.url) : null;
+  const useNativeYtView = shouldUseNativeYoutubeView() && !ytNativeFailed;
+  const useYtBridge = !useNativeYtView && shouldUseYoutubeEmbedBridge();
+  const ytEmbedOriginQuery = useQuery({
+    queryKey: ["youtube-embed-origin"],
+    queryFn: async () => {
+      try {
+        return await api.getYoutubeEmbedOrigin();
+      } catch (err) {
+        console.error(
+          "[papr] YouTube embed bridge failed; falling back to direct embed:",
+          err,
+        );
+        throw err;
+      }
+    },
+    enabled: Boolean(ytId) && useYtBridge,
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: Number.POSITIVE_INFINITY,
+    retry: 1,
+    retryDelay: 50,
+  });
+  const ytBridgePending = useYtBridge && ytEmbedOriginQuery.isPending;
+  const ytEmbed = ytId
+    ? buildYoutubeEmbedConfig(
+        ytId,
+        useYtBridge ? (ytEmbedOriginQuery.data ?? null) : null,
+      )
+    : null;
+  const ytTargetOrigin = ytEmbed?.targetOrigin ?? null;
+
   // Article-body clicks: transcript timestamp buttons seek the embedded YouTube
   // player in place; an image opens the full-screen viewer (issue #87), with
   // the article's other images available for ← / → navigation; anything else
   // falls through to the link handler (in-page anchors, external links).
-  const seekYoutubePlayer = useCallback((seconds: number) => {
-    const win = ytIframeRef.current?.contentWindow;
-    if (!win) return;
-    const origin = "https://www.youtube-nocookie.com";
-    win.postMessage(
-      JSON.stringify({
-        event: "command",
-        func: "seekTo",
-        args: [seconds, true],
-      }),
-      origin,
-    );
-    win.postMessage(
-      JSON.stringify({
-        event: "command",
-        func: "playVideo",
-        args: [],
-      }),
-      origin,
-    );
-  }, []);
+  const seekYoutubePlayer = useCallback(
+    (seconds: number) => {
+      if (useNativeYtView) {
+        api.seekYoutubeView(seconds).catch(() => {});
+        return;
+      }
+      const win = ytIframeRef.current?.contentWindow;
+      if (!win || !ytTargetOrigin) return;
+      win.postMessage(
+        JSON.stringify({
+          event: "command",
+          func: "seekTo",
+          args: [seconds, true],
+        }),
+        ytTargetOrigin,
+      );
+      win.postMessage(
+        JSON.stringify({
+          event: "command",
+          func: "playVideo",
+          args: [],
+        }),
+        ytTargetOrigin,
+      );
+    },
+    [useNativeYtView, ytTargetOrigin],
+  );
 
-  // Reset the active transcript cue when switching articles.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset cue highlight whenever the displayed article changes
+  // Reset the active transcript cue and native-webview fallback flag when
+  // switching articles.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset state whenever the displayed article changes
   useEffect(() => {
     setActiveYtSec(null);
+    setYtNativeFailed(false);
   }, [a?.id]);
 
-  const ytId = a?.sourceType === "youtube" ? youtubeId(a.url) : null;
   const hasYtTranscript =
     Boolean(ytId) &&
     hasExtracted &&
@@ -2631,6 +2674,161 @@ function Reader({ onToast }: Props) {
       !ytMiniDismissed &&
       ytDockAllowed,
   );
+  const ytOverlayOpen =
+    overlayOpen ||
+    lightbox != null ||
+    outlineOpen ||
+    typoOpen ||
+    mutePopover != null;
+  const ytOverlayOpenRef = useRef(ytOverlayOpen);
+  ytOverlayOpenRef.current = ytOverlayOpen;
+  const ytDockedRef = useRef(ytDocked);
+  ytDockedRef.current = ytDocked;
+
+  // Drive the native YouTube child webview (`yt_embed.rs`) in Tauri desktop
+  // builds so `http://localhost:<port>/embed/<id>` runs as a true top-level
+  // document without a `tauri://localhost` ancestor (which triggers YouTube
+  // Error 153 in macOS WKWebView). Bounds are intersected against
+  // `.reader-scroll` while inline (or the viewport while docked) and hidden
+  // whenever scrolled off-screen or covered by any modal/menu/popover/lightbox.
+  useEffect(() => {
+    if (!useNativeYtView || !ytId || readerView === "web") return;
+    const host = ytFrameHostRef.current;
+    if (!host) return;
+
+    const scroller = scrollRef.current;
+    const playerEl = host.parentElement;
+    let open = false;
+    let cancelled = false;
+    let rafId: number | null = null;
+    let lastBounds: YoutubeViewBounds | null = null;
+
+    const measureBounds = (): YoutubeViewBounds => {
+      const frameRect = host.getBoundingClientRect();
+      const clipRect = scroller?.getBoundingClientRect() ?? null;
+      const anyOverlay = ytOverlayOpenRef.current || hasActiveOverlay();
+      return computeYoutubeViewBounds(
+        frameRect,
+        clipRect,
+        { width: window.innerWidth, height: window.innerHeight },
+        ytDockedRef.current,
+        anyOverlay,
+      );
+    };
+
+    const sendBoundsNow = () => {
+      if (!open || cancelled) return;
+      const next = measureBounds();
+      if (
+        lastBounds &&
+        lastBounds.x === next.x &&
+        lastBounds.y === next.y &&
+        lastBounds.width === next.width &&
+        lastBounds.height === next.height &&
+        lastBounds.visible === next.visible
+      ) {
+        return;
+      }
+      lastBounds = next;
+      api.setYoutubeViewBounds(next).catch(() => {});
+    };
+
+    const scheduleSync = (immediate = false) => {
+      if (immediate) {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        sendBoundsNow();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        sendBoundsNow();
+      });
+    };
+
+    ytSyncBoundsRef.current = scheduleSync;
+
+    const initialBounds = measureBounds();
+    lastBounds = initialBounds;
+    ytLifecycleChainRef.current = ytLifecycleChainRef.current
+      .catch(() => {})
+      .then(async () => {
+        if (cancelled) return;
+        await api.openYoutubeView(ytId, initialBounds);
+        if (cancelled) {
+          await api.closeYoutubeView().catch(() => {});
+          return;
+        }
+        open = true;
+        sendBoundsNow();
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error(
+          "[papr] Native YouTube child webview failed; falling back to iframe:",
+          err,
+        );
+        setYtNativeFailed(true);
+      });
+
+    const onLayoutEvent = () => scheduleSync(false);
+    scroller?.addEventListener("scroll", onLayoutEvent, { passive: true });
+    window.addEventListener("resize", onLayoutEvent);
+    playerEl?.addEventListener("animationend", onLayoutEvent);
+
+    const ro =
+      typeof ResizeObserver !== "undefined"
+        ? new ResizeObserver(onLayoutEvent)
+        : null;
+    ro?.observe(host);
+    if (scroller) ro?.observe(scroller);
+
+    const mo =
+      typeof MutationObserver !== "undefined"
+        ? new MutationObserver(onLayoutEvent)
+        : null;
+    if (mo && document.body) {
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data-papr-overlay"],
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      ytSyncBoundsRef.current = null;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      scroller?.removeEventListener("scroll", onLayoutEvent);
+      window.removeEventListener("resize", onLayoutEvent);
+      playerEl?.removeEventListener("animationend", onLayoutEvent);
+      ro?.disconnect();
+      mo?.disconnect();
+      ytLifecycleChainRef.current = ytLifecycleChainRef.current
+        .catch(() => {})
+        .then(() => api.closeYoutubeView().catch(() => {}));
+    };
+  }, [useNativeYtView, ytId, readerView]);
+
+  // Immediately hide/show or reposition the native YouTube child webview when
+  // overlays or mini-player docking state changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: state values intentionally trigger bounds/visibility sync
+  useEffect(() => {
+    if (!useNativeYtView || !ytId || readerView === "web") return;
+    ytSyncBoundsRef.current?.(ytOverlayOpen);
+  }, [
+    useNativeYtView,
+    ytId,
+    readerView,
+    ytOverlayOpen,
+    ytDocked,
+    ytMiniPos,
+    ytMiniDismissed,
+  ]);
 
   // Observe the inline YouTube video slot inside the reader scroll container so
   // we can dock the existing iframe when scrolled past while reading a transcript.
@@ -4045,26 +4243,37 @@ function Reader({ onToast }: Props) {
                         </button>
                       </div>
                     </div>
-                    <iframe
-                      key="yt-iframe"
-                      ref={ytIframeRef}
-                      className="reader-yt-frame"
-                      // Privacy-enhanced host: YouTube sets no tracking cookies
-                      // until the viewer actually starts the video. `enablejsapi=1`
-                      // allows jump-to-time `seekTo` commands via `postMessage`
-                      // without reloading the iframe or reader.
-                      src={`https://www.youtube-nocookie.com/embed/${ytId}?enablejsapi=1&rel=0`}
-                      title={a.title}
-                      referrerPolicy="strict-origin-when-cross-origin"
-                      allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                      allowFullScreen
-                      onLoad={() => {
-                        ytIframeRef.current?.contentWindow?.postMessage(
-                          JSON.stringify({ event: "listening" }),
-                          "https://www.youtube-nocookie.com",
-                        );
-                      }}
-                    />
+                    {useNativeYtView ? (
+                      <div
+                        ref={ytFrameHostRef}
+                        className="reader-yt-frame"
+                        data-yt-native="true"
+                      />
+                    ) : ytBridgePending || !ytEmbed ? (
+                      <div className="reader-yt-frame" aria-busy="true" />
+                    ) : (
+                      <iframe
+                        key="yt-iframe"
+                        ref={ytIframeRef}
+                        className="reader-yt-frame"
+                        // Privacy-enhanced host (routed through the local
+                        // loopback HTTP bridge when falling back from the
+                        // native child webview). `enablejsapi=1` allows
+                        // jump-to-time `seekTo` commands via `postMessage`
+                        // without reloading the iframe or reader.
+                        src={ytEmbed.src}
+                        title={a.title}
+                        referrerPolicy="strict-origin-when-cross-origin"
+                        allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share; fullscreen"
+                        allowFullScreen
+                        onLoad={() => {
+                          ytIframeRef.current?.contentWindow?.postMessage(
+                            JSON.stringify({ event: "listening" }),
+                            ytEmbed.targetOrigin,
+                          );
+                        }}
+                      />
+                    )}
                   </div>
                 </div>
                 {(() => {
