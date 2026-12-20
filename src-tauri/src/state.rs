@@ -291,6 +291,10 @@ pub struct AppState {
     pub mcp_server: std::sync::Mutex<Option<crate::mcp_server::McpHttpServerHandle>>,
     /// Serializes MCP HTTP server start/stop operations.
     pub mcp_server_lock: Mutex<()>,
+    /// Running loopback HTTP bridge for embedded YouTube players, if started.
+    pub yt_embed: std::sync::Mutex<Option<crate::yt_embed::YoutubeEmbedHandle>>,
+    /// Serializes lazy startup of the loopback YouTube embed bridge.
+    pub yt_embed_lock: Mutex<()>,
     /// Offline embedding engine + model download/status. Shared with the
     /// background indexer and every search/related command.
     pub embeddings: Arc<EmbeddingManager>,
@@ -325,6 +329,8 @@ impl AppState {
             web_server_lock: Mutex::new(()),
             mcp_server: std::sync::Mutex::new(None),
             mcp_server_lock: Mutex::new(()),
+            yt_embed: std::sync::Mutex::new(None),
+            yt_embed_lock: Mutex::new(()),
             embeddings,
             unread_surfaces: Arc::new(UnreadSurfaceCoordinator::default()),
         }

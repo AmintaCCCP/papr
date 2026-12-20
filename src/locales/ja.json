@@ -423,6 +423,7 @@
     "ytMiniPlaying": "再生中 {{time}}",
     "ytMiniReturnTop": "先頭へ戻る",
     "ytMiniDismiss": "ミニプレーヤーを閉じる",
+    "ytPlayerFailed": "動画プレーヤーを起動できませんでした",
     "tbTranslate": "記事を翻訳",
     "tbShowOriginal": "原文を表示",
     "original": "原文",

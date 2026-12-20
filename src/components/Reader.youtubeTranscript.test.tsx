@@ -48,6 +48,12 @@ const h = vi.hoisted(() => {
     youtubeArticleWithTranscript,
     getArticle: vi.fn(),
     extractFulltext: vi.fn(),
+    getYoutubeEmbedOrigin: vi.fn(),
+    openYoutubeView: vi.fn(async () => {}),
+    setYoutubeViewBounds: vi.fn(async () => {}),
+    setYoutubeViewVisible: vi.fn(async () => {}),
+    seekYoutubeView: vi.fn(async () => {}),
+    closeYoutubeView: vi.fn(async () => {}),
     openUrl: vi.fn(async () => {}),
   };
 });
@@ -58,6 +64,12 @@ vi.mock("../api", async (importOriginal) => {
     ...actual,
     getArticle: h.getArticle,
     extractFulltext: h.extractFulltext,
+    getYoutubeEmbedOrigin: h.getYoutubeEmbedOrigin,
+    openYoutubeView: h.openYoutubeView,
+    setYoutubeViewBounds: h.setYoutubeViewBounds,
+    setYoutubeViewVisible: h.setYoutubeViewVisible,
+    seekYoutubeView: h.seekYoutubeView,
+    closeYoutubeView: h.closeYoutubeView,
     listFeeds: vi.fn(async () => []),
     getSetting: vi.fn(async () => null),
     getRuleActions: vi.fn(async () => []),
@@ -72,6 +84,9 @@ vi.mock("../api", async (importOriginal) => {
 });
 
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: h.openUrl }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async () => () => {}),
+}));
 
 Element.prototype.scrollIntoView ??= () => {};
 globalThis.ResizeObserver ??= class {
@@ -144,6 +159,7 @@ const renderWithQc = (ui: React.ReactElement) => {
 describe("Reader YouTube jump-to-time transcript", () => {
   afterEach(() => {
     cleanup();
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
     MockIntersectionObserver.instances = [];
     Object.defineProperty(window, "innerWidth", {
       configurable: true,
@@ -162,7 +178,13 @@ describe("Reader YouTube jump-to-time transcript", () => {
       value: 1280,
     });
     h.getArticle.mockReset();
+    h.openYoutubeView.mockReset().mockResolvedValue(undefined);
+    h.setYoutubeViewBounds.mockReset().mockResolvedValue(undefined);
+    h.setYoutubeViewVisible.mockReset().mockResolvedValue(undefined);
+    h.seekYoutubeView.mockReset().mockResolvedValue(undefined);
+    h.closeYoutubeView.mockReset().mockResolvedValue(undefined);
     h.extractFulltext.mockReset();
+    h.getYoutubeEmbedOrigin.mockReset();
     h.openUrl.mockClear();
     useUi.setState({
       query: { kind: "all" },
@@ -635,5 +657,162 @@ describe("Reader YouTube jump-to-time transcript", () => {
         .querySelector(".reader-yt-slot")
         ?.classList.contains("is-docked"),
     ).toBe(false);
+  });
+
+  it("hosts the YouTube player in a native child webview in Tauri, routes seeks via seekYoutubeView, hides under overlays, and closes on unmount", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
+    useUi.setState({ selectedArticleId: 501, modalOpen: false });
+
+    const { container, unmount } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const host = await waitFor(() => {
+      const el = container.querySelector<HTMLDivElement>(
+        '.reader-yt-frame[data-yt-native="true"]',
+      );
+      expect(el).not.toBeNull();
+      return el as HTMLDivElement;
+    });
+
+    // No nested YouTube iframe is rendered under `tauri://localhost`.
+    expect(container.querySelector("iframe.reader-yt-frame")).toBeNull();
+
+    await waitFor(() => {
+      expect(h.openYoutubeView).toHaveBeenCalledWith(
+        "dQw4w9WgXcQ",
+        expect.objectContaining({
+          x: expect.any(Number),
+          y: expect.any(Number),
+          width: expect.any(Number),
+          height: expect.any(Number),
+          visible: expect.any(Boolean),
+        }),
+      );
+    });
+
+    // Give the host and scroller realistic rects so overlay toggling produces a
+    // visible -> hidden transition.
+    vi.spyOn(host, "getBoundingClientRect").mockReturnValue({
+      left: 300,
+      top: 120,
+      right: 940,
+      bottom: 480,
+      width: 640,
+      height: 360,
+      x: 300,
+      y: 120,
+      toJSON: () => ({}),
+    });
+    const scroller = container.querySelector<HTMLDivElement>(".reader-scroll");
+    if (scroller) {
+      vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+        left: 260,
+        top: 50,
+        right: 1200,
+        bottom: 800,
+        width: 940,
+        height: 750,
+        x: 260,
+        y: 50,
+        toJSON: () => ({}),
+      });
+    }
+
+    // Trigger a layout sync via scroll so bounds become visible, then open a modal.
+    if (scroller) {
+      fireEvent.scroll(scroller);
+    }
+    await waitFor(() => {
+      expect(h.setYoutubeViewBounds).toHaveBeenCalledWith({
+        x: 300,
+        y: 120,
+        width: 640,
+        height: 360,
+        visible: true,
+      });
+    });
+
+    act(() => {
+      useUi.setState({ modalOpen: true });
+    });
+    await waitFor(() => {
+      expect(h.setYoutubeViewBounds).toHaveBeenLastCalledWith({
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        visible: false,
+      });
+    });
+
+    act(() => {
+      useUi.setState({ modalOpen: false });
+    });
+
+    // Clicking a transcript timestamp seeks via the native webview command.
+    const toggleBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Toggle transcript / description"]',
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(toggleBtn);
+
+    const tsBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        'button[data-yt-start="42"]',
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(tsBtn);
+
+    await waitFor(() => {
+      expect(h.seekYoutubeView).toHaveBeenCalledWith(42);
+    });
+
+    unmount();
+    await waitFor(() => {
+      expect(h.closeYoutubeView).toHaveBeenCalled();
+    });
+  });
+
+  it("shows a retryable error instead of a broken iframe if openYoutubeView rejects", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+      h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
+      h.openYoutubeView
+        .mockRejectedValueOnce(new Error("child webview failed"))
+        .mockResolvedValue(undefined);
+      h.getYoutubeEmbedOrigin.mockResolvedValue("http://localhost:45123");
+      useUi.setState({ selectedArticleId: 501 });
+
+      const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+      const errorBox = await waitFor(() => {
+        const el = container.querySelector(".reader-yt-frame-error");
+        expect(el).not.toBeNull();
+        return el as HTMLDivElement;
+      });
+
+      expect(errorBox.textContent).toContain(
+        "Could not start the video player",
+      );
+      expect(container.querySelector("iframe.reader-yt-frame")).toBeNull();
+      expect(h.getYoutubeEmbedOrigin).not.toHaveBeenCalled();
+      expect(errSpy).toHaveBeenCalledWith(
+        "[papr] Native YouTube child webview failed:",
+        expect.any(Error),
+      );
+
+      fireEvent.click(errorBox.querySelector("button")!);
+      await waitFor(() => {
+        expect(h.openYoutubeView).toHaveBeenCalledTimes(2);
+      });
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });
