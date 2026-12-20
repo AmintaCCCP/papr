@@ -444,4 +444,37 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
       expect(integrationsTab?.getAttribute("aria-selected")).toBe("true");
     });
   });
+
+  it("toggles Eagle on with zero config and persists builtins.eagle.enabled", async () => {
+    let stored: string | null = null;
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "integrations" ? stored : null,
+    );
+    h.setSetting.mockImplementation(async (key: string, value: string) => {
+      if (key === "integrations") stored = value;
+    });
+
+    const { findByLabelText } = renderDialog("integrations");
+
+    const eagleToggle = (await findByLabelText("Eagle")) as HTMLInputElement;
+    // Wait for the ["integrations"] query to settle so IntegrationsSection's
+    // patch() guard (raw === undefined) is satisfied.
+    await waitFor(() => {
+      expect(h.getSetting).toHaveBeenCalledWith("integrations");
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(eagleToggle.checked).toBe(false);
+
+    fireEvent.click(eagleToggle);
+
+    await waitFor(() => {
+      expect(eagleToggle.checked).toBe(true);
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "integrations",
+        expect.stringContaining('"eagle":{"enabled":true}'),
+      );
+    });
+  });
 });

@@ -25,6 +25,7 @@ import { isComposingKey } from "../lib/ime";
 import {
   type ActiveIntegration,
   activeIntegrations,
+  builtinReady,
   parseIntegrations,
 } from "../lib/integrations";
 import { renderMarkdown } from "../lib/markdown";
@@ -442,6 +443,7 @@ function Reader({ onToast }: Props) {
     // original article's URL, which hotlink protection wants as the Referer
     // when the image is saved (the digest itself has no page URL).
     imageUrlReferer?: string;
+    imageAlt?: string;
     linkUrl?: string;
     selection?: string;
     hasActiveRange?: boolean;
@@ -456,8 +458,19 @@ function Reader({ onToast }: Props) {
   // (issue #87). Null when closed.
   const [lightbox, setLightbox] = useState<{
     srcs: string[];
+    items: { url: string; referer?: string; alt?: string }[];
     index: number;
   } | null>(null);
+  // Floating one-click "Save to Eagle" button state when hovering an image.
+  const [hoveredImage, setHoveredImage] = useState<{
+    url: string;
+    referer?: string;
+    alt?: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [savingEagleUrl, setSavingEagleUrl] = useState<string | null>(null);
+  const savingEagleRef = useRef<string | null>(null);
   const [heroStatus, setHeroStatus] = useState<"loading" | "loaded" | "error">(
     "loading",
   );
@@ -875,6 +888,8 @@ function Reader({ onToast }: Props) {
     () => activeIntegrations(integrationSettings),
     [integrationSettings],
   );
+  const eagleConfig = integrationSettings.builtins.eagle;
+  const eagleEnabled = builtinReady("eagle", eagleConfig);
   const useAiSummary = integrationSettings.useAiSummary;
   // The one integration currently sending — its button spins and the rest
   // pause, so two sends can't race the article switch beneath them. The ref
@@ -990,6 +1005,7 @@ function Reader({ onToast }: Props) {
     setActiveHeadingIdx(0);
     setTagPick(null);
     setMutePopover(null);
+    setHoveredImage(null);
     setHeroStatus("loading");
     setHeroDataUrl(null);
     setWebviewState("loading");
@@ -2455,6 +2471,42 @@ function Reader({ onToast }: Props) {
       toast.error(t("reader.imageSaveFailed"));
     }
   };
+  const resolveArticleImageUrl = (raw: string): string => {
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    try {
+      return a?.url ? new URL(trimmed, a.url).href : new URL(trimmed).href;
+    } catch {
+      return trimmed;
+    }
+  };
+  const saveImageToEagle = async (
+    rawUrl: string,
+    referer?: string,
+    alt?: string,
+  ) => {
+    const resolved = resolveArticleImageUrl(rawUrl);
+    if (!resolved || savingEagleRef.current === resolved) return;
+    savingEagleRef.current = resolved;
+    setSavingEagleUrl(resolved);
+    try {
+      await api.saveImagesToEagle({
+        urls: [resolved],
+        website: a?.url ?? null,
+        title: alt?.trim() || a?.title || null,
+        referer: referer || a?.url || null,
+        endpoint: eagleConfig.endpoint ?? null,
+      });
+      toast.show(t("reader.eagleImageSaved"));
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      if (savingEagleRef.current === resolved) {
+        savingEagleRef.current = null;
+        setSavingEagleUrl(null);
+      }
+    }
+  };
   const share = () => {
     if (!a?.url) return;
     if (navigator.share) {
@@ -2740,7 +2792,20 @@ function Reader({ onToast }: Props) {
       const index = imgs.indexOf(img);
       if (index >= 0) {
         e.preventDefault();
-        setLightbox({ srcs: imgs.map((im) => im.currentSrc || im.src), index });
+        setHoveredImage(null);
+        setLightbox({
+          srcs: imgs.map((im) => im.currentSrc || im.src),
+          items: imgs.map((im) => ({
+            url:
+              im.dataset.paprSrc ||
+              im.currentSrc ||
+              im.getAttribute("src") ||
+              "",
+            referer: im.getAttribute("data-source-url") || undefined,
+            alt: im.getAttribute("alt")?.trim() || undefined,
+          })),
+          index,
+        });
         return;
       }
     }
@@ -3467,6 +3532,96 @@ function Reader({ onToast }: Props) {
           className={`reader-scroll${ytDocked ? " has-yt-docked" : ""}`}
           ref={scrollRef}
           onScroll={onScroll}
+          onMouseOver={(e) => {
+            if (!eagleEnabled) return;
+            const target = e.target as HTMLElement | null;
+            if (!target || target.closest(".eagle-img-btn")) return;
+            const img = target.closest("img") as HTMLImageElement | null;
+            const validImg =
+              img &&
+              (bodyRef.current?.contains(img) ||
+                img.classList.contains("reader-hero")) &&
+              img.dataset.paprState !== "error" &&
+              img.style.display !== "none"
+                ? img
+                : null;
+            if (!validImg) {
+              if (hoveredImage) setHoveredImage(null);
+              return;
+            }
+            const rawSrc =
+              validImg.dataset.paprSrc ||
+              validImg.currentSrc ||
+              validImg.getAttribute("src") ||
+              "";
+            const resolved = resolveArticleImageUrl(rawSrc);
+            if (!/^https?:\/\//i.test(resolved)) {
+              if (hoveredImage) setHoveredImage(null);
+              return;
+            }
+            const scroller = scrollRef.current;
+            if (!scroller) return;
+            const scRect = scroller.getBoundingClientRect();
+            const imgRect = validImg.getBoundingClientRect();
+            const top = Math.max(
+              0,
+              Math.round(imgRect.top - scRect.top + scroller.scrollTop + 10),
+            );
+            const left = Math.max(
+              0,
+              Math.round(
+                imgRect.right - scRect.left + scroller.scrollLeft - 10,
+              ),
+            );
+            const referer =
+              validImg.getAttribute("data-source-url") || undefined;
+            const alt = validImg.getAttribute("alt")?.trim() || undefined;
+            if (
+              hoveredImage &&
+              hoveredImage.url === resolved &&
+              hoveredImage.top === top &&
+              hoveredImage.left === left
+            ) {
+              return;
+            }
+            setHoveredImage({ url: resolved, referer, alt, top, left });
+          }}
+          onFocus={(e) => {
+            if (!eagleEnabled) return;
+            const target = e.target as HTMLElement | null;
+            if (!target || target.closest(".eagle-img-btn")) return;
+            const img = target.closest("img") as HTMLImageElement | null;
+            if (!img) return;
+            const rawSrc =
+              img.dataset.paprSrc ||
+              img.currentSrc ||
+              img.getAttribute("src") ||
+              "";
+            const resolved = resolveArticleImageUrl(rawSrc);
+            if (!/^https?:\/\//i.test(resolved)) return;
+            const scroller = scrollRef.current;
+            if (!scroller) return;
+            const scRect = scroller.getBoundingClientRect();
+            const imgRect = img.getBoundingClientRect();
+            setHoveredImage({
+              url: resolved,
+              referer: img.getAttribute("data-source-url") || undefined,
+              alt: img.getAttribute("alt")?.trim() || undefined,
+              top: Math.max(
+                0,
+                Math.round(imgRect.top - scRect.top + scroller.scrollTop + 10),
+              ),
+              left: Math.max(
+                0,
+                Math.round(
+                  imgRect.right - scRect.left + scroller.scrollLeft - 10,
+                ),
+              ),
+            });
+          }}
+          onMouseLeave={() => {
+            if (hoveredImage) setHoveredImage(null);
+          }}
           onMouseDownCapture={(e) => {
             // Snapshot the range before WebKit/WKWebView can collapse or replace it
             // on right-click (or macOS Ctrl+Click). Do not call preventDefault here:
@@ -3614,6 +3769,7 @@ function Reader({ onToast }: Props) {
               // Referer walk (see saveImage); absent for ordinary articles.
               imageUrlReferer:
                 img?.getAttribute("data-source-url") || undefined,
+              imageAlt: img?.getAttribute("alt")?.trim() || undefined,
               linkUrl,
               selection: selection || undefined,
               hasActiveRange: Boolean(activeRange),
@@ -4407,6 +4563,39 @@ function Reader({ onToast }: Props) {
               />
             )}
           </article>
+          {eagleEnabled && hoveredImage && (
+            <button
+              type="button"
+              className={`eagle-img-btn${savingEagleUrl === hoveredImage.url ? " is-saving" : ""}`}
+              style={{ top: hoveredImage.top, left: hoveredImage.left }}
+              aria-label={t("reader.saveToEagle")}
+              title={t("reader.saveToEagle")}
+              aria-busy={savingEagleUrl === hoveredImage.url}
+              disabled={savingEagleUrl === hoveredImage.url}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void saveImageToEagle(
+                  hoveredImage.url,
+                  hoveredImage.referer,
+                  hoveredImage.alt,
+                );
+              }}
+            >
+              <Icon
+                name={savingEagleUrl === hoveredImage.url ? "refresh" : "eagle"}
+                size={14}
+                className={
+                  savingEagleUrl === hoveredImage.url ? "spinning" : undefined
+                }
+              />
+              <span>
+                {savingEagleUrl === hoveredImage.url
+                  ? t("reader.savingToEagle")
+                  : t("reader.saveToEagle")}
+              </span>
+            </button>
+          )}
           {ttsOverlayRects.length > 0 && (
             <div className="tts-hl-overlay" aria-hidden="true">
               {ttsOverlayRects.map((rect, i) => (
@@ -4459,6 +4648,21 @@ function Reader({ onToast }: Props) {
           srcs={lightbox.srcs}
           index={lightbox.index}
           onClose={() => setLightbox(null)}
+          onSaveToEagle={
+            eagleEnabled
+              ? (idx) => {
+                  const target = lightbox.items[idx];
+                  if (target?.url) {
+                    void saveImageToEagle(
+                      target.url,
+                      target.referer,
+                      target.alt,
+                    );
+                  }
+                }
+              : undefined
+          }
+          savingEagle={savingEagleUrl != null}
         />
       )}
 
@@ -4566,6 +4770,20 @@ function Reader({ onToast }: Props) {
                               ctxMenu.imageUrlReferer,
                             ),
                         },
+                        ...(eagleEnabled
+                          ? [
+                              {
+                                icon: "eagle" as const,
+                                label: t("reader.ctxSaveToEagle"),
+                                onClick: () =>
+                                  void saveImageToEagle(
+                                    ctxMenu.imageUrl!,
+                                    ctxMenu.imageUrlReferer,
+                                    ctxMenu.imageAlt,
+                                  ),
+                              },
+                            ]
+                          : []),
                         {
                           icon: "copy" as const,
                           label: t("reader.ctxCopyImageAddress"),

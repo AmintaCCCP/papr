@@ -98,6 +98,15 @@ describe("builtinReady", () => {
     expect(builtinReady("readwise", { enabled: false, token: "t" })).toBe(
       false,
     );
+    // Eagle is zero-config by default (localhost:41595).
+    expect(builtinReady("eagle", { enabled: true })).toBe(true);
+    expect(builtinReady("eagle", { enabled: false })).toBe(false);
+    expect(
+      builtinReady("eagle", {
+        enabled: true,
+        endpoint: "http://127.0.0.1:41595",
+      }),
+    ).toBe(true);
   });
 });
 
@@ -259,5 +268,27 @@ describe("activeIntegrations", () => {
       body: undefined,
     });
     expect(active[3].config).toEqual({ scheme: "obsidian://new" });
+  });
+
+  it("activates zero-config Eagle and preserves optional endpoint", () => {
+    const parsed = parseIntegrations(
+      JSON.stringify({
+        builtins: {
+          eagle: { enabled: true, endpoint: " http://127.0.0.1:41595 " },
+        },
+      }),
+    );
+    expect(parsed.builtins.eagle).toEqual({
+      enabled: true,
+      endpoint: "http://127.0.0.1:41595",
+    });
+    const active = activeIntegrations(parsed);
+    expect(active).toHaveLength(1);
+    expect(active[0]).toMatchObject({
+      id: "eagle",
+      kind: "eagle",
+      icon: "eagle",
+      config: { endpoint: "http://127.0.0.1:41595" },
+    });
   });
 });

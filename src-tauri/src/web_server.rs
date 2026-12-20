@@ -1771,7 +1771,7 @@ async fn handle_article_route(
 
 // ─────────────────────────── Integration helpers ───────────────────────────
 
-const BUILTIN_KEYS: [&str; 7] = [
+const BUILTIN_KEYS: [&str; 8] = [
     "cubox",
     "readwise",
     "instapaper",
@@ -1779,6 +1779,7 @@ const BUILTIN_KEYS: [&str; 7] = [
     "readeck",
     "zotero",
     "obsidian",
+    "eagle",
 ];
 
 fn clean_opt(v: Option<&Value>) -> Option<String> {
@@ -1807,6 +1808,9 @@ fn builtin_ready(key: &str, cfg: &Value) -> bool {
         }
         "zotero" => clean_opt(cfg.get("userId")).is_some() && clean_opt(cfg.get("token")).is_some(),
         "obsidian" => clean_opt(cfg.get("vaultPath")).is_some(),
+        // Eagle is zero-config: the default localhost endpoint is always valid;
+        // an optional endpoint override is validated by the Rust dispatcher.
+        "eagle" => true,
         _ => false,
     }
 }
