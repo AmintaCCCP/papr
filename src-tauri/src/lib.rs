@@ -500,6 +500,9 @@ pub fn run() {
             yt_embed::set_youtube_view_visible,
             yt_embed::seek_youtube_view,
             yt_embed::close_youtube_view,
+            yt_embed::reload_youtube_view,
+            yt_embed::open_youtube_signin,
+            yt_embed::get_youtube_auth_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Papr")

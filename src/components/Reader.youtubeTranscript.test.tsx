@@ -54,6 +54,10 @@ const h = vi.hoisted(() => {
     setYoutubeViewVisible: vi.fn(async () => {}),
     seekYoutubeView: vi.fn(async () => {}),
     closeYoutubeView: vi.fn(async () => {}),
+    reloadYoutubeView: vi.fn(async () => {}),
+    openYoutubeSignin: vi.fn(async () => {}),
+    getYoutubeAuthStatus: vi.fn(async () => false),
+    listenHandlers: new Map<string, (event: { payload: unknown }) => void>(),
     openUrl: vi.fn(async () => {}),
   };
 });
@@ -70,6 +74,9 @@ vi.mock("../api", async (importOriginal) => {
     setYoutubeViewVisible: h.setYoutubeViewVisible,
     seekYoutubeView: h.seekYoutubeView,
     closeYoutubeView: h.closeYoutubeView,
+    reloadYoutubeView: h.reloadYoutubeView,
+    openYoutubeSignin: h.openYoutubeSignin,
+    getYoutubeAuthStatus: h.getYoutubeAuthStatus,
     listFeeds: vi.fn(async () => []),
     getSetting: vi.fn(async () => null),
     getRuleActions: vi.fn(async () => []),
@@ -85,7 +92,16 @@ vi.mock("../api", async (importOriginal) => {
 
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: h.openUrl }));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: vi.fn(async () => () => {}),
+  listen: vi.fn(
+    async (name: string, cb: (event: { payload: unknown }) => void) => {
+      h.listenHandlers.set(name, cb);
+      return () => {
+        if (h.listenHandlers.get(name) === cb) {
+          h.listenHandlers.delete(name);
+        }
+      };
+    },
+  ),
 }));
 
 Element.prototype.scrollIntoView ??= () => {};
@@ -183,6 +199,10 @@ describe("Reader YouTube jump-to-time transcript", () => {
     h.setYoutubeViewVisible.mockReset().mockResolvedValue(undefined);
     h.seekYoutubeView.mockReset().mockResolvedValue(undefined);
     h.closeYoutubeView.mockReset().mockResolvedValue(undefined);
+    h.reloadYoutubeView.mockReset().mockResolvedValue(undefined);
+    h.openYoutubeSignin.mockReset().mockResolvedValue(undefined);
+    h.getYoutubeAuthStatus.mockReset().mockResolvedValue(false);
+    h.listenHandlers.clear();
     h.extractFulltext.mockReset();
     h.getYoutubeEmbedOrigin.mockReset();
     h.openUrl.mockClear();
@@ -814,5 +834,118 @@ describe("Reader YouTube jump-to-time transcript", () => {
     } finally {
       errSpy.mockRestore();
     }
+  });
+
+  it("exposes YouTube sign-in and reload controls in Tauri and updates on youtube-auth-changed", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
+    h.getYoutubeAuthStatus.mockResolvedValue(false);
+    useUi.setState({ selectedArticleId: 501 });
+    const onToast = vi.fn();
+
+    const { container } = renderWithQc(<Reader onToast={onToast} />);
+
+    const signInBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-util",
+      );
+      expect(btn).not.toBeNull();
+      expect(btn?.textContent).toBe("Sign in");
+      return btn as HTMLButtonElement;
+    });
+
+    // Sticky top toolbar also exposes Sign in so it is always visible above the fold.
+    const toolbarSignInBtn =
+      container.querySelector<HTMLButtonElement>(".tb-yt-signin");
+    expect(toolbarSignInBtn).not.toBeNull();
+    expect(toolbarSignInBtn?.textContent).toBe("Sign in");
+
+    fireEvent.click(signInBtn);
+    await waitFor(() => {
+      expect(h.openYoutubeSignin).toHaveBeenCalledTimes(1);
+    });
+
+    const reloadBtn = container.querySelector<HTMLButtonElement>(
+      '.reader-yt-bar button[aria-label="Reload video player"]',
+    )!;
+    fireEvent.click(reloadBtn);
+    await waitFor(() => {
+      expect(h.reloadYoutubeView).toHaveBeenCalledTimes(1);
+    });
+
+    // Simulate backend emitting youtube-auth-changed after sign-in completes.
+    await waitFor(() => {
+      expect(h.listenHandlers.has("youtube-auth-changed")).toBe(true);
+    });
+    act(() => {
+      h.listenHandlers.get("youtube-auth-changed")?.({
+        payload: { signedIn: true },
+      });
+    });
+
+    await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-util",
+      );
+      expect(btn?.textContent).toBe("YouTube account");
+      expect(
+        container.querySelector<HTMLButtonElement>(".tb-yt-signin")
+          ?.textContent,
+      ).toBe("YouTube account");
+      expect(onToast).toHaveBeenCalledWith(
+        "Signed in to YouTube — video reloaded",
+      );
+    });
+  });
+
+  it("exposes YouTube sign-in and reload controls in web view for YouTube URLs", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    h.getArticle.mockResolvedValue({
+      ...h.youtubeArticleWithTranscript,
+      sourceType: "rss" as const,
+    });
+    h.getYoutubeAuthStatus.mockResolvedValue(false);
+    useUi.setState({ selectedArticleId: 501 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const webToggleBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Open original page here"]',
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+    expect(container.querySelector(".tb-yt-signin")).not.toBeNull();
+
+    fireEvent.click(webToggleBtn);
+
+    const webSignInBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-webview-bar .reader-yt-bar-util",
+      );
+      expect(btn).not.toBeNull();
+      expect(btn?.textContent).toBe("Sign in");
+      return btn as HTMLButtonElement;
+    });
+
+    fireEvent.click(webSignInBtn);
+    await waitFor(() => {
+      expect(h.openYoutubeSignin).toHaveBeenCalledTimes(1);
+    });
+    useUi.setState({ readerView: "reader" });
+  });
+
+  it("does not render desktop-only YouTube sign-in/reload controls outside Tauri", async () => {
+    h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
+    useUi.setState({ selectedArticleId: 501 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    await waitFor(() => {
+      expect(container.querySelector(".reader-yt-bar")).not.toBeNull();
+    });
+    expect(container.querySelector(".reader-yt-bar-util")).toBeNull();
+    expect(container.querySelector(".tb-yt-signin")).toBeNull();
   });
 });
