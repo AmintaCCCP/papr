@@ -441,6 +441,10 @@
     "tbIntegration": "{{name}} に送信",
     "integrationDone": "{{name}} に保存しました",
     "integrationDoneWithLink": "{{name}} に保存しました — {{url}}",
+    "ctxSaveToEagle": "Eagle に保存",
+    "saveToEagle": "Eagle に保存",
+    "savingToEagle": "保存中…",
+    "eagleImageSaved": "Eagle に保存しました",
     "aiCopy": "要約をコピー",
     "aiCopied": "要約をコピーしました",
     "aiRegenerate": "要約を再生成",
@@ -877,7 +881,12 @@
         "name": "Obsidian",
         "desc": "Vault にノートを書き込む"
       },
-      "obsidianHint": "ローカル Vault フォルダーの絶対パス。保存のたびに frontmatter 付き Markdown ノートを書き込みます。"
+      "obsidianHint": "ローカル Vault フォルダーの絶対パス。保存のたびに frontmatter 付き Markdown ノートを書き込みます。",
+      "eagle": {
+        "name": "Eagle",
+        "desc": "画像を Eagle に保存"
+      },
+      "eagleHint": "ローカルの Eagle アプリ（既定 http://localhost:41595）へ画像を送信します。エンドポイントが空の場合は既定ポートを使用します。"
     },
     "parsers": {
       "title": "内蔵パーサー",
@@ -1316,6 +1325,11 @@
     "integrationNotConfigured": "この連携は設定が不完全です — 設定 → 連携 で必須項目を入力してください",
     "integrationMethodInvalid": "Webhook の HTTP メソッドは対応していません",
     "integrationSchemeInvalid": "この URL スキームは許可されていません",
+    "eagleUnreachable": "Eagle に接続できませんでした — localhost:41595 で Eagle が起動しているか確認してください",
+    "eagleTimeout": "Eagle へのリクエストがタイムアウトしました",
+    "eagleFailed": "Eagle への保存に失敗しました: {{detail}}",
+    "eagleNoImages": "この記事には保存できる画像がありません",
+    "eagleInvalidImageUrl": "この画像 URL は Eagle に送信できません",
     "obsidianNoteExists": "同じ名前のノートが Vault に既に存在します",
     "aiEmptyResponse": "プロバイダが空の要約を返しました — モデルとプロンプトを確認してください",
     "parserDisabled": "このリンクは内蔵パーサーで処理されますが、対応するパーサーが無効です。設定 → パーサー で有効にしてください。",

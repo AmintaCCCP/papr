@@ -66,6 +66,7 @@ export type IconName =
   | "info"
   | "flask"
   | "gem"
+  | "eagle"
   | "link"
   | "terminal"
   // AI chat
@@ -522,6 +523,13 @@ export default function Icon({
         <svg aria-hidden="true" {...p}>
           <path d="M7 3.5h10l3.5 5.5L12 20.5 3.5 9z" />
           <path d="M3.5 9h17M9.4 9 12 20.5 14.6 9M7 3.5 9.4 9M17 3.5 14.6 9" />
+        </svg>
+      );
+    case "eagle":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M3 10.5c3.5-4.5 9.5-6 15.5-5-1.5 2.5-2.5 5.5-2.5 8.5 0 2-1.2 4-3.5 5.5-1.5-2.5-3.5-4-6.5-4.5 1.8-1.5 3.2-3 4.5-4.5-2.5 0-5 .5-7.5 2.5z" />
+          <path d="M18.5 5.5 21 7l-2.8 1.2" />
         </svg>
       );
     case "link":

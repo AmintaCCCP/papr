@@ -441,6 +441,10 @@
     "tbIntegration": "发送到 {{name}}",
     "integrationDone": "已保存到 {{name}}",
     "integrationDoneWithLink": "已保存到 {{name}} — {{url}}",
+    "ctxSaveToEagle": "保存到 Eagle",
+    "saveToEagle": "保存到 Eagle",
+    "savingToEagle": "保存中…",
+    "eagleImageSaved": "已保存到 Eagle",
     "aiCopy": "复制摘要",
     "aiCopied": "摘要已复制",
     "aiRegenerate": "重新生成摘要",
@@ -877,7 +881,12 @@
         "name": "Obsidian",
         "desc": "在 Vault 中写入笔记"
       },
-      "obsidianHint": "本地 Vault 文件夹的绝对路径；每次保存会写入一篇带 frontmatter 的 Markdown 笔记。"
+      "obsidianHint": "本地 Vault 文件夹的绝对路径；每次保存会写入一篇带 frontmatter 的 Markdown 笔记。",
+      "eagle": {
+        "name": "Eagle",
+        "desc": "将图片保存到 Eagle"
+      },
+      "eagleHint": "将图片发送到本地 Eagle 应用（默认 http://localhost:41595）。服务端点留空即可使用默认端口。"
     },
     "parsers": {
       "title": "内置解析器",
@@ -1316,6 +1325,11 @@
     "integrationNotConfigured": "该集成配置不完整——请在 设置 → 集成 中补全必填项",
     "integrationMethodInvalid": "Webhook 的 HTTP 方法不受支持",
     "integrationSchemeInvalid": "不允许使用该 URL Scheme",
+    "eagleUnreachable": "无法连接到 Eagle — 请确认 Eagle 正在本地运行（localhost:41595）",
+    "eagleTimeout": "连接 Eagle 超时",
+    "eagleFailed": "保存到 Eagle 失败：{{detail}}",
+    "eagleNoImages": "当前文章中没有可保存的图片",
+    "eagleInvalidImageUrl": "该图片链接无法发送到 Eagle",
     "obsidianNoteExists": "Vault 中已存在同名笔记",
     "aiEmptyResponse": "服务商返回了空摘要——请检查模型与提示词",
     "parserDisabled": "该链接由内置解析器处理，但对应解析器未启用——请到 设置 → 解析器 中开启。",

@@ -11,6 +11,10 @@ interface Props {
   /** Index of the image the user clicked. */
   index: number;
   onClose: () => void;
+  /** Optional one-click Save to Eagle handler when Eagle integration is enabled. */
+  onSaveToEagle?: (index: number) => void;
+  /** Whether an Eagle save is currently in flight. */
+  savingEagle?: boolean;
 }
 
 // Zoom bounds. Min < 1 lets the user zoom out below the fit-to-viewport size;
@@ -27,7 +31,13 @@ const clamp = (n: number, lo: number, hi: number) =>
  *  can be dragged to pan once zoomed in. Videos are intentionally excluded —
  *  sanitize forces `controls` on every `<video>`, so they already have native
  *  fullscreen. */
-export default function Lightbox({ srcs, index, onClose }: Props) {
+export default function Lightbox({
+  srcs,
+  index,
+  onClose,
+  onSaveToEagle,
+  savingEagle,
+}: Props) {
   const { t } = useTranslation();
   const [i, setI] = useState(index);
   const many = srcs.length > 1;
@@ -212,6 +222,27 @@ export default function Lightbox({ srcs, index, onClose }: Props) {
         onClose();
       }}
     >
+      {onSaveToEagle && (
+        <button
+          type="button"
+          className="lightbox-btn lightbox-eagle"
+          aria-label={t("reader.saveToEagle")}
+          title={t("reader.saveToEagle")}
+          aria-busy={savingEagle}
+          disabled={savingEagle}
+          onClick={(e) => {
+            stop(e);
+            onSaveToEagle(i);
+          }}
+        >
+          <Icon
+            name={savingEagle ? "refresh" : "eagle"}
+            size={18}
+            className={savingEagle ? "spinning" : undefined}
+          />
+        </button>
+      )}
+
       <button
         type="button"
         className="lightbox-btn lightbox-close"
