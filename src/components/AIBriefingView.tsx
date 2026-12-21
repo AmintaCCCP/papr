@@ -5,6 +5,14 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { renderMarkdown } from "../lib/markdown";
 import { isMac } from "../lib/platform";
+import {
+  applyTtsHighlight,
+  clearTtsHighlight,
+  type DomSentence,
+  extractSentencesFromElement,
+  findSentenceAtPoint,
+} from "../lib/tts";
+import { usePlayer } from "../player";
 import { useUi } from "../store";
 import { reportError, toast, withUndo } from "../toast";
 import type { AiBriefing } from "../types";
@@ -33,6 +41,14 @@ export default function AIBriefingView() {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const askAiAboutBriefing = useUi((s) => s.askAiAboutBriefing);
+  const selectedBriefingId = useUi((s) => s.selectedBriefingId);
+  const playerTrack = usePlayer((s) => s.track);
+  const playerPlaying = usePlayer((s) => s.playing);
+  const playerSentenceIndex = usePlayer((s) => s.sentenceIndex);
+  const playerAutoScroll = usePlayer((s) => s.autoScroll);
+  const playTrack = usePlayer((s) => s.play);
+  const togglePlayer = usePlayer((s) => s.toggle);
+  const jumpToSentence = usePlayer((s) => s.jumpToSentence);
 
   const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
   const feeds = useQuery({ queryKey: ["feeds"], queryFn: api.listFeeds });
@@ -43,9 +59,12 @@ export default function AIBriefingView() {
 
   const [days, setDays] = useState<number>(1);
   const [scopeKey, setScopeKey] = useState<string>("all");
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(
+    selectedBriefingId,
+  );
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState("");
+  const [exportingAudio, setExportingAudio] = useState(false);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<number>>(
     () => new Set(),
   );
@@ -53,6 +72,14 @@ export default function AIBriefingView() {
   const runIdRef = useRef<string | null>(null);
   const pendingDeltaRef = useRef("");
   const rafIdRef = useRef<number | null>(null);
+  const proseRef = useRef<HTMLDivElement>(null);
+  const ttsSpansRef = useRef<DomSentence[]>([]);
+
+  useEffect(() => {
+    if (selectedBriefingId != null) {
+      setSelectedId(selectedBriefingId);
+    }
+  }, [selectedBriefingId]);
 
   const cancelPendingDelta = () => {
     if (rafIdRef.current !== null) {
@@ -275,6 +302,109 @@ export default function AIBriefingView() {
     [displayMarkdown],
   );
 
+  const briefingBodyVersion = activeBriefing
+    ? `briefing:${activeBriefing.id}:${activeBriefing.content.length}`
+    : "";
+  const isTtsForBriefing = Boolean(
+    !streaming &&
+      activeBriefing &&
+      playerTrack?.kind === "tts" &&
+      playerTrack.briefingId === activeBriefing.id &&
+      playerTrack.bodyVersion === briefingBodyVersion,
+  );
+
+  // Rebuild cached sentence spans whenever the rendered briefing HTML changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: renderedHtml triggers re-extraction when briefing content changes
+  useEffect(() => {
+    ttsSpansRef.current = [];
+  }, [renderedHtml]);
+
+  // Highlight active TTS sentence in `.briefing-prose` using CSS Custom Highlight API.
+  useEffect(() => {
+    const root = proseRef.current;
+    if (!isTtsForBriefing || !root) {
+      clearTtsHighlight();
+      return;
+    }
+    if (ttsSpansRef.current.length === 0) {
+      ttsSpansRef.current = extractSentencesFromElement(root);
+    }
+    const span = ttsSpansRef.current[playerSentenceIndex];
+    if (!span) {
+      clearTtsHighlight();
+      return;
+    }
+    const range = span.toRange();
+    applyTtsHighlight(range);
+    if (playerAutoScroll) {
+      const el = span.startNode.parentElement;
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }
+    return () => {
+      clearTtsHighlight();
+    };
+  }, [isTtsForBriefing, playerSentenceIndex, playerAutoScroll]);
+
+  const handleListen = () => {
+    if (!activeBriefing || streaming) return;
+    if (isTtsForBriefing) {
+      togglePlayer();
+      return;
+    }
+    const root = proseRef.current;
+    if (!root) return;
+    const spans = extractSentencesFromElement(root);
+    ttsSpansRef.current = spans;
+    if (spans.length === 0) {
+      toast.show(t("briefing.noSpeakableText"));
+      return;
+    }
+    playTrack({
+      kind: "tts",
+      briefingId: activeBriefing.id,
+      title: activeBriefing.title,
+      feedTitle: t("briefing.title"),
+      sentences: spans.map((s) => s.text),
+      bodyVersion: briefingBodyVersion,
+    });
+  };
+
+  const handleExportAudio = async () => {
+    if (!activeBriefing || streaming || exportingAudio) return;
+    setExportingAudio(true);
+    try {
+      const savedPath = await api.exportBriefingAudio(activeBriefing.id);
+      if (savedPath) {
+        toast.show(t("briefing.exportAudioSuccess"));
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setExportingAudio(false);
+    }
+  };
+
+  const handleProseClick = (e: React.MouseEvent) => {
+    handleBriefingLinkClick(e);
+    if (e.defaultPrevented || !isTtsForBriefing || !proseRef.current) return;
+    const spans =
+      ttsSpansRef.current.length > 0
+        ? ttsSpansRef.current
+        : extractSentencesFromElement(proseRef.current);
+    ttsSpansRef.current = spans;
+    const hit = findSentenceAtPoint(
+      spans,
+      e.clientX,
+      e.clientY,
+      e.target as Node,
+    );
+    if (hit) {
+      jumpToSentence(hit.index);
+    }
+  };
+
   return (
     <main
       className="briefing-view"
@@ -469,14 +599,43 @@ export default function AIBriefingView() {
                       </span>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="s-btn"
-                    onClick={() => askAiAboutBriefing(activeBriefing)}
-                  >
-                    <Icon name="chat" size={13} />
-                    {t("briefing.askFollowUp")}
-                  </button>
+                  <div className="briefing-article-actions">
+                    <button
+                      type="button"
+                      className={`s-btn${isTtsForBriefing && playerPlaying ? " primary" : ""}`}
+                      onClick={handleListen}
+                      disabled={!renderedHtml}
+                    >
+                      <Icon
+                        name={
+                          isTtsForBriefing && playerPlaying ? "pause" : "volume"
+                        }
+                        size={13}
+                      />
+                      {isTtsForBriefing && playerPlaying
+                        ? t("briefing.pauseListening")
+                        : t("briefing.listen")}
+                    </button>
+                    <button
+                      type="button"
+                      className="s-btn"
+                      onClick={handleExportAudio}
+                      disabled={!renderedHtml || exportingAudio}
+                    >
+                      <Icon name="download" size={13} />
+                      {exportingAudio
+                        ? t("briefing.exportingAudio")
+                        : t("briefing.exportAudio")}
+                    </button>
+                    <button
+                      type="button"
+                      className="s-btn"
+                      onClick={() => askAiAboutBriefing(activeBriefing)}
+                    >
+                      <Icon name="chat" size={13} />
+                      {t("briefing.askFollowUp")}
+                    </button>
+                  </div>
                 </div>
               ) : (
                 <h1 className="sr-only">{t("briefing.title")}</h1>
@@ -492,8 +651,9 @@ export default function AIBriefingView() {
                 // biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption
                 // biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption
                 <div
+                  ref={proseRef}
                   className="ai-prose briefing-prose"
-                  onClick={handleBriefingLinkClick}
+                  onClick={handleProseClick}
                   // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
                   dangerouslySetInnerHTML={{ __html: renderedHtml }}
                 />

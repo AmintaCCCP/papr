@@ -147,6 +147,11 @@ pub fn run() {
 
             // Offline embedding engine: model files live next to the database.
             let models_dir = app.path().app_data_dir()?.join("models");
+            let podcast_cache_dir = app
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| db_path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf())
+                .join("podcast-cache");
             let scripts_dir = app.path().app_data_dir()?.join("scripts");
             let embeddings = std::sync::Arc::new(embeddings::EmbeddingManager::new(
                 models_dir.clone(),
@@ -162,6 +167,7 @@ pub fn run() {
                 pool,
                 db_path.clone(),
                 models_dir,
+                podcast_cache_dir,
                 scripts_dir,
                 http,
                 engine,
@@ -378,6 +384,13 @@ pub fn run() {
             commands::get_playback_position,
             commands::save_playback_position,
             commands::fetch_podcast_transcript,
+            commands::fetch_podcast_chapters,
+            commands::download_podcast_episode,
+            commands::cancel_podcast_download,
+            commands::delete_podcast_download,
+            commands::get_podcast_download,
+            commands::list_podcast_downloads,
+            commands::get_podcast_audio_url,
             commands::get_podcast_asr_status,
             commands::download_podcast_asr_model,
             commands::delete_podcast_asr_model,
@@ -424,6 +437,7 @@ pub fn run() {
             commands::ai_list_briefings,
             commands::ai_delete_briefing,
             commands::ai_generate_briefing,
+            commands::export_briefing_audio,
             commands::ai_dedup_articles,
             commands::dedup_undo_merge,
             commands::dedup_undo_run,

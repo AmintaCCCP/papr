@@ -735,6 +735,12 @@ pub struct ArticleDetail {
     /// Cached AI-generated Intensive / Deep Read (精读) Markdown for podcast episodes.
     #[serde(default)]
     pub podcast_deep_read: Option<String>,
+    /// Optional Podcasting 2.0 `<podcast:chapters>` external JSON URL.
+    #[serde(default)]
+    pub chapters_url: Option<String>,
+    /// Cached canonical JSON array of `PodcastChapter` (from `<psc:chapters>` or fetched `<podcast:chapters>`).
+    #[serde(default)]
+    pub chapters_json: Option<String>,
 }
 
 /// Persisted cross-device podcast playback position for an episode.
@@ -759,6 +765,49 @@ pub struct PodcastSearchResult {
     pub genre: Option<String>,
     pub description: Option<String>,
     pub track_count: Option<i64>,
+}
+
+/// A single structured podcast chapter (Podcasting 2.0 JSON or Podlove Simple Chapters).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodcastChapter {
+    pub start_sec: f64,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub img: Option<String>,
+}
+
+/// A cached offline podcast episode download record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodcastDownload {
+    pub article_id: i64,
+    pub url: String,
+    pub file_path: String,
+    pub mime_type: Option<String>,
+    pub total_bytes: Option<i64>,
+    pub downloaded_bytes: i64,
+    /// `"downloading"` | `"completed"` | `"failed"` | `"cancelled"`
+    pub status: String,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_accessed_at: String,
+    pub completed_at: Option<String>,
+}
+
+/// Streaming progress event emitted during an offline podcast episode download.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodcastDownloadProgressEvent {
+    pub article_id: i64,
+    pub status: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub progress: f64,
+    pub error: Option<String>,
 }
 
 /// A single timestamped cue in a podcast transcript.

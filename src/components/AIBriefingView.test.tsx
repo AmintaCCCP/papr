@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import * as markdown from "../lib/markdown";
+import { usePlayer } from "../player";
 import { useUi } from "../store";
 import { useToasts } from "../toast";
 import type { AiBriefing } from "../types";
@@ -22,6 +23,7 @@ const h = vi.hoisted(() => {
     aiListBriefings: vi.fn(async (): Promise<AiBriefing[]> => []),
     aiGenerateBriefing: vi.fn(),
     aiDeleteBriefing: vi.fn(async () => {}),
+    exportBriefingAudio: vi.fn(async (): Promise<string | null> => null),
     aiChatAbort: vi.fn(async () => {}),
     toastError: vi.fn(),
     reportError: vi.fn(),
@@ -37,6 +39,7 @@ vi.mock("../api", async (importOriginal) => {
     aiListBriefings: h.aiListBriefings,
     aiGenerateBriefing: h.aiGenerateBriefing,
     aiDeleteBriefing: h.aiDeleteBriefing,
+    exportBriefingAudio: h.exportBriefingAudio,
     aiChatAbort: h.aiChatAbort,
   };
 });
@@ -548,5 +551,52 @@ describe("AIBriefingView", () => {
     expect(container.textContent).toContain("Evening body");
     expect(container.textContent).not.toContain("Morning body");
     useToasts.getState().clear();
+  });
+
+  it("starts a briefing TTS track via Listen and exports WAV audio via Export Audio", async () => {
+    await i18n.changeLanguage("en");
+    usePlayer.getState().close();
+    h.exportBriefingAudio.mockReset();
+    h.exportBriefingAudio.mockResolvedValue("/tmp/morning-briefing.wav");
+
+    const saved: AiBriefing = {
+      id: 21,
+      title: "Morning Spoken Digest",
+      scopeLabel: "All",
+      days: 1,
+      content:
+        "## Top Stories\n\nFirst spoken sentence. Second spoken sentence.",
+      articleCount: 5,
+      createdAt: "2026-12-16 08:00:00",
+    };
+    h.aiListBriefings.mockResolvedValue([saved]);
+
+    const { findByRole, findByText } = renderBriefingView();
+    await findByText(/First spoken sentence/);
+
+    const listenBtn = await findByRole("button", { name: /^Listen$/i });
+    fireEvent.click(listenBtn);
+
+    const track = usePlayer.getState().track;
+    expect(track?.kind).toBe("tts");
+    expect(usePlayer.getState().playing).toBe(true);
+    if (track?.kind === "tts") {
+      expect(track.briefingId).toBe(21);
+      expect(track.articleId).toBeUndefined();
+      expect(track.sentences.length).toBeGreaterThanOrEqual(2);
+    }
+
+    // Clicking Pause toggles playback off.
+    const pauseBtn = await findByRole("button", { name: /^Pause$/i });
+    fireEvent.click(pauseBtn);
+    expect(usePlayer.getState().playing).toBe(false);
+
+    // Export Audio invokes export_briefing_audio with briefingId.
+    const exportBtn = await findByRole("button", { name: /Export audio/i });
+    fireEvent.click(exportBtn);
+    await waitFor(() => {
+      expect(h.exportBriefingAudio).toHaveBeenCalledWith(21);
+    });
+    usePlayer.getState().close();
   });
 });

@@ -424,6 +424,8 @@ interface UiState {
   aiChatOpen: boolean;
   /** The AI Briefing view is active in the main area instead of list+reader. */
   briefingOpen: boolean;
+  /** Optional briefing ID targeted when deep-linking to AIBriefingView (e.g. from PlayerBar). */
+  selectedBriefingId: number | null;
   /** The Highlights library view is active in the middle pane alongside Reader. */
   highlightsOpen: boolean;
   /** One-shot scroll target when the user clicks a highlight in HighlightsView. */
@@ -576,6 +578,7 @@ interface UiState {
   setAiOpen: (v: boolean) => void;
   setAiChatOpen: (v: boolean) => void;
   setBriefingOpen: (v: boolean) => void;
+  openBriefing: (briefingId?: number | null) => void;
   setHighlightsOpen: (v: boolean) => void;
   openHighlight: (articleId: number, highlightId: number) => void;
   consumePendingHighlightScroll: () => void;
@@ -890,6 +893,7 @@ export const useUi = create<UiState>((set, get) => ({
   aiOpen: false,
   aiChatOpen: false,
   briefingOpen: false,
+  selectedBriefingId: null,
   highlightsOpen: false,
   pendingHighlightScroll: null,
   highlightsRevision: 0,
@@ -1269,6 +1273,13 @@ export const useUi = create<UiState>((set, get) => ({
           }
         : {}),
     })),
+  openBriefing: (briefingId) =>
+    set({
+      briefingOpen: true,
+      selectedBriefingId: briefingId ?? null,
+      highlightsOpen: false,
+      focusMode: false,
+    }),
   setHighlightsOpen: (highlightsOpen) =>
     set((s) => ({
       highlightsOpen,
