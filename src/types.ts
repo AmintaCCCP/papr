@@ -186,6 +186,14 @@ export interface PodcastTranscriptResult {
   format: string;
 }
 
+/** Persisted cross-device podcast playback position (mirrors models::PlaybackPosition). */
+export interface PlaybackPosition {
+  articleId: number;
+  positionSecs: number;
+  durationSecs: number | null;
+  updatedAt: number;
+}
+
 /** One feed of a Folo list, as the import preview renders it (mirrors
  * commands::FoloPreviewFeed). */
 export interface FoloPreviewFeed {
