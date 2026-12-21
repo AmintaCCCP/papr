@@ -994,21 +994,9 @@ function EnvEditorModal({
     })),
   );
 
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onKey = (e: KeyboardEvent) => {
-      // The inner-most modal: close only itself. The `isComposingKey` guard
-      // skips the Escape that merely cancels an IME candidate window.
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
+  // The inner-most modal: close only itself; `registerOverlayEscape` skips
+  // IME composition cancels in capture phase.
+  useEffect(() => registerOverlayEscape(onClose), [onClose]);
 
   const save = () => {
     const env: Record<string, string> = {};
