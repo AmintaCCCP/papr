@@ -1647,26 +1647,34 @@ async fn tool_refresh_feeds(path: &Path, args: &Value) -> Result<Value, ToolErr>
         _ => (refresh::RefreshScope::All, "all".to_string()),
     };
 
-    let summary = refresh::refresh_core(&pool, &client, None, scope, |event| {
-        use crate::models::RefreshProgress::*;
-        match event {
-            Started { total } => eprintln!("papr mcp: refreshing {total} feed(s)..."),
-            FeedDone {
-                feed_id,
-                new_articles,
-                error,
-            } => {
-                if let Some(e) = error {
-                    eprintln!("papr mcp: feed {feed_id} error: {e}");
-                } else if new_articles > 0 {
-                    eprintln!("papr mcp: feed {feed_id}: {new_articles} new");
+    let scripts_dir = path.parent().map(|p| p.join("scripts"));
+    let summary = refresh::refresh_core(
+        &pool,
+        &client,
+        None,
+        scripts_dir.as_deref(),
+        scope,
+        |event| {
+            use crate::models::RefreshProgress::*;
+            match event {
+                Started { total } => eprintln!("papr mcp: refreshing {total} feed(s)..."),
+                FeedDone {
+                    feed_id,
+                    new_articles,
+                    error,
+                } => {
+                    if let Some(e) = error {
+                        eprintln!("papr mcp: feed {feed_id} error: {e}");
+                    } else if new_articles > 0 {
+                        eprintln!("papr mcp: feed {feed_id}: {new_articles} new");
+                    }
+                }
+                Finished { new_articles } => {
+                    eprintln!("papr mcp: refresh done ({new_articles} new)");
                 }
             }
-            Finished { new_articles } => {
-                eprintln!("papr mcp: refresh done ({new_articles} new)");
-            }
-        }
-    })
+        },
+    )
     .await
     .map_err(db_err)?;
 

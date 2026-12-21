@@ -250,6 +250,8 @@ pub struct AppState {
     pub db_path: PathBuf,
     /// On-disk directory for offline embedding model files.
     pub models_dir: PathBuf,
+    /// On-disk directory confining user-supplied custom feed scripts.
+    pub scripts_dir: PathBuf,
     /// Shared HTTP client (connection pooling) for all feed fetching. Held
     /// behind an `RwLock` so the network settings (proxy, timeout) can rebuild
     /// it without an app restart. The lock is only ever held to clone the
@@ -312,10 +314,12 @@ pub struct AppState {
 
 impl AppState {
     /// Build the shared state.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: DbPool,
         db_path: PathBuf,
         models_dir: PathBuf,
+        scripts_dir: PathBuf,
         http: Client,
         engine: Arc<EngineManager>,
         embeddings: Arc<EmbeddingManager>,
@@ -325,6 +329,7 @@ impl AppState {
             db,
             db_path,
             models_dir,
+            scripts_dir,
             http: RwLock::new(http),
             refresh_lock: Mutex::new(()),
             engine,
