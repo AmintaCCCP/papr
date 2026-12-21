@@ -14,6 +14,11 @@ import type {
   ArticlePreviewTranslation,
   ArticleQuery,
   ArticleSummary,
+  BriefingGap,
+  BriefingRun,
+  BriefingSchedule,
+  BriefingScheduleInput,
+  BriefingSmtpConfig,
   BulkRetryResult,
   CustomScriptConfig,
   CustomScriptListResponse,
@@ -658,6 +663,43 @@ export const aiRateArticles = (
 export const aiListBriefings = () => invoke<AiBriefing[]>("ai_list_briefings");
 export const aiDeleteBriefing = (id: number) =>
   invoke<void>("ai_delete_briefing", { id });
+export const briefingListSchedules = () =>
+  invoke<BriefingSchedule[]>("briefing_list_schedules");
+export const briefingCreateSchedule = (input: BriefingScheduleInput) =>
+  invoke<BriefingSchedule>("briefing_create_schedule", { input });
+export const briefingUpdateSchedule = (
+  id: number,
+  input: BriefingScheduleInput,
+) => invoke<BriefingSchedule>("briefing_update_schedule", { id, input });
+export const briefingToggleSchedule = (id: number, enabled: boolean) =>
+  invoke<BriefingSchedule>("briefing_toggle_schedule", { id, enabled });
+export const briefingDeleteSchedule = (id: number) =>
+  invoke<void>("briefing_delete_schedule", { id });
+export const briefingListRuns = (scheduleId?: number | null, limit?: number) =>
+  invoke<BriefingRun[]>("briefing_list_runs", {
+    scheduleId: scheduleId ?? null,
+    limit: limit ?? 50,
+  });
+export const briefingListGaps = () =>
+  invoke<BriefingGap[]>("briefing_list_gaps");
+export const briefingBackfillGaps = (scheduleId?: number | null) =>
+  invoke<BriefingRun[]>("briefing_backfill_gaps", {
+    scheduleId: scheduleId ?? null,
+  });
+export const briefingRetryRun = (scheduleId: number, scheduledDate: string) =>
+  invoke<BriefingRun>("briefing_retry_run", { scheduleId, scheduledDate });
+export const briefingGetSmtpConfig = () =>
+  invoke<BriefingSmtpConfig>("briefing_get_smtp_config");
+export const briefingSaveSmtpConfig = (config: BriefingSmtpConfig) =>
+  invoke<void>("briefing_save_smtp_config", { config });
+export const briefingTestSmtp = (
+  config: BriefingSmtpConfig,
+  testTo?: string | null,
+) =>
+  invoke<void>("briefing_test_smtp", {
+    config,
+    testTo: testTo ?? null,
+  });
 /** Synthesize an AI Briefing to a playable WAV file via native Save dialog.
  *  Returns the saved file path, or `null` when the user cancels the dialog. */
 export const exportBriefingAudio = (briefingId: number) =>
@@ -905,6 +947,56 @@ export const freshrssConnect = (
 ) => invoke<void>("freshrss_connect", { url, username, password, provider });
 export const freshrssDisconnect = () => invoke<void>("freshrss_disconnect");
 export const freshrssSync = () => invoke<number>("freshrss_sync");
+
+// ── Serverless delta sync (Cloud Folder / WebDAV) ──
+export type CloudSyncProvider = "none" | "folder" | "webdav";
+export interface CloudSyncConfigInput {
+  provider: CloudSyncProvider;
+  folderPath?: string | null;
+  webdavUrl?: string | null;
+  webdavUsername?: string | null;
+  webdavPassword?: string | null;
+  allowInsecureHttp?: boolean;
+}
+export interface CloudSyncStatus {
+  provider: CloudSyncProvider;
+  configured: boolean;
+  folderPath: string | null;
+  webdavUrl: string | null;
+  webdavUsername: string | null;
+  hasPassword: boolean;
+  allowInsecureHttp: boolean;
+  lastSyncAt: string | null;
+  lastError: string | null;
+}
+export interface CloudSyncTestResult {
+  ok: boolean;
+  message: string;
+}
+export interface CloudSyncReport {
+  syncedAt: string;
+  skippedUnchanged: boolean;
+  domainsDownloaded: number;
+  domainsUploaded: number;
+  changesApplied: number;
+}
+export interface DetectedCloudFolder {
+  provider: string;
+  label: string;
+  path: string;
+}
+export const cloudSyncStatus = () =>
+  invoke<CloudSyncStatus>("cloud_sync_status");
+export const cloudSyncDetectFolders = () =>
+  invoke<DetectedCloudFolder[]>("cloud_sync_detect_folders");
+export const cloudSyncPickFolder = () =>
+  invoke<string | null>("cloud_sync_pick_folder");
+export const cloudSyncTest = (config: CloudSyncConfigInput) =>
+  invoke<CloudSyncTestResult>("cloud_sync_test", { config });
+export const cloudSyncSave = (config: CloudSyncConfigInput) =>
+  invoke<CloudSyncStatus>("cloud_sync_save", { config });
+export const cloudSyncDisconnect = () => invoke<void>("cloud_sync_disconnect");
+export const cloudSyncNow = () => invoke<CloudSyncReport>("cloud_sync_now");
 
 // ── tray ──
 export const refreshTray = () => invoke<void>("refresh_tray");
