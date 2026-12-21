@@ -471,11 +471,18 @@ export default function App() {
     };
   }, [qc]);
 
-  // ── "Settings…" from the menu-bar tray ──
+  // ── "Settings…" from the menu-bar tray & briefing notification deep-link ──
   useEffect(() => {
     const un = listen("tray-open-settings", () => setSettings({ open: true }));
+    const unBriefing = listen<{ briefingId?: number | null }>(
+      "open-briefing",
+      () => {
+        useUi.getState().setBriefingOpen(true);
+      },
+    );
     return () => {
       un.then((f) => f());
+      unBriefing.then((f) => f());
     };
   }, []);
 
