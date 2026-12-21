@@ -337,6 +337,7 @@ export default function PodcastTranscriptView({
                 type="button"
                 className="podcast-asr-btn primary"
                 disabled={loadingOfficialTranscript}
+                aria-busy={loadingOfficialTranscript || undefined}
                 onClick={onLoadOfficialTranscript}
               >
                 <Icon name="text" size={14} />
@@ -380,6 +381,7 @@ export default function PodcastTranscriptView({
                     type="button"
                     className="podcast-asr-btn secondary"
                     disabled={loadingOfficialTranscript}
+                    aria-busy={loadingOfficialTranscript || undefined}
                     onClick={onLoadOfficialTranscript}
                   >
                     <Icon name="refresh" size={13} />

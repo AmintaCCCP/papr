@@ -5949,6 +5949,9 @@ pub async fn ai_generate_briefing(
             scope_label,
             bypass_budget_once: bypass_budget_once.unwrap_or(false),
             cancel: Some(Arc::clone(&cancel)),
+            as_of_utc: None,
+            schedule_id: None,
+            scheduled_date: None,
         },
         move |tok| {
             if cancel_sink.is_cancelled() {
@@ -5973,6 +5976,120 @@ pub async fn ai_generate_briefing(
             Err(e)
         }
     }
+}
+
+#[tauri::command]
+pub async fn briefing_list_schedules(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::models::BriefingSchedule>> {
+    state.db.read(db::list_briefing_schedules).await
+}
+
+#[tauri::command]
+pub async fn briefing_create_schedule(
+    state: State<'_, AppState>,
+    input: crate::models::BriefingScheduleInput,
+) -> AppResult<crate::models::BriefingSchedule> {
+    state
+        .db
+        .write(move |conn| db::create_briefing_schedule(conn, &input))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_update_schedule(
+    state: State<'_, AppState>,
+    id: i64,
+    input: crate::models::BriefingScheduleInput,
+) -> AppResult<crate::models::BriefingSchedule> {
+    state
+        .db
+        .write(move |conn| db::update_briefing_schedule(conn, id, &input))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_toggle_schedule(
+    state: State<'_, AppState>,
+    id: i64,
+    enabled: bool,
+) -> AppResult<crate::models::BriefingSchedule> {
+    state
+        .db
+        .write(move |conn| db::set_briefing_schedule_enabled(conn, id, enabled))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_delete_schedule(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state
+        .db
+        .write(move |conn| db::delete_briefing_schedule(conn, id))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_list_runs(
+    state: State<'_, AppState>,
+    schedule_id: Option<i64>,
+    limit: Option<i64>,
+) -> AppResult<Vec<crate::models::BriefingRun>> {
+    let lim = limit.unwrap_or(50);
+    state
+        .db
+        .read(move |conn| db::list_briefing_runs(conn, schedule_id, lim))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_list_gaps(app: AppHandle) -> AppResult<Vec<crate::models::BriefingGap>> {
+    crate::briefing_scheduler::list_missed_gaps(&app).await
+}
+
+#[tauri::command]
+pub async fn briefing_backfill_gaps(
+    app: AppHandle,
+    schedule_id: Option<i64>,
+) -> AppResult<Vec<crate::models::BriefingRun>> {
+    crate::briefing_scheduler::run_manual_backfill(&app, schedule_id).await
+}
+
+#[tauri::command]
+pub async fn briefing_retry_run(
+    app: AppHandle,
+    schedule_id: i64,
+    scheduled_date: String,
+) -> AppResult<crate::models::BriefingRun> {
+    crate::briefing_scheduler::retry_briefing_run(&app, schedule_id, &scheduled_date).await
+}
+
+#[tauri::command]
+pub async fn briefing_get_smtp_config(
+    state: State<'_, AppState>,
+) -> AppResult<crate::models::BriefingSmtpConfig> {
+    Ok(state
+        .db
+        .read(crate::briefing_delivery::load_smtp_config)
+        .await)
+}
+
+#[tauri::command]
+pub async fn briefing_save_smtp_config(
+    state: State<'_, AppState>,
+    config: crate::models::BriefingSmtpConfig,
+) -> AppResult<()> {
+    state
+        .db
+        .write(move |conn| crate::briefing_delivery::save_smtp_config(conn, &config))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_test_smtp(
+    config: crate::models::BriefingSmtpConfig,
+    test_to: Option<String>,
+) -> AppResult<()> {
+    crate::briefing_delivery::test_briefing_smtp(&config, test_to.as_deref()).await
 }
 
 /// Undo one AI merge: delete the digest, restore its originals to unread
@@ -6477,6 +6594,64 @@ pub async fn freshrss_sync(app: AppHandle) -> AppResult<usize> {
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
     Ok(n)
+}
+
+// ─────────────────────────── serverless sync (Cloud Folder / WebDAV) ───────────────────────────
+
+#[tauri::command]
+pub async fn cloud_sync_status(app: AppHandle) -> AppResult<crate::cloud_sync::CloudSyncStatus> {
+    crate::cloud_sync::get_status(&app.state::<AppState>().db).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_detect_folders() -> AppResult<Vec<crate::cloud_sync::DetectedCloudFolder>> {
+    Ok(crate::cloud_sync::detect_cloud_folders())
+}
+
+#[tauri::command]
+pub async fn cloud_sync_pick_folder(app: AppHandle) -> AppResult<Option<String>> {
+    let Some(path) = app.dialog().file().blocking_pick_folder() else {
+        return Ok(None);
+    };
+    let path = path
+        .into_path()
+        .map_err(|e| AppError::other(format!("invalid folder path: {e}")))?;
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn cloud_sync_test(
+    app: AppHandle,
+    config: crate::cloud_sync::CloudSyncConfigInput,
+) -> AppResult<crate::cloud_sync::CloudSyncTestResult> {
+    let state = app.state::<AppState>();
+    crate::cloud_sync::test_connection(&state.db, &state.http(), &config).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_save(
+    app: AppHandle,
+    config: crate::cloud_sync::CloudSyncConfigInput,
+) -> AppResult<crate::cloud_sync::CloudSyncStatus> {
+    crate::cloud_sync::save_config(&app.state::<AppState>().db, config).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_disconnect(app: AppHandle) -> AppResult<()> {
+    crate::cloud_sync::disconnect(&app.state::<AppState>().db).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_now(app: AppHandle) -> AppResult<crate::cloud_sync::CloudSyncReport> {
+    let report = {
+        let state = app.state::<AppState>();
+        crate::cloud_sync::sync_now(&state.db, &state.http()).await?
+    };
+    if report.changes_applied > 0 {
+        let _ = app.emit("feeds-updated", 0);
+        refresh_unread_surfaces(&app).await;
+    }
+    Ok(report)
 }
 
 /// Rebuild the tray menu — used after a language change.
