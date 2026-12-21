@@ -188,9 +188,6 @@
     "htmlPreviewButton": "预览"
   },
   "explore": {
-    "title": "发现订阅源",
-    "subtitle": "浏览精选的知名订阅源目录。",
-    "feedCount": "{{n}} 个精选订阅源 — 选择分类，然后订阅。",
     "searchPlaceholder": "搜索目录…",
     "searchLabel": "搜索订阅源目录",
     "categories": "分类",
@@ -201,9 +198,7 @@
     "subscribedToast": "已订阅 {{title}}",
     "loading": "正在加载目录…",
     "error": "目录加载失败 — 请重试。",
-    "noResults": "没有匹配项 — 换个关键词或分类试试。",
-    "folderLabel": "新订阅归入的文件夹",
-    "noFolder": "不归入文件夹"
+    "noResults": "没有匹配项 — 换个关键词或分类试试。"
   },
   "app": {
     "resizeSidebar": "调整侧栏宽度",
@@ -1095,8 +1090,6 @@
       "clear": "清除凭据"
     },
     "rsshub": {
-      "marketTitle": "RSSHub 路由市场",
-      "marketSub": "安装路由并用 rsshub:// 链接订阅——全部由本地引擎执行，不依赖任何托管实例。",
       "tabMarket": "市场",
       "tabInstalled": "已安装",
       "routeCountOne": "1 个路由",
