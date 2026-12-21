@@ -27,6 +27,13 @@ Biome (`biome.json`) checks TypeScript/JavaScript in `src/**`, `extension/**`, a
   pnpm format
   ```
 
+### Design Tokens
+
+- **Verify design token consistency (`scripts/check-design-tokens.mjs`):**
+  ```bash
+  pnpm check:tokens
+  ```
+
 ### Type-check, Build & Test
 
 - **Run TypeScript type-checking (`tsconfig.json` and `tsconfig.node.json`, including `src/**/*.test.ts` and `vitest.config.ts`):**
@@ -47,8 +54,10 @@ Biome (`biome.json`) checks TypeScript/JavaScript in `src/**`, `extension/**`, a
 The `frontend` job in `.github/workflows/ci.yml` executes:
 
 ```bash
+python3 scripts/check-workflow-pinning.py
 pnpm install --frozen-lockfile
 pnpm check
+pnpm check:tokens
 pnpm build
 pnpm test
 ```
@@ -99,20 +108,26 @@ Notes:
 
 ## Pre-commit Hook
 
-A pre-commit hook managed by `simple-git-hooks` runs automatically on staged files:
+A pre-commit hook managed by `simple-git-hooks` runs fast CI checks automatically before each commit:
 
 ```bash
-pnpm exec biome check --staged --no-errors-on-unmatched
+pnpm exec biome check --staged --no-errors-on-unmatched && pnpm check:tokens && cargo fmt --all -- --check && python3 scripts/check-workflow-pinning.py
 ```
 
-If hooks are not installed yet, run `pnpm prepare`.
+If hooks are not installed yet (or after updating `package.json`), run `pnpm prepare`.
 
-## GitHub Actions Workflow Pinning (CI Parity)
+## GitHub Actions Workflow Pinning & Script Tests
 
 Every `uses:` reference in `.github/workflows/*.yml` must be pinned to a 40-character lowercase hexadecimal commit SHA (`<owner>/<repo>@<sha> # <version-tag>`). The `frontend` job in `.github/workflows/ci.yml` enforces this automatically; run the same check locally before committing workflow edits:
 
 ```bash
 python3 scripts/check-workflow-pinning.py
+```
+
+Run Python script unit tests in `scripts/` before committing script changes:
+
+```bash
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
 ```
 
 ## Browser Extension Constraints
