@@ -14,10 +14,114 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      frontend: ${{ steps.filter.outputs.frontend }}
+      rust: ${{ steps.filter.outputs.rust }}
+      workflows: ${{ steps.filter.outputs.workflows }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed files
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          fail_open() {
+            echo "Path filter fallback ($1): enabling all checks."
+            {
+              echo "frontend=true"
+              echo "rust=true"
+              echo "workflows=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+              fail_open "missing merge base HEAD^1"
+            fi
+            changed_files=$(git -c core.quotepath=false diff --name-only --no-renames HEAD^1 HEAD)
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              fail_open "initial or empty push base"
+            fi
+            if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$BEFORE_SHA" 2>/dev/null || true
+            fi
+            if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              fail_open "unreachable push base $BEFORE_SHA"
+            fi
+            changed_files=$(git -c core.quotepath=false diff --name-only --no-renames "$BEFORE_SHA" HEAD)
+          else
+            fail_open "event $EVENT_NAME"
+          fi
+
+          frontend=false
+          rust=false
+          workflows=false
+
+          while IFS= read -r file; do
+            case "$file" in
+              "" | docs/* | assets/* | skills/* | LICENSE)
+                continue
+                ;;
+            esac
+            if [[ "$file" != */* && "$file" == *.md ]]; then
+              continue
+            fi
+
+            case "$file" in
+              .github/workflows/ci.yml)
+                workflows=true
+                frontend=true
+                rust=true
+                ;;
+              .github/workflows/* | scripts/check-workflow-pinning.py)
+                workflows=true
+                ;;
+              src-tauri/mobile-web/*)
+                frontend=true
+                rust=true
+                ;;
+              src/* | extension/* | public/* | scripts/*.js | scripts/*.mjs | scripts/*.ts | scripts/*.cjs | index.html | package.json | pnpm-lock.yaml | biome.json | tsconfig.json | tsconfig.node.json | vite.config.ts | vitest.config.ts)
+                frontend=true
+                ;;
+              Cargo.toml | Cargo.lock | crates/* | src-tauri/*)
+                rust=true
+                ;;
+              *)
+                frontend=true
+                rust=true
+                ;;
+            esac
+          done <<< "$changed_files"
+
+          echo "Changed paths summary: frontend=$frontend rust=$rust workflows=$workflows"
+          {
+            echo "frontend=$frontend"
+            echo "rust=$rust"
+            echo "workflows=$workflows"
+          } >> "$GITHUB_OUTPUT"
+
   frontend:
     name: Type-check & build frontend
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true' || needs.changes.outputs.workflows == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -25,44 +129,56 @@ jobs:
         run: python3 scripts/check-workflow-pinning.py
 
       - name: Install pnpm
+        if: needs.changes.outputs.frontend == 'true'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 9
 
       - name: Setup Node
+        if: needs.changes.outputs.frontend == 'true'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: pnpm
 
       - name: Install dependencies
+        if: needs.changes.outputs.frontend == 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Lint & format check (biome)
+        if: needs.changes.outputs.frontend == 'true'
         run: pnpm check
 
       - name: Check design tokens
+        if: needs.changes.outputs.frontend == 'true'
         run: pnpm check:tokens
 
       - name: Build (tsc + vite)
+        if: needs.changes.outputs.frontend == 'true'
         run: pnpm build
 
       - name: Run tests (vitest)
+        if: needs.changes.outputs.frontend == 'true'
         run: pnpm test
 
   rust:
     name: Check Rust (src-tauri)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    permissions:
+      contents: read
     env:
       CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf mold
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -80,9 +196,6 @@ jobs:
         with:
           workspaces: .
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Check compile
-        run: cargo check --workspace --all-targets
 
       - name: Lint (clippy)
         run: cargo clippy --workspace --all-targets -- -D warnings

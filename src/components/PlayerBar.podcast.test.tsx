@@ -1,5 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
 import { type AudioTrack, usePlayer } from "../player";
@@ -128,4 +134,60 @@ describe("PlayerBar podcast features", () => {
     // Restore default for subsequent tests.
     useUi.getState().setPref({ podcastAutoPlayNext: true });
   });
+
+  it.each([
+    ["sleep timer", /sleep timer/i, ".player-sleep-popover"],
+    ["queue", /up next/i, ".player-queue-popover"],
+  ] as const)(
+    "marks %s popover with data-papr-overlay, ignores IME Escape, and dismisses via capture-phase Escape",
+    (_label, buttonName, selector) => {
+      usePlayer.getState().play(ep1);
+      usePlayer.getState().enqueue(ep2);
+
+      const bubbleEscape = vi.fn();
+      const onBubble = (e: KeyboardEvent) => {
+        if (e.key === "Escape" && !e.defaultPrevented) {
+          bubbleEscape();
+        }
+      };
+      window.addEventListener("keydown", onBubble);
+
+      const { container } = render(<PlayerBar />);
+      fireEvent.click(screen.getByRole("button", { name: buttonName }));
+
+      const popover = container.querySelector(selector);
+      expect(popover).toBeTruthy();
+      expect(popover?.getAttribute("data-papr-overlay")).toBe("popover");
+
+      // IME-composing Escape must not dismiss the popover.
+      fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+      expect(container.querySelector(selector)).toBeTruthy();
+
+      const keyCode229Ev = new KeyboardEvent("keydown", {
+        key: "Escape",
+        cancelable: true,
+        bubbles: true,
+      });
+      Object.defineProperty(keyCode229Ev, "keyCode", { value: 229 });
+      window.dispatchEvent(keyCode229Ev);
+      expect(container.querySelector(selector)).toBeTruthy();
+
+      // Normal Escape dismisses the popover and calls preventDefault().
+      bubbleEscape.mockClear();
+      const escEv = new KeyboardEvent("keydown", {
+        key: "Escape",
+        cancelable: true,
+        bubbles: true,
+      });
+      act(() => {
+        window.dispatchEvent(escEv);
+      });
+
+      expect(escEv.defaultPrevented).toBe(true);
+      expect(bubbleEscape).not.toHaveBeenCalled();
+      expect(container.querySelector(selector)).toBeNull();
+
+      window.removeEventListener("keydown", onBubble);
+    },
+  );
 });

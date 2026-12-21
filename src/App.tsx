@@ -36,6 +36,10 @@ import {
 } from "./lib/settingsNav";
 import { checkForUpdates } from "./lib/updater";
 import { usePlayer } from "./player";
+import {
+  setPodcastAsrQueryClient,
+  subscribePodcastAsrProgress,
+} from "./podcastAsr";
 import type { Palette, ResolvedMode } from "./store";
 import {
   PANEL_BOUNDS,
@@ -449,6 +453,16 @@ export default function App() {
       disposed = true;
       if (flush != null) window.clearTimeout(flush);
       for (const fn of unlisteners) fn();
+    };
+  }, [qc]);
+
+  // ── podcast ASR global progress & QueryClient binding ──
+  useEffect(() => {
+    setPodcastAsrQueryClient(qc);
+    const unsubscribe = subscribePodcastAsrProgress();
+    return () => {
+      unsubscribe();
+      setPodcastAsrQueryClient(null);
     };
   }, [qc]);
 

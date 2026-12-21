@@ -78,6 +78,7 @@ import {
 import { formatShortcutKey, SHORTCUT_GROUPS } from "../lib/shortcuts";
 import { checkForUpdates } from "../lib/updater";
 import { usePlayer } from "../player";
+import { usePodcastAsr } from "../podcastAsr";
 import {
   type OpenMode,
   type PodcastTab,
@@ -184,12 +185,6 @@ export default function SettingsDialog({
     });
     const onKey = (e: KeyboardEvent) => {
       if (isComposingKey(e) || e.defaultPrevented) return;
-      if (e.key === "Escape") {
-        if (windowRef.current?.querySelector(".modal-backdrop")) return;
-        e.preventDefault();
-        onClose();
-        return;
-      }
       if (
         e.key === "/" &&
         !e.metaKey &&
@@ -1138,7 +1133,7 @@ function PodcastSection() {
   const prefs = useUi((s) => s.prefs);
   const setPref = useUi((s) => s.setPref);
 
-  const { data: asrStatus, refetch: refetchAsrStatus } = useQuery({
+  const { data: asrStatus } = useQuery({
     queryKey: ["podcast-asr-status"],
     queryFn: () => api.getPodcastAsrStatus(),
     staleTime: 15_000,
@@ -1156,16 +1151,19 @@ function PodcastSection() {
   const [cloudKeyDirty, setCloudKeyDirty] = useState(false);
   const [showCloudKey, setShowCloudKey] = useState(false);
   const [savingAsr, setSavingAsr] = useState(false);
-  const [downloadingModel, setDownloadingModel] = useState(false);
-  const [downloadRunId, setDownloadRunId] = useState<string | null>(null);
-  const [downloadStage, setDownloadStage] =
-    useState<string>("downloading_model");
-  const [downloadPct, setDownloadPct] = useState<number>(0);
-  const [downloadBytes, setDownloadBytes] = useState<{
-    done: number;
-    total: number;
-  } | null>(null);
-  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const modelDownload = usePodcastAsr((s) => s.modelDownload);
+  const downloadingModel = modelDownload.downloading;
+  const downloadStage = modelDownload.stage;
+  const downloadPct = modelDownload.pct;
+  const downloadBytes = modelDownload.bytes;
+  const downloadError = modelDownload.error;
+
+  useEffect(() => {
+    usePodcastAsr.getState().setSettingsMounted(true);
+    return () => {
+      usePodcastAsr.getState().setSettingsMounted(false);
+    };
+  }, []);
 
   const activeMode = asrConfig?.mode ?? prefs.podcastAsrMode;
   const activeLanguage = asrConfig?.language ?? prefs.podcastAsrLanguage;
@@ -1261,65 +1259,22 @@ function PodcastSection() {
     });
   };
 
-  const handleDownloadModel = async () => {
-    if (downloadingModel) return;
-    const runId = `asr-model-${Date.now()}`;
-    setDownloadingModel(true);
-    setDownloadRunId(runId);
-    setDownloadStage("downloading_binary");
-    setDownloadPct(0);
-    setDownloadBytes(null);
-    setDownloadError(null);
-    try {
-      const status = await api.downloadPodcastAsrModel(runId, (ev) => {
-        setDownloadStage(ev.stage);
-        if (ev.stage !== "error" && ev.stage !== "cancelled") {
-          const nextPct = Math.round(
-            Math.max(0, Math.min(1, ev.progress)) * 100,
-          );
-          setDownloadPct((prev) => Math.max(prev, nextPct));
-          if (
-            typeof ev.downloadedBytes === "number" &&
-            typeof ev.totalBytes === "number" &&
-            ev.totalBytes > 0
-          ) {
-            const done = ev.downloadedBytes;
-            const total = ev.totalBytes;
-            setDownloadBytes((prev) => ({
-              done: Math.min(total, prev ? Math.max(prev.done, done) : done),
-              total,
-            }));
-          }
-        }
-      });
-      qc.setQueryData(["podcast-asr-status"], status);
-    } catch (err) {
-      const isCancelled =
-        typeof err === "object" &&
-        err !== null &&
-        "code" in err &&
-        (err as { code?: string }).code === "asrCancelled";
-      if (!isCancelled) {
-        setDownloadError(errorText(err));
-      }
-    } finally {
-      setDownloadingModel(false);
-      setDownloadRunId(null);
-      void refetchAsrStatus();
-    }
+  const handleDownloadModel = () => {
+    usePodcastAsr.getState().startModelDownload({ queryClient: qc });
   };
 
   const handleCancelDownload = () => {
-    if (!downloadRunId) return;
-    void api.cancelPodcastAsr(downloadRunId);
+    usePodcastAsr.getState().cancelModelDownload();
   };
 
   const handleDeleteModel = async () => {
+    if (usePodcastAsr.getState().modelDownload.downloading) return;
+    usePodcastAsr.getState().clearModelDownloadError();
     try {
       const status = await api.deletePodcastAsrModel();
       qc.setQueryData(["podcast-asr-status"], status);
     } catch (err) {
-      setDownloadError(errorText(err));
+      usePodcastAsr.getState().setModelDownloadError(errorText(err));
     }
   };
 
@@ -1505,6 +1460,7 @@ function PodcastSection() {
                 <button
                   type="button"
                   className="btn"
+                  disabled={downloadingModel}
                   onClick={() => void handleDeleteModel()}
                 >
                   {t("settings.podcast.asrDeleteModel")}
@@ -1513,7 +1469,7 @@ function PodcastSection() {
                 <button
                   type="button"
                   className="btn primary"
-                  onClick={() => void handleDownloadModel()}
+                  onClick={handleDownloadModel}
                 >
                   {t("settings.podcast.asrDownloadModel")}
                 </button>
@@ -3794,22 +3750,9 @@ function ParserSettingsModal({
   const [testResult, setTestResult] = useState<string | null>(null);
 
   // Escape must close the dialog regardless of which control has focus —
-  // an input-level handler dies as soon as the user tabs to a button. The
-  // `isComposingKey` guard skips the Escape that only cancels an IME
-  // candidate window (cookie fields are the place users type CJK notes).
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
+  // an input-level handler dies as soon as the user tabs to a button.
+  // `registerOverlayEscape` skips IME composition cancels in capture phase.
+  useEffect(() => registerOverlayEscape(onClose), [onClose]);
 
   const runTest = async () => {
     const handle = testHandle.trim();

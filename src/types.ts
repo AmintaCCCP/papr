@@ -186,6 +186,14 @@ export interface PodcastTranscriptResult {
   format: string;
 }
 
+/** Persisted cross-device podcast playback position (mirrors models::PlaybackPosition). */
+export interface PlaybackPosition {
+  articleId: number;
+  positionSecs: number;
+  durationSecs: number | null;
+  updatedAt: number;
+}
+
 /** One feed of a Folo list, as the import preview renders it (mirrors
  * commands::FoloPreviewFeed). */
 export interface FoloPreviewFeed {
@@ -964,6 +972,8 @@ export type McpIntegrationKind = "mcp-server" | "session-start-hook";
 
 export type McpAccessMode = "read-only" | "allow-writes";
 
+export type McpTransport = "stdio" | "http";
+
 export type McpClientState =
   "configured" | "needs-update" | "not-configured" | "not-installed";
 
@@ -977,7 +987,9 @@ export interface McpClientStatus {
   needsUpdate: boolean;
   status: McpClientState;
   accessMode: McpAccessMode | null;
+  transport: McpTransport | null;
   configuredCommand: string | null;
+  configuredUrl: string | null;
   configError: string | null;
 }
 
@@ -1000,6 +1012,7 @@ export interface McpHttpServerStatus {
   port: number;
   url: string;
   allowWrites: boolean;
+  lastError: string | null;
 }
 
 // ── Podcast Audio ASR (mirrors papr_core::podcast_asr) ──
