@@ -5,6 +5,7 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -2790,6 +2791,473 @@ export function MobileWebGroup({ onToast }: { onToast: (m: string) => void }) {
   );
 }
 
+function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const actions = useArticleActions();
+  const insecureId = useId();
+  const status = useQuery({
+    queryKey: ["cloud-sync-status"],
+    queryFn: api.cloudSyncStatus,
+  });
+  const detected = useQuery({
+    queryKey: ["cloud-sync-detected-folders"],
+    queryFn: api.cloudSyncDetectFolders,
+  });
+
+  const [mode, setMode] = useState<"folder" | "webdav">("folder");
+  const [folderPath, setFolderPath] = useState("");
+  const [webdavUrl, setWebdavUrl] = useState("");
+  const [webdavUser, setWebdavUser] = useState("");
+  const [webdavPass, setWebdavPass] = useState("");
+  const [allowInsecureHttp, setAllowInsecureHttp] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [testState, setTestState] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [inlineError, setInlineError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const s = status.data;
+    if (!s) return;
+    if (s.provider === "webdav") setMode("webdav");
+    else if (s.provider === "folder") setMode("folder");
+    if (s.folderPath) setFolderPath(s.folderPath);
+    if (s.webdavUrl) setWebdavUrl(s.webdavUrl);
+    if (s.webdavUsername) setWebdavUser(s.webdavUsername);
+    setAllowInsecureHttp(s.allowInsecureHttp);
+  }, [status.data]);
+
+  const configured = status.data?.configured ?? false;
+  const hasPassword = status.data?.hasPassword ?? false;
+  const lastSyncAt = status.data?.lastSyncAt ?? null;
+  const persistedError = status.data?.lastError ?? null;
+
+  const buildConfig = (): api.CloudSyncConfigInput =>
+    mode === "folder"
+      ? {
+          provider: "folder",
+          folderPath: folderPath.trim(),
+        }
+      : {
+          provider: "webdav",
+          webdavUrl: webdavUrl.trim(),
+          webdavUsername: webdavUser.trim(),
+          webdavPassword: webdavPass || undefined,
+          allowInsecureHttp,
+        };
+
+  const canSubmit =
+    mode === "folder"
+      ? folderPath.trim().length > 0
+      : webdavUrl.trim().length > 0 &&
+        webdavUser.trim().length > 0 &&
+        (webdavPass.length > 0 || hasPassword);
+
+  const pickFolder = async () => {
+    try {
+      const picked = await api.cloudSyncPickFolder();
+      if (picked) {
+        setFolderPath(picked);
+        setTestState(null);
+        setInlineError(null);
+      }
+    } catch (e) {
+      setInlineError(errorText(e));
+    }
+  };
+
+  const testConnection = async () => {
+    if (!canSubmit) return;
+    setTesting(true);
+    setTestState(null);
+    setInlineError(null);
+    try {
+      await api.cloudSyncTest(buildConfig());
+      setTestState({ ok: true, message: t("settings.sync.cloudTestOk") });
+    } catch (e) {
+      const msg = errorText(e);
+      setTestState({ ok: false, message: msg });
+      setInlineError(msg);
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const save = async () => {
+    if (!canSubmit) return;
+    setBusy(true);
+    setInlineError(null);
+    try {
+      await api.cloudSyncTest(buildConfig());
+      await api.cloudSyncSave(buildConfig());
+      setWebdavPass("");
+      setTestState({ ok: true, message: t("settings.sync.cloudTestOk") });
+      await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
+      onToast(t("settings.sync.cloudSaved"));
+    } catch (e) {
+      const msg = errorText(e);
+      setInlineError(msg);
+      reportError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disconnect = async () => {
+    setBusy(true);
+    setInlineError(null);
+    setTestState(null);
+    try {
+      await api.cloudSyncDisconnect();
+      setWebdavPass("");
+      await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
+      onToast(t("settings.sync.cloudDisconnected"));
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const syncNow = async () => {
+    setSyncing(true);
+    setInlineError(null);
+    try {
+      const report = await api.cloudSyncNow();
+      await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
+      if (report.changesApplied > 0) {
+        actions.refreshAfterBulk();
+      }
+      onToast(
+        report.skippedUnchanged
+          ? t("settings.sync.cloudSyncUpToDate")
+          : t("settings.sync.cloudSyncDone", {
+              changes: report.changesApplied,
+            }),
+      );
+    } catch (e) {
+      const msg = errorText(e);
+      setInlineError(msg);
+      await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
+      reportError(e);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const activeError = inlineError || persistedError;
+  const formattedLastSync = lastSyncAt
+    ? new Date(lastSyncAt).toLocaleString()
+    : null;
+
+  return (
+    <div className="settings-group" data-testid="cloud-sync-group">
+      <h3 className="settings-group-title">{t("settings.sync.cloudTitle")}</h3>
+      {configured ? (
+        <>
+          <div className="s-service">
+            <div
+              className="logo"
+              style={{
+                background: "var(--accent)",
+              }}
+            >
+              {status.data?.provider === "webdav" ? "DAV" : "☁"}
+            </div>
+            <div className="info">
+              <div className="title">
+                {status.data?.provider === "webdav"
+                  ? t("settings.sync.cloudModeWebdav")
+                  : t("settings.sync.cloudModeFolder")}
+              </div>
+              <div className="desc">
+                {status.data?.provider === "webdav"
+                  ? status.data?.webdavUrl
+                  : status.data?.folderPath}
+              </div>
+            </div>
+            <span className="status on">
+              {t("settings.sync.statusConnected")}
+            </span>
+          </div>
+          <p
+            style={{
+              fontSize: 12,
+              color: "var(--muted)",
+              marginTop: 8,
+              marginBottom: 0,
+            }}
+          >
+            {formattedLastSync
+              ? t("settings.sync.cloudLastSync", { time: formattedLastSync })
+              : t("settings.sync.cloudNeverSynced")}
+          </p>
+          {activeError && (
+            <p
+              role="alert"
+              style={{
+                fontSize: 12,
+                color: "var(--danger)",
+                marginTop: 8,
+                marginBottom: 0,
+                lineHeight: 1.45,
+              }}
+            >
+              {activeError}
+            </p>
+          )}
+          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <button
+              type="button"
+              className="s-btn primary"
+              onClick={syncNow}
+              disabled={busy || syncing}
+            >
+              <Icon name="refresh" size={12} />{" "}
+              {syncing
+                ? t("settings.sync.syncing")
+                : t("settings.sync.syncNow")}
+            </button>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={disconnect}
+              disabled={busy || syncing}
+            >
+              {t("settings.sync.disconnect")}
+            </button>
+          </div>
+          <p
+            style={{
+              fontSize: 12,
+              color: "var(--muted)",
+              marginTop: 12,
+              lineHeight: 1.5,
+            }}
+          >
+            {t("settings.sync.cloudHint")}
+          </p>
+        </>
+      ) : (
+        <>
+          <p className="settings-group-desc" style={{ marginBottom: 12 }}>
+            {t("settings.sync.cloudDesc")}
+          </p>
+          <div style={{ display: "flex", gap: 8, marginBottom: 12 }}>
+            <button
+              type="button"
+              className={`s-btn${mode === "folder" ? " primary" : ""}`}
+              onClick={() => {
+                setMode("folder");
+                setTestState(null);
+                setInlineError(null);
+              }}
+            >
+              {t("settings.sync.cloudModeFolder")}
+            </button>
+            <button
+              type="button"
+              className={`s-btn${mode === "webdav" ? " primary" : ""}`}
+              onClick={() => {
+                setMode("webdav");
+                setTestState(null);
+                setInlineError(null);
+              }}
+            >
+              {t("settings.sync.cloudModeWebdav")}
+            </button>
+          </div>
+
+          {mode === "folder" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {(detected.data?.length ?? 0) > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                  <span
+                    style={{
+                      fontSize: 12,
+                      color: "var(--muted)",
+                      width: "100%",
+                    }}
+                  >
+                    {t("settings.sync.cloudDetectedLabel")}
+                  </span>
+                  {detected.data?.map((d) => (
+                    <button
+                      key={d.path}
+                      type="button"
+                      className={`s-btn${folderPath === d.path ? " primary" : ""}`}
+                      onClick={() => {
+                        setFolderPath(d.path);
+                        setTestState(null);
+                        setInlineError(null);
+                      }}
+                    >
+                      {d.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  className="modal-input"
+                  style={{ margin: 0, flex: 1 }}
+                  placeholder={t("settings.sync.cloudFolderPlaceholder")}
+                  {...NO_AUTOCORRECT}
+                  value={folderPath}
+                  onChange={(e) => {
+                    setFolderPath(e.target.value);
+                    setTestState(null);
+                    setInlineError(null);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="s-btn"
+                  onClick={pickFolder}
+                  disabled={busy || testing}
+                >
+                  {t("settings.sync.cloudChooseFolder")}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <input
+                className="modal-input"
+                style={{ margin: 0 }}
+                placeholder={t("settings.sync.cloudWebdavUrlPlaceholder")}
+                {...NO_AUTOCORRECT}
+                value={webdavUrl}
+                onChange={(e) => {
+                  setWebdavUrl(e.target.value);
+                  setTestState(null);
+                  setInlineError(null);
+                }}
+              />
+              <input
+                className="modal-input"
+                style={{ margin: 0 }}
+                placeholder={t("settings.sync.cloudWebdavUserPlaceholder")}
+                {...NO_AUTOCORRECT}
+                value={webdavUser}
+                onChange={(e) => {
+                  setWebdavUser(e.target.value);
+                  setTestState(null);
+                  setInlineError(null);
+                }}
+              />
+              <input
+                className="modal-input"
+                style={{ margin: 0 }}
+                type="password"
+                placeholder={
+                  hasPassword
+                    ? t("settings.sync.cloudWebdavPassSavedPlaceholder")
+                    : t("settings.sync.cloudWebdavPassPlaceholder")
+                }
+                {...NO_AUTOCORRECT}
+                value={webdavPass}
+                onChange={(e) => {
+                  setWebdavPass(e.target.value);
+                  setTestState(null);
+                  setInlineError(null);
+                }}
+              />
+              <label
+                htmlFor={insecureId}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12,
+                  color: "var(--muted)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  id={insecureId}
+                  type="checkbox"
+                  checked={allowInsecureHttp}
+                  onChange={(e) => {
+                    setAllowInsecureHttp(e.target.checked);
+                    setTestState(null);
+                    setInlineError(null);
+                  }}
+                />
+                {t("settings.sync.cloudAllowInsecureHttp")}
+              </label>
+            </div>
+          )}
+
+          {testState && (
+            <p
+              role={testState.ok ? "status" : "alert"}
+              style={{
+                fontSize: 12,
+                color: testState.ok ? "var(--accent)" : "var(--danger)",
+                marginTop: 8,
+                marginBottom: 0,
+              }}
+            >
+              {testState.message}
+            </p>
+          )}
+          {!testState && activeError && (
+            <p
+              role="alert"
+              style={{
+                fontSize: 12,
+                color: "var(--danger)",
+                marginTop: 8,
+                marginBottom: 0,
+              }}
+            >
+              {activeError}
+            </p>
+          )}
+
+          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={testConnection}
+              disabled={busy || testing || !canSubmit}
+            >
+              {testing
+                ? t("settings.sync.cloudTesting")
+                : t("settings.sync.cloudTest")}
+            </button>
+            <button
+              type="button"
+              className="s-btn primary"
+              onClick={save}
+              disabled={busy || testing || !canSubmit}
+            >
+              {busy
+                ? t("settings.sync.cloudSaving")
+                : t("settings.sync.cloudSave")}
+            </button>
+          </div>
+          <p
+            style={{
+              fontSize: 12,
+              color: "var(--muted)",
+              marginTop: 12,
+              lineHeight: 1.5,
+            }}
+          >
+            {t("settings.sync.cloudHint")}
+          </p>
+        </>
+      )}
+    </div>
+  );
+}
+
 function SyncSection({ onToast }: { onToast: (m: string) => void }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -2865,16 +3333,11 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
       color: "#1976D2",
       reason: t("settings.sync.reasonOauth"),
     },
-    {
-      name: "iCloud",
-      initial: "☁",
-      color: "#0089E0",
-      reason: t("settings.sync.reasonEntitlements"),
-    },
   ];
 
   return (
     <>
+      <CloudSyncGroup onToast={onToast} />
       <MobileWebGroup onToast={onToast} />
 
       <div className="settings-group">
