@@ -1,3 +1,4 @@
+// @ts-expect-error @types/node is not installed in tsconfig.json
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import en from "../locales/en.json";
