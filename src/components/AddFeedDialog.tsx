@@ -18,6 +18,7 @@ import type {
   HtmlSelectorSuggestion,
   PodcastSearchResult,
 } from "../types";
+import CustomScriptGuide from "./CustomScriptGuide";
 import { ExplorePanel } from "./ExploreDialog";
 import Icon from "./Icon";
 import { RsshubMarketplacePanel } from "./RsshubMarketplaceDialog";
@@ -180,6 +181,32 @@ export default function AddFeedDialog({
   const [scriptPreview, setScriptPreview] =
     useState<CustomScriptPreviewResponse | null>(null);
   const [scriptConfigDirty, setScriptConfigDirty] = useState(false);
+  const [scriptDirCopied, setScriptDirCopied] = useState(false);
+  const scriptDirCopyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (scriptDirCopyTimerRef.current !== null) {
+        window.clearTimeout(scriptDirCopyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const copyScriptsDir = async (dir: string) => {
+    try {
+      await navigator.clipboard?.writeText(dir);
+      setScriptDirCopied(true);
+      if (scriptDirCopyTimerRef.current !== null) {
+        window.clearTimeout(scriptDirCopyTimerRef.current);
+      }
+      scriptDirCopyTimerRef.current = window.setTimeout(() => {
+        setScriptDirCopied(false);
+        scriptDirCopyTimerRef.current = null;
+      }, 1800);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts; ignore silently.
+    }
+  };
 
   const customScripts = useQuery({
     queryKey: ["custom-scripts"],
@@ -1272,24 +1299,48 @@ export default function AddFeedDialog({
           </div>
         ) : tab === "script" ? (
           <div className="add-source-form-body">
-            <div className="html-builder">
-              <p className="modal-hint">{t("addFeed.scriptHint")}</p>
+            <div className="html-builder script-panel">
+              <p className="modal-hint script-intro">
+                {t("addFeed.scriptHint")}
+              </p>
 
               {customScripts.data && !customScripts.data.enabled ? (
-                <div className="folo-preview" role="alert">
-                  <div className="folo-head">
-                    <span className="folo-title">
+                <div className="script-gate" role="alert">
+                  <div className="script-gate-head">
+                    <span className="script-gate-icon" aria-hidden="true">
+                      <Icon name="terminal" size={14} />
+                    </span>
+                    <span className="script-gate-title">
                       {t("addFeed.scriptDisabledTitle")}
                     </span>
                   </div>
-                  <p className="modal-hint" style={{ marginTop: 6 }}>
+                  <p className="script-gate-desc">
                     {t("addFeed.scriptDisabledDesc")}
                   </p>
-                  <p className="modal-hint" style={{ marginTop: 4 }}>
-                    <strong>{t("addFeed.scriptDirLabel")}:</strong>{" "}
-                    <code>{customScripts.data.scriptsDir}</code>
-                  </p>
-                  <div style={{ marginTop: 10 }}>
+                  <div className="script-dir-bar">
+                    <span className="script-dir-label">
+                      {t("addFeed.scriptDirLabel")}
+                    </span>
+                    <code className="script-dir-path">
+                      {customScripts.data.scriptsDir}
+                    </code>
+                    <button
+                      type="button"
+                      className="s-btn script-copy-btn"
+                      onClick={() =>
+                        copyScriptsDir(customScripts.data.scriptsDir)
+                      }
+                    >
+                      <Icon
+                        name={scriptDirCopied ? "check" : "copy"}
+                        size={12}
+                      />
+                      {scriptDirCopied
+                        ? t("addFeed.scriptCopied")
+                        : t("addFeed.scriptCopyPath")}
+                    </button>
+                  </div>
+                  <div className="script-gate-actions">
                     <button
                       type="button"
                       className="s-btn primary"
@@ -1303,14 +1354,14 @@ export default function AddFeedDialog({
                     </button>
                   </div>
                   {enableCustomScripts.isError && (
-                    <div className="modal-error" style={{ marginTop: 8 }}>
+                    <div className="modal-error script-gate-error">
                       {errorText(enableCustomScripts.error)}
                     </div>
                   )}
                 </div>
               ) : (
                 <>
-                  <div className="html-builder-url-row">
+                  <div className="html-builder-url-row script-select-row">
                     <select
                       className="modal-input"
                       aria-label={t("addFeed.scriptSelectLabel")}
@@ -1336,6 +1387,7 @@ export default function AddFeedDialog({
                       disabled={customScripts.isFetching}
                       onClick={() => customScripts.refetch()}
                     >
+                      <Icon name="refresh" size={12} />
                       {t("addFeed.scriptRefreshList")}
                     </button>
                     <button
@@ -1351,6 +1403,7 @@ export default function AddFeedDialog({
                         previewScript.mutate(buildScriptConfig());
                       }}
                     >
+                      <Icon name="play" size={12} />
                       {previewScript.isPending
                         ? t("addFeed.scriptRunning")
                         : t("addFeed.scriptTestPreview")}
@@ -1358,15 +1411,34 @@ export default function AddFeedDialog({
                   </div>
 
                   {customScripts.data?.scriptsDir && (
-                    <p className="modal-hint" style={{ marginTop: 4 }}>
-                      <strong>{t("addFeed.scriptDirLabel")}:</strong>{" "}
-                      <code>{customScripts.data.scriptsDir}</code>
-                    </p>
+                    <div className="script-dir-bar">
+                      <span className="script-dir-label">
+                        {t("addFeed.scriptDirLabel")}
+                      </span>
+                      <code className="script-dir-path">
+                        {customScripts.data.scriptsDir}
+                      </code>
+                      <button
+                        type="button"
+                        className="s-btn script-copy-btn"
+                        onClick={() =>
+                          copyScriptsDir(customScripts.data.scriptsDir)
+                        }
+                      >
+                        <Icon
+                          name={scriptDirCopied ? "check" : "copy"}
+                          size={12}
+                        />
+                        {scriptDirCopied
+                          ? t("addFeed.scriptCopied")
+                          : t("addFeed.scriptCopyPath")}
+                      </button>
+                    </div>
                   )}
 
                   {customScripts.data &&
                     customScripts.data.scripts.length === 0 && (
-                      <div className="html-preview-stale">
+                      <div className="script-empty-banner">
                         {t("addFeed.scriptEmptyDir")}
                       </div>
                     )}
@@ -1402,6 +1474,9 @@ export default function AddFeedDialog({
                             addScriptFeed.reset();
                           }}
                         />
+                        <span className="script-field-hint">
+                          {t("addFeed.scriptArgsHint")}
+                        </span>
                       </label>
                       <label className="html-field">
                         <span className="html-field-label">
@@ -1419,6 +1494,9 @@ export default function AddFeedDialog({
                             addScriptFeed.reset();
                           }}
                         />
+                        <span className="script-field-hint">
+                          {t("addFeed.scriptTimeoutHint")}
+                        </span>
                       </label>
 
                       {previewScript.isError && (
@@ -1458,7 +1536,7 @@ export default function AddFeedDialog({
                         <div className="html-preview-stale">
                           {previewScript.isPending
                             ? t("addFeed.scriptRunning")
-                            : t("addFeed.scriptHint")}
+                            : t("addFeed.scriptPreviewIdle")}
                         </div>
                       ) : scriptPreview.samples.length === 0 ? (
                         <div className="html-preview-stale">
@@ -1504,6 +1582,8 @@ export default function AddFeedDialog({
                   </div>
                 </>
               )}
+
+              <CustomScriptGuide />
             </div>
           </div>
         ) : (

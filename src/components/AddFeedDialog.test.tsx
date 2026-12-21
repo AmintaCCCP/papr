@@ -765,4 +765,70 @@ describe("Web Page (HTML selector) builder in AddFeedDialog", () => {
       expect(onClose).toHaveBeenCalledTimes(1);
     });
   });
+
+  it("renders dedicated script-gate layout, copies scripts path, and toggles authoring guide templates", async () => {
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const { container, getByRole, getByText, queryByText } = renderAddSource({
+      initialTab: "script",
+    });
+
+    await waitFor(() => {
+      expect(getByText("Custom scripts are disabled")).toBeTruthy();
+    });
+
+    // Dedicated .script-gate container replaces the unpadded .folo-preview card.
+    const gate = container.querySelector(".script-gate");
+    expect(gate).toBeTruthy();
+    expect(container.querySelector(".folo-preview")).toBeNull();
+    expect(
+      gate?.querySelector(".script-gate-actions button.s-btn.primary"),
+    ).toBeTruthy();
+
+    // Copy scripts folder path from the gate bar.
+    fireEvent.click(getByRole("button", { name: "Copy path" }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("/tmp/papr/scripts");
+      expect(getByRole("button", { name: "Copied" })).toBeTruthy();
+    });
+
+    // Authoring guide starts collapsed and expands on click.
+    const guideToggle = getByRole("button", {
+      name: /Script authoring guide & examples/,
+    });
+    expect(guideToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(queryByText("Runtime & inputs")).toBeNull();
+
+    fireEvent.click(guideToggle);
+    expect(guideToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(getByText("Runtime & inputs")).toBeTruthy();
+    expect(getByText("Output format & limits")).toBeTruthy();
+    expect(getByText("my_feed.py")).toBeTruthy();
+
+    // Switch template to Node.js and copy it.
+    fireEvent.click(getByRole("tab", { name: "Node.js" }));
+    expect(getByText("my_feed.js")).toBeTruthy();
+    fireEvent.click(getByRole("button", { name: "Copy template" }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenLastCalledWith(
+        expect.stringContaining("#!/usr/bin/env node"),
+      );
+    });
+
+    // Switch template to Shell (RSS 2.0).
+    fireEvent.click(getByRole("tab", { name: "Shell" }));
+    expect(getByText("my_feed.sh")).toBeTruthy();
+    expect(
+      container.querySelector(".script-template-pre")?.textContent,
+    ).toContain('<rss version="2.0">');
+
+    // Collapse the guide again.
+    fireEvent.click(guideToggle);
+    expect(guideToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(queryByText("Runtime & inputs")).toBeNull();
+  });
 });
