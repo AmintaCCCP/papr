@@ -39,14 +39,59 @@ pub struct McpHttpServerStatus {
     pub port: u16,
     pub url: String,
     pub allow_writes: bool,
+    pub last_error: Option<String>,
 }
 
-fn build_status(running: bool, port: u16, allow_writes: bool) -> McpHttpServerStatus {
+fn build_status(
+    running: bool,
+    port: u16,
+    allow_writes: bool,
+    last_error: Option<String>,
+) -> McpHttpServerStatus {
     McpHttpServerStatus {
         running,
         host: DEFAULT_HOST.to_string(),
         port,
         url: format_endpoint_url(DEFAULT_HOST, port),
+        allow_writes,
+        last_error,
+    }
+}
+
+pub(crate) fn set_last_error(state: &AppState, err: Option<String>) {
+    let mut guard = state
+        .mcp_server_last_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = err;
+}
+
+pub(crate) fn get_last_error(state: &AppState) -> Option<String> {
+    let guard = state
+        .mcp_server_last_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.clone()
+}
+
+pub(crate) async fn local_http_context(state: &AppState) -> papr_core::mcp_setup::LocalHttpContext {
+    let running = {
+        let guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|h| (h.port, h.allow_writes))
+    };
+    if let Some((port, allow_writes)) = running {
+        return papr_core::mcp_setup::LocalHttpContext {
+            running: true,
+            url: format_endpoint_url(DEFAULT_HOST, port),
+            port,
+            allow_writes,
+        };
+    }
+    let (_, port, allow_writes) = state.db.read(read_saved_config).await;
+    papr_core::mcp_setup::LocalHttpContext {
+        running: false,
+        url: format_endpoint_url(DEFAULT_HOST, port),
+        port,
         allow_writes,
     }
 }
@@ -83,7 +128,13 @@ pub(crate) async fn start_server_locked(
         let guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.as_ref() {
             if existing.port == port && existing.allow_writes == allow_writes {
-                return Ok(build_status(true, existing.port, existing.allow_writes));
+                set_last_error(&state, None);
+                return Ok(build_status(
+                    true,
+                    existing.port,
+                    existing.allow_writes,
+                    None,
+                ));
             }
         }
     }
@@ -113,9 +164,13 @@ pub(crate) async fn start_server_locked(
 
     // Bind the new listener BEFORE tearing down any existing server so a bind
     // failure (e.g. port already in use) keeps the old server running.
-    let bound = bind_http(mcp_cfg, &http_cfg, Some(Arc::clone(&state.embeddings)))
-        .await
-        .map_err(AppError::other)?;
+    let bound = match bind_http(mcp_cfg, &http_cfg, Some(Arc::clone(&state.embeddings))).await {
+        Ok(b) => b,
+        Err(err) => {
+            set_last_error(&state, Some(err.clone()));
+            return Err(AppError::other(err));
+        }
+    };
 
     // Persist the desired state BEFORE switching listeners so runtime and saved
     // state remain consistent across restarts.
@@ -130,7 +185,10 @@ pub(crate) async fn start_server_locked(
             tx.commit()?;
             Ok(())
         })
-        .await?;
+        .await
+        .inspect_err(|err| {
+            set_last_error(&state, Some(err.to_string()));
+        })?;
 
     stop_server_await(app).await;
 
@@ -139,10 +197,12 @@ pub(crate) async fn start_server_locked(
     let app_clone = app.clone();
 
     let join = tauri::async_runtime::spawn(async move {
-        if let Err(err) = bound.serve(rx).await {
-            log::warn!("MCP HTTP server on port {port} exited with error: {err}");
-        }
+        let serve_err = bound.serve(rx).await.err();
         let st = app_clone.state::<AppState>();
+        if let Some(err) = serve_err {
+            log::warn!("MCP HTTP server on port {port} exited with error: {err}");
+            set_last_error(&st, Some(err));
+        }
         let mut guard = st.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_some_and(|h| h.id == server_id) {
             guard.take();
@@ -161,7 +221,8 @@ pub(crate) async fn start_server_locked(
         });
     }
 
-    Ok(build_status(true, port, allow_writes))
+    set_last_error(&state, None);
+    Ok(build_status(true, port, allow_writes, None))
 }
 
 async fn stop_server_await(app: &AppHandle) {
@@ -192,11 +253,12 @@ pub async fn mcp_http_status(state: State<'_, AppState>) -> AppResult<McpHttpSer
         let guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|h| (h.port, h.allow_writes))
     };
+    let last_error = get_last_error(&state);
     if let Some((port, allow_writes)) = running {
-        return Ok(build_status(true, port, allow_writes));
+        return Ok(build_status(true, port, allow_writes, last_error));
     }
     let (_, port, allow_writes) = state.db.read(read_saved_config).await;
-    Ok(build_status(false, port, allow_writes))
+    Ok(build_status(false, port, allow_writes, last_error))
 }
 
 #[tauri::command]
@@ -222,6 +284,7 @@ pub async fn mcp_http_stop(
         .write(|conn| db::set_setting(conn, "mcp_http_enabled", "0"))
         .await?;
     stop_server_await(&app).await;
+    set_last_error(&state, None);
     let (_, port, allow_writes) = state.db.read(read_saved_config).await;
-    Ok(build_status(false, port, allow_writes))
+    Ok(build_status(false, port, allow_writes, None))
 }

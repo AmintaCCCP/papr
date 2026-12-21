@@ -1,22 +1,13 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
-import { useBackdropClose } from "../hooks/useBackdropClose";
-import { useFocusTrap } from "../hooks/useFocusTrap";
-import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
-import { registerOverlayEscape } from "../lib/overlay";
 import { reportError } from "../toast";
 import FeedAvatar from "./FeedAvatar";
 import Icon from "./Icon";
 import { ListSkeleton, StateView } from "./StateView";
-
-interface Props {
-  onClose: () => void;
-  onToast: (msg: string) => void;
-}
 
 /**
  * A favicon URL for a directory entry, derived from its site URL via the
@@ -249,109 +240,5 @@ export function ExplorePanel({
         })}
       </div>
     </>
-  );
-}
-
-/**
- * The Explore dialog — a marketplace-style gallery of the bundled curated
- * feed directory. The whole directory is fetched once (`search_feed_directory("")`
- * returns every entry) and filtered in-memory, so the category chips and the
- * search box react instantly without round-tripping the backend. Subscribing
- * keeps the dialog open so the user can add several feeds in one session.
- */
-export default function ExploreDialog({ onClose, onToast }: Props) {
-  const { t, i18n } = useTranslation();
-  const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialogRef);
-
-  const [folderId, setFolderId] = useState<number | null>(null);
-
-  const directory = useQuery({
-    queryKey: ["directory", i18n.language],
-    queryFn: () => api.searchFeedDirectory("", i18n.language),
-    staleTime: Infinity,
-  });
-  const folders = useQuery({ queryKey: ["folders"], queryFn: api.listFolders });
-  const entries = directory.data ?? [];
-
-  // Escape closes the dialog from anywhere inside it. The `isComposingKey`
-  // guard skips the Escape that only cancels an IME candidate window.
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
-
-  return (
-    <div
-      className="modal-backdrop"
-      data-papr-overlay="modal"
-      {...useBackdropClose(onClose)}
-    >
-      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
-      <div
-        className="modal modal-explore"
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="explore-dialog-title"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="explore-header">
-          <div className="explore-header-text">
-            <h2 id="explore-dialog-title">{t("explore.title")}</h2>
-            <p className="explore-sub">
-              {directory.isSuccess
-                ? t("explore.feedCount", { n: entries.length })
-                : t("explore.subtitle")}
-            </p>
-          </div>
-          <button
-            type="button"
-            className="explore-close"
-            onClick={onClose}
-            aria-label={t("common.close")}
-            title={t("common.close")}
-          >
-            <Icon name="x" size={16} />
-          </button>
-        </div>
-
-        <ExplorePanel folderId={folderId} onToast={onToast} />
-
-        <div className="explore-footer">
-          {(folders.data?.length ?? 0) > 0 ? (
-            <select
-              className="s-select"
-              aria-label={t("explore.folderLabel")}
-              value={folderId ?? ""}
-              onChange={(e) =>
-                setFolderId(e.target.value ? Number(e.target.value) : null)
-              }
-            >
-              <option value="">{t("explore.noFolder")}</option>
-              {folders.data!.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.name}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span />
-          )}
-          <button type="button" className="s-btn primary" onClick={onClose}>
-            {t("common.done")}
-          </button>
-        </div>
-      </div>
-    </div>
   );
 }

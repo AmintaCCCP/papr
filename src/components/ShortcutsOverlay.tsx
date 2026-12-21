@@ -27,10 +27,7 @@ export default function ShortcutsOverlay({ onClose }: Props) {
     const unregisterEscape = registerOverlayEscape(onClose);
     const onKey = (e: KeyboardEvent) => {
       if (isComposingKey(e) || e.defaultPrevented) return;
-      if (
-        e.key === "Escape" ||
-        (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey)
-      ) {
+      if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         e.stopPropagation();
         onClose();
