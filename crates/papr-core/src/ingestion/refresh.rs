@@ -406,6 +406,210 @@ fn is_feed_url_stale(conn: &Connection, feed_id: i64, expected_url: &str) -> boo
         .is_none_or(|current| current != expected_url)
 }
 
+async fn is_feed_url_stale_read(db: &DbPool, feed_id: i64, expected_url: &str) -> bool {
+    let expected_url = expected_url.to_string();
+    db.read(move |conn| is_feed_url_stale(conn, feed_id, &expected_url))
+        .await
+}
+
+enum FreshFeedTx<T> {
+    Committed(T),
+    Stale,
+    TxError,
+}
+
+async fn with_fresh_feed_tx<T, F>(
+    db: &DbPool,
+    feed_id: i64,
+    expected_url: &str,
+    warn_context: Option<&'static str>,
+    f: F,
+) -> FreshFeedTx<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&rusqlite::Transaction<'_>) -> T + Send + 'static,
+{
+    let expected_url = expected_url.to_string();
+    db.write_mut(move |conn| {
+        let tx = match conn.transaction() {
+            Ok(tx) => tx,
+            Err(e) => {
+                if let Some(ctx) = warn_context {
+                    log::warn!("{ctx} transaction start failed (feed {feed_id}): {e}");
+                }
+                return FreshFeedTx::TxError;
+            }
+        };
+        if is_feed_url_stale(&tx, feed_id, &expected_url) {
+            return FreshFeedTx::Stale;
+        }
+        let value = f(&tx);
+        match tx.commit() {
+            Ok(()) => FreshFeedTx::Committed(value),
+            Err(e) => {
+                if let Some(ctx) = warn_context {
+                    log::warn!("{ctx} commit failed (feed {feed_id}): {e}");
+                }
+                FreshFeedTx::TxError
+            }
+        }
+    })
+    .await
+}
+
+/// Record `err_msg` (classified as `class`) on `feed_id` if its URL has not
+/// changed since the fetch started. Returns `true` when the feed is stale and
+/// the error was dropped.
+async fn record_feed_error_if_fresh(
+    db: &DbPool,
+    feed_id: i64,
+    expected_url: &str,
+    err_msg: String,
+    class: FeedErrorClass,
+) -> bool {
+    matches!(
+        with_fresh_feed_tx(db, feed_id, expected_url, None, move |tx| {
+            let _ = db::record_feed_failure(tx, feed_id, &err_msg, class);
+        })
+        .await,
+        FreshFeedTx::Stale
+    )
+}
+
+struct ParsedFeedCommit<'a> {
+    feed_id: i64,
+    expected_url: &'a str,
+    permanent_redirect: Option<String>,
+    parsed: parse::ParsedFeed,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    refined: SourceType,
+    dedup: bool,
+    rules: &'a Arc<[crate::models::Rule]>,
+    chunk_warn: &'static str,
+    final_warn: &'static str,
+}
+
+/// Commit a parsed feed in leading 64-article chunks followed by one final
+/// coalesced metadata + remaining-articles transaction, aborting cleanly if
+/// the feed's URL changes mid-commit. Returns the count of articles committed
+/// before completion or stale abort.
+async fn commit_parsed_feed_if_fresh(
+    db: &DbPool,
+    commit: ParsedFeedCommit<'_>,
+    post_commit_effects: &mut Vec<db::PostCommitRuleEffect>,
+) -> usize {
+    // Keep the 64-article chunk limit for large feeds so one huge feed never
+    // starves concurrent SQLite readers/writers. When unseen articles fit in
+    // one chunk (<= 64, including 0), all article upserts + feed metadata +
+    // fetch state + source-type refinement commit inside a single `write_mut`
+    // transaction.
+    let mut new_here = 0usize;
+    let mut articles = commit.parsed.articles;
+    while articles.len() > 64 {
+        let tail = articles.split_off(64);
+        let chunk = std::mem::replace(&mut articles, tail);
+        let rules = Arc::clone(commit.rules);
+        let feed_id = commit.feed_id;
+        let dedup = commit.dedup;
+        match with_fresh_feed_tx(
+            db,
+            feed_id,
+            commit.expected_url,
+            Some(commit.chunk_warn),
+            move |tx| {
+                let summary = db::upsert_articles_in_tx(
+                    tx,
+                    feed_id,
+                    &chunk,
+                    dedup,
+                    &rules,
+                    db::BatchErrorMode::BestEffort,
+                )
+                .unwrap_or_default();
+                (summary.inserted, summary.post_effects)
+            },
+        )
+        .await
+        {
+            FreshFeedTx::Committed((chunk_new, chunk_effects)) => {
+                new_here += chunk_new;
+                post_commit_effects.extend(chunk_effects);
+            }
+            // The chunks before the edit are already committed; report them
+            // rather than claiming the feed produced nothing.
+            FreshFeedTx::Stale => return new_here,
+            FreshFeedTx::TxError => {}
+        }
+    }
+
+    let rules = Arc::clone(commit.rules);
+    let feed_id = commit.feed_id;
+    let dedup = commit.dedup;
+    let expected_url_for_redirect = commit.expected_url.to_string();
+    let permanent_redirect = commit.permanent_redirect;
+    let title = commit.parsed.title;
+    let site_url = commit.parsed.site_url;
+    let description = commit.parsed.description;
+    let icon = commit.parsed.icon;
+    let etag = commit.etag;
+    let last_modified = commit.last_modified;
+    let refined = commit.refined;
+    if let FreshFeedTx::Committed((final_new, final_effects)) = with_fresh_feed_tx(
+        db,
+        feed_id,
+        commit.expected_url,
+        Some(commit.final_warn),
+        move |tx| {
+            if let Some(ref target) = permanent_redirect {
+                let _ = db::update_feed_url_on_permanent_redirect(
+                    tx,
+                    feed_id,
+                    &expected_url_for_redirect,
+                    target,
+                );
+            }
+            let summary = if articles.is_empty() {
+                db::BatchUpsertSummary::default()
+            } else {
+                db::upsert_articles_in_tx(
+                    tx,
+                    feed_id,
+                    &articles,
+                    dedup,
+                    &rules,
+                    db::BatchErrorMode::BestEffort,
+                )
+                .unwrap_or_default()
+            };
+            let _ = db::update_feed_meta(
+                tx,
+                feed_id,
+                title.as_deref(),
+                site_url.as_deref(),
+                description.as_deref(),
+                icon.as_deref(),
+            );
+            let _ = db::set_feed_fetch_state(
+                tx,
+                feed_id,
+                etag.as_deref(),
+                last_modified.as_deref(),
+                None,
+            );
+            let _ = db::refine_feed_source_type(tx, feed_id, refined);
+            (summary.inserted, summary.post_effects)
+        },
+    )
+    .await
+    {
+        new_here += final_new;
+        post_commit_effects.extend(final_effects);
+    }
+
+    new_here
+}
+
 /// Refresh the sources selected by `scope`: fetch with bounded concurrency,
 /// ingest new articles, poll newsletters, and run retention cleanup. Reports
 /// progress through `on_event` and returns the new-article count.
@@ -578,57 +782,25 @@ pub async fn refresh_core(
         // pre-check before materializing `Updated` feeds).
         match outcome {
             Outcome::NotModified { permanent_redirect } => {
-                let stale = db
-                    .write_mut(move |conn| {
-                        let Ok(tx) = conn.transaction() else {
-                            return false;
-                        };
-                        if is_feed_url_stale(&tx, feed_id, &feed_url) {
-                            return true;
-                        }
-                        if let Some(ref target) = permanent_redirect {
-                            let _ = db::update_feed_url_on_permanent_redirect(
-                                &tx, feed_id, &feed_url, target,
-                            );
-                        }
-                        let _ = db::touch_feed(&tx, feed_id);
-                        let _ = tx.commit();
-                        false
-                    })
-                    .await;
-                if stale {
-                    on_event(RefreshProgress::FeedDone {
-                        feed_id,
-                        new_articles: 0,
-                        error: None,
-                    });
-                    continue;
-                }
+                let expected_url = feed_url.clone();
+                let _ = with_fresh_feed_tx(db, feed_id, &feed_url, None, move |tx| {
+                    if let Some(ref target) = permanent_redirect {
+                        let _ = db::update_feed_url_on_permanent_redirect(
+                            tx,
+                            feed_id,
+                            &expected_url,
+                            target,
+                        );
+                    }
+                    let _ = db::touch_feed(tx, feed_id);
+                })
+                .await;
             }
             Outcome::Failed { class, message } => {
-                let err_msg = message.clone();
-                let stale = db
-                    .write_mut(move |conn| {
-                        let Ok(tx) = conn.transaction() else {
-                            return false;
-                        };
-                        if is_feed_url_stale(&tx, feed_id, &feed_url) {
-                            return true;
-                        }
-                        let _ = db::record_feed_failure(&tx, feed_id, &err_msg, class);
-                        let _ = tx.commit();
-                        false
-                    })
-                    .await;
-                if stale {
-                    on_event(RefreshProgress::FeedDone {
-                        feed_id,
-                        new_articles: 0,
-                        error: None,
-                    });
-                    continue;
+                if !record_feed_error_if_fresh(db, feed_id, &feed_url, message.clone(), class).await
+                {
+                    error = Some(message);
                 }
-                error = Some(message);
             }
             Outcome::Updated {
                 raw_feed,
@@ -637,200 +809,51 @@ pub async fn refresh_core(
                 etag,
                 last_modified,
             } => {
-                let url_for_precheck = feed_url.clone();
-                let stale_precheck = db
-                    .read(move |conn| is_feed_url_stale(conn, feed_id, &url_for_precheck))
-                    .await;
-                if stale_precheck {
-                    on_event(RefreshProgress::FeedDone {
-                        feed_id,
-                        new_articles: 0,
-                        error: None,
-                    });
-                    continue;
-                }
-
-                let parsed = match try_materialize_unseen_feed(db, feed_id, *raw_feed).await {
-                    Ok(parsed) => parsed,
-                    Err(e) => {
-                        let err_msg = e.clone();
-                        let stale = db
-                            .write_mut(move |conn| {
-                                let Ok(tx) = conn.transaction() else {
-                                    return false;
-                                };
-                                if is_feed_url_stale(&tx, feed_id, &feed_url) {
-                                    return true;
-                                }
-                                let _ = db::record_feed_failure(
-                                    &tx,
+                if !is_feed_url_stale_read(db, feed_id, &feed_url).await {
+                    match try_materialize_unseen_feed(db, feed_id, *raw_feed).await {
+                        Ok(parsed) => {
+                            // Promote a still-generic `'rss'` feed to its real kind now that
+                            // the parsed document reveals it (audio enclosures → podcast,
+                            // `/@user.rss` → mastodon). Classified against the document's
+                            // final address — the URL redirects and challenge hops landed
+                            // at — not the address the fetch was launched from. A no-op for
+                            // an already classified feed.
+                            let refined =
+                                parse::refine_source_type(SourceType::Rss, &parsed, &doc_url);
+                            new_here = commit_parsed_feed_if_fresh(
+                                db,
+                                ParsedFeedCommit {
                                     feed_id,
-                                    &err_msg,
-                                    FeedErrorClass::ParseError,
-                                );
-                                let _ = tx.commit();
-                                false
-                            })
+                                    expected_url: &feed_url,
+                                    permanent_redirect,
+                                    parsed,
+                                    etag,
+                                    last_modified,
+                                    refined,
+                                    dedup,
+                                    rules: &rules,
+                                    chunk_warn: "rss chunk",
+                                    final_warn: "rss feed",
+                                },
+                                &mut post_commit_effects,
+                            )
                             .await;
-                        if stale {
-                            on_event(RefreshProgress::FeedDone {
-                                feed_id,
-                                new_articles: 0,
-                                error: None,
-                            });
-                            continue;
                         }
-                        on_event(RefreshProgress::FeedDone {
-                            feed_id,
-                            new_articles: 0,
-                            error: Some(e),
-                        });
-                        continue;
-                    }
-                };
-
-                // Promote a still-generic `'rss'` feed to its real kind now that
-                // the parsed document reveals it (audio enclosures → podcast,
-                // `/@user.rss` → mastodon). Classified against the document's
-                // final address — the URL redirects and challenge hops landed
-                // at — not the address the fetch was launched from. A no-op for
-                // an already classified feed.
-                let refined = parse::refine_source_type(SourceType::Rss, &parsed, &doc_url);
-
-                // Keep the 64-article chunk limit for large feeds so one huge
-                // feed never starves concurrent SQLite readers/writers. When
-                // unseen articles fit in one chunk (<= 64, including 0), all
-                // article upserts + feed metadata + fetch state + source-type
-                // refinement commit inside a single `write_mut` transaction.
-                let mut articles = parsed.articles;
-                let mut aborted_stale = false;
-                while articles.len() > 64 {
-                    let tail = articles.split_off(64);
-                    let chunk = std::mem::replace(&mut articles, tail);
-                    let rules = Arc::clone(&rules);
-                    let url_for_chunk = feed_url.clone();
-                    let (stale, chunk_new, chunk_effects) = db
-                        .write_mut(move |conn| {
-                            let tx = match conn.transaction() {
-                                Ok(tx) => tx,
-                                Err(e) => {
-                                    log::warn!(
-                                        "rss chunk transaction start failed (feed {feed_id}): {e}"
-                                    );
-                                    return (false, 0, Vec::new());
-                                }
-                            };
-                            if is_feed_url_stale(&tx, feed_id, &url_for_chunk) {
-                                return (true, 0, Vec::new());
-                            }
-                            let summary = db::upsert_articles_in_tx(
-                                &tx,
+                        Err(e) => {
+                            if !record_feed_error_if_fresh(
+                                db,
                                 feed_id,
-                                &chunk,
-                                dedup,
-                                &rules,
-                                db::BatchErrorMode::BestEffort,
+                                &feed_url,
+                                e.clone(),
+                                FeedErrorClass::ParseError,
                             )
-                            .unwrap_or_default();
-                            match tx.commit() {
-                                Ok(()) => (false, summary.inserted, summary.post_effects),
-                                Err(e) => {
-                                    log::warn!("rss chunk commit failed (feed {feed_id}): {e}");
-                                    (false, 0, Vec::new())
-                                }
+                            .await
+                            {
+                                error = Some(e);
                             }
-                        })
-                        .await;
-                    if stale {
-                        aborted_stale = true;
-                        break;
+                        }
                     }
-                    new_here += chunk_new;
-                    post_commit_effects.extend(chunk_effects);
                 }
-                if aborted_stale {
-                    // The chunks before the edit are already committed; report
-                    // them rather than claiming the feed produced nothing.
-                    total_new += new_here;
-                    on_event(RefreshProgress::FeedDone {
-                        feed_id,
-                        new_articles: new_here,
-                        error: None,
-                    });
-                    continue;
-                }
-
-                let rules = Arc::clone(&rules);
-                let title = parsed.title;
-                let site_url = parsed.site_url;
-                let description = parsed.description;
-                let icon = parsed.icon;
-                let (stale, final_new, final_effects) = db
-                    .write_mut(move |conn| {
-                        let tx = match conn.transaction() {
-                            Ok(tx) => tx,
-                            Err(e) => {
-                                log::warn!("rss feed commit transaction start failed (feed {feed_id}): {e}");
-                                return (false, 0, Vec::new());
-                            }
-                        };
-                        if is_feed_url_stale(&tx, feed_id, &feed_url) {
-                            return (true, 0, Vec::new());
-                        }
-                        if let Some(ref target) = permanent_redirect {
-                            let _ = db::update_feed_url_on_permanent_redirect(
-                                &tx, feed_id, &feed_url, target,
-                            );
-                        }
-                        let summary = if articles.is_empty() {
-                            db::BatchUpsertSummary::default()
-                        } else {
-                            db::upsert_articles_in_tx(
-                                &tx,
-                                feed_id,
-                                &articles,
-                                dedup,
-                                &rules,
-                                db::BatchErrorMode::BestEffort,
-                            )
-                            .unwrap_or_default()
-                        };
-                        let _ = db::update_feed_meta(
-                            &tx,
-                            feed_id,
-                            title.as_deref(),
-                            site_url.as_deref(),
-                            description.as_deref(),
-                            icon.as_deref(),
-                        );
-                        let _ = db::set_feed_fetch_state(
-                            &tx,
-                            feed_id,
-                            etag.as_deref(),
-                            last_modified.as_deref(),
-                            None,
-                        );
-                        let _ = db::refine_feed_source_type(&tx, feed_id, refined);
-                        match tx.commit() {
-                            Ok(()) => (false, summary.inserted, summary.post_effects),
-                            Err(e) => {
-                                log::warn!("rss feed commit failed (feed {feed_id}): {e}");
-                                (false, 0, Vec::new())
-                            }
-                        }
-                    })
-                    .await;
-                if stale {
-                    total_new += new_here;
-                    on_event(RefreshProgress::FeedDone {
-                        feed_id,
-                        new_articles: new_here,
-                        error: None,
-                    });
-                    continue;
-                }
-                new_here += final_new;
-                post_commit_effects.extend(final_effects);
             }
             Outcome::UpdatedParsed {
                 parsed,
@@ -839,92 +862,28 @@ pub async fn refresh_core(
                 etag,
                 last_modified,
             } => {
-                let url_for_precheck = feed_url.clone();
-                let stale_precheck = db
-                    .read(move |conn| is_feed_url_stale(conn, feed_id, &url_for_precheck))
-                    .await;
-                if stale_precheck {
-                    on_event(RefreshProgress::FeedDone {
-                        feed_id,
-                        new_articles: 0,
-                        error: None,
-                    });
-                    continue;
-                }
-                let parsed = *parsed;
-                let refined = parse::refine_source_type(SourceType::Podcast, &parsed, &doc_url);
-                let rules = Arc::clone(&rules);
-                let title = parsed.title;
-                let site_url = parsed.site_url;
-                let description = parsed.description;
-                let icon = parsed.icon;
-                let articles = parsed.articles;
-                let (stale, final_new, final_effects) = db
-                    .write_mut(move |conn| {
-                        let tx = match conn.transaction() {
-                            Ok(tx) => tx,
-                            Err(e) => {
-                                log::warn!("podcast feed commit transaction start failed (feed {feed_id}): {e}");
-                                return (false, 0, Vec::new());
-                            }
-                        };
-                        if is_feed_url_stale(&tx, feed_id, &feed_url) {
-                            return (true, 0, Vec::new());
-                        }
-                        if let Some(ref target) = permanent_redirect {
-                            let _ = db::update_feed_url_on_permanent_redirect(
-                                &tx, feed_id, &feed_url, target,
-                            );
-                        }
-                        let summary = if articles.is_empty() {
-                            db::BatchUpsertSummary::default()
-                        } else {
-                            db::upsert_articles_in_tx(
-                                &tx,
-                                feed_id,
-                                &articles,
-                                dedup,
-                                &rules,
-                                db::BatchErrorMode::BestEffort,
-                            )
-                            .unwrap_or_default()
-                        };
-                        let _ = db::update_feed_meta(
-                            &tx,
+                if !is_feed_url_stale_read(db, feed_id, &feed_url).await {
+                    let parsed = *parsed;
+                    let refined = parse::refine_source_type(SourceType::Podcast, &parsed, &doc_url);
+                    new_here = commit_parsed_feed_if_fresh(
+                        db,
+                        ParsedFeedCommit {
                             feed_id,
-                            title.as_deref(),
-                            site_url.as_deref(),
-                            description.as_deref(),
-                            icon.as_deref(),
-                        );
-                        let _ = db::set_feed_fetch_state(
-                            &tx,
-                            feed_id,
-                            etag.as_deref(),
-                            last_modified.as_deref(),
-                            None,
-                        );
-                        let _ = db::refine_feed_source_type(&tx, feed_id, refined);
-                        match tx.commit() {
-                            Ok(()) => (false, summary.inserted, summary.post_effects),
-                            Err(e) => {
-                                log::warn!("podcast feed commit failed (feed {feed_id}): {e}");
-                                (false, 0, Vec::new())
-                            }
-                        }
-                    })
+                            expected_url: &feed_url,
+                            permanent_redirect,
+                            parsed,
+                            etag,
+                            last_modified,
+                            refined,
+                            dedup,
+                            rules: &rules,
+                            chunk_warn: "podcast chunk",
+                            final_warn: "podcast feed",
+                        },
+                        &mut post_commit_effects,
+                    )
                     .await;
-                if stale {
-                    total_new += new_here;
-                    on_event(RefreshProgress::FeedDone {
-                        feed_id,
-                        new_articles: new_here,
-                        error: None,
-                    });
-                    continue;
                 }
-                new_here += final_new;
-                post_commit_effects.extend(final_effects);
             }
         }
 
@@ -3831,6 +3790,163 @@ Content-Type: text/html; charset=utf-8\r\n\
         assert_eq!(row_count, 64);
         // The stale outcome must not overwrite the edited feed's metadata.
         assert_eq!(feed_title.as_deref(), Some("Init"));
+    }
+
+    #[tokio::test]
+    async fn podcast_stale_edit_guard_drops_stale_parsed_feed_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DbPool::open(&dir.path().join("podcast_edit_guard.db")).unwrap();
+        let old_url = "https://www.xiaoyuzhoufm.com/podcast/aaaaaaaaaaaaaaaaaaaaaaaa";
+        let new_url = "https://www.xiaoyuzhoufm.com/podcast/bbbbbbbbbbbbbbbbbbbbbbbb";
+        let del_url = "https://www.xiaoyuzhoufm.com/podcast/cccccccccccccccccccccccc";
+
+        let (edited_id, deleted_id) = db
+            .write(move |conn| {
+                let edited_id = db::insert_feed(
+                    conn,
+                    old_url,
+                    Some(old_url),
+                    "Original Podcast",
+                    None,
+                    SourceType::Podcast,
+                    None,
+                )
+                .unwrap();
+                let deleted_id = db::insert_feed(
+                    conn,
+                    del_url,
+                    Some(del_url),
+                    "Deleted Podcast",
+                    None,
+                    SourceType::Podcast,
+                    None,
+                )
+                .unwrap();
+                (edited_id, deleted_id)
+            })
+            .await;
+
+        assert!(!is_feed_url_stale_read(&db, edited_id, old_url).await);
+        assert!(!is_feed_url_stale_read(&db, deleted_id, del_url).await);
+
+        // Simulate repointing one podcast feed and deleting the other while a
+        // fetch/parse was in flight.
+        db.write(move |conn| {
+            conn.execute(
+                "UPDATE feeds SET feed_url = ?1 WHERE id = ?2",
+                rusqlite::params![new_url, edited_id],
+            )
+            .unwrap();
+            db::delete_feed(conn, deleted_id).unwrap();
+        })
+        .await;
+
+        assert!(is_feed_url_stale_read(&db, edited_id, old_url).await);
+        assert!(!is_feed_url_stale_read(&db, edited_id, new_url).await);
+        assert!(is_feed_url_stale_read(&db, deleted_id, del_url).await);
+
+        let rules: Arc<[crate::models::Rule]> = Vec::new().into();
+        let make_parsed = |guid: &str, title: &str| parse::ParsedFeed {
+            title: Some(title.into()),
+            site_url: Some(old_url.into()),
+            description: Some("Stale description".into()),
+            icon: None,
+            articles: vec![db::NewArticle {
+                guid: guid.into(),
+                url: Some(format!("{old_url}/{guid}")),
+                title: format!("Episode {guid}"),
+                body_text: "Show notes".into(),
+                ..Default::default()
+            }],
+            has_audio_enclosure: true,
+        };
+
+        let mut effects = Vec::new();
+        let inserted_edited = commit_parsed_feed_if_fresh(
+            &db,
+            ParsedFeedCommit {
+                feed_id: edited_id,
+                expected_url: old_url,
+                permanent_redirect: None,
+                parsed: make_parsed("ep-stale-edit", "Stale Podcast Title"),
+                etag: Some("\"stale-etag\"".into()),
+                last_modified: None,
+                refined: SourceType::Podcast,
+                dedup: false,
+                rules: &rules,
+                chunk_warn: "podcast chunk",
+                final_warn: "podcast feed",
+            },
+            &mut effects,
+        )
+        .await;
+        assert_eq!(inserted_edited, 0);
+        assert!(effects.is_empty());
+
+        let inserted_deleted = commit_parsed_feed_if_fresh(
+            &db,
+            ParsedFeedCommit {
+                feed_id: deleted_id,
+                expected_url: del_url,
+                permanent_redirect: None,
+                parsed: make_parsed("ep-stale-del", "Deleted Podcast Title"),
+                etag: None,
+                last_modified: None,
+                refined: SourceType::Podcast,
+                dedup: false,
+                rules: &rules,
+                chunk_warn: "podcast chunk",
+                final_warn: "podcast feed",
+            },
+            &mut effects,
+        )
+        .await;
+        assert_eq!(inserted_deleted, 0);
+        assert!(effects.is_empty());
+
+        db.read(move |conn| {
+            let feed = db::feed_by_id(conn, edited_id).unwrap().unwrap();
+            assert_eq!(feed.feed_url, new_url);
+            assert_eq!(feed.title, "Original Podcast");
+            assert_eq!(feed.last_fetched_at, None);
+            assert_eq!(feed.unread_count, 0);
+            assert!(db::feed_by_id(conn, deleted_id).unwrap().is_none());
+
+            let total_articles: i64 = conn
+                .query_row("SELECT COUNT(*) FROM articles", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(total_articles, 0);
+        })
+        .await;
+
+        // A fresh commit against the updated URL succeeds and updates metadata.
+        let inserted_fresh = commit_parsed_feed_if_fresh(
+            &db,
+            ParsedFeedCommit {
+                feed_id: edited_id,
+                expected_url: new_url,
+                permanent_redirect: None,
+                parsed: make_parsed("ep-fresh", "Fresh Podcast Title"),
+                etag: Some("\"fresh-etag\"".into()),
+                last_modified: None,
+                refined: SourceType::Podcast,
+                dedup: false,
+                rules: &rules,
+                chunk_warn: "podcast chunk",
+                final_warn: "podcast feed",
+            },
+            &mut effects,
+        )
+        .await;
+        assert_eq!(inserted_fresh, 1);
+
+        db.read(move |conn| {
+            let feed = db::feed_by_id(conn, edited_id).unwrap().unwrap();
+            assert_eq!(feed.title, "Fresh Podcast Title");
+            assert!(feed.last_fetched_at.is_some());
+            assert_eq!(feed.unread_count, 1);
+        })
+        .await;
     }
 
     #[cfg(unix)]
