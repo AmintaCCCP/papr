@@ -161,6 +161,7 @@ describe("ReaderTypographyPopover & Reader toolbar preservation", () => {
     ) as HTMLInputElement;
     expect(customInput).toBeTruthy();
     fireEvent.change(customInput, { target: { value: "Palatino" } });
+    fireEvent.blur(customInput);
     expect(useUi.getState().readerCustomFont).toBe("Palatino");
 
     // Adjust sliders

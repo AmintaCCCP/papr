@@ -6,7 +6,7 @@ import i18n from "../i18n";
 import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
 import { useToasts } from "../toast";
 import type { RsshubCatalog, RsshubRouteRow } from "../types";
-import RsshubMarketplaceDialog from "./RsshubMarketplaceDialog";
+import { RsshubMarketplacePanel } from "./RsshubMarketplaceDialog";
 
 const SAMPLE_CATALOG: RsshubCatalog = {
   generatedAt: "2026-01-01T00:00:00Z",
@@ -137,12 +137,11 @@ afterEach(async () => {
   await flushVirtualizerTimers();
 });
 
-const renderDialog = () => {
+const renderPanel = () => {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <RsshubMarketplaceDialog
-        onClose={() => {}}
+      <RsshubMarketplacePanel
         onToast={() => {}}
         onOpenEngineSettings={() => {}}
       />
@@ -150,14 +149,11 @@ const renderDialog = () => {
   );
 };
 
-describe("RsshubMarketplaceDialog", () => {
-  it("places tabs below the header with installed count badge and groups routes by site", async () => {
-    const { container } = renderDialog();
+describe("RsshubMarketplacePanel", () => {
+  it("renders tabs with installed count badge and groups routes by site", async () => {
+    const { container } = renderPanel();
 
-    const header = container.querySelector(".explore-header")!;
     const tabs = container.querySelector(".rsshub-tabs")!;
-    expect(header.querySelector(".rsshub-tabs")).toBeNull();
-    expect(header.nextElementSibling).toBe(tabs);
 
     await waitFor(() => {
       expect(tabs.querySelector(".rsshub-tab-count")?.textContent).toBe("1");
@@ -191,7 +187,7 @@ describe("RsshubMarketplaceDialog", () => {
   });
 
   it("resolves human-readable site name and route name in the Installed tab", async () => {
-    const { container, getByRole } = renderDialog();
+    const { container, getByRole } = renderPanel();
     const installedTab = getByRole("tab", { name: /Installed/ });
     fireEvent.click(installedTab);
 
@@ -214,7 +210,7 @@ describe("RsshubMarketplaceDialog", () => {
       .mockResolvedValueOnce(SAMPLE_CATALOG);
     h.rsshubRoutesInstalled.mockRejectedValue(new Error("installed broken"));
 
-    const { container, findByRole, getByRole } = renderDialog();
+    const { container, findByRole, getByRole } = renderPanel();
 
     // Market tab error -> Retry -> recovers
     const marketRetry = await findByRole("button", { name: "Retry" });
@@ -247,8 +243,7 @@ describe("RsshubMarketplaceDialog", () => {
     });
     const { getByRole, container } = render(
       <QueryClientProvider client={qc}>
-        <RsshubMarketplaceDialog
-          onClose={() => {}}
+        <RsshubMarketplacePanel
           onToast={onToast}
           onOpenEngineSettings={() => {}}
         />
@@ -329,7 +324,7 @@ describe("RsshubMarketplaceDialog", () => {
     h.rsshubMarketplaceCatalog.mockResolvedValueOnce(mdCatalog);
     h.rsshubRoutesInstalled.mockResolvedValueOnce([]);
 
-    const { container } = renderDialog();
+    const { container } = renderPanel();
     const row = await waitFor(() => {
       const el = container.querySelector(".rsshub-row");
       expect(el).toBeTruthy();

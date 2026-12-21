@@ -2066,6 +2066,42 @@ pub(crate) async fn extract_fulltext_with_state(
     Ok(extracted)
 }
 
+/// Load the synced podcast playback position for an article from SQLite.
+#[tauri::command]
+pub async fn get_playback_position(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<Option<PlaybackPosition>> {
+    state
+        .db
+        .read(move |conn| db::get_playback_position(conn, article_id))
+        .await
+}
+
+/// Persist (or near-end clear) a podcast playback position in SQLite using
+/// latest-`updated_at`-wins reconciliation.
+#[tauri::command]
+pub async fn save_playback_position(
+    state: State<'_, AppState>,
+    article_id: i64,
+    position_secs: f64,
+    duration_secs: Option<f64>,
+    updated_at: Option<i64>,
+) -> AppResult<Option<PlaybackPosition>> {
+    let ts = updated_at.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    });
+    state
+        .db
+        .write(move |conn| {
+            db::upsert_playback_position(conn, article_id, position_secs, duration_secs, ts)
+        })
+        .await
+}
+
 /// Fetch, parse, and cache a podcast episode's `<podcast:transcript>` (WebVTT,
 /// SRT, or Podcasting 2.0 JSON), persisting the sanitized semantic HTML via
 /// `db::set_extracted_html` so FTS5 search, AI summaries, and bilingual
@@ -7236,9 +7272,12 @@ pub struct McpConnectResult {
 }
 
 #[tauri::command]
-pub async fn mcp_get_status() -> AppResult<crate::mcp_setup::McpSetupStatus> {
-    tauri::async_runtime::spawn_blocking(|| {
-        crate::mcp_setup::inspect_clients().map_err(AppError::other)
+pub async fn mcp_get_status(
+    state: State<'_, AppState>,
+) -> AppResult<crate::mcp_setup::McpSetupStatus> {
+    let http_ctx = crate::mcp_server::local_http_context(&state).await;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::mcp_setup::inspect_clients_for_http(Some(&http_ctx)).map_err(AppError::other)
     })
     .await
     .map_err(|e| AppError::other(format!("mcp_get_status task failed: {e}")))?
@@ -7246,16 +7285,63 @@ pub async fn mcp_get_status() -> AppResult<crate::mcp_setup::McpSetupStatus> {
 
 #[tauri::command]
 pub async fn mcp_connect_client(
+    state: State<'_, AppState>,
     client: crate::mcp_setup::ClientTarget,
     allow_writes: bool,
 ) -> AppResult<McpConnectResult> {
+    let http_ctx = crate::mcp_server::local_http_context(&state).await;
     tauri::async_runtime::spawn_blocking(move || {
-        let bin = crate::mcp_setup::detect_cli_binary()
-            .ok_or_else(|| AppError::other("papr CLI binary not found in PATH"))?;
-        let bin_str = bin.display().to_string();
-        let installed = crate::mcp_setup::install_client(client, &bin_str, allow_writes, None)
+        let cli_bin = crate::mcp_setup::detect_cli_binary().map(|p| p.display().to_string());
+        let installed = match client.integration_kind() {
+            crate::mcp_setup::IntegrationKind::SessionStartHook => {
+                let bin = cli_bin.ok_or_else(|| {
+                    AppError::other("papr CLI binary not found in PATH")
+                })?;
+                crate::mcp_setup::install_client(client, &bin, allow_writes, None)
+                    .map_err(AppError::other)?
+            }
+            crate::mcp_setup::IntegrationKind::McpServer => {
+                let existing_transport =
+                    crate::mcp_setup::inspect_clients_for_http(Some(&http_ctx))
+                        .ok()
+                        .and_then(|s| s.clients.into_iter().find(|c| c.id == client))
+                        .and_then(|c| c.transport);
+
+                match existing_transport {
+                    Some(crate::mcp_setup::McpTransport::Http) => {
+                        crate::mcp_setup::install_mcp_http_client(client, &http_ctx.url)
+                            .map_err(AppError::other)?
+                    }
+                    Some(crate::mcp_setup::McpTransport::Stdio) => {
+                        if let Some(bin) = cli_bin {
+                            crate::mcp_setup::install_client(client, &bin, allow_writes, None)
+                                .map_err(AppError::other)?
+                        } else if http_ctx.running {
+                            crate::mcp_setup::install_mcp_http_client(client, &http_ctx.url)
+                                .map_err(AppError::other)?
+                        } else {
+                            return Err(AppError::other("papr CLI binary not found in PATH"));
+                        }
+                    }
+                    None => {
+                        if let Some(bin) = cli_bin {
+                            crate::mcp_setup::install_client(client, &bin, allow_writes, None)
+                                .map_err(AppError::other)?
+                        } else if http_ctx.running {
+                            crate::mcp_setup::install_mcp_http_client(client, &http_ctx.url)
+                                .map_err(AppError::other)?
+                        } else {
+                            return Err(AppError::other(
+                                "papr CLI binary not found in PATH and local HTTP server is not running",
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+
+        let status = crate::mcp_setup::inspect_clients_for_http(Some(&http_ctx))
             .map_err(AppError::other)?;
-        let status = crate::mcp_setup::inspect_clients().map_err(AppError::other)?;
         Ok(McpConnectResult {
             action: installed.action,
             config_path: installed.config_path,

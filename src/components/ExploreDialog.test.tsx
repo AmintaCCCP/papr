@@ -4,7 +4,7 @@ import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as api from "../api";
 import i18n from "../i18n";
-import ExploreDialog from "./ExploreDialog";
+import { ExplorePanel } from "./ExploreDialog";
 
 type DirectoryEntries = Awaited<ReturnType<typeof api.searchFeedDirectory>>;
 
@@ -29,7 +29,6 @@ const ENTRIES: DirectoryEntries = [
 
 const h = vi.hoisted(() => ({
   searchFeedDirectory: vi.fn(async () => ENTRIES),
-  listFolders: vi.fn(async () => []),
   listFeeds: vi.fn(async () => []),
   addFeed: vi.fn(),
 }));
@@ -39,7 +38,6 @@ vi.mock("../api", async (importOriginal) => {
   return {
     ...actual,
     searchFeedDirectory: h.searchFeedDirectory,
-    listFolders: h.listFolders,
     listFeeds: h.listFeeds,
     addFeed: h.addFeed,
   };
@@ -49,16 +47,15 @@ function renderExplore() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <ExploreDialog onClose={() => {}} onToast={() => {}} />
+      <ExplorePanel folderId={null} onToast={() => {}} />
     </QueryClientProvider>,
   );
 }
 
-describe("ExploreDialog", () => {
+describe("ExplorePanel", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");
     h.searchFeedDirectory.mockReset().mockResolvedValue(ENTRIES);
-    h.listFolders.mockReset().mockResolvedValue([]);
     h.listFeeds.mockReset().mockResolvedValue([]);
     h.addFeed.mockReset();
   });
