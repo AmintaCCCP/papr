@@ -1627,10 +1627,18 @@ function Reader({ onToast }: Props) {
     if (readerView === "web") setTypoOpen(false);
   }, [readerView]);
 
-  const audioEnclosures = useMemo(
-    () => (a?.enclosures ?? []).filter((e) => e.mimeType?.startsWith("audio")),
-    [a?.enclosures],
-  );
+  const audioEnclosures = useMemo(() => {
+    const seen = new Set<string>();
+    const out: NonNullable<typeof a>["enclosures"] = [];
+    for (const enc of a?.enclosures ?? []) {
+      if (!enc.mimeType?.toLowerCase().startsWith("audio")) continue;
+      const url = enc.url?.trim();
+      if (!url || seen.has(url)) continue;
+      seen.add(url);
+      out.push(enc);
+    }
+    return out;
+  }, [a?.enclosures]);
   const primaryAudioTrack = useMemo<AudioTrack | null>(() => {
     if (!a || audioEnclosures.length === 0) return null;
     return {
@@ -4677,131 +4685,170 @@ function Reader({ onToast }: Props) {
               )
             )}
 
-            {audioEnclosures.map((e, i) => {
-              const isPlaying = playingSrc === e.url;
-              const trackForEnclosure: AudioTrack = {
-                kind: "audio",
-                articleId: a.id,
-                feedId: a.feedId,
-                title: a.title,
-                feedTitle: a.feedTitle,
-                src: e.url,
-                artwork: a.imageUrl,
-                durationSecs: a.durationSecs ?? null,
-              };
-              const isQueued = playerQueue.some((q) => q.articleId === a.id);
-              const durBadge =
-                i === 0 ? formatDurationBadge(a.durationSecs) : null;
-              const isThisEpisodePlaying =
-                playerTrack?.kind === "audio" && playerTrack.articleId === a.id;
-              return (
-                // biome-ignore lint/suspicious/noArrayIndexKey: pre-existing static/ordered list key preserved during Biome adoption
-                <div className="episode-bar" key={`a${i}`}>
-                  <button
-                    type="button"
-                    className={`episode ${isPlaying ? "playing" : ""}`}
-                    onClick={() => playTrack(trackForEnclosure)}
-                  >
-                    <span className="episode-play">
-                      <Icon name={isPlaying ? "pause" : "play"} size={15} />
-                    </span>
-                    <span className="episode-text">
-                      {isPlaying
-                        ? t("reader.episodePlaying")
-                        : t("reader.episodePlay")}
-                    </span>
-                    {durBadge && (
-                      <span className="episode-duration">{durBadge}</span>
-                    )}
-                  </button>
-
-                  <div className="episode-bar-actions">
-                    <button
-                      type="button"
-                      className={`episode-action-btn${isQueued ? " active" : ""}`}
-                      onClick={() => {
-                        enqueueTrack(trackForEnclosure);
-                        onToast(t("reader.podcastQueued"));
-                      }}
-                      title={t("reader.podcastAddQueue")}
-                    >
-                      <Icon name={isQueued ? "check" : "plus"} size={12} />
-                      <span>
-                        {isQueued
-                          ? t("reader.podcastInQueue")
-                          : t("reader.podcastQueue")}
-                      </span>
-                    </button>
-
-                    {i === 0 && podcastChapters.length >= 2 && (
-                      <div
-                        className="podcast-chapters-wrap"
-                        ref={chaptersWrapRef}
+            {primaryAudioTrack &&
+              (() => {
+                const isPlaying = playingSrc === primaryAudioTrack.src;
+                const isQueued = playerQueue.some((q) => q.articleId === a.id);
+                const durBadge = formatDurationBadge(a.durationSecs);
+                const isThisEpisodePlaying =
+                  playerTrack?.kind === "audio" &&
+                  playerTrack.articleId === a.id;
+                return (
+                  <div className="episode-bar">
+                    <div className="episode-bar-main">
+                      <button
+                        type="button"
+                        className={`episode ${isPlaying ? "playing" : ""}`}
+                        onClick={() => playTrack(primaryAudioTrack)}
                       >
+                        <span className="episode-play">
+                          <Icon name={isPlaying ? "pause" : "play"} size={15} />
+                        </span>
+                        <span className="episode-text">
+                          {isPlaying
+                            ? t("reader.episodePlaying")
+                            : t("reader.episodePlay")}
+                        </span>
+                        {durBadge && (
+                          <span className="episode-duration">{durBadge}</span>
+                        )}
+                      </button>
+
+                      <div className="episode-bar-actions">
                         <button
                           type="button"
-                          className={`episode-action-btn${chaptersOpen ? " active" : ""}`}
-                          onClick={() => setChaptersOpen((v) => !v)}
-                          aria-expanded={chaptersOpen}
+                          className={`episode-action-btn${isQueued ? " active" : ""}`}
+                          onClick={() => {
+                            enqueueTrack(primaryAudioTrack);
+                            onToast(t("reader.podcastQueued"));
+                          }}
+                          title={t("reader.podcastAddQueue")}
                         >
-                          <Icon name="list" size={12} />
+                          <Icon name={isQueued ? "check" : "plus"} size={12} />
                           <span>
-                            {t("reader.podcastChapters", {
-                              count: podcastChapters.length,
-                            })}
+                            {isQueued
+                              ? t("reader.podcastInQueue")
+                              : t("reader.podcastQueue")}
                           </span>
                         </button>
-                        {chaptersOpen && (
+
+                        {podcastChapters.length >= 2 && (
                           <div
-                            className="podcast-chapters-popover"
-                            role="menu"
-                            aria-label={t("reader.podcastChaptersLabel")}
-                            data-papr-overlay="popover"
+                            className="podcast-chapters-wrap"
+                            ref={chaptersWrapRef}
                           >
-                            <div className="podcast-chapters-header">
-                              {t("reader.podcastChaptersLabel")}
-                            </div>
-                            <ul className="podcast-chapters-list">
-                              {podcastChapters.map((ch, idx) => {
-                                const nextStart =
-                                  idx + 1 < podcastChapters.length
-                                    ? podcastChapters[idx + 1].startSec
-                                    : Number.POSITIVE_INFINITY;
-                                const isCurrent =
-                                  isThisEpisodePlaying &&
-                                  playerCurrentTime >= ch.startSec &&
-                                  playerCurrentTime < nextStart;
-                                return (
-                                  <li key={ch.startSec}>
-                                    <button
-                                      type="button"
-                                      role="menuitem"
-                                      className={`podcast-chapter-item${isCurrent ? " is-active" : ""}`}
-                                      onClick={() => {
-                                        playAndSeek(
-                                          trackForEnclosure,
-                                          ch.startSec,
-                                        );
-                                        setChaptersOpen(false);
-                                      }}
-                                    >
-                                      <span className="podcast-chapter-ts">
-                                        {formatTimestamp(ch.startSec)}
-                                      </span>
-                                      <span className="podcast-chapter-title">
-                                        {ch.title}
-                                      </span>
-                                    </button>
-                                  </li>
-                                );
-                              })}
-                            </ul>
+                            <button
+                              type="button"
+                              className={`episode-action-btn${chaptersOpen ? " active" : ""}`}
+                              onClick={() => setChaptersOpen((v) => !v)}
+                              aria-expanded={chaptersOpen}
+                            >
+                              <Icon name="list" size={12} />
+                              <span>
+                                {t("reader.podcastChapters", {
+                                  count: podcastChapters.length,
+                                })}
+                              </span>
+                            </button>
+                            {chaptersOpen && (
+                              <div
+                                className="podcast-chapters-popover"
+                                role="menu"
+                                aria-label={t("reader.podcastChaptersLabel")}
+                                data-papr-overlay="popover"
+                              >
+                                <div className="podcast-chapters-header">
+                                  {t("reader.podcastChaptersLabel")}
+                                </div>
+                                <ul className="podcast-chapters-list">
+                                  {podcastChapters.map((ch, idx) => {
+                                    const nextStart =
+                                      idx + 1 < podcastChapters.length
+                                        ? podcastChapters[idx + 1].startSec
+                                        : Number.POSITIVE_INFINITY;
+                                    const isCurrent =
+                                      isThisEpisodePlaying &&
+                                      playerCurrentTime >= ch.startSec &&
+                                      playerCurrentTime < nextStart;
+                                    return (
+                                      <li key={ch.startSec}>
+                                        <button
+                                          type="button"
+                                          role="menuitem"
+                                          className={`podcast-chapter-item${isCurrent ? " is-active" : ""}`}
+                                          onClick={() => {
+                                            playAndSeek(
+                                              primaryAudioTrack,
+                                              ch.startSec,
+                                            );
+                                            setChaptersOpen(false);
+                                          }}
+                                        >
+                                          <span className="podcast-chapter-ts">
+                                            {formatTimestamp(ch.startSec)}
+                                          </span>
+                                          <span className="podcast-chapter-title">
+                                            {ch.title}
+                                          </span>
+                                        </button>
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              </div>
+                            )}
                           </div>
                         )}
-                      </div>
-                    )}
 
-                    {i === 0 && (
+                        {canLoadPodcastTranscript && (
+                          <button
+                            type="button"
+                            className="episode-action-btn"
+                            disabled={
+                              loadingOfficialTranscriptForThis ||
+                              asrRunningForThis
+                            }
+                            aria-busy={
+                              loadingOfficialTranscriptForThis || undefined
+                            }
+                            onClick={() => loadPodcastTranscript.mutate(a.id)}
+                          >
+                            <Icon name="text" size={12} />
+                            <span>
+                              {loadingOfficialTranscriptForThis
+                                ? t("reader.podcastLoadingTranscript")
+                                : t("reader.podcastLoadTranscript")}
+                            </span>
+                          </button>
+                        )}
+
+                        {!hasPodcastTranscript &&
+                          (!canLoadPodcastTranscript ||
+                            Boolean(officialTranscriptErrorForThis) ||
+                            asrRunningForThis) && (
+                            <button
+                              type="button"
+                              className="episode-action-btn"
+                              onClick={() => {
+                                if (asrRunningForThis || asrNeedsConfig) {
+                                  setPodcastView("transcript");
+                                } else {
+                                  startPodcastAsr(Boolean(a.transcriptUrl));
+                                }
+                              }}
+                            >
+                              <Icon name="sparkle" size={12} />
+                              <span>
+                                {asrRunningForThis
+                                  ? t("reader.podcastAsrTranscribingShort")
+                                  : t("reader.podcastAsrTranscribe")}
+                              </span>
+                            </button>
+                          )}
+                      </div>
+                    </div>
+
+                    <div className="episode-bar-nav">
                       <div
                         className="podcast-view-seg"
                         role="tablist"
@@ -4854,54 +4901,10 @@ function Reader({ onToast }: Props) {
                           </>
                         )}
                       </div>
-                    )}
-
-                    {i === 0 && canLoadPodcastTranscript && (
-                      <button
-                        type="button"
-                        className="episode-action-btn"
-                        disabled={
-                          loadingOfficialTranscriptForThis || asrRunningForThis
-                        }
-                        onClick={() => loadPodcastTranscript.mutate(a.id)}
-                      >
-                        <Icon name="text" size={12} />
-                        <span>
-                          {loadingOfficialTranscriptForThis
-                            ? t("reader.podcastLoadingTranscript")
-                            : t("reader.podcastLoadTranscript")}
-                        </span>
-                      </button>
-                    )}
-
-                    {i === 0 &&
-                      !hasPodcastTranscript &&
-                      (!canLoadPodcastTranscript ||
-                        Boolean(officialTranscriptErrorForThis) ||
-                        asrRunningForThis) && (
-                        <button
-                          type="button"
-                          className="episode-action-btn"
-                          onClick={() => {
-                            if (asrRunningForThis || asrNeedsConfig) {
-                              setPodcastView("transcript");
-                            } else {
-                              startPodcastAsr(Boolean(a.transcriptUrl));
-                            }
-                          }}
-                        >
-                          <Icon name="sparkle" size={12} />
-                          <span>
-                            {asrRunningForThis
-                              ? t("reader.podcastAsrTranscribingShort")
-                              : t("reader.podcastAsrTranscribe")}
-                          </span>
-                        </button>
-                      )}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })()}
             {a.enclosures
               .filter((e) => e.mimeType?.startsWith("video"))
               .map((e, i) => (
