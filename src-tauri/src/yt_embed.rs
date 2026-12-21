@@ -9,17 +9,20 @@
 //! document, triggering **Error 153 ("Video player configuration error")**.
 //!
 //! To eliminate `tauri://localhost` from the embed's frame hierarchy entirely,
-//! the desktop app hosts a tiny, locked-down wrapper page from
-//! `http://localhost:<ephemeral-port>/embed/<video_id>` inside a native Tauri
+//! the desktop app hosts a tiny, locked-down redirect page from
+//! `http://localhost:<ephemeral-port>/player/<video_id>` inside a native Tauri
 //! child `Webview` (`label = "yt-player"`, `WebviewUrl::External(...)`)
-//! positioned over the reader's player slot (mirroring `page_view.rs`). The
-//! child webview has `http://localhost:<port>` as its true top-level origin,
-//! sends `Referer: http://localhost:<port>/` with matching `origin` and
-//! `widget_referrer` parameters, has zero Tauri IPC capabilities (capabilities
-//! are scoped strictly to `webviews: ["main"]`, not the whole window), enforces
-//! a strict CSP and loopback-only `Host` check, and exposes
-//! `window.__paprYtSeek(seconds)` for transcript jump-to-time via
-//! `seek_youtube_view`.
+//! positioned over the reader's player slot (mirroring `page_view.rs`). That
+//! page redirects top-level to `https://www.youtube.com/embed/<video_id>` with
+//! `Referrer-Policy: origin` so YouTube receives a valid HTTP `Referer`
+//! (`http://localhost:<port>/`) and runs as a first-party origin for signed-in
+//! cookies, with zero Tauri IPC capabilities (capabilities are scoped strictly
+//! to `webviews: ["main"]`, not the whole window), a strict CSP, and a
+//! loopback-only `Host` check. Transcript jump-to-time (`seek_youtube_view`)
+//! queues pending seeks in `YoutubeEmbedHandle` across the redirect and replays
+//! them via a bounded retry loop against `#movie_player` / `<video>`. The
+//! `/embed/<video_id>` wrapper route remains available for non-native iframe
+//! callers.
 
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
@@ -327,8 +330,82 @@ pub fn has_youtube_auth_cookie_entries<'a>(
 pub struct YoutubeEmbedHandle {
     pub port: u16,
     pub last_video_id: Option<String>,
+    pub pending_seek_sec: Option<f64>,
     shutdown: watch::Sender<bool>,
     join: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+/// Whether `url` is a YouTube embed page (`https://www.youtube.com/embed/...`)
+/// where a queued transcript seek should be replayed once page load finishes.
+pub fn is_youtube_embed_page_url(url: &url::Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    is_youtube_host(host) && url.path().starts_with("/embed/")
+}
+
+/// Build the JavaScript snippet evaluated inside `yt-player` to seek and start
+/// playback at `seconds`.
+///
+/// Skips loopback redirect origins (`localhost`, `127.0.0.1`, `::1`), cancels
+/// any prior retry timer so rapid transcript clicks only apply the latest
+/// timestamp, and retries `#movie_player.seekTo` / `<video>` playback until
+/// ready or a bounded 10-second deadline expires.
+pub fn build_seek_script(seconds: f64) -> String {
+    let clamped = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    format!(
+        "(function (s) {{ \
+            var host = (window.location && window.location.hostname || '').toLowerCase(); \
+            if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]') {{ return; }} \
+            if (window.__paprYtSeekTimer) {{ clearTimeout(window.__paprYtSeekTimer); window.__paprYtSeekTimer = null; }} \
+            var deadline = Date.now() + 10000; \
+            function trySeek() {{ \
+                window.__paprYtSeekTimer = null; \
+                var mp = document.getElementById('movie_player'); \
+                if (mp && typeof mp.seekTo === 'function') {{ \
+                    mp.seekTo(s, true); \
+                    if (typeof mp.playVideo === 'function') mp.playVideo(); \
+                    return; \
+                }} \
+                var v = document.querySelector('video'); \
+                if (v) {{ \
+                    v.currentTime = s; \
+                    var p = v.play(); \
+                    if (p && typeof p.catch === 'function') p.catch(function () {{}}); \
+                    return; \
+                }} \
+                if (Date.now() < deadline) {{ \
+                    window.__paprYtSeekTimer = setTimeout(trySeek, 100); \
+                }} \
+            }} \
+            trySeek(); \
+        }})({clamped});"
+    )
+}
+
+/// Parse an optional non-negative integer `start` query parameter from a raw
+/// URL query string (e.g. `start=42` -> `Some(42)`). Returns `None` when
+/// absent or malformed so untrusted input is never interpolated into HTML.
+pub fn parse_start_seconds(query: Option<&str>) -> Option<u64> {
+    let query = query?;
+    for pair in query.split('&') {
+        if let Some((key, val)) = pair.split_once('=') {
+            if key == "start" {
+                if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) {
+                    return val.parse::<u64>().ok();
+                }
+                return None;
+            }
+        }
+    }
+    None
 }
 
 /// Validate a YouTube video ID: exactly 11 ASCII `[A-Za-z0-9_-]` characters.
@@ -495,10 +572,15 @@ html, body, iframe {{
 ///    `https://www.youtube.com` is the true top-level first-party origin
 ///    (not a cross-site third-party iframe inside `http://localhost`), so
 ///    WebKit ITP does not block/partition the user's signed-in YouTube cookies.
-pub fn render_player_redirect_html(video_id: &str) -> String {
+pub fn render_player_redirect_html(video_id: &str, start_sec: Option<u64>) -> String {
     debug_assert!(is_valid_video_id(video_id));
-    let target_url =
-        format!("{YOUTUBE_EMBED_HOST}/embed/{video_id}?enablejsapi=1&rel=0&playsinline=1");
+    let start_param = match start_sec {
+        Some(sec) => format!("&start={sec}"),
+        None => String::new(),
+    };
+    let target_url = format!(
+        "{YOUTUBE_EMBED_HOST}/embed/{video_id}?enablejsapi=1&rel=0&playsinline=1{start_param}"
+    );
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -528,7 +610,7 @@ fn plain_resp(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
 
 pub fn build_response(
     method: &Method,
-    path: &str,
+    path_and_query: &str,
     host: Option<&str>,
     port: u16,
 ) -> Response<Full<Bytes>> {
@@ -538,14 +620,19 @@ pub fn build_response(
     if *method != Method::GET && *method != Method::HEAD {
         return plain_resp(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed");
     }
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
     if let Some(video_id) = path.strip_prefix("/player/") {
         if !is_valid_video_id(video_id) {
             return plain_resp(StatusCode::BAD_REQUEST, "Invalid YouTube video ID");
         }
+        let start_sec = parse_start_seconds(query);
         let body = if *method == Method::HEAD {
             Bytes::new()
         } else {
-            Bytes::from(render_player_redirect_html(video_id))
+            Bytes::from(render_player_redirect_html(video_id, start_sec))
         };
         return Response::builder()
             .status(StatusCode::OK)
@@ -589,7 +676,12 @@ async fn handle_request(
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok());
-    Ok(build_response(req.method(), req.uri().path(), host, port))
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| req.uri().path());
+    Ok(build_response(req.method(), path_and_query, host, port))
 }
 
 fn spawn_connection(stream: TcpStream, port: u16, permits: &Arc<Semaphore>) {
@@ -710,6 +802,7 @@ async fn ensure_bridge_port(app: &AppHandle, state: &AppState) -> AppResult<u16>
         *guard = Some(YoutubeEmbedHandle {
             port,
             last_video_id: None,
+            pending_seek_sec: None,
             shutdown: tx,
             join: Some(join),
         });
@@ -730,7 +823,7 @@ pub async fn get_youtube_embed_origin(
 }
 
 /// Open (or navigate and reposition) the native child `Webview` hosting the
-/// loopback YouTube embed page at `http://localhost:<port>/embed/<video_id>`.
+/// loopback YouTube player redirect at `http://localhost:<port>/player/<video_id>`.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn open_youtube_view(
@@ -755,6 +848,7 @@ pub async fn open_youtube_view(
         let mut guard = state.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = guard.as_mut() {
             handle.last_video_id = Some(video_id.clone());
+            handle.pending_seek_sec = None;
         }
     }
     let parsed: url::Url = format!("http://localhost:{port}/player/{video_id}")
@@ -766,9 +860,6 @@ pub async fn open_youtube_view(
     let should_show = visible && width >= 1.0 && height >= 1.0;
 
     let view = if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
-        let _ = view.eval(
-            "try { sessionStorage.removeItem('paprYtPendingSeek'); } catch (_) {} window.__paprYtPendingSeek = null;",
-        );
         view.navigate(parsed)
             .map_err(|e| AppError::other(e.to_string()))?;
         view.set_position(position)
@@ -782,6 +873,7 @@ pub async fn open_youtube_view(
             .ok_or_else(|| AppError::other("main window not found"))?;
         let app_nav = app.clone();
         let app_popup = app.clone();
+        let app_page = app.clone();
         let builder = WebviewBuilder::new(YT_WEBVIEW_LABEL, WebviewUrl::External(parsed))
             .background_color(Color(0, 0, 0, 255))
             .user_agent(youtube_browser_user_agent())
@@ -820,6 +912,24 @@ pub async fn open_youtube_view(
                     PlayerNewWindowAction::Deny => {}
                 }
                 NewWindowResponse::Deny
+            })
+            .on_page_load(move |webview, payload| {
+                if payload.event() != PageLoadEvent::Finished {
+                    return;
+                }
+                if !is_youtube_embed_page_url(payload.url()) {
+                    return;
+                }
+                let pending = {
+                    let st = app_page.state::<AppState>();
+                    let mut guard = st.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.as_mut().and_then(|h| h.pending_seek_sec.take())
+                };
+                if let Some(sec) = pending {
+                    if let Err(err) = webview.eval(build_seek_script(sec)) {
+                        log::debug!("Failed to replay pending YouTube seek: {err}");
+                    }
+                }
             });
         window
             .add_child(builder, position, size)
@@ -882,17 +992,15 @@ pub async fn seek_youtube_view(app: AppHandle, seconds: f64) -> AppResult<()> {
     }
     let clamped = seconds.max(0.0);
     if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
-        view.eval(format!(
-            "(function (s) {{ \
-                if (typeof window.__paprYtSeek === 'function') {{ window.__paprYtSeek(s); return; }} \
-                var mp = document.getElementById('movie_player'); \
-                if (mp && typeof mp.seekTo === 'function') {{ mp.seekTo(s, true); if (typeof mp.playVideo === 'function') mp.playVideo(); return; }} \
-                var v = document.querySelector('video'); \
-                if (v) {{ v.currentTime = s; var p = v.play(); if (p && typeof p.catch === 'function') p.catch(function () {{}}); return; }} \
-                window.__paprYtPendingSeek = s; try {{ sessionStorage.setItem('paprYtPendingSeek', String(s)); }} catch (_) {{}} \
-            }})({clamped});"
-        ))
-        .map_err(|e| AppError::other(e.to_string()))?;
+        {
+            let state = app.state::<AppState>();
+            let mut guard = state.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = guard.as_mut() {
+                handle.pending_seek_sec = Some(clamped);
+            }
+        }
+        view.eval(build_seek_script(clamped))
+            .map_err(|e| AppError::other(e.to_string()))?;
     }
     Ok(())
 }
@@ -901,6 +1009,13 @@ pub async fn seek_youtube_view(app: AppHandle, seconds: f64) -> AppResult<()> {
 /// view, or reader unmounted).
 #[tauri::command]
 pub async fn close_youtube_view(app: AppHandle) -> AppResult<()> {
+    {
+        let state = app.state::<AppState>();
+        let mut guard = state.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(handle) = guard.as_mut() {
+            handle.pending_seek_sec = None;
+        }
+    }
     if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
         view.close().map_err(|e| AppError::other(e.to_string()))?;
     }
@@ -937,14 +1052,17 @@ fn reload_player_if_open(app: &AppHandle) {
     if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
         let player_url = {
             let state = app.state::<AppState>();
-            let guard = state.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().and_then(|h| {
-                h.last_video_id.as_deref().and_then(|vid| {
-                    format!("http://localhost:{}/player/{vid}", h.port)
+            let mut guard = state.yt_embed.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(handle) = guard.as_mut() {
+                handle.pending_seek_sec = None;
+                handle.last_video_id.as_deref().and_then(|vid| {
+                    format!("http://localhost:{}/player/{vid}", handle.port)
                         .parse()
                         .ok()
                 })
-            })
+            } else {
+                None
+            }
         };
         let res = if let Some(url) = player_url {
             view.navigate(url)
@@ -1498,5 +1616,167 @@ mod tests {
             "SID",
             "fake",
         )]));
+    }
+
+    #[test]
+    fn build_seek_script_skips_loopback_cancels_timer_and_retries_bounded() {
+        let script = build_seek_script(42.5);
+        assert!(script.ends_with("(42.5);"));
+        assert!(script.contains("host === 'localhost'"));
+        assert!(script.contains("host === '127.0.0.1'"));
+        assert!(script.contains("clearTimeout(window.__paprYtSeekTimer)"));
+        assert!(script.contains("Date.now() + 10000"));
+        assert!(script.contains("setTimeout(trySeek, 100)"));
+        assert!(script.contains("mp.seekTo(s, true)"));
+        assert!(script.contains("mp.playVideo()"));
+        assert!(script.contains("document.querySelector('video')"));
+        assert!(script.contains("v.currentTime = s"));
+        // Dead legacy fallback symbols must not appear in the native seek script.
+        assert!(!script.contains("__paprYtSeek("));
+        assert!(!script.contains("__paprYtPendingSeek"));
+        assert!(!script.contains("paprYtPendingSeek"));
+
+        // Negative and non-finite inputs clamp safely to 0.
+        assert!(build_seek_script(-10.0).ends_with("(0);"));
+        assert!(build_seek_script(f64::NAN).ends_with("(0);"));
+        assert!(build_seek_script(f64::INFINITY).ends_with("(0);"));
+    }
+
+    #[test]
+    fn youtube_embed_page_url_matches_only_https_youtube_embed_paths() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        assert!(is_youtube_embed_page_url(&u(
+            "https://www.youtube.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0&playsinline=1"
+        )));
+        assert!(is_youtube_embed_page_url(&u(
+            "https://youtube.com/embed/dQw4w9WgXcQ"
+        )));
+        assert!(!is_youtube_embed_page_url(&u(
+            "http://localhost:43210/player/dQw4w9WgXcQ"
+        )));
+        assert!(!is_youtube_embed_page_url(&u(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        )));
+        assert!(!is_youtube_embed_page_url(&u(
+            "http://www.youtube.com/embed/dQw4w9WgXcQ"
+        )));
+        assert!(!is_youtube_embed_page_url(&u(
+            "https://evil.example/embed/dQw4w9WgXcQ"
+        )));
+    }
+
+    #[test]
+    fn parse_start_seconds_accepts_non_negative_integers_and_rejects_invalid() {
+        assert_eq!(parse_start_seconds(Some("start=42")), Some(42));
+        assert_eq!(parse_start_seconds(Some("start=0")), Some(0));
+        assert_eq!(
+            parse_start_seconds(Some("foo=1&start=125&bar=2")),
+            Some(125)
+        );
+        assert_eq!(parse_start_seconds(None), None);
+        assert_eq!(parse_start_seconds(Some("")), None);
+        assert_eq!(parse_start_seconds(Some("foo=bar")), None);
+        assert_eq!(parse_start_seconds(Some("start=")), None);
+        assert_eq!(parse_start_seconds(Some("start=-5")), None);
+        assert_eq!(parse_start_seconds(Some("start=abc")), None);
+        assert_eq!(parse_start_seconds(Some("start=12.5")), None);
+        assert_eq!(
+            parse_start_seconds(Some("start=42\"onerror=alert(1)")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn build_response_forwards_valid_start_param_and_ignores_invalid() {
+        let resp = build_response(
+            &Method::GET,
+            "/player/dQw4w9WgXcQ?start=42",
+            Some("localhost:43210"),
+            43210,
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("Referrer-Policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("origin")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("Content-Security-Policy")
+                .and_then(|v| v.to_str().ok()),
+            Some(BRIDGE_PLAYER_CSP)
+        );
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let html = std::str::from_utf8(&body_bytes).unwrap();
+        assert!(html.contains(
+            r#"window.location.replace("https://www.youtube.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0&playsinline=1&start=42")"#
+        ));
+
+        // Invalid start parameter must be ignored without breaking headers or injecting markup.
+        for bad_path in [
+            "/player/dQw4w9WgXcQ?start=-5",
+            "/player/dQw4w9WgXcQ?start=abc",
+            "/player/dQw4w9WgXcQ?start=12.5",
+            "/player/dQw4w9WgXcQ?start=",
+            "/player/dQw4w9WgXcQ?start=42%22%3E%3Cscript%3E",
+        ] {
+            let resp = build_response(&Method::GET, bad_path, Some("localhost:43210"), 43210);
+            assert_eq!(resp.status(), StatusCode::OK, "path={bad_path}");
+            assert_eq!(
+                resp.headers()
+                    .get("Referrer-Policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some("origin")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("Content-Security-Policy")
+                    .and_then(|v| v.to_str().ok()),
+                Some(BRIDGE_PLAYER_CSP)
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let html = std::str::from_utf8(&bytes).unwrap();
+            assert!(
+                html.contains(
+                    r#"window.location.replace("https://www.youtube.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0&playsinline=1")"#
+                ),
+                "path={bad_path} html={html}"
+            );
+            assert!(!html.contains("&start="), "path={bad_path} html={html}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_server_forwards_player_start_query_over_http() {
+        let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = watch::channel(false);
+        let server = tokio::spawn(serve_loop(listener, None, port, rx));
+
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .unwrap();
+        let req = format!(
+            "GET /player/dQw4w9WgXcQ?start=42 HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).await.unwrap();
+
+        assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+        assert!(
+            raw.to_ascii_lowercase().contains("referrer-policy: origin"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("https://www.youtube.com/embed/dQw4w9WgXcQ?enablejsapi=1&rel=0&playsinline=1&start=42"),
+            "{raw}"
+        );
+
+        let _ = tx.send(true);
+        server.await.unwrap();
     }
 }

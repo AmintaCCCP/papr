@@ -707,6 +707,19 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
              ALTER TABLE articles ADD COLUMN podcast_guide TEXT;
              ALTER TABLE articles ADD COLUMN podcast_deep_read TEXT;",
         ),
+        // v39: Cross-device podcast playback position sync store. Uses Unix
+        // epoch milliseconds in `updated_at` for latest-timestamp-wins
+        // reconciliation across desktop and mobile clients.
+        M::up(
+            r#"
+            CREATE TABLE podcast_playback_positions (
+                article_id    INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+                position_secs REAL    NOT NULL,
+                duration_secs REAL,
+                updated_at    INTEGER NOT NULL
+            );
+            "#,
+        ),
     ])
 });
 
@@ -6808,6 +6821,129 @@ pub fn storage_stats(conn: &Connection) -> AppResult<(i64, i64, i64)> {
     Ok((page_count * page_size, articles, feeds))
 }
 
+/// Collect all lead and body image URLs referenced by starred or read-later
+/// articles so normal age pruning of the disk media cache never evicts them.
+pub fn saved_article_image_urls(conn: &Connection) -> AppResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT image_url, content_html, extracted_html
+           FROM articles
+          WHERE is_starred = 1 OR read_later = 1",
+    )?;
+    let mut seen = std::collections::HashSet::new();
+    let mut urls = Vec::new();
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (image_url, content_html, extracted_html) = row?;
+        if let Some(u) = image_url.map(|s| s.trim().to_string()) {
+            if (u.starts_with("http://") || u.starts_with("https://")) && seen.insert(u.clone()) {
+                urls.push(u);
+            }
+        }
+        for html in [extracted_html, content_html].into_iter().flatten() {
+            for u in crate::sanitize::extract_image_urls(&html, 50) {
+                if seen.insert(u.clone()) {
+                    urls.push(u);
+                }
+            }
+        }
+    }
+    Ok(urls)
+}
+
+/// An article eligible for background full-text extraction and/or disk image caching.
+#[derive(Clone, Debug)]
+pub struct PrefetchCandidate {
+    pub id: i64,
+    pub url: Option<String>,
+    pub image_url: Option<String>,
+    pub content_html: Option<String>,
+    pub extracted_html: Option<String>,
+    pub needs_extraction: bool,
+}
+
+fn prefetch_candidate_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrefetchCandidate> {
+    let id: i64 = r.get(0)?;
+    let url: Option<String> = r.get(1)?;
+    let image_url: Option<String> = r.get(2)?;
+    let content_html: Option<String> = r.get(3)?;
+    let extracted_html: Option<String> = r.get(4)?;
+    let transcript_url: Option<String> = r.get(5)?;
+    let article_kind: String = r.get(6)?;
+    let feed_source_type: String = r.get(7)?;
+    let is_parser = crate::ingestion::parsers::is_parser_source_type(&feed_source_type);
+    let is_digest = article_kind == "ai_merged" || feed_source_type == "ai_dedup";
+    let has_source = url.is_some() || transcript_url.is_some();
+    let needs_extraction = extracted_html.is_none() && has_source && !is_parser && !is_digest;
+    Ok(PrefetchCandidate {
+        id,
+        url,
+        image_url,
+        content_html,
+        extracted_html,
+        needs_extraction,
+    })
+}
+
+/// Return a bounded list of recent articles eligible for background prefetch:
+/// - Starred or read-later articles (full text if missing + images)
+/// - Articles from feeds with `open_mode = 'extracted'` (full text if missing + images)
+///
+/// Parser feeds and AI-merged digests are never marked `needs_extraction`.
+pub fn list_prefetch_candidates(
+    conn: &Connection,
+    limit: usize,
+) -> AppResult<Vec<PrefetchCandidate>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.url, a.image_url, a.content_html, a.extracted_html,
+                a.transcript_url, a.article_kind, f.source_type
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+          WHERE (a.is_starred = 1 OR a.read_later = 1 OR f.open_mode = 'extracted')
+            AND a.article_kind != 'ai_merged'
+            AND f.source_type != 'ai_dedup'
+          ORDER BY
+            CASE WHEN a.extracted_html IS NULL THEN 0 ELSE 1 END,
+            CASE WHEN a.is_starred = 1 OR a.read_later = 1 THEN 0 ELSE 1 END,
+            datetime(COALESCE(a.published_at, a.fetched_at)) DESC,
+            a.id DESC
+          LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], prefetch_candidate_from_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Fetch a single article's prefetch metadata (used when starring or saving for later).
+pub fn get_prefetch_candidate(
+    conn: &Connection,
+    article_id: i64,
+) -> AppResult<Option<PrefetchCandidate>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.url, a.image_url, a.content_html, a.extracted_html,
+                a.transcript_url, a.article_kind, f.source_type
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+          WHERE a.id = ?1",
+    )?;
+    let mut rows = stmt.query_map(params![article_id], prefetch_candidate_from_row)?;
+    match rows.next() {
+        Some(row) => Ok(Some(row?)),
+        None => Ok(None),
+    }
+}
+
 /// Delete read articles older than `days`, keeping starred / read-later ones.
 /// Returns the number removed. Age is the effective date —
 /// COALESCE(published_at, fetched_at) — so a dateless article is retained by
@@ -9870,6 +10006,99 @@ pub fn topic_summary_rows(
     Ok(rows)
 }
 
+/// Clear saved playback positions once within this many seconds of episode end,
+/// matching desktop `NEAR_END_CLEAR_SECS`.
+pub const NEAR_END_CLEAR_SECS: f64 = 15.0;
+
+/// Load the persisted playback position for an article, if any.
+pub fn get_playback_position(
+    conn: &Connection,
+    article_id: i64,
+) -> AppResult<Option<PlaybackPosition>> {
+    let row = conn
+        .query_row(
+            "SELECT article_id, position_secs, duration_secs, updated_at
+             FROM podcast_playback_positions
+             WHERE article_id = ?1",
+            params![article_id],
+            |r| {
+                Ok(PlaybackPosition {
+                    article_id: r.get(0)?,
+                    position_secs: r.get(1)?,
+                    duration_secs: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Delete any persisted playback position for an article.
+pub fn delete_playback_position(conn: &Connection, article_id: i64) -> AppResult<()> {
+    conn.execute(
+        "DELETE FROM podcast_playback_positions WHERE article_id = ?1",
+        params![article_id],
+    )?;
+    Ok(())
+}
+
+/// Persist or clear an episode's playback position using latest-`updated_at`-wins
+/// reconciliation.
+///
+/// - Rejects non-finite or negative `position_secs`.
+/// - Returns `AppError::NotFound` if `article_id` does not exist.
+/// - If an existing row has a strictly newer `updated_at`, keeps and returns
+///   the existing row unchanged so stale tabs cannot rewind newer progress.
+/// - If `position_secs < 1.0` or within [`NEAR_END_CLEAR_SECS`] of a positive
+///   `duration_secs`, clears the saved position and returns `Ok(None)`.
+pub fn upsert_playback_position(
+    conn: &Connection,
+    article_id: i64,
+    position_secs: f64,
+    duration_secs: Option<f64>,
+    updated_at: i64,
+) -> AppResult<Option<PlaybackPosition>> {
+    if !position_secs.is_finite() || position_secs < 0.0 {
+        return Err(AppError::other("invalid playback position"));
+    }
+    let clean_duration = duration_secs.filter(|d| d.is_finite() && *d > 0.0);
+
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM articles WHERE id = ?1)",
+        params![article_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(AppError::other("article not found"));
+    }
+
+    if let Some(existing) = get_playback_position(conn, article_id)? {
+        if existing.updated_at > updated_at {
+            return Ok(Some(existing));
+        }
+    }
+
+    let near_end = clean_duration.is_some_and(|d| position_secs >= d - NEAR_END_CLEAR_SECS);
+    if position_secs < 1.0 || near_end {
+        delete_playback_position(conn, article_id)?;
+        return Ok(None);
+    }
+
+    conn.execute(
+        "INSERT INTO podcast_playback_positions (article_id, position_secs, duration_secs, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(article_id) DO UPDATE SET
+             position_secs = excluded.position_secs,
+             duration_secs = excluded.duration_secs,
+             updated_at    = excluded.updated_at
+         WHERE excluded.updated_at >= podcast_playback_positions.updated_at",
+        params![article_id, position_secs, clean_duration, updated_at],
+    )?;
+
+    get_playback_position(conn, article_id)
+}
+
 /// A fully-migrated in-memory connection for tests in other modules that
 /// exercise settings-backed behaviour (parsers, sync, …). Test-only: the
 /// migrations and function registration here mirror [`open`]'s setup.
@@ -10067,7 +10296,7 @@ mod tests {
             .unwrap();
         // `to_latest` now includes v37 (`article_translation_blocks`);
         // v29's own tables are asserted below.
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -10097,7 +10326,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -10184,7 +10413,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -10265,7 +10494,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
 
         let old_index: i64 = conn
             .query_row(
@@ -10428,7 +10657,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -10449,7 +10678,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -10489,7 +10718,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -10676,7 +10905,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -10695,7 +10924,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         assert!(
             conn.prepare(
                 "SELECT article_id, lang, block_key, source_hash, translated_html
@@ -10724,7 +10953,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         assert!(
             conn.prepare(
                 "SELECT duration_secs, transcript_url, transcript_type,
@@ -10733,6 +10962,26 @@ mod tests {
             )
             .is_ok(),
             "v38 adds podcast duration, transcript, and study cache columns to articles"
+        );
+    }
+
+    #[test]
+    fn migration_v39_applies_cleanly_from_v38() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 38).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 39);
+        assert!(
+            conn.prepare(
+                "SELECT article_id, position_secs, duration_secs, updated_at
+                 FROM podcast_playback_positions LIMIT 0"
+            )
+            .is_ok(),
+            "v39 creates podcast_playback_positions table"
         );
     }
 
@@ -10829,6 +11078,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+            40,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -10840,7 +11090,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(38)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(39)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -10852,27 +11102,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 39 {
+            if version == 40 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 39).unwrap();
+                conn.pragma_update(None, "user_version", 40).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 39 {
+            if version == 40 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    39
+                    40
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    38
+                    39
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -19276,5 +19526,192 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prefetch_candidates_target_extracted_feeds_and_saved_articles_only() {
+        let conn = test_conn();
+        let extracted_feed = insert_feed(
+            &conn,
+            "https://extracted.example/rss",
+            None,
+            "Extracted",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        set_feed_open_mode(&conn, extracted_feed, Some("extracted")).unwrap();
+
+        let reader_feed = insert_feed(
+            &conn,
+            "https://reader.example/rss",
+            None,
+            "Reader",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        let parser_feed = insert_feed(
+            &conn,
+            "https://x.com/user",
+            None,
+            "X Feed",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        set_feed_open_mode(&conn, parser_feed, Some("extracted")).unwrap();
+
+        let insert_and_id = |feed_id: i64, art: NewArticle| -> i64 {
+            let guid = art.guid.clone();
+            upsert_article(&conn, feed_id, &art, false, &[]).unwrap();
+            conn.query_row(
+                "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                params![feed_id, guid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        let a_extracted = insert_and_id(
+            extracted_feed,
+            NewArticle {
+                guid: "e1".into(),
+                url: Some("https://extracted.example/p1".into()),
+                title: "Extracted Post".into(),
+                image_url: Some("https://extracted.example/thumb.jpg".into()),
+                ..Default::default()
+            },
+        );
+        let a_reader_plain = insert_and_id(
+            reader_feed,
+            NewArticle {
+                guid: "r1".into(),
+                url: Some("https://reader.example/p1".into()),
+                title: "Plain Reader Post".into(),
+                ..Default::default()
+            },
+        );
+        let a_starred = insert_and_id(
+            reader_feed,
+            NewArticle {
+                guid: "r2".into(),
+                url: Some("https://reader.example/p2".into()),
+                title: "Starred Post".into(),
+                image_url: Some("https://reader.example/star-lead.jpg".into()),
+                content_html: Some(
+                    r#"<p><img src="https://reader.example/star-body.png"></p>"#.into(),
+                ),
+                ..Default::default()
+            },
+        );
+        set_starred(&conn, a_starred, true).unwrap();
+
+        let a_later = insert_and_id(
+            reader_feed,
+            NewArticle {
+                guid: "r3".into(),
+                url: Some("https://reader.example/p3".into()),
+                title: "Read Later Post".into(),
+                image_url: Some("https://reader.example/later-lead.jpg".into()),
+                ..Default::default()
+            },
+        );
+        set_read_later(&conn, a_later, true).unwrap();
+
+        let a_parser = insert_and_id(
+            parser_feed,
+            NewArticle {
+                guid: "p1".into(),
+                url: Some("https://x.com/user/status/1".into()),
+                title: "Parser Post".into(),
+                ..Default::default()
+            },
+        );
+
+        let candidates = list_prefetch_candidates(&conn, 20).unwrap();
+        let by_id: std::collections::HashMap<i64, PrefetchCandidate> =
+            candidates.into_iter().map(|c| (c.id, c)).collect();
+
+        assert!(by_id.get(&a_extracted).is_some_and(|c| c.needs_extraction));
+        assert!(by_id.get(&a_starred).is_some_and(|c| c.needs_extraction));
+        assert!(by_id.get(&a_later).is_some_and(|c| c.needs_extraction));
+        assert!(!by_id.contains_key(&a_reader_plain));
+        // Parser feed must never be flagged for full-text extraction.
+        assert!(by_id.get(&a_parser).is_none_or(|c| !c.needs_extraction));
+
+        let saved_imgs = saved_article_image_urls(&conn).unwrap();
+        assert!(saved_imgs.contains(&"https://reader.example/star-lead.jpg".to_string()));
+        assert!(saved_imgs.contains(&"https://reader.example/star-body.png".to_string()));
+        assert!(saved_imgs.contains(&"https://reader.example/later-lead.jpg".to_string()));
+        assert!(!saved_imgs.contains(&"https://extracted.example/thumb.jpg".to_string()));
+    }
+
+    #[test]
+    fn playback_position_store_reconciles_latest_timestamp_and_clears_near_end() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/pod.xml",
+            None,
+            "Podcast Feed",
+            None,
+            SourceType::Podcast,
+            None,
+        )
+        .unwrap();
+        add_article(&conn, feed_id, "ep-1", "Episode 1", "Show notes");
+        let aid: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'ep-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        // Initially absent.
+        assert_eq!(get_playback_position(&conn, aid).unwrap(), None);
+
+        // Save initial progress.
+        let saved = upsert_playback_position(&conn, aid, 120.5, Some(1800.0), 1_000)
+            .unwrap()
+            .expect("position saved");
+        assert_eq!(saved.article_id, aid);
+        assert_eq!(saved.position_secs, 120.5);
+        assert_eq!(saved.duration_secs, Some(1800.0));
+        assert_eq!(saved.updated_at, 1_000);
+
+        // Stale write with older updated_at must NOT rewind newer progress.
+        let kept = upsert_playback_position(&conn, aid, 45.0, Some(1800.0), 900)
+            .unwrap()
+            .expect("newer position preserved");
+        assert_eq!(kept.position_secs, 120.5);
+        assert_eq!(kept.updated_at, 1_000);
+
+        // Stale near-end clear with older updated_at must NOT clear newer progress.
+        let kept_after_stale_clear =
+            upsert_playback_position(&conn, aid, 1795.0, Some(1800.0), 950)
+                .unwrap()
+                .expect("newer position preserved over stale clear");
+        assert_eq!(kept_after_stale_clear.position_secs, 120.5);
+
+        // Newer write advances progress.
+        let advanced = upsert_playback_position(&conn, aid, 420.0, Some(1800.0), 2_000)
+            .unwrap()
+            .expect("position updated");
+        assert_eq!(advanced.position_secs, 420.0);
+        assert_eq!(advanced.updated_at, 2_000);
+
+        // Within 15s of completion clears the saved position.
+        let cleared = upsert_playback_position(&conn, aid, 1786.0, Some(1800.0), 3_000).unwrap();
+        assert_eq!(cleared, None);
+        assert_eq!(get_playback_position(&conn, aid).unwrap(), None);
+
+        // Missing article returns not found error.
+        let missing_err =
+            upsert_playback_position(&conn, 999_999, 60.0, Some(600.0), 4_000).unwrap_err();
+        assert!(missing_err.to_string().contains("not found"));
     }
 }

@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api";
 import i18n from "../i18n";
+import { usePodcastAsr } from "../podcastAsr";
 import { useUi } from "../store";
 import { useToasts } from "../toast";
 import SettingsDialog from "./SettingsDialog";
@@ -91,6 +92,7 @@ beforeEach(async () => {
   localStorage.clear();
   vi.clearAllMocks();
   await i18n.changeLanguage("en");
+  usePodcastAsr.getState().reset();
   useToasts.getState().clear();
   useUi.getState().setPref({
     podcastSubtitleMode: "original",
@@ -339,5 +341,90 @@ describe("Podcast Settings", () => {
     });
     expect(jaLocal.getAttribute("aria-selected")).toBe("true");
     expect(jaLocal.classList.contains("active")).toBe(true);
+  });
+
+  it("persists local model download progress across dialog close/reopen and cancels the original runId", async () => {
+    let emitProgress:
+      | ((ev: {
+          runId: string;
+          stage: "downloading_binary" | "downloading_model";
+          progress: number;
+          downloadedBytes?: number;
+          totalBytes?: number;
+          elapsedSecs: number;
+        }) => void)
+      | undefined;
+    let rejectDownload!: (err: unknown) => void;
+    let capturedRunId = "";
+
+    vi.mocked(api.downloadPodcastAsrModel).mockImplementationOnce(
+      (runId, onEvent) => {
+        capturedRunId = runId;
+        emitProgress = onEvent as typeof emitProgress;
+        return new Promise((_resolve, reject) => {
+          rejectDownload = reject;
+        });
+      },
+    );
+
+    const first = renderPodcastSettings();
+    await waitFor(() => {
+      expect(api.getPodcastAsrConfig).toHaveBeenCalled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Download Model" }));
+    await waitFor(() => {
+      expect(screen.getByRole("progressbar")).toBeTruthy();
+    });
+
+    emitProgress?.({
+      runId: capturedRunId,
+      stage: "downloading_model",
+      progress: 0.35,
+      downloadedBytes: 350 * 1024 * 1024,
+      totalBytes: 1000 * 1024 * 1024,
+      elapsedSecs: 4,
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("progressbar").getAttribute("aria-valuenow"),
+      ).toBe("35");
+      expect(screen.getByText("350 MB / 1000 MB · 35%")).toBeTruthy();
+    });
+
+    // Close SettingsDialog (unmounts PodcastSection) while download keeps running.
+    first.unmount();
+
+    // Progress continues updating in the background store while unmounted.
+    emitProgress?.({
+      runId: capturedRunId,
+      stage: "downloading_model",
+      progress: 0.62,
+      downloadedBytes: 620 * 1024 * 1024,
+      totalBytes: 1000 * 1024 * 1024,
+      elapsedSecs: 8,
+    });
+
+    // Reopen Settings on the Podcast tab — progress bar, bytes, and Cancel are restored.
+    renderPodcastSettings();
+    await waitFor(() => {
+      expect(
+        screen.getByRole("progressbar").getAttribute("aria-valuenow"),
+      ).toBe("62");
+      expect(screen.getByText("620 MB / 1000 MB · 62%")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+    });
+
+    // Clicking Cancel targets the original runId and restores Download Model cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(api.cancelPodcastAsr).toHaveBeenCalledWith(capturedRunId);
+
+    rejectDownload({ code: "asrCancelled" });
+    await waitFor(() => {
+      expect(screen.queryByRole("progressbar")).toBeNull();
+      expect(
+        screen.getByRole("button", { name: "Download Model" }),
+      ).toBeTruthy();
+    });
   });
 });

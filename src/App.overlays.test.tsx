@@ -14,12 +14,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import Lightbox from "./components/Lightbox";
 import MutePhrasePopover from "./components/MutePhrasePopover";
+import PodcastSelectionBar from "./components/PodcastSelectionBar";
 import ReaderTypographyPopover from "./components/ReaderTypographyPopover";
 import { registerOverlayEscape } from "./lib/overlay";
+import { usePlayer } from "./player";
 import { useUi } from "./store";
 
 const h = vi.hoisted(() => ({
-  activeOverlay: null as null | "outline" | "typography" | "lightbox" | "mute",
+  activeOverlay: null as
+    | null
+    | "outline"
+    | "typography"
+    | "lightbox"
+    | "mute"
+    | "podcast-chapters"
+    | "podcast-selection"
+    | "player-sleep"
+    | "player-queue",
   readAloudCalls: 0,
 }));
 
@@ -116,6 +127,91 @@ function OutlineBody({ onClose }: { onClose: () => void }) {
   );
 }
 
+function MockPodcastChaptersOverlay({ onClose }: { onClose: () => void }) {
+  useEffect(() => registerOverlayEscape(onClose), [onClose]);
+  return (
+    <div
+      className="podcast-chapters-popover"
+      role="menu"
+      data-papr-overlay="popover"
+    >
+      Chapters
+    </div>
+  );
+}
+
+function MockPodcastSelectionHost() {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const textRef = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    const host = containerRef.current;
+    const textEl = textRef.current;
+    if (!host || !textEl) return;
+    const range = document.createRange();
+    range.selectNodeContents(textEl);
+    range.getBoundingClientRect = () =>
+      ({
+        top: 80,
+        left: 100,
+        right: 220,
+        bottom: 100,
+        width: 120,
+        height: 20,
+        x: 100,
+        y: 80,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const sel = {
+      isCollapsed: false,
+      rangeCount: 1,
+      toString: () => "Selected podcast quote",
+      getRangeAt: () => range,
+      removeAllRanges: vi.fn(),
+    } as unknown as Selection;
+    const spy = vi.spyOn(window, "getSelection").mockReturnValue(sel);
+    fireEvent.mouseUp(host);
+    return () => {
+      spy.mockRestore();
+    };
+  }, []);
+
+  return (
+    <div ref={containerRef} data-testid="podcast-selection-host">
+      <p data-cue-start="12">
+        <span ref={textRef}>Selected podcast quote</span>
+      </p>
+      <PodcastSelectionBar
+        containerRef={containerRef}
+        articleId={10}
+        articleTitle="Podcast Episode"
+        audioTrack={null}
+      />
+    </div>
+  );
+}
+
+function MockPlayerBarHost({
+  ActualPlayerBar,
+}: {
+  ActualPlayerBar: React.ComponentType;
+}) {
+  const mode =
+    h.activeOverlay === "player-sleep" || h.activeOverlay === "player-queue"
+      ? h.activeOverlay
+      : null;
+
+  useEffect(() => {
+    if (!mode) return;
+    const buttonName = mode === "player-sleep" ? /sleep timer/i : /up next/i;
+    const btn = screen.queryByRole("button", { name: buttonName });
+    if (btn) fireEvent.click(btn);
+  }, [mode]);
+
+  if (!mode) return null;
+  return <ActualPlayerBar />;
+}
+
 function MockReaderHost() {
   const [overlay, setOverlay] = useState(h.activeOverlay);
   const typoAnchorRef = useRef<HTMLButtonElement>(null);
@@ -159,6 +255,10 @@ function MockReaderHost() {
           onMuted={() => {}}
         />
       )}
+      {overlay === "podcast-chapters" && (
+        <MockPodcastChaptersOverlay onClose={() => setOverlay(null)} />
+      )}
+      {overlay === "podcast-selection" && <MockPodcastSelectionHost />}
     </main>
   );
 }
@@ -172,9 +272,22 @@ vi.mock("./components/ArticleList", () => ({
 vi.mock("./components/Reader", () => ({
   default: MockReaderHost,
 }));
-vi.mock("./components/PlayerBar", () => ({
-  default: () => null,
-}));
+vi.mock("./components/PlayerBar", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("./components/PlayerBar")>();
+  return {
+    __esModule: true,
+    default: () => {
+      if (
+        h.activeOverlay === "player-sleep" ||
+        h.activeOverlay === "player-queue"
+      ) {
+        return <MockPlayerBarHost ActualPlayerBar={actual.default} />;
+      }
+      return null;
+    },
+  };
+});
 vi.mock("./components/BudgetGuardBanner", () => ({
   default: () => null,
 }));
@@ -209,6 +322,24 @@ describe("App overlay guards and Escape isolation", () => {
   beforeEach(() => {
     localStorage.clear();
     h.activeOverlay = null;
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    usePlayer.setState({
+      track: {
+        kind: "audio",
+        articleId: 10,
+        title: "Podcast Episode",
+        feedTitle: "Engineering Pod",
+        src: "https://example.com/ep.mp3",
+        durationSecs: 1800,
+      },
+      playing: false,
+      currentTime: 0,
+      duration: 1800,
+      queue: [],
+      sleepTimer: null,
+    });
     useUi.setState({
       selectedArticleId: 10,
       focusMode: true,
@@ -222,12 +353,17 @@ describe("App overlay guards and Escape isolation", () => {
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
   });
 
   it.each([
     ["outline", ".reader-outline"],
     ["typography", ".reader-typo-pop"],
     ["lightbox", ".lightbox"],
+    ["podcast-chapters", ".podcast-chapters-popover"],
+    ["podcast-selection", ".podcast-selection-bar"],
+    ["player-sleep", ".player-sleep-popover"],
+    ["player-queue", ".player-queue-popover"],
   ] as const)(
     "pressing Escape inside %s closes only that overlay and preserves Focus Mode and AI Summary",
     async (kind, selector) => {
@@ -249,10 +385,41 @@ describe("App overlay guards and Escape isolation", () => {
   );
 
   it.each([
+    ["player-sleep", ".player-sleep-popover"],
+    ["player-queue", ".player-queue-popover"],
+  ] as const)(
+    "pressing Escape inside %s while Briefing is open closes only the popover and preserves Briefing",
+    async (kind, selector) => {
+      h.activeOverlay = kind;
+      const { container } = renderApp();
+
+      act(() => {
+        useUi.getState().setBriefingOpen(true);
+      });
+
+      await waitFor(() => {
+        expect(useUi.getState().briefingOpen).toBe(true);
+        expect(container.querySelector(selector)).toBeTruthy();
+      });
+
+      fireEvent.keyDown(window, { key: "Escape" });
+
+      await waitFor(() => {
+        expect(container.querySelector(selector)).toBeNull();
+      });
+      expect(useUi.getState().briefingOpen).toBe(true);
+    },
+  );
+
+  it.each([
     ["outline", ".reader-outline"],
     ["typography", ".reader-typo-pop"],
     ["mute", ".mute-popover"],
     ["lightbox", ".lightbox"],
+    ["podcast-chapters", ".podcast-chapters-popover"],
+    ["podcast-selection", ".podcast-selection-bar"],
+    ["player-sleep", ".player-sleep-popover"],
+    ["player-queue", ".player-queue-popover"],
   ] as const)(
     "blocks single-key shortcuts and Mod+K / Mod+, while %s is open",
     async (kind, selector) => {

@@ -5,6 +5,7 @@ use papr_core::ai::CancelSignal;
 use papr_core::db::{self, DbPool};
 use papr_core::embeddings::EmbeddingManager;
 use papr_core::ingestion::rsshub::engine::EngineManager;
+use papr_core::media_cache::MediaCache;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::future::Future;
@@ -289,6 +290,8 @@ pub struct AppState {
     pub web_server_lock: Mutex<()>,
     /// Running local MCP Streamable HTTP server handle, if started.
     pub mcp_server: std::sync::Mutex<Option<crate::mcp_server::McpHttpServerHandle>>,
+    /// Most recent bind or startup error for the local MCP HTTP server.
+    pub mcp_server_last_error: std::sync::Mutex<Option<String>>,
     /// Serializes MCP HTTP server start/stop operations.
     pub mcp_server_lock: Mutex<()>,
     /// Running loopback HTTP bridge for embedded YouTube players, if started.
@@ -298,6 +301,10 @@ pub struct AppState {
     /// Offline embedding engine + model download/status. Shared with the
     /// background indexer and every search/related command.
     pub embeddings: Arc<EmbeddingManager>,
+    /// Bounded SHA-256-keyed on-disk cache for fetched article images.
+    pub media_cache: Arc<MediaCache>,
+    /// Single-flight guard for background full-text and media prefetch passes.
+    pub prefetch_running: Arc<AtomicBool>,
     /// Coalesces Dock badge and menu-bar tray refreshes behind a trailing idle
     /// timer for single-article read bursts, with immediate flush for bulk ops.
     pub unread_surfaces: Arc<UnreadSurfaceCoordinator>,
@@ -312,6 +319,7 @@ impl AppState {
         http: Client,
         engine: Arc<EngineManager>,
         embeddings: Arc<EmbeddingManager>,
+        media_cache: Arc<MediaCache>,
     ) -> Self {
         Self {
             db,
@@ -328,10 +336,13 @@ impl AppState {
             web_server: std::sync::Mutex::new(None),
             web_server_lock: Mutex::new(()),
             mcp_server: std::sync::Mutex::new(None),
+            mcp_server_last_error: std::sync::Mutex::new(None),
             mcp_server_lock: Mutex::new(()),
             yt_embed: std::sync::Mutex::new(None),
             yt_embed_lock: Mutex::new(()),
             embeddings,
+            media_cache,
+            prefetch_running: Arc::new(AtomicBool::new(false)),
             unread_surfaces: Arc::new(UnreadSurfaceCoordinator::default()),
         }
     }
