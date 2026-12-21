@@ -237,6 +237,62 @@
         </footer>
       </section>
 
+      <!-- Shared Podcast Audio Controller & Persistent Mini-Player -->
+      <audio id="podcast-audio" preload="metadata"></audio>
+      <div
+        id="podcast-mini-player"
+        class="podcast-mini-player hidden"
+        role="region"
+        aria-label="Podcast mini player"
+      >
+        <div class="podcast-mini-progress" aria-hidden="true">
+          <div id="podcast-mini-progress-fill" class="podcast-mini-progress-fill"></div>
+        </div>
+        <div class="podcast-mini-body">
+          <button
+            id="podcast-mini-open"
+            class="podcast-mini-open"
+            type="button"
+          >
+            <img
+              id="podcast-mini-art"
+              class="podcast-mini-art hidden"
+              alt=""
+            />
+            <span
+              id="podcast-mini-art-fallback"
+              class="podcast-mini-art-fallback"
+              aria-hidden="true"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+                <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+              </svg>
+            </span>
+            <span id="podcast-mini-title" class="podcast-mini-title"></span>
+          </button>
+          <div class="podcast-mini-actions">
+            <button
+              id="podcast-mini-play"
+              class="podcast-mini-btn"
+              type="button"
+              aria-label="Play"
+            ></button>
+            <button
+              id="podcast-mini-close"
+              class="podcast-mini-btn is-close"
+              type="button"
+              aria-label="Close"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- Action Sheets (More & Integrations) -->
       <div id="sheet-backdrop" class="sheet-backdrop hidden"></div>
       <div id="more-sheet" class="action-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="more-sheet-title">

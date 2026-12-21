@@ -1951,6 +1951,42 @@ pub(crate) async fn extract_fulltext_with_state(
     Ok(extracted)
 }
 
+/// Load the synced podcast playback position for an article from SQLite.
+#[tauri::command]
+pub async fn get_playback_position(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<Option<PlaybackPosition>> {
+    state
+        .db
+        .read(move |conn| db::get_playback_position(conn, article_id))
+        .await
+}
+
+/// Persist (or near-end clear) a podcast playback position in SQLite using
+/// latest-`updated_at`-wins reconciliation.
+#[tauri::command]
+pub async fn save_playback_position(
+    state: State<'_, AppState>,
+    article_id: i64,
+    position_secs: f64,
+    duration_secs: Option<f64>,
+    updated_at: Option<i64>,
+) -> AppResult<Option<PlaybackPosition>> {
+    let ts = updated_at.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    });
+    state
+        .db
+        .write(move |conn| {
+            db::upsert_playback_position(conn, article_id, position_secs, duration_secs, ts)
+        })
+        .await
+}
+
 /// Fetch, parse, and cache a podcast episode's `<podcast:transcript>` (WebVTT,
 /// SRT, or Podcasting 2.0 JSON), persisting the sanitized semantic HTML via
 /// `db::set_extracted_html` so FTS5 search, AI summaries, and bilingual
