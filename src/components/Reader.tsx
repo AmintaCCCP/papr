@@ -30,7 +30,11 @@ import {
   parseIntegrations,
 } from "../lib/integrations";
 import { renderMarkdown } from "../lib/markdown";
-import { hasActiveOverlay, registerOverlayEscape } from "../lib/overlay";
+import {
+  hasActiveOverlay,
+  registerOverlayEscape,
+  useAnyOverlayOpen,
+} from "../lib/overlay";
 import {
   isParserSourceType,
   PARSER_META,
@@ -500,6 +504,12 @@ function Reader({ onToast }: Props) {
   const typoBtnRef = useRef<HTMLButtonElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const [bodyMountVersion, setBodyMountVersion] = useState(0);
+  const setBodyRef = useCallback((node: HTMLDivElement | null) => {
+    if (bodyRef.current === node) return;
+    bodyRef.current = node;
+    setBodyMountVersion((v) => v + 1);
+  }, []);
   const ytSlotRef = useRef<HTMLDivElement>(null);
   const ytFrameHostRef = useRef<HTMLDivElement>(null);
   const ytIframeRef = useRef<HTMLIFrameElement>(null);
@@ -1123,7 +1133,9 @@ function Reader({ onToast }: Props) {
   // keep syncing while hidden, below).
   const modalOpen = useUi((s) => s.modalOpen);
   const menuOpen = useUi((s) => s.menuOpen);
-  const overlayOpen = modalOpen || menuOpen || tagPick != null;
+  const domOverlayOpen = useAnyOverlayOpen();
+  const overlayOpen =
+    modalOpen || menuOpen || tagPick != null || domOverlayOpen;
   // Read the latest value inside the lifecycle effect without making it a
   // dependency — overlays toggle visibility (below), never the webview's life.
   const overlayOpenRef = useRef(overlayOpen);
@@ -1732,14 +1744,13 @@ function Reader({ onToast }: Props) {
         setChaptersOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setChaptersOpen(false);
-    };
     document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+    const unregisterEscape = registerOverlayEscape(() =>
+      setChaptersOpen(false),
+    );
     return () => {
       document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      unregisterEscape();
     };
   }, [chaptersOpen]);
 
@@ -2845,19 +2856,6 @@ function Reader({ onToast }: Props) {
     ro?.observe(host);
     if (scroller) ro?.observe(scroller);
 
-    const mo =
-      typeof MutationObserver !== "undefined"
-        ? new MutationObserver(onLayoutEvent)
-        : null;
-    if (mo && document.body) {
-      mo.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["data-papr-overlay"],
-      });
-    }
-
     return () => {
       cancelled = true;
       open = false;
@@ -2867,7 +2865,6 @@ function Reader({ onToast }: Props) {
       window.removeEventListener("resize", onLayoutEvent);
       playerEl?.removeEventListener("animationend", onLayoutEvent);
       ro?.disconnect();
-      mo?.disconnect();
       enqueueYtLifecycle(async () => {
         await api.closeYoutubeView().catch(() => {});
       });
@@ -2908,6 +2905,7 @@ function Reader({ onToast }: Props) {
       const next = Boolean(event.payload?.signedIn);
       const prev = ytSignedInRef.current;
       setYtSignedIn(next);
+      setActiveYtSec(null);
       if (next && !prev) {
         onToast(t("reader.ytSignedInToast"));
       }
@@ -2935,6 +2933,7 @@ function Reader({ onToast }: Props) {
   }, [onToast, t]);
 
   const handleYoutubeReload = useCallback(() => {
+    setActiveYtSec(null);
     if (ytNativeFailed) {
       setYtNativeFailed(false);
       return;
@@ -3652,6 +3651,7 @@ function Reader({ onToast }: Props) {
           onToast={onToast}
           bodyRef={bodyRef}
           bodyVersion={displayBody}
+          bodyMountVersion={bodyMountVersion}
           onMutePhrase={(phrase, pos) =>
             setMutePopover({ phrase, x: pos.x, y: pos.y })
           }
@@ -4707,6 +4707,7 @@ function Reader({ onToast }: Props) {
                             className="podcast-chapters-popover"
                             role="menu"
                             aria-label={t("reader.podcastChaptersLabel")}
+                            data-papr-overlay="popover"
                           >
                             <div className="podcast-chapters-header">
                               {t("reader.podcastChaptersLabel")}
@@ -4951,10 +4952,7 @@ function Reader({ onToast }: Props) {
             {primaryAudioTrack &&
             prefs.podcastStudyTabsEnabled &&
             (podcastView === "guide" || podcastView === "deepread") ? (
-              <div
-                className="article-body podcast-study-body-wrap"
-                ref={bodyRef}
-              >
+              <div className="article-body podcast-study-body-wrap">
                 <PodcastStudyPanel
                   key={`${a.id}-${podcastView}`}
                   kind={podcastView}
@@ -4965,10 +4963,7 @@ function Reader({ onToast }: Props) {
               </div>
             ) : (hasPodcastTranscript || Boolean(primaryAudioTrack)) &&
               podcastView === "transcript" ? (
-              <div
-                className="article-body podcast-transcript-body"
-                ref={bodyRef}
-              >
+              <div className="article-body podcast-transcript-body">
                 <PodcastTranscriptView
                   articleId={a.id}
                   articleTitle={a.title}
@@ -5004,7 +4999,7 @@ function Reader({ onToast }: Props) {
               /* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */
               <div
                 className="article-body"
-                ref={bodyRef}
+                ref={setBodyRef}
                 onClick={handleBodyClick}
                 // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
                 dangerouslySetInnerHTML={bodyHtml}

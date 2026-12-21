@@ -948,4 +948,180 @@ describe("Reader YouTube jump-to-time transcript", () => {
     expect(container.querySelector(".reader-yt-bar-util")).toBeNull();
     expect(container.querySelector(".tb-yt-signin")).toBeNull();
   });
+
+  it("clears activeYtSec, .is-active cues, and mini-player timestamp on reload and youtube-auth-changed", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
+    h.getYoutubeAuthStatus.mockResolvedValue(false);
+    useUi.setState({ selectedArticleId: 501 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const showTranscriptBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".reader-yt-bar .reader-yt-bar-action",
+      );
+      expect(btn?.textContent).toBe("Show transcript");
+      return btn as HTMLButtonElement;
+    });
+    fireEvent.click(showTranscriptBtn);
+
+    const tsBtn = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        'button[data-yt-start="42"]',
+      );
+      expect(btn).not.toBeNull();
+      return btn as HTMLButtonElement;
+    });
+
+    // Dock the mini-player so we can verify its header status text as well.
+    const observer =
+      MockIntersectionObserver.instances[
+        MockIntersectionObserver.instances.length - 1
+      ];
+    expect(observer).toBeDefined();
+    act(() => {
+      observer.trigger(false, -120);
+    });
+
+    // Click timestamp cue -> activates cue and shows Playing 00:42 in mini-player.
+    fireEvent.click(tsBtn);
+    await waitFor(() => {
+      expect(tsBtn.classList.contains("is-active")).toBe(true);
+      expect(tsBtn.closest(".yt-cue")?.classList.contains("is-active")).toBe(
+        true,
+      );
+      expect(
+        container.querySelector(".reader-yt-mini-status")?.textContent,
+      ).toBe("Playing 00:42");
+    });
+
+    // Clicking Reload clears activeYtSec so cue highlight and mini-player timestamp reset.
+    const reloadBtn = container.querySelector<HTMLButtonElement>(
+      '.reader-yt-bar button[aria-label="Reload video player"]',
+    )!;
+    fireEvent.click(reloadBtn);
+    await waitFor(() => {
+      expect(h.reloadYoutubeView).toHaveBeenCalledTimes(1);
+      expect(tsBtn.classList.contains("is-active")).toBe(false);
+      expect(tsBtn.closest(".yt-cue")?.classList.contains("is-active")).toBe(
+        false,
+      );
+      expect(
+        container.querySelector(".reader-yt-mini-status")?.textContent,
+      ).toBe("Video");
+    });
+
+    // Click cue again, then emit youtube-auth-changed -> also resets active cue and mini-player header.
+    fireEvent.click(tsBtn);
+    await waitFor(() => {
+      expect(tsBtn.classList.contains("is-active")).toBe(true);
+      expect(
+        container.querySelector(".reader-yt-mini-status")?.textContent,
+      ).toBe("Playing 00:42");
+    });
+
+    await waitFor(() => {
+      expect(h.listenHandlers.has("youtube-auth-changed")).toBe(true);
+    });
+    act(() => {
+      h.listenHandlers.get("youtube-auth-changed")?.({
+        payload: { signedIn: true },
+      });
+    });
+
+    await waitFor(() => {
+      expect(tsBtn.classList.contains("is-active")).toBe(false);
+      expect(tsBtn.closest(".yt-cue")?.classList.contains("is-active")).toBe(
+        false,
+      );
+      expect(
+        container.querySelector(".reader-yt-mini-status")?.textContent,
+      ).toBe("Video");
+    });
+  });
+
+  it("hides and restores native yt-player when a [data-papr-overlay] element mounts and unmounts", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
+    useUi.setState({ selectedArticleId: 501 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const frameHost = await waitFor(() => {
+      const el = container.querySelector<HTMLDivElement>(
+        '.reader-yt-frame[data-yt-native="true"]',
+      );
+      expect(el).not.toBeNull();
+      return el as HTMLDivElement;
+    });
+    vi.spyOn(frameHost, "getBoundingClientRect").mockReturnValue({
+      left: 300,
+      top: 120,
+      right: 940,
+      bottom: 480,
+      width: 640,
+      height: 360,
+      x: 300,
+      y: 120,
+      toJSON: () => ({}),
+    });
+    const scroller = container.querySelector<HTMLDivElement>(".reader-scroll");
+    if (scroller) {
+      vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+        left: 260,
+        top: 50,
+        right: 1200,
+        bottom: 800,
+        width: 940,
+        height: 750,
+        x: 260,
+        y: 50,
+        toJSON: () => ({}),
+      });
+      fireEvent.scroll(scroller);
+    }
+
+    await waitFor(() => {
+      expect(h.setYoutubeViewBounds).toHaveBeenLastCalledWith({
+        x: 300,
+        y: 120,
+        width: 640,
+        height: 360,
+        visible: true,
+      });
+    });
+
+    // Mount a component-local popover with data-papr-overlay (without touching modalOpen).
+    const popover = document.createElement("div");
+    popover.setAttribute("data-papr-overlay", "popover");
+    act(() => {
+      document.body.appendChild(popover);
+    });
+
+    await waitFor(() => {
+      expect(h.setYoutubeViewBounds).toHaveBeenLastCalledWith({
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        visible: false,
+      });
+    });
+
+    // Removing the overlay restores yt-player visibility.
+    act(() => {
+      popover.remove();
+    });
+
+    await waitFor(() => {
+      expect(h.setYoutubeViewBounds).toHaveBeenLastCalledWith({
+        x: 300,
+        y: 120,
+        width: 640,
+        height: 360,
+        visible: true,
+      });
+    });
+  });
 });

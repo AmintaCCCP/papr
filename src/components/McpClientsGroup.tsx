@@ -64,6 +64,7 @@ export default function McpClientsGroup() {
   const [snippetTransport, setSnippetTransport] = useState<"stdio" | "http">(
     "stdio",
   );
+  const [snippetTransportTouched, setSnippetTransportTouched] = useState(false);
   const [copied, setCopied] = useState(false);
   const [urlCopied, setUrlCopied] = useState(false);
   const [portInput, setPortInput] = useState(String(DEFAULT_MCP_HTTP_PORT));
@@ -201,6 +202,18 @@ export default function McpClientsGroup() {
   const cliDetected = status?.cliDetected ?? false;
   const cliPath = status?.cliPath ?? null;
   const httpRunning = httpStatus?.running ?? false;
+  const httpLastError = httpStatus?.lastError ?? null;
+
+  useEffect(() => {
+    if (
+      !snippetTransportTouched &&
+      status &&
+      !status.cliDetected &&
+      httpRunning
+    ) {
+      setSnippetTransport("http");
+    }
+  }, [snippetTransportTouched, status, httpRunning]);
   const parsedPort = Number.parseInt(portInput, 10);
   const previewPort =
     Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535
@@ -231,8 +244,10 @@ export default function McpClientsGroup() {
         writes,
       );
       qc.setQueryData<McpHttpServerStatus>(["mcp-http-status"], next);
+      void qc.invalidateQueries({ queryKey: ["mcp-status"] });
     } catch (err) {
       setFeedback({ kind: "error", message: errorText(err) });
+      void qc.invalidateQueries({ queryKey: ["mcp-http-status"] });
     } finally {
       setHttpBusy(false);
     }
@@ -253,6 +268,7 @@ export default function McpClientsGroup() {
       try {
         const next = await api.mcpHttpStop();
         qc.setQueryData<McpHttpServerStatus>(["mcp-http-status"], next);
+        void qc.invalidateQueries({ queryKey: ["mcp-status"] });
       } catch (err) {
         setFeedback({ kind: "error", message: errorText(err) });
       } finally {
@@ -276,8 +292,9 @@ export default function McpClientsGroup() {
       qc.setQueryData<McpHttpServerStatus>(["mcp-http-status"], next);
       setPortInput(String(next.port));
       setPortTouched(false);
-    } catch (err) {
-      setFeedback({ kind: "error", message: errorText(err) });
+      void qc.invalidateQueries({ queryKey: ["mcp-status"] });
+    } catch {
+      void qc.invalidateQueries({ queryKey: ["mcp-http-status"] });
     } finally {
       setHttpBusy(false);
     }
@@ -499,6 +516,22 @@ export default function McpClientsGroup() {
             </button>
           </div>
         )}
+
+        {httpLastError && (
+          <div
+            className="mcp-feedback error mcp-http-error"
+            role="alert"
+            data-testid="mcp-http-error"
+          >
+            <Icon name="alert" size={14} />
+            <div className="mcp-http-error-body">
+              <span>{httpLastError}</span>
+              <span className="mcp-http-error-hint">
+                {t("settings.integrations.mcp.httpErrorHint")}
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Bordered list of 6 AI clients */}
@@ -506,8 +539,30 @@ export default function McpClientsGroup() {
         {orderedClients.map((client) => {
           const isNotInstalled = client.status === "not-installed";
           const isPrimary = client.status === "not-configured";
-          const disabled =
-            !cliDetected || isNotInstalled || busyClient !== null;
+          const canConnect =
+            client.kind === "mcp-server"
+              ? cliDetected || httpRunning
+              : cliDetected;
+          const disabled = !canConnect || isNotInstalled || busyClient !== null;
+          const transportLabel =
+            client.transport === "http"
+              ? t("settings.integrations.mcp.snippetHttp")
+              : client.transport === "stdio"
+                ? t("settings.integrations.mcp.snippetStdio")
+                : null;
+          const accessModeLabel = client.accessMode
+            ? client.accessMode === "allow-writes"
+              ? t("settings.integrations.mcp.modeAllowWrites")
+              : t("settings.integrations.mcp.modeReadOnly")
+            : null;
+          const metaText = [
+            kindLabel(client),
+            transportLabel,
+            accessModeLabel,
+            client.configPath,
+          ]
+            .filter(Boolean)
+            .join(" · ");
           return (
             <div
               key={client.id}
@@ -516,18 +571,8 @@ export default function McpClientsGroup() {
             >
               <div className="mcp-client-info">
                 <div className="mcp-client-name">{clientLabel(client.id)}</div>
-                <div
-                  className="mcp-client-meta"
-                  title={`${kindLabel(client)} · ${client.configPath}`}
-                >
-                  {kindLabel(client)} · {client.configPath}
-                  {client.accessMode
-                    ? ` · ${
-                        client.accessMode === "allow-writes"
-                          ? t("settings.integrations.mcp.modeAllowWrites")
-                          : t("settings.integrations.mcp.modeReadOnly")
-                      }`
-                    : ""}
+                <div className="mcp-client-meta" title={metaText}>
+                  {metaText}
                 </div>
                 {client.configError && (
                   <div className="mcp-client-error">{client.configError}</div>
@@ -587,7 +632,10 @@ export default function McpClientsGroup() {
                   type="button"
                   className={snippetTransport === "stdio" ? "on" : undefined}
                   aria-pressed={snippetTransport === "stdio"}
-                  onClick={() => setSnippetTransport("stdio")}
+                  onClick={() => {
+                    setSnippetTransportTouched(true);
+                    setSnippetTransport("stdio");
+                  }}
                 >
                   {t("settings.integrations.mcp.snippetStdio")}
                 </button>
@@ -595,7 +643,10 @@ export default function McpClientsGroup() {
                   type="button"
                   className={snippetTransport === "http" ? "on" : undefined}
                   aria-pressed={snippetTransport === "http"}
-                  onClick={() => setSnippetTransport("http")}
+                  onClick={() => {
+                    setSnippetTransportTouched(true);
+                    setSnippetTransport("http");
+                  }}
                 >
                   {t("settings.integrations.mcp.snippetHttp")}
                 </button>

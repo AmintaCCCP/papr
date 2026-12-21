@@ -24,7 +24,6 @@ import {
   defaultHighlightsFilename,
   formatHighlightsMarkdown,
 } from "../lib/highlightExport";
-import { isComposingKey } from "../lib/ime";
 import { parseIntegrations } from "../lib/integrations";
 import { registerOverlayEscape } from "../lib/overlay";
 import { saveTextFile } from "../lib/save";
@@ -51,6 +50,10 @@ interface Props {
    *  (extract toggle, extraction finishing) so highlights are re-applied to
    *  the fresh DOM. Compared by value, so a no-op render does not re-apply. */
   bodyVersion: string;
+  /** Increments whenever the host mounts or unmounts the prose `bodyRef`
+   *  container (e.g. switching between podcast tabs and Show Notes) so DOM
+   *  listeners and observers rebind cleanly. */
+  bodyMountVersion?: number | string;
   /** Optional handler to open the timed mute popover for the selected phrase. */
   onMutePhrase?: (phrase: string, pos: { x: number; y: number }) => void;
   /** Called when a pending highlight jump cannot find its `<mark>` in the
@@ -81,6 +84,7 @@ export default function HighlightLayer({
   onToast,
   bodyRef,
   bodyVersion,
+  bodyMountVersion = 0,
   onMutePhrase,
   onProbeHighlightVariant,
 }: Props) {
@@ -212,14 +216,9 @@ export default function HighlightLayer({
         setExportOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isComposingKey(e)) setExportOpen(false);
-    };
     document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
       unregisterEscape();
     };
   }, [exportOpen]);
@@ -237,6 +236,7 @@ export default function HighlightLayer({
   // initial mount ordering.
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   useEffect(() => {
+    void bodyMountVersion;
     const el = bodyRef.current;
     if (!el) return;
 
@@ -254,12 +254,13 @@ export default function HighlightLayer({
     apply();
     return () => obs?.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibleHighlights, bodyVersion]);
+  }, [visibleHighlights, bodyVersion, bodyMountVersion]);
 
   // Scroll to and pulse a highlight mark when opened from the Highlights view.
   // If the target mark is absent from the initial body DOM, probe alternate
   // available body variants before reporting that the passage is missing.
   useEffect(() => {
+    void bodyMountVersion;
     if (
       !pendingHighlightScroll ||
       pendingHighlightScroll.articleId !== articleId
@@ -320,6 +321,7 @@ export default function HighlightLayer({
     articleId,
     bodyRef,
     bodyVersion,
+    bodyMountVersion,
     loadedArticleId,
     visibleHighlights,
     pendingHighlightScroll,
@@ -331,14 +333,22 @@ export default function HighlightLayer({
 
   // Show the colour toolbar when the user finishes a selection in the body.
   useEffect(() => {
+    void bodyMountVersion;
     const el = bodyRef.current;
-    if (!el) return;
+    if (!el) {
+      pendingRef.current = null;
+      setToolbar(null);
+      return;
+    }
+    let timer: number | null = null;
     const onMouseUp = (e: MouseEvent) => {
       // Right-click (or macOS Ctrl+Click) opens the context menu and must not
       // disturb an active selection.
       if (e.button === 2 || (e.button === 0 && e.ctrlKey)) return;
+      if (timer !== null) window.clearTimeout(timer);
       // Defer so the browser has committed the selection.
-      window.setTimeout(() => {
+      timer = window.setTimeout(() => {
+        timer = null;
         const sel = selectionAnchor(el);
         if (!sel) {
           pendingRef.current = null;
@@ -354,13 +364,22 @@ export default function HighlightLayer({
       }, 0);
     };
     el.addEventListener("mouseup", onMouseUp);
-    return () => el.removeEventListener("mouseup", onMouseUp);
-  }, [bodyRef]);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      el.removeEventListener("mouseup", onMouseUp);
+      pendingRef.current = null;
+      setToolbar(null);
+    };
+  }, [bodyRef, bodyMountVersion]);
 
   // Clicking an existing highlight <mark> opens its edit popover.
   useEffect(() => {
+    void bodyMountVersion;
     const el = bodyRef.current;
-    if (!el) return;
+    if (!el) {
+      setEditing(null);
+      return;
+    }
     const onClick = (e: MouseEvent) => {
       const mark = (e.target as HTMLElement).closest("mark[data-hl]");
       if (!mark) return;
@@ -392,7 +411,7 @@ export default function HighlightLayer({
     };
     el.addEventListener("click", onClick, true);
     return () => el.removeEventListener("click", onClick, true);
-  }, [bodyRef, visibleHighlights]);
+  }, [bodyRef, visibleHighlights, bodyMountVersion]);
 
   const createHighlight = async (color: string) => {
     const el = bodyRef.current;
@@ -778,19 +797,12 @@ function HighlightPopover({
     const onDown = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) save();
     };
-    const onKey = (e: KeyboardEvent) => {
-      // Skip the Escape that only cancels an IME candidate — the popover's
-      // note field is a live CJK input target.
-      if (e.key === "Escape" && !isComposingKey(e)) onClose();
-    };
     const tm = window.setTimeout(() => {
       document.addEventListener("mousedown", onDown);
-      window.addEventListener("keydown", onKey);
     }, 0);
     return () => {
       window.clearTimeout(tm);
       document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
       unregisterEscape();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

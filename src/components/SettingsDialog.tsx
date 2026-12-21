@@ -185,12 +185,6 @@ export default function SettingsDialog({
     });
     const onKey = (e: KeyboardEvent) => {
       if (isComposingKey(e) || e.defaultPrevented) return;
-      if (e.key === "Escape") {
-        if (windowRef.current?.querySelector(".modal-backdrop")) return;
-        e.preventDefault();
-        onClose();
-        return;
-      }
       if (
         e.key === "/" &&
         !e.metaKey &&
@@ -3756,22 +3750,9 @@ function ParserSettingsModal({
   const [testResult, setTestResult] = useState<string | null>(null);
 
   // Escape must close the dialog regardless of which control has focus —
-  // an input-level handler dies as soon as the user tabs to a button. The
-  // `isComposingKey` guard skips the Escape that only cancels an IME
-  // candidate window (cookie fields are the place users type CJK notes).
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
+  // an input-level handler dies as soon as the user tabs to a button.
+  // `registerOverlayEscape` skips IME composition cancels in capture phase.
+  useEffect(() => registerOverlayEscape(onClose), [onClose]);
 
   const runTest = async () => {
     const handle = testHandle.trim();

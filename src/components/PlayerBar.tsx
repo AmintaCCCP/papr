@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
+import { registerOverlayEscape } from "../lib/overlay";
 import { cancelSpeech, resolveVoice } from "../lib/tts";
 import { type AudioTrack, PLAYBACK_RATES, usePlayer } from "../player";
 import { useUi } from "../store";
@@ -49,6 +50,7 @@ export default function PlayerBar() {
   const clearSeekTarget = usePlayer((s) => s.clearSeekTarget);
   const savePosition = usePlayer((s) => s.savePosition);
   const getSavedPosition = usePlayer((s) => s.getSavedPosition);
+  const syncSavedPosition = usePlayer((s) => s.syncSavedPosition);
   const clearSavedPosition = usePlayer((s) => s.clearSavedPosition);
   const removeFromQueue = usePlayer((s) => s.removeFromQueue);
   const moveQueueItem = usePlayer((s) => s.moveQueueItem);
@@ -100,14 +102,14 @@ export default function PlayerBar() {
   const audioArticleId = isAudio ? track.articleId : null;
 
   const persistCurrentPosition = useCallback(
-    (articleId: number | null) => {
+    (articleId: number | null, immediate = true) => {
       if (articleId === null) return;
       const el = audioRef.current;
       if (!el) return;
       const cur = el.currentTime;
       const dur = Number.isFinite(el.duration) ? el.duration : undefined;
       if (Number.isFinite(cur) && cur > 0) {
-        savePosition(articleId, cur, dur);
+        savePosition(articleId, cur, dur, { immediate });
         lastSavedAtRef.current = Date.now();
       }
     },
@@ -122,14 +124,11 @@ export default function PlayerBar() {
         setOpenMenu(null);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenMenu(null);
-    };
     document.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    const unregisterEscape = registerOverlayEscape(() => setOpenMenu(null));
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      unregisterEscape();
     };
   }, [openMenu]);
 
@@ -189,6 +188,34 @@ export default function PlayerBar() {
     setCurrentTime(initialTime);
     setStoreDuration(initialDur);
     setFailed(false);
+
+    if (audioArticleId !== null && usePlayer.getState().seekTarget === null) {
+      const targetId = audioArticleId;
+      let cancelled = false;
+      void syncSavedPosition(targetId).then((synced) => {
+        if (cancelled || synced === null || synced <= 0) return;
+        const curState = usePlayer.getState();
+        if (
+          curState.track?.kind !== "audio" ||
+          curState.track.articleId !== targetId ||
+          curState.seekTarget !== null
+        ) {
+          return;
+        }
+        const audioEl = audioRef.current;
+        if (!audioEl || audioEl.readyState < 1) return;
+        const dur = audioEl.duration;
+        if (Number.isFinite(dur) && dur > 0 && synced >= dur - 15) return;
+        if (Math.abs(audioEl.currentTime - synced) > 1.5) {
+          audioEl.currentTime = synced;
+          setTime(synced);
+          setCurrentTime(synced);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
   }, [audioSrc, audioArticleId]);
 
   // Apply external seek requests (e.g. clicking a transcript cue or chapter).
@@ -476,6 +503,10 @@ export default function PlayerBar() {
       el.currentTime = clamped;
       setTime(clamped);
       setCurrentTime(clamped);
+      if (audioArticleId !== null) {
+        const dur = Number.isFinite(el.duration) ? el.duration : undefined;
+        savePosition(audioArticleId, clamped, dur, { immediate: true });
+      }
     }
   };
   const nudge = (delta: number) =>
@@ -856,6 +887,7 @@ export default function PlayerBar() {
               className="player-popover player-sleep-popover"
               role="menu"
               aria-label={t("player.sleepTimer")}
+              data-papr-overlay="popover"
             >
               <div className="player-popover-header">
                 <span>{t("player.sleepTimer")}</span>
@@ -927,6 +959,7 @@ export default function PlayerBar() {
               className="player-popover player-queue-popover"
               role="dialog"
               aria-label={t("player.queue")}
+              data-papr-overlay="popover"
             >
               <div className="player-popover-header">
                 <span>
