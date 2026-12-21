@@ -4683,6 +4683,14 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
     serialize: (v) => (v ? "1" : "0"),
   });
   const retention = retentionSetting.value;
+  const autoMarkReadSetting = usePersistedSetting<string>({
+    settingKey: "auto_mark_read_days",
+    defaultValue: "off",
+    parse: (raw) =>
+      raw === "3" || raw === "7" || raw === "14" || raw === "30" ? raw : "off",
+    serialize: (v) => v,
+  });
+  const autoMarkReadDays = autoMarkReadSetting.value;
   const [busy, setBusy] = useState(false);
 
   const cleanup = async () => {
@@ -4772,6 +4780,36 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
           ]}
           onChange={(v) => {
             void retentionSetting.commit(v);
+          }}
+        />
+      </Row>
+      <Row
+        label={t("settings.advanced.autoMarkRead")}
+        desc={t("settings.advanced.autoMarkReadDesc")}
+      >
+        <Select
+          value={autoMarkReadDays}
+          options={[
+            { value: "off", label: t("settings.advanced.autoMarkReadOff") },
+            {
+              value: "3",
+              label: t("settings.advanced.autoMarkReadDays", { days: 3 }),
+            },
+            {
+              value: "7",
+              label: t("settings.advanced.autoMarkReadDays", { days: 7 }),
+            },
+            {
+              value: "14",
+              label: t("settings.advanced.autoMarkReadDays", { days: 14 }),
+            },
+            {
+              value: "30",
+              label: t("settings.advanced.autoMarkReadDays", { days: 30 }),
+            },
+          ]}
+          onChange={(v) => {
+            void autoMarkReadSetting.commit(v);
           }}
         />
       </Row>

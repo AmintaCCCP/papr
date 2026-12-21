@@ -11,6 +11,7 @@
 
 #![recursion_limit = "512"]
 pub mod ai;
+pub mod briefing_audio;
 pub mod cloud_sync;
 pub mod db;
 pub mod dedup;
@@ -28,6 +29,7 @@ pub mod models;
 pub mod opml;
 pub mod podcast;
 pub mod podcast_asr;
+pub mod podcast_downloads;
 pub mod sanitize;
 pub mod search;
 pub mod sync;

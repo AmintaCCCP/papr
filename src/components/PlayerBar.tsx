@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { registerOverlayEscape } from "../lib/overlay";
+import { formatTimestamp } from "../lib/podcast";
 import { cancelSpeech, resolveVoice } from "../lib/tts";
 import { type AudioTrack, PLAYBACK_RATES, usePlayer } from "../player";
 import { useUi } from "../store";
@@ -72,7 +73,9 @@ export default function PlayerBar() {
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [failed, setFailed] = useState(false);
-  const [openMenu, setOpenMenu] = useState<"queue" | "sleep" | null>(null);
+  const [openMenu, setOpenMenu] = useState<
+    "queue" | "sleep" | "chapters" | null
+  >(null);
   const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(
     null,
   );
@@ -189,9 +192,36 @@ export default function PlayerBar() {
     setStoreDuration(initialDur);
     setFailed(false);
 
+    let cancelled = false;
+    let getAudioUrl: ((id: number) => Promise<string | null>) | undefined;
+    try {
+      if (typeof api.getPodcastAudioUrl === "function") {
+        getAudioUrl = api.getPodcastAudioUrl;
+      }
+    } catch {
+      // Partial test mocks may omit getPodcastAudioUrl.
+    }
+    if (audioArticleId !== null && getAudioUrl) {
+      void Promise.resolve(getAudioUrl(audioArticleId))
+        .then((localUrl) => {
+          if (cancelled || !localUrl || el.src === localUrl) return;
+          const prevTime = el.currentTime;
+          const wasPlaying = usePlayer.getState().playing;
+          loadingRef.current = true;
+          el.src = localUrl;
+          el.load();
+          if (prevTime > 0) {
+            el.currentTime = prevTime;
+          }
+          if (wasPlaying) {
+            el.play().catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
+
     if (audioArticleId !== null && usePlayer.getState().seekTarget === null) {
       const targetId = audioArticleId;
-      let cancelled = false;
       void syncSavedPosition(targetId).then((synced) => {
         if (cancelled || synced === null || synced <= 0) return;
         const curState = usePlayer.getState();
@@ -212,10 +242,11 @@ export default function PlayerBar() {
           setCurrentTime(synced);
         }
       });
-      return () => {
-        cancelled = true;
-      };
     }
+
+    return () => {
+      cancelled = true;
+    };
   }, [audioSrc, audioArticleId]);
 
   // Apply external seek requests (e.g. clicking a transcript cue or chapter).
@@ -365,7 +396,9 @@ export default function PlayerBar() {
   }, [isAudio, track, playing, setPlaying, setCurrentTime]);
 
   // Reset TTS error & ended flag whenever a new TTS session is loaded or closed.
-  const ttsSessionKey = isTts ? `${track.articleId}:${track.bodyVersion}` : "";
+  const ttsSessionKey = isTts
+    ? `${track.briefingId != null ? `b:${track.briefingId}` : `a:${track.articleId ?? ""}`}:${track.bodyVersion}`
+    : "";
   // biome-ignore lint/correctness/useExhaustiveDependencies: ttsSessionKey intentionally triggers reset on session change
   useEffect(() => {
     ttsEndedRef.current = false;
@@ -437,7 +470,8 @@ export default function PlayerBar() {
         !state.playing ||
         !state.track ||
         state.track.kind !== "tts" ||
-        state.track.articleId !== track.articleId
+        state.track.articleId !== track.articleId ||
+        state.track.briefingId !== track.briefingId
       ) {
         return;
       }
@@ -720,7 +754,13 @@ export default function PlayerBar() {
         <button
           type="button"
           className="player-title"
-          onClick={() => useUi.getState().openArticle(track.articleId)}
+          onClick={() => {
+            if (track.kind === "tts" && track.briefingId != null) {
+              useUi.getState().openBriefing(track.briefingId);
+            } else if (track.articleId != null) {
+              useUi.getState().openArticle(track.articleId);
+            }
+          }}
           title={track.title}
           aria-label={t("player.openArticle", { title: track.title })}
         >
@@ -863,6 +903,68 @@ export default function PlayerBar() {
             </option>
           ))}
         </select>
+      )}
+
+      {isAudio && track.chapters && track.chapters.length > 0 && (
+        <div className="player-popover-wrap">
+          <button
+            type="button"
+            className={`player-btn player-pill-btn${openMenu === "chapters" ? " active" : ""}`}
+            onClick={() =>
+              setOpenMenu((prev) => (prev === "chapters" ? null : "chapters"))
+            }
+            title={t("player.chapters")}
+            aria-label={t("player.chapters")}
+            aria-expanded={openMenu === "chapters"}
+          >
+            <Icon name="bookmark" size={14} />
+            <span className="player-pill-text">{track.chapters.length}</span>
+          </button>
+          {openMenu === "chapters" && (
+            <div
+              className="player-popover player-chapters-popover"
+              role="menu"
+              aria-label={t("player.chapters")}
+            >
+              <div className="player-popover-header">
+                <span>
+                  {t("player.chapters")} ({track.chapters.length})
+                </span>
+              </div>
+              <ul className="player-chapters-list">
+                {track.chapters.map((ch, idx) => {
+                  const nextStart =
+                    idx + 1 < (track.chapters?.length ?? 0)
+                      ? (track.chapters?.[idx + 1]?.startSec ??
+                        Number.POSITIVE_INFINITY)
+                      : Number.POSITIVE_INFINITY;
+                  const active = time >= ch.startSec && time < nextStart;
+                  return (
+                    <li
+                      key={`${ch.startSec}-${ch.title}`}
+                      className="player-chapter-item"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className={`player-chapter-btn${active ? " active" : ""}`}
+                        onClick={() => {
+                          seek(ch.startSec);
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <span className="player-chapter-ts">
+                          {formatTimestamp(ch.startSec)}
+                        </span>
+                        <span className="player-chapter-title">{ch.title}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
+        </div>
       )}
 
       {isAudio && (

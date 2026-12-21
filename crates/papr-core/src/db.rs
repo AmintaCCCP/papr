@@ -741,7 +741,33 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
              ALTER TABLE feeds ADD COLUMN next_retry_at TEXT;
              ALTER TABLE feeds ADD COLUMN auto_paused_at TEXT;",
         ),
-        // v42: Serverless delta sync metadata (WebDAV & local cloud folder).
+        // v42: Structured RSS chapters (`<podcast:chapters>` / `<psc:chapters>`)
+        // on `articles`, plus the `podcast_downloads` table for offline podcast
+        // episode caching with LRU eviction. All changes are additive and nullable
+        // so existing databases migrate cleanly without backfill.
+        M::up(
+            r#"
+            ALTER TABLE articles ADD COLUMN chapters_url TEXT;
+            ALTER TABLE articles ADD COLUMN chapters_json TEXT;
+            CREATE TABLE podcast_downloads (
+                article_id       INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+                url              TEXT    NOT NULL,
+                file_path        TEXT    NOT NULL,
+                mime_type        TEXT,
+                total_bytes      INTEGER,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                status           TEXT    NOT NULL DEFAULT 'downloading',
+                error            TEXT,
+                created_at       TEXT    NOT NULL DEFAULT (datetime('now')),
+                updated_at       TEXT    NOT NULL DEFAULT (datetime('now')),
+                last_accessed_at TEXT    NOT NULL DEFAULT (datetime('now')),
+                completed_at     TEXT
+            );
+            CREATE INDEX idx_podcast_downloads_status
+                ON podcast_downloads(status, last_accessed_at);
+            "#,
+        ),
+        // v43: Serverless delta sync metadata (WebDAV & local cloud folder).
         // Pure-SQL tables and triggers (no UDFs) that record per-flag LWW
         // timestamps on article state, stable sync keys + update timestamps on
         // mutable entities, and deletion tombstones so concurrent offline edits
@@ -3591,6 +3617,8 @@ pub struct NewArticle {
     pub duration_secs: Option<i64>,
     pub transcript_url: Option<String>,
     pub transcript_type: Option<String>,
+    pub chapters_url: Option<String>,
+    pub chapters_json: Option<String>,
 }
 
 /// True if `rule` (scoped to `feed_id`) matches the incoming article `a`.
@@ -4107,8 +4135,8 @@ fn insert_article_row_with_raw_body(
         "INSERT INTO articles
             (feed_id, guid, url, title, author, summary, content_html, body_text,
              image_url, published_at, is_read, is_starred, raw_body_text,
-             duration_secs, transcript_url, transcript_type)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             duration_secs, transcript_url, transcript_type, chapters_url, chapters_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(feed_id, guid) DO NOTHING",
         params![
             feed_id,
@@ -4126,7 +4154,9 @@ fn insert_article_row_with_raw_body(
             raw_body_text,
             a.duration_secs,
             a.transcript_url,
-            a.transcript_type
+            a.transcript_type,
+            a.chapters_url,
+            a.chapters_json
         ],
     )?;
     if n == 0 {
@@ -4137,14 +4167,18 @@ fn insert_article_row_with_raw_body(
             "UPDATE articles
                 SET duration_secs = COALESCE(duration_secs, ?3),
                     transcript_url = COALESCE(transcript_url, ?4),
-                    transcript_type = COALESCE(transcript_type, ?5)
+                    transcript_type = COALESCE(transcript_type, ?5),
+                    chapters_url = COALESCE(chapters_url, ?6),
+                    chapters_json = COALESCE(chapters_json, ?7)
               WHERE feed_id = ?1 AND guid = ?2",
             params![
                 feed_id,
                 a.guid,
                 a.duration_secs,
                 a.transcript_url,
-                a.transcript_type
+                a.transcript_type,
+                a.chapters_url,
+                a.chapters_json
             ],
         )?;
         return Ok(None);
@@ -4214,8 +4248,9 @@ fn article_order(oldest_first: bool) -> &'static str {
     }
 }
 
-/// Build the step-2 `COUNT(*)` SQL and bind list that counts rows strictly
-/// preceding `(sort_key, article_id)` under `article_order(oldest_first)`.
+/// Build a SQL keyset predicate matching rows strictly preceding (`Above`) or
+/// strictly following (`Below`) `(sort_key, article_id)` under
+/// `article_order(oldest_first)`.
 ///
 /// Uses the explicit `OR` form (`sort > ? OR (sort = ? AND a.id > ?)`) rather
 /// than SQLite row-value tuples so the planner turns `ArticleQuery::All` into
@@ -4223,15 +4258,21 @@ fn article_order(oldest_first: bool) -> &'static str {
 /// index scan. Also mirrors SQLite `ORDER BY` `NULL` ordering (`NULLS FIRST`
 /// in `ASC`, `NULLS LAST` in `DESC`) for unparseable timestamps where
 /// `datetime(...)` evaluates to `NULL`.
-fn article_index_count_query(
-    where_clauses: &[String],
-    base_binds: &[Value],
+///
+/// Notice the symmetry: `Below` under `oldest_first` is identical to `Above`
+/// under `!oldest_first`, so both directions share the same four-branch match.
+fn article_keyset_predicate(
     oldest_first: bool,
+    direction: MarkDirection,
     sort_key: Option<&str>,
     article_id: i64,
-) -> (String, Vec<Value>) {
-    let mut binds = base_binds.to_vec();
-    let keyset_predicate = match (oldest_first, sort_key) {
+    binds: &mut Vec<Value>,
+) -> String {
+    let want_smaller = match direction {
+        MarkDirection::Above => oldest_first,
+        MarkDirection::Below => !oldest_first,
+    };
+    match (want_smaller, sort_key) {
         (false, Some(key)) => {
             binds.push(Value::Text(key.to_string()));
             binds.push(Value::Text(key.to_string()));
@@ -4256,7 +4297,26 @@ fn article_index_count_query(
             binds.push(Value::Integer(article_id));
             format!("({ARTICLE_SORT_EXPR} IS NULL AND a.id < ?)")
         }
-    };
+    }
+}
+
+/// Build the step-2 `COUNT(*)` SQL and bind list that counts rows strictly
+/// preceding `(sort_key, article_id)` under `article_order(oldest_first)`.
+fn article_index_count_query(
+    where_clauses: &[String],
+    base_binds: &[Value],
+    oldest_first: bool,
+    sort_key: Option<&str>,
+    article_id: i64,
+) -> (String, Vec<Value>) {
+    let mut binds = base_binds.to_vec();
+    let keyset_predicate = article_keyset_predicate(
+        oldest_first,
+        MarkDirection::Above,
+        sort_key,
+        article_id,
+        &mut binds,
+    );
     let sql = format!(
         "SELECT COUNT(*)
          FROM articles a
@@ -5496,7 +5556,7 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 a.is_read, a.is_starred, a.read_later, a.ai_summary,
                 a.translated_html, a.translated_lang, a.translated_title,
                 a.article_kind, a.duration_secs, a.transcript_url, a.transcript_type,
-                a.podcast_guide, a.podcast_deep_read
+                a.podcast_guide, a.podcast_deep_read, a.chapters_url, a.chapters_json
          FROM articles a JOIN feeds f ON f.id = a.feed_id WHERE a.id = ?1",
         params![id],
         |r| {
@@ -5530,6 +5590,8 @@ pub fn get_article(conn: &Connection, id: i64) -> AppResult<ArticleDetail> {
                 transcript_type: r.get(21)?,
                 podcast_guide: r.get(22)?,
                 podcast_deep_read: r.get(23)?,
+                chapters_url: r.get(24)?,
+                chapters_json: r.get(25)?,
             })
         },
     )?;
@@ -5612,19 +5674,19 @@ pub fn set_read(conn: &Connection, id: i64, read: bool) -> AppResult<()> {
 
 /// Update `is_read` for an explicit list of article IDs inside a single
 /// transaction, optionally queueing sync updates for non-AI-merged articles.
-/// Returns the number of rows actually changed.
-pub fn set_articles_read(
+/// Returns the exact IDs whose `is_read` state actually changed.
+pub fn set_articles_read_ids(
     conn: &Connection,
     ids: &[i64],
     read: bool,
     enqueue_sync: bool,
-) -> AppResult<usize> {
+) -> AppResult<Vec<i64>> {
     if ids.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let tx = conn.unchecked_transaction()?;
     let read_int: i64 = if read { 1 } else { 0 };
-    let mut changed = 0usize;
+    let mut changed_ids = Vec::new();
     {
         let mut sync_stmt = if enqueue_sync {
             Some(tx.prepare(
@@ -5642,11 +5704,25 @@ pub fn set_articles_read(
             if let Some(stmt) = sync_stmt.as_mut() {
                 stmt.execute(params![id, read_int])?;
             }
-            changed += upd_stmt.execute(params![id, read_int])?;
+            if upd_stmt.execute(params![id, read_int])? > 0 {
+                changed_ids.push(id);
+            }
         }
     }
     tx.commit()?;
-    Ok(changed)
+    Ok(changed_ids)
+}
+
+/// Update `is_read` for an explicit list of article IDs inside a single
+/// transaction, optionally queueing sync updates for non-AI-merged articles.
+/// Returns the number of rows actually changed.
+pub fn set_articles_read(
+    conn: &Connection,
+    ids: &[i64],
+    read: bool,
+    enqueue_sync: bool,
+) -> AppResult<usize> {
+    Ok(set_articles_read_ids(conn, ids, read, enqueue_sync)?.len())
 }
 
 pub fn set_starred(conn: &Connection, id: i64, starred: bool) -> AppResult<()> {
@@ -5657,12 +5733,73 @@ pub fn set_starred(conn: &Connection, id: i64, starred: bool) -> AppResult<()> {
     Ok(())
 }
 
+/// Update `is_starred` for an explicit list of article IDs inside a single
+/// transaction, optionally queueing sync updates for non-AI-merged articles.
+/// Returns the exact IDs whose `is_starred` state actually changed.
+pub fn set_articles_starred(
+    conn: &Connection,
+    ids: &[i64],
+    starred: bool,
+    enqueue_sync: bool,
+) -> AppResult<Vec<i64>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let starred_int: i64 = if starred { 1 } else { 0 };
+    let mut changed_ids = Vec::new();
+    {
+        let mut sync_stmt = if enqueue_sync {
+            Some(tx.prepare(
+                "INSERT INTO sync_queue(article_id, field, value)
+                 SELECT id, 'starred', ?2 FROM articles
+                 WHERE id = ?1 AND is_starred <> ?2 AND article_kind <> 'ai_merged'
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = excluded.value",
+            )?)
+        } else {
+            None
+        };
+        let mut upd_stmt =
+            tx.prepare("UPDATE articles SET is_starred = ?2 WHERE id = ?1 AND is_starred <> ?2")?;
+        for &id in ids {
+            if let Some(stmt) = sync_stmt.as_mut() {
+                stmt.execute(params![id, starred_int])?;
+            }
+            if upd_stmt.execute(params![id, starred_int])? > 0 {
+                changed_ids.push(id);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(changed_ids)
+}
+
 pub fn set_read_later(conn: &Connection, id: i64, v: bool) -> AppResult<()> {
     conn.execute(
         "UPDATE articles SET read_later = ?2 WHERE id = ?1",
         params![id, v],
     )?;
     Ok(())
+}
+
+/// Update `read_later` for an explicit list of article IDs inside a single
+/// transaction. Returns the number of rows actually changed.
+pub fn set_articles_read_later(conn: &Connection, ids: &[i64], value: bool) -> AppResult<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let val_int: i64 = if value { 1 } else { 0 };
+    let mut changed = 0usize;
+    {
+        let mut upd_stmt =
+            tx.prepare("UPDATE articles SET read_later = ?2 WHERE id = ?1 AND read_later <> ?2")?;
+        for &id in ids {
+            changed += upd_stmt.execute(params![id, val_int])?;
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 
 /// Store the extracted full-text HTML and re-index the article's FTS body
@@ -5730,6 +5867,202 @@ pub fn set_podcast_deep_read(conn: &Connection, id: i64, deep_read: &str) -> App
         params![id, deep_read],
     )?;
     Ok(())
+}
+
+/// Cache structured RSS chapters JSON on an article row.
+pub fn set_article_chapters(conn: &Connection, id: i64, chapters_json: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE articles SET chapters_json = ?2 WHERE id = ?1",
+        params![id, chapters_json],
+    )?;
+    Ok(())
+}
+
+// ─────────────────────────── podcast_downloads ───────────────────────────
+
+fn row_to_podcast_download(r: &rusqlite::Row<'_>) -> rusqlite::Result<PodcastDownload> {
+    Ok(PodcastDownload {
+        article_id: r.get(0)?,
+        url: r.get(1)?,
+        file_path: r.get(2)?,
+        mime_type: r.get(3)?,
+        total_bytes: r.get(4)?,
+        downloaded_bytes: r.get(5)?,
+        status: r.get(6)?,
+        error: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+        last_accessed_at: r.get(10)?,
+        completed_at: r.get(11)?,
+    })
+}
+
+pub fn upsert_podcast_download(
+    conn: &Connection,
+    article_id: i64,
+    url: &str,
+    file_path: &str,
+    mime_type: Option<&str>,
+    total_bytes: Option<i64>,
+) -> AppResult<PodcastDownload> {
+    conn.execute(
+        "INSERT INTO podcast_downloads
+            (article_id, url, file_path, mime_type, total_bytes, downloaded_bytes, status, error, updated_at, last_accessed_at, completed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, 'downloading', NULL, datetime('now'), datetime('now'), NULL)
+         ON CONFLICT(article_id) DO UPDATE SET
+            url = excluded.url,
+            file_path = excluded.file_path,
+            mime_type = excluded.mime_type,
+            total_bytes = excluded.total_bytes,
+            downloaded_bytes = 0,
+            status = 'downloading',
+            error = NULL,
+            updated_at = datetime('now'),
+            last_accessed_at = datetime('now'),
+            completed_at = NULL",
+        params![article_id, url, file_path, mime_type, total_bytes],
+    )?;
+    get_podcast_download(conn, article_id)?
+        .ok_or_else(|| AppError::other("podcast_downloads row missing after upsert"))
+}
+
+pub fn update_podcast_download_progress(
+    conn: &Connection,
+    article_id: i64,
+    downloaded_bytes: i64,
+    total_bytes: Option<i64>,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE podcast_downloads
+            SET downloaded_bytes = ?2,
+                total_bytes = COALESCE(?3, total_bytes),
+                updated_at = datetime('now')
+          WHERE article_id = ?1",
+        params![article_id, downloaded_bytes, total_bytes],
+    )?;
+    Ok(())
+}
+
+pub fn complete_podcast_download(
+    conn: &Connection,
+    article_id: i64,
+    file_path: &str,
+    mime_type: Option<&str>,
+    total_bytes: i64,
+) -> AppResult<PodcastDownload> {
+    conn.execute(
+        "UPDATE podcast_downloads
+            SET file_path = ?2,
+                mime_type = COALESCE(?3, mime_type),
+                total_bytes = ?4,
+                downloaded_bytes = ?4,
+                status = 'completed',
+                error = NULL,
+                updated_at = datetime('now'),
+                last_accessed_at = datetime('now'),
+                completed_at = datetime('now')
+          WHERE article_id = ?1",
+        params![article_id, file_path, mime_type, total_bytes],
+    )?;
+    get_podcast_download(conn, article_id)?
+        .ok_or_else(|| AppError::other("podcast_downloads row missing after complete"))
+}
+
+pub fn fail_podcast_download(
+    conn: &Connection,
+    article_id: i64,
+    status: &str,
+    error: Option<&str>,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE podcast_downloads
+            SET status = ?2,
+                error = ?3,
+                updated_at = datetime('now')
+          WHERE article_id = ?1",
+        params![article_id, status, error],
+    )?;
+    Ok(())
+}
+
+pub fn get_podcast_download(
+    conn: &Connection,
+    article_id: i64,
+) -> AppResult<Option<PodcastDownload>> {
+    conn.query_row(
+        "SELECT article_id, url, file_path, mime_type, total_bytes, downloaded_bytes,
+                status, error, created_at, updated_at, last_accessed_at, completed_at
+           FROM podcast_downloads
+          WHERE article_id = ?1",
+        params![article_id],
+        row_to_podcast_download,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub fn list_podcast_downloads(conn: &Connection) -> AppResult<Vec<PodcastDownload>> {
+    let mut stmt = conn.prepare(
+        "SELECT article_id, url, file_path, mime_type, total_bytes, downloaded_bytes,
+                status, error, created_at, updated_at, last_accessed_at, completed_at
+           FROM podcast_downloads
+          ORDER BY datetime(updated_at) DESC, article_id DESC",
+    )?;
+    let rows = stmt
+        .query_map([], row_to_podcast_download)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn delete_podcast_download(conn: &Connection, article_id: i64) -> AppResult<Option<String>> {
+    let existing = get_podcast_download(conn, article_id)?;
+    conn.execute(
+        "DELETE FROM podcast_downloads WHERE article_id = ?1",
+        params![article_id],
+    )?;
+    Ok(existing.map(|d| d.file_path))
+}
+
+pub fn touch_podcast_download_access(conn: &Connection, article_id: i64) -> AppResult<()> {
+    conn.execute(
+        "UPDATE podcast_downloads
+            SET last_accessed_at = datetime('now')
+          WHERE article_id = ?1",
+        params![article_id],
+    )?;
+    Ok(())
+}
+
+pub fn total_completed_podcast_download_bytes(conn: &Connection) -> AppResult<i64> {
+    let total: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(COALESCE(total_bytes, downloaded_bytes)), 0)
+           FROM podcast_downloads
+          WHERE status = 'completed'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(total)
+}
+
+/// Completed downloads ordered for LRU eviction: finished (read) episodes first,
+/// then oldest `last_accessed_at`. Excludes `exclude_article_id` if provided.
+pub fn list_evictable_podcast_downloads(
+    conn: &Connection,
+    exclude_article_id: Option<i64>,
+) -> AppResult<Vec<PodcastDownload>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.article_id, d.url, d.file_path, d.mime_type, d.total_bytes, d.downloaded_bytes,
+                d.status, d.error, d.created_at, d.updated_at, d.last_accessed_at, d.completed_at
+           FROM podcast_downloads d
+           JOIN articles a ON a.id = d.article_id
+          WHERE d.status = 'completed'
+            AND (?1 IS NULL OR d.article_id != ?1)
+          ORDER BY a.is_read DESC, datetime(d.last_accessed_at) ASC, d.article_id ASC",
+    )?;
+    let rows = stmt
+        .query_map(params![exclude_article_id], row_to_podcast_download)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// Return a cached list-preview translation for this exact target language and
@@ -5888,15 +6221,15 @@ pub fn clear_translation_blocks(conn: &Connection, article_id: i64, lang: &str) 
     Ok(())
 }
 
-/// Mark every article matching the current sidebar selection as read. When
-/// `enqueue_sync` is set, the read change is also queued for the sync server
-/// — otherwise a bulk mark-all-read never reaches FreshRSS and the next pull
-/// silently reverts it.
-pub fn mark_all_read(
+/// Mark every unread article matching the current sidebar selection as read and
+/// return the exact list of newly modified article IDs. When `enqueue_sync` is
+/// set, the read change is also queued for the sync server in the same
+/// transaction (excluding `article_kind = 'ai_merged'` digests).
+pub fn mark_all_read_ids(
     conn: &Connection,
     query: &ArticleQuery,
     enqueue_sync: bool,
-) -> AppResult<usize> {
+) -> AppResult<Vec<i64>> {
     // WHERE fragment selecting the articles in the current view, plus an
     // optional bound id (feed / folder / tag). `pred` is a fixed literal.
     let (pred, id): (&str, Option<i64>) = match query {
@@ -5922,23 +6255,25 @@ pub fn mark_all_read(
 
     // Queue + flip together: the sync-queue rows and the is_read change must
     // commit atomically, or a mid-way failure leaves the queue claiming a
-    // read state the articles never reached. Queue *before* flipping so the
-    // `is_read = 0` filter still matches; the SELECT's WHERE also
-    // disambiguates the ON CONFLICT clause.
-    //
-    // Articles are queued regardless of whether they already carry a
-    // `remote_id`: freshly fetched items have none until a pull matches them
-    // by URL, and "mark all read" is most often run right after a refresh on
-    // exactly those items. `take_sync_queue` defers any entry whose article
-    // still lacks a remote id, so the change pushes on the sync after the id
-    // is assigned — mirroring the single-article `enqueue_sync` path. The old
-    // `remote_id IS NOT NULL` filter here silently dropped those changes.
+    // read state the articles never reached. Capture the exact unread IDs and
+    // queue *before* flipping so the `is_read = 0` filter still matches.
     //
     // AI-merged digests (`article_kind = 'ai_merged'`) are excluded from the
     // queue: they have no URL and no remote id, so no pull can ever match
     // them and their entries would sit deferred forever. They are still
     // marked read locally by the UPDATE below.
     let tx = conn.unchecked_transaction()?;
+    let ids: Vec<i64> = {
+        let mut sel = tx.prepare(&format!(
+            "SELECT id FROM articles WHERE {pred} AND is_read = 0"
+        ))?;
+        let rows = sel.query_map(bind.as_slice(), |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    if ids.is_empty() {
+        tx.commit()?;
+        return Ok(ids);
+    }
     if enqueue_sync {
         tx.execute(
             &format!(
@@ -5950,9 +6285,142 @@ pub fn mark_all_read(
             bind.as_slice(),
         )?;
     }
-    let n = tx.execute(
+    tx.execute(
         &format!("UPDATE articles SET is_read = 1 WHERE {pred} AND is_read = 0"),
         bind.as_slice(),
+    )?;
+    tx.commit()?;
+    Ok(ids)
+}
+
+/// Mark every article matching the current sidebar selection as read. When
+/// `enqueue_sync` is set, the read change is also queued for the sync server
+/// — otherwise a bulk mark-all-read never reaches FreshRSS and the next pull
+/// silently reverts it.
+pub fn mark_all_read(
+    conn: &Connection,
+    query: &ArticleQuery,
+    enqueue_sync: bool,
+) -> AppResult<usize> {
+    Ok(mark_all_read_ids(conn, query, enqueue_sync)?.len())
+}
+
+/// Mark every unread article strictly above or below `anchor_article_id` in the
+/// active view/filter/sort order as read, returning the exact list of newly
+/// modified article IDs. Reuses `article_keyset_predicate` so unloaded pages
+/// match the list order identically.
+#[allow(clippy::too_many_arguments)]
+pub fn mark_direction_read(
+    conn: &Connection,
+    query: &ArticleQuery,
+    _unread_only: bool,
+    oldest_first: bool,
+    triage_filter: Option<TriageFilter>,
+    anchor_article_id: i64,
+    direction: MarkDirection,
+    enqueue_sync: bool,
+) -> AppResult<Vec<i64>> {
+    let tx = conn.unchecked_transaction()?;
+
+    // Look up the anchor article's canonical sort key directly in `articles`
+    // (without requiring `is_read = 0`) so right-clicking a row that was just
+    // read while `unread_only` is active still resolves its position.
+    let Some(sort_key) = tx
+        .query_row(
+            &format!("SELECT {ARTICLE_SORT_EXPR} FROM articles a WHERE a.id = ?1"),
+            params![anchor_article_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+    else {
+        tx.commit()?;
+        return Ok(Vec::new());
+    };
+
+    let (mut where_clauses, mut binds) = article_filter(query, true);
+    if let Some(cond) = triage_condition(query, triage_filter) {
+        where_clauses.push(cond.into());
+    }
+    let keyset_predicate = article_keyset_predicate(
+        oldest_first,
+        direction,
+        sort_key.as_deref(),
+        anchor_article_id,
+        &mut binds,
+    );
+
+    let sel_sql = format!(
+        "SELECT a.id
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE {where_sql} AND {keyset_predicate}",
+        where_sql = where_clauses.join(" AND "),
+    );
+    let ids: Vec<i64> = {
+        let mut sel = tx.prepare(&sel_sql)?;
+        let rows = sel.query_map(params_from_iter(binds), |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    if ids.is_empty() {
+        tx.commit()?;
+        return Ok(ids);
+    }
+
+    {
+        let mut sync_stmt = if enqueue_sync {
+            Some(tx.prepare(
+                "INSERT INTO sync_queue(article_id, field, value)
+                 SELECT id, 'read', 1 FROM articles
+                 WHERE id = ?1 AND is_read = 0 AND article_kind <> 'ai_merged'
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = 1",
+            )?)
+        } else {
+            None
+        };
+        let mut upd_stmt =
+            tx.prepare("UPDATE articles SET is_read = 1 WHERE id = ?1 AND is_read = 0")?;
+        for &id in &ids {
+            if let Some(stmt) = sync_stmt.as_mut() {
+                stmt.execute(params![id])?;
+            }
+            upd_stmt.execute(params![id])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(ids)
+}
+
+/// Automatically mark unread articles older than `days` as read while
+/// preserving starred and read-later items. Idempotent and transactional;
+/// excludes `article_kind = 'ai_merged'` rows from `sync_queue`.
+pub fn auto_mark_read_older_than(
+    conn: &Connection,
+    days: i64,
+    enqueue_sync: bool,
+) -> AppResult<usize> {
+    if days <= 0 {
+        return Ok(0);
+    }
+    let cutoff = format!("-{days} days");
+    const EXPIRE_WHERE: &str = "is_read = 0 AND is_starred = 0 AND read_later = 0
+        AND datetime(COALESCE(published_at, fetched_at)) < datetime('now', ?1)";
+    let tx = conn.unchecked_transaction()?;
+    if enqueue_sync {
+        tx.execute(
+            &format!(
+                "INSERT INTO sync_queue(article_id, field, value)
+                 SELECT id, 'read', 1 FROM articles
+                 WHERE {EXPIRE_WHERE} AND article_kind <> 'ai_merged'
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = 1"
+            ),
+            params![cutoff],
+        )?;
+    }
+    let n = tx.execute(
+        &format!("UPDATE articles SET is_read = 1 WHERE {EXPIRE_WHERE}"),
+        params![cutoff],
     )?;
     tx.commit()?;
     Ok(n)
@@ -7992,6 +8460,26 @@ pub fn save_ai_briefing(
         },
     )?;
     Ok(row)
+}
+
+pub fn get_ai_briefing(conn: &Connection, id: i64) -> AppResult<AiBriefing> {
+    conn.query_row(
+        "SELECT id, title, scope_label, days, article_count, content, created_at
+         FROM ai_briefings WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok(AiBriefing {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                scope_label: r.get(2)?,
+                days: r.get(3)?,
+                article_count: r.get(4)?,
+                content: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        },
+    )
+    .map_err(Into::into)
 }
 
 pub fn delete_ai_briefing(conn: &Connection, id: i64) -> AppResult<()> {
@@ -10869,9 +11357,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v42 (serverless cloud sync metadata);
+        // `to_latest` now includes v43 (serverless cloud sync metadata);
         // v29's own tables are asserted below.
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -10901,7 +11389,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -10988,7 +11476,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -11077,7 +11565,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
 
         let old_index: i64 = conn
             .query_row(
@@ -11242,7 +11730,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -11263,7 +11751,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -11303,7 +11791,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -11490,7 +11978,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -11509,7 +11997,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         assert!(
             conn.prepare(
                 "SELECT article_id, lang, block_key, source_hash, translated_html
@@ -11538,16 +12026,84 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         assert!(
             conn.prepare(
                 "SELECT duration_secs, transcript_url, transcript_type,
-                        podcast_guide, podcast_deep_read
+                        podcast_guide, podcast_deep_read, chapters_url, chapters_json
                  FROM articles LIMIT 0"
             )
             .is_ok(),
-            "v38 adds podcast duration, transcript, and study cache columns to articles"
+            "v38/v42 add podcast duration, transcript, study cache, and chapters columns to articles"
         );
+        assert!(
+            conn.prepare(
+                "SELECT article_id, url, file_path, mime_type, total_bytes, downloaded_bytes,
+                        status, error, created_at, updated_at, last_accessed_at, completed_at
+                 FROM podcast_downloads LIMIT 0"
+            )
+            .is_ok(),
+            "v42 adds podcast_downloads table"
+        );
+    }
+
+    #[test]
+    fn v42_migration_adds_chapters_columns_and_podcast_downloads_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 41).unwrap();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/pod.xml",
+            None,
+            "Pod",
+            None,
+            SourceType::Podcast,
+            None,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title) VALUES (?1, 'g1', 'Existing Episode')",
+            params![feed_id],
+        )
+        .unwrap();
+        let article_id = conn.last_insert_rowid();
+
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 43);
+
+        let before = get_article(&conn, article_id).unwrap();
+        assert_eq!(before.chapters_url, None);
+        assert_eq!(before.chapters_json, None);
+
+        let json = r#"[{"startSec":0,"title":"Intro"},{"startSec":120,"title":"Topic"}]"#;
+        set_article_chapters(&conn, article_id, json).unwrap();
+        let after = get_article(&conn, article_id).unwrap();
+        assert_eq!(after.chapters_json.as_deref(), Some(json));
+
+        let dl = upsert_podcast_download(
+            &conn,
+            article_id,
+            "https://example.com/ep1.mp3",
+            "/tmp/ep1.mp3",
+            Some("audio/mpeg"),
+            Some(1024),
+        )
+        .unwrap();
+        assert_eq!(dl.status, "downloading");
+        update_podcast_download_progress(&conn, article_id, 512, Some(1024)).unwrap();
+        let done =
+            complete_podcast_download(&conn, article_id, "/tmp/ep1.mp3", Some("audio/mpeg"), 1024)
+                .unwrap();
+        assert_eq!(done.status, "completed");
+        assert_eq!(done.downloaded_bytes, 1024);
+        assert_eq!(total_completed_podcast_download_bytes(&conn).unwrap(), 1024);
+        let removed_path = delete_podcast_download(&conn, article_id).unwrap();
+        assert_eq!(removed_path.as_deref(), Some("/tmp/ep1.mp3"));
+        assert!(get_podcast_download(&conn, article_id).unwrap().is_none());
     }
 
     #[test]
@@ -11559,7 +12115,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         assert!(
             conn.prepare(
                 "SELECT article_id, position_secs, duration_secs, updated_at
@@ -11579,7 +12135,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         assert!(
             conn.prepare(
                 "SELECT feed_id, script_name, args, timeout_secs
@@ -11609,7 +12165,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         let feed = feed_by_id(&conn, 1).unwrap().unwrap();
         assert_eq!(feed.title, "Existing");
         assert_eq!(feed.consecutive_failures, 0);
@@ -11620,21 +12176,21 @@ mod tests {
     }
 
     #[test]
-    fn migration_v42_applies_cleanly_from_v41() {
+    fn migration_v43_applies_cleanly_from_v42() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        MIGRATIONS.to_version(&mut conn, 41).unwrap();
+        MIGRATIONS.to_version(&mut conn, 42).unwrap();
         MIGRATIONS.to_latest(&mut conn).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 42);
+        assert_eq!(version, 43);
         assert!(
             conn.prepare(
                 "SELECT domain, record_key, deleted_at FROM cloud_sync_tombstones LIMIT 0"
             )
             .is_ok(),
-            "v42 creates cloud_sync_tombstones"
+            "v43 creates cloud_sync_tombstones"
         );
         assert!(
             conn.prepare(
@@ -11642,14 +12198,14 @@ mod tests {
                  FROM cloud_sync_article_timestamps LIMIT 0"
             )
             .is_ok(),
-            "v42 creates cloud_sync_article_timestamps"
+            "v43 creates cloud_sync_article_timestamps"
         );
         assert!(
             conn.prepare(
                 "SELECT domain, local_id, sync_key, updated_at FROM cloud_sync_entity_meta LIMIT 0"
             )
             .is_ok(),
-            "v42 creates cloud_sync_entity_meta"
+            "v43 creates cloud_sync_entity_meta"
         );
     }
 
@@ -11817,7 +12373,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43,
+            40, 41, 42, 43, 44,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -11829,7 +12385,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(42)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(43)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -11841,27 +12397,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 43 {
+            if version == 44 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 43).unwrap();
+                conn.pragma_update(None, "user_version", 44).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 43 {
+            if version == 44 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    43
+                    44
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    42
+                    43
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -15612,6 +16168,234 @@ mod tests {
             .query_row("SELECT count(*) FROM sync_queue", [], |r| r.get(0))
             .unwrap();
         assert_eq!(queued, 0);
+    }
+
+    #[test]
+    fn mark_all_read_ids_and_undo_sync_queue_exclude_ai_merged() {
+        let (conn, aid1) = test_db();
+        let feed_id: i64 = conn
+            .query_row("SELECT feed_id FROM articles WHERE id = ?1", [aid1], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let aid_read = seed_dedup_article(&conn, feed_id, "already-read", "Read", "-1 hours", true);
+        let aid_merged = seed_dedup_article(&conn, feed_id, "merged", "Digest", "-2 hours", false);
+        conn.execute(
+            "UPDATE articles SET article_kind = 'ai_merged' WHERE id = ?1",
+            [aid_merged],
+        )
+        .unwrap();
+
+        let mut changed = mark_all_read_ids(&conn, &ArticleQuery::All, true).unwrap();
+        changed.sort_unstable();
+        assert_eq!(changed, vec![aid1, aid_merged]);
+
+        // Only non-ai_merged newly-read rows land in sync_queue with value = 1.
+        let sync_rows: Vec<(i64, i64)> = conn
+            .prepare(
+                "SELECT article_id, value FROM sync_queue WHERE field = 'read' ORDER BY article_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(sync_rows, vec![(aid1, 1)]);
+
+        // Undo reverts only the exact changed IDs and updates sync_queue to 0 (excluding ai_merged).
+        let restored = set_articles_read(&conn, &changed, false, true).unwrap();
+        assert_eq!(restored, 2);
+
+        let is_read_already: i64 = conn
+            .query_row(
+                "SELECT is_read FROM articles WHERE id = ?1",
+                [aid_read],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_read_already, 1, "already-read article must stay read");
+
+        let sync_after: Vec<(i64, i64)> = conn
+            .prepare(
+                "SELECT article_id, value FROM sync_queue WHERE field = 'read' ORDER BY article_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(sync_after, vec![(aid1, 0)]);
+    }
+
+    #[test]
+    fn mark_direction_read_respects_sort_order_and_filters() {
+        let (conn, _seed) = test_db();
+        conn.execute("DELETE FROM articles", []).unwrap();
+        let feed1: i64 = conn
+            .query_row("SELECT id FROM feeds LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let feed2 = insert_feed(
+            &conn,
+            "https://other.example/rss",
+            None,
+            "Other",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        // Newest-first order: a4 (-1h) > a3 (-2h) > a2 (-3h) > a1 (-4h)
+        let a1 = seed_dedup_article(&conn, feed1, "g1", "Oldest", "-4 hours", false);
+        let a2 = seed_dedup_article(&conn, feed1, "g2", "Mid1", "-3 hours", false);
+        let a3 = seed_dedup_article(&conn, feed1, "g3", "Mid2", "-2 hours", false);
+        let a4 = seed_dedup_article(&conn, feed1, "g4", "Newest", "-1 hours", false);
+        let other = seed_dedup_article(&conn, feed2, "g5", "OtherFeed", "-30 minutes", false);
+
+        // Newest-first: Above a2 in feed1 should mark a3 and a4 (not a2, not a1, not other).
+        let mut above_newest = mark_direction_read(
+            &conn,
+            &ArticleQuery::Feed(feed1),
+            false,
+            false,
+            None,
+            a2,
+            MarkDirection::Above,
+            true,
+        )
+        .unwrap();
+        above_newest.sort_unstable();
+        assert_eq!(above_newest, vec![a3, a4]);
+
+        // Undo so all are unread again.
+        set_articles_read(&conn, &above_newest, false, false).unwrap();
+
+        // Oldest-first: Below a2 in feed1 should mark a3 and a4 (newer items sit below in oldest-first).
+        let mut below_oldest = mark_direction_read(
+            &conn,
+            &ArticleQuery::Feed(feed1),
+            false,
+            true,
+            None,
+            a2,
+            MarkDirection::Below,
+            false,
+        )
+        .unwrap();
+        below_oldest.sort_unstable();
+        assert_eq!(below_oldest, vec![a3, a4]);
+
+        // Oldest-first: Above a2 in feed1 should mark only a1.
+        let above_oldest = mark_direction_read(
+            &conn,
+            &ArticleQuery::Feed(feed1),
+            false,
+            true,
+            None,
+            a2,
+            MarkDirection::Above,
+            false,
+        )
+        .unwrap();
+        assert_eq!(above_oldest, vec![a1]);
+
+        // Other feed remained completely untouched.
+        let other_read: i64 = conn
+            .query_row("SELECT is_read FROM articles WHERE id = ?1", [other], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(other_read, 0);
+    }
+
+    #[test]
+    fn batch_star_and_read_later_update_state_and_sync_queue() {
+        let (conn, a1) = test_db();
+        let feed_id: i64 = conn
+            .query_row("SELECT feed_id FROM articles WHERE id = ?1", [a1], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let a2 = seed_dedup_article(&conn, feed_id, "b2", "Two", "-1 hours", false);
+        let a_merged = seed_dedup_article(&conn, feed_id, "b3", "Merged", "-2 hours", false);
+        conn.execute(
+            "UPDATE articles SET article_kind = 'ai_merged' WHERE id = ?1",
+            [a_merged],
+        )
+        .unwrap();
+
+        let starred_ids = set_articles_starred(&conn, &[a1, a2, a_merged], true, true).unwrap();
+        assert_eq!(starred_ids.len(), 3);
+        let queued_star: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sync_queue WHERE field = 'starred' AND value = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued_star, 2, "ai_merged must be excluded from sync_queue");
+
+        let rl_changed = set_articles_read_later(&conn, &[a1, a2], true).unwrap();
+        assert_eq!(rl_changed, 2);
+        let rl_again = set_articles_read_later(&conn, &[a1, a2], true).unwrap();
+        assert_eq!(rl_again, 0, "idempotent when already set");
+    }
+
+    #[test]
+    fn auto_mark_read_older_than_preserves_starred_and_read_later_and_is_idempotent() {
+        let (conn, _seed) = test_db();
+        conn.execute("DELETE FROM articles", []).unwrap();
+        let feed_id: i64 = conn
+            .query_row("SELECT id FROM feeds LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+
+        let old_plain = seed_dedup_article(&conn, feed_id, "old-plain", "Old", "-10 days", false);
+        let old_starred =
+            seed_dedup_article(&conn, feed_id, "old-starred", "Starred", "-10 days", false);
+        set_starred(&conn, old_starred, true).unwrap();
+        let old_later = seed_dedup_article(&conn, feed_id, "old-later", "Later", "-10 days", false);
+        set_read_later(&conn, old_later, true).unwrap();
+        let old_merged =
+            seed_dedup_article(&conn, feed_id, "old-merged", "Merged", "-10 days", false);
+        conn.execute(
+            "UPDATE articles SET article_kind = 'ai_merged' WHERE id = ?1",
+            [old_merged],
+        )
+        .unwrap();
+        let fresh = seed_dedup_article(&conn, feed_id, "fresh", "Fresh", "-2 days", false);
+
+        // Non-positive days is a safe no-op.
+        assert_eq!(auto_mark_read_older_than(&conn, 0, true).unwrap(), 0);
+        assert_eq!(auto_mark_read_older_than(&conn, -7, true).unwrap(), 0);
+
+        // 7-day expiry marks old_plain and old_merged, keeps starred/read_later/fresh unread.
+        let marked = auto_mark_read_older_than(&conn, 7, true).unwrap();
+        assert_eq!(marked, 2);
+
+        // Running again is idempotent.
+        assert_eq!(auto_mark_read_older_than(&conn, 7, true).unwrap(), 0);
+
+        let is_read = |id: i64| -> i64 {
+            conn.query_row("SELECT is_read FROM articles WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(is_read(old_plain), 1);
+        assert_eq!(is_read(old_merged), 1);
+        assert_eq!(is_read(old_starred), 0);
+        assert_eq!(is_read(old_later), 0);
+        assert_eq!(is_read(fresh), 0);
+
+        // Sync queue gets old_plain only (ai_merged excluded).
+        let queued: Vec<i64> = conn
+            .prepare("SELECT article_id FROM sync_queue WHERE field = 'read' AND value = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(queued, vec![old_plain]);
     }
 
     // ── AI dedup: commit / undo / retention protection ────────────────

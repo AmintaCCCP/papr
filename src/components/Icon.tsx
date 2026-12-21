@@ -20,6 +20,7 @@ export type IconName =
   | "plus"
   | "check"
   | "check-all"
+  | "check-square"
   | "sort"
   | "sparkle"
   | "sparkle-fill"
@@ -205,6 +206,13 @@ export default function Icon({
       return (
         <svg aria-hidden="true" {...p}>
           <path d="M18 6 7 17l-5-5M22 10l-7.5 7.5L13 16" />
+        </svg>
+      );
+    case "check-square":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <rect x="3" y="3" width="18" height="18" rx="3" />
+          <path d="m8.5 12.2 2.4 2.4 4.8-5.2" />
         </svg>
       );
     case "sort":

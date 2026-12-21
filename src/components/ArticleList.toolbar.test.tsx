@@ -18,7 +18,7 @@ const h = vi.hoisted(() => ({
   listFeeds: vi.fn(async () => []),
   listArticles: vi.fn(async () => []),
   articleIndex: vi.fn(async () => null),
-  markAllRead: vi.fn(async () => 0),
+  markAllRead: vi.fn(async () => [] as number[]),
   setSetting: vi.fn(async () => {}),
 }));
 
@@ -83,7 +83,7 @@ describe("ArticleList toolbar controls", () => {
     const toolbar = container.querySelector(".list-toolbar");
     const toolbarActions = toolbar?.querySelector(".list-toolbar-actions");
     expect(toolbarActions).toBeTruthy();
-    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(4);
+    expect(toolbarActions!.querySelectorAll(".list-meta-btn").length).toBe(5);
     expect(toggle.closest(".list-toolbar")).toBe(toolbar);
     expect(dedupBtn!.closest(".list-toolbar")).toBe(toolbar);
     expect(toggle.getAttribute("aria-pressed")).toBe("false");

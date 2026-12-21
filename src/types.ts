@@ -224,6 +224,39 @@ export interface PodcastTranscriptResult {
   format: string;
 }
 
+/** One structured podcast chapter from `<podcast:chapters>` or `<psc:chapters>`
+ *  (mirrors models::PodcastChapter). */
+export interface PodcastChapter {
+  startSec: number;
+  title: string;
+  url?: string | null;
+  img?: string | null;
+}
+
+/** Persisted offline podcast download record (mirrors models::PodcastDownload). */
+export interface PodcastDownload {
+  articleId: number;
+  url: string;
+  filePath: string;
+  mimeType: string | null;
+  totalBytes: number | null;
+  downloadedBytes: number;
+  /** "downloading" | "completed" | "failed" | "cancelled" */
+  status: string;
+  error: string | null;
+  createdAt: string;
+  lastAccessedAt: string;
+}
+
+/** Progress event emitted on `"podcast-download-progress"` while downloading an episode. */
+export interface PodcastDownloadProgressEvent {
+  articleId: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  status: string;
+  error?: string | null;
+}
+
 /** Persisted cross-device podcast playback position (mirrors models::PlaybackPosition). */
 export interface PlaybackPosition {
   articleId: number;
@@ -599,6 +632,10 @@ export interface ArticleDetail {
   transcriptUrl?: string | null;
   /** MIME type of `<podcast:transcript>`, if present. */
   transcriptType?: string | null;
+  /** Podcasting 2.0 `<podcast:chapters>` JSON URL, if present. */
+  chaptersUrl?: string | null;
+  /** Cached structured chapters JSON (inline `<psc:chapters>` or fetched `<podcast:chapters>`). */
+  chaptersJson?: string | null;
   podcastGuide?: string | null;
   podcastDeepRead?: string | null;
 }
@@ -705,6 +742,8 @@ export type ArticleQuery =
   | { kind: "folder"; value: number }
   | { kind: "tag"; value: number }
   | { kind: "topic"; value: number };
+
+export type MarkDirection = "above" | "below";
 
 export type AiEvent =
   | { type: "delta"; data: string }
