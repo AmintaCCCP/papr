@@ -936,6 +936,7 @@
         "httpEndpointLabel": "MCP endpoint URL",
         "httpCopyUrl": "Copy URL",
         "httpInvalidPort": "Enter a port between 1024 and 65535.",
+        "httpErrorHint": "Choose another port and click Start server.",
         "snippetTransportLabel": "Config snippet transport",
         "snippetStdio": "stdio",
         "snippetHttp": "HTTP",

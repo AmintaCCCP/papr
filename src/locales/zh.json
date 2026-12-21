@@ -936,6 +936,7 @@
         "httpEndpointLabel": "MCP 端点 URL",
         "httpCopyUrl": "复制 URL",
         "httpInvalidPort": "请输入 1024 到 65535 之间的端口号。",
+        "httpErrorHint": "请选择其他端口并点击启动服务器。",
         "snippetTransportLabel": "配置片段传输方式",
         "snippetStdio": "stdio",
         "snippetHttp": "HTTP",
