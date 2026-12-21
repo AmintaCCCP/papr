@@ -1,0 +1,53 @@
+name: Prune Actions caches
+
+# GitHub Actions caps repository cache storage at 10 GiB and evicts LRU once
+# full. Each Cargo.lock update writes ~3.0 GiB of Rust caches across CI and
+# Build on main, so keeping multiple generations quickly saturates the budget.
+#
+# This workflow runs after CI, Build, and Release completions (plus daily on a
+# schedule or manual dispatch) using the default branch's definition so stale
+# branch runs cannot pin superseded main caches via fallback restores.
+
+on:
+  workflow_run:
+    workflows: ["CI", "Build", "Release"]
+    types: [completed]
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Log planned cache deletions without deleting
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: read
+
+# Serialize prune runs without cancelling an active run mid-deletion.
+concurrency:
+  group: cache-prune
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prune superseded and stale Actions caches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          set -euo pipefail
+          args=(--repo "$REPO")
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python3 scripts/prune-actions-caches.py "${args[@]}"
