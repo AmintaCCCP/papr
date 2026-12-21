@@ -249,6 +249,8 @@ pub struct AppState {
     pub db_path: PathBuf,
     /// On-disk directory for offline embedding model files.
     pub models_dir: PathBuf,
+    /// On-disk directory for cached offline podcast episodes.
+    pub podcast_cache_dir: PathBuf,
     /// Shared HTTP client (connection pooling) for all feed fetching. Held
     /// behind an `RwLock` so the network settings (proxy, timeout) can rebuild
     /// it without an app restart. The lock is only ever held to clone the
@@ -275,6 +277,8 @@ pub struct AppState {
     ai_cancels: std::sync::Mutex<AiCancelMap>,
     /// Active podcast ASR transcription and model download runs, keyed by run_id.
     asr_cancels: std::sync::Mutex<HashMap<String, Arc<CancelSignal>>>,
+    /// Active offline podcast episode downloads, keyed by article_id.
+    podcast_download_cancels: std::sync::Mutex<HashMap<i64, Arc<CancelSignal>>>,
     /// Single-flight lock for AI deduplication runs: `compare_exchange(false,
     /// true)` admits exactly one run at a time; the command releases it through
     /// a RAII guard, so early errors, cancellation and panics can never strand
@@ -287,6 +291,10 @@ pub struct AppState {
     pub web_server: std::sync::Mutex<Option<crate::web_server::WebServerHandle>>,
     /// Serializes web server start/stop operations so rapid restarts never race.
     pub web_server_lock: Mutex<()>,
+    /// Running loopback-only media server handle for offline cached podcast playback.
+    pub local_media_server: std::sync::Mutex<Option<crate::web_server::LocalMediaServerHandle>>,
+    /// Serializes lazy startup of the loopback media server.
+    pub local_media_lock: Mutex<()>,
     /// Running local MCP Streamable HTTP server handle, if started.
     pub mcp_server: std::sync::Mutex<Option<crate::mcp_server::McpHttpServerHandle>>,
     /// Serializes MCP HTTP server start/stop operations.
@@ -309,6 +317,7 @@ impl AppState {
         db: DbPool,
         db_path: PathBuf,
         models_dir: PathBuf,
+        podcast_cache_dir: PathBuf,
         http: Client,
         engine: Arc<EngineManager>,
         embeddings: Arc<EmbeddingManager>,
@@ -317,16 +326,20 @@ impl AppState {
             db,
             db_path,
             models_dir,
+            podcast_cache_dir,
             http: RwLock::new(http),
             refresh_lock: Mutex::new(()),
             engine,
             pending_deep_link: std::sync::Mutex::new(None),
             ai_cancels: std::sync::Mutex::new(HashMap::new()),
             asr_cancels: std::sync::Mutex::new(HashMap::new()),
+            podcast_download_cancels: std::sync::Mutex::new(HashMap::new()),
             dedup_running: Arc::new(AtomicBool::new(false)),
             dedup_web_job: std::sync::Mutex::new(None),
             web_server: std::sync::Mutex::new(None),
             web_server_lock: Mutex::new(()),
+            local_media_server: std::sync::Mutex::new(None),
+            local_media_lock: Mutex::new(()),
             mcp_server: std::sync::Mutex::new(None),
             mcp_server_lock: Mutex::new(()),
             yt_embed: std::sync::Mutex::new(None),
@@ -431,6 +444,41 @@ impl AppState {
         if let Some(current) = map.get(run_id) {
             if Arc::ptr_eq(current, sig) {
                 map.remove(run_id);
+            }
+        }
+    }
+
+    pub fn register_podcast_download(&self, article_id: i64) -> Arc<CancelSignal> {
+        let sig = Arc::new(CancelSignal::new());
+        let mut map = self
+            .podcast_download_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.insert(article_id, Arc::clone(&sig)) {
+            prev.cancel();
+        }
+        sig
+    }
+
+    pub fn cancel_podcast_download(&self, article_id: i64) {
+        if let Some(sig) = self
+            .podcast_download_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&article_id)
+        {
+            sig.cancel();
+        }
+    }
+
+    pub fn finish_podcast_download(&self, article_id: i64, sig: &Arc<CancelSignal>) {
+        let mut map = self
+            .podcast_download_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = map.get(&article_id) {
+            if Arc::ptr_eq(current, sig) {
+                map.remove(&article_id);
             }
         }
     }

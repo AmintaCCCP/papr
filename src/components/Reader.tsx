@@ -41,8 +41,8 @@ import {
   formatDurationBadge,
   formatTimestamp,
   linkifyTimestampsInHtml,
-  parseChaptersFromShowNotes,
   parseTranscriptCuesFromHtml,
+  resolvePodcastChapters,
 } from "../lib/podcast";
 import { formatAsrEngineSummary, getCloudAsrPreset } from "../lib/podcastAsr";
 import {
@@ -1642,10 +1642,131 @@ function Reader({ onToast }: Props) {
   const hasPodcastTranscript = podcastCues.length > 0;
   const canLoadPodcastTranscript =
     Boolean(a?.transcriptUrl) && !hasPodcastTranscript;
-  const podcastChapters = useMemo(
-    () => (primaryAudioTrack ? parseChaptersFromShowNotes(a?.contentHtml) : []),
-    [primaryAudioTrack, a?.contentHtml],
-  );
+  const { data: fetchedStructuredChapters } = useQuery({
+    queryKey: ["podcast-chapters", a?.id, a?.chaptersUrl],
+    queryFn: () =>
+      a && typeof api.fetchPodcastChapters === "function"
+        ? api.fetchPodcastChapters(a.id)
+        : Promise.resolve([]),
+    enabled: Boolean(
+      primaryAudioTrack &&
+        a?.chaptersUrl &&
+        !a?.chaptersJson &&
+        typeof api.fetchPodcastChapters === "function",
+    ),
+    staleTime: 10 * 60_000,
+  });
+
+  const podcastChapters = useMemo(() => {
+    if (!primaryAudioTrack) return [];
+    return resolvePodcastChapters({
+      fetchedChapters: fetchedStructuredChapters,
+      chaptersJson: a?.chaptersJson,
+      showNotesHtml: a?.contentHtml,
+    }).chapters;
+  }, [
+    primaryAudioTrack,
+    fetchedStructuredChapters,
+    a?.chaptersJson,
+    a?.contentHtml,
+  ]);
+
+  useEffect(() => {
+    if (a?.id != null && podcastChapters.length > 0) {
+      usePlayer.getState().setTrackChapters(a.id, podcastChapters);
+    }
+  }, [a?.id, podcastChapters]);
+
+  const { data: podcastDownload } = useQuery({
+    queryKey: ["podcast-download", a?.id],
+    queryFn: () =>
+      a && typeof api.getPodcastDownload === "function"
+        ? api.getPodcastDownload(a.id)
+        : Promise.resolve(null),
+    enabled: Boolean(
+      primaryAudioTrack &&
+        a?.id != null &&
+        typeof api.getPodcastDownload === "function",
+    ),
+    staleTime: 30_000,
+  });
+
+  const [downloadProgress, setDownloadProgress] = useState<{
+    articleId: number;
+    downloadedBytes: number;
+    totalBytes: number | null;
+    status: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!primaryAudioTrack || a?.id == null) {
+      setDownloadProgress(null);
+      return;
+    }
+    const targetId = a.id;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    listen<{
+      articleId: number;
+      downloadedBytes: number;
+      totalBytes: number | null;
+      status: string;
+    }>("podcast-download-progress", (event) => {
+      if (!active || event.payload.articleId !== targetId) return;
+      if (
+        event.payload.status === "completed" ||
+        event.payload.status === "failed" ||
+        event.payload.status === "cancelled"
+      ) {
+        setDownloadProgress(null);
+        void qc.invalidateQueries({ queryKey: ["podcast-download", targetId] });
+      } else {
+        setDownloadProgress(event.payload);
+      }
+    })
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [primaryAudioTrack, a?.id, qc]);
+
+  const startPodcastDownload = useMutation({
+    mutationFn: (articleId: number) => api.downloadPodcastEpisode(articleId),
+    onSuccess: (_res, articleId) => {
+      setDownloadProgress(null);
+      void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      onToast(t("reader.podcastDownloadedToast"));
+    },
+    onError: (err, articleId) => {
+      setDownloadProgress(null);
+      void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      onToast(errorText(err));
+    },
+  });
+
+  const cancelPodcastDownloadMut = useMutation({
+    mutationFn: (articleId: number) => api.cancelPodcastDownload(articleId),
+    onSettled: (_res, _err, articleId) => {
+      setDownloadProgress(null);
+      void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+    },
+  });
+
+  const deletePodcastDownloadMut = useMutation({
+    mutationFn: (articleId: number) => api.deletePodcastDownload(articleId),
+    onSuccess: (_res, articleId) => {
+      void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      onToast(t("reader.podcastCacheDeletedToast"));
+    },
+    onError: (err) => {
+      onToast(errorText(err));
+    },
+  });
   const prefs = useUi((s) => s.prefs);
   const [podcastView, setPodcastView] = useState<PodcastTab>("shownotes");
   const [chaptersOpen, setChaptersOpen] = useState(false);
@@ -1927,6 +2048,7 @@ function Reader({ onToast }: Props) {
   const isTtsForArticle =
     playerTrack?.kind === "tts" &&
     a != null &&
+    playerTrack.articleId != null &&
     playerTrack.articleId === a.id &&
     playerTrack.bodyVersion === ttsBodyKey;
 
@@ -4716,6 +4838,10 @@ function Reader({ onToast }: Props) {
                 src: e.url,
                 artwork: a.imageUrl,
                 durationSecs: a.durationSecs ?? null,
+                chapters:
+                  i === 0 && podcastChapters.length > 0
+                    ? podcastChapters
+                    : undefined,
               };
               const isQueued = playerQueue.some((q) => q.articleId === a.id);
               const durBadge =
@@ -4761,7 +4887,77 @@ function Reader({ onToast }: Props) {
                       </span>
                     </button>
 
-                    {i === 0 && podcastChapters.length >= 2 && (
+                    {i === 0 &&
+                      typeof api.downloadPodcastEpisode === "function" &&
+                      (() => {
+                        const isDownloading =
+                          startPodcastDownload.isPending ||
+                          downloadProgress?.status === "downloading" ||
+                          podcastDownload?.status === "downloading";
+                        const isCached =
+                          !isDownloading &&
+                          podcastDownload?.status === "completed";
+                        const pct =
+                          downloadProgress?.totalBytes &&
+                          downloadProgress.totalBytes > 0
+                            ? Math.min(
+                                100,
+                                Math.round(
+                                  (downloadProgress.downloadedBytes /
+                                    downloadProgress.totalBytes) *
+                                    100,
+                                ),
+                              )
+                            : null;
+                        if (isDownloading) {
+                          return (
+                            <button
+                              type="button"
+                              className="episode-action-btn active"
+                              onClick={() =>
+                                cancelPodcastDownloadMut.mutate(a.id)
+                              }
+                              title={t("reader.podcastCancelDownload")}
+                            >
+                              <Icon name="x" size={12} />
+                              <span>
+                                {pct !== null
+                                  ? t("reader.podcastDownloadingPct", { pct })
+                                  : t("reader.podcastDownloading")}
+                              </span>
+                            </button>
+                          );
+                        }
+                        if (isCached) {
+                          return (
+                            <button
+                              type="button"
+                              className="episode-action-btn active"
+                              onClick={() =>
+                                deletePodcastDownloadMut.mutate(a.id)
+                              }
+                              disabled={deletePodcastDownloadMut.isPending}
+                              title={t("reader.podcastRemoveOffline")}
+                            >
+                              <Icon name="check" size={12} />
+                              <span>{t("reader.podcastOfflineReady")}</span>
+                            </button>
+                          );
+                        }
+                        return (
+                          <button
+                            type="button"
+                            className="episode-action-btn"
+                            onClick={() => startPodcastDownload.mutate(a.id)}
+                            title={t("reader.podcastDownloadOffline")}
+                          >
+                            <Icon name="download" size={12} />
+                            <span>{t("reader.podcastDownload")}</span>
+                          </button>
+                        );
+                      })()}
+
+                    {i === 0 && podcastChapters.length > 0 && (
                       <div
                         className="podcast-chapters-wrap"
                         ref={chaptersWrapRef}

@@ -6,6 +6,7 @@
 // positions, Up Next queue, and sleep timer state.
 
 import { create } from "zustand";
+import type { PodcastChapter } from "./types";
 
 export interface AudioTrack {
   kind: "audio";
@@ -20,19 +21,23 @@ export interface AudioTrack {
   artwork?: string | null;
   /** Optional known episode duration in seconds. */
   durationSecs?: number | null;
+  /** Optional resolved episode chapters for quick chapter jumping in PlayerBar. */
+  chapters?: PodcastChapter[];
 }
 
 export interface TtsTrack {
   kind: "tts";
-  /** The article being read aloud — lets the player deep-link back. */
-  articleId: number;
+  /** The article being read aloud — lets the player deep-link back to Reader. */
+  articleId?: number;
+  /** The AI briefing being read aloud — lets the player deep-link back to AIBriefingView. */
+  briefingId?: number;
   title: string;
   feedTitle: string;
-  /** Ordered spoken sentences extracted from the visible article body. */
+  /** Ordered spoken sentences extracted from the visible body. */
   sentences: string[];
   /** Optional BCP-47 language hint for voice selection. */
   lang?: string;
-  /** Body snapshot key so Reader only highlights when the displayed body matches. */
+  /** Body snapshot key so Reader / AIBriefingView only highlights when the displayed body matches. */
   bodyVersion: string;
 }
 
@@ -109,6 +114,8 @@ interface PlayerState {
   jumpToSentence: (index: number) => void;
   setVoiceUri: (uri: string) => void;
   setAutoScroll: (enabled: boolean) => void;
+  /** Update chapters on the active audio track when chapters resolve asynchronously. */
+  setTrackChapters: (articleId: number, chapters: PodcastChapter[]) => void;
   /** Stop playback and tear the player down. */
   close: () => void;
 }
@@ -239,6 +246,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       cur &&
       cur.kind === "tts" &&
       cur.articleId === track.articleId &&
+      cur.briefingId === track.briefingId &&
       cur.bodyVersion === track.bodyVersion
     ) {
       set((s) => ({ playing: !s.playing }));
@@ -446,6 +454,13 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     localStorage.setItem(AUTO_SCROLL_KEY, String(enabled));
     set({ autoScroll: enabled });
   },
+  setTrackChapters: (articleId, chapters) =>
+    set((s) => {
+      if (s.track?.kind !== "audio" || s.track.articleId !== articleId) {
+        return s;
+      }
+      return { track: { ...s.track, chapters } };
+    }),
   close: () =>
     set((s) => ({
       track: null,

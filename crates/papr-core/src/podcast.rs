@@ -8,7 +8,7 @@ use crate::db::NewArticle;
 use crate::error::{AppError, AppResult};
 use crate::ingestion::fetch;
 use crate::ingestion::parse::ParsedFeed;
-use crate::models::{Enclosure, PodcastSearchResult, PodcastTranscriptCue};
+use crate::models::{Enclosure, PodcastChapter, PodcastSearchResult, PodcastTranscriptCue};
 use crate::sanitize;
 use crate::youtube::{decode_entities, format_timestamp};
 use reqwest::Client;
@@ -397,6 +397,8 @@ pub fn parse_xiaoyuzhou_html(html: &str, page_url: &str) -> AppResult<ParsedFeed
             duration_secs,
             transcript_url: None,
             transcript_type: None,
+            chapters_url: None,
+            chapters_json: None,
         });
     }
 
@@ -590,6 +592,8 @@ pub struct PodcastItemMeta {
     pub image_url: Option<String>,
     pub transcript_url: Option<String>,
     pub transcript_type: Option<String>,
+    pub chapters_url: Option<String>,
+    pub chapters_json: Option<String>,
 }
 
 /// Podcasting 2.0 / iTunes metadata extracted from a raw RSS XML document.
@@ -708,6 +712,13 @@ fn extract_podcast_xml_metadata_str(xml: &str) -> PodcastXmlMeta {
             .and_then(|s| parse_itunes_duration(&s));
         let image_url = extract_itunes_image(item_xml);
         let (transcript_url, transcript_type) = extract_best_transcript(item_xml, item_lower);
+        let chapters_url = extract_best_chapters_url(item_xml, item_lower);
+        let psc_chapters = extract_psc_chapters(item_xml, item_lower);
+        let chapters_json = if psc_chapters.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&psc_chapters).ok()
+        };
 
         meta.items.push(PodcastItemMeta {
             guid,
@@ -716,6 +727,8 @@ fn extract_podcast_xml_metadata_str(xml: &str) -> PodcastXmlMeta {
             image_url,
             transcript_url,
             transcript_type,
+            chapters_url,
+            chapters_json,
         });
 
         cursor = body_end + "</item>".len();
@@ -797,6 +810,140 @@ fn extract_best_transcript(item_xml: &str, item_lower: &str) -> (Option<String>,
     }
 
     best
+}
+
+fn rank_chapters_format(mime: Option<&str>, url: &str) -> u8 {
+    let m = mime.unwrap_or("").trim().to_ascii_lowercase();
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    if m.contains("json+chapters") {
+        3
+    } else if m.contains("json") || path.ends_with(".json") {
+        2
+    } else {
+        1
+    }
+}
+
+/// Extract the best `<podcast:chapters url="..." type="...">` link in an RSS `<item>`.
+fn extract_best_chapters_url(item_xml: &str, item_lower: &str) -> Option<String> {
+    let mut best_rank = 0u8;
+    let mut best: Option<String> = None;
+    let mut cursor = 0;
+
+    while let Some(start) = find_tag_start(item_lower, "podcast:chapters", cursor) {
+        let Some(end_rel) = item_lower[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        let tag = &item_xml[start..end];
+        if let Some(url) = parse_xml_attr(tag, "url")
+            .map(|s| decode_entities(&s))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let mime = parse_xml_attr(tag, "type");
+            let rank = rank_chapters_format(mime.as_deref(), &url);
+            if rank > best_rank {
+                best_rank = rank;
+                best = Some(url);
+            }
+        }
+        cursor = end;
+    }
+
+    best
+}
+
+/// Parse a Podlove Simple Chapters / NPT timestamp (`HH:MM:SS.mmm`, `MM:SS.mmm`,
+/// `SS.mmm`, or `HH:MM:SS`) into non-negative seconds.
+pub fn parse_chapter_timestamp(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim().replace(',', ".");
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains(':') {
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        let secs = match parts.as_slice() {
+            [m, s] => {
+                let mins: f64 = m.trim().parse().ok()?;
+                let s_val: f64 = s.trim().parse().ok()?;
+                mins * 60.0 + s_val
+            }
+            [h, m, s] => {
+                let hrs: f64 = h.trim().parse().ok()?;
+                let mins: f64 = m.trim().parse().ok()?;
+                let s_val: f64 = s.trim().parse().ok()?;
+                hrs * 3600.0 + mins * 60.0 + s_val
+            }
+            _ => return None,
+        };
+        (secs.is_finite() && secs >= 0.0).then_some(secs)
+    } else {
+        let secs: f64 = trimmed.parse().ok()?;
+        (secs.is_finite() && secs >= 0.0).then_some(secs)
+    }
+}
+
+/// Extract inline Podlove Simple Chapters (`<psc:chapters> ... <psc:chapter ... /> ... </psc:chapters>`)
+/// from an RSS `<item>`, sorted chronologically by `start_sec`.
+fn extract_psc_chapters(item_xml: &str, item_lower: &str) -> Vec<PodcastChapter> {
+    let Some(block_start) = find_tag_start(item_lower, "psc:chapters", 0) else {
+        return Vec::new();
+    };
+    let Some(open_end_rel) = item_lower[block_start..].find('>') else {
+        return Vec::new();
+    };
+    let body_start = block_start + open_end_rel + 1;
+    let body_end = item_lower[body_start..]
+        .find("</psc:chapters>")
+        .map(|rel| body_start + rel)
+        .unwrap_or(item_xml.len());
+
+    let slice_xml = &item_xml[body_start..body_end];
+    let slice_lower = &item_lower[body_start..body_end];
+    let mut chapters = Vec::new();
+    let mut cursor = 0;
+
+    while let Some(start) = find_tag_start(slice_lower, "psc:chapter", cursor) {
+        let Some(end_rel) = slice_lower[start..].find('>') else {
+            break;
+        };
+        let end = start + end_rel + 1;
+        let tag = &slice_xml[start..end];
+        if let (Some(raw_start), Some(raw_title)) =
+            (parse_xml_attr(tag, "start"), parse_xml_attr(tag, "title"))
+        {
+            let title = decode_entities(&raw_title).trim().to_string();
+            if !title.is_empty() {
+                if let Some(start_sec) = parse_chapter_timestamp(&raw_start) {
+                    let url = parse_xml_attr(tag, "href")
+                        .map(|s| decode_entities(&s).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let img = parse_xml_attr(tag, "image")
+                        .map(|s| decode_entities(&s).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    chapters.push(PodcastChapter {
+                        start_sec,
+                        title,
+                        url,
+                        img,
+                    });
+                }
+            }
+        }
+        cursor = end;
+    }
+
+    chapters.sort_by(|a, b| {
+        a.start_sec
+            .partial_cmp(&b.start_sec)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    chapters
 }
 
 fn parse_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
@@ -1230,6 +1377,86 @@ pub async fn fetch_and_parse_transcript(
     Ok((html, grouped))
 }
 
+/// Parse a Podcasting 2.0 JSON chapters document
+/// (`{ "version": "1.2.0", "chapters": [{ "startTime": 0, "title": "Intro", ... }] }`)
+/// or a canonical array of `PodcastChapter` objects.
+/// Chapters with `"toc": false` are omitted per the Podcasting 2.0 specification.
+pub fn parse_podcast_chapters_json(input: &str) -> AppResult<Vec<PodcastChapter>> {
+    let v: Value = serde_json::from_str(input.trim_start_matches('\u{feff}'))
+        .map_err(|e| AppError::other(format!("invalid chapters JSON: {e}")))?;
+
+    let items = v
+        .get("chapters")
+        .and_then(Value::as_array)
+        .or_else(|| v.as_array())
+        .ok_or_else(|| AppError::other("chapters JSON missing 'chapters' array"))?;
+
+    let mut chapters = Vec::with_capacity(items.len());
+    for item in items {
+        if item.get("toc").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let start_sec = item
+            .get("startTime")
+            .or_else(|| item.get("startSec"))
+            .or_else(|| item.get("start"))
+            .and_then(|val| {
+                val.as_f64()
+                    .filter(|s| s.is_finite() && *s >= 0.0)
+                    .or_else(|| val.as_str().and_then(parse_chapter_timestamp))
+            });
+        let title = item
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (Some(start_sec), Some(title)) = (start_sec, title) else {
+            continue;
+        };
+        let url = item
+            .get("url")
+            .or_else(|| item.get("href"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let img = item
+            .get("img")
+            .or_else(|| item.get("image"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        chapters.push(PodcastChapter {
+            start_sec,
+            title: title.to_string(),
+            url,
+            img,
+        });
+    }
+
+    chapters.sort_by(|a, b| {
+        a.start_sec
+            .partial_cmp(&b.start_sec)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(chapters)
+}
+
+/// Fetch an external Podcasting 2.0 `<podcast:chapters>` JSON document and return
+/// both the canonical serialized JSON string and the parsed chapters list.
+pub async fn fetch_and_parse_chapters(
+    client: &Client,
+    chapters_url: &str,
+) -> AppResult<(String, Vec<PodcastChapter>)> {
+    let (bytes, ct, _) = fetch::get(client, chapters_url).await?;
+    let body = fetch::decode_html(&bytes, ct.as_deref());
+    let chapters = parse_podcast_chapters_json(&body)?;
+    let canonical_json = serde_json::to_string(&chapters)
+        .map_err(|e| AppError::other(format!("serialize chapters: {e}")))?;
+    Ok((canonical_json, chapters))
+}
+
 /// Build grounded plain-text context for AI Episode Guide (导读) and Deep Read (精读)
 /// prompts by combining episode metadata, show notes, and `[mm:ss]`-stamped
 /// transcript lines. Truncates safely on UTF-8 char boundaries at `max_chars`.
@@ -1614,5 +1841,87 @@ mod tests {
         assert_eq!(json_cues[0].start_sec, 12.5);
         assert_eq!(json_cues[0].speaker.as_deref(), Some("Host"));
         assert_eq!(json_cues[0].text, "Today we talk about Rust.");
+    }
+
+    #[test]
+    fn extracts_podcast_chapters_url_and_inline_psc_chapters() {
+        let rss = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"
+             xmlns:podcast="https://podcastindex.org/namespace/1.0"
+             xmlns:psc="http://podlove.org/simple-chapters">
+          <channel>
+            <title>Chapters Show</title>
+            <item>
+              <guid>ep-json-chapters</guid>
+              <title>External Chapters</title>
+              <podcast:chapters url="https://example.com/ep1.chapters.json" type="application/json+chapters" />
+            </item>
+            <item>
+              <guid>ep-psc-chapters</guid>
+              <title>Inline Podlove Chapters</title>
+              <psc:chapters version="1.2">
+                <psc:chapter start="00:05:30.500" title="Deep Dive &amp; Demo" href="https://example.com/demo" image="https://example.com/demo.png" />
+                <psc:chapter start="00:00:00" title="Intro" />
+                <psc:chapter start="01:02:03" title="Outro" />
+              </psc:chapters>
+            </item>
+          </channel>
+        </rss>"#;
+
+        let meta = extract_podcast_xml_metadata(rss);
+        assert_eq!(meta.items.len(), 2);
+
+        // Item 0: Podcasting 2.0 external JSON chapters link
+        assert_eq!(
+            meta.items[0].chapters_url.as_deref(),
+            Some("https://example.com/ep1.chapters.json")
+        );
+        assert!(meta.items[0].chapters_json.is_none());
+
+        // Item 1: Inline Podlove Simple Chapters sorted chronologically
+        assert!(meta.items[1].chapters_url.is_none());
+        let raw_json = meta.items[1]
+            .chapters_json
+            .as_deref()
+            .expect("psc:chapters serialized to json");
+        let parsed: Vec<PodcastChapter> = serde_json::from_str(raw_json).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].start_sec, 0.0);
+        assert_eq!(parsed[0].title, "Intro");
+        assert_eq!(parsed[1].start_sec, 330.5);
+        assert_eq!(parsed[1].title, "Deep Dive & Demo");
+        assert_eq!(parsed[1].url.as_deref(), Some("https://example.com/demo"));
+        assert_eq!(
+            parsed[1].img.as_deref(),
+            Some("https://example.com/demo.png")
+        );
+        assert_eq!(parsed[2].start_sec, 3723.0);
+        assert_eq!(parsed[2].title, "Outro");
+    }
+
+    #[test]
+    fn parses_podcasting_2_0_chapters_json_and_filters_hidden_toc() {
+        let json = r#"{
+            "version": "1.2.0",
+            "chapters": [
+                { "startTime": 120.5, "title": "Main Topic", "url": "https://example.com/topic" },
+                { "startTime": 60, "title": "Ad Read", "toc": false },
+                { "startTime": 0, "title": "Welcome", "img": "https://example.com/intro.jpg" }
+            ]
+        }"#;
+        let chapters = parse_podcast_chapters_json(json).unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].start_sec, 0.0);
+        assert_eq!(chapters[0].title, "Welcome");
+        assert_eq!(
+            chapters[0].img.as_deref(),
+            Some("https://example.com/intro.jpg")
+        );
+        assert_eq!(chapters[1].start_sec, 120.5);
+        assert_eq!(chapters[1].title, "Main Topic");
+        assert_eq!(
+            chapters[1].url.as_deref(),
+            Some("https://example.com/topic")
+        );
     }
 }
