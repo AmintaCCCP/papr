@@ -7,8 +7,8 @@
 // crate paths so the rest of the app keeps referring to `crate::db`,
 // `crate::ingestion`, etc. unchanged.
 pub use papr_core::{
-    ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp, mcp_setup, models, opml,
-    podcast_asr, sanitize, search, sync, topics, triage,
+    ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp, mcp_setup, media_cache,
+    models, opml, podcast_asr, sanitize, search, sync, topics, triage,
 };
 
 mod ai_pipelines;
@@ -152,10 +152,15 @@ pub fn run() {
                 .app_cache_dir()
                 .unwrap_or_else(|_| db_path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf())
                 .join("podcast-cache");
+            let scripts_dir = app.path().app_data_dir()?.join("scripts");
             let embeddings = std::sync::Arc::new(embeddings::EmbeddingManager::new(
                 models_dir.clone(),
                 http.clone(),
             ));
+
+            // Bounded on-disk image cache under the app data directory.
+            let media_cache_dir = app.path().app_data_dir()?.join("media-cache");
+            let media_cache = std::sync::Arc::new(media_cache::MediaCache::new(media_cache_dir));
 
             let pool = db::DbPool::from_connections(conn, readers);
             app.manage(AppState::new(
@@ -163,9 +168,11 @@ pub fn run() {
                 db_path.clone(),
                 models_dir,
                 podcast_cache_dir,
+                scripts_dir,
                 http,
                 engine,
                 embeddings,
+                media_cache,
             ));
 
             // ── papr:// deep links (feature F6) ───────────────────────
@@ -341,6 +348,11 @@ pub fn run() {
             commands::add_html_selector_feed,
             commands::get_html_selector_recipe,
             commands::update_html_selector_recipe,
+            commands::list_custom_scripts,
+            commands::preview_custom_script_feed,
+            commands::add_custom_script_feed,
+            commands::get_custom_script_config,
+            commands::update_custom_script_config,
             commands::search_feed_directory,
             commands::search_podcasts,
             commands::delete_feed,
@@ -423,6 +435,8 @@ pub fn run() {
             commands::ai_translate,
             commands::translate_article_preview,
             commands::storage_stats,
+            commands::clear_media_cache,
+            commands::prune_media_cache,
             commands::search_articles_hybrid,
             commands::get_related_articles,
             commands::embedding_get_status,

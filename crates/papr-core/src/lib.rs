@@ -23,6 +23,7 @@ pub mod fonts;
 pub mod ingestion;
 pub mod mcp;
 pub mod mcp_setup;
+pub mod media_cache;
 pub mod models;
 pub mod opml;
 pub mod podcast;

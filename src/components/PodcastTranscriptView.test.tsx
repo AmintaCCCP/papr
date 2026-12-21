@@ -359,4 +359,149 @@ describe("PodcastTranscriptView", () => {
     );
     expect(dispatchSpy).toHaveBeenCalled();
   });
+
+  it("shows inline alert, Retry, and one-click ASR fallback when official transcript fetch fails", () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    const onLoadOfficial = vi.fn();
+    const onStartAsr = vi.fn();
+    const dispatchSpy = vi.spyOn(window, "dispatchEvent");
+
+    render(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={[]}
+          audioTrack={track}
+          translationMode="original"
+          translatedBlocks={{}}
+          scrollContainerRef={scrollRef}
+          hasOfficialTranscript={true}
+          onLoadOfficialTranscript={onLoadOfficial}
+          officialTranscriptError="HTTP 404 Not Found"
+          onStartAsr={onStartAsr}
+        />
+      </div>,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toBe("HTTP 404 Not Found");
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onLoadOfficial).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Transcribe Audio" }));
+    expect(onStartAsr).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Transcription Settings" }),
+    );
+    expect(dispatchSpy).toHaveBeenCalled();
+  });
+
+  it("shows missing config warning and settings button on failed official transcript when cloud ASR needs config", () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    const onLoadOfficial = vi.fn();
+    const onStartAsr = vi.fn();
+    const dispatchSpy = vi.spyOn(window, "dispatchEvent");
+
+    render(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={[]}
+          audioTrack={track}
+          translationMode="original"
+          translatedBlocks={{}}
+          scrollContainerRef={scrollRef}
+          hasOfficialTranscript={true}
+          onLoadOfficialTranscript={onLoadOfficial}
+          officialTranscriptError="Could not load an official transcript from this episode's RSS feed"
+          asrNeedsConfig={true}
+          onStartAsr={onStartAsr}
+        />
+      </div>,
+    );
+
+    expect(screen.getByRole("alert").textContent).toMatch(
+      /Could not load an official transcript/i,
+    );
+    expect(
+      screen.getByText(/Cloud ASR needs an API key before transcribing/i),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "Transcribe Audio" }),
+    ).toBeNull();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Transcription Settings" }),
+    );
+    expect(dispatchSpy).toHaveBeenCalled();
+  });
+
+  it("keeps showing live ASR progress and fallback ASR error when episode also has official transcript", () => {
+    const scrollRef = createRef<HTMLDivElement>();
+    const onCancelAsr = vi.fn();
+    const onLoadOfficial = vi.fn();
+    const onStartAsr = vi.fn();
+
+    const { rerender } = render(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={[]}
+          audioTrack={track}
+          translationMode="original"
+          translatedBlocks={{}}
+          scrollContainerRef={scrollRef}
+          hasOfficialTranscript={true}
+          onLoadOfficialTranscript={onLoadOfficial}
+          officialTranscriptError="HTTP 403 Forbidden"
+          asrEngineLabel="Local · Qwen3-ASR 0.6B"
+          asrRunning={true}
+          asrProgress={{
+            runId: "asr-fallback-1",
+            stage: "transcribing",
+            progress: 0.55,
+            elapsedSecs: 9,
+          }}
+          onStartAsr={onStartAsr}
+          onCancelAsr={onCancelAsr}
+        />
+      </div>,
+    );
+
+    expect(screen.getByText("Local · Qwen3-ASR 0.6B")).toBeTruthy();
+    expect(screen.getByRole("progressbar")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(onCancelAsr).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <div ref={scrollRef}>
+        <PodcastTranscriptView
+          articleId={501}
+          cues={[]}
+          audioTrack={track}
+          translationMode="original"
+          translatedBlocks={{}}
+          scrollContainerRef={scrollRef}
+          hasOfficialTranscript={true}
+          onLoadOfficialTranscript={onLoadOfficial}
+          officialTranscriptError="HTTP 403 Forbidden"
+          asrRunning={false}
+          asrError="Could not decode podcast audio: invalid stream"
+          onStartAsr={onStartAsr}
+          onCancelAsr={onCancelAsr}
+        />
+      </div>,
+    );
+
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts.map((el) => el.textContent)).toContain(
+      "Could not decode podcast audio: invalid stream",
+    );
+    expect(
+      screen.getByRole("button", { name: "Transcribe Audio" }),
+    ).toBeTruthy();
+  });
 });

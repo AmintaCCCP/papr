@@ -5,6 +5,7 @@ use papr_core::ai::CancelSignal;
 use papr_core::db::{self, DbPool};
 use papr_core::embeddings::EmbeddingManager;
 use papr_core::ingestion::rsshub::engine::EngineManager;
+use papr_core::media_cache::MediaCache;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::future::Future;
@@ -251,6 +252,8 @@ pub struct AppState {
     pub models_dir: PathBuf,
     /// On-disk directory for cached offline podcast episodes.
     pub podcast_cache_dir: PathBuf,
+    /// On-disk directory confining user-supplied custom feed scripts.
+    pub scripts_dir: PathBuf,
     /// Shared HTTP client (connection pooling) for all feed fetching. Held
     /// behind an `RwLock` so the network settings (proxy, timeout) can rebuild
     /// it without an app restart. The lock is only ever held to clone the
@@ -308,6 +311,10 @@ pub struct AppState {
     /// Offline embedding engine + model download/status. Shared with the
     /// background indexer and every search/related command.
     pub embeddings: Arc<EmbeddingManager>,
+    /// Bounded SHA-256-keyed on-disk cache for fetched article images.
+    pub media_cache: Arc<MediaCache>,
+    /// Single-flight guard for background full-text and media prefetch passes.
+    pub prefetch_running: Arc<AtomicBool>,
     /// Coalesces Dock badge and menu-bar tray refreshes behind a trailing idle
     /// timer for single-article read bursts, with immediate flush for bulk ops.
     pub unread_surfaces: Arc<UnreadSurfaceCoordinator>,
@@ -315,20 +322,24 @@ pub struct AppState {
 
 impl AppState {
     /// Build the shared state.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: DbPool,
         db_path: PathBuf,
         models_dir: PathBuf,
         podcast_cache_dir: PathBuf,
+        scripts_dir: PathBuf,
         http: Client,
         engine: Arc<EngineManager>,
         embeddings: Arc<EmbeddingManager>,
+        media_cache: Arc<MediaCache>,
     ) -> Self {
         Self {
             db,
             db_path,
             models_dir,
             podcast_cache_dir,
+            scripts_dir,
             http: RwLock::new(http),
             refresh_lock: Mutex::new(()),
             engine,
@@ -348,6 +359,8 @@ impl AppState {
             yt_embed: std::sync::Mutex::new(None),
             yt_embed_lock: Mutex::new(()),
             embeddings,
+            media_cache,
+            prefetch_running: Arc::new(AtomicBool::new(false)),
             unread_surfaces: Arc::new(UnreadSurfaceCoordinator::default()),
         }
     }
