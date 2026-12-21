@@ -2073,7 +2073,11 @@ const ArticleListRow = memo(function ArticleListRow({
           // engine), so it gets no source badge.
           feed.sourceType !== "rsshub" && (
             <span className="src-badge">
-              {feed.sourceType === "html_selector" ? "web" : feed.sourceType}
+              {feed.sourceType === "html_selector"
+                ? "web"
+                : feed.sourceType === "custom_script"
+                  ? "script"
+                  : feed.sourceType}
             </span>
           )
         )}

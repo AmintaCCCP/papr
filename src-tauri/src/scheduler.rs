@@ -125,6 +125,7 @@ pub async fn refresh_all(
         &state.db,
         &client,
         Some(state.engine.as_ref()),
+        Some(state.scripts_dir.as_path()),
         scope,
         |event| {
             // Emit incremental sidebar updates as HTTP RSS feeds land so

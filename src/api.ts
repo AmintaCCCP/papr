@@ -14,6 +14,9 @@ import type {
   ArticlePreviewTranslation,
   ArticleQuery,
   ArticleSummary,
+  CustomScriptConfig,
+  CustomScriptListResponse,
+  CustomScriptPreviewResponse,
   DedupEvent,
   DiscoveryResult,
   EmbeddingIndexStatus,
@@ -169,6 +172,21 @@ export const updateHtmlSelectorRecipe = (
   feedId: number,
   recipe: HtmlSelectorRecipe,
 ) => invoke<Feed>("update_html_selector_recipe", { feedId, recipe });
+export const listCustomScripts = () =>
+  invoke<CustomScriptListResponse>("list_custom_scripts");
+export const previewCustomScriptFeed = (config: CustomScriptConfig) =>
+  invoke<CustomScriptPreviewResponse>("preview_custom_script_feed", { config });
+export const addCustomScriptFeed = (
+  title: string | null,
+  config: CustomScriptConfig,
+  folderId: number | null,
+) => invoke<Feed>("add_custom_script_feed", { title, config, folderId });
+export const getCustomScriptConfig = (feedId: number) =>
+  invoke<CustomScriptConfig>("get_custom_script_config", { feedId });
+export const updateCustomScriptConfig = (
+  feedId: number,
+  config: CustomScriptConfig,
+) => invoke<Feed>("update_custom_script_config", { feedId, config });
 /**
  * Discover feeds matching a query — curated directory + live page scrape.
  * `lang` is the UI language; the curated directory is scoped to it so the
