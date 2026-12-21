@@ -125,7 +125,7 @@
     "scriptGuideTitle": "脚本编写指南与示例模板",
     "scriptGuideSubtitle": "运行环境、标准输出格式、资源限制与可直接复制的模板",
     "scriptGuideRuntimeHeading": "运行环境与输入",
-    "scriptGuideRuntimeInterpreters": "支持 .py（python3/python）、.sh（sh）、.ps1（pwsh/powershell）、.js（node）、.rb（ruby）或 PATH / 可执行文件。",
+    "scriptGuideRuntimeInterpreters": "支持 .py（python3/python）、.sh（sh）、.ps1（pwsh/powershell）、.js（node）、.rb（ruby）或直接运行的可执行文件（Unix 需可执行权限与 shebang）。",
     "scriptGuideRuntimeArgs": "命令行参数按单/双引号拆分后直接传入 argv，不会调用 Shell。",
     "scriptGuideRuntimeEnv": "工作目录固定为 Papr 的脚本目录；标准输入（stdin）为关闭状态。",
     "scriptGuideOutputHeading": "输出格式与限制",

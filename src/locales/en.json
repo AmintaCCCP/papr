@@ -125,7 +125,7 @@
     "scriptGuideTitle": "Script authoring guide & examples",
     "scriptGuideSubtitle": "Runtime inputs, stdout format, limits, and starter templates",
     "scriptGuideRuntimeHeading": "Runtime & inputs",
-    "scriptGuideRuntimeInterpreters": "Supported files: .py (python3/python), .sh (sh), .ps1 (pwsh/powershell), .js (node), .rb (ruby), or executable binaries on PATH.",
+    "scriptGuideRuntimeInterpreters": "Supported files: .py (python3/python), .sh (sh), .ps1 (pwsh/powershell), .js (node), .rb (ruby), or executable files run directly (needs executable bit and shebang on Unix).",
     "scriptGuideRuntimeArgs": "Arguments are parsed with single/double quotes and passed directly as argv — no shell is invoked.",
     "scriptGuideRuntimeEnv": "Working directory is Papr's scripts folder; stdin is closed (/dev/null).",
     "scriptGuideOutputHeading": "Output format & limits",

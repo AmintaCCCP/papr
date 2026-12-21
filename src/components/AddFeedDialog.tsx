@@ -194,7 +194,8 @@ export default function AddFeedDialog({
 
   const copyScriptsDir = async (dir: string) => {
     try {
-      await navigator.clipboard?.writeText(dir);
+      if (!navigator.clipboard?.writeText) return;
+      await navigator.clipboard.writeText(dir);
       setScriptDirCopied(true);
       if (scriptDirCopyTimerRef.current !== null) {
         window.clearTimeout(scriptDirCopyTimerRef.current);

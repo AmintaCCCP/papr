@@ -107,7 +107,8 @@ export default function CustomScriptGuide() {
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard?.writeText(template.code);
+      if (!navigator.clipboard?.writeText) return;
+      await navigator.clipboard.writeText(template.code);
       setCopied(true);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
@@ -135,7 +136,7 @@ export default function CustomScriptGuide() {
         type="button"
         className="script-guide-toggle"
         aria-expanded={open}
-        aria-controls={panelId}
+        aria-controls={open ? panelId : undefined}
         onClick={() => setOpen((prev) => !prev)}
       >
         <span className="script-guide-toggle-left">

@@ -125,7 +125,7 @@
     "scriptGuideTitle": "スクリプト作成ガイドとテンプレート",
     "scriptGuideSubtitle": "実行環境、標準出力形式、制限事項、サンプルコード",
     "scriptGuideRuntimeHeading": "実行環境と入力",
-    "scriptGuideRuntimeInterpreters": "対応ファイル: .py（python3/python）、.sh（sh）、.ps1（pwsh/powershell）、.js（node）、.rb（ruby）、または実行可能ファイル。",
+    "scriptGuideRuntimeInterpreters": "対応ファイル: .py（python3/python）、.sh（sh）、.ps1（pwsh/powershell）、.js（node）、.rb（ruby）、または直接実行される実行可能ファイル（Unix では実行権限と shebang が必要）。",
     "scriptGuideRuntimeArgs": "引数は単一/二重引用符で分割され、シェルを介さず直接 argv に渡されます。",
     "scriptGuideRuntimeEnv": "作業ディレクトリは Papr の scripts フォルダ、stdin は閉じられます（/dev/null）。",
     "scriptGuideOutputHeading": "出力形式と制限",
