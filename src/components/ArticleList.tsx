@@ -1802,12 +1802,13 @@ export function resetRecoveredThumbCache() {
  *  renders without a thumbnail rather than showing a generic placeholder. */
 export function CardThumb({ article }: { article: ArticleSummary }) {
   const imageUrl = article.imageUrl;
-  const cachedInitial = imageUrl
-    ? (recoveredThumbCache.get(imageUrl) ?? null)
-    : null;
-  const [recoveredSrc, setRecoveredSrc] = useState<string | null>(
-    cachedInitial,
-  );
+  const [recovered, setRecovered] = useState<{
+    url: string;
+    src: string;
+  } | null>(() => {
+    const cached = imageUrl ? recoveredThumbCache.get(imageUrl) : undefined;
+    return imageUrl && cached ? { url: imageUrl, src: cached } : null;
+  });
   const [broken, setBroken] = useState(false);
   const retriedUrlRef = useRef<string | null>(null);
   const activeUrlRef = useRef<string | null>(imageUrl);
@@ -1818,13 +1819,14 @@ export function CardThumb({ article }: { article: ArticleSummary }) {
   useEffect(() => {
     setBroken(false);
     retriedUrlRef.current = null;
-    setRecoveredSrc(
-      imageUrl ? (recoveredThumbCache.get(imageUrl) ?? null) : null,
-    );
+    const cached = imageUrl ? recoveredThumbCache.get(imageUrl) : undefined;
+    setRecovered(imageUrl && cached ? { url: imageUrl, src: cached } : null);
   }, [imageUrl]);
 
   if (!imageUrl || broken) return null;
 
+  // Ignore a recovered image belonging to the previous recycled row.
+  const recoveredSrc = recovered?.url === imageUrl ? recovered.src : null;
   const src = recoveredSrc ?? imageUrl;
 
   const handleError = () => {
@@ -1846,7 +1848,7 @@ export function CardThumb({ article }: { article: ArticleSummary }) {
         const dataUrl = imageDataUrl(targetUrl, buf);
         rememberRecoveredThumb(targetUrl, dataUrl);
         if (activeUrlRef.current === targetUrl) {
-          setRecoveredSrc(dataUrl);
+          setRecovered({ url: targetUrl, src: dataUrl });
         }
       })
       .catch(() => {
