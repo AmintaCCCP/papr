@@ -314,6 +314,7 @@ pub struct AppState {
 
 impl AppState {
     /// Build the shared state.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: DbPool,
         db_path: PathBuf,
