@@ -87,14 +87,14 @@ jobs:
                 frontend=true
                 rust=true
                 ;;
-              .github/workflows/* | scripts/check-workflow-pinning.py)
+              .github/workflows/* | scripts/*.py)
                 workflows=true
                 ;;
               src-tauri/mobile-web/*)
                 frontend=true
                 rust=true
                 ;;
-              src/* | extension/* | public/* | scripts/*.js | scripts/*.mjs | scripts/*.ts | scripts/*.cjs | index.html | package.json | pnpm-lock.yaml | biome.json | tsconfig.json | tsconfig.node.json | vite.config.ts | vitest.config.ts)
+              src/* | extension/* | public/* | scripts/*.js | scripts/*.mjs | scripts/*.ts | scripts/*.cjs | index.html | package.json | pnpm-lock.yaml | biome.json | tsconfig*.json | vite.config.ts | vitest.config.ts)
                 frontend=true
                 ;;
               Cargo.toml | Cargo.lock | crates/* | src-tauri/*)
@@ -127,6 +127,9 @@ jobs:
 
       - name: Check GitHub Actions SHA pinning
         run: python3 scripts/check-workflow-pinning.py
+
+      - name: Run Python script unit tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
 
       - name: Install pnpm
         if: needs.changes.outputs.frontend == 'true'
@@ -198,7 +201,51 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Lint (clippy)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
+
+      # ubuntu-latest (Ubuntu 24.04, glibc 2.39) satisfies ort 2.0.0-rc.15's
+      # glibc >= 2.38 requirement, so verify papr-core's opt-in
+      # `builtin-embeddings` feature compiles, lints, and passes tests here.
+      - name: Check builtin-embeddings feature
+        run: cargo check --locked -p papr-core --all-targets --features builtin-embeddings
+
+      - name: Lint builtin-embeddings feature (clippy)
+        run: cargo clippy --locked -p papr-core --all-targets --features builtin-embeddings -- -D warnings
+
+      - name: Test builtin-embeddings feature
+        run: cargo test --locked -p papr-core --features builtin-embeddings
+
+  # Non-Linux check for papr-core and papr-cli: verifies #[cfg(windows)] code
+  # paths and papr-cli's target-enabled `builtin-embeddings` dependency graph
+  # without requiring GTK/WebKit or scarce hosted macOS runners.
+  rust-windows:
+    name: Check Rust CLI (Windows)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: .
+          key: ci-windows-cli
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check core and CLI (Windows)
+        run: cargo check --locked -p papr-core -p papr-cli --all-targets
+
+      - name: Test CLI (Windows)
+        run: cargo test --locked -p papr-cli
