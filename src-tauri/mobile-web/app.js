@@ -1,6 +1,4 @@
-(function () {
-  "use strict";
-
+(() => {
   if (window.navigator.standalone === true) {
     document.documentElement.classList.add("is-standalone");
   }
@@ -28,6 +26,8 @@
       highlights: "高亮笔记",
       highlightsEmpty: "还没有保存的高亮笔记",
       highlightsLoadError: "无法加载高亮笔记",
+      highlightNoteTitle: "高亮笔记",
+      highlightNotFound: "在当前视图中未能定位到该高亮原文",
       backToTop: "回到顶部",
       readingProgress: "阅读进度",
       summarize: "总结",
@@ -169,6 +169,8 @@
       highlights: "Highlights",
       highlightsEmpty: "No highlights saved yet",
       highlightsLoadError: "Couldn't load highlights",
+      highlightNoteTitle: "Highlight Note",
+      highlightNotFound: "Couldn't locate this highlight in the current view",
       backToTop: "Back to top",
       readingProgress: "Reading progress",
       summarize: "Summary",
@@ -316,6 +318,9 @@
       highlights: "ハイライト",
       highlightsEmpty: "保存されたハイライトはありません",
       highlightsLoadError: "ハイライトを読み込めませんでした",
+      highlightNoteTitle: "ハイライトのメモ",
+      highlightNotFound:
+        "現在の表示ではこのハイライトの位置を見つけられませんでした",
       backToTop: "先頭に戻る",
       readingProgress: "読書進捗",
       summarize: "要約",
@@ -558,6 +563,8 @@
     hasMore: false,
     loadingList: false,
     currentArticle: null,
+    articleHighlights: [],
+    unmatchedHighlightId: null,
     translationMode: "original",
     translating: false,
     summarizing: false,
@@ -1327,6 +1334,12 @@
     $("typo-align-label").textContent = tr("typoAlign");
     $("typo-reset-btn").textContent = tr("typoReset");
     $("typo-close-btn").textContent = tr("close");
+    if ($("hl-note-sheet-title")) {
+      $("hl-note-sheet-title").textContent = tr("highlightNoteTitle");
+    }
+    if ($("hl-note-sheet-close")) {
+      $("hl-note-sheet-close").textContent = tr("close");
+    }
     document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
       const f = btn.dataset.font;
       btn.textContent =
@@ -1359,6 +1372,7 @@
       ["reader-fulltext-btn", "extractFulltext"],
       ["reader-prev-btn", "prevArticle"],
       ["reader-next-btn", "nextArticle"],
+      ["reader-hl-fallback-close", "close"],
     ]) {
       const el = $(id);
       if (!el) continue;
@@ -1946,6 +1960,341 @@
     topBtn.classList.toggle("hidden", !showTop);
   }
 
+  const HIGHLIGHT_COLOR_KEYS = new Set([
+    "yellow",
+    "green",
+    "blue",
+    "pink",
+    "purple",
+  ]);
+
+  function normalizeHighlightColor(color) {
+    return HIGHLIGHT_COLOR_KEYS.has(color) ? color : "yellow";
+  }
+
+  function allOccurrences(haystack, needle) {
+    const hits = [];
+    if (!needle) return hits;
+    let from = 0;
+    for (;;) {
+      const i = haystack.indexOf(needle, from);
+      if (i === -1) break;
+      hits.push(i);
+      from = i + 1;
+    }
+    return hits;
+  }
+
+  function commonSuffixLen(a, b) {
+    let n = 0;
+    while (
+      n < a.length &&
+      n < b.length &&
+      a[a.length - 1 - n] === b[b.length - 1 - n]
+    ) {
+      n += 1;
+    }
+    return n;
+  }
+
+  function commonPrefixLen(a, b) {
+    let n = 0;
+    while (n < a.length && n < b.length && a[n] === b[n]) {
+      n += 1;
+    }
+    return n;
+  }
+
+  function highlightContextScore(text, pos, quoteLen, anchor) {
+    const prefix = anchor.prefix || "";
+    const suffix = anchor.suffix || "";
+    const before = text.slice(Math.max(0, pos - prefix.length), pos);
+    const after = text.slice(pos + quoteLen, pos + quoteLen + suffix.length);
+    return commonSuffixLen(before, prefix) + commonPrefixLen(after, suffix);
+  }
+
+  // Mirror desktop `src/lib/anchor.ts`: exact textOffset first, then best
+  // prefix/suffix context score (breaking ties by proximity to textOffset),
+  // falling back to the first occurrence of the quote.
+  function findHighlightAnchor(text, anchor) {
+    const quote =
+      anchor && typeof anchor.quote === "string" ? anchor.quote : "";
+    if (quote.length === 0) return null;
+
+    const off = typeof anchor.textOffset === "number" ? anchor.textOffset : -1;
+    if (off >= 0 && off + quote.length <= text.length) {
+      if (text.slice(off, off + quote.length) === quote) {
+        return { start: off, end: off + quote.length };
+      }
+    }
+
+    const hits = allOccurrences(text, quote);
+    if (hits.length === 0) return null;
+    if (hits.length === 1) {
+      return { start: hits[0], end: hits[0] + quote.length };
+    }
+
+    let best = hits[0];
+    let bestScore = -1;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    for (const pos of hits) {
+      const score = highlightContextScore(text, pos, quote.length, anchor);
+      const distance = off >= 0 ? Math.abs(pos - off) : pos;
+      if (
+        score > bestScore ||
+        (score === bestScore && distance < bestDistance)
+      ) {
+        best = pos;
+        bestScore = score;
+        bestDistance = distance;
+      }
+    }
+    return { start: best, end: best + quote.length };
+  }
+
+  function collectTextSpans(root) {
+    const spans = [];
+    let text = "";
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (parent && parent.closest("mark.papr-hl")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let n = walker.nextNode();
+    while (n) {
+      spans.push({ node: n, start: text.length });
+      text += n.data;
+      n = walker.nextNode();
+    }
+    return { spans, text };
+  }
+
+  function clearInlineHighlights(root) {
+    root.querySelectorAll("mark.papr-hl").forEach((mark) => {
+      const parent = mark.parentNode;
+      if (!parent) return;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+      parent.normalize();
+    });
+  }
+
+  function wrapHighlightRange(spans, start, end, group) {
+    const primary = group[0];
+    const ids = group.map((h) => h.id);
+    const color = normalizeHighlightColor(primary.color);
+    const hasNote = group.some((h) => h.note && h.note.trim());
+    const marks = [];
+    for (const span of spans) {
+      const nodeEnd = span.start + span.node.data.length;
+      if (nodeEnd <= start || span.start >= end) continue;
+
+      const localStart = Math.max(0, start - span.start);
+      const localEnd = Math.min(span.node.data.length, end - span.start);
+      if (localEnd <= localStart) continue;
+
+      const range = document.createRange();
+      range.setStart(span.node, localStart);
+      range.setEnd(span.node, localEnd);
+
+      const mark = document.createElement("mark");
+      mark.className = "papr-hl";
+      mark.dataset.hlId = String(primary.id);
+      if (ids.length > 1) mark.dataset.hlIds = ids.join(",");
+      mark.dataset.hlColor = color;
+      if (hasNote) mark.dataset.note = "1";
+      try {
+        range.surroundContents(mark);
+        marks.push(mark);
+      } catch {
+        // Ignore partial non-text boundary errors rather than breaking rendering.
+      }
+    }
+    return marks;
+  }
+
+  function applyInlineHighlights(root, highlights) {
+    if (!root) return;
+    clearInlineHighlights(root);
+    if (!Array.isArray(highlights) || highlights.length === 0) return;
+
+    const { text: initialText } = collectTextSpans(root);
+    const initialLen = new Map();
+    const groups = new Map();
+    for (const hl of highlights) {
+      const range = findHighlightAnchor(initialText, hl);
+      if (!range) continue;
+      const key = `${range.start}:${range.end}`;
+      initialLen.set(hl.id, range.end - range.start);
+      const group = groups.get(key);
+      if (group) group.push(hl);
+      else groups.set(key, [hl]);
+    }
+
+    const orderedKeys = [...groups.keys()].sort((x, y) => {
+      const gx = groups.get(x);
+      const gy = groups.get(y);
+      const dx = initialLen.get(gx[0].id) ?? Number.POSITIVE_INFINITY;
+      const dy = initialLen.get(gy[0].id) ?? Number.POSITIVE_INFINITY;
+      if (dx !== dy) return dx - dy;
+      return (
+        Math.min(...gx.map((h) => h.textOffset ?? 0)) -
+        Math.min(...gy.map((h) => h.textOffset ?? 0))
+      );
+    });
+
+    for (const key of orderedKeys) {
+      const group = groups.get(key);
+      const { spans, text } = collectTextSpans(root);
+      const resolvedByRange = new Map();
+      for (const hl of group) {
+        const range = findHighlightAnchor(text, hl);
+        if (!range) continue;
+        const rKey = `${range.start}:${range.end}`;
+        const bucket = resolvedByRange.get(rKey);
+        if (bucket) bucket.members.push(hl);
+        else
+          resolvedByRange.set(rKey, {
+            start: range.start,
+            end: range.end,
+            members: [hl],
+          });
+      }
+      const buckets = [...resolvedByRange.values()].sort(
+        (a, b) => a.end - a.start - (b.end - b.start),
+      );
+      for (const bucket of buckets) {
+        const fresh =
+          buckets.length > 1 ? collectTextSpans(root) : { spans, text };
+        const range =
+          buckets.length > 1
+            ? findHighlightAnchor(fresh.text, bucket.members[0])
+            : bucket;
+        if (range) {
+          wrapHighlightRange(
+            fresh.spans,
+            range.start,
+            range.end,
+            bucket.members,
+          );
+        }
+      }
+    }
+  }
+
+  function findHighlightMark(root, highlightId) {
+    if (!root || highlightId == null) return null;
+    const targetId = String(highlightId);
+    const marks = root.querySelectorAll("mark.papr-hl");
+    for (const mark of marks) {
+      if (mark.dataset.hlId === targetId) return mark;
+      if (
+        mark.dataset.hlIds &&
+        mark.dataset.hlIds.split(",").includes(targetId)
+      ) {
+        return mark;
+      }
+    }
+    return null;
+  }
+
+  let highlightPulseTimer = null;
+  let highlightPulseEl = null;
+  function clearHighlightPulse() {
+    if (highlightPulseTimer) {
+      clearTimeout(highlightPulseTimer);
+      highlightPulseTimer = null;
+    }
+    if (highlightPulseEl) {
+      highlightPulseEl.classList.remove("hl-mark-pulse");
+      highlightPulseEl = null;
+    }
+  }
+
+  function scrollAndPulseHighlightMark(mark) {
+    if (!mark) return;
+    clearHighlightPulse();
+    if (typeof mark.scrollIntoView === "function") {
+      mark.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    mark.classList.remove("hl-mark-pulse");
+    // Force reflow so re-jumping to the same highlight restarts the pulse.
+    void mark.offsetWidth;
+    mark.classList.add("hl-mark-pulse");
+    highlightPulseEl = mark;
+    highlightPulseTimer = setTimeout(() => {
+      mark.classList.remove("hl-mark-pulse");
+      if (highlightPulseEl === mark) highlightPulseEl = null;
+      highlightPulseTimer = null;
+    }, 1400);
+  }
+
+  function showHighlightFallback(highlight, highlightId) {
+    const banner = $("reader-hl-fallback");
+    if (!banner) return;
+    state.unmatchedHighlightId = highlightId != null ? highlightId : null;
+    const msgEl = $("reader-hl-fallback-msg");
+    if (msgEl) msgEl.textContent = tr("highlightNotFound");
+    const quoteEl = $("reader-hl-fallback-quote");
+    if (quoteEl) {
+      const quote =
+        highlight && typeof highlight.quote === "string"
+          ? highlight.quote.trim()
+          : "";
+      if (quote) {
+        quoteEl.textContent = quote;
+        quoteEl.setAttribute(
+          "data-color",
+          normalizeHighlightColor(highlight.color),
+        );
+        quoteEl.classList.remove("hidden");
+      } else {
+        quoteEl.textContent = "";
+        quoteEl.classList.add("hidden");
+      }
+    }
+    banner.classList.remove("hidden");
+  }
+
+  function hideHighlightFallback() {
+    state.unmatchedHighlightId = null;
+    const banner = $("reader-hl-fallback");
+    if (banner) banner.classList.add("hidden");
+  }
+
+  function openHighlightNoteSheet(highlights) {
+    const sheet = $("highlight-note-sheet");
+    const body = $("hl-note-sheet-body");
+    if (!sheet || !body || !Array.isArray(highlights) || !highlights.length) {
+      return;
+    }
+    $("more-sheet").classList.add("hidden");
+    $("integration-sheet").classList.add("hidden");
+    $("typography-sheet").classList.add("hidden");
+    const moreBtn = $("btn-more");
+    if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
+    const typoBtn = $("reader-typo-btn");
+    if (typoBtn) typoBtn.setAttribute("aria-expanded", "false");
+
+    body.innerHTML = highlights
+      .map((hl) => {
+        const color = escapeHtml(normalizeHighlightColor(hl.color));
+        const quote = (hl.quote || "").trim();
+        const note = (hl.note || "").trim();
+        return `<div class="hl-note-item">
+          ${quote ? `<blockquote class="hl-note-quote" data-color="${color}">${escapeHtml(quote)}</blockquote>` : ""}
+          <p class="hl-note-text">${escapeHtml(note)}</p>
+        </div>`;
+      })
+      .join("");
+    $("sheet-backdrop").classList.remove("hidden");
+    sheet.classList.remove("hidden");
+  }
+
   function renderReader() {
     const a = state.currentArticle;
     if (!a) return;
@@ -2024,6 +2373,18 @@
       ${summaryHtml}
       <div class="reader-content">${bodyHtml}</div>
     `;
+
+    const contentEl = $("reader-article").querySelector(".reader-content");
+    if (contentEl && state.articleHighlights.length > 0) {
+      applyInlineHighlights(contentEl, state.articleHighlights);
+    }
+    if (
+      state.unmatchedHighlightId != null &&
+      contentEl &&
+      findHighlightMark(contentEl, state.unmatchedHighlightId)
+    ) {
+      hideHighlightFallback();
+    }
 
     updateReaderBarLabels();
     updateReaderNav();
@@ -2238,11 +2599,13 @@
   // history.back() would leave the app instead of popping our own entry.
   let readerEntryPushed = false;
 
-  function renderReaderError(id, msg) {
+  function renderReaderError(id, msg, options) {
     state.readerError = msg;
     state.currentArticle = null;
+    state.articleHighlights = [];
     state.translating = false;
     state.summarizing = false;
+    hideHighlightFallback();
     closeAllSheets();
     updateReaderNav();
     for (const [btnId, cls] of [
@@ -2268,19 +2631,32 @@
     </div>`;
     const btn = $("reader-retry-btn");
     if (btn) {
-      btn.addEventListener("click", () => openArticle(id));
+      btn.addEventListener("click", () => openArticle(id, options));
     }
   }
 
-  async function openArticle(id) {
+  async function openArticle(id, options) {
     const seq = ++openSeq;
+    const rawTargetId =
+      options && options.targetHighlightId != null
+        ? Number(options.targetHighlightId)
+        : null;
+    const targetHighlightId =
+      rawTargetId != null && !Number.isNaN(rawTargetId) ? rawTargetId : null;
     state.lastArticleId = id;
     state.readerError = null;
+    hideHighlightFallback();
+    clearHighlightPulse();
     try {
-      const detail = await apiFetch(`/api/articles/${id}`);
+      const [detail, highlights] = await Promise.all([
+        apiFetch(`/api/articles/${id}`),
+        apiFetch(`/api/articles/${id}/highlights`).catch(() => []),
+      ]);
       if (seq !== openSeq) return;
       const wasOpen = $("reader-view").classList.contains("active");
+      const shouldMarkRead = !detail.isRead;
       state.currentArticle = detail;
+      state.articleHighlights = Array.isArray(highlights) ? highlights : [];
       state.translationMode = detail.translatedHtml
         ? hasTranslatedBlocks(detail)
           ? "bilingual"
@@ -2288,8 +2664,9 @@
         : "original";
       state.translating = false;
       state.summarizing = false;
-      $("reader-scroll").scrollTop = 0;
-      updateReaderScrollUi();
+      if (shouldMarkRead) {
+        patchLocalArticle(id, { isRead: true });
+      }
       $("reader-view").classList.add("active");
       // One history entry per reader *session*: the first open pushes, then
       // prev/next navigate inside the same entry so system back closes the
@@ -2309,11 +2686,31 @@
       }
       renderReader();
 
-      if (!detail.isRead) {
+      if (targetHighlightId != null) {
+        const contentEl = $("reader-article").querySelector(".reader-content");
+        const match = contentEl
+          ? findHighlightMark(contentEl, targetHighlightId)
+          : null;
+        if (match) {
+          scrollAndPulseHighlightMark(match);
+          updateReaderScrollUi();
+        } else {
+          $("reader-scroll").scrollTop = 0;
+          updateReaderScrollUi();
+          const fallbackHl =
+            state.articleHighlights.find((h) => h.id === targetHighlightId) ||
+            state.highlights.find((h) => h.id === targetHighlightId) ||
+            null;
+          showHighlightFallback(fallbackHl, targetHighlightId);
+        }
+      } else {
+        $("reader-scroll").scrollTop = 0;
+        updateReaderScrollUi();
+      }
+
+      if (shouldMarkRead) {
         const mutSeq = (readMutSeq.get(id) || 0) + 1;
         readMutSeq.set(id, mutSeq);
-        patchLocalArticle(id, { isRead: true });
-        renderReader();
         apiFetch(`/api/articles/${id}/read`, {
           method: "POST",
           body: JSON.stringify({ read: true }),
@@ -2340,7 +2737,7 @@
             readerEntryPushed = true;
           } catch {}
         }
-        renderReaderError(id, msg);
+        renderReaderError(id, msg, options);
       }
     }
   }
@@ -2398,9 +2795,12 @@
     // reader. Navigation inside an open reader is unaffected — every
     // openArticle call bumps openSeq itself.
     openSeq += 1;
+    clearHighlightPulse();
+    hideHighlightFallback();
     closeAllSheets();
     $("reader-view").classList.remove("active");
     state.currentArticle = null;
+    state.articleHighlights = [];
     updateReaderScrollUi();
     const hadEntry = readerHistoryEntry;
     const pushed = readerEntryPushed;
@@ -2531,7 +2931,7 @@
   const MOBILE_FONT_PROBE_BASES = ["monospace", "serif", "sans-serif"];
   const MOBILE_FONT_PROBE_TEXT = "mmmmmmmmmmlli10测试漢字";
   const mobileFontAvailabilityCache = new Map();
-  let mobileFontProbeCtx = undefined;
+  let mobileFontProbeCtx;
   let mobileFontProbeBaseWidths = null;
 
   function sanitizeCustomFont(raw) {
@@ -2785,6 +3185,8 @@
     $("more-sheet").classList.add("hidden");
     $("integration-sheet").classList.add("hidden");
     $("typography-sheet").classList.add("hidden");
+    const hlNoteSheet = $("highlight-note-sheet");
+    if (hlNoteSheet) hlNoteSheet.classList.add("hidden");
     const moreBtn = $("btn-more");
     if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
     const typoBtn = $("reader-typo-btn");
@@ -3607,7 +4009,7 @@
         sourceParts.push(h.articleTitle || tr("untitled"));
         const sourceLabel = sourceParts.join(" · ");
         const timeStr = relTime(h.createdAt);
-        return `<button type="button" class="highlight-card" data-article-id="${escapeHtml(h.articleId)}">
+        return `<button type="button" class="highlight-card" data-article-id="${escapeHtml(h.articleId)}" data-highlight-id="${escapeHtml(h.id)}">
           <blockquote class="highlight-quote" data-color="${color}">${escapeHtml(h.quote || "")}</blockquote>
           ${noteHtml}
           <div class="highlight-meta">
@@ -3640,7 +4042,7 @@
       if (toggleBtn) {
         e.stopPropagation();
         const fid = toggleBtn.getAttribute("data-folder-id");
-        const nextCollapsed = !Boolean(state.collapsedFolders[fid]);
+        const nextCollapsed = !state.collapsedFolders[fid];
         if (nextCollapsed) {
           state.collapsedFolders[fid] = true;
         } else {
@@ -3753,11 +4155,18 @@
       if (!card) return;
       const articleId = Number(card.getAttribute("data-article-id"));
       if (Number.isNaN(articleId)) return;
+      const rawHlId = card.getAttribute("data-highlight-id");
+      const targetHighlightId =
+        rawHlId !== null && rawHlId !== "" && !Number.isNaN(Number(rawHlId))
+          ? Number(rawHlId)
+          : null;
+      const openOpts =
+        targetHighlightId != null ? { targetHighlightId } : undefined;
       hideHighlights();
       if (highlightsBackPending) {
-        highlightsPendingNav = () => openArticle(articleId);
+        highlightsPendingNav = () => openArticle(articleId, openOpts);
       } else {
-        openArticle(articleId);
+        openArticle(articleId, openOpts);
       }
     });
     $("briefing-generate").addEventListener("click", generateBriefing);
@@ -3864,6 +4273,27 @@
     // citations (in article bodies, merged digests, and AI summaries) open
     // directly in the reader, while http(s) links open in a new tab.
     $("reader-article").addEventListener("click", (e) => {
+      const target = e.target;
+      if (target instanceof Element) {
+        const noteMark = target.closest("mark.papr-hl[data-note]");
+        if (noteMark) {
+          const ids = noteMark.dataset.hlIds
+            ? noteMark.dataset.hlIds
+                .split(",")
+                .map((s) => Number(s))
+                .filter((n) => !Number.isNaN(n))
+            : [Number(noteMark.dataset.hlId)].filter((n) => !Number.isNaN(n));
+          const matched = state.articleHighlights.filter(
+            (h) => ids.includes(h.id) && h.note && h.note.trim(),
+          );
+          if (matched.length > 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            openHighlightNoteSheet(matched);
+            return;
+          }
+        }
+      }
       const a = e.target.closest && e.target.closest("a[href]");
       if (!a) return;
       const href = (a.getAttribute("href") || "").trim();
@@ -4125,6 +4555,15 @@
     $("sheet-backdrop").addEventListener("click", closeAllSheets);
     $("more-sheet-cancel").addEventListener("click", closeAllSheets);
     $("sheet-cancel").addEventListener("click", closeAllSheets);
+    if ($("hl-note-sheet-close")) {
+      $("hl-note-sheet-close").addEventListener("click", closeAllSheets);
+    }
+    if ($("reader-hl-fallback-close")) {
+      $("reader-hl-fallback-close").addEventListener(
+        "click",
+        hideHighlightFallback,
+      );
+    }
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
       if (!$("pair-sheet").classList.contains("hidden")) {
@@ -4134,7 +4573,9 @@
       } else if (
         !$("more-sheet").classList.contains("hidden") ||
         !$("integration-sheet").classList.contains("hidden") ||
-        !$("typography-sheet").classList.contains("hidden")
+        !$("typography-sheet").classList.contains("hidden") ||
+        ($("highlight-note-sheet") &&
+          !$("highlight-note-sheet").classList.contains("hidden"))
       ) {
         closeAllSheets();
       } else if ($("drawer").classList.contains("open")) {
