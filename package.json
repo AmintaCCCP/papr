@@ -18,7 +18,7 @@
     "prepare": "simple-git-hooks"
   },
   "simple-git-hooks": {
-    "pre-commit": "pnpm exec biome check --staged --no-errors-on-unmatched"
+    "pre-commit": "pnpm exec biome check --staged --no-errors-on-unmatched && pnpm check:tokens && cargo fmt --all -- --check && python3 scripts/check-workflow-pinning.py"
   },
   "dependencies": {
     "@fontsource-variable/inter-tight": "^5.2.7",
