@@ -37,6 +37,7 @@ function makeHttpStatus(
     port: 14321,
     url: "http://127.0.0.1:14321/mcp",
     allowWrites: false,
+    lastError: null,
     ...overrides,
   };
 }
@@ -57,7 +58,9 @@ function makeStatus(overrides?: Partial<McpSetupStatus>): McpSetupStatus {
         needsUpdate: false,
         status: "configured",
         accessMode: "read-only",
+        transport: "stdio",
         configuredCommand: "/usr/local/bin/papr",
+        configuredUrl: null,
         configError: null,
       },
       {
@@ -70,7 +73,9 @@ function makeStatus(overrides?: Partial<McpSetupStatus>): McpSetupStatus {
         needsUpdate: false,
         status: "not-configured",
         accessMode: null,
+        transport: null,
         configuredCommand: null,
+        configuredUrl: null,
         configError: null,
       },
       {
@@ -83,7 +88,9 @@ function makeStatus(overrides?: Partial<McpSetupStatus>): McpSetupStatus {
         needsUpdate: true,
         status: "needs-update",
         accessMode: "read-only",
+        transport: "stdio",
         configuredCommand: "/old/papr",
+        configuredUrl: null,
         configError: null,
       },
       {
@@ -96,7 +103,9 @@ function makeStatus(overrides?: Partial<McpSetupStatus>): McpSetupStatus {
         needsUpdate: false,
         status: "configured",
         accessMode: null,
+        transport: null,
         configuredCommand: "/usr/local/bin/papr",
+        configuredUrl: null,
         configError: null,
       },
       {
@@ -109,7 +118,9 @@ function makeStatus(overrides?: Partial<McpSetupStatus>): McpSetupStatus {
         needsUpdate: false,
         status: "not-configured",
         accessMode: null,
+        transport: null,
         configuredCommand: null,
+        configuredUrl: null,
         configError: null,
       },
       {
@@ -122,7 +133,9 @@ function makeStatus(overrides?: Partial<McpSetupStatus>): McpSetupStatus {
         needsUpdate: false,
         status: "not-installed",
         accessMode: null,
+        transport: null,
         configuredCommand: null,
+        configuredUrl: null,
         configError: null,
       },
     ],
@@ -453,6 +466,124 @@ describe("McpClientsGroup", () => {
       expect(writeText).toHaveBeenCalledTimes(1);
       expect(writeText.mock.calls[0]?.[0]).toContain(
         '"url": "http://127.0.0.1:14321/mcp"',
+      );
+    });
+  });
+
+  it("enables MCP server Connect buttons and defaults snippet to HTTP when CLI is missing but HTTP server runs", async () => {
+    const status = makeStatus({ cliDetected: false, cliPath: null });
+    status.clients = status.clients.map((c) =>
+      c.id === "claude-desktop"
+        ? {
+            ...c,
+            transport: "http" as const,
+            configuredCommand: null,
+            configuredUrl: "http://127.0.0.1:14321/mcp",
+            accessMode: "allow-writes" as const,
+          }
+        : c,
+    );
+    h.mcpGetStatus.mockResolvedValue(status);
+    h.mcpHttpStatus.mockResolvedValue(
+      makeHttpStatus({
+        running: true,
+        port: 14321,
+        url: "http://127.0.0.1:14321/mcp",
+        allowWrites: true,
+      }),
+    );
+
+    const { container, getByText } = renderGroup();
+    await waitFor(() => {
+      expect(getByText("Running · Allow writes")).toBeTruthy();
+    });
+
+    const btn = (id: string) =>
+      container.querySelector<HTMLButtonElement>(
+        `[data-client-id="${id}"] button`,
+      );
+    // MCP server clients are enabled when local HTTP runs, even without CLI.
+    expect(btn("claude-desktop")?.disabled).toBe(false);
+    expect(btn("cursor")?.disabled).toBe(false);
+    expect(btn("windsurf")?.disabled).toBe(false);
+
+    // SessionStart hook clients remain gated on CLI detection.
+    expect(btn("claude")?.disabled).toBe(true);
+    expect(btn("codex")?.disabled).toBe(true);
+    expect(btn("opencode")?.disabled).toBe(true);
+
+    // Configured HTTP row displays transport and derived permission mode.
+    const claudeDesktopMeta = container.querySelector(
+      '[data-client-id="claude-desktop"] .mcp-client-meta',
+    );
+    expect(claudeDesktopMeta?.textContent).toContain("HTTP");
+    expect(claudeDesktopMeta?.textContent).toContain("Allow writes");
+
+    // Manual JSON snippet defaults to HTTP without clicking the HTTP tab.
+    fireEvent.click(getByText("Copy JSON config"));
+    await waitFor(() => {
+      expect(getByText(/"type": "http"/)).toBeTruthy();
+      expect(getByText(/"url": "http:\/\/127.0.0.1:14321\/mcp"/)).toBeTruthy();
+    });
+  });
+
+  it("displays inline HTTP startup error when port is in use and clears it after starting on a free port", async () => {
+    h.mcpHttpStatus.mockResolvedValue(
+      makeHttpStatus({
+        running: false,
+        port: 14321,
+        url: "http://127.0.0.1:14321/mcp",
+        lastError: "failed to bind 127.0.0.1:14321: Address already in use",
+      }),
+    );
+    h.mcpHttpStart.mockResolvedValue(
+      makeHttpStatus({
+        running: true,
+        port: 14329,
+        url: "http://127.0.0.1:14329/mcp",
+        lastError: null,
+      }),
+    );
+
+    const { getByLabelText, getByTestId, getByText, queryByTestId } =
+      renderGroup();
+    await waitFor(() => {
+      expect(getByTestId("mcp-http-error").textContent).toContain(
+        "Address already in use",
+      );
+    });
+    expect(getByTestId("mcp-http-error").textContent).toContain(
+      "Choose another port and click Start server.",
+    );
+
+    const initialStatusCalls = h.mcpGetStatus.mock.calls.length;
+    fireEvent.change(getByLabelText("Port"), { target: { value: "14329" } });
+    fireEvent.click(getByText("Start server"));
+
+    await waitFor(() => {
+      expect(queryByTestId("mcp-http-error")).toBeNull();
+      expect(getByText("http://127.0.0.1:14329/mcp")).toBeTruthy();
+      expect(h.mcpGetStatus.mock.calls.length).toBeGreaterThan(
+        initialStatusCalls,
+      );
+    });
+  });
+
+  it("surfaces HTTP errors inline even while another server keeps running", async () => {
+    h.mcpHttpStatus.mockResolvedValue(
+      makeHttpStatus({
+        running: true,
+        port: 14321,
+        url: "http://127.0.0.1:14321/mcp",
+        lastError: "failed to bind 127.0.0.1:14329: Address already in use",
+      }),
+    );
+
+    const { getByTestId, getByText } = renderGroup();
+    await waitFor(() => {
+      expect(getByText("Running · Read-only")).toBeTruthy();
+      expect(getByTestId("mcp-http-error").textContent).toContain(
+        "Address already in use",
       );
     });
   });

@@ -5670,11 +5670,6 @@ svg.spinning {
   letter-spacing: -0.02em;
   color: var(--ink);
 }
-.explore-sub {
-  margin: 3px 0 0;
-  font-size: 12.5px;
-  color: var(--muted);
-}
 .explore-close {
   flex-shrink: 0;
   display: inline-flex;
@@ -11837,6 +11832,23 @@ mark.hl-mark-pulse {
   text-overflow: ellipsis;
   white-space: nowrap;
   user-select: all;
+}
+
+.mcp-http-error {
+  margin-top: 10px;
+  margin-bottom: 0;
+}
+
+.mcp-http-error-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mcp-http-error-hint {
+  font-size: 11.5px;
+  color: var(--muted);
 }
 
 .mcp-json-toolbar {
