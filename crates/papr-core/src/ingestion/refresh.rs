@@ -45,6 +45,8 @@ pub struct RefreshSummary {
     /// Post-commit rule side effects (`notify` / `webhook`) for newly inserted
     /// articles, dispatched asynchronously after ingestion commits.
     pub post_commit_effects: Vec<db::PostCommitRuleEffect>,
+    /// Whether periodic article retention cleanup ran during this refresh.
+    pub retention_ran: bool,
 }
 
 /// Which feeds a refresh run should touch.
@@ -491,6 +493,7 @@ pub async fn refresh_core(
             new_articles: 0,
             ran: false,
             post_commit_effects: Vec::new(),
+            retention_ran: false,
         });
     }
 
@@ -910,26 +913,31 @@ pub async fn refresh_core(
     // DELETE scans the whole table, so throttle it to once per day rather than
     // running on every refresh cycle. Skip acquiring the writer lock altogether
     // when the initial read snapshot showed retention is unset or not yet due.
+    let mut retention_ran = false;
     if retention_due {
-        db.write(|conn| {
-            let retention = db::get_setting(conn, "retention_days").ok().flatten();
-            if let Some(days) = retention.and_then(|v| v.parse::<i64>().ok()) {
-                let now = chrono::Utc::now().timestamp();
-                let last_run = db::setting_parsed::<i64>(conn, "retention_last_run", 0);
-                if now - last_run >= 86_400 {
-                    match db::cleanup_old_articles(conn, days) {
-                        Ok(removed) => {
-                            if removed > 0 {
-                                log::info!("retention: removed {removed} old articles");
+        retention_ran = db
+            .write(|conn| {
+                let retention = db::get_setting(conn, "retention_days").ok().flatten();
+                if let Some(days) = retention.and_then(|v| v.parse::<i64>().ok()) {
+                    let now = chrono::Utc::now().timestamp();
+                    let last_run = db::setting_parsed::<i64>(conn, "retention_last_run", 0);
+                    if now - last_run >= 86_400 {
+                        match db::cleanup_old_articles(conn, days) {
+                            Ok(removed) => {
+                                if removed > 0 {
+                                    log::info!("retention: removed {removed} old articles");
+                                }
+                                let _ =
+                                    db::set_setting(conn, "retention_last_run", &now.to_string());
+                                return true;
                             }
-                            let _ = db::set_setting(conn, "retention_last_run", &now.to_string());
+                            Err(e) => log::warn!("retention cleanup failed: {e}"),
                         }
-                        Err(e) => log::warn!("retention cleanup failed: {e}"),
                     }
                 }
-            }
-        })
-        .await;
+                false
+            })
+            .await;
     }
 
     on_event(RefreshProgress::Finished {
@@ -939,6 +947,7 @@ pub async fn refresh_core(
         new_articles: total_new,
         ran: true,
         post_commit_effects,
+        retention_ran,
     })
 }
 
