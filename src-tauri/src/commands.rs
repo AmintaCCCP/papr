@@ -6596,6 +6596,64 @@ pub async fn freshrss_sync(app: AppHandle) -> AppResult<usize> {
     Ok(n)
 }
 
+// ─────────────────────────── serverless sync (Cloud Folder / WebDAV) ───────────────────────────
+
+#[tauri::command]
+pub async fn cloud_sync_status(app: AppHandle) -> AppResult<crate::cloud_sync::CloudSyncStatus> {
+    crate::cloud_sync::get_status(&app.state::<AppState>().db).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_detect_folders() -> AppResult<Vec<crate::cloud_sync::DetectedCloudFolder>> {
+    Ok(crate::cloud_sync::detect_cloud_folders())
+}
+
+#[tauri::command]
+pub async fn cloud_sync_pick_folder(app: AppHandle) -> AppResult<Option<String>> {
+    let Some(path) = app.dialog().file().blocking_pick_folder() else {
+        return Ok(None);
+    };
+    let path = path
+        .into_path()
+        .map_err(|e| AppError::other(format!("invalid folder path: {e}")))?;
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn cloud_sync_test(
+    app: AppHandle,
+    config: crate::cloud_sync::CloudSyncConfigInput,
+) -> AppResult<crate::cloud_sync::CloudSyncTestResult> {
+    let state = app.state::<AppState>();
+    crate::cloud_sync::test_connection(&state.db, &state.http(), &config).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_save(
+    app: AppHandle,
+    config: crate::cloud_sync::CloudSyncConfigInput,
+) -> AppResult<crate::cloud_sync::CloudSyncStatus> {
+    crate::cloud_sync::save_config(&app.state::<AppState>().db, config).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_disconnect(app: AppHandle) -> AppResult<()> {
+    crate::cloud_sync::disconnect(&app.state::<AppState>().db).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_now(app: AppHandle) -> AppResult<crate::cloud_sync::CloudSyncReport> {
+    let report = {
+        let state = app.state::<AppState>();
+        crate::cloud_sync::sync_now(&state.db, &state.http()).await?
+    };
+    if report.changes_applied > 0 {
+        let _ = app.emit("feeds-updated", 0);
+        refresh_unread_surfaces(&app).await;
+    }
+    Ok(report)
+}
+
 /// Rebuild the tray menu — used after a language change.
 #[tauri::command]
 pub async fn refresh_tray(app: AppHandle) -> AppResult<()> {

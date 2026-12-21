@@ -820,6 +820,277 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 ON ai_briefings(schedule_id, scheduled_date);
         "#,
         ),
+        // v44: Serverless delta sync metadata (WebDAV & local cloud folder).
+        // Pure-SQL tables and triggers (no UDFs) that record per-flag LWW
+        // timestamps on article state, stable sync keys + update timestamps on
+        // mutable entities, and deletion tombstones so concurrent offline edits
+        // and deletions converge deterministically across devices.
+        M::up(
+            r#"
+            CREATE TABLE cloud_sync_tombstones (
+                domain     TEXT NOT NULL,
+                record_key TEXT NOT NULL,
+                deleted_at TEXT NOT NULL,
+                PRIMARY KEY (domain, record_key)
+            );
+
+            CREATE TABLE cloud_sync_article_timestamps (
+                article_id    INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+                is_read_at    TEXT NOT NULL DEFAULT '',
+                is_starred_at TEXT NOT NULL DEFAULT '',
+                read_later_at TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE cloud_sync_entity_meta (
+                domain     TEXT NOT NULL,
+                local_id   INTEGER NOT NULL,
+                sync_key   TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (domain, local_id)
+            );
+            CREATE INDEX idx_cloud_sync_entity_meta_key
+                ON cloud_sync_entity_meta(domain, sync_key);
+
+            INSERT OR IGNORE INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+            SELECT 'rules', id, lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(created_at, 'now'))
+            FROM rules;
+
+            CREATE TRIGGER cloud_sync_articles_read_au
+            AFTER UPDATE OF is_read ON articles
+            WHEN old.is_read != new.is_read
+            BEGIN
+                INSERT INTO cloud_sync_article_timestamps(article_id, is_read_at)
+                VALUES (new.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(article_id) DO UPDATE SET is_read_at = excluded.is_read_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_articles_starred_au
+            AFTER UPDATE OF is_starred ON articles
+            WHEN old.is_starred != new.is_starred
+            BEGIN
+                INSERT INTO cloud_sync_article_timestamps(article_id, is_starred_at)
+                VALUES (new.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(article_id) DO UPDATE SET is_starred_at = excluded.is_starred_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_articles_read_later_au
+            AFTER UPDATE OF read_later ON articles
+            WHEN old.read_later != new.read_later
+            BEGIN
+                INSERT INTO cloud_sync_article_timestamps(article_id, read_later_at)
+                VALUES (new.id, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(article_id) DO UPDATE SET read_later_at = excluded.read_later_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_folders_ai
+            AFTER INSERT ON folders
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES ('folders', new.id, new.name, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+                DELETE FROM cloud_sync_tombstones WHERE domain = 'folders' AND record_key = new.name;
+            END;
+
+            CREATE TRIGGER cloud_sync_folders_au
+            AFTER UPDATE OF name, position ON folders
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                SELECT 'folders', old.name, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE old.name != new.name
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES ('folders', new.id, new.name, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+                DELETE FROM cloud_sync_tombstones WHERE domain = 'folders' AND record_key = new.name;
+            END;
+
+            CREATE TRIGGER cloud_sync_folders_ad
+            AFTER DELETE ON folders
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                VALUES ('folders', old.name, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                DELETE FROM cloud_sync_entity_meta WHERE domain = 'folders' AND local_id = old.id;
+            END;
+
+            CREATE TRIGGER cloud_sync_feeds_ai
+            AFTER INSERT ON feeds
+            WHEN new.source_type NOT IN ('newsletter', 'ai_dedup')
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES ('feeds', new.id, new.feed_url, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+                DELETE FROM cloud_sync_tombstones WHERE domain = 'feeds' AND record_key = new.feed_url;
+            END;
+
+            CREATE TRIGGER cloud_sync_feeds_au
+            AFTER UPDATE OF title, custom_title, site_url, description, favicon_url, folder_id, refresh_interval_min, auto_translate, open_mode, position ON feeds
+            WHEN new.source_type NOT IN ('newsletter', 'ai_dedup')
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES ('feeds', new.id, new.feed_url, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_feeds_ad
+            AFTER DELETE ON feeds
+            WHEN old.source_type NOT IN ('newsletter', 'ai_dedup')
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                VALUES ('feeds', old.feed_url, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                DELETE FROM cloud_sync_entity_meta WHERE domain = 'feeds' AND local_id = old.id;
+            END;
+
+            CREATE TRIGGER cloud_sync_tags_ai
+            AFTER INSERT ON tags
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES ('tags', new.id, new.name, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+                DELETE FROM cloud_sync_tombstones WHERE domain = 'tags' AND record_key = new.name;
+            END;
+
+            CREATE TRIGGER cloud_sync_tags_au
+            AFTER UPDATE OF name, color, position ON tags
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                SELECT 'tags', old.name, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                WHERE old.name != new.name
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES ('tags', new.id, new.name, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+                DELETE FROM cloud_sync_tombstones WHERE domain = 'tags' AND record_key = new.name;
+            END;
+
+            CREATE TRIGGER cloud_sync_tags_ad
+            AFTER DELETE ON tags
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                VALUES ('tags', old.name, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                DELETE FROM cloud_sync_entity_meta WHERE domain = 'tags' AND local_id = old.id;
+            END;
+
+            CREATE TRIGGER cloud_sync_article_tags_ai
+            AFTER INSERT ON article_tags
+            BEGIN
+                DELETE FROM cloud_sync_tombstones
+                WHERE domain = 'article_tags'
+                  AND record_key = (
+                      SELECT f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || t.name
+                      FROM articles a
+                      JOIN feeds f ON f.id = a.feed_id
+                      JOIN tags t ON t.id = new.tag_id
+                      WHERE a.id = new.article_id
+                  );
+            END;
+
+            CREATE TRIGGER cloud_sync_article_tags_ad
+            AFTER DELETE ON article_tags
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                SELECT 'article_tags',
+                       f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || t.name,
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                JOIN tags t ON t.id = old.tag_id
+                WHERE a.id = old.article_id
+                  AND f.source_type NOT IN ('newsletter', 'ai_dedup')
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_highlights_ai
+            AFTER INSERT ON highlights
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                SELECT 'highlights',
+                       new.id,
+                       f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || new.text_offset || char(31) || new.quote,
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                WHERE a.id = new.article_id
+                  AND f.source_type NOT IN ('newsletter', 'ai_dedup')
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+
+                DELETE FROM cloud_sync_tombstones
+                WHERE domain = 'highlights'
+                  AND record_key = (
+                      SELECT f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || new.text_offset || char(31) || new.quote
+                      FROM articles a
+                      JOIN feeds f ON f.id = a.feed_id
+                      WHERE a.id = new.article_id
+                  );
+            END;
+
+            CREATE TRIGGER cloud_sync_highlights_au
+            AFTER UPDATE OF quote, prefix, suffix, text_offset, color, note ON highlights
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                SELECT 'highlights',
+                       new.id,
+                       f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || new.text_offset || char(31) || new.quote,
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                WHERE a.id = new.article_id
+                  AND f.source_type NOT IN ('newsletter', 'ai_dedup')
+                ON CONFLICT(domain, local_id) DO UPDATE SET sync_key = excluded.sync_key, updated_at = excluded.updated_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_highlights_ad
+            AFTER DELETE ON highlights
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                SELECT 'highlights',
+                       f.feed_url || char(31) || COALESCE(NULLIF(trim(a.url), ''), a.guid) || char(31) || old.text_offset || char(31) || old.quote,
+                       strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                FROM articles a
+                JOIN feeds f ON f.id = a.feed_id
+                WHERE a.id = old.article_id
+                  AND f.source_type NOT IN ('newsletter', 'ai_dedup')
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                DELETE FROM cloud_sync_entity_meta WHERE domain = 'highlights' AND local_id = old.id;
+            END;
+
+            CREATE TRIGGER cloud_sync_rules_ai
+            AFTER INSERT ON rules
+            BEGIN
+                INSERT OR IGNORE INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES ('rules', new.id, lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
+            END;
+
+            CREATE TRIGGER cloud_sync_rules_au
+            AFTER UPDATE ON rules
+            BEGIN
+                INSERT INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
+                VALUES (
+                    'rules',
+                    new.id,
+                    COALESCE(
+                        (SELECT sync_key FROM cloud_sync_entity_meta WHERE domain = 'rules' AND local_id = new.id),
+                        lower(hex(randomblob(16)))
+                    ),
+                    strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                )
+                ON CONFLICT(domain, local_id) DO UPDATE SET updated_at = excluded.updated_at;
+            END;
+
+            CREATE TRIGGER cloud_sync_rules_ad
+            AFTER DELETE ON rules
+            BEGIN
+                INSERT INTO cloud_sync_tombstones(domain, record_key, deleted_at)
+                SELECT 'rules', sync_key, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                FROM cloud_sync_entity_meta
+                WHERE domain = 'rules' AND local_id = old.id
+                ON CONFLICT(domain, record_key) DO UPDATE SET deleted_at = excluded.deleted_at;
+                DELETE FROM cloud_sync_entity_meta WHERE domain = 'rules' AND local_id = old.id;
+            END;
+            "#,
+        ),
     ])
 });
 
@@ -11707,9 +11978,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v40 (feed health telemetry columns);
+        // `to_latest` now includes v44 (serverless cloud sync metadata);
         // v29's own tables are asserted below.
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -11739,7 +12010,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -11826,7 +12097,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -11915,7 +12186,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
 
         let old_index: i64 = conn
             .query_row(
@@ -12080,7 +12351,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -12101,7 +12372,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -12141,7 +12412,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -12328,7 +12599,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -12347,7 +12618,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT article_id, lang, block_key, source_hash, translated_html
@@ -12376,7 +12647,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT duration_secs, transcript_url, transcript_type,
@@ -12423,7 +12694,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
 
         let before = get_article(&conn, article_id).unwrap();
         assert_eq!(before.chapters_url, None);
@@ -12465,7 +12736,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT article_id, position_secs, duration_secs, updated_at
@@ -12485,7 +12756,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT feed_id, script_name, args, timeout_secs
@@ -12532,7 +12803,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         let feed = feed_by_id(&conn, 1).unwrap().unwrap();
         assert_eq!(feed.title, "Existing");
         assert_eq!(feed.consecutive_failures, 0);
@@ -12540,6 +12811,40 @@ mod tests {
         assert!(feed.last_error_class.is_none());
         assert!(feed.next_retry_at.is_none());
         assert!(feed.auto_paused_at.is_none());
+    }
+
+    #[test]
+    fn migration_v44_applies_cleanly_from_v43() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 43).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 44);
+        assert!(
+            conn.prepare(
+                "SELECT domain, record_key, deleted_at FROM cloud_sync_tombstones LIMIT 0"
+            )
+            .is_ok(),
+            "v44 creates cloud_sync_tombstones"
+        );
+        assert!(
+            conn.prepare(
+                "SELECT article_id, is_read_at, is_starred_at, read_later_at
+                 FROM cloud_sync_article_timestamps LIMIT 0"
+            )
+            .is_ok(),
+            "v44 creates cloud_sync_article_timestamps"
+        );
+        assert!(
+            conn.prepare(
+                "SELECT domain, local_id, sync_key, updated_at FROM cloud_sync_entity_meta LIMIT 0"
+            )
+            .is_ok(),
+            "v44 creates cloud_sync_entity_meta"
+        );
     }
 
     #[test]
@@ -12706,7 +13011,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44,
+            40, 41, 42, 43, 44, 45,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -12718,7 +13023,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(43)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(44)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -12730,27 +13035,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 44 {
+            if version == 45 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 44).unwrap();
+                conn.pragma_update(None, "user_version", 45).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 44 {
+            if version == 45 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    44
+                    45
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    43
+                    44
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
