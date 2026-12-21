@@ -1544,6 +1544,7 @@
     "invalidTopicThreshold": "Sensitivity must be between 0.84 and 0.90",
     "emptyTag": "Tag cannot be empty",
     "podcastNoAudio": "This episode has no audio enclosure to transcribe",
+    "podcastNoTranscript": "Could not load an official transcript from this episode's RSS feed",
     "asrCancelled": "Audio transcription was cancelled",
     "asrMissingApiKey": "Cloud ASR API key is missing — add one in Settings → Podcast & Listen",
     "asrCloudNotConfigured": "Cloud ASR endpoint is not configured — check Settings → Podcast & Listen",

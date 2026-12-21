@@ -1544,6 +1544,7 @@
     "invalidTopicThreshold": "感度は 0.84〜0.90 の範囲で指定してください",
     "emptyTag": "タグを入力してください",
     "podcastNoAudio": "このエピソードには文字起こし可能な音声ファイルがありません",
+    "podcastNoTranscript": "このエピソードの RSS フィードから有効な公式文字起こしを読み込めませんでした",
     "asrCancelled": "音声の文字起こしがキャンセルされました",
     "asrMissingApiKey": "クラウド ASR の API キーが未設定です — 「設定 → ポッドキャストとリスニング」で設定してください",
     "asrCloudNotConfigured": "クラウド ASR のエンドポイントが未設定です — 「設定 → ポッドキャストとリスニング」を確認してください",
