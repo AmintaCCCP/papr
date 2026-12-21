@@ -2,14 +2,17 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import "../i18n";
+import { sanitizeCustomFont } from "../store";
 import CustomFontPicker from "./CustomFontPicker";
 
 const { listSystemFontsMock } = vi.hoisted(() => ({
@@ -47,12 +50,65 @@ function renderPicker(
   return { ...res, onChange };
 }
 
+function SanitizedControlledPicker({
+  initialValue,
+  variant,
+  onCommit,
+}: {
+  initialValue: string;
+  variant: "popover" | "settings";
+  onCommit: (sanitized: string) => void;
+}) {
+  const [val, setVal] = useState(initialValue);
+  return (
+    <CustomFontPicker
+      value={val}
+      variant={variant}
+      onChange={(raw) => {
+        const cleaned = sanitizeCustomFont(raw);
+        onCommit(cleaned);
+        setVal(cleaned);
+      }}
+    />
+  );
+}
+
+function renderSanitizedControlledPicker(
+  initialValue = "",
+  variant: "popover" | "settings" = "settings",
+) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const onCommit = vi.fn<(sanitized: string) => void>();
+
+  const res = render(
+    <QueryClientProvider client={qc}>
+      <SanitizedControlledPicker
+        initialValue={initialValue}
+        variant={variant}
+        onCommit={onCommit}
+      />
+    </QueryClientProvider>,
+  );
+  return { ...res, onCommit };
+}
+
+function typeCharByChar(input: HTMLInputElement, text: string) {
+  let acc = input.value;
+  for (const ch of text) {
+    acc += ch;
+    fireEvent.change(input, { target: { value: acc } });
+  }
+}
+
 describe("CustomFontPicker", () => {
   beforeEach(() => {
     listSystemFontsMock.mockReset();
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
   });
 
@@ -88,17 +144,19 @@ describe("CustomFontPicker", () => {
     ).toBeTruthy();
     expect(screen.queryByRole("option", { name: "PingFang SC" })).toBeNull();
 
-    // Clicking a font selects it
+    // Clicking a font selects it immediately
     fireEvent.click(screen.getByRole("option", { name: "Noto Serif CJK SC" }));
     expect(onChange).toHaveBeenCalledWith("Noto Serif CJK SC");
 
-    // Manual input still works for custom fallback chains
+    // Manual input still works for custom fallback chains (flushes on blur)
     const manualInput = container.querySelector(
       ".custom-font-manual-input",
     ) as HTMLInputElement;
+    fireEvent.focus(manualInput);
     fireEvent.change(manualInput, {
       target: { value: "Palatino, Songti SC" },
     });
+    fireEvent.blur(manualInput);
     expect(onChange).toHaveBeenCalledWith("Palatino, Songti SC");
   });
 
@@ -121,7 +179,224 @@ describe("CustomFontPicker", () => {
       ".reader-typo-custom-input",
     ) as HTMLInputElement;
     expect(manualInput).toBeTruthy();
+    fireEvent.focus(manualInput);
     fireEvent.change(manualInput, { target: { value: "Baskerville" } });
+    fireEvent.keyDown(manualInput, { key: "Enter" });
     expect(onChange).toHaveBeenCalledWith("Baskerville");
+  });
+
+  it("preserves spaces while typing multi-word fonts and fallback stacks with sanitizeCustomFont and debounces commits", () => {
+    vi.useFakeTimers();
+    listSystemFontsMock.mockResolvedValue([]);
+
+    const { container, onCommit } = renderSanitizedControlledPicker("");
+    const manualInput = container.querySelector(
+      ".custom-font-manual-input",
+    ) as HTMLInputElement;
+
+    fireEvent.focus(manualInput);
+
+    // Type "PingFang " then let the debounce fire mid-word — trailing space must stay intact while focused
+    typeCharByChar(manualInput, "PingFang ");
+    expect(manualInput.value).toBe("PingFang ");
+    expect(onCommit).not.toHaveBeenCalled();
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit).toHaveBeenLastCalledWith("PingFang");
+    expect(manualInput.value).toBe("PingFang ");
+
+    // Continue typing "SC" — debounced into a single commit
+    typeCharByChar(manualInput, "SC");
+    expect(manualInput.value).toBe("PingFang SC");
+    expect(onCommit).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(onCommit).toHaveBeenCalledTimes(2);
+    expect(onCommit).toHaveBeenLastCalledWith("PingFang SC");
+
+    // Clear and type a comma-separated fallback stack character by character
+    fireEvent.change(manualInput, { target: { value: "" } });
+    typeCharByChar(manualInput, "Georgia, PingFang SC");
+    expect(manualInput.value).toBe("Georgia, PingFang SC");
+    expect(onCommit).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(onCommit).toHaveBeenCalledTimes(3);
+    expect(onCommit).toHaveBeenLastCalledWith("Georgia, PingFang SC");
+  });
+
+  it("flushes immediately on Enter and blur, and normalizes sanitized draft on blur", () => {
+    vi.useFakeTimers();
+    listSystemFontsMock.mockResolvedValue([]);
+
+    const { container, onCommit } = renderSanitizedControlledPicker("Georgia");
+    const manualInput = container.querySelector(
+      ".custom-font-manual-input",
+    ) as HTMLInputElement;
+
+    // Immediate commit on Enter cancels pending timer
+    fireEvent.focus(manualInput);
+    fireEvent.change(manualInput, { target: { value: "PingFang SC" } });
+    expect(onCommit).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(manualInput, { key: "Enter" });
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommit).toHaveBeenLastCalledWith("PingFang SC");
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(onCommit).toHaveBeenCalledTimes(1);
+
+    // Stripped CSS metacharacters and extra trailing spaces normalize on blur
+    // even when the sanitized value matches the already-committed value.
+    fireEvent.change(manualInput, { target: { value: "PingFang SC;   " } });
+    expect(manualInput.value).toBe("PingFang SC;   ");
+    fireEvent.blur(manualInput);
+    expect(onCommit).toHaveBeenCalledTimes(2);
+    expect(onCommit).toHaveBeenLastCalledWith("PingFang SC");
+    expect(manualInput.value).toBe("PingFang SC");
+  });
+
+  it("flushes pending dirty draft on unmount without double-committing", () => {
+    vi.useFakeTimers();
+    listSystemFontsMock.mockResolvedValue([]);
+
+    const onChange = vi.fn();
+    const { container, unmount } = renderPicker({
+      value: "",
+      onChange,
+      variant: "popover",
+    });
+    const manualInput = container.querySelector(
+      ".reader-typo-custom-input",
+    ) as HTMLInputElement;
+
+    fireEvent.focus(manualInput);
+    fireEvent.change(manualInput, { target: { value: "Iowan Old Style" } });
+    expect(onChange).not.toHaveBeenCalled();
+
+    unmount();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith("Iowan Old Style");
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels pending manual debounce timer and updates draft when selecting a system font", async () => {
+    listSystemFontsMock.mockResolvedValue([
+      "Georgia",
+      "Iowan Old Style",
+      "PingFang SC",
+    ]);
+
+    const onChange = vi.fn();
+    const { container } = renderPicker({
+      value: "Georgia",
+      onChange,
+      variant: "settings",
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("option", { name: "PingFang SC" })).toBeTruthy();
+    });
+
+    vi.useFakeTimers();
+
+    const manualInput = container.querySelector(
+      ".custom-font-manual-input",
+    ) as HTMLInputElement;
+    const search = container.querySelector(
+      ".custom-font-search",
+    ) as HTMLInputElement;
+
+    // Start editing manual input, then select a font via search keyboard Enter before debounce fires
+    fireEvent.change(manualInput, { target: { value: "Unsaved Draft" } });
+    expect(onChange).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "Enter" });
+
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith("Iowan Old Style");
+    expect(manualInput.value).toBe("Iowan Old Style");
+
+    // Pending debounce timer from "Unsaved Draft" must not fire
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies active class and scrolls active option into view on ArrowDown and ArrowUp", async () => {
+    listSystemFontsMock.mockResolvedValue([
+      "Georgia",
+      "Iowan Old Style",
+      "Noto Serif CJK SC",
+      "PingFang SC",
+    ]);
+
+    const scrollIntoViewMock = vi.fn();
+    const originalScrollIntoView = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewMock;
+
+    try {
+      const { container } = renderPicker({
+        value: "Georgia",
+        variant: "settings",
+      });
+
+      await waitFor(() => {
+        expect(
+          screen.getByRole("option", { name: "PingFang SC" }),
+        ).toBeTruthy();
+      });
+
+      const search = container.querySelector(
+        ".custom-font-search",
+      ) as HTMLInputElement;
+      const options = screen.getAllByRole("option");
+
+      expect(options[0].classList.contains("on")).toBe(true);
+      expect(options[0].classList.contains("active")).toBe(false);
+
+      // ArrowDown activates index 0 ("Georgia", which is also selected -> .on.active)
+      fireEvent.keyDown(search, { key: "ArrowDown" });
+      expect(options[0].classList.contains("on")).toBe(true);
+      expect(options[0].classList.contains("active")).toBe(true);
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1);
+      expect(scrollIntoViewMock).toHaveBeenLastCalledWith({ block: "nearest" });
+
+      // ArrowDown moves to index 1 ("Iowan Old Style")
+      fireEvent.keyDown(search, { key: "ArrowDown" });
+      expect(options[0].classList.contains("active")).toBe(false);
+      expect(options[1].classList.contains("active")).toBe(true);
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(2);
+      expect(scrollIntoViewMock).toHaveBeenLastCalledWith({ block: "nearest" });
+
+      // ArrowUp moves back to index 0, then wraps to last option (index 3)
+      fireEvent.keyDown(search, { key: "ArrowUp" });
+      expect(options[0].classList.contains("active")).toBe(true);
+      expect(options[1].classList.contains("active")).toBe(false);
+
+      fireEvent.keyDown(search, { key: "ArrowUp" });
+      expect(options[3].classList.contains("active")).toBe(true);
+      expect(options[0].classList.contains("active")).toBe(false);
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(4);
+      expect(scrollIntoViewMock).toHaveBeenLastCalledWith({ block: "nearest" });
+    } finally {
+      HTMLElement.prototype.scrollIntoView = originalScrollIntoView;
+    }
   });
 });
