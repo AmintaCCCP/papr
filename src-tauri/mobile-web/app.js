@@ -61,6 +61,9 @@
       dedupCancelled: "已取消去重",
       dedupSearchBlocked: "搜索时无法去重，请先清空搜索",
       dedupDisabled: "桌面端未开启手机端 AI 去重",
+      backToSource: "返回：{{title}}",
+      mergedBanner: "由 {{count}} 篇相似报道综合整理",
+      sourceUnavailable: "该引用原文已被清理或退订",
       briefing: "AI 简报",
       briefingGenerate: "生成简报",
       briefingGenerating: "生成中…",
@@ -202,6 +205,9 @@
       dedupCancelled: "Dedup cancelled",
       dedupSearchBlocked: "Clear the search before running dedup",
       dedupDisabled: "AI dedup is disabled for the mobile web service",
+      backToSource: "Back to {{title}}",
+      mergedBanner: "Synthesized from {{count}} overlapping articles",
+      sourceUnavailable: "Original article was purged or unsubscribed",
       briefing: "AI Briefing",
       briefingGenerate: "Generate",
       briefingGenerating: "Generating…",
@@ -351,6 +357,9 @@
       dedupSearchBlocked:
         "検索中は重複整理を実行できません。検索をクリアしてください",
       dedupDisabled: "モバイル Web の AI 重複整理が無効になっています",
+      backToSource: "{{title}} に戻る",
+      mergedBanner: "{{count}} 件の関連記事を統合",
+      sourceUnavailable: "元の記事は削除または購読解除されています",
       briefing: "AI ブリーフィング",
       briefingGenerate: "生成",
       briefingGenerating: "生成中…",
@@ -558,6 +567,7 @@
     hasMore: false,
     loadingList: false,
     currentArticle: null,
+    readerNavStack: [],
     translationMode: "original",
     translating: false,
     summarizing: false,
@@ -1375,6 +1385,7 @@
       if (key) el.textContent = tr(key);
     });
     if (state.currentArticle) updateReaderBarLabels();
+    updateReaderReturnPill();
     applyDocumentLang(state.lang);
     renderConnectionBanners();
     updatePairSheetCopy();
@@ -1991,6 +2002,45 @@
          <p class="reader-title-tr">${escapeHtml(trTitle)}</p>`
       : `<h1 class="reader-title">${escapeHtml(primaryTitle)}</h1>`;
 
+    let mergedBannerHtml = "";
+    if (
+      a.articleKind === "ai_merged" &&
+      Array.isArray(a.mergedSources) &&
+      a.mergedSources.length > 0
+    ) {
+      const sourceItemsHtml = a.mergedSources
+        .map((src, idx) => {
+          const srcTitle = (src.title || "").trim() || tr("untitled");
+          const srcFeed = (src.feedTitle || "").trim();
+          const feedSpan = srcFeed
+            ? `<span class="reader-merged-source-feed">${escapeHtml(srcFeed)}</span>`
+            : "";
+          const titleSpan = `<span class="reader-merged-source-title">${escapeHtml(srcTitle)}</span>`;
+          const textWrap = `<span class="reader-merged-source-text">${feedSpan}${titleSpan}</span>`;
+          if (src.articleId != null) {
+            const pos = src.position != null ? src.position : idx + 1;
+            return `<li><a class="reader-merged-source-link" href="papr://article/${escapeHtml(String(src.articleId))}" data-ai-position="${escapeHtml(String(pos))}">${textWrap}<svg class="reader-merged-source-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg></a></li>`;
+          }
+          const extUrl = typeof src.url === "string" ? src.url.trim() : "";
+          if (extUrl && /^https?:\/\//i.test(extUrl)) {
+            return `<li><a class="reader-merged-source-link is-external" href="${escapeHtml(extUrl)}" target="_blank" rel="noopener noreferrer">${textWrap}<svg class="reader-merged-source-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" /></svg></a></li>`;
+          }
+          return `<li><button type="button" class="reader-merged-source-link is-unavailable" data-unavailable-source="true">${textWrap}</button></li>`;
+        })
+        .join("");
+      mergedBannerHtml = `<section class="reader-merged-banner">
+        <div class="reader-merged-head">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="12 2 2 7 12 12 22 7 12 2" />
+            <polyline points="2 17 12 22 22 17" />
+            <polyline points="2 12 12 17 22 12" />
+          </svg>
+          <span>${escapeHtml(tr("mergedBanner", { count: a.mergedSources.length }))}</span>
+        </div>
+        <ul class="reader-merged-sources">${sourceItemsHtml}</ul>
+      </section>`;
+    }
+
     let summaryHtml = "";
     if (a.aiSummary && a.aiSummary.trim()) {
       summaryHtml = `<section class="ai-summary-card">
@@ -2021,12 +2071,14 @@
     $("reader-article").innerHTML = `
       ${titleHtml}
       <div class="reader-byline">${bylineParts.join(" · ")}</div>
+      ${mergedBannerHtml}
       ${summaryHtml}
       <div class="reader-content">${bodyHtml}</div>
     `;
 
     updateReaderBarLabels();
     updateReaderNav();
+    updateReaderReturnPill();
     updateReaderScrollUi();
   }
 
@@ -2227,6 +2279,8 @@
   const starMutSeq = new Map();
   const readLaterMutSeq = new Map();
 
+  const READER_NAV_STACK_MAX = 10;
+
   // True while our own history entry (pushed when the reader opens) is on the
   // stack. Seeded from history.state so a reload with the reader open still
   // knows to pop it. `closeReader` and `popstate` both clear it exactly once,
@@ -2237,6 +2291,177 @@
   // Whether *this* page load pushed that entry. After a reload it did not, so
   // history.back() would leave the app instead of popping our own entry.
   let readerEntryPushed = false;
+  // Number of reader history entries pushed in this session (1 for the root
+  // reader open, +1 per citation hop).
+  let readerHistoryDepth = readerHistoryEntry ? 1 : 0;
+  // Count of programmatic history.back()/go() calls initiated by our UI buttons
+  // so the matching async popstate events do not double-pop `readerNavStack`.
+  let readerPendingBacks = 0;
+
+  function updateReaderReturnPill() {
+    const bar = $("reader-return-bar");
+    const pill = $("reader-return-pill");
+    const labelEl = $("reader-return-label");
+    if (!bar || !pill || !labelEl) return;
+    const top = state.readerNavStack[state.readerNavStack.length - 1] || null;
+    if (!top) {
+      bar.classList.add("hidden");
+      labelEl.textContent = "";
+      pill.removeAttribute("title");
+      pill.removeAttribute("aria-label");
+      return;
+    }
+    const sourceTitle =
+      (top.title || "").trim() ||
+      (top.type === "briefing" ? tr("briefing") : tr("untitled"));
+    const label = tr("backToSource", { title: sourceTitle });
+    labelEl.textContent = label;
+    pill.title = label;
+    pill.setAttribute("aria-label", label);
+    bar.classList.remove("hidden");
+  }
+
+  function pushReaderNavFrame(frame) {
+    state.readerNavStack = [
+      ...state.readerNavStack.slice(-(READER_NAV_STACK_MAX - 1)),
+      frame,
+    ];
+    updateReaderReturnPill();
+  }
+
+  function clearReaderNavStack() {
+    if (state.readerNavStack.length === 0) return;
+    state.readerNavStack = [];
+    updateReaderReturnPill();
+  }
+
+  function handleReaderCitationJump(targetId, linkEl) {
+    const a = state.currentArticle;
+    if (!a || targetId === a.id) return;
+    if (a.articleKind === "ai_merged") {
+      const sources = Array.isArray(a.mergedSources) ? a.mergedSources : [];
+      if (!sources.some((s) => s.articleId === targetId)) {
+        const position = Number(linkEl?.getAttribute("data-ai-position") ?? 0);
+        const snapshot =
+          sources.find((s) => s.position === position)?.url ?? null;
+        if (snapshot && /^https?:\/\//i.test(snapshot.trim())) {
+          window.open(snapshot.trim(), "_blank", "noopener,noreferrer");
+        } else {
+          showToast(tr("sourceUnavailable"));
+        }
+        return;
+      }
+    }
+    pushReaderNavFrame({
+      type: "article",
+      articleId: a.id,
+      title: (a.title || "").trim() || tr("untitled"),
+      scrollTop: $("reader-scroll").scrollTop || 0,
+      isMergedDigest: a.articleKind === "ai_merged",
+    });
+    const nextDepth = readerHistoryDepth + 1;
+    try {
+      window.history.pushState(
+        { paprReader: targetId, paprNavDepth: nextDepth },
+        "",
+      );
+      readerHistoryEntry = true;
+      readerEntryPushed = true;
+      readerHistoryDepth = nextDepth;
+    } catch {}
+    openArticle(targetId, { preserveStack: true, historyMode: "pushed" });
+  }
+
+  function jumpFromBriefingToArticle(targetId) {
+    const activeBriefing =
+      state.briefings.find((b) => b.id === state.briefingId) || null;
+    const title =
+      (activeBriefing && activeBriefing.title && activeBriefing.title.trim()) ||
+      tr("briefing");
+    const scrollTop = $("briefing-content").scrollTop || 0;
+    pushReaderNavFrame({
+      type: "briefing",
+      title,
+      scrollTop,
+    });
+    state.briefingOpen = false;
+    $("briefing-view").classList.remove("active");
+    renderDrawer();
+    $("reader-view").classList.add("active");
+    const nextDepth = 1;
+    try {
+      window.history.pushState(
+        { paprReader: targetId, paprNavDepth: nextDepth },
+        "",
+      );
+      readerHistoryEntry = true;
+      readerEntryPushed = true;
+      readerHistoryDepth = nextDepth;
+    } catch {}
+    openArticle(targetId, { preserveStack: true, historyMode: "pushed" });
+  }
+
+  function stepBackReader(fromHistory) {
+    if (state.readerNavStack.length === 0) {
+      closeReader(fromHistory);
+      return;
+    }
+    const frame = state.readerNavStack[state.readerNavStack.length - 1];
+    state.readerNavStack = state.readerNavStack.slice(0, -1);
+    updateReaderReturnPill();
+
+    if (frame.type === "briefing") {
+      openSeq += 1;
+      closeAllSheets();
+      $("reader-view").classList.remove("active");
+      state.currentArticle = null;
+      updateReaderScrollUi();
+      const pushed = readerEntryPushed;
+      readerHistoryEntry = false;
+      readerEntryPushed = false;
+      readerHistoryDepth = 0;
+
+      state.briefingOpen = true;
+      $("briefing-view").classList.add("active");
+      renderDrawer();
+      const content = $("briefing-content");
+      if (!content.innerHTML) renderBriefing();
+      content.scrollTop = frame.scrollTop || 0;
+
+      if (!fromHistory && pushed) {
+        readerPendingBacks += 1;
+        try {
+          window.history.back();
+        } catch {
+          readerPendingBacks = Math.max(0, readerPendingBacks - 1);
+        }
+      }
+      return;
+    }
+
+    readerHistoryDepth = Math.max(1, readerHistoryDepth - 1);
+    openArticle(frame.articleId, {
+      preserveStack: true,
+      historyMode: "none",
+      restoreScrollTop: frame.scrollTop || 0,
+    });
+    if (!fromHistory && readerEntryPushed) {
+      readerPendingBacks += 1;
+      try {
+        window.history.back();
+      } catch {
+        readerPendingBacks = Math.max(0, readerPendingBacks - 1);
+      }
+    }
+  }
+
+  function handleReaderBack() {
+    if (state.readerNavStack.length > 0) {
+      stepBackReader(false);
+    } else {
+      closeReader(false);
+    }
+  }
 
   function renderReaderError(id, msg) {
     state.readerError = msg;
@@ -2245,6 +2470,7 @@
     state.summarizing = false;
     closeAllSheets();
     updateReaderNav();
+    updateReaderReturnPill();
     for (const [btnId, cls] of [
       ["btn-translate", "is-active"],
       ["btn-summarize", "is-active"],
@@ -2268,14 +2494,24 @@
     </div>`;
     const btn = $("reader-retry-btn");
     if (btn) {
-      btn.addEventListener("click", () => openArticle(id));
+      btn.addEventListener("click", () =>
+        openArticle(id, { preserveStack: true, historyMode: "none" }),
+      );
     }
   }
 
-  async function openArticle(id) {
+  async function openArticle(id, options = {}) {
+    const {
+      preserveStack = false,
+      historyMode = "auto",
+      restoreScrollTop = 0,
+    } = options;
     const seq = ++openSeq;
     state.lastArticleId = id;
     state.readerError = null;
+    if (!preserveStack) {
+      clearReaderNavStack();
+    }
     try {
       const detail = await apiFetch(`/api/articles/${id}`);
       if (seq !== openSeq) return;
@@ -2288,32 +2524,44 @@
         : "original";
       state.translating = false;
       state.summarizing = false;
-      $("reader-scroll").scrollTop = 0;
-      updateReaderScrollUi();
       $("reader-view").classList.add("active");
-      // One history entry per reader *session*: the first open pushes, then
-      // prev/next navigate inside the same entry so system back closes the
-      // reader instead of leaving the app.
-      if (!wasOpen && !readerHistoryEntry) {
-        try {
-          window.history.pushState({ paprReader: detail.id }, "");
-          readerHistoryEntry = true;
-          readerEntryPushed = true;
-        } catch {}
-      } else if (readerHistoryEntry) {
-        // Prev/next reuses the session's entry — point it at the article now
-        // on screen, so a reload reopens this one, not the first opened.
-        try {
-          window.history.replaceState({ paprReader: detail.id }, "");
-        } catch {}
+      // One history entry per plain reader *session*: the first open pushes,
+      // then prev/next navigate inside the same entry so system back closes
+      // the reader instead of leaving the app. Citation hops push their own
+      // entries before calling openArticle with historyMode: "pushed".
+      if (historyMode === "auto") {
+        if (!wasOpen && !readerHistoryEntry) {
+          try {
+            window.history.pushState(
+              { paprReader: detail.id, paprNavDepth: 0 },
+              "",
+            );
+            readerHistoryEntry = true;
+            readerEntryPushed = true;
+            readerHistoryDepth = 1;
+          } catch {}
+        } else if (readerHistoryEntry) {
+          // Prev/next reuses the session's entry — point it at the article now
+          // on screen, so a reload reopens this one, not the first opened.
+          try {
+            window.history.replaceState(
+              { paprReader: detail.id, paprNavDepth: 0 },
+              "",
+            );
+          } catch {}
+        }
       }
       renderReader();
+      $("reader-scroll").scrollTop = restoreScrollTop || 0;
+      updateReaderScrollUi();
 
       if (!detail.isRead) {
         const mutSeq = (readMutSeq.get(id) || 0) + 1;
         readMutSeq.set(id, mutSeq);
         patchLocalArticle(id, { isRead: true });
         renderReader();
+        $("reader-scroll").scrollTop = restoreScrollTop || 0;
+        updateReaderScrollUi();
         apiFetch(`/api/articles/${id}/read`, {
           method: "POST",
           body: JSON.stringify({ read: true }),
@@ -2333,11 +2581,12 @@
         const msg = formatApiError(e);
         const wasOpen = $("reader-view").classList.contains("active");
         $("reader-view").classList.add("active");
-        if (!wasOpen && !readerHistoryEntry) {
+        if (historyMode === "auto" && !wasOpen && !readerHistoryEntry) {
           try {
-            window.history.pushState({ paprReader: id }, "");
+            window.history.pushState({ paprReader: id, paprNavDepth: 0 }, "");
             readerHistoryEntry = true;
             readerEntryPushed = true;
+            readerHistoryDepth = 1;
           } catch {}
         }
         renderReaderError(id, msg);
@@ -2399,13 +2648,16 @@
     // openArticle call bumps openSeq itself.
     openSeq += 1;
     closeAllSheets();
+    clearReaderNavStack();
     $("reader-view").classList.remove("active");
     state.currentArticle = null;
     updateReaderScrollUi();
     const hadEntry = readerHistoryEntry;
     const pushed = readerEntryPushed;
+    const depth = readerHistoryDepth;
     readerHistoryEntry = false;
     readerEntryPushed = false;
+    readerHistoryDepth = 0;
     // Pop our own entry so the stack never keeps a dangling one. Skipped when
     // the browser already popped it (system back), otherwise back would leave
     // the app. After a reload the entry came from the previous page load, so
@@ -2413,11 +2665,18 @@
     if (hadEntry && !fromHistory) {
       try {
         if (pushed) {
-          window.history.back();
+          readerPendingBacks += 1;
+          if (depth > 1) {
+            window.history.go(-depth);
+          } else {
+            window.history.back();
+          }
         } else {
           window.history.replaceState(null, "", window.location.pathname);
         }
-      } catch {}
+      } catch {
+        readerPendingBacks = Math.max(0, readerPendingBacks - 1);
+      }
     }
   }
 
@@ -2428,7 +2687,9 @@
   function restoreReader() {
     const entryId = window.history.state && window.history.state.paprReader;
     if (!state.currentArticle) {
-      if (entryId != null) openArticle(entryId);
+      if (entryId != null) {
+        openArticle(entryId, { preserveStack: true, historyMode: "none" });
+      }
       return;
     }
     $("reader-view").classList.add("active");
@@ -3008,7 +3269,10 @@
         state.readerError &&
         state.lastArticleId != null
       ) {
-        await openArticle(state.lastArticleId);
+        await openArticle(state.lastArticleId, {
+          preserveStack: true,
+          historyMode: "none",
+        });
       }
     } finally {
       reconnectingInFlight = false;
@@ -3772,7 +4036,8 @@
           renderBriefingControls();
         });
       });
-    // `papr://article/<id>` citations jump to the article in the mobile reader.
+    // `papr://article/<id>` citations jump to the article in the mobile reader
+    // while keeping the briefing on `readerNavStack` so Back returns to it.
     $("briefing-content").addEventListener("click", (e) => {
       const a = e.target.closest && e.target.closest("a[href]");
       if (!a) return;
@@ -3780,14 +4045,7 @@
       const m = /^papr:\/\/article\/(\d+)$/i.exec(href);
       if (!m) return;
       e.preventDefault();
-      hideBriefing();
-      // A button close pops its entry asynchronously; the article must push
-      // only after that pop, or the pop would land on the article entry.
-      if (briefingBackPending) {
-        briefingPendingNav = () => openArticle(Number(m[1]));
-      } else {
-        openArticle(Number(m[1]));
-      }
+      jumpFromBriefingToArticle(Number(m[1]));
     });
     $("dedup-cancel-btn").addEventListener("click", cancelDedup);
 
@@ -3798,7 +4056,8 @@
       searchTimer = setTimeout(() => loadArticles(true), 250);
     });
 
-    $("back-btn").addEventListener("click", () => closeReader(false));
+    $("back-btn").addEventListener("click", handleReaderBack);
+    $("reader-return-pill").addEventListener("click", handleReaderBack);
 
     $("reader-prev-btn").addEventListener("click", () => goAdjacentArticle(-1));
     $("reader-next-btn").addEventListener("click", () => goAdjacentArticle(1));
@@ -3815,10 +4074,38 @@
       if (document.visibilityState === "visible") restoreReader();
     });
 
-    // System/Android back: close the reader rather than leaving the app. The
-    // entry is ours only when state.paprReader is set; anything else is the
-    // user navigating back out of the app.
+    // System/Android back: step through `readerNavStack` or close the reader
+    // rather than leaving the app. The entry is ours only when state.paprReader
+    // is set; anything else is the user navigating back out of the app.
     window.addEventListener("popstate", (e) => {
+      const inEntry = Boolean(e.state && e.state.paprReader);
+      const inBriefing = Boolean(e.state && e.state.paprBriefing);
+      const inHighlights = Boolean(e.state && e.state.paprHighlights);
+
+      if (readerPendingBacks > 0) {
+        readerPendingBacks -= 1;
+        readerHistoryEntry = inEntry;
+        briefingHistoryEntry = inBriefing;
+        highlightsHistoryEntry = inHighlights;
+        return;
+      }
+
+      const steppedForwardInReader =
+        inEntry &&
+        typeof e.state.paprNavDepth === "number" &&
+        e.state.paprNavDepth > readerHistoryDepth;
+      if (
+        state.readerNavStack.length > 0 &&
+        $("reader-view").classList.contains("active") &&
+        !steppedForwardInReader
+      ) {
+        stepBackReader(true);
+        readerHistoryEntry = inEntry;
+        briefingHistoryEntry = inBriefing;
+        highlightsHistoryEntry = inHighlights;
+        return;
+      }
+
       const droppedBriefingEntry = briefingBackPending;
       briefingBackPending = false;
       const pendingNav = briefingPendingNav;
@@ -3827,11 +4114,9 @@
       highlightsBackPending = false;
       const pendingHlNav = highlightsPendingNav;
       highlightsPendingNav = null;
-      const inEntry = Boolean(e.state && e.state.paprReader);
       const wasOurs = readerHistoryEntry;
       readerHistoryEntry = inEntry;
       // Same pattern for the briefing view.
-      const inBriefing = Boolean(e.state && e.state.paprBriefing);
       const wasBriefing = briefingHistoryEntry;
       briefingHistoryEntry = inBriefing;
       if (inBriefing) {
@@ -3840,7 +4125,6 @@
         hideBriefing(true);
       }
       // Same pattern for the highlights view.
-      const inHighlights = Boolean(e.state && e.state.paprHighlights);
       const wasHighlights = highlightsHistoryEntry;
       highlightsHistoryEntry = inHighlights;
       if (inHighlights) {
@@ -3861,16 +4145,26 @@
     });
 
     // Never navigate the PWA away on an article link: in-app `papr://article/<id>`
-    // citations (in article bodies, merged digests, and AI summaries) open
-    // directly in the reader, while http(s) links open in a new tab.
+    // citations (in article bodies, merged digests, and AI summaries) push onto
+    // `readerNavStack` and open directly in the reader, while http(s) links open
+    // in a new tab.
     $("reader-article").addEventListener("click", (e) => {
+      const target = e.target;
+      if (target instanceof Element) {
+        const unavailableBtn = target.closest("[data-unavailable-source]");
+        if (unavailableBtn) {
+          e.preventDefault();
+          showToast(tr("sourceUnavailable"));
+          return;
+        }
+      }
       const a = e.target.closest && e.target.closest("a[href]");
       if (!a) return;
       const href = (a.getAttribute("href") || "").trim();
       const paprMatch = /^papr:\/\/article\/(\d+)$/i.exec(href);
       if (paprMatch) {
         e.preventDefault();
-        openArticle(Number(paprMatch[1]));
+        handleReaderCitationJump(Number(paprMatch[1]), a);
         return;
       }
       if (!/^https?:\/\//i.test(href)) return;
