@@ -129,6 +129,7 @@ export default function PodcastStudyPanel({
       ? linkifyTimestampsInHtml(mdHtml)
       : stripInlineTimestampsInHtml(mdHtml);
   }, [text, showInlineTimestamps]);
+  const proseHtml = useMemo(() => ({ __html: renderedHtml }), [renderedHtml]);
 
   const handleCopy = () => {
     if (!text) return;
@@ -335,7 +336,7 @@ export default function PodcastStudyPanel({
             className={`ai-prose podcast-study-prose${kind === "deepread" ? " is-deepread" : ""}`}
             onClick={handleContentClick}
             // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized Markdown + linkified timestamp buttons
-            dangerouslySetInnerHTML={{ __html: renderedHtml }}
+            dangerouslySetInnerHTML={proseHtml}
           />
         )}
       </div>

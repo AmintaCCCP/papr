@@ -7,6 +7,7 @@
 // Escape in the capture phase before `App.tsx` can exit Focus Mode or close
 // the AI Summary card.
 
+import { useEffect, useState } from "react";
 import { isComposingKey } from "./ime";
 
 export const OVERLAY_ATTR = "data-papr-overlay";
@@ -70,4 +71,42 @@ export function registerOverlayEscape(onEscape: () => void): () => void {
     }
     syncListener();
   };
+}
+
+/**
+ * Subscribe to whether any `[data-papr-overlay]` element is mounted under
+ * `document.body`. Unrelated DOM mutations and nested overlay changes that do
+ * not flip the boolean state are deduplicated so callers do not re-render.
+ */
+export function useAnyOverlayOpen(): boolean {
+  const [open, setOpen] = useState<boolean>(() =>
+    typeof document !== "undefined" ? hasActiveOverlay() : false,
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined" || !document.body) return;
+
+    let current = hasActiveOverlay();
+    setOpen((prev) => (prev === current ? prev : current));
+
+    if (typeof MutationObserver === "undefined") return;
+    const mo = new MutationObserver(() => {
+      const next = hasActiveOverlay();
+      if (next === current) return;
+      current = next;
+      setOpen(next);
+    });
+    mo.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: [OVERLAY_ATTR],
+    });
+
+    return () => {
+      mo.disconnect();
+    };
+  }, []);
+
+  return open;
 }

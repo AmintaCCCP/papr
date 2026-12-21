@@ -796,8 +796,12 @@ export interface StorageStats {
   dbBytes: number;
   articleCount: number;
   feedCount: number;
+  mediaCacheBytes?: number;
+  mediaCacheFiles?: number;
 }
 export const storageStats = () => invoke<StorageStats>("storage_stats");
+export const clearMediaCache = () => invoke<number>("clear_media_cache");
+export const pruneMediaCache = () => invoke<number>("prune_media_cache");
 export const cleanupArticles = (days: number) =>
   invoke<number>("cleanup_articles", { days });
 export const vacuumDb = () => invoke<void>("vacuum_db");
