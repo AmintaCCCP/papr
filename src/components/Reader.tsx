@@ -1689,12 +1689,21 @@ function Reader({ onToast }: Props) {
     }
   }, [
     id,
-    asrRunningForId,
     hasPodcastTranscript,
     primaryAudioTrack,
     prefs.podcastDefaultTab,
     prefs.podcastStudyTabsEnabled,
+    // asrRunningForId is intentionally read but not in deps: a job
+    // starting/finishing for the same article is handled by the effect below,
+    // so cancel/error does not reset the sub-view the user is on.
   ]);
+
+  // A running background ASR job for the open episode forces the transcript
+  // tab, without resetting the sub-view when the job later errors or cancels.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: id re-applies live job state on article switch
+  useEffect(() => {
+    if (asrRunningForId) setPodcastView("transcript");
+  }, [id, asrRunningForId]);
 
   // Apply default podcast subtitle display mode & optional auto-translate once
   // per episode when a transcript is present.
