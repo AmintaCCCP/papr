@@ -14,6 +14,7 @@ import type {
   ArticlePreviewTranslation,
   ArticleQuery,
   ArticleSummary,
+  BulkRetryResult,
   CustomScriptConfig,
   CustomScriptListResponse,
   CustomScriptPreviewResponse,
@@ -21,6 +22,7 @@ import type {
   DiscoveryResult,
   EmbeddingIndexStatus,
   Feed,
+  FeedHealthSummary,
   Folder,
   FoloImportReport,
   FoloListPreview,
@@ -270,6 +272,24 @@ export const cancelPodcastAsr = (runId: string) =>
 export const deleteFeed = (id: number) => invoke<void>("delete_feed", { id });
 export const moveFeed = (id: number, folderId: number | null) =>
   invoke<void>("move_feed", { id, folderId });
+export const getFeedHealthSummary = (opts?: {
+  dormantDays?: number;
+  highNoiseDays?: number;
+  highNoiseThreshold?: number;
+}) =>
+  invoke<FeedHealthSummary>("get_feed_health_summary", {
+    dormantDays: opts?.dormantDays ?? null,
+    highNoiseDays: opts?.highNoiseDays ?? null,
+    highNoiseThreshold: opts?.highNoiseThreshold ?? null,
+  });
+export const bulkRetryFeeds = (feedIds: number[]) =>
+  invoke<BulkRetryResult>("bulk_retry_feeds", { feedIds });
+export const bulkSetFeedsPaused = (feedIds: number[], paused: boolean) =>
+  invoke<number>("bulk_set_feeds_paused", { feedIds, paused });
+export const bulkMoveFeeds = (feedIds: number[], folderId: number | null) =>
+  invoke<number>("bulk_move_feeds", { feedIds, folderId });
+export const bulkDeleteFeeds = (feedIds: number[]) =>
+  invoke<number>("bulk_delete_feeds", { feedIds });
 export const renameFeed = (id: number, title: string) =>
   invoke<void>("rename_feed", { id, title });
 /** Re-point a subscription at a new feed URL (the edit-feed dialog). The

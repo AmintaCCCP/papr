@@ -1846,5 +1846,58 @@
     "browseAll": "厳選フィード {{count}} 件をすべて見る",
     "browseAllFallback": "厳選フィードをすべて見る",
     "movingHint": "他のリーダーから移行しますか？"
+  },
+  "feedHealth": {
+    "title": "フィード健全性",
+    "subtitle": "失敗・遅延・休眠・高ノイズのフィードをまとめて確認できます。",
+    "openButton": "フィード健全性",
+    "sidebarBadgeTitle": "{{count}} 件のフィードに問題があります — フィード健全性を開く",
+    "tabs": {
+      "failing": "失敗",
+      "lagging": "遅延",
+      "dormant": "休眠",
+      "highNoise": "高ノイズ"
+    },
+    "dormantWindow": "新着なしの期間",
+    "daysCount": "{{count}}日",
+    "selectAll": "すべて選択",
+    "selectedCount": "{{count}} 件選択中",
+    "retrySelected": "再試行",
+    "retrying": "再試行中…",
+    "pauseSelected": "一時停止",
+    "resumeSelected": "再開",
+    "moveToFolder": "フォルダへ移動…",
+    "uncategorized": "未分類",
+    "unsubscribeSelected": "購読解除",
+    "retryDone": "{{attempted}} 件を再試行しました（成功 {{succeeded}} 件）",
+    "pausedToast": "{{count}} 件のフィードを一時停止しました",
+    "resumedToast": "{{count}} 件のフィードを再開しました",
+    "movedToast": "{{count}} 件のフィードを {{folder}} に移動しました",
+    "unsubscribedToast": "{{count}} 件のフィードを購読解除しました",
+    "autoPaused": "自動一時停止",
+    "paused": "一時停止中",
+    "failuresCount": "{{count}} 回連続失敗",
+    "laggingFor": "{{duration}} 遅延",
+    "lastArticle": "最新記事 {{time}}",
+    "noArticles": "記事なし",
+    "recentUnread": "直近 {{days}} 日で {{count}} 件未読",
+    "lastSuccess": "前回成功 {{time}}",
+    "nextRetry": "次回再試行 {{time}}",
+    "empty": {
+      "failing": "すべてのフィードが正常に取得されています。",
+      "lagging": "更新が遅延しているフィードはありません。",
+      "dormant": "この期間に休眠しているフィードはありません。",
+      "high_noise": "現在、高ノイズのフィードはありません。"
+    },
+    "errorClass": {
+      "not_found": "見つかりません (404)",
+      "gone": "廃止済み (410)",
+      "rate_limited": "レート制限",
+      "server_error": "サーバーエラー",
+      "tls_error": "TLS エラー",
+      "timeout": "タイムアウト",
+      "parse_error": "解析エラー",
+      "network_error": "ネットワークエラー"
+    }
   }
 }

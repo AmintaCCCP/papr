@@ -127,6 +127,8 @@ interface Props {
   /** Open the RSSHub route marketplace (owned by App, alongside the other
    *  top-level dialogs). */
   onOpenMarketplace: () => void;
+  /** Open the Feed Health Auditor modal. */
+  onOpenFeedHealth?: () => void;
 }
 
 /** The app version read from the Tauri bundle config at runtime, cached so the
@@ -155,6 +157,7 @@ export default function SettingsDialog({
   initialSection,
   onAddFeed,
   onOpenMarketplace,
+  onOpenFeedHealth,
 }: Props) {
   const { t } = useTranslation();
   const [section, setSection] = useState<SettingsSectionId>(() =>
@@ -440,6 +443,7 @@ export default function SettingsDialog({
                 feeds={feeds.data ?? []}
                 onToast={onToast}
                 onAddFeed={onAddFeed}
+                onOpenFeedHealth={onOpenFeedHealth}
               />
             )}
             {section === "filters" && (
@@ -1721,10 +1725,12 @@ function SubscriptionsSection({
   feeds,
   onToast,
   onAddFeed,
+  onOpenFeedHealth,
 }: {
   feeds: Feed[];
   onToast: (m: string) => void;
   onAddFeed: () => void;
+  onOpenFeedHealth?: () => void;
 }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -1874,6 +1880,11 @@ function SubscriptionsSection({
               }}
             />
           </div>
+          {onOpenFeedHealth && (
+            <button type="button" className="s-btn" onClick={onOpenFeedHealth}>
+              <Icon name="alert" size={12} /> {t("feedHealth.openButton")}
+            </button>
+          )}
           <button
             type="button"
             className="s-btn"

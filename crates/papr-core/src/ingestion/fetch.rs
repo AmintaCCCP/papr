@@ -3,10 +3,173 @@
 
 use crate::db;
 use crate::error::{AppError, AppResult};
+use crate::models::FeedErrorClass;
 use reqwest::header::{CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use reqwest::{Client, StatusCode};
 use rusqlite::Connection;
+use std::collections::HashMap;
+use std::error::Error as StdError;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
+
+#[derive(Debug, Clone)]
+struct RedirectTrack {
+    /// Latest permanent (`301`/`308`) target along the contiguous permanent
+    /// prefix starting from the original request URL.
+    target: Option<String>,
+    /// Set to `false` once a non-permanent (`302`/`303`/`307`) hop is seen so
+    /// subsequent hops after a temporary redirect do not overwrite `target`.
+    prefix_permanent: bool,
+}
+
+static PERMANENT_REDIRECTS: LazyLock<Mutex<HashMap<String, RedirectTrack>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+const MAX_REDIRECT_TRACK_ENTRIES: usize = 512;
+
+fn canonical_redirect_key(url: &str) -> String {
+    url::Url::parse(url)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| url.to_string())
+}
+
+fn clear_permanent_redirect(url: &str) {
+    let key = canonical_redirect_key(url);
+    if let Ok(mut map) = PERMANENT_REDIRECTS.lock() {
+        map.remove(&key);
+    }
+}
+
+fn take_permanent_redirect(url: &str) -> Option<String> {
+    let key = canonical_redirect_key(url);
+    let target = PERMANENT_REDIRECTS
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&key))
+        .and_then(|track| track.target)?;
+    if target == key || target == url {
+        None
+    } else {
+        Some(target)
+    }
+}
+
+/// Build the redirect policy used by Papr's feed HTTP client.
+///
+/// Mirrors `reqwest`'s default 10-hop limit while recording contiguous
+/// permanent (`301`/`308`) redirect targets keyed by the initial request URL
+/// so `conditional_get` can heal moved feed URLs without extra round-trips.
+pub fn redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        if let Some(origin) = attempt.previous().first() {
+            let status = attempt.status();
+            let is_permanent =
+                status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::PERMANENT_REDIRECT;
+            let target_url = attempt.url();
+            let valid_http = matches!(target_url.scheme(), "http" | "https");
+            if let Ok(mut map) = PERMANENT_REDIRECTS.lock() {
+                if map.len() >= MAX_REDIRECT_TRACK_ENTRIES && !map.contains_key(origin.as_str()) {
+                    map.clear();
+                }
+                let entry = map
+                    .entry(origin.as_str().to_string())
+                    .or_insert(RedirectTrack {
+                        target: None,
+                        prefix_permanent: true,
+                    });
+                if entry.prefix_permanent && is_permanent && valid_http {
+                    entry.target = Some(target_url.as_str().to_string());
+                } else {
+                    entry.prefix_permanent = false;
+                }
+            }
+        }
+        attempt.follow()
+    })
+}
+
+/// Classify an HTTP status code into a structured [`FeedErrorClass`].
+pub fn classify_status(status: StatusCode) -> Option<FeedErrorClass> {
+    match status {
+        StatusCode::NOT_FOUND => Some(FeedErrorClass::NotFound),
+        StatusCode::GONE => Some(FeedErrorClass::Gone),
+        StatusCode::TOO_MANY_REQUESTS => Some(FeedErrorClass::RateLimited),
+        StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT => Some(FeedErrorClass::Timeout),
+        s if s.is_server_error() => Some(FeedErrorClass::ServerError),
+        s if s.is_client_error() => Some(FeedErrorClass::NetworkError),
+        _ => None,
+    }
+}
+
+fn looks_like_tls_error(err: &(dyn StdError + 'static)) -> bool {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(e) = current {
+        let lower = e.to_string().to_ascii_lowercase();
+        if lower.contains("tls")
+            || lower.contains("ssl")
+            || lower.contains("certificate")
+            || lower.contains("handshake")
+            || lower.contains("rustls")
+            || lower.contains("webpki")
+            || lower.contains("unknown issuer")
+        {
+            return true;
+        }
+        current = e.source();
+    }
+    false
+}
+
+/// Classify a `reqwest::Error` into a structured [`FeedErrorClass`].
+pub fn classify_reqwest_error(err: &reqwest::Error) -> FeedErrorClass {
+    if let Some(status) = err.status() {
+        if let Some(class) = classify_status(status) {
+            return class;
+        }
+    }
+    if err.is_timeout() {
+        return FeedErrorClass::Timeout;
+    }
+    if looks_like_tls_error(err) {
+        return FeedErrorClass::TlsError;
+    }
+    FeedErrorClass::NetworkError
+}
+
+/// Classify any [`AppError`] from feed fetching or parsing into a structured
+/// [`FeedErrorClass`].
+pub fn classify_app_error(err: &AppError) -> FeedErrorClass {
+    match err {
+        AppError::Http(e) => classify_reqwest_error(e),
+        AppError::FeedParse(_) => FeedErrorClass::ParseError,
+        AppError::Coded("htmlNoItemsMatched") => FeedErrorClass::ParseError,
+        _ => {
+            let lower = err.to_string().to_ascii_lowercase();
+            if lower.contains("timed out") || lower.contains("timeout") {
+                FeedErrorClass::Timeout
+            } else if lower.contains("tls")
+                || lower.contains("ssl")
+                || lower.contains("certificate")
+                || lower.contains("handshake")
+            {
+                FeedErrorClass::TlsError
+            } else if lower.contains("404") || lower.contains("not found") {
+                FeedErrorClass::NotFound
+            } else if lower.contains("410") || lower.contains("gone") {
+                FeedErrorClass::Gone
+            } else if lower.contains("429") || lower.contains("rate limit") {
+                FeedErrorClass::RateLimited
+            } else if lower.contains("parse") {
+                FeedErrorClass::ParseError
+            } else {
+                FeedErrorClass::NetworkError
+            }
+        }
+    }
+}
 
 /// The feed client's User-Agent. A plain browser string, deliberately:
 /// several feed hosts gate automated clients on the UA alone — Tengine CDN
@@ -55,6 +218,7 @@ fn build_client_inner(timeout_secs: u64, proxy: &str) -> Client {
     let mut builder = Client::builder()
         .user_agent(USER_AGENT)
         .cookie_store(true)
+        .redirect(redirect_policy())
         // rustls, not the platform TLS stack (native-tls → Security.framework
         // on macOS): several feed hosts drop or reject Security.framework's
         // handshake while every other client connects — sindresorhus.com
@@ -146,7 +310,11 @@ pub fn build_parser_client(conn: &Connection) -> Client {
 /// Result of a conditional GET against a feed URL.
 pub enum Fetched {
     /// Server returned 304 — the stored copy is still current.
-    NotModified,
+    NotModified {
+        /// New target URL when the server answered with a permanent `301`/`308`
+        /// redirect before returning 304.
+        permanent_redirect: Option<String>,
+    },
     /// Fresh content, along with revalidation headers to store.
     Body {
         bytes: Vec<u8>,
@@ -155,6 +323,9 @@ pub enum Fetched {
         /// and it (not the request URL) is the base relative links inside the
         /// document resolve against.
         doc_url: String,
+        /// New target URL when the server answered with a permanent `301`/`308`
+        /// redirect (excluding temporary `302`/`303`/`307` and JS challenge hops).
+        permanent_redirect: Option<String>,
         etag: Option<String>,
         last_modified: Option<String>,
     },
@@ -766,9 +937,11 @@ pub async fn conditional_get(
         req = req.header(IF_MODIFIED_SINCE, lm);
     }
 
+    clear_permanent_redirect(url);
     let resp = req.send().await?;
+    let permanent_redirect = take_permanent_redirect(url);
     if resp.status() == StatusCode::NOT_MODIFIED {
-        return Ok(Fetched::NotModified);
+        return Ok(Fetched::NotModified { permanent_redirect });
     }
     let resp = resp.error_for_status()?;
     // Resolve the challenge target against the *final* URL, not the request
@@ -803,6 +976,7 @@ pub async fn conditional_get(
         return Ok(Fetched::Body {
             bytes: read_capped(resp).await?,
             doc_url,
+            permanent_redirect,
             etag,
             last_modified,
         });
@@ -810,6 +984,7 @@ pub async fn conditional_get(
     Ok(Fetched::Body {
         bytes,
         doc_url: final_url,
+        permanent_redirect,
         etag,
         last_modified,
     })
