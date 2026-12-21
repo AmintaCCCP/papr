@@ -147,6 +147,7 @@ pub fn run() {
 
             // Offline embedding engine: model files live next to the database.
             let models_dir = app.path().app_data_dir()?.join("models");
+            let scripts_dir = app.path().app_data_dir()?.join("scripts");
             let embeddings = std::sync::Arc::new(embeddings::EmbeddingManager::new(
                 models_dir.clone(),
                 http.clone(),
@@ -161,6 +162,7 @@ pub fn run() {
                 pool,
                 db_path.clone(),
                 models_dir,
+                scripts_dir,
                 http,
                 engine,
                 embeddings,
@@ -340,10 +342,20 @@ pub fn run() {
             commands::add_html_selector_feed,
             commands::get_html_selector_recipe,
             commands::update_html_selector_recipe,
+            commands::list_custom_scripts,
+            commands::preview_custom_script_feed,
+            commands::add_custom_script_feed,
+            commands::get_custom_script_config,
+            commands::update_custom_script_config,
             commands::search_feed_directory,
             commands::search_podcasts,
             commands::delete_feed,
             commands::move_feed,
+            commands::get_feed_health_summary,
+            commands::bulk_retry_feeds,
+            commands::bulk_set_feeds_paused,
+            commands::bulk_move_feeds,
+            commands::bulk_delete_feeds,
             commands::set_feed_refresh_interval,
             commands::set_feed_auto_translate,
             commands::set_feed_open_mode,

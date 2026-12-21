@@ -19,9 +19,47 @@ export type SourceType =
   | "rsshub"
   /** A web page scraped via CSS selectors (see ingestion::html_selector). */
   | "html_selector"
+  /** A local user-supplied script executed from Papr's `scripts` directory. */
+  | "custom_script"
   /** The hidden per-folder / global virtual source that holds AI-deduplicated
    *  merged articles (never listed in the sidebar or refreshed). */
   | "ai_dedup";
+
+/** Persisted configuration for a `custom_script` feed. */
+export interface CustomScriptConfig {
+  scriptName: string;
+  args: string | null;
+  timeoutSecs: number;
+}
+
+/** One discovered script file inside Papr's `scripts` directory. */
+export interface CustomScriptEntry {
+  name: string;
+  extension: string | null;
+}
+
+/** Response for `list_custom_scripts`. */
+export interface CustomScriptListResponse {
+  enabled: boolean;
+  scriptsDir: string;
+  scripts: CustomScriptEntry[];
+}
+
+/** One sample article shown in the custom script preview pane (at most 5). */
+export interface CustomScriptPreviewItem {
+  title: string;
+  url: string | null;
+  summary: string | null;
+  publishedAt: string | null;
+}
+
+/** Result of running and parsing a custom script during preview. */
+export interface CustomScriptPreviewResponse {
+  feedTitle: string | null;
+  siteUrl: string | null;
+  totalItems: number;
+  samples: CustomScriptPreviewItem[];
+}
 
 /** Persisted CSS selector recipe for an `html_selector` feed. */
 export interface HtmlSelectorRecipe {
@@ -249,6 +287,19 @@ export interface Folder {
   unreadCount?: number;
 }
 
+export type FeedErrorClass =
+  | "not_found"
+  | "gone"
+  | "rate_limited"
+  | "server_error"
+  | "tls_error"
+  | "timeout"
+  | "parse_error"
+  | "network_error";
+
+export type FeedHealthCategory =
+  "failing" | "lagging" | "dormant" | "high_noise";
+
 export interface Feed {
   id: number;
   feedUrl: string;
@@ -271,6 +322,68 @@ export interface Feed {
    *  or the embedded web view of the original page. `null` follows the default
    *  behaviour (reader view, honouring the global auto-extract preference). */
   openMode: "reader" | "extracted" | "web" | null;
+  /** Consecutive failed fetch/parse attempts since the last success. */
+  consecutiveFailures?: number;
+  /** Timestamp of the last successful fetch (200 or 304). */
+  lastSuccessAt?: string | null;
+  /** Structured error class for the latest failure. */
+  lastErrorClass?: FeedErrorClass | string | null;
+  /** Earliest timestamp when background scheduling may retry this feed. */
+  nextRetryAt?: string | null;
+  /** Timestamp when this feed was auto-paused after repeated hard failures or HTTP 410. */
+  autoPausedAt?: string | null;
+}
+
+export interface FeedHealthCounts {
+  failing: number;
+  autoPaused: number;
+  lagging: number;
+  dormant: number;
+  highNoise: number;
+}
+
+export interface FeedHealthItem {
+  id: number;
+  feedUrl: string;
+  siteUrl: string | null;
+  title: string;
+  faviconUrl: string | null;
+  folderId: number | null;
+  folderName: string | null;
+  sourceType: SourceType;
+  lastFetchedAt: string | null;
+  lastSuccessAt: string | null;
+  fetchError: string | null;
+  lastErrorClass: FeedErrorClass | string | null;
+  consecutiveFailures: number;
+  nextRetryAt: string | null;
+  autoPausedAt: string | null;
+  refreshIntervalMin: number | null;
+  effectiveIntervalMin: number;
+  isPaused: boolean;
+  unreadCount: number;
+  totalArticles: number;
+  recentArticleCount: number;
+  recentUnreadCount: number;
+  lastArticleAt: string | null;
+  lagMinutes: number | null;
+  categories: FeedHealthCategory[];
+}
+
+export interface FeedHealthSummary {
+  dormantDays: number;
+  highNoiseDays: number;
+  highNoiseThreshold: number;
+  totalFeeds: number;
+  counts: FeedHealthCounts;
+  items: FeedHealthItem[];
+}
+
+export interface BulkRetryResult {
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  newArticles: number;
 }
 
 export interface Enclosure {

@@ -40,3 +40,15 @@ export function errorText(e: unknown): string {
   }
   return String(e);
 }
+
+/** A feed's `fetch_error` for display: coded errors (`xAuthRequired`, …)
+ *  localize through `error.<code>`; free-form text (newsletter IMAP errors)
+ *  shows as-is — `t()` echoes the key when no translation exists. */
+export function fetchErrorText(
+  code: string,
+  t: (key: string) => string,
+): string {
+  const key = `error.${code}`;
+  const msg = t(key);
+  return msg && msg !== key ? msg : code;
+}

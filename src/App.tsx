@@ -58,6 +58,7 @@ const AIBriefingView = lazy(() => import("./components/AIBriefingView"));
 const AIChatPanel = lazy(() => import("./components/AIChatPanel"));
 const CommandPalette = lazy(() => import("./components/CommandPalette"));
 const EditFeedDialog = lazy(() => import("./components/EditFeedDialog"));
+const FeedHealthDialog = lazy(() => import("./components/FeedHealthDialog"));
 const HighlightsView = lazy(() => import("./components/HighlightsView"));
 const PromptDialog = lazy(() => import("./components/PromptDialog"));
 const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
@@ -195,6 +196,7 @@ export default function App() {
   // in the Sidebar — so its open state joins the modal mirror below and the
   // reader's floating webview hides while it is up.
   const [editFeed, setEditFeed] = useState<Feed | null>(null);
+  const [feedHealthOpen, setFeedHealthOpen] = useState(false);
 
   // Mirror "any covering modal is open" into the store. The reader's
   // original-page view is a native child webview that floats above the whole
@@ -210,6 +212,7 @@ export default function App() {
         addSource.open ||
         newFolder ||
         !!editFeed ||
+        feedHealthOpen ||
         topicModalCount > 0,
     );
   }, [
@@ -219,6 +222,7 @@ export default function App() {
     addSource.open,
     newFolder,
     editFeed,
+    feedHealthOpen,
     topicModalCount,
     setModalOpen,
   ]);
@@ -590,6 +594,7 @@ export default function App() {
   );
   const handleSearchClick = useCallback(() => setCpOpen(true), []);
   const handleEditFeed = useCallback((feed: Feed) => setEditFeed(feed), []);
+  const handleOpenFeedHealth = useCallback(() => setFeedHealthOpen(true), []);
   const handleCloseAiChat = useCallback(
     () => setAiChatOpen(false),
     [setAiChatOpen],
@@ -1055,6 +1060,7 @@ export default function App() {
               onOpenSettings={openSettings}
               onSearchClick={handleSearchClick}
               onEditFeed={handleEditFeed}
+              onOpenFeedHealth={handleOpenFeedHealth}
               onRefresh={doRefresh}
               refreshing={refreshing}
               onToast={showToast}
@@ -1192,6 +1198,10 @@ export default function App() {
                 setSettings({ open: false });
                 openAddSource("rsshub");
               }}
+              onOpenFeedHealth={() => {
+                setSettings({ open: false });
+                setFeedHealthOpen(true);
+              }}
             />
           )}
 
@@ -1220,6 +1230,10 @@ export default function App() {
               onToast={showToast}
               onClose={() => setEditFeed(null)}
             />
+          )}
+
+          {feedHealthOpen && (
+            <FeedHealthDialog onClose={() => setFeedHealthOpen(false)} />
           )}
 
           {newFolder && (

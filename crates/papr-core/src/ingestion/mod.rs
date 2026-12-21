@@ -4,6 +4,7 @@
 //! in the desktop app (`papr_lib::scheduler`); this crate exposes only the
 //! reusable, UI-free building blocks it is composed from.
 
+pub mod custom_script;
 pub mod discovery;
 pub mod fetch;
 pub mod html_selector;

@@ -39,6 +39,12 @@ pub enum SourceType {
     /// URL; the CSS selector recipe lives in `html_selector_recipes`.
     #[serde(rename = "html_selector")]
     HtmlSelector,
+    /// A local user-supplied script executed from Papr's `scripts` directory
+    /// (see `ingestion::custom_script`). The script writes an RSS, Atom, or
+    /// JSON Feed document to `stdout`; its configuration lives in
+    /// `custom_script_sources`.
+    #[serde(rename = "custom_script")]
+    CustomScript,
     /// A hidden per-folder / global virtual source holding AI-merged articles
     /// produced by the deduplication pipeline (`papr-internal://ai-dedup/…`).
     /// Never listed in the sidebar, never refreshed, never exported (see
@@ -62,9 +68,60 @@ impl SourceType {
             SourceType::Kuaishou => "kuaishou",
             SourceType::Rsshub => "rsshub",
             SourceType::HtmlSelector => "html_selector",
+            SourceType::CustomScript => "custom_script",
             SourceType::AiDedup => "ai_dedup",
         }
     }
+}
+
+/// Persisted configuration for a `custom_script` feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScriptConfig {
+    /// Relative script path inside Papr's `scripts` directory (e.g. `portal.py`).
+    pub script_name: String,
+    /// Optional whitespace-delimited arguments passed to the script (no shell).
+    pub args: Option<String>,
+    /// Execution timeout in seconds (1..=60, default 30).
+    pub timeout_secs: u32,
+}
+
+/// One discovered script file inside Papr's `scripts` directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScriptEntry {
+    pub name: String,
+    pub extension: Option<String>,
+}
+
+/// Response for `list_custom_scripts`: opt-in status, resolved `scripts`
+/// directory path, and available script files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScriptListResponse {
+    pub enabled: bool,
+    pub scripts_dir: String,
+    pub scripts: Vec<CustomScriptEntry>,
+}
+
+/// One sample article shown in the custom script preview pane (at most 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScriptPreviewItem {
+    pub title: String,
+    pub url: Option<String>,
+    pub summary: Option<String>,
+    pub published_at: Option<String>,
+}
+
+/// Result of running and parsing a custom script during preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScriptPreviewResponse {
+    pub feed_title: Option<String>,
+    pub site_url: Option<String>,
+    pub total_items: usize,
+    pub samples: Vec<CustomScriptPreviewItem>,
 }
 
 /// Persisted CSS selector recipe for an `html_selector` feed.
@@ -133,6 +190,49 @@ pub struct Folder {
     pub unread_count: i64,
 }
 
+/// Structured error classification for feed fetch/parse failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedErrorClass {
+    NotFound,
+    Gone,
+    RateLimited,
+    ServerError,
+    TlsError,
+    Timeout,
+    ParseError,
+    NetworkError,
+}
+
+impl FeedErrorClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FeedErrorClass::NotFound => "not_found",
+            FeedErrorClass::Gone => "gone",
+            FeedErrorClass::RateLimited => "rate_limited",
+            FeedErrorClass::ServerError => "server_error",
+            FeedErrorClass::TlsError => "tls_error",
+            FeedErrorClass::Timeout => "timeout",
+            FeedErrorClass::ParseError => "parse_error",
+            FeedErrorClass::NetworkError => "network_error",
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "not_found" => Some(FeedErrorClass::NotFound),
+            "gone" => Some(FeedErrorClass::Gone),
+            "rate_limited" => Some(FeedErrorClass::RateLimited),
+            "server_error" => Some(FeedErrorClass::ServerError),
+            "tls_error" => Some(FeedErrorClass::TlsError),
+            "timeout" => Some(FeedErrorClass::Timeout),
+            "parse_error" => Some(FeedErrorClass::ParseError),
+            "network_error" => Some(FeedErrorClass::NetworkError),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Feed {
@@ -159,6 +259,89 @@ pub struct Feed {
     /// (embedded web view of the original page). `None` follows the default
     /// behaviour (reader view, honouring the global auto-extract preference).
     pub open_mode: Option<String>,
+    /// Number of consecutive failed fetch/parse attempts since the last success.
+    #[serde(default)]
+    pub consecutive_failures: i64,
+    /// Timestamp (`datetime('now')`) of the last successful fetch (200 or 304).
+    #[serde(default)]
+    pub last_success_at: Option<String>,
+    /// Structured error class (`not_found`, `gone`, `rate_limited`,
+    /// `server_error`, `tls_error`, `timeout`, `parse_error`, `network_error`).
+    #[serde(default)]
+    pub last_error_class: Option<String>,
+    /// Earliest timestamp (`datetime`) when the background scheduler may retry
+    /// this feed after exponential backoff.
+    #[serde(default)]
+    pub next_retry_at: Option<String>,
+    /// Timestamp when the feed was automatically paused after repeated hard
+    /// failures or HTTP 410 Gone.
+    #[serde(default)]
+    pub auto_paused_at: Option<String>,
+}
+
+/// Counts of feeds in each health audit bucket.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedHealthCounts {
+    pub failing: usize,
+    pub auto_paused: usize,
+    pub lagging: usize,
+    pub dormant: usize,
+    pub high_noise: usize,
+}
+
+/// One feed's health telemetry and audit classification.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedHealthItem {
+    pub id: i64,
+    pub feed_url: String,
+    pub site_url: Option<String>,
+    pub title: String,
+    pub favicon_url: Option<String>,
+    pub folder_id: Option<i64>,
+    pub folder_name: Option<String>,
+    pub source_type: String,
+    pub last_fetched_at: Option<String>,
+    pub last_success_at: Option<String>,
+    pub fetch_error: Option<String>,
+    pub last_error_class: Option<String>,
+    pub consecutive_failures: i64,
+    pub next_retry_at: Option<String>,
+    pub auto_paused_at: Option<String>,
+    pub refresh_interval_min: Option<i64>,
+    pub effective_interval_min: i64,
+    pub is_paused: bool,
+    pub unread_count: i64,
+    pub total_articles: i64,
+    pub recent_article_count: i64,
+    pub recent_unread_count: i64,
+    pub last_article_at: Option<String>,
+    pub lag_minutes: Option<i64>,
+    /// One or more of `"failing"`, `"lagging"`, `"dormant"`, `"high_noise"`.
+    pub categories: Vec<String>,
+}
+
+/// Summary returned by the feed health auditor query.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeedHealthSummary {
+    pub dormant_days: i64,
+    pub high_noise_days: i64,
+    pub high_noise_threshold: i64,
+    pub total_feeds: usize,
+    pub counts: FeedHealthCounts,
+    pub items: Vec<FeedHealthItem>,
+}
+
+/// Result of retrying a batch of feeds from the health auditor.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BulkRetryResult {
+    pub attempted: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub new_articles: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
