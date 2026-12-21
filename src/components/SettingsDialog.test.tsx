@@ -486,8 +486,26 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     });
   });
 
+  it("defaults auto_mark_read_days to off and persists selected threshold in Storage", async () => {
+    const { findByLabelText } = renderDialog("advanced");
+
+    const autoReadSelect = (await findByLabelText(
+      i18n.t("settings.advanced.autoMarkRead"),
+    )) as HTMLSelectElement;
+
+    expect(autoReadSelect.value).toBe("off");
+    const values = Array.from(autoReadSelect.options).map((o) => o.value);
+    expect(values).toEqual(["off", "3", "7", "14", "30"]);
+
+    fireEvent.change(autoReadSelect, { target: { value: "14" } });
+
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith("auto_mark_read_days", "14");
+    });
+  });
+
   it("displays media cache stats, persists prefetch/age/size settings, and clears media cache", async () => {
-    const { container, findByText, findByRole, getByText } =
+    const { container, findByLabelText, findByText, findByRole, getByText } =
       renderDialog("advanced");
 
     // Shows accurate media cache disk usage and file count.
@@ -495,9 +513,12 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     expect(getByText("12 cached images for offline reading")).toBeTruthy();
 
     // Persists max cache size and max age changes and prunes the cache.
-    const selects = container.querySelectorAll("select.s-select");
-    const maxSizeSelect = selects[1] as HTMLSelectElement;
-    const maxAgeSelect = selects[2] as HTMLSelectElement;
+    const maxSizeSelect = (await findByLabelText(
+      i18n.t("settings.advanced.mediaCacheMaxSize"),
+    )) as HTMLSelectElement;
+    const maxAgeSelect = (await findByLabelText(
+      i18n.t("settings.advanced.mediaCacheMaxAge"),
+    )) as HTMLSelectElement;
     expect(maxSizeSelect.value).toBe("200");
     expect(maxAgeSelect.value).toBe("7");
 

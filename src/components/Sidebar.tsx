@@ -12,6 +12,7 @@ import {
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
+import { pushMarkReadUndoToast } from "../lib/bulkUndo";
 import { fetchErrorText } from "../lib/errors";
 import { isMac, modCombo } from "../lib/platform";
 import { TAG_PALETTE, tagColor } from "../lib/tagColors";
@@ -334,6 +335,26 @@ function Sidebar({
   };
 
   // ── feed / folder context menus ──
+  const markScopeAllRead = (scopeQuery: ArticleQuery) => {
+    void api
+      .markAllRead(scopeQuery)
+      .then((changedIds) => {
+        actions.refreshAfterBulk();
+        if (changedIds.length > 0) {
+          pushMarkReadUndoToast({
+            text: t("articleList.markedReadToast", {
+              count: changedIds.length,
+            }),
+            changedIds,
+            onAfterRestore: actions.refreshAfterBulk,
+          });
+        } else {
+          onToast(t("articleList.nothingToMark"));
+        }
+      })
+      .catch(reportError);
+  };
+
   const feedMenu = (f: Feed): MenuEntry[] => {
     const moves: MenuEntry[] = allFolders
       .filter((fo) => fo.id !== f.folderId)
@@ -357,11 +378,7 @@ function Sidebar({
       {
         icon: "check-all",
         label: t("sidebar.markAllRead"),
-        onClick: () =>
-          guard(
-            api.markAllRead({ kind: "feed", value: f.id }),
-            t("sidebar.toastMarkedAllRead"),
-          ),
+        onClick: () => markScopeAllRead({ kind: "feed", value: f.id }),
       },
       {
         icon: "refresh",
@@ -407,11 +424,7 @@ function Sidebar({
     {
       icon: "check-all",
       label: t("sidebar.markAllRead"),
-      onClick: () =>
-        guard(
-          api.markAllRead({ kind: "folder", value: folder.id }),
-          t("sidebar.toastMarkedAllRead"),
-        ),
+      onClick: () => markScopeAllRead({ kind: "folder", value: folder.id }),
     },
     {
       icon: "refresh",
@@ -699,11 +712,7 @@ function Sidebar({
     },
     {
       label: t("topics.markAllRead"),
-      onClick: () =>
-        guard(
-          api.markAllRead({ kind: "topic", value: topic.id }),
-          t("sidebar.toastMarkedAllRead"),
-        ),
+      onClick: () => markScopeAllRead({ kind: "topic", value: topic.id }),
     },
     {
       label: t("topics.deleteTopic"),

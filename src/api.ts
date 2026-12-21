@@ -32,6 +32,7 @@ import type {
   HtmlSelectorRecipe,
   HybridSearchHit,
   InterestSignal,
+  MarkDirection,
   McpClientId,
   McpConnectResult,
   McpHttpServerStatus,
@@ -452,12 +453,34 @@ export const markRead = (id: number, read: boolean) =>
   invoke<void>("mark_read", { id, read });
 export const markArticlesRead = (ids: number[], read: boolean) =>
   invoke<number>("mark_articles_read", { ids, read });
+export const markArticlesReadIds = (ids: number[], read: boolean) =>
+  invoke<number[]>("mark_articles_read_ids", { ids, read });
+export const markArticlesStarred = (ids: number[], starred: boolean) =>
+  invoke<number>("mark_articles_starred", { ids, starred });
+export const markArticlesReadLater = (ids: number[], value: boolean) =>
+  invoke<number>("mark_articles_read_later", { ids, value });
 export const markStarred = (id: number, starred: boolean) =>
   invoke<void>("mark_starred", { id, starred });
 export const markReadLater = (id: number, value: boolean) =>
   invoke<void>("mark_read_later", { id, value });
 export const markAllRead = (query: ArticleQuery) =>
-  invoke<number>("mark_all_read", { query });
+  invoke<number[]>("mark_all_read", { query });
+export const markDirectionRead = (
+  query: ArticleQuery,
+  unreadOnly: boolean,
+  oldestFirst: boolean,
+  triageFilter: TriageFilter,
+  anchorArticleId: number,
+  direction: MarkDirection,
+) =>
+  invoke<number[]>("mark_direction_read", {
+    query,
+    unreadOnly,
+    oldestFirst,
+    triageFilter,
+    anchorArticleId,
+    direction,
+  });
 export const smartCounts = () => invoke<SmartCounts>("smart_counts");
 
 // ── full-text extraction ──

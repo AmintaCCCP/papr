@@ -369,6 +369,12 @@ interface UiState {
   queryLabel: string;
   /** Currently open article, or null. */
   selectedArticleId: number | null;
+  /** Session-only multi-select triage mode for the article list. Never persisted. */
+  multiSelectMode: boolean;
+  /** Session-only set of article IDs selected for bulk triage actions. */
+  selectedArticleIds: Set<number>;
+  /** Anchor article ID for Shift+click range selection across loaded rows. */
+  selectionAnchorId: number | null;
   /** Hide already-read articles in the list. */
   unreadOnly: boolean;
   /** Sort the list oldest-first instead of newest-first. */
@@ -513,6 +519,12 @@ interface UiState {
 
   select: (query: ArticleQuery, label: string) => void;
   openArticle: (id: number | null) => void;
+  setMultiSelectMode: (enabled: boolean) => void;
+  toggleMultiSelectMode: () => void;
+  toggleArticleSelection: (id: number) => void;
+  selectArticleRange: (targetId: number, orderedIds: number[]) => void;
+  selectAllLoadedArticles: (ids: number[]) => void;
+  clearArticleSelection: () => void;
   /** Jump to an article cited inside the currently-read one (`papr://article/…`
    *  link), pushing the current position onto the reader back stack. Max
    *  depth 10 — older hops fall off. Never touches `query` / `unreadOnly` /
@@ -794,6 +806,9 @@ export const useUi = create<UiState>((set, get) => ({
   query: { kind: "all" },
   queryLabel: i18n.t("smart.all"),
   selectedArticleId: null,
+  multiSelectMode: false,
+  selectedArticleIds: new Set<number>(),
+  selectionAnchorId: null,
   unreadOnly: false,
   sortOldest: false,
   triageFilter: "all",
@@ -918,6 +933,9 @@ export const useUi = create<UiState>((set, get) => ({
       query,
       queryLabel: label,
       selectedArticleId: null,
+      multiSelectMode: false,
+      selectedArticleIds: new Set<number>(),
+      selectionAnchorId: null,
       listAnchor: 0,
       triageFilter: protectedView ? "all" : get().triageFilter,
       briefingOpen: false,
@@ -935,6 +953,73 @@ export const useUi = create<UiState>((set, get) => ({
       readerBackStack: [],
       pendingRestoreScrollTop: null,
     })),
+  setMultiSelectMode: (enabled) =>
+    set(() =>
+      enabled
+        ? { multiSelectMode: true }
+        : {
+            multiSelectMode: false,
+            selectedArticleIds: new Set<number>(),
+            selectionAnchorId: null,
+          },
+    ),
+  toggleMultiSelectMode: () => {
+    const next = !get().multiSelectMode;
+    get().setMultiSelectMode(next);
+  },
+  toggleArticleSelection: (id) =>
+    set((s) => {
+      const next = new Set(s.selectedArticleIds);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return {
+        multiSelectMode: true,
+        selectedArticleIds: next,
+        selectionAnchorId: id,
+      };
+    }),
+  selectArticleRange: (targetId, orderedIds) =>
+    set((s) => {
+      const targetIdx = orderedIds.indexOf(targetId);
+      if (targetIdx === -1) return {};
+      const anchorCandidate = s.selectionAnchorId ?? s.selectedArticleId;
+      const anchorIdx =
+        anchorCandidate != null ? orderedIds.indexOf(anchorCandidate) : -1;
+      const next = new Set(s.selectedArticleIds);
+      if (anchorIdx === -1) {
+        next.add(targetId);
+        return {
+          multiSelectMode: true,
+          selectedArticleIds: next,
+          selectionAnchorId: targetId,
+        };
+      }
+      const start = Math.min(anchorIdx, targetIdx);
+      const end = Math.max(anchorIdx, targetIdx);
+      for (let i = start; i <= end; i++) {
+        next.add(orderedIds[i]);
+      }
+      return {
+        multiSelectMode: true,
+        selectedArticleIds: next,
+        selectionAnchorId: anchorCandidate,
+      };
+    }),
+  selectAllLoadedArticles: (ids) =>
+    set((s) => ({
+      multiSelectMode: true,
+      selectedArticleIds: new Set(ids),
+      selectionAnchorId: s.selectionAnchorId ?? ids[0] ?? null,
+    })),
+  clearArticleSelection: () =>
+    set({
+      multiSelectMode: false,
+      selectedArticleIds: new Set<number>(),
+      selectionAnchorId: null,
+    }),
   jumpToCitedArticle: (targetId, from) =>
     set((s) => ({
       readerBackStack: [...s.readerBackStack.slice(-9), from],
@@ -976,15 +1061,41 @@ export const useUi = create<UiState>((set, get) => ({
       }
       return { readerBackStack: stack, pendingRestoreScrollTop: restore };
     }),
-  // Toggling a filter/sort rebuilds the list, so re-anchor to the newest page.
+  // Toggling a filter/sort rebuilds the list, so re-anchor to the newest page
+  // and clear any active multi-select selection so hidden rows are never acted on.
   toggleUnreadOnly: () =>
-    set((s) => ({ unreadOnly: !s.unreadOnly, listAnchor: 0 })),
-  setTriageFilter: (filter) => set({ triageFilter: filter, listAnchor: 0 }),
+    set((s) => ({
+      unreadOnly: !s.unreadOnly,
+      listAnchor: 0,
+      multiSelectMode: false,
+      selectedArticleIds: new Set<number>(),
+      selectionAnchorId: null,
+    })),
+  setTriageFilter: (filter) =>
+    set({
+      triageFilter: filter,
+      listAnchor: 0,
+      multiSelectMode: false,
+      selectedArticleIds: new Set<number>(),
+      selectionAnchorId: null,
+    }),
   setTopicViewMode: (mode) => {
     localStorage.setItem("topicViewMode", mode);
-    set({ topicViewMode: mode });
+    set({
+      topicViewMode: mode,
+      multiSelectMode: false,
+      selectedArticleIds: new Set<number>(),
+      selectionAnchorId: null,
+    });
   },
-  toggleSort: () => set((s) => ({ sortOldest: !s.sortOldest, listAnchor: 0 })),
+  toggleSort: () =>
+    set((s) => ({
+      sortOldest: !s.sortOldest,
+      listAnchor: 0,
+      multiSelectMode: false,
+      selectedArticleIds: new Set<number>(),
+      selectionAnchorId: null,
+    })),
   setListAnchor: (listAnchor) => set({ listAnchor }),
 
   setPalette: (palette) => {
@@ -1150,12 +1261,26 @@ export const useUi = create<UiState>((set, get) => ({
       briefingOpen,
       highlightsOpen: briefingOpen ? false : s.highlightsOpen,
       focusMode: briefingOpen ? false : s.focusMode,
+      ...(briefingOpen
+        ? {
+            multiSelectMode: false,
+            selectedArticleIds: new Set<number>(),
+            selectionAnchorId: null,
+          }
+        : {}),
     })),
   setHighlightsOpen: (highlightsOpen) =>
     set((s) => ({
       highlightsOpen,
       briefingOpen: highlightsOpen ? false : s.briefingOpen,
       focusMode: highlightsOpen ? false : s.focusMode,
+      ...(highlightsOpen
+        ? {
+            multiSelectMode: false,
+            selectedArticleIds: new Set<number>(),
+            selectionAnchorId: null,
+          }
+        : {}),
     })),
   openHighlight: (articleId, highlightId) =>
     set((s) => ({

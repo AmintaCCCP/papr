@@ -2070,6 +2070,75 @@ pub async fn mark_articles_read(app: AppHandle, ids: Vec<i64>, read: bool) -> Ap
 }
 
 #[tauri::command]
+pub async fn mark_articles_read_ids(
+    app: AppHandle,
+    ids: Vec<i64>,
+    read: bool,
+) -> AppResult<Vec<i64>> {
+    let changed = {
+        let state = app.state::<AppState>();
+        let changed = state
+            .db
+            .write(move |conn| {
+                db::set_articles_read_ids(conn, &ids, read, db::is_freshrss_connected(conn))
+            })
+            .await?;
+        if !changed.is_empty() {
+            state.schedule_unread_surfaces(app.clone());
+        }
+        changed
+    };
+    if !changed.is_empty() {
+        let _ = app.emit("feeds-updated", 0);
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub async fn mark_articles_starred(
+    app: AppHandle,
+    ids: Vec<i64>,
+    starred: bool,
+) -> AppResult<usize> {
+    let (changed_count, any_newly_starred) = {
+        let state = app.state::<AppState>();
+        state
+            .db
+            .write(move |conn| {
+                let changed_ids =
+                    db::set_articles_starred(conn, &ids, starred, db::is_freshrss_connected(conn))?;
+                let newly_starred = starred && !changed_ids.is_empty();
+                if newly_starred {
+                    for &id in &changed_ids {
+                        bump_article_tags(conn, id, 0.9);
+                    }
+                    if let Err(e) = triage::recompute_unread_triage_scores(conn) {
+                        log::warn!("triage recompute after batch star failed: {e}");
+                    }
+                }
+                Ok::<(usize, bool), AppError>((changed_ids.len(), newly_starred))
+            })
+            .await?
+    };
+    if any_newly_starred {
+        let _ = app.emit("triage-updated", ());
+    }
+    Ok(changed_count)
+}
+
+#[tauri::command]
+pub async fn mark_articles_read_later(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    value: bool,
+) -> AppResult<usize> {
+    state
+        .db
+        .write(move |conn| db::set_articles_read_later(conn, &ids, value))
+        .await
+}
+
+#[tauri::command]
 pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<()> {
     let newly_starred = {
         let state = app.state::<AppState>();
@@ -2125,17 +2194,53 @@ pub async fn mark_read_later(app: AppHandle, id: i64, value: bool) -> AppResult<
 }
 
 #[tauri::command]
-pub async fn mark_all_read(app: AppHandle, query: ArticleQuery) -> AppResult<usize> {
-    let n = {
+pub async fn mark_all_read(app: AppHandle, query: ArticleQuery) -> AppResult<Vec<i64>> {
+    let changed_ids = {
         let state = app.state::<AppState>();
         state
             .db
-            .write(move |conn| db::mark_all_read(conn, &query, db::is_freshrss_connected(conn)))
+            .write(move |conn| db::mark_all_read_ids(conn, &query, db::is_freshrss_connected(conn)))
             .await?
     };
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
-    Ok(n)
+    Ok(changed_ids)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn mark_direction_read(
+    app: AppHandle,
+    query: ArticleQuery,
+    unread_only: bool,
+    oldest_first: bool,
+    triage_filter: Option<TriageFilter>,
+    anchor_article_id: i64,
+    direction: MarkDirection,
+) -> AppResult<Vec<i64>> {
+    let changed_ids = {
+        let state = app.state::<AppState>();
+        state
+            .db
+            .write(move |conn| {
+                db::mark_direction_read(
+                    conn,
+                    &query,
+                    unread_only,
+                    oldest_first,
+                    triage_filter,
+                    anchor_article_id,
+                    direction,
+                    db::is_freshrss_connected(conn),
+                )
+            })
+            .await?
+    };
+    if !changed_ids.is_empty() {
+        let _ = app.emit("feeds-updated", 0);
+        refresh_unread_surfaces(&app).await;
+    }
+    Ok(changed_ids)
 }
 
 #[derive(Serialize)]

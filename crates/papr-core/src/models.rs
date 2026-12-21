@@ -835,6 +835,14 @@ pub enum ArticleQuery {
     AiDedup,
 }
 
+/// Direction relative to an anchor row in the current article list order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkDirection {
+    Above,
+    Below,
+}
+
 /// Live progress for a refresh run, streamed to the frontend over an ipc::Channel.
 //
 // `rename_all_fields` is required in addition to `rename_all`: the latter only
