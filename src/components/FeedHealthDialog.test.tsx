@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+// @ts-expect-error @types/node is not installed in tsconfig.json
+import { readFileSync } from "node:fs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   act,
@@ -312,5 +314,31 @@ describe("FeedHealthDialog", () => {
     });
 
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("overrides the two-column .settings-window grid so dialog content fills the full width", async () => {
+    const stylesCss = readFileSync("src/styles.css", "utf8");
+    const { findByText, getByRole } = renderDialog();
+    await findByText("Gone Blog");
+
+    const dialog = getByRole("dialog");
+    expect(dialog.classList.contains("settings-window")).toBe(true);
+    expect(dialog.classList.contains("feed-health-window")).toBe(true);
+    expect(dialog.querySelector(".settings-content")).toBeTruthy();
+
+    const windowRule = stylesCss.match(/\.feed-health-window\s*\{([^}]*)\}/);
+    expect(windowRule).toBeTruthy();
+    const windowBody = windowRule?.[1] ?? "";
+    expect(windowBody).toMatch(/display:\s*flex\b/);
+    expect(windowBody).toMatch(/flex-direction:\s*column\b/);
+    expect(windowBody).toMatch(/height:\s*auto\b/);
+
+    const contentRule = stylesCss.match(
+      /\.feed-health-window\s+\.settings-content\s*\{([^}]*)\}/,
+    );
+    expect(contentRule).toBeTruthy();
+    const contentBody = contentRule?.[1] ?? "";
+    expect(contentBody).toMatch(/flex:\s*1\s+1\s+auto\b/);
+    expect(contentBody).toMatch(/min-height:\s*0\b/);
   });
 });
