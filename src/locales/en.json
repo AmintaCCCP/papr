@@ -396,7 +396,73 @@
     "loadErrorDesc": "Check your connection or local cache and try again.",
     "historyLoadError": "Couldn’t load history",
     "generateNew": "Generate new briefing",
-    "deletedToast": "Briefing deleted"
+    "deletedToast": "Briefing deleted",
+    "weekdays": {
+      "sun": "Sun",
+      "mon": "Mon",
+      "tue": "Tue",
+      "wed": "Wed",
+      "thu": "Thu",
+      "fri": "Fri",
+      "sat": "Sat"
+    },
+    "schedule": {
+      "title": "Briefing schedules",
+      "subtitle": "Automatically synthesize recurring briefings on your local clock with optional missed-day catchup.",
+      "button": "Schedules",
+      "add": "New schedule",
+      "name": "Name",
+      "namePlaceholder": "Morning Tech Digest",
+      "cadence": "Cadence",
+      "daily": "Daily",
+      "weekly": "Weekly",
+      "time": "Local time",
+      "weekday": "Weekday",
+      "backfillDays": "Missed-day lookback",
+      "backfillOff": "Off",
+      "backfillWindow": "{{count}}d",
+      "autoBackfill": "Auto-catchup missed days on launch",
+      "empty": "No recurring schedules yet. Add one to generate briefings automatically.",
+      "paused": "Paused",
+      "pause": "Pause",
+      "resume": "Resume",
+      "nextToday": "Next: Today {{time}}",
+      "nextTomorrow": "Next: Tomorrow {{time}}",
+      "nextWeekday": "Next: {{weekday}} {{time}}",
+      "created": "Briefing schedule created",
+      "updated": "Briefing schedule updated",
+      "deleted": "Briefing schedule deleted",
+      "autoTag": "Scheduled",
+      "statusError": "Failed"
+    },
+    "backfill": {
+      "banner": "{{count}} missed scheduled briefing(s) in the last 7 days",
+      "action": "Backfill missed",
+      "running": "Backfilling…",
+      "done": "Backfilled {{count}} missed briefing(s)"
+    },
+    "delivery": {
+      "webhooks": "Webhooks",
+      "webhookCount": "{{count}} webhook(s)",
+      "emailTo": "Email recipients (comma-separated)",
+      "emailBadge": "Email",
+      "ok": "Delivered",
+      "failed": "Delivery failed"
+    },
+    "smtp": {
+      "title": "Email delivery (SMTP)",
+      "subtitle": "Optional SMTP server for emailing scheduled briefings. Credentials stay local.",
+      "enable": "Enable SMTP email delivery",
+      "host": "SMTP host",
+      "port": "Port",
+      "username": "Username",
+      "password": "Password",
+      "from": "From address",
+      "saved": "SMTP settings saved",
+      "test": "Send test email",
+      "testTo": "Test recipient email",
+      "testOk": "Test email sent"
+    }
   },
   "reader": {
     "fullTextExtracted": "Full text extracted",
@@ -1264,6 +1330,8 @@
       "badgeDesc": "Show the unread article count on the Dock icon",
       "sound": "Notification sound",
       "soundDesc": "Play the system sound when a notification appears",
+      "briefing": "Scheduled briefings",
+      "briefingDesc": "Notify when a recurring AI briefing finishes or fails",
       "dnd": "Do Not Disturb",
       "dndNight": "Night Do Not Disturb",
       "dndNightDesc": "Don't show notifications between 22:00 and 08:00"

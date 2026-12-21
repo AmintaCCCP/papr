@@ -313,6 +313,7 @@ pub fn spawn_scheduler(app: AppHandle) {
                 log::warn!("scheduled refresh failed: {e}");
             }
             let _ = run_auto_mark_read(&app).await;
+            crate::briefing_scheduler::spawn_due_briefings(&app);
             tokio::time::sleep(SCHEDULER_TICK).await;
         }
     });

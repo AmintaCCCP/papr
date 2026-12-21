@@ -15,6 +15,7 @@ import type {
   AiTier,
   OllamaModelInfo,
 } from "../types";
+import BriefingSchedulesPanel from "./BriefingSchedulesPanel";
 import ConfirmDialog from "./ConfirmDialog";
 import { Row, Select, Toggle } from "./SettingsControls";
 
@@ -733,6 +734,10 @@ export default function AiSettingsSection({
             rows={6}
           />
         </div>
+      </div>
+
+      <div className="settings-group">
+        <BriefingSchedulesPanel showSmtp />
       </div>
 
       {confirmClear && (

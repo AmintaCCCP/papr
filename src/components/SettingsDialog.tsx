@@ -4153,6 +4153,12 @@ function NotificationsSection() {
           label={t("settings.notifications.sound")}
           desc={t("settings.notifications.soundDesc")}
         />
+        <SettingFlag
+          settingKey="notify_briefing"
+          fallback
+          label={t("settings.notifications.briefing")}
+          desc={t("settings.notifications.briefingDesc")}
+        />
       </div>
       <div className="settings-group">
         <h3 className="settings-group-title">

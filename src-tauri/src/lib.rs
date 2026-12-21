@@ -13,6 +13,8 @@ pub use papr_core::{
 
 mod ai_pipelines;
 mod backing;
+mod briefing_delivery;
+mod briefing_scheduler;
 mod commands;
 mod dedup_runner;
 // Article integrations — Cubox / Readwise / Instapaper / Outline / Readeck /
@@ -52,14 +54,20 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 /// passed) and is discarded with the process.
 fn handle_deep_links(app: &tauri::AppHandle, urls: &[String]) {
     for raw in urls {
-        if let Some(DeepLink::Subscribe { url }) = discovery::parse_deep_link(raw) {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
+        match discovery::parse_deep_link(raw) {
+            Some(DeepLink::Subscribe { url }) => {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.show();
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+                app.state::<AppState>().set_pending_deep_link(url.clone());
+                let _ = app.emit("deep-link-subscribe", url);
             }
-            app.state::<AppState>().set_pending_deep_link(url.clone());
-            let _ = app.emit("deep-link-subscribe", url);
+            Some(DeepLink::Briefing { briefing_id }) => {
+                notify::focus_briefing_view(app, briefing_id);
+            }
+            None => {}
         }
     }
 }
@@ -437,6 +445,18 @@ pub fn run() {
             commands::ai_list_briefings,
             commands::ai_delete_briefing,
             commands::ai_generate_briefing,
+            commands::briefing_list_schedules,
+            commands::briefing_create_schedule,
+            commands::briefing_update_schedule,
+            commands::briefing_toggle_schedule,
+            commands::briefing_delete_schedule,
+            commands::briefing_list_runs,
+            commands::briefing_list_gaps,
+            commands::briefing_backfill_gaps,
+            commands::briefing_retry_run,
+            commands::briefing_get_smtp_config,
+            commands::briefing_save_smtp_config,
+            commands::briefing_test_smtp,
             commands::export_briefing_audio,
             commands::ai_dedup_articles,
             commands::dedup_undo_merge,
