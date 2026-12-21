@@ -39,6 +39,7 @@ import type {
   NewsletterInput,
   OllamaModelInfo,
   ParserTestResult,
+  PlaybackPosition,
   PodcastAsrConfig,
   PodcastAsrConfigInput,
   PodcastAsrProgressEvent,
@@ -184,6 +185,22 @@ export const searchFeedDirectory = (query: string, lang: string) =>
 /** Search Apple's iTunes Podcast directory for podcasts with RSS feeds. */
 export const searchPodcasts = (query: string, lang: string) =>
   invoke<PodcastSearchResult[]>("search_podcasts", { query, lang });
+/** Load the synced podcast playback position for an article from SQLite. */
+export const getPlaybackPosition = (articleId: number) =>
+  invoke<PlaybackPosition | null>("get_playback_position", { articleId });
+/** Persist (or near-end clear) a podcast playback position in SQLite. */
+export const savePlaybackPosition = (
+  articleId: number,
+  positionSecs: number,
+  durationSecs?: number | null,
+  updatedAt?: number,
+) =>
+  invoke<PlaybackPosition | null>("save_playback_position", {
+    articleId,
+    positionSecs,
+    durationSecs: durationSecs ?? null,
+    updatedAt: updatedAt ?? null,
+  });
 /** Fetch, parse, and cache a podcast episode's `<podcast:transcript>` cues. */
 export const fetchPodcastTranscript = (articleId: number) =>
   invoke<PodcastTranscriptResult>("fetch_podcast_transcript", { articleId });

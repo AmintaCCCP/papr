@@ -24,7 +24,6 @@ import {
   defaultHighlightsFilename,
   formatHighlightsMarkdown,
 } from "../lib/highlightExport";
-import { isComposingKey } from "../lib/ime";
 import { parseIntegrations } from "../lib/integrations";
 import { registerOverlayEscape } from "../lib/overlay";
 import { saveTextFile } from "../lib/save";
@@ -212,14 +211,9 @@ export default function HighlightLayer({
         setExportOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isComposingKey(e)) setExportOpen(false);
-    };
     document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
       unregisterEscape();
     };
   }, [exportOpen]);
@@ -778,19 +772,12 @@ function HighlightPopover({
     const onDown = (e: MouseEvent) => {
       if (!ref.current?.contains(e.target as Node)) save();
     };
-    const onKey = (e: KeyboardEvent) => {
-      // Skip the Escape that only cancels an IME candidate — the popover's
-      // note field is a live CJK input target.
-      if (e.key === "Escape" && !isComposingKey(e)) onClose();
-    };
     const tm = window.setTimeout(() => {
       document.addEventListener("mousedown", onDown);
-      window.addEventListener("keydown", onKey);
     }, 0);
     return () => {
       window.clearTimeout(tm);
       document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
       unregisterEscape();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

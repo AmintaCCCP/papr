@@ -2213,7 +2213,8 @@ button.art:focus-visible {
   text-align: left;
   cursor: pointer;
 }
-.custom-font-option:hover {
+.custom-font-option:hover,
+.custom-font-option.active {
   background: var(--hover);
   color: var(--ink);
 }
@@ -2222,6 +2223,10 @@ button.art:focus-visible {
   border-color: var(--accent);
   color: var(--accent-ink);
   font-weight: 500;
+}
+.custom-font-option.on.active {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .custom-font-option-name {
   min-width: 0;
@@ -5929,11 +5934,6 @@ svg.spinning {
   font-weight: 600;
   letter-spacing: -0.02em;
   color: var(--ink);
-}
-.explore-sub {
-  margin: 3px 0 0;
-  font-size: 12.5px;
-  color: var(--muted);
 }
 .explore-close {
   flex-shrink: 0;
@@ -12097,6 +12097,23 @@ mark.hl-mark-pulse {
   text-overflow: ellipsis;
   white-space: nowrap;
   user-select: all;
+}
+
+.mcp-http-error {
+  margin-top: 10px;
+  margin-bottom: 0;
+}
+
+.mcp-http-error-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mcp-http-error-hint {
+  font-size: 11.5px;
+  color: var(--muted);
 }
 
 .mcp-json-toolbar {

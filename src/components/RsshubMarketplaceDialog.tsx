@@ -8,7 +8,6 @@ import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
-import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { renderRsshubMarkdown } from "../lib/markdown";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -34,18 +33,9 @@ import Icon from "./Icon";
 import { Toggle } from "./SettingsControls";
 import { ListSkeleton, StateView } from "./StateView";
 
-interface Props {
-  onClose: () => void;
-  onToast: (msg: string) => void;
-  /** Jump to the settings page's engine card — the route detail's
-   *  "install the browser engine" action for requirePuppeteer routes when
-   *  the installed engine has no bundled browser. */
-  onOpenEngineSettings: () => void;
-}
-
 /**
  * Reusable RSSHub marketplace panel (Market + Installed sub-views) embedded in
- * both the unified Add Source modal and the standalone RsshubMarketplaceDialog.
+ * the unified Add Source modal.
  */
 export function RsshubMarketplacePanel({
   folderId = null,
@@ -142,91 +132,6 @@ export function RsshubMarketplacePanel({
         </>
       )}
     </>
-  );
-}
-
-/**
- * The RSSHub route marketplace. Two tabs:
- *
- *  - Market: the bundled route catalog, filtered client-side (search box,
- *    category dropdown, heat order, NSFW hidden by default) with a detail
- *    pane for filling the route's parameters and environment variables
- *    before installing / subscribing.
- *  - Installed: the route registry — per-route enable toggle, environment
- *    editor and uninstall.
- *
- * Routes run through the bundled local engine; nothing here touches a
- * hosted RSSHub instance.
- */
-export default function RsshubMarketplaceDialog({
-  onClose,
-  onToast,
-  onOpenEngineSettings,
-}: Props) {
-  const { t } = useTranslation();
-  const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialogRef);
-
-  // Escape closes the dialog from anywhere inside it. `isComposingKey`
-  // skips the Escape that only cancels an IME candidate window (CJK input
-  // mid-typing would otherwise tear the whole dialog down). An inner modal
-  // (the env editor / the uninstall confirm) renders its own backdrop
-  // inside this dialog — while one is up it owns Escape, so the outer
-  // close stands down rather than tearing down both layers at once.
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(() => {
-      if (dialogRef.current?.querySelector(".modal-backdrop")) return;
-      onClose();
-    });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      if (dialogRef.current?.querySelector(".modal-backdrop")) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
-
-  return (
-    <div
-      className="modal-backdrop"
-      data-papr-overlay="modal"
-      {...useBackdropClose(onClose)}
-    >
-      {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
-      <div
-        className="modal modal-explore"
-        ref={dialogRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="rsshub-dialog-title"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="explore-header">
-          <div className="explore-header-text">
-            <h2 id="rsshub-dialog-title">{t("settings.rsshub.marketTitle")}</h2>
-            <p className="explore-sub">{t("settings.rsshub.marketSub")}</p>
-          </div>
-          <button
-            type="button"
-            className="explore-close"
-            onClick={onClose}
-            aria-label={t("common.close")}
-            title={t("common.close")}
-          >
-            <Icon name="x" size={16} />
-          </button>
-        </div>
-        <RsshubMarketplacePanel
-          onToast={onToast}
-          onOpenEngineSettings={onOpenEngineSettings}
-        />
-      </div>
-    </div>
   );
 }
 
@@ -994,21 +899,9 @@ function EnvEditorModal({
     })),
   );
 
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onKey = (e: KeyboardEvent) => {
-      // The inner-most modal: close only itself. The `isComposingKey` guard
-      // skips the Escape that merely cancels an IME candidate window.
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
+  // The inner-most modal: close only itself; `registerOverlayEscape` skips
+  // IME composition cancels in capture phase.
+  useEffect(() => registerOverlayEscape(onClose), [onClose]);
 
   const save = () => {
     const env: Record<string, string> = {};

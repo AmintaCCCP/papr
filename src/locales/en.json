@@ -188,9 +188,6 @@
     "htmlPreviewButton": "Preview"
   },
   "explore": {
-    "title": "Explore feeds",
-    "subtitle": "Browse a curated directory of well-known feeds.",
-    "feedCount": "{{n}} curated feeds — pick a category, then subscribe.",
     "searchPlaceholder": "Search the directory…",
     "searchLabel": "Search the feed directory",
     "categories": "Categories",
@@ -201,9 +198,7 @@
     "subscribedToast": "Subscribed to {{title}}",
     "loading": "Loading the directory…",
     "error": "Couldn't load the directory — try again.",
-    "noResults": "Nothing matches — try another keyword or category.",
-    "folderLabel": "Folder for new subscriptions",
-    "noFolder": "No folder"
+    "noResults": "Nothing matches — try another keyword or category."
   },
   "app": {
     "resizeSidebar": "Resize sidebar",
@@ -1002,6 +997,7 @@
         "httpEndpointLabel": "MCP endpoint URL",
         "httpCopyUrl": "Copy URL",
         "httpInvalidPort": "Enter a port between 1024 and 65535.",
+        "httpErrorHint": "Choose another port and click Start server.",
         "snippetTransportLabel": "Config snippet transport",
         "snippetStdio": "stdio",
         "snippetHttp": "HTTP",
@@ -1161,8 +1157,6 @@
       "clear": "Clear credentials"
     },
     "rsshub": {
-      "marketTitle": "RSSHub route marketplace",
-      "marketSub": "Install routes and subscribe with rsshub:// links — everything runs on the local engine, no hosted instance.",
       "tabMarket": "Market",
       "tabInstalled": "Installed",
       "routeCountOne": "1 route",

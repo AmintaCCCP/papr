@@ -43,7 +43,6 @@ describe("Sidebar pinned AI Assistant toggle", () => {
       <QueryClientProvider client={qc}>
         <Sidebar
           onAddFeed={() => {}}
-          onExplore={() => {}}
           onOpenSettings={() => {}}
           onSearchClick={() => {}}
           onEditFeed={() => {}}
@@ -103,7 +102,6 @@ describe("Sidebar pinned AI Assistant toggle", () => {
       <QueryClientProvider client={qc}>
         <Sidebar
           onAddFeed={() => {}}
-          onExplore={() => {}}
           onOpenSettings={() => {}}
           onSearchClick={() => {}}
           onEditFeed={() => {}}

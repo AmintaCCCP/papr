@@ -964,6 +964,72 @@ async fn serve_article_highlights(db: &db::DbPool, article_id: i64) -> Resp {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PutPlaybackPositionBody {
+    position_secs: f64,
+    #[serde(default)]
+    duration_secs: Option<f64>,
+    #[serde(default)]
+    updated_at: Option<i64>,
+}
+
+async fn serve_get_playback_position(db: &db::DbPool, article_id: i64) -> Resp {
+    match db
+        .read(move |conn| {
+            if !db::article_exists(conn, article_id)? {
+                return Ok(None);
+            }
+            Ok(Some(db::get_playback_position(conn, article_id)?))
+        })
+        .await
+    {
+        Ok(Some(pos)) => json_resp(StatusCode::OK, &json!({ "position": pos })),
+        Ok(None) => json_resp(
+            StatusCode::NOT_FOUND,
+            &json!({ "error": "article not found" }),
+        ),
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn serve_put_playback_position(
+    db: &db::DbPool,
+    article_id: i64,
+    body: PutPlaybackPositionBody,
+) -> (bool, Resp) {
+    if !body.position_secs.is_finite() || body.position_secs < 0.0 {
+        return (
+            false,
+            json_resp(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "invalid playback position" }),
+            ),
+        );
+    }
+    let ts = body.updated_at.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    });
+    match db
+        .write(move |conn| {
+            db::upsert_playback_position(
+                conn,
+                article_id,
+                body.position_secs,
+                body.duration_secs,
+                ts,
+            )
+        })
+        .await
+    {
+        Ok(pos) => (true, json_resp(StatusCode::OK, &json!({ "position": pos }))),
+        Err(e) => (false, err_resp(e)),
+    }
+}
+
 fn err_resp(err: AppError) -> Resp {
     let msg = err.to_string();
     let status = if msg.contains("articleChanged") {
@@ -1675,6 +1741,23 @@ async fn handle_article_route(
         (Method::GET, Some("highlights")) => {
             let state = app.state::<AppState>();
             serve_article_highlights(&state.db, id).await
+        }
+        (Method::GET, Some("playback-position")) => {
+            let state = app.state::<AppState>();
+            serve_get_playback_position(&state.db, id).await
+        }
+        (Method::PUT, Some("playback-position")) => {
+            match read_json_body::<PutPlaybackPositionBody>(req).await {
+                Ok(b) => {
+                    let state = app.state::<AppState>();
+                    let (ok, resp) = serve_put_playback_position(&state.db, id, b).await;
+                    if ok {
+                        let _ = app.emit("mobile-sync", ());
+                    }
+                    resp
+                }
+                Err(e) => err_resp(e),
+            }
         }
         (Method::POST, Some("read")) => {
             #[derive(Deserialize)]
@@ -2618,6 +2701,132 @@ mod tests {
 
         // A non-existent article is a 404, not an empty success payload.
         let missing = serve_article_highlights(&pool, 99_999_999).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        drop(pool);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[tokio::test]
+    async fn playback_position_endpoints_round_trip_and_reconcile() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "papr-web-playback-{}-{nanos}.db",
+            std::process::id()
+        ));
+        let pool = db::DbPool::open_with_readers(&db_path, 2).unwrap();
+
+        let article_id = pool
+            .write(|conn| {
+                let feed_id = db::insert_feed(
+                    conn,
+                    "https://example.com/pod.xml",
+                    None,
+                    "Acquired",
+                    None,
+                    crate::models::SourceType::Podcast,
+                    None,
+                )?;
+                conn.execute(
+                    "INSERT INTO articles (feed_id, guid, title, content_html) VALUES (?1, 'g1', 'TSMC', '<p>notes</p>')",
+                    rusqlite::params![feed_id],
+                )?;
+                Ok::<_, AppError>(conn.last_insert_rowid())
+            })
+            .await
+            .unwrap();
+
+        // 1. Initial GET returns { position: null }.
+        let r0 = serve_get_playback_position(&pool, article_id).await;
+        assert_eq!(r0.status(), StatusCode::OK);
+        let b0 = http_body_util::BodyExt::collect(r0.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let j0: Value = serde_json::from_slice(&b0).unwrap();
+        assert!(j0["position"].is_null());
+
+        // 2. PUT saves position.
+        let (ok1, r1) = serve_put_playback_position(
+            &pool,
+            article_id,
+            PutPlaybackPositionBody {
+                position_secs: 245.5,
+                duration_secs: Some(3600.0),
+                updated_at: Some(10_000),
+            },
+        )
+        .await;
+        assert!(ok1);
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 = http_body_util::BodyExt::collect(r1.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let j1: Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(j1["position"]["positionSecs"].as_f64(), Some(245.5));
+        assert_eq!(j1["position"]["updatedAt"].as_i64(), Some(10_000));
+
+        // 3. Stale PUT does not rewind newer progress.
+        let (ok2, r2) = serve_put_playback_position(
+            &pool,
+            article_id,
+            PutPlaybackPositionBody {
+                position_secs: 30.0,
+                duration_secs: Some(3600.0),
+                updated_at: Some(9_000),
+            },
+        )
+        .await;
+        assert!(ok2);
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 = http_body_util::BodyExt::collect(r2.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let j2: Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(j2["position"]["positionSecs"].as_f64(), Some(245.5));
+
+        // 4. Near-end PUT clears saved position.
+        let (ok3, r3) = serve_put_playback_position(
+            &pool,
+            article_id,
+            PutPlaybackPositionBody {
+                position_secs: 3590.0,
+                duration_secs: Some(3600.0),
+                updated_at: Some(20_000),
+            },
+        )
+        .await;
+        assert!(ok3);
+        assert_eq!(r3.status(), StatusCode::OK);
+        let b3 = http_body_util::BodyExt::collect(r3.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let j3: Value = serde_json::from_slice(&b3).unwrap();
+        assert!(j3["position"].is_null());
+
+        // 5. Invalid position returns 400 and missing article returns 404.
+        let (ok4, r4) = serve_put_playback_position(
+            &pool,
+            article_id,
+            PutPlaybackPositionBody {
+                position_secs: -5.0,
+                duration_secs: None,
+                updated_at: None,
+            },
+        )
+        .await;
+        assert!(!ok4);
+        assert_eq!(r4.status(), StatusCode::BAD_REQUEST);
+
+        let missing = serve_get_playback_position(&pool, 99_999_999).await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
         drop(pool);

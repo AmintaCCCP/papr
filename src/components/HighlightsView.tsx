@@ -97,14 +97,9 @@ export default function HighlightsView({ onToast }: Props) {
         setExportOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isComposingKey(e)) setExportOpen(false);
-    };
     document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
       unregisterEscape();
     };
   }, [exportOpen]);
