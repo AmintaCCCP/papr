@@ -254,6 +254,7 @@ pub fn spawn_scheduler(app: AppHandle) {
             if let Err(e) = refresh_all(&app, None, false, RefreshScope::Due).await {
                 log::warn!("scheduled refresh failed: {e}");
             }
+            crate::briefing_scheduler::spawn_due_briefings(&app);
             tokio::time::sleep(SCHEDULER_TICK).await;
         }
     });

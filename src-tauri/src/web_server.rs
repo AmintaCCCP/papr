@@ -1291,6 +1291,9 @@ async fn api_generate_briefing(
             scope_label: clamp_scope_label(scope_label),
             bypass_budget_once: false,
             cancel: None,
+            as_of_utc: None,
+            schedule_id: None,
+            scheduled_date: None,
         },
         |_tok| true,
     )
@@ -1552,11 +1555,39 @@ async fn handle_request(
             }
         }
 
-        // ── AI briefings (history + generate) ──
+        // ── AI briefings (history + generate + schedules/gaps/backfill) ──
         (Method::GET, "/api/briefings") => match api_list_briefings(&app).await {
             Ok(list) => json_resp(StatusCode::OK, &list),
             Err(e) => err_resp(e),
         },
+        (Method::GET, "/api/briefings/schedules") => {
+            let state = app.state::<AppState>();
+            match state.db.read(db::list_briefing_schedules).await {
+                Ok(schedules) => json_resp(StatusCode::OK, &schedules),
+                Err(e) => err_resp(e),
+            }
+        }
+        (Method::GET, "/api/briefings/gaps") => {
+            match crate::briefing_scheduler::list_missed_gaps(&app).await {
+                Ok(gaps) => json_resp(StatusCode::OK, &gaps),
+                Err(e) => err_resp(e),
+            }
+        }
+        (Method::POST, "/api/briefings/backfill-gaps") => {
+            #[derive(Deserialize, Default)]
+            struct Body {
+                #[serde(rename = "scheduleId")]
+                schedule_id: Option<i64>,
+            }
+            let schedule_id = read_json_body::<Body>(req)
+                .await
+                .ok()
+                .and_then(|b| b.schedule_id);
+            match crate::briefing_scheduler::run_manual_backfill(&app, schedule_id).await {
+                Ok(runs) => json_resp(StatusCode::OK, &json!({ "runs": runs })),
+                Err(e) => err_resp(e),
+            }
+        }
         (Method::POST, "/api/briefings/generate") => {
             #[derive(Deserialize)]
             struct Body {

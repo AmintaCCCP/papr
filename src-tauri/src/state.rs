@@ -258,6 +258,10 @@ pub struct AppState {
     /// command and the periodic scheduler can otherwise fire concurrently —
     /// `try_lock` lets a second run bow out instead of duplicating the work.
     pub refresh_lock: Mutex<()>,
+    /// Single-flight lock for background scheduled & backfill briefing runs so
+    /// overlapping 60-second scheduler ticks or manual backfills never run
+    /// concurrent background briefings.
+    pub briefing_scheduler_lock: Mutex<()>,
     /// The local RSSHub engine manager (route marketplace). The root lives in
     /// the app data dir next to the database. Shared with the refresh
     /// scheduler so rsshub feeds poll through the same engine instance.
@@ -319,6 +323,7 @@ impl AppState {
             models_dir,
             http: RwLock::new(http),
             refresh_lock: Mutex::new(()),
+            briefing_scheduler_lock: Mutex::new(()),
             engine,
             pending_deep_link: std::sync::Mutex::new(None),
             ai_cancels: std::sync::Mutex::new(HashMap::new()),
@@ -334,6 +339,14 @@ impl AppState {
             embeddings,
             unread_surfaces: Arc::new(UnreadSurfaceCoordinator::default()),
         }
+    }
+
+    /// Return `true` while any interactive AI chat, summary, or manual
+    /// briefing stream is in flight so background scheduled briefings can
+    /// defer without starving interactive sessions.
+    pub fn has_active_interactive_ai_run(&self) -> bool {
+        let map = self.ai_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        !map.is_empty()
     }
 
     /// Schedule a trailing coalesced refresh of the Dock badge and menu-bar

@@ -1370,7 +1370,8 @@ fn tool_get_briefing(path: &Path, args: &Value) -> Result<Value, ToolErr> {
     let found = match id {
         Some(target) => conn
             .query_row(
-                "SELECT id, title, scope_label, days, article_count, content, created_at
+                "SELECT id, title, scope_label, days, article_count, content, created_at,
+                        schedule_id, scheduled_date
                  FROM ai_briefings WHERE id = ?1",
                 params![target],
                 |r| {
@@ -1382,6 +1383,8 @@ fn tool_get_briefing(path: &Path, args: &Value) -> Result<Value, ToolErr> {
                         article_count: r.get(4)?,
                         content: r.get(5)?,
                         created_at: r.get(6)?,
+                        schedule_id: r.get(7)?,
+                        scheduled_date: r.get(8)?,
                     })
                 },
             )

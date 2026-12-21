@@ -731,6 +731,147 @@ pub struct AiBriefing {
     pub article_count: i64,
     pub content: String,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_date: Option<String>,
+}
+
+/// A recurring daily or weekly AI briefing schedule with backfill and outbound
+/// delivery configuration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefingSchedule {
+    pub id: i64,
+    pub name: String,
+    /// `"daily"` or `"weekly"`.
+    pub cadence: String,
+    /// Local time of day in `"HH:MM"` 24-hour format (e.g. `"07:30"`).
+    pub time_of_day: String,
+    /// `0` = Sunday .. `6` = Saturday (used when `cadence == "weekly"`).
+    pub day_of_week: Option<i64>,
+    /// `"all"`, `"unread"`, `"starred"`, `"folder"`, or `"feed"`.
+    pub scope_kind: String,
+    pub folder_id: Option<i64>,
+    pub feed_id: Option<i64>,
+    pub scope_label: String,
+    /// Lookback window in days (`1`, `3`, `7`, clamped `1..=30`).
+    pub days: i64,
+    pub enabled: bool,
+    /// Missed-day backfill window in days (`0..=7`).
+    pub backfill_days: i64,
+    /// Whether missed slots within `backfill_days` catch up automatically on wake.
+    pub auto_backfill: bool,
+    /// Custom webhook IDs from the `integrations` setting to deliver to after save.
+    pub webhook_ids: Vec<String>,
+    /// Comma-separated recipient email addresses (uses configured SMTP settings).
+    pub email_to: String,
+    pub last_run_at: Option<String>,
+    pub last_run_date: Option<String>,
+    pub last_status: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Payload for creating or updating a [`BriefingSchedule`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefingScheduleInput {
+    pub name: String,
+    pub cadence: String,
+    pub time_of_day: String,
+    pub day_of_week: Option<i64>,
+    pub scope_kind: String,
+    pub folder_id: Option<i64>,
+    pub feed_id: Option<i64>,
+    pub scope_label: String,
+    pub days: i64,
+    pub enabled: bool,
+    pub backfill_days: i64,
+    pub auto_backfill: bool,
+    #[serde(default)]
+    pub webhook_ids: Vec<String>,
+    #[serde(default)]
+    pub email_to: String,
+}
+
+/// Outcome of delivering one generated briefing to a single webhook or email target.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefingDeliveryLog {
+    /// `"webhook"` or `"email"`.
+    pub channel: String,
+    pub target_id: String,
+    pub target_label: String,
+    /// `"ok"` or `"error"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub delivered_at: String,
+}
+
+/// Per-date execution record for a scheduled or backfill briefing run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefingRun {
+    pub id: i64,
+    pub schedule_id: i64,
+    pub schedule_name: String,
+    /// Local calendar date `"YYYY-MM-DD"` that this run satisfies.
+    pub scheduled_date: String,
+    /// `"scheduled"`, `"backfill"`, or `"manual_retry"`.
+    pub trigger_kind: String,
+    /// `"running"`, `"succeeded"`, `"failed"`, or `"skipped_empty"`.
+    pub status: String,
+    pub briefing_id: Option<i64>,
+    pub error_message: Option<String>,
+    pub delivery_logs: Vec<BriefingDeliveryLog>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+/// A missed scheduled briefing date within a schedule's backfill window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefingGap {
+    pub schedule_id: i64,
+    pub schedule_name: String,
+    pub scheduled_date: String,
+    pub scope_label: String,
+    pub days: i64,
+}
+
+/// User-configured SMTP relay settings for outbound briefing email delivery.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BriefingSmtpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_smtp_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub from: String,
+    /// Implicit TLS (e.g. port 465).
+    #[serde(default)]
+    pub use_tls: bool,
+    /// Upgrade plain TCP via STARTTLS (e.g. port 587).
+    #[serde(default = "default_smtp_starttls")]
+    pub starttls: bool,
+}
+
+fn default_smtp_port() -> u16 {
+    587
+}
+
+fn default_smtp_starttls() -> bool {
+    true
 }
 
 /// Live progress events streamed to the frontend over an `ipc::Channel`

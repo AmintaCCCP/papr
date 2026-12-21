@@ -14,6 +14,11 @@ import type {
   ArticlePreviewTranslation,
   ArticleQuery,
   ArticleSummary,
+  BriefingGap,
+  BriefingRun,
+  BriefingSchedule,
+  BriefingScheduleInput,
+  BriefingSmtpConfig,
   DedupEvent,
   DiscoveryResult,
   EmbeddingIndexStatus,
@@ -550,6 +555,43 @@ export const aiRateArticles = (
 export const aiListBriefings = () => invoke<AiBriefing[]>("ai_list_briefings");
 export const aiDeleteBriefing = (id: number) =>
   invoke<void>("ai_delete_briefing", { id });
+export const briefingListSchedules = () =>
+  invoke<BriefingSchedule[]>("briefing_list_schedules");
+export const briefingCreateSchedule = (input: BriefingScheduleInput) =>
+  invoke<BriefingSchedule>("briefing_create_schedule", { input });
+export const briefingUpdateSchedule = (
+  id: number,
+  input: BriefingScheduleInput,
+) => invoke<BriefingSchedule>("briefing_update_schedule", { id, input });
+export const briefingToggleSchedule = (id: number, enabled: boolean) =>
+  invoke<BriefingSchedule>("briefing_toggle_schedule", { id, enabled });
+export const briefingDeleteSchedule = (id: number) =>
+  invoke<void>("briefing_delete_schedule", { id });
+export const briefingListRuns = (scheduleId?: number | null, limit?: number) =>
+  invoke<BriefingRun[]>("briefing_list_runs", {
+    scheduleId: scheduleId ?? null,
+    limit: limit ?? 50,
+  });
+export const briefingListGaps = () =>
+  invoke<BriefingGap[]>("briefing_list_gaps");
+export const briefingBackfillGaps = (scheduleId?: number | null) =>
+  invoke<BriefingRun[]>("briefing_backfill_gaps", {
+    scheduleId: scheduleId ?? null,
+  });
+export const briefingRetryRun = (scheduleId: number, scheduledDate: string) =>
+  invoke<BriefingRun>("briefing_retry_run", { scheduleId, scheduledDate });
+export const briefingGetSmtpConfig = () =>
+  invoke<BriefingSmtpConfig>("briefing_get_smtp_config");
+export const briefingSaveSmtpConfig = (config: BriefingSmtpConfig) =>
+  invoke<void>("briefing_save_smtp_config", { config });
+export const briefingTestSmtp = (
+  config: BriefingSmtpConfig,
+  testTo?: string | null,
+) =>
+  invoke<void>("briefing_test_smtp", {
+    config,
+    testTo: testTo ?? null,
+  });
 export function aiGenerateBriefing(
   args: {
     runId: string;
