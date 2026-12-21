@@ -2002,9 +2002,10 @@ pub async fn fetch_podcast_chapters(
         .await?;
 
     if let Some(raw) = cached_json.as_deref() {
-        let parsed = podcast::parse_podcast_chapters_json(raw);
-        if !parsed.is_empty() {
-            return Ok(parsed);
+        if let Ok(parsed) = podcast::parse_podcast_chapters_json(raw) {
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
         }
     }
 
@@ -2013,7 +2014,7 @@ pub async fn fetch_podcast_chapters(
     };
 
     let http = state.http();
-    let (chapters, canonical_json) = podcast::fetch_and_parse_chapters(&http, &url).await?;
+    let (canonical_json, chapters) = podcast::fetch_and_parse_chapters(&http, &url).await?;
     if !chapters.is_empty() {
         state
             .db
@@ -2127,9 +2128,11 @@ pub async fn download_podcast_episode(
                         final_mime.as_deref(),
                         bytes as i64,
                     )?;
+                    let quota_bytes = papr_core::podcast_downloads::read_cache_quota_bytes(conn);
                     let _ = papr_core::podcast_downloads::evict_podcast_cache_if_needed(
                         conn,
                         &cache_dir_for_evict,
+                        quota_bytes,
                         Some(article_id),
                     );
                     Ok::<_, AppError>(row)

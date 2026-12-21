@@ -1654,14 +1654,13 @@ async fn handle_article_route(
             let state = app.state::<AppState>();
             serve_article_highlights(&state.db, id).await
         }
-        (Method::GET, Some("audio")) | (Method::HEAD, Some("audio")) => {
+        (m @ (Method::GET | Method::HEAD), Some("audio")) => {
             let range = req
                 .headers()
                 .get(header::RANGE)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            serve_podcast_media_by_article_id(&app, id, range.as_deref(), method == Method::HEAD)
-                .await
+            serve_podcast_media_by_article_id(&app, id, range.as_deref(), m == Method::HEAD).await
         }
         (Method::POST, Some("read")) => {
             #[derive(Deserialize)]
