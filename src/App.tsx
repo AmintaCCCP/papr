@@ -26,6 +26,7 @@ import ResizeHandle from "./components/ResizeHandle";
 import Sidebar from "./components/Sidebar";
 import WelcomeCanvas from "./components/WelcomeCanvas";
 import { useArticleActions } from "./hooks/articleActions";
+import { pushMarkReadUndoToast } from "./lib/bulkUndo";
 import { readCurrentItems } from "./lib/currentList";
 import { isComposingKey } from "./lib/ime";
 import { hasActiveOverlay, isOverlayOpen } from "./lib/overlay";
@@ -536,11 +537,17 @@ export default function App() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   const markAllRead = useCallback(async () => {
     try {
-      const n = await api.markAllRead(useUi.getState().query);
+      const changedIds = await api.markAllRead(useUi.getState().query);
       actions.refreshAfterBulk();
-      showToast(
-        n > 0 ? t("app.markedRead", { count: n }) : t("app.nothingToMark"),
-      );
+      if (changedIds.length > 0) {
+        pushMarkReadUndoToast({
+          text: t("app.markedRead", { count: changedIds.length }),
+          changedIds,
+          onAfterRestore: actions.refreshAfterBulk,
+        });
+      } else {
+        showToast(t("app.nothingToMark"));
+      }
     } catch (e) {
       reportError(e);
     }
@@ -999,8 +1006,13 @@ export default function App() {
           // cancels an IME candidate window — it must not collapse focus mode
           // or the AI card.
           if (!e.defaultPrevented && !isComposingKey(e)) {
-            st.setFocusMode(false);
-            st.setAiOpen(false);
+            if (st.multiSelectMode || st.selectedArticleIds.size > 0) {
+              e.preventDefault();
+              st.clearArticleSelection();
+            } else {
+              st.setFocusMode(false);
+              st.setAiOpen(false);
+            }
           }
           break;
       }

@@ -3390,8 +3390,9 @@ fn article_order(oldest_first: bool) -> &'static str {
     }
 }
 
-/// Build the step-2 `COUNT(*)` SQL and bind list that counts rows strictly
-/// preceding `(sort_key, article_id)` under `article_order(oldest_first)`.
+/// Build a SQL keyset predicate matching rows strictly preceding (`Above`) or
+/// strictly following (`Below`) `(sort_key, article_id)` under
+/// `article_order(oldest_first)`.
 ///
 /// Uses the explicit `OR` form (`sort > ? OR (sort = ? AND a.id > ?)`) rather
 /// than SQLite row-value tuples so the planner turns `ArticleQuery::All` into
@@ -3399,15 +3400,21 @@ fn article_order(oldest_first: bool) -> &'static str {
 /// index scan. Also mirrors SQLite `ORDER BY` `NULL` ordering (`NULLS FIRST`
 /// in `ASC`, `NULLS LAST` in `DESC`) for unparseable timestamps where
 /// `datetime(...)` evaluates to `NULL`.
-fn article_index_count_query(
-    where_clauses: &[String],
-    base_binds: &[Value],
+///
+/// Notice the symmetry: `Below` under `oldest_first` is identical to `Above`
+/// under `!oldest_first`, so both directions share the same four-branch match.
+fn article_keyset_predicate(
     oldest_first: bool,
+    direction: MarkDirection,
     sort_key: Option<&str>,
     article_id: i64,
-) -> (String, Vec<Value>) {
-    let mut binds = base_binds.to_vec();
-    let keyset_predicate = match (oldest_first, sort_key) {
+    binds: &mut Vec<Value>,
+) -> String {
+    let want_smaller = match direction {
+        MarkDirection::Above => oldest_first,
+        MarkDirection::Below => !oldest_first,
+    };
+    match (want_smaller, sort_key) {
         (false, Some(key)) => {
             binds.push(Value::Text(key.to_string()));
             binds.push(Value::Text(key.to_string()));
@@ -3432,7 +3439,26 @@ fn article_index_count_query(
             binds.push(Value::Integer(article_id));
             format!("({ARTICLE_SORT_EXPR} IS NULL AND a.id < ?)")
         }
-    };
+    }
+}
+
+/// Build the step-2 `COUNT(*)` SQL and bind list that counts rows strictly
+/// preceding `(sort_key, article_id)` under `article_order(oldest_first)`.
+fn article_index_count_query(
+    where_clauses: &[String],
+    base_binds: &[Value],
+    oldest_first: bool,
+    sort_key: Option<&str>,
+    article_id: i64,
+) -> (String, Vec<Value>) {
+    let mut binds = base_binds.to_vec();
+    let keyset_predicate = article_keyset_predicate(
+        oldest_first,
+        MarkDirection::Above,
+        sort_key,
+        article_id,
+        &mut binds,
+    );
     let sql = format!(
         "SELECT COUNT(*)
          FROM articles a
@@ -4788,19 +4814,19 @@ pub fn set_read(conn: &Connection, id: i64, read: bool) -> AppResult<()> {
 
 /// Update `is_read` for an explicit list of article IDs inside a single
 /// transaction, optionally queueing sync updates for non-AI-merged articles.
-/// Returns the number of rows actually changed.
-pub fn set_articles_read(
+/// Returns the exact IDs whose `is_read` state actually changed.
+pub fn set_articles_read_ids(
     conn: &Connection,
     ids: &[i64],
     read: bool,
     enqueue_sync: bool,
-) -> AppResult<usize> {
+) -> AppResult<Vec<i64>> {
     if ids.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let tx = conn.unchecked_transaction()?;
     let read_int: i64 = if read { 1 } else { 0 };
-    let mut changed = 0usize;
+    let mut changed_ids = Vec::new();
     {
         let mut sync_stmt = if enqueue_sync {
             Some(tx.prepare(
@@ -4818,11 +4844,25 @@ pub fn set_articles_read(
             if let Some(stmt) = sync_stmt.as_mut() {
                 stmt.execute(params![id, read_int])?;
             }
-            changed += upd_stmt.execute(params![id, read_int])?;
+            if upd_stmt.execute(params![id, read_int])? > 0 {
+                changed_ids.push(id);
+            }
         }
     }
     tx.commit()?;
-    Ok(changed)
+    Ok(changed_ids)
+}
+
+/// Update `is_read` for an explicit list of article IDs inside a single
+/// transaction, optionally queueing sync updates for non-AI-merged articles.
+/// Returns the number of rows actually changed.
+pub fn set_articles_read(
+    conn: &Connection,
+    ids: &[i64],
+    read: bool,
+    enqueue_sync: bool,
+) -> AppResult<usize> {
+    Ok(set_articles_read_ids(conn, ids, read, enqueue_sync)?.len())
 }
 
 pub fn set_starred(conn: &Connection, id: i64, starred: bool) -> AppResult<()> {
@@ -4833,12 +4873,73 @@ pub fn set_starred(conn: &Connection, id: i64, starred: bool) -> AppResult<()> {
     Ok(())
 }
 
+/// Update `is_starred` for an explicit list of article IDs inside a single
+/// transaction, optionally queueing sync updates for non-AI-merged articles.
+/// Returns the exact IDs whose `is_starred` state actually changed.
+pub fn set_articles_starred(
+    conn: &Connection,
+    ids: &[i64],
+    starred: bool,
+    enqueue_sync: bool,
+) -> AppResult<Vec<i64>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let starred_int: i64 = if starred { 1 } else { 0 };
+    let mut changed_ids = Vec::new();
+    {
+        let mut sync_stmt = if enqueue_sync {
+            Some(tx.prepare(
+                "INSERT INTO sync_queue(article_id, field, value)
+                 SELECT id, 'starred', ?2 FROM articles
+                 WHERE id = ?1 AND is_starred <> ?2 AND article_kind <> 'ai_merged'
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = excluded.value",
+            )?)
+        } else {
+            None
+        };
+        let mut upd_stmt =
+            tx.prepare("UPDATE articles SET is_starred = ?2 WHERE id = ?1 AND is_starred <> ?2")?;
+        for &id in ids {
+            if let Some(stmt) = sync_stmt.as_mut() {
+                stmt.execute(params![id, starred_int])?;
+            }
+            if upd_stmt.execute(params![id, starred_int])? > 0 {
+                changed_ids.push(id);
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(changed_ids)
+}
+
 pub fn set_read_later(conn: &Connection, id: i64, v: bool) -> AppResult<()> {
     conn.execute(
         "UPDATE articles SET read_later = ?2 WHERE id = ?1",
         params![id, v],
     )?;
     Ok(())
+}
+
+/// Update `read_later` for an explicit list of article IDs inside a single
+/// transaction. Returns the number of rows actually changed.
+pub fn set_articles_read_later(conn: &Connection, ids: &[i64], value: bool) -> AppResult<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let val_int: i64 = if value { 1 } else { 0 };
+    let mut changed = 0usize;
+    {
+        let mut upd_stmt =
+            tx.prepare("UPDATE articles SET read_later = ?2 WHERE id = ?1 AND read_later <> ?2")?;
+        for &id in ids {
+            changed += upd_stmt.execute(params![id, val_int])?;
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 
 /// Store the extracted full-text HTML and re-index the article's FTS body
@@ -5064,15 +5165,15 @@ pub fn clear_translation_blocks(conn: &Connection, article_id: i64, lang: &str) 
     Ok(())
 }
 
-/// Mark every article matching the current sidebar selection as read. When
-/// `enqueue_sync` is set, the read change is also queued for the sync server
-/// — otherwise a bulk mark-all-read never reaches FreshRSS and the next pull
-/// silently reverts it.
-pub fn mark_all_read(
+/// Mark every unread article matching the current sidebar selection as read and
+/// return the exact list of newly modified article IDs. When `enqueue_sync` is
+/// set, the read change is also queued for the sync server in the same
+/// transaction (excluding `article_kind = 'ai_merged'` digests).
+pub fn mark_all_read_ids(
     conn: &Connection,
     query: &ArticleQuery,
     enqueue_sync: bool,
-) -> AppResult<usize> {
+) -> AppResult<Vec<i64>> {
     // WHERE fragment selecting the articles in the current view, plus an
     // optional bound id (feed / folder / tag). `pred` is a fixed literal.
     let (pred, id): (&str, Option<i64>) = match query {
@@ -5098,23 +5199,25 @@ pub fn mark_all_read(
 
     // Queue + flip together: the sync-queue rows and the is_read change must
     // commit atomically, or a mid-way failure leaves the queue claiming a
-    // read state the articles never reached. Queue *before* flipping so the
-    // `is_read = 0` filter still matches; the SELECT's WHERE also
-    // disambiguates the ON CONFLICT clause.
-    //
-    // Articles are queued regardless of whether they already carry a
-    // `remote_id`: freshly fetched items have none until a pull matches them
-    // by URL, and "mark all read" is most often run right after a refresh on
-    // exactly those items. `take_sync_queue` defers any entry whose article
-    // still lacks a remote id, so the change pushes on the sync after the id
-    // is assigned — mirroring the single-article `enqueue_sync` path. The old
-    // `remote_id IS NOT NULL` filter here silently dropped those changes.
+    // read state the articles never reached. Capture the exact unread IDs and
+    // queue *before* flipping so the `is_read = 0` filter still matches.
     //
     // AI-merged digests (`article_kind = 'ai_merged'`) are excluded from the
     // queue: they have no URL and no remote id, so no pull can ever match
     // them and their entries would sit deferred forever. They are still
     // marked read locally by the UPDATE below.
     let tx = conn.unchecked_transaction()?;
+    let ids: Vec<i64> = {
+        let mut sel = tx.prepare(&format!(
+            "SELECT id FROM articles WHERE {pred} AND is_read = 0"
+        ))?;
+        let rows = sel.query_map(bind.as_slice(), |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    if ids.is_empty() {
+        tx.commit()?;
+        return Ok(ids);
+    }
     if enqueue_sync {
         tx.execute(
             &format!(
@@ -5126,9 +5229,142 @@ pub fn mark_all_read(
             bind.as_slice(),
         )?;
     }
-    let n = tx.execute(
+    tx.execute(
         &format!("UPDATE articles SET is_read = 1 WHERE {pred} AND is_read = 0"),
         bind.as_slice(),
+    )?;
+    tx.commit()?;
+    Ok(ids)
+}
+
+/// Mark every article matching the current sidebar selection as read. When
+/// `enqueue_sync` is set, the read change is also queued for the sync server
+/// — otherwise a bulk mark-all-read never reaches FreshRSS and the next pull
+/// silently reverts it.
+pub fn mark_all_read(
+    conn: &Connection,
+    query: &ArticleQuery,
+    enqueue_sync: bool,
+) -> AppResult<usize> {
+    Ok(mark_all_read_ids(conn, query, enqueue_sync)?.len())
+}
+
+/// Mark every unread article strictly above or below `anchor_article_id` in the
+/// active view/filter/sort order as read, returning the exact list of newly
+/// modified article IDs. Reuses `article_keyset_predicate` so unloaded pages
+/// match the list order identically.
+#[allow(clippy::too_many_arguments)]
+pub fn mark_direction_read(
+    conn: &Connection,
+    query: &ArticleQuery,
+    _unread_only: bool,
+    oldest_first: bool,
+    triage_filter: Option<TriageFilter>,
+    anchor_article_id: i64,
+    direction: MarkDirection,
+    enqueue_sync: bool,
+) -> AppResult<Vec<i64>> {
+    let tx = conn.unchecked_transaction()?;
+
+    // Look up the anchor article's canonical sort key directly in `articles`
+    // (without requiring `is_read = 0`) so right-clicking a row that was just
+    // read while `unread_only` is active still resolves its position.
+    let Some(sort_key) = tx
+        .query_row(
+            &format!("SELECT {ARTICLE_SORT_EXPR} FROM articles a WHERE a.id = ?1"),
+            params![anchor_article_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+    else {
+        tx.commit()?;
+        return Ok(Vec::new());
+    };
+
+    let (mut where_clauses, mut binds) = article_filter(query, true);
+    if let Some(cond) = triage_condition(query, triage_filter) {
+        where_clauses.push(cond.into());
+    }
+    let keyset_predicate = article_keyset_predicate(
+        oldest_first,
+        direction,
+        sort_key.as_deref(),
+        anchor_article_id,
+        &mut binds,
+    );
+
+    let sel_sql = format!(
+        "SELECT a.id
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         LEFT JOIN article_triage t ON t.article_id = a.id
+         WHERE {where_sql} AND {keyset_predicate}",
+        where_sql = where_clauses.join(" AND "),
+    );
+    let ids: Vec<i64> = {
+        let mut sel = tx.prepare(&sel_sql)?;
+        let rows = sel.query_map(params_from_iter(binds), |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    if ids.is_empty() {
+        tx.commit()?;
+        return Ok(ids);
+    }
+
+    {
+        let mut sync_stmt = if enqueue_sync {
+            Some(tx.prepare(
+                "INSERT INTO sync_queue(article_id, field, value)
+                 SELECT id, 'read', 1 FROM articles
+                 WHERE id = ?1 AND is_read = 0 AND article_kind <> 'ai_merged'
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = 1",
+            )?)
+        } else {
+            None
+        };
+        let mut upd_stmt =
+            tx.prepare("UPDATE articles SET is_read = 1 WHERE id = ?1 AND is_read = 0")?;
+        for &id in &ids {
+            if let Some(stmt) = sync_stmt.as_mut() {
+                stmt.execute(params![id])?;
+            }
+            upd_stmt.execute(params![id])?;
+        }
+    }
+
+    tx.commit()?;
+    Ok(ids)
+}
+
+/// Automatically mark unread articles older than `days` as read while
+/// preserving starred and read-later items. Idempotent and transactional;
+/// excludes `article_kind = 'ai_merged'` rows from `sync_queue`.
+pub fn auto_mark_read_older_than(
+    conn: &Connection,
+    days: i64,
+    enqueue_sync: bool,
+) -> AppResult<usize> {
+    if days <= 0 {
+        return Ok(0);
+    }
+    let cutoff = format!("-{days} days");
+    const EXPIRE_WHERE: &str = "is_read = 0 AND is_starred = 0 AND read_later = 0
+        AND datetime(COALESCE(published_at, fetched_at)) < datetime('now', ?1)";
+    let tx = conn.unchecked_transaction()?;
+    if enqueue_sync {
+        tx.execute(
+            &format!(
+                "INSERT INTO sync_queue(article_id, field, value)
+                 SELECT id, 'read', 1 FROM articles
+                 WHERE {EXPIRE_WHERE} AND article_kind <> 'ai_merged'
+                 ON CONFLICT(article_id, field) DO UPDATE SET value = 1"
+            ),
+            params![cutoff],
+        )?;
+    }
+    let n = tx.execute(
+        &format!("UPDATE articles SET is_read = 1 WHERE {EXPIRE_WHERE}"),
+        params![cutoff],
     )?;
     tx.commit()?;
     Ok(n)
@@ -14387,6 +14623,234 @@ mod tests {
             .query_row("SELECT count(*) FROM sync_queue", [], |r| r.get(0))
             .unwrap();
         assert_eq!(queued, 0);
+    }
+
+    #[test]
+    fn mark_all_read_ids_and_undo_sync_queue_exclude_ai_merged() {
+        let (conn, aid1) = test_db();
+        let feed_id: i64 = conn
+            .query_row("SELECT feed_id FROM articles WHERE id = ?1", [aid1], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let aid_read = seed_dedup_article(&conn, feed_id, "already-read", "Read", "-1 hours", true);
+        let aid_merged = seed_dedup_article(&conn, feed_id, "merged", "Digest", "-2 hours", false);
+        conn.execute(
+            "UPDATE articles SET article_kind = 'ai_merged' WHERE id = ?1",
+            [aid_merged],
+        )
+        .unwrap();
+
+        let mut changed = mark_all_read_ids(&conn, &ArticleQuery::All, true).unwrap();
+        changed.sort_unstable();
+        assert_eq!(changed, vec![aid1, aid_merged]);
+
+        // Only non-ai_merged newly-read rows land in sync_queue with value = 1.
+        let sync_rows: Vec<(i64, i64)> = conn
+            .prepare(
+                "SELECT article_id, value FROM sync_queue WHERE field = 'read' ORDER BY article_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(sync_rows, vec![(aid1, 1)]);
+
+        // Undo reverts only the exact changed IDs and updates sync_queue to 0 (excluding ai_merged).
+        let restored = set_articles_read(&conn, &changed, false, true).unwrap();
+        assert_eq!(restored, 2);
+
+        let is_read_already: i64 = conn
+            .query_row(
+                "SELECT is_read FROM articles WHERE id = ?1",
+                [aid_read],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(is_read_already, 1, "already-read article must stay read");
+
+        let sync_after: Vec<(i64, i64)> = conn
+            .prepare(
+                "SELECT article_id, value FROM sync_queue WHERE field = 'read' ORDER BY article_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(sync_after, vec![(aid1, 0)]);
+    }
+
+    #[test]
+    fn mark_direction_read_respects_sort_order_and_filters() {
+        let (conn, _seed) = test_db();
+        conn.execute("DELETE FROM articles", []).unwrap();
+        let feed1: i64 = conn
+            .query_row("SELECT id FROM feeds LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        let feed2 = insert_feed(
+            &conn,
+            "https://other.example/rss",
+            None,
+            "Other",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        // Newest-first order: a4 (-1h) > a3 (-2h) > a2 (-3h) > a1 (-4h)
+        let a1 = seed_dedup_article(&conn, feed1, "g1", "Oldest", "-4 hours", false);
+        let a2 = seed_dedup_article(&conn, feed1, "g2", "Mid1", "-3 hours", false);
+        let a3 = seed_dedup_article(&conn, feed1, "g3", "Mid2", "-2 hours", false);
+        let a4 = seed_dedup_article(&conn, feed1, "g4", "Newest", "-1 hours", false);
+        let other = seed_dedup_article(&conn, feed2, "g5", "OtherFeed", "-30 minutes", false);
+
+        // Newest-first: Above a2 in feed1 should mark a3 and a4 (not a2, not a1, not other).
+        let mut above_newest = mark_direction_read(
+            &conn,
+            &ArticleQuery::Feed(feed1),
+            false,
+            false,
+            None,
+            a2,
+            MarkDirection::Above,
+            true,
+        )
+        .unwrap();
+        above_newest.sort_unstable();
+        assert_eq!(above_newest, vec![a3, a4]);
+
+        // Undo so all are unread again.
+        set_articles_read(&conn, &above_newest, false, false).unwrap();
+
+        // Oldest-first: Below a2 in feed1 should mark a3 and a4 (newer items sit below in oldest-first).
+        let mut below_oldest = mark_direction_read(
+            &conn,
+            &ArticleQuery::Feed(feed1),
+            false,
+            true,
+            None,
+            a2,
+            MarkDirection::Below,
+            false,
+        )
+        .unwrap();
+        below_oldest.sort_unstable();
+        assert_eq!(below_oldest, vec![a3, a4]);
+
+        // Oldest-first: Above a2 in feed1 should mark only a1.
+        let above_oldest = mark_direction_read(
+            &conn,
+            &ArticleQuery::Feed(feed1),
+            false,
+            true,
+            None,
+            a2,
+            MarkDirection::Above,
+            false,
+        )
+        .unwrap();
+        assert_eq!(above_oldest, vec![a1]);
+
+        // Other feed remained completely untouched.
+        let other_read: i64 = conn
+            .query_row("SELECT is_read FROM articles WHERE id = ?1", [other], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(other_read, 0);
+    }
+
+    #[test]
+    fn batch_star_and_read_later_update_state_and_sync_queue() {
+        let (conn, a1) = test_db();
+        let feed_id: i64 = conn
+            .query_row("SELECT feed_id FROM articles WHERE id = ?1", [a1], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let a2 = seed_dedup_article(&conn, feed_id, "b2", "Two", "-1 hours", false);
+        let a_merged = seed_dedup_article(&conn, feed_id, "b3", "Merged", "-2 hours", false);
+        conn.execute(
+            "UPDATE articles SET article_kind = 'ai_merged' WHERE id = ?1",
+            [a_merged],
+        )
+        .unwrap();
+
+        let starred_ids = set_articles_starred(&conn, &[a1, a2, a_merged], true, true).unwrap();
+        assert_eq!(starred_ids.len(), 3);
+        let queued_star: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sync_queue WHERE field = 'starred' AND value = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queued_star, 2, "ai_merged must be excluded from sync_queue");
+
+        let rl_changed = set_articles_read_later(&conn, &[a1, a2], true).unwrap();
+        assert_eq!(rl_changed, 2);
+        let rl_again = set_articles_read_later(&conn, &[a1, a2], true).unwrap();
+        assert_eq!(rl_again, 0, "idempotent when already set");
+    }
+
+    #[test]
+    fn auto_mark_read_older_than_preserves_starred_and_read_later_and_is_idempotent() {
+        let (conn, _seed) = test_db();
+        conn.execute("DELETE FROM articles", []).unwrap();
+        let feed_id: i64 = conn
+            .query_row("SELECT id FROM feeds LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+
+        let old_plain = seed_dedup_article(&conn, feed_id, "old-plain", "Old", "-10 days", false);
+        let old_starred =
+            seed_dedup_article(&conn, feed_id, "old-starred", "Starred", "-10 days", false);
+        set_starred(&conn, old_starred, true).unwrap();
+        let old_later = seed_dedup_article(&conn, feed_id, "old-later", "Later", "-10 days", false);
+        set_read_later(&conn, old_later, true).unwrap();
+        let old_merged =
+            seed_dedup_article(&conn, feed_id, "old-merged", "Merged", "-10 days", false);
+        conn.execute(
+            "UPDATE articles SET article_kind = 'ai_merged' WHERE id = ?1",
+            [old_merged],
+        )
+        .unwrap();
+        let fresh = seed_dedup_article(&conn, feed_id, "fresh", "Fresh", "-2 days", false);
+
+        // Non-positive days is a safe no-op.
+        assert_eq!(auto_mark_read_older_than(&conn, 0, true).unwrap(), 0);
+        assert_eq!(auto_mark_read_older_than(&conn, -7, true).unwrap(), 0);
+
+        // 7-day expiry marks old_plain and old_merged, keeps starred/read_later/fresh unread.
+        let marked = auto_mark_read_older_than(&conn, 7, true).unwrap();
+        assert_eq!(marked, 2);
+
+        // Running again is idempotent.
+        assert_eq!(auto_mark_read_older_than(&conn, 7, true).unwrap(), 0);
+
+        let is_read = |id: i64| -> i64 {
+            conn.query_row("SELECT is_read FROM articles WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(is_read(old_plain), 1);
+        assert_eq!(is_read(old_merged), 1);
+        assert_eq!(is_read(old_starred), 0);
+        assert_eq!(is_read(old_later), 0);
+        assert_eq!(is_read(fresh), 0);
+
+        // Sync queue gets old_plain only (ai_merged excluded).
+        let queued: Vec<i64> = conn
+            .prepare("SELECT article_id FROM sync_queue WHERE field = 'read' AND value = 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(queued, vec![old_plain]);
     }
 
     // ── AI dedup: commit / undo / retention protection ────────────────

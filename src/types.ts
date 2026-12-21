@@ -585,6 +585,8 @@ export type ArticleQuery =
   | { kind: "tag"; value: number }
   | { kind: "topic"; value: number };
 
+export type MarkDirection = "above" | "below";
+
 export type AiEvent =
   | { type: "delta"; data: string }
   | { type: "toolCall"; data: { id: string; name: string; args: string } }

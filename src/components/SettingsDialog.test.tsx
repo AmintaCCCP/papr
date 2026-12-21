@@ -477,4 +477,22 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
       );
     });
   });
+
+  it("defaults auto_mark_read_days to off and persists selected threshold in Storage", async () => {
+    const { findByLabelText } = renderDialog("advanced");
+
+    const autoReadSelect = (await findByLabelText(
+      i18n.t("settings.advanced.autoMarkRead"),
+    )) as HTMLSelectElement;
+
+    expect(autoReadSelect.value).toBe("off");
+    const values = Array.from(autoReadSelect.options).map((o) => o.value);
+    expect(values).toEqual(["off", "3", "7", "14", "30"]);
+
+    fireEvent.change(autoReadSelect, { target: { value: "14" } });
+
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith("auto_mark_read_days", "14");
+    });
+  });
 });

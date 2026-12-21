@@ -1143,6 +1143,115 @@ button.art:focus-visible {
 .art.active {
   background: var(--accent-soft);
 }
+.art.bulk-selected {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.art-select-check {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid var(--control-border);
+  background: var(--panel);
+  color: var(--paper);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition:
+    background 0.12s,
+    border-color 0.12s;
+}
+.art-select-check.checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.bulk-action-bar {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 12px;
+  z-index: 20;
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: 10px;
+  box-shadow: var(--shadow-pop);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bulk-action-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bulk-action-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.bulk-action-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.bulk-action-link {
+  background: none;
+  border: 0;
+  padding: 2px 4px;
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    color 0.12s,
+    background 0.12s;
+}
+.bulk-action-link:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--hover);
+}
+.bulk-action-link:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.bulk-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.bulk-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--control-border);
+  background: var(--panel-2);
+  color: var(--ink-2);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 0.12s,
+    color 0.12s,
+    border-color 0.12s;
+}
+.bulk-action-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+.bulk-action-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 .art.read .art-title {
   color: var(--muted);
   font-weight: 500;
