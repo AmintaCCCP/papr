@@ -96,12 +96,30 @@ pub enum IntegrationKind {
     SessionStartHook,
 }
 
-/// Permission mode for MCP stdio server clients.
+/// Permission mode for MCP server clients.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AccessMode {
     ReadOnly,
     AllowWrites,
+}
+
+/// Transport protocol used by an MCP server client entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpTransport {
+    Stdio,
+    Http,
+}
+
+/// Active or saved local MCP Streamable HTTP server configuration used when
+/// validating HTTP client entries and deriving their effective permission mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalHttpContext {
+    pub running: bool,
+    pub url: String,
+    pub port: u16,
+    pub allow_writes: bool,
 }
 
 /// High-level UI status for a single client target.
@@ -127,7 +145,9 @@ pub struct McpClientStatus {
     pub needs_update: bool,
     pub status: ClientState,
     pub access_mode: Option<AccessMode>,
+    pub transport: Option<McpTransport>,
     pub configured_command: Option<String>,
+    pub configured_url: Option<String>,
     pub config_error: Option<String>,
 }
 
@@ -445,14 +465,22 @@ fn is_configured_command_valid(
 
 /// Inspect all six supported AI clients without mutating any files.
 pub fn inspect_clients() -> Result<McpSetupStatus, String> {
+    inspect_clients_for_http(None)
+}
+
+/// Inspect all six supported AI clients using optional local HTTP server context
+/// so HTTP entries are validated against the active or saved port and reflect
+/// the server's `allow_writes` permission mode.
+pub fn inspect_clients_for_http(http: Option<&LocalHttpContext>) -> Result<McpSetupStatus, String> {
     let home = home_dir()?;
     let cli_path = detect_cli_binary().map(|p| p.display().to_string());
     let path_env = std::env::var_os("PATH");
-    Ok(inspect_clients_with(
+    Ok(inspect_clients_with_http(
         &home,
         cli_path.as_deref(),
         path_env.as_deref(),
         true,
+        http,
     ))
 }
 
@@ -464,9 +492,22 @@ pub fn inspect_clients_with(
     path_env: Option<&OsStr>,
     check_system_apps: bool,
 ) -> McpSetupStatus {
+    inspect_clients_with_http(home, cli_path, path_env, check_system_apps, None)
+}
+
+/// Testable read-only client inspector with optional local HTTP server context.
+pub fn inspect_clients_with_http(
+    home: &Path,
+    cli_path: Option<&str>,
+    path_env: Option<&OsStr>,
+    check_system_apps: bool,
+    http: Option<&LocalHttpContext>,
+) -> McpSetupStatus {
     let clients = ALL_TARGETS
         .iter()
-        .map(|&target| inspect_one_client(target, home, cli_path, path_env, check_system_apps))
+        .map(|&target| {
+            inspect_one_client(target, home, cli_path, path_env, check_system_apps, http)
+        })
         .collect();
     McpSetupStatus {
         cli_detected: cli_path.is_some(),
@@ -547,6 +588,7 @@ fn inspect_one_client(
     cli_path: Option<&str>,
     path_env: Option<&OsStr>,
     check_system_apps: bool,
+    http: Option<&LocalHttpContext>,
 ) -> McpClientStatus {
     let config_file = client_config_path_at(target, home);
     let collapsed = collapse_path_with_home(&config_file, Some(home));
@@ -560,6 +602,7 @@ fn inspect_one_client(
             installed,
             cli_path,
             path_env,
+            http,
         ),
         IntegrationKind::SessionStartHook => match target {
             ClientTarget::Claude => {
@@ -576,6 +619,34 @@ fn inspect_one_client(
     }
 }
 
+/// Validate that a Streamable HTTP MCP endpoint URL targets a loopback host
+/// (`127.0.0.1`, `localhost`, or `::1`), uses `http`, ends with `/mcp`, and
+/// matches `expected_port`.
+fn is_valid_local_http_url(raw_url: &str, expected_port: u16) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let is_loopback = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    if !is_loopback {
+        return false;
+    }
+    if parsed.path() != crate::mcp::http::MCP_PATH
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    parsed.port() == Some(expected_port)
+}
+
 fn inspect_mcp_json_client(
     target: ClientTarget,
     config_file: &Path,
@@ -583,6 +654,7 @@ fn inspect_mcp_json_client(
     installed: bool,
     cli_path: Option<&str>,
     path_env: Option<&OsStr>,
+    http: Option<&LocalHttpContext>,
 ) -> McpClientStatus {
     let mut status = McpClientStatus {
         id: target,
@@ -598,7 +670,9 @@ fn inspect_mcp_json_client(
             ClientState::NotInstalled
         },
         access_mode: None,
+        transport: None,
         configured_command: None,
+        configured_url: None,
         config_error: None,
     };
 
@@ -627,6 +701,42 @@ fn inspect_mcp_json_client(
         return status;
     };
 
+    let entry_type = entry.get("type").and_then(|t| t.as_str());
+    let entry_url = entry
+        .get("url")
+        .and_then(|u| u.as_str())
+        .map(|s| s.to_string());
+    let has_command = entry.get("command").is_some();
+
+    if entry_type == Some("http") || (entry_url.is_some() && !has_command) {
+        let expected_port = http
+            .map(|ctx| ctx.port)
+            .unwrap_or(crate::mcp::http::DEFAULT_HTTP_PORT);
+        let type_valid = entry_type == Some("http");
+        let url_valid = type_valid
+            && entry_url
+                .as_deref()
+                .is_some_and(|u| is_valid_local_http_url(u, expected_port));
+        let access_mode = if http.is_some_and(|ctx| ctx.allow_writes) {
+            AccessMode::AllowWrites
+        } else {
+            AccessMode::ReadOnly
+        };
+
+        status.configured = true;
+        status.transport = Some(McpTransport::Http);
+        status.configured_url = entry_url;
+        status.access_mode = Some(access_mode);
+        status.binary_valid = url_valid;
+        status.needs_update = !url_valid;
+        status.status = if status.needs_update {
+            ClientState::NeedsUpdate
+        } else {
+            ClientState::Configured
+        };
+        return status;
+    }
+
     let cmd = entry
         .get("command")
         .and_then(|c| c.as_str())
@@ -649,6 +759,7 @@ fn inspect_mcp_json_client(
     let needs_update = !binary_valid || !has_mcp_arg;
 
     status.configured = true;
+    status.transport = Some(McpTransport::Stdio);
     status.configured_command = cmd;
     status.access_mode = Some(access_mode);
     status.binary_valid = binary_valid;
@@ -682,7 +793,9 @@ fn inspect_claude_code_client(
             ClientState::NotInstalled
         },
         access_mode: None,
+        transport: None,
         configured_command: None,
+        configured_url: None,
         config_error: None,
     };
 
@@ -762,7 +875,9 @@ fn inspect_codex_client(
             ClientState::NotInstalled
         },
         access_mode: None,
+        transport: None,
         configured_command: None,
+        configured_url: None,
         config_error: None,
     };
 
@@ -862,7 +977,9 @@ fn inspect_opencode_client(
             ClientState::NotInstalled
         },
         access_mode: None,
+        transport: None,
         configured_command: None,
+        configured_url: None,
         config_error: None,
     };
 
@@ -1134,6 +1251,97 @@ export const papr = async () => ({{
         // reported the OpenCode plugin as installed, even on a re-install.
         action: "installed".to_string(),
         detail: format!("installed → {collapsed}"),
+        config_path: collapsed,
+    })
+}
+
+/// Install or repair a Streamable HTTP MCP client entry using the current `$HOME`.
+pub fn install_mcp_http_client(target: ClientTarget, url: &str) -> Result<InstallResult, String> {
+    let home = home_dir()?;
+    install_mcp_http_client_at(&home, target, url)
+}
+
+/// Testable Streamable HTTP MCP client installer parameterized by `home`.
+pub fn install_mcp_http_client_at(
+    home: &Path,
+    target: ClientTarget,
+    url: &str,
+) -> Result<InstallResult, String> {
+    match target {
+        ClientTarget::ClaudeDesktop | ClientTarget::Cursor | ClientTarget::Windsurf => {
+            let file = client_config_path_at(target, home);
+            install_mcp_http_json_at(&file, Some(home), url)
+        }
+        ClientTarget::Claude | ClientTarget::Codex | ClientTarget::OpenCode => Err(
+            "SessionStart hook clients require the papr CLI and do not support HTTP transport"
+                .to_string(),
+        ),
+    }
+}
+
+/// Merge a Streamable HTTP `mcpServers.papr` entry into a JSON MCP client config
+/// file, preserving every other key, other servers, and any existing `headers`
+/// object on `mcpServers.papr`.
+pub fn install_mcp_http_json(file: &Path, url: &str) -> Result<String, String> {
+    let home = home_dir().ok();
+    install_mcp_http_json_at(file, home.as_deref(), url).map(|r| r.detail)
+}
+
+fn install_mcp_http_json_at(
+    file: &Path,
+    home: Option<&Path>,
+    url: &str,
+) -> Result<InstallResult, String> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("mkdir {}: {e}", collapse_path_with_home(parent, home)))?;
+    }
+
+    let collapsed = collapse_path_with_home(file, home);
+
+    let mut root: Value = if file.exists() {
+        let text = std::fs::read_to_string(file).map_err(|e| format!("read {collapsed}: {e}"))?;
+        if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|e| format!("{collapsed} is not valid JSON: {e}"))?
+        }
+    } else {
+        json!({})
+    };
+
+    let Some(root_obj) = root.as_object_mut() else {
+        return Err(format!("{collapsed} root is not a JSON object"));
+    };
+    let servers = root_obj.entry("mcpServers").or_insert_with(|| json!({}));
+    let Some(servers_obj) = servers.as_object_mut() else {
+        return Err(format!("{collapsed}: `mcpServers` is not a JSON object"));
+    };
+
+    let existed = servers_obj.contains_key("papr");
+    let existing_headers = servers_obj
+        .get("papr")
+        .and_then(|v| v.get("headers"))
+        .filter(|h| h.is_object())
+        .cloned();
+
+    let mut entry = mcp_http_server_entry(url);
+    if let Some(headers) = existing_headers {
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("headers".to_string(), headers);
+        }
+    }
+    servers_obj.insert("papr".to_string(), entry);
+
+    let pretty =
+        serde_json::to_string_pretty(&root).map_err(|e| format!("serialize {collapsed}: {e}"))?;
+    std::fs::write(file, pretty + "\n").map_err(|e| format!("write {collapsed}: {e}"))?;
+
+    let action = if existed { "updated" } else { "installed" };
+    Ok(InstallResult {
+        action: action.to_string(),
+        detail: format!("{action} → {collapsed}"),
         config_path: collapsed,
     })
 }
@@ -1534,5 +1742,206 @@ mod tests {
         let pretty = mcp_http_config_snippet_pretty(&url).unwrap();
         assert!(pretty.contains("\"type\": \"http\""));
         assert!(pretty.contains("\"url\": \"http://127.0.0.1:14321/mcp\""));
+    }
+
+    #[test]
+    fn inspect_http_client_validates_loopback_port_and_derives_access_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        // Cursor: valid 127.0.0.1 HTTP entry matching active port.
+        install_mcp_http_client_at(home, ClientTarget::Cursor, "http://127.0.0.1:14321/mcp")
+            .unwrap();
+        // Windsurf: valid localhost HTTP entry matching active port.
+        install_mcp_http_client_at(home, ClientTarget::Windsurf, "http://localhost:14321/mcp")
+            .unwrap();
+
+        let http_ro = LocalHttpContext {
+            running: true,
+            url: "http://127.0.0.1:14321/mcp".to_string(),
+            port: 14321,
+            allow_writes: false,
+        };
+        let report_ro = inspect_clients_with_http(home, None, None, false, Some(&http_ro));
+        let cursor_ro = report_ro
+            .clients
+            .iter()
+            .find(|c| c.id == ClientTarget::Cursor)
+            .unwrap();
+        assert_eq!(cursor_ro.status, ClientState::Configured);
+        assert_eq!(cursor_ro.transport, Some(McpTransport::Http));
+        assert_eq!(cursor_ro.access_mode, Some(AccessMode::ReadOnly));
+        assert_eq!(
+            cursor_ro.configured_url.as_deref(),
+            Some("http://127.0.0.1:14321/mcp")
+        );
+        assert!(cursor_ro.binary_valid);
+        assert!(!cursor_ro.needs_update);
+
+        let windsurf_ro = report_ro
+            .clients
+            .iter()
+            .find(|c| c.id == ClientTarget::Windsurf)
+            .unwrap();
+        assert_eq!(windsurf_ro.status, ClientState::Configured);
+        assert_eq!(windsurf_ro.transport, Some(McpTransport::Http));
+
+        // Switching the local HTTP server to allow_writes updates the derived permission mode.
+        let http_rw = LocalHttpContext {
+            running: true,
+            url: "http://127.0.0.1:14321/mcp".to_string(),
+            port: 14321,
+            allow_writes: true,
+        };
+        let report_rw = inspect_clients_with_http(home, None, None, false, Some(&http_rw));
+        let cursor_rw = report_rw
+            .clients
+            .iter()
+            .find(|c| c.id == ClientTarget::Cursor)
+            .unwrap();
+        assert_eq!(cursor_rw.status, ClientState::Configured);
+        assert_eq!(cursor_rw.access_mode, Some(AccessMode::AllowWrites));
+    }
+
+    #[test]
+    fn inspect_http_client_flags_stale_port_and_invalid_urls_as_needs_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        // Cursor: stale port (14321 vs active 14325).
+        install_mcp_http_client_at(home, ClientTarget::Cursor, "http://127.0.0.1:14321/mcp")
+            .unwrap();
+        // Windsurf: non-loopback host must be rejected.
+        install_mcp_http_client_at(
+            home,
+            ClientTarget::Windsurf,
+            "http://192.168.1.10:14325/mcp",
+        )
+        .unwrap();
+        // Claude Desktop: wrong path (does not end with /mcp).
+        install_mcp_http_client_at(
+            home,
+            ClientTarget::ClaudeDesktop,
+            "http://127.0.0.1:14325/sse",
+        )
+        .unwrap();
+
+        let http = LocalHttpContext {
+            running: true,
+            url: "http://127.0.0.1:14325/mcp".to_string(),
+            port: 14325,
+            allow_writes: false,
+        };
+        let report = inspect_clients_with_http(home, None, None, false, Some(&http));
+        let by_id = |id: ClientTarget| report.clients.iter().find(|c| c.id == id).unwrap().clone();
+
+        for target in [
+            ClientTarget::Cursor,
+            ClientTarget::Windsurf,
+            ClientTarget::ClaudeDesktop,
+        ] {
+            let client = by_id(target);
+            assert_eq!(client.transport, Some(McpTransport::Http));
+            assert_eq!(client.status, ClientState::NeedsUpdate);
+            assert!(client.needs_update);
+            assert!(!client.binary_valid);
+        }
+    }
+
+    #[test]
+    fn install_mcp_http_preserves_siblings_and_custom_headers_on_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cursor_dir = home.join(".cursor");
+        std::fs::create_dir_all(&cursor_dir).unwrap();
+        let file = cursor_dir.join("mcp.json");
+
+        std::fs::write(
+            &file,
+            serde_json::to_string_pretty(&json!({
+                "theme": "dark",
+                "mcpServers": {
+                    "other": { "command": "other-mcp", "args": [] },
+                    "papr": {
+                        "type": "http",
+                        "url": "http://127.0.0.1:14321/mcp",
+                        "headers": {
+                            "X-Custom-Header": "keep-me"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let res =
+            install_mcp_http_client_at(home, ClientTarget::Cursor, "http://127.0.0.1:14325/mcp")
+                .unwrap();
+        assert_eq!(res.action, "updated");
+
+        let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(parsed["theme"], "dark");
+        assert_eq!(parsed["mcpServers"]["other"]["command"], "other-mcp");
+        assert_eq!(parsed["mcpServers"]["papr"]["type"], "http");
+        assert_eq!(
+            parsed["mcpServers"]["papr"]["url"],
+            "http://127.0.0.1:14325/mcp"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["papr"]["headers"]["X-Custom-Header"],
+            "keep-me"
+        );
+        assert!(parsed["mcpServers"]["papr"].get("command").is_none());
+
+        // SessionStart hook targets must reject HTTP installation.
+        assert!(install_mcp_http_client_at(
+            home,
+            ClientTarget::Claude,
+            "http://127.0.0.1:14325/mcp"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn stdio_and_http_clients_coexist_during_inspection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_cli = make_fake_cli(&bin_dir);
+        let cli_str = fake_cli.display().to_string();
+
+        // Cursor uses stdio with allow_writes = true.
+        install_client_at(home, ClientTarget::Cursor, &cli_str, true, None).unwrap();
+        // Windsurf uses HTTP while local HTTP server is read-only.
+        install_mcp_http_client_at(home, ClientTarget::Windsurf, "http://127.0.0.1:14321/mcp")
+            .unwrap();
+
+        let http = LocalHttpContext {
+            running: true,
+            url: "http://127.0.0.1:14321/mcp".to_string(),
+            port: 14321,
+            allow_writes: false,
+        };
+        let report = inspect_clients_with_http(home, Some(&cli_str), None, false, Some(&http));
+        let cursor = report
+            .clients
+            .iter()
+            .find(|c| c.id == ClientTarget::Cursor)
+            .unwrap();
+        let windsurf = report
+            .clients
+            .iter()
+            .find(|c| c.id == ClientTarget::Windsurf)
+            .unwrap();
+
+        assert_eq!(cursor.status, ClientState::Configured);
+        assert_eq!(cursor.transport, Some(McpTransport::Stdio));
+        assert_eq!(cursor.access_mode, Some(AccessMode::AllowWrites));
+
+        assert_eq!(windsurf.status, ClientState::Configured);
+        assert_eq!(windsurf.transport, Some(McpTransport::Http));
+        assert_eq!(windsurf.access_mode, Some(AccessMode::ReadOnly));
     }
 }
