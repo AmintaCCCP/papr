@@ -26,6 +26,7 @@ import ResizeHandle from "./components/ResizeHandle";
 import Sidebar from "./components/Sidebar";
 import WelcomeCanvas from "./components/WelcomeCanvas";
 import { useArticleActions } from "./hooks/articleActions";
+import { pushMarkReadUndoToast } from "./lib/bulkUndo";
 import { readCurrentItems } from "./lib/currentList";
 import { isComposingKey } from "./lib/ime";
 import { hasActiveOverlay, isOverlayOpen } from "./lib/overlay";
@@ -57,6 +58,7 @@ const AIBriefingView = lazy(() => import("./components/AIBriefingView"));
 const AIChatPanel = lazy(() => import("./components/AIChatPanel"));
 const CommandPalette = lazy(() => import("./components/CommandPalette"));
 const EditFeedDialog = lazy(() => import("./components/EditFeedDialog"));
+const FeedHealthDialog = lazy(() => import("./components/FeedHealthDialog"));
 const HighlightsView = lazy(() => import("./components/HighlightsView"));
 const PromptDialog = lazy(() => import("./components/PromptDialog"));
 const SettingsDialog = lazy(() => import("./components/SettingsDialog"));
@@ -194,6 +196,7 @@ export default function App() {
   // in the Sidebar — so its open state joins the modal mirror below and the
   // reader's floating webview hides while it is up.
   const [editFeed, setEditFeed] = useState<Feed | null>(null);
+  const [feedHealthOpen, setFeedHealthOpen] = useState(false);
 
   // Mirror "any covering modal is open" into the store. The reader's
   // original-page view is a native child webview that floats above the whole
@@ -209,6 +212,7 @@ export default function App() {
         addSource.open ||
         newFolder ||
         !!editFeed ||
+        feedHealthOpen ||
         topicModalCount > 0,
     );
   }, [
@@ -218,6 +222,7 @@ export default function App() {
     addSource.open,
     newFolder,
     editFeed,
+    feedHealthOpen,
     topicModalCount,
     setModalOpen,
   ]);
@@ -550,11 +555,17 @@ export default function App() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
   const markAllRead = useCallback(async () => {
     try {
-      const n = await api.markAllRead(useUi.getState().query);
+      const changedIds = await api.markAllRead(useUi.getState().query);
       actions.refreshAfterBulk();
-      showToast(
-        n > 0 ? t("app.markedRead", { count: n }) : t("app.nothingToMark"),
-      );
+      if (changedIds.length > 0) {
+        pushMarkReadUndoToast({
+          text: t("app.markedRead", { count: changedIds.length }),
+          changedIds,
+          onAfterRestore: actions.refreshAfterBulk,
+        });
+      } else {
+        showToast(t("app.nothingToMark"));
+      }
     } catch (e) {
       reportError(e);
     }
@@ -583,6 +594,7 @@ export default function App() {
   );
   const handleSearchClick = useCallback(() => setCpOpen(true), []);
   const handleEditFeed = useCallback((feed: Feed) => setEditFeed(feed), []);
+  const handleOpenFeedHealth = useCallback(() => setFeedHealthOpen(true), []);
   const handleCloseAiChat = useCallback(
     () => setAiChatOpen(false),
     [setAiChatOpen],
@@ -1013,8 +1025,13 @@ export default function App() {
           // cancels an IME candidate window — it must not collapse focus mode
           // or the AI card.
           if (!e.defaultPrevented && !isComposingKey(e)) {
-            st.setFocusMode(false);
-            st.setAiOpen(false);
+            if (st.multiSelectMode || st.selectedArticleIds.size > 0) {
+              e.preventDefault();
+              st.clearArticleSelection();
+            } else {
+              st.setFocusMode(false);
+              st.setAiOpen(false);
+            }
           }
           break;
       }
@@ -1043,6 +1060,7 @@ export default function App() {
               onOpenSettings={openSettings}
               onSearchClick={handleSearchClick}
               onEditFeed={handleEditFeed}
+              onOpenFeedHealth={handleOpenFeedHealth}
               onRefresh={doRefresh}
               refreshing={refreshing}
               onToast={showToast}
@@ -1180,6 +1198,10 @@ export default function App() {
                 setSettings({ open: false });
                 openAddSource("rsshub");
               }}
+              onOpenFeedHealth={() => {
+                setSettings({ open: false });
+                setFeedHealthOpen(true);
+              }}
             />
           )}
 
@@ -1208,6 +1230,10 @@ export default function App() {
               onToast={showToast}
               onClose={() => setEditFeed(null)}
             />
+          )}
+
+          {feedHealthOpen && (
+            <FeedHealthDialog onClose={() => setFeedHealthOpen(false)} />
           )}
 
           {newFolder && (

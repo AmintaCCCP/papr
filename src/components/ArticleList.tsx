@@ -22,6 +22,7 @@ import * as api from "../api";
 import { useDedupJob } from "../dedup";
 import { useArticleActions } from "../hooks/articleActions";
 import { useViewportAnchor } from "../hooks/useViewportAnchor";
+import { pushMarkReadUndoToast } from "../lib/bulkUndo";
 import {
   applyIdOrder,
   countNewRows,
@@ -40,7 +41,13 @@ import { clampToViewport } from "../lib/viewport";
 import { listTranslationKey, useListTranslation } from "../listTranslation";
 import { useUi } from "../store";
 import { reportError, toast, useToasts } from "../toast";
-import type { ArticleSummary, Feed, Topic, TriageFilter } from "../types";
+import type {
+  ArticleSummary,
+  Feed,
+  MarkDirection,
+  Topic,
+  TriageFilter,
+} from "../types";
 import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import Icon from "./Icon";
@@ -84,6 +91,13 @@ function ArticleList({ onToast }: Props) {
   const setTriageFilter = useUi((s) => s.setTriageFilter);
   const topicViewMode = useUi((s) => s.topicViewMode);
   const setTopicViewMode = useUi((s) => s.setTopicViewMode);
+  const multiSelectMode = useUi((s) => s.multiSelectMode);
+  const selectedArticleIds = useUi((s) => s.selectedArticleIds);
+  const toggleMultiSelectMode = useUi((s) => s.toggleMultiSelectMode);
+  const toggleArticleSelection = useUi((s) => s.toggleArticleSelection);
+  const selectArticleRange = useUi((s) => s.selectArticleRange);
+  const selectAllLoadedArticles = useUi((s) => s.selectAllLoadedArticles);
+  const clearArticleSelection = useUi((s) => s.clearArticleSelection);
   const topicsQuery = useQuery({
     queryKey: ["topics"],
     queryFn: api.listTopics,
@@ -984,19 +998,25 @@ function ArticleList({ onToast }: Props) {
   const [markingAll, setMarkingAll] = useState(false);
   const [confirmMarkAll, setConfirmMarkAll] = useState(false);
   const markingAllRef = useRef(false);
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const bulkBusyRef = useRef(false);
 
   const markAll = async () => {
     if (markingAllRef.current) return;
     markingAllRef.current = true;
     setMarkingAll(true);
     try {
-      const n = await api.markAllRead(query);
+      const changedIds = await api.markAllRead(query);
       actions.refreshAfterBulk();
-      onToast(
-        n > 0
-          ? t("articleList.markedReadToast", { count: n })
-          : t("articleList.nothingToMark"),
-      );
+      if (changedIds.length > 0) {
+        pushMarkReadUndoToast({
+          text: t("articleList.markedReadToast", { count: changedIds.length }),
+          changedIds,
+          onAfterRestore: actions.refreshAfterBulk,
+        });
+      } else {
+        onToast(t("articleList.nothingToMark"));
+      }
     } catch (e) {
       reportError(e);
     } finally {
@@ -1004,6 +1024,143 @@ function ArticleList({ onToast }: Props) {
       setMarkingAll(false);
     }
   };
+
+  const markDirection = async (
+    anchorArticleId: number,
+    direction: MarkDirection,
+  ) => {
+    if (markingAllRef.current) return;
+    markingAllRef.current = true;
+    setMarkingAll(true);
+    try {
+      const changedIds = await api.markDirectionRead(
+        query,
+        unreadOnly,
+        sortOldest,
+        triageFilter,
+        anchorArticleId,
+        direction,
+      );
+      actions.refreshAfterBulk();
+      if (changedIds.length > 0) {
+        pushMarkReadUndoToast({
+          text: t("articleList.markedReadToast", { count: changedIds.length }),
+          changedIds,
+          onAfterRestore: actions.refreshAfterBulk,
+        });
+      } else {
+        onToast(t("articleList.nothingToMark"));
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      markingAllRef.current = false;
+      setMarkingAll(false);
+    }
+  };
+
+  const selectedIdsArray = useMemo(
+    () => Array.from(selectedArticleIds),
+    [selectedArticleIds],
+  );
+  const selectedLoadedItems = useMemo(
+    () => items.filter((item) => selectedArticleIds.has(item.id)),
+    [items, selectedArticleIds],
+  );
+  const allSelectedStarred =
+    selectedLoadedItems.length > 0 &&
+    selectedLoadedItems.every((item) => item.isStarred);
+  const allSelectedReadLater =
+    selectedLoadedItems.length > 0 &&
+    selectedLoadedItems.every((item) => item.readLater);
+
+  const runBulkAction = async (
+    kind: "read" | "unread" | "star" | "unstar" | "readLater" | "unReadLater",
+  ) => {
+    if (bulkBusyRef.current || selectedIdsArray.length === 0) return;
+    bulkBusyRef.current = true;
+    setBulkBusy(true);
+    const ids = [...selectedIdsArray];
+    try {
+      if (kind === "read") {
+        const changedIds = await api.markArticlesReadIds(ids, true);
+        actions.refreshAfterBulk();
+        clearArticleSelection();
+        if (changedIds.length > 0) {
+          pushMarkReadUndoToast({
+            text: t("articleList.markedReadToast", {
+              count: changedIds.length,
+            }),
+            changedIds,
+            onAfterRestore: actions.refreshAfterBulk,
+          });
+        } else {
+          onToast(t("articleList.nothingToMark"));
+        }
+      } else if (kind === "unread") {
+        const changed = await api.markArticlesRead(ids, false);
+        actions.refreshAfterBulk();
+        clearArticleSelection();
+        onToast(
+          changed > 0
+            ? t("articleList.bulkUpdatedToast", { count: changed })
+            : t("articleList.nothingToMark"),
+        );
+      } else if (kind === "star" || kind === "unstar") {
+        const changed = await api.markArticlesStarred(ids, kind === "star");
+        actions.refreshAfterBulk();
+        clearArticleSelection();
+        onToast(
+          changed > 0
+            ? t("articleList.bulkUpdatedToast", { count: changed })
+            : t("articleList.nothingToMark"),
+        );
+      } else {
+        const changed = await api.markArticlesReadLater(
+          ids,
+          kind === "readLater",
+        );
+        actions.refreshAfterBulk();
+        clearArticleSelection();
+        onToast(
+          changed > 0
+            ? t("articleList.bulkUpdatedToast", { count: changed })
+            : t("articleList.nothingToMark"),
+        );
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      bulkBusyRef.current = false;
+      setBulkBusy(false);
+    }
+  };
+
+  const onRowClick = useCallback(
+    (a: ArticleSummary, e: React.MouseEvent) => {
+      if (e.shiftKey) {
+        e.preventDefault();
+        selectArticleRange(
+          a.id,
+          items.map((x) => x.id),
+        );
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || multiSelectMode) {
+        e.preventDefault();
+        toggleArticleSelection(a.id);
+        return;
+      }
+      openArticle(a.id);
+    },
+    [
+      items,
+      multiSelectMode,
+      openArticle,
+      selectArticleRange,
+      toggleArticleSelection,
+    ],
+  );
 
   const leaveHover = useCallback(() => {
     window.clearTimeout(hoverTimer.current);
@@ -1113,6 +1270,17 @@ function ArticleList({ onToast }: Props) {
       shortcut: "U",
       onClick: () => actions.setRead(a.id, !a.isRead),
     },
+    { separator: true },
+    {
+      icon: "arrow-up",
+      label: t("articleList.menuMarkAboveRead"),
+      onClick: () => void markDirection(a.id, "above"),
+    },
+    {
+      icon: "arrow-down",
+      label: t("articleList.menuMarkBelowRead"),
+      onClick: () => void markDirection(a.id, "below"),
+    },
     ...(a.url
       ? ([
           { separator: true },
@@ -1155,8 +1323,17 @@ function ArticleList({ onToast }: Props) {
     suffix: browse.hasNextPage ? "+" : "",
   });
 
-  // Arrow-key navigation for the listbox (in addition to the global j/k).
+  // Arrow-key navigation for the listbox (in addition to the global j/k) and
+  // Escape to exit multi-select mode when the listbox holds focus.
   const onListKeyDown = (e: React.KeyboardEvent) => {
+    if (
+      e.key === "Escape" &&
+      (multiSelectMode || selectedArticleIds.size > 0)
+    ) {
+      e.preventDefault();
+      clearArticleSelection();
+      return;
+    }
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
     if (items.length === 0) return;
     e.preventDefault();
@@ -1421,6 +1598,24 @@ function ArticleList({ onToast }: Props) {
                   >
                     <Icon name={unreadOnly ? "eye-off" : "eye"} size={12} />
                   </button>
+                  <button
+                    type="button"
+                    className={`list-meta-btn ${multiSelectMode ? "on" : ""}`}
+                    onClick={toggleMultiSelectMode}
+                    aria-pressed={multiSelectMode}
+                    title={
+                      multiSelectMode
+                        ? t("articleList.selectModeExit")
+                        : t("articleList.selectMode")
+                    }
+                    aria-label={
+                      multiSelectMode
+                        ? t("articleList.selectModeExit")
+                        : t("articleList.selectMode")
+                    }
+                  >
+                    <Icon name="check-square" size={12} />
+                  </button>
                 </>
               )}
               {!triageProtected && (
@@ -1672,12 +1867,14 @@ function ArticleList({ onToast }: Props) {
                       article={a}
                       feed={feed}
                       selected={selectedId === a.id}
+                      multiSelectMode={multiSelectMode}
+                      bulkSelected={selectedArticleIds.has(a.id)}
                       viewMode={viewMode}
                       showCardThumbs={showCardThumbs}
                       targetLang={targetLang}
                       translateEngine={translateEngine}
                       listTranslateMode={listTranslateMode}
-                      onOpen={openArticle}
+                      onRowClick={onRowClick}
                       onContextMenu={onRowContextMenu}
                       onHover={onHover}
                       onLeaveHover={leaveHover}
@@ -1692,7 +1889,101 @@ function ArticleList({ onToast }: Props) {
             isFetchNextPageError={browse.isFetchNextPageError}
             onRetry={() => void browse.fetchNextPage()}
           />
-          <div style={{ height: 60 }} />
+          <div style={{ height: selectedArticleIds.size > 0 ? 116 : 60 }} />
+        </div>
+      )}
+
+      {!timelineMode && !topicDetailMode && selectedArticleIds.size > 0 && (
+        <div
+          className="bulk-action-bar"
+          role="toolbar"
+          aria-label={t("articleList.bulkSelectedCount", {
+            count: selectedArticleIds.size,
+          })}
+        >
+          <div className="bulk-action-bar-head">
+            <span className="bulk-action-count">
+              {t("articleList.bulkSelectedCount", {
+                count: selectedArticleIds.size,
+              })}
+            </span>
+            <div className="bulk-action-meta">
+              <button
+                type="button"
+                className="bulk-action-link"
+                disabled={bulkBusy || items.length === 0}
+                onClick={() => selectAllLoadedArticles(items.map((x) => x.id))}
+              >
+                {t("articleList.bulkSelectAllLoaded")}
+              </button>
+              <button
+                type="button"
+                className="bulk-action-link"
+                disabled={bulkBusy}
+                onClick={clearArticleSelection}
+              >
+                {t("articleList.bulkClearSelection")}
+              </button>
+            </div>
+          </div>
+          <div className="bulk-action-buttons">
+            <button
+              type="button"
+              className="bulk-action-btn"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("read")}
+            >
+              <Icon name="check" size={12} />
+              <span>{t("articleList.bulkMarkRead")}</span>
+            </button>
+            <button
+              type="button"
+              className="bulk-action-btn"
+              disabled={bulkBusy}
+              onClick={() => void runBulkAction("unread")}
+            >
+              <Icon name="circle" size={12} />
+              <span>{t("articleList.bulkMarkUnread")}</span>
+            </button>
+            <button
+              type="button"
+              className="bulk-action-btn"
+              disabled={bulkBusy}
+              onClick={() =>
+                void runBulkAction(allSelectedStarred ? "unstar" : "star")
+              }
+            >
+              <Icon
+                name={allSelectedStarred ? "star-fill" : "star"}
+                size={12}
+              />
+              <span>
+                {allSelectedStarred
+                  ? t("articleList.bulkUnstar")
+                  : t("articleList.bulkStar")}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="bulk-action-btn"
+              disabled={bulkBusy}
+              onClick={() =>
+                void runBulkAction(
+                  allSelectedReadLater ? "unReadLater" : "readLater",
+                )
+              }
+            >
+              <Icon
+                name={allSelectedReadLater ? "bookmark-fill" : "bookmark"}
+                size={12}
+              />
+              <span>
+                {allSelectedReadLater
+                  ? t("articleList.bulkRemoveReadLater")
+                  : t("articleList.bulkReadLater")}
+              </span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -2067,12 +2358,14 @@ const ArticleListRow = memo(function ArticleListRow({
   article: a,
   feed,
   selected,
+  multiSelectMode,
+  bulkSelected,
   viewMode,
   showCardThumbs,
   targetLang,
   translateEngine,
   listTranslateMode,
-  onOpen,
+  onRowClick,
   onContextMenu,
   onHover,
   onLeaveHover,
@@ -2080,12 +2373,14 @@ const ArticleListRow = memo(function ArticleListRow({
   article: ArticleSummary;
   feed: Feed | undefined;
   selected: boolean;
+  multiSelectMode: boolean;
+  bulkSelected: boolean;
   viewMode: "list" | "card";
   showCardThumbs: boolean;
   targetLang: string;
   translateEngine: string;
   listTranslateMode: "auto" | "off";
-  onOpen: (id: number) => void;
+  onRowClick: (article: ArticleSummary, e: React.MouseEvent) => void;
   onContextMenu: (article: ArticleSummary, e: React.MouseEvent) => void;
   onHover: (article: ArticleSummary, e: React.MouseEvent) => void;
   onLeaveHover: () => void;
@@ -2108,17 +2403,25 @@ const ArticleListRow = memo(function ArticleListRow({
     <div
       className={`art ${viewMode === "card" ? "card" : ""} ${
         selected ? "active" : ""
-      } ${a.isRead ? "read" : ""}`}
+      } ${bulkSelected ? "bulk-selected" : ""} ${a.isRead ? "read" : ""}`}
       role="option"
       id={`option-article-${a.id}`}
-      aria-selected={selected}
-      onClick={() => onOpen(a.id)}
+      aria-selected={multiSelectMode ? bulkSelected : selected}
+      onClick={(e) => onRowClick(a, e)}
       onContextMenu={(e) => onContextMenu(a, e)}
       onMouseEnter={(e) => onHover(a, e)}
       onMouseLeave={onLeaveHover}
     >
       {viewMode === "card" && showCardThumbs && <CardThumb article={a} />}
       <div className="art-head">
+        {multiSelectMode && (
+          <span
+            className={`art-select-check${bulkSelected ? " checked" : ""}`}
+            aria-hidden="true"
+          >
+            {bulkSelected && <Icon name="check" size={10} />}
+          </span>
+        )}
         {!a.isRead && <span className="art-dot" />}
         <span className="art-feed">{a.feedTitle}</span>
         {a.articleKind === "ai_merged" ? (

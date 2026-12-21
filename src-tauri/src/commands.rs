@@ -245,12 +245,17 @@ where
             favicon_url: input.favicon_url,
             folder_id: input.folder_id,
             source_type: input.source_type.as_str().to_string(),
-            last_fetched_at,
+            last_fetched_at: last_fetched_at.clone(),
             fetch_error: None,
             unread_count: unread,
             refresh_interval_min: None,
             auto_translate: false,
             open_mode: None,
+            consecutive_failures: 0,
+            last_success_at: last_fetched_at,
+            last_error_class: None,
+            next_retry_at: None,
+            auto_paused_at: None,
         },
         post_effects,
     })
@@ -487,8 +492,9 @@ pub async fn add_html_selector_feed(
                 doc_url,
                 etag,
                 last_modified,
+                ..
             } => (bytes, doc_url, etag, last_modified),
-            fetch::Fetched::NotModified => return Err(AppError::code("htmlNoItemsMatched")),
+            fetch::Fetched::NotModified { .. } => return Err(AppError::code("htmlNoItemsMatched")),
         };
 
     let html = fetch::decode_html(&bytes, None);
@@ -557,12 +563,17 @@ pub async fn add_html_selector_feed(
                 favicon_url: favicon,
                 folder_id,
                 source_type: SourceType::HtmlSelector.as_str().to_string(),
-                last_fetched_at,
+                last_fetched_at: last_fetched_at.clone(),
                 fetch_error: None,
                 unread_count: unread,
                 refresh_interval_min: None,
                 auto_translate: false,
                 open_mode: None,
+                consecutive_failures: 0,
+                last_success_at: last_fetched_at,
+                last_error_class: None,
+                next_retry_at: None,
+                auto_paused_at: None,
             })
         })
         .await
@@ -738,12 +749,17 @@ pub async fn add_custom_script_feed(
                 favicon_url: favicon,
                 folder_id,
                 source_type: SourceType::CustomScript.as_str().to_string(),
-                last_fetched_at,
+                last_fetched_at: last_fetched_at.clone(),
                 fetch_error: None,
                 unread_count: unread,
                 refresh_interval_min: None,
                 auto_translate: false,
                 open_mode: None,
+                consecutive_failures: 0,
+                last_success_at: last_fetched_at,
+                last_error_class: None,
+                next_retry_at: None,
+                auto_paused_at: None,
             })
         })
         .await
@@ -1601,6 +1617,110 @@ pub async fn move_feed(
         .await
 }
 
+/// Audit all subscriptions (excluding hidden `ai_dedup` virtual sources) and
+/// classify them into Failing, Lagging, Dormant, and High-noise buckets.
+#[tauri::command]
+pub async fn get_feed_health_summary(
+    state: State<'_, AppState>,
+    dormant_days: Option<i64>,
+    high_noise_days: Option<i64>,
+    high_noise_threshold: Option<i64>,
+) -> AppResult<FeedHealthSummary> {
+    let dormant = dormant_days.unwrap_or(30);
+    let noise_days = high_noise_days.unwrap_or(7);
+    let noise_threshold = high_noise_threshold.unwrap_or(20);
+    state
+        .db
+        .read(move |conn| db::get_feed_health_summary(conn, dormant, noise_days, noise_threshold))
+        .await
+}
+
+/// Retry a batch of feeds immediately, bypassing backoff and auto-pause.
+#[tauri::command]
+pub async fn bulk_retry_feeds(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    feed_ids: Vec<i64>,
+) -> AppResult<BulkRetryResult> {
+    let mut result = BulkRetryResult::default();
+    for id in feed_ids {
+        result.attempted += 1;
+        let new_articles =
+            scheduler::refresh_all(&app, None, true, scheduler::RefreshScope::Feed(id)).await?;
+        result.new_articles += new_articles;
+        let has_error = state
+            .db
+            .read(move |conn| {
+                Ok::<bool, AppError>(
+                    db::feed_by_id(conn, id)?
+                        .is_some_and(|f| f.fetch_error.is_some() || f.consecutive_failures > 0),
+                )
+            })
+            .await?;
+        if has_error {
+            result.failed += 1;
+        } else {
+            result.succeeded += 1;
+        }
+    }
+    Ok(result)
+}
+
+/// Pause or resume a batch of feeds without deleting any rows or articles.
+#[tauri::command]
+pub async fn bulk_set_feeds_paused(
+    state: State<'_, AppState>,
+    feed_ids: Vec<i64>,
+    paused: bool,
+) -> AppResult<usize> {
+    state
+        .db
+        .write(move |conn| db::bulk_set_feeds_paused(conn, &feed_ids, paused))
+        .await
+}
+
+/// Move a batch of feeds into `folder_id` (or ungrouped when `None`).
+#[tauri::command]
+pub async fn bulk_move_feeds(
+    state: State<'_, AppState>,
+    feed_ids: Vec<i64>,
+    folder_id: Option<i64>,
+) -> AppResult<usize> {
+    state
+        .db
+        .write(move |conn| db::bulk_move_feeds(conn, &feed_ids, folder_id))
+        .await
+}
+
+/// Delete a batch of feeds in a single transaction, cleaning up any parser
+/// state for removed X feeds.
+#[tauri::command]
+pub async fn bulk_delete_feeds(state: State<'_, AppState>, feed_ids: Vec<i64>) -> AppResult<usize> {
+    state
+        .db
+        .write(move |conn| {
+            let deleted = db::bulk_delete_feeds(conn, &feed_ids)?;
+            let count = deleted.len();
+            let mut x_handles = Vec::new();
+            for feed in deleted {
+                if feed.source_type == SourceType::X.as_str() {
+                    if let Some(handle) = parsers::x::handle_from_feed_url(&feed.feed_url) {
+                        x_handles.push(handle);
+                    }
+                }
+            }
+            if !x_handles.is_empty() {
+                let mut parser_state = parsers::x::XState::load(conn);
+                for handle in x_handles {
+                    parser_state.clear_enrichment(&handle);
+                }
+                parser_state.save(conn);
+            }
+            Ok(count)
+        })
+        .await
+}
+
 /// Set a feed's per-feed refresh interval. `None` reverts it to the global
 /// interval; `Some(525600)` (the "off" sentinel) opts the feed out of
 /// automatic refresh. The change is honoured on the scheduler's next tick.
@@ -1950,6 +2070,75 @@ pub async fn mark_articles_read(app: AppHandle, ids: Vec<i64>, read: bool) -> Ap
 }
 
 #[tauri::command]
+pub async fn mark_articles_read_ids(
+    app: AppHandle,
+    ids: Vec<i64>,
+    read: bool,
+) -> AppResult<Vec<i64>> {
+    let changed = {
+        let state = app.state::<AppState>();
+        let changed = state
+            .db
+            .write(move |conn| {
+                db::set_articles_read_ids(conn, &ids, read, db::is_freshrss_connected(conn))
+            })
+            .await?;
+        if !changed.is_empty() {
+            state.schedule_unread_surfaces(app.clone());
+        }
+        changed
+    };
+    if !changed.is_empty() {
+        let _ = app.emit("feeds-updated", 0);
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub async fn mark_articles_starred(
+    app: AppHandle,
+    ids: Vec<i64>,
+    starred: bool,
+) -> AppResult<usize> {
+    let (changed_count, any_newly_starred) = {
+        let state = app.state::<AppState>();
+        state
+            .db
+            .write(move |conn| {
+                let changed_ids =
+                    db::set_articles_starred(conn, &ids, starred, db::is_freshrss_connected(conn))?;
+                let newly_starred = starred && !changed_ids.is_empty();
+                if newly_starred {
+                    for &id in &changed_ids {
+                        bump_article_tags(conn, id, 0.9);
+                    }
+                    if let Err(e) = triage::recompute_unread_triage_scores(conn) {
+                        log::warn!("triage recompute after batch star failed: {e}");
+                    }
+                }
+                Ok::<(usize, bool), AppError>((changed_ids.len(), newly_starred))
+            })
+            .await?
+    };
+    if any_newly_starred {
+        let _ = app.emit("triage-updated", ());
+    }
+    Ok(changed_count)
+}
+
+#[tauri::command]
+pub async fn mark_articles_read_later(
+    state: State<'_, AppState>,
+    ids: Vec<i64>,
+    value: bool,
+) -> AppResult<usize> {
+    state
+        .db
+        .write(move |conn| db::set_articles_read_later(conn, &ids, value))
+        .await
+}
+
+#[tauri::command]
 pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<()> {
     let newly_starred = {
         let state = app.state::<AppState>();
@@ -2005,17 +2194,53 @@ pub async fn mark_read_later(app: AppHandle, id: i64, value: bool) -> AppResult<
 }
 
 #[tauri::command]
-pub async fn mark_all_read(app: AppHandle, query: ArticleQuery) -> AppResult<usize> {
-    let n = {
+pub async fn mark_all_read(app: AppHandle, query: ArticleQuery) -> AppResult<Vec<i64>> {
+    let changed_ids = {
         let state = app.state::<AppState>();
         state
             .db
-            .write(move |conn| db::mark_all_read(conn, &query, db::is_freshrss_connected(conn)))
+            .write(move |conn| db::mark_all_read_ids(conn, &query, db::is_freshrss_connected(conn)))
             .await?
     };
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
-    Ok(n)
+    Ok(changed_ids)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn mark_direction_read(
+    app: AppHandle,
+    query: ArticleQuery,
+    unread_only: bool,
+    oldest_first: bool,
+    triage_filter: Option<TriageFilter>,
+    anchor_article_id: i64,
+    direction: MarkDirection,
+) -> AppResult<Vec<i64>> {
+    let changed_ids = {
+        let state = app.state::<AppState>();
+        state
+            .db
+            .write(move |conn| {
+                db::mark_direction_read(
+                    conn,
+                    &query,
+                    unread_only,
+                    oldest_first,
+                    triage_filter,
+                    anchor_article_id,
+                    direction,
+                    db::is_freshrss_connected(conn),
+                )
+            })
+            .await?
+    };
+    if !changed_ids.is_empty() {
+        let _ = app.emit("feeds-updated", 0);
+        refresh_unread_surfaces(&app).await;
+    }
+    Ok(changed_ids)
 }
 
 #[derive(Serialize)]
@@ -7222,12 +7447,17 @@ pub async fn add_newsletter_source(
         favicon_url: None,
         folder_id: None,
         source_type: SourceType::Newsletter.as_str().to_string(),
-        last_fetched_at,
+        last_fetched_at: last_fetched_at.clone(),
         fetch_error: None,
         unread_count: unread,
         refresh_interval_min: None,
         auto_translate: false,
         open_mode: None,
+        consecutive_failures: 0,
+        last_success_at: last_fetched_at,
+        last_error_class: None,
+        next_retry_at: None,
+        auto_paused_at: None,
     })
 }
 
