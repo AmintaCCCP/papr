@@ -133,7 +133,7 @@ vi.mock("../api", async (importOriginal) => {
     dedupUndoMerge: h.dedupUndoMerge,
     listArticles: h.listArticles,
     articleIndex: vi.fn(async () => null),
-    markAllRead: vi.fn(async () => 0),
+    markAllRead: vi.fn(async () => [] as number[]),
     setSetting: vi.fn(async () => {}),
   };
 });

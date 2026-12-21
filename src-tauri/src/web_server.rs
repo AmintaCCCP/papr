@@ -1520,9 +1520,9 @@ async fn handle_request(
                 Ok(b) => {
                     let q = build_article_query(b.kind.as_deref(), b.value);
                     match mark_all_read(app.clone(), q).await {
-                        Ok(count) => {
+                        Ok(ids) => {
                             let _ = app.emit("mobile-sync", ());
-                            json_resp(StatusCode::OK, &json!({ "count": count }))
+                            json_resp(StatusCode::OK, &json!({ "count": ids.len() }))
                         }
                         Err(e) => err_resp(e),
                     }

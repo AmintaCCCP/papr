@@ -17,7 +17,7 @@ const h = vi.hoisted(() => ({
   listFeeds: vi.fn(async () => []),
   listArticles: vi.fn(),
   articleIndex: vi.fn(async () => null),
-  markAllRead: vi.fn(async () => 0),
+  markAllRead: vi.fn(async () => [] as number[]),
   setSetting: vi.fn(async () => {}),
 }));
 
@@ -143,7 +143,7 @@ beforeEach(() => {
     },
   );
   h.articleIndex.mockReset().mockResolvedValue(null);
-  h.markAllRead.mockReset().mockResolvedValue(0);
+  h.markAllRead.mockReset().mockResolvedValue([]);
   h.setSetting.mockReset().mockResolvedValue(undefined);
 
   useUi.setState({

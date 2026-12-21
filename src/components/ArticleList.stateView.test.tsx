@@ -65,7 +65,7 @@ const h = vi.hoisted(() => ({
       _triage?: string,
     ) => [] as ArticleSummary[],
   ),
-  markAllRead: vi.fn(async () => 3),
+  markAllRead: vi.fn(async () => [1, 2, 3]),
   triageCounts: vi.fn(async () => ({
     allVisible: 0,
     pick: 0,
@@ -114,7 +114,7 @@ describe("ArticleList StateView, PaginationFooter, and guarded markAll", () => {
     h.listFeeds.mockReset().mockResolvedValue([]);
     h.listTopics.mockReset().mockResolvedValue([]);
     h.listArticles.mockReset().mockResolvedValue([]);
-    h.markAllRead.mockReset().mockResolvedValue(3);
+    h.markAllRead.mockReset().mockResolvedValue([1, 2, 3]);
   });
 
   afterEach(async () => {
@@ -143,10 +143,10 @@ describe("ArticleList StateView, PaginationFooter, and guarded markAll", () => {
   });
 
   it("guards markAll with confirmation dialog and disables repeat clicks while in flight", async () => {
-    let resolveMark!: (n: number) => void;
+    let resolveMark!: (ids: number[]) => void;
     h.markAllRead.mockImplementationOnce(
       () =>
-        new Promise<number>((res) => {
+        new Promise<number[]>((res) => {
           resolveMark = res;
         }),
     );
@@ -170,7 +170,7 @@ describe("ArticleList StateView, PaginationFooter, and guarded markAll", () => {
     expect(h.markAllRead).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      resolveMark(5);
+      resolveMark([1, 2, 3, 4, 5]);
     });
 
     await waitFor(() => {

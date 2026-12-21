@@ -263,6 +263,46 @@ pub async fn refresh_all(
 /// fixed cadence keeps per-feed intervals honoured to within one tick.
 const SCHEDULER_TICK: Duration = Duration::from_secs(60);
 
+/// Run one idempotent auto-mark-read pass if `auto_mark_read_days` is enabled.
+/// Marks unread articles older than N days as read (excluding starred and
+/// read-later items), enqueues FreshRSS sync rows, and refreshes unread
+/// surfaces when any articles changed state.
+pub async fn run_auto_mark_read(app: &AppHandle) -> usize {
+    let state = app.state::<AppState>();
+    let days = state
+        .db
+        .read(|conn| {
+            db::get_setting(conn, "auto_mark_read_days")
+                .ok()
+                .flatten()
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|&d| d > 0)
+        })
+        .await;
+    let Some(days) = days else {
+        return 0;
+    };
+    let marked = match state
+        .db
+        .write(move |conn| {
+            db::auto_mark_read_older_than(conn, days, db::is_freshrss_connected(conn))
+        })
+        .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            log::warn!("auto-mark-read expiry failed: {e}");
+            return 0;
+        }
+    };
+    if marked > 0 {
+        log::info!("auto-mark-read: marked {marked} unread articles older than {days}d as read");
+        let _ = app.emit("feeds-updated", 0);
+        state.flush_unread_surfaces(app).await;
+    }
+    marked
+}
+
 /// Spawn the background refresh loop. The app must stay resident (tray) for this
 /// to run — macOS does not execute the process after the app is quit.
 pub fn spawn_scheduler(app: AppHandle) {
@@ -272,6 +312,7 @@ pub fn spawn_scheduler(app: AppHandle) {
             if let Err(e) = refresh_all(&app, None, false, RefreshScope::Due).await {
                 log::warn!("scheduled refresh failed: {e}");
             }
+            let _ = run_auto_mark_read(&app).await;
             crate::briefing_scheduler::spawn_due_briefings(&app);
             tokio::time::sleep(SCHEDULER_TICK).await;
         }
