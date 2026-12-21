@@ -105,6 +105,11 @@ vi.mock("../api", async (importOriginal) => {
     getRelatedArticles: vi.fn(async () => []),
     getPodcastAsrConfig: vi.fn(async () => h.asrConfig),
     fetchPodcastTranscript: h.fetchPodcastTranscript,
+    fetchPodcastChapters: vi.fn(async () => []),
+    getPodcastDownload: vi.fn(async () => null),
+    downloadPodcastEpisode: vi.fn(async () => null),
+    cancelPodcastDownload: vi.fn(async () => {}),
+    deletePodcastDownload: vi.fn(async () => {}),
     transcribePodcastAudio: vi.fn(),
     cancelPodcastAsr: vi.fn(async () => {}),
   };
@@ -191,18 +196,23 @@ describe("Reader podcast layout & deduplicated playback controls", () => {
       screen.getAllByRole("button", { name: /Play episode/i }),
     ).toHaveLength(1);
 
-    // Clicking play loads the primary audio enclosure into the player.
+    // Clicking play loads the primary audio enclosure (with resolved chapters) into the player.
     fireEvent.click(playBtn);
     expect(usePlayer.getState().track).toMatchObject({
       kind: "audio",
       articleId: 301,
       src: "https://cdn.example.com/ep-301.mp3",
+      chapters: expect.arrayContaining([
+        expect.objectContaining({ startSec: 0, title: "Intro" }),
+      ]),
     });
 
-    // Queue and Chapters controls remain accessible inside the single episode-bar.
+    // Queue, offline Download, and Chapters controls remain accessible inside the single episode-bar.
     fireEvent.click(screen.getByRole("button", { name: "Queue" }));
     expect(onToast).toHaveBeenCalledWith("Added to Up Next");
     expect(usePlayer.getState().queue).toHaveLength(1);
+
+    expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
 
     const chaptersBtn = screen.getByRole("button", { name: /Chapters/i });
     fireEvent.click(chaptersBtn);

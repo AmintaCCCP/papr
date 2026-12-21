@@ -45,6 +45,8 @@ import type {
   PodcastAsrConfigInput,
   PodcastAsrProgressEvent,
   PodcastAsrStatus,
+  PodcastChapter,
+  PodcastDownload,
   PodcastSearchResult,
   PodcastTranscriptResult,
   RefreshProgress,
@@ -220,6 +222,34 @@ export const savePlaybackPosition = (
 /** Fetch, parse, and cache a podcast episode's `<podcast:transcript>` cues. */
 export const fetchPodcastTranscript = (articleId: number) =>
   invoke<PodcastTranscriptResult>("fetch_podcast_transcript", { articleId });
+
+/** Fetch, parse, and cache a podcast episode's structured `<podcast:chapters>` JSON. */
+export const fetchPodcastChapters = (articleId: number) =>
+  invoke<PodcastChapter[]>("fetch_podcast_chapters", { articleId });
+
+/** Download a podcast episode's enclosure into the local offline cache. */
+export const downloadPodcastEpisode = (articleId: number) =>
+  invoke<PodcastDownload>("download_podcast_episode", { articleId });
+
+/** Cancel an active podcast episode download and remove any partial file. */
+export const cancelPodcastDownload = (articleId: number) =>
+  invoke<boolean>("cancel_podcast_download", { articleId });
+
+/** Delete a cached podcast episode file and remove its database record. */
+export const deletePodcastDownload = (articleId: number) =>
+  invoke<boolean>("delete_podcast_download", { articleId });
+
+/** Fetch offline download metadata for a single podcast episode. */
+export const getPodcastDownload = (articleId: number) =>
+  invoke<PodcastDownload | null>("get_podcast_download", { articleId });
+
+/** List all offline podcast download records. */
+export const listPodcastDownloads = () =>
+  invoke<PodcastDownload[]>("list_podcast_downloads");
+
+/** Resolve a local HTTP Range-capable playback URL for an offline-cached episode. */
+export const getPodcastAudioUrl = (articleId: number) =>
+  invoke<string | null>("get_podcast_audio_url", { articleId });
 
 /** Inspect local Qwen3-ASR 0.6B model & CrispASR binary install status. */
 export const getPodcastAsrStatus = () =>
@@ -628,6 +658,10 @@ export const aiRateArticles = (
 export const aiListBriefings = () => invoke<AiBriefing[]>("ai_list_briefings");
 export const aiDeleteBriefing = (id: number) =>
   invoke<void>("ai_delete_briefing", { id });
+/** Synthesize an AI Briefing to a playable WAV file via native Save dialog.
+ *  Returns the saved file path, or `null` when the user cancels the dialog. */
+export const exportBriefingAudio = (briefingId: number) =>
+  invoke<string | null>("export_briefing_audio", { briefingId });
 export function aiGenerateBriefing(
   args: {
     runId: string;

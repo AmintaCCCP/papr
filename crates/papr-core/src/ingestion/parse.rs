@@ -421,6 +421,8 @@ fn map_entry_with_meta(
         duration_secs: pod_meta.and_then(|m| m.duration_secs),
         transcript_url: pod_meta.and_then(|m| m.transcript_url.clone()),
         transcript_type: pod_meta.and_then(|m| m.transcript_type.clone()),
+        chapters_url: pod_meta.and_then(|m| m.chapters_url.clone()),
+        chapters_json: pod_meta.and_then(|m| m.chapters_json.clone()),
     }
 }
 
