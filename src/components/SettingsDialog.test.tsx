@@ -626,6 +626,7 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
       expect(h.setSetting).toHaveBeenCalledWith("auto_mark_read_days", "14");
     });
   });
+
   it("displays media cache stats, persists prefetch/age/size settings, and clears media cache", async () => {
     const { container, findByLabelText, findByText, findByRole, getByText } =
       renderDialog("advanced");

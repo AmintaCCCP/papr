@@ -549,7 +549,7 @@ fn export_subscriptions(conn: &Connection) -> AppResult<Vec<SubscriptionRecord>>
             "SELECT f.feed_url, f.site_url, f.title, f.custom_title, f.description,
                     f.favicon_url, fl.name, f.source_type, f.refresh_interval_min,
                     f.auto_translate, f.open_mode, f.position,
-                    COALESCE(m.updated_at, f.created_at, '')
+                    COALESCE(m.updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', f.created_at), '')
              FROM feeds f
              LEFT JOIN folders fl ON fl.id = f.folder_id
              LEFT JOIN cloud_sync_entity_meta m
@@ -664,7 +664,7 @@ fn export_highlights(conn: &Connection) -> AppResult<Vec<HighlightSyncRecord>> {
         let mut stmt = conn.prepare(
             "SELECT f.feed_url, a.url, a.guid, h.quote, h.prefix, h.suffix,
                     h.text_offset, h.color, h.note, h.created_at,
-                    COALESCE(m.updated_at, h.created_at, '')
+                    COALESCE(m.updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', h.created_at), '')
              FROM highlights h
              JOIN articles a ON a.id = h.article_id
              JOIN feeds f ON f.id = a.feed_id
@@ -872,7 +872,7 @@ fn export_rules(conn: &Connection) -> AppResult<Vec<RuleSyncRecord>> {
             "SELECT r.id, r.name, r.enabled, f.feed_url, r.field, r.query, r.action,
                     r.position, r.conditions, r.rewrite_rules, r.expires_at, r.action_config,
                     COALESCE(m.sync_key, 'rule-' || r.id),
-                    COALESCE(m.updated_at, r.created_at, '')
+                    COALESCE(m.updated_at, strftime('%Y-%m-%dT%H:%M:%fZ', r.created_at), '')
              FROM rules r
              LEFT JOIN feeds f ON f.id = r.feed_id
              LEFT JOIN cloud_sync_entity_meta m
@@ -2188,6 +2188,9 @@ mod tests {
         // Plaintext HTTP still rejected on public internet hosts even when opted in.
         let err = validate_webdav_url("http://dav.example.com/papr", true).unwrap_err();
         assert_eq!(err.code_str(), "cloudSyncInsecureHttpPublicHost");
+        // Embedded URL credentials are rejected so they cannot leak into logs/errors.
+        let err = validate_webdav_url("https://user:pass@dav.example.com/papr", false).unwrap_err();
+        assert_eq!(err.code_str(), "cloudSyncInvalidConfig");
 
         assert!(is_local_or_lan_host("localhost"));
         assert!(is_local_or_lan_host("10.0.0.5"));

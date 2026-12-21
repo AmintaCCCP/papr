@@ -21,6 +21,7 @@ pub struct FetchedObject {
 }
 
 /// Pluggable object-level transport used by the serverless delta sync engine.
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait SyncTransport: Send + Sync {
     /// Ensure a directory (or WebDAV collection) exists at `rel_dir` (e.g. `"v1"`).
@@ -272,6 +273,15 @@ pub fn validate_webdav_url(raw_url: &str, allow_insecure_http: bool) -> AppResul
     let parsed = Url::parse(trimmed).map_err(|e| {
         AppError::coded_detail("cloudSyncInvalidConfig", format!("invalid URL: {e}"))
     })?;
+
+    // Credentials belong in the dedicated username/password fields so they never
+    // end up embedded in stored URLs or surfaced in connection error messages.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::coded_detail(
+            "cloudSyncInvalidConfig",
+            "WebDAV URL must not contain embedded credentials",
+        ));
+    }
 
     match parsed.scheme() {
         "https" => {}

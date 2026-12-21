@@ -765,9 +765,62 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
             );
             CREATE INDEX idx_podcast_downloads_status
                 ON podcast_downloads(status, last_accessed_at);
-            "#,
+        "#,
         ),
-        // v43: Serverless delta sync metadata (WebDAV & local cloud folder).
+        // v43: Recurring AI briefing schedules, per-date execution runs
+        // (idempotent on `(schedule_id, scheduled_date)`), delivery logs, and
+        // nullable schedule provenance on `ai_briefings`.
+        M::up(
+            r#"
+            CREATE TABLE briefing_schedules (
+                id            INTEGER PRIMARY KEY,
+                name          TEXT NOT NULL DEFAULT '',
+                cadence       TEXT NOT NULL DEFAULT 'daily',
+                time_of_day   TEXT NOT NULL DEFAULT '07:30',
+                day_of_week   INTEGER,
+                scope_kind    TEXT NOT NULL DEFAULT 'unread',
+                folder_id     INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+                feed_id       INTEGER REFERENCES feeds(id) ON DELETE SET NULL,
+                scope_label   TEXT NOT NULL DEFAULT '',
+                days          INTEGER NOT NULL DEFAULT 1,
+                enabled       INTEGER NOT NULL DEFAULT 1,
+                backfill_days INTEGER NOT NULL DEFAULT 3,
+                auto_backfill INTEGER NOT NULL DEFAULT 1,
+                webhook_ids   TEXT NOT NULL DEFAULT '[]',
+                email_to      TEXT NOT NULL DEFAULT '',
+                last_run_at   TEXT,
+                last_run_date TEXT,
+                last_status   TEXT,
+                last_error    TEXT,
+                created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE briefing_runs (
+                id                INTEGER PRIMARY KEY,
+                schedule_id       INTEGER NOT NULL REFERENCES briefing_schedules(id) ON DELETE CASCADE,
+                scheduled_date    TEXT NOT NULL,
+                trigger_kind      TEXT NOT NULL DEFAULT 'scheduled',
+                status            TEXT NOT NULL DEFAULT 'running',
+                briefing_id       INTEGER REFERENCES ai_briefings(id) ON DELETE SET NULL,
+                error_message     TEXT,
+                delivery_log_json TEXT NOT NULL DEFAULT '[]',
+                started_at        TEXT NOT NULL DEFAULT (datetime('now')),
+                finished_at       TEXT,
+                UNIQUE(schedule_id, scheduled_date)
+            );
+            CREATE INDEX idx_briefing_runs_schedule_date
+                ON briefing_runs(schedule_id, scheduled_date DESC);
+
+            ALTER TABLE ai_briefings
+                ADD COLUMN schedule_id INTEGER REFERENCES briefing_schedules(id) ON DELETE SET NULL;
+            ALTER TABLE ai_briefings
+                ADD COLUMN scheduled_date TEXT;
+            CREATE INDEX idx_ai_briefings_schedule_date
+                ON ai_briefings(schedule_id, scheduled_date);
+        "#,
+        ),
+        // v44: Serverless delta sync metadata (WebDAV & local cloud folder).
         // Pure-SQL tables and triggers (no UDFs) that record per-flag LWW
         // timestamps on article state, stable sync keys + update timestamps on
         // mutable entities, and deletion tombstones so concurrent offline edits
@@ -799,7 +852,7 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
                 ON cloud_sync_entity_meta(domain, sync_key);
 
             INSERT OR IGNORE INTO cloud_sync_entity_meta(domain, local_id, sync_key, updated_at)
-            SELECT 'rules', id, lower(hex(randomblob(16))), COALESCE(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+            SELECT 'rules', id, lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(created_at, 'now'))
             FROM rules;
 
             CREATE TRIGGER cloud_sync_articles_read_au
@@ -8408,7 +8461,8 @@ pub fn save_ai_chat_turn(
 
 pub fn list_ai_briefings(conn: &Connection, limit: i64) -> AppResult<Vec<AiBriefing>> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, scope_label, days, article_count, content, created_at
+        "SELECT id, title, scope_label, days, article_count, content, created_at,
+                schedule_id, scheduled_date
          FROM ai_briefings
          ORDER BY datetime(created_at) DESC, id DESC
          LIMIT ?1",
@@ -8423,6 +8477,8 @@ pub fn list_ai_briefings(conn: &Connection, limit: i64) -> AppResult<Vec<AiBrief
                 article_count: r.get(4)?,
                 content: r.get(5)?,
                 created_at: r.get(6)?,
+                schedule_id: r.get(7)?,
+                scheduled_date: r.get(8)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -8437,14 +8493,47 @@ pub fn save_ai_briefing(
     article_count: i64,
     content: &str,
 ) -> AppResult<AiBriefing> {
+    save_ai_briefing_with_schedule(
+        conn,
+        title,
+        scope_label,
+        days,
+        article_count,
+        content,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn save_ai_briefing_with_schedule(
+    conn: &Connection,
+    title: &str,
+    scope_label: &str,
+    days: i64,
+    article_count: i64,
+    content: &str,
+    schedule_id: Option<i64>,
+    scheduled_date: Option<&str>,
+) -> AppResult<AiBriefing> {
     conn.execute(
-        "INSERT INTO ai_briefings(title, scope_label, days, article_count, content)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![title, scope_label, days, article_count, content],
+        "INSERT INTO ai_briefings(
+             title, scope_label, days, article_count, content, schedule_id, scheduled_date
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            title,
+            scope_label,
+            days,
+            article_count,
+            content,
+            schedule_id,
+            scheduled_date
+        ],
     )?;
     let id = conn.last_insert_rowid();
     let row = conn.query_row(
-        "SELECT id, title, scope_label, days, article_count, content, created_at
+        "SELECT id, title, scope_label, days, article_count, content, created_at,
+                schedule_id, scheduled_date
          FROM ai_briefings WHERE id = ?1",
         params![id],
         |r| {
@@ -8456,6 +8545,8 @@ pub fn save_ai_briefing(
                 article_count: r.get(4)?,
                 content: r.get(5)?,
                 created_at: r.get(6)?,
+                schedule_id: r.get(7)?,
+                scheduled_date: r.get(8)?,
             })
         },
     )?;
@@ -8464,7 +8555,8 @@ pub fn save_ai_briefing(
 
 pub fn get_ai_briefing(conn: &Connection, id: i64) -> AppResult<AiBriefing> {
     conn.query_row(
-        "SELECT id, title, scope_label, days, article_count, content, created_at
+        "SELECT id, title, scope_label, days, article_count, content, created_at,
+                schedule_id, scheduled_date
          FROM ai_briefings WHERE id = ?1",
         params![id],
         |r| {
@@ -8476,6 +8568,8 @@ pub fn get_ai_briefing(conn: &Connection, id: i64) -> AppResult<AiBriefing> {
                 article_count: r.get(4)?,
                 content: r.get(5)?,
                 created_at: r.get(6)?,
+                schedule_id: r.get(7)?,
+                scheduled_date: r.get(8)?,
             })
         },
     )
@@ -8485,6 +8579,463 @@ pub fn get_ai_briefing(conn: &Connection, id: i64) -> AppResult<AiBriefing> {
 pub fn delete_ai_briefing(conn: &Connection, id: i64) -> AppResult<()> {
     conn.execute("DELETE FROM ai_briefings WHERE id = ?1", params![id])?;
     Ok(())
+}
+
+// ─────────────────────────── briefing schedules & runs ───────────────────────────
+
+fn validate_briefing_schedule_input(
+    input: &BriefingScheduleInput,
+) -> AppResult<(String, String, Option<i64>, String, i64, i64)> {
+    let cadence = match input.cadence.trim() {
+        "daily" => "daily".to_string(),
+        "weekly" => "weekly".to_string(),
+        _ => {
+            return Err(AppError::other(
+                "invalid schedule cadence (expected 'daily' or 'weekly')",
+            ))
+        }
+    };
+    let time_trimmed = input.time_of_day.trim();
+    let mut parts = time_trimmed.split(':');
+    let hour: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| AppError::other("invalid time_of_day (expected HH:MM)"))?;
+    let minute: u32 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| AppError::other("invalid time_of_day (expected HH:MM)"))?;
+    if parts.next().is_some() || hour > 23 || minute > 59 {
+        return Err(AppError::other(
+            "invalid time_of_day (expected 00:00..23:59)",
+        ));
+    }
+    let time_of_day = format!("{hour:02}:{minute:02}");
+
+    let day_of_week = if cadence == "weekly" {
+        let dow = input.day_of_week.unwrap_or(0);
+        if !(0..=6).contains(&dow) {
+            return Err(AppError::other("invalid day_of_week (expected 0..=6)"));
+        }
+        Some(dow)
+    } else {
+        None
+    };
+
+    let scope_kind = match input.scope_kind.trim() {
+        "all" | "unread" | "starred" | "folder" | "feed" => input.scope_kind.trim().to_string(),
+        _ => return Err(AppError::other("invalid scope_kind")),
+    };
+    let days = input.days.clamp(1, 30);
+    let backfill_days = input.backfill_days.clamp(0, 7);
+    Ok((
+        cadence,
+        time_of_day,
+        day_of_week,
+        scope_kind,
+        days,
+        backfill_days,
+    ))
+}
+
+fn row_to_briefing_schedule(r: &rusqlite::Row<'_>) -> rusqlite::Result<BriefingSchedule> {
+    let webhooks_raw: String = r.get(13)?;
+    let webhook_ids: Vec<String> = serde_json::from_str(&webhooks_raw).unwrap_or_default();
+    Ok(BriefingSchedule {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        cadence: r.get(2)?,
+        time_of_day: r.get(3)?,
+        day_of_week: r.get(4)?,
+        scope_kind: r.get(5)?,
+        folder_id: r.get(6)?,
+        feed_id: r.get(7)?,
+        scope_label: r.get(8)?,
+        days: r.get(9)?,
+        enabled: r.get::<_, i64>(10)? != 0,
+        backfill_days: r.get(11)?,
+        auto_backfill: r.get::<_, i64>(12)? != 0,
+        webhook_ids,
+        email_to: r.get(14)?,
+        last_run_at: r.get(15)?,
+        last_run_date: r.get(16)?,
+        last_status: r.get(17)?,
+        last_error: r.get(18)?,
+        created_at: r.get(19)?,
+        updated_at: r.get(20)?,
+    })
+}
+
+const BRIEFING_SCHEDULE_SELECT: &str =
+    "SELECT id, name, cadence, time_of_day, day_of_week, scope_kind, folder_id, feed_id,
+            scope_label, days, enabled, backfill_days, auto_backfill, webhook_ids, email_to,
+            last_run_at, last_run_date, last_status, last_error, created_at, updated_at
+     FROM briefing_schedules";
+
+pub fn list_briefing_schedules(conn: &Connection) -> AppResult<Vec<BriefingSchedule>> {
+    let mut stmt = conn.prepare(&format!(
+        "{BRIEFING_SCHEDULE_SELECT} ORDER BY enabled DESC, id ASC"
+    ))?;
+    let rows = stmt
+        .query_map([], row_to_briefing_schedule)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn get_briefing_schedule(conn: &Connection, id: i64) -> AppResult<Option<BriefingSchedule>> {
+    let row = conn
+        .query_row(
+            &format!("{BRIEFING_SCHEDULE_SELECT} WHERE id = ?1"),
+            params![id],
+            row_to_briefing_schedule,
+        )
+        .optional()?;
+    Ok(row)
+}
+
+pub fn create_briefing_schedule(
+    conn: &Connection,
+    input: &BriefingScheduleInput,
+) -> AppResult<BriefingSchedule> {
+    let (cadence, time_of_day, day_of_week, scope_kind, days, backfill_days) =
+        validate_briefing_schedule_input(input)?;
+    let name = if input.name.trim().is_empty() {
+        format!("{} · {}d", input.scope_label.trim(), days)
+    } else {
+        input.name.trim().to_string()
+    };
+    let scope_label = if input.scope_label.trim().is_empty() {
+        scope_kind.clone()
+    } else {
+        input.scope_label.trim().to_string()
+    };
+    let webhook_ids_json =
+        serde_json::to_string(&input.webhook_ids).unwrap_or_else(|_| "[]".into());
+    let email_to = input.email_to.trim().to_string();
+
+    conn.execute(
+        "INSERT INTO briefing_schedules(
+             name, cadence, time_of_day, day_of_week, scope_kind, folder_id, feed_id,
+             scope_label, days, enabled, backfill_days, auto_backfill, webhook_ids, email_to
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            name,
+            cadence,
+            time_of_day,
+            day_of_week,
+            scope_kind,
+            input.folder_id,
+            input.feed_id,
+            scope_label,
+            days,
+            i64::from(input.enabled),
+            backfill_days,
+            i64::from(input.auto_backfill),
+            webhook_ids_json,
+            email_to,
+        ],
+    )?;
+    let id = conn.last_insert_rowid();
+    get_briefing_schedule(conn, id)?
+        .ok_or_else(|| AppError::other("created briefing schedule missing"))
+}
+
+pub fn update_briefing_schedule(
+    conn: &Connection,
+    id: i64,
+    input: &BriefingScheduleInput,
+) -> AppResult<BriefingSchedule> {
+    let (cadence, time_of_day, day_of_week, scope_kind, days, backfill_days) =
+        validate_briefing_schedule_input(input)?;
+    let name = if input.name.trim().is_empty() {
+        format!("{} · {}d", input.scope_label.trim(), days)
+    } else {
+        input.name.trim().to_string()
+    };
+    let scope_label = if input.scope_label.trim().is_empty() {
+        scope_kind.clone()
+    } else {
+        input.scope_label.trim().to_string()
+    };
+    let webhook_ids_json =
+        serde_json::to_string(&input.webhook_ids).unwrap_or_else(|_| "[]".into());
+    let email_to = input.email_to.trim().to_string();
+
+    let changed = conn.execute(
+        "UPDATE briefing_schedules
+         SET name = ?1, cadence = ?2, time_of_day = ?3, day_of_week = ?4,
+             scope_kind = ?5, folder_id = ?6, feed_id = ?7, scope_label = ?8,
+             days = ?9, enabled = ?10, backfill_days = ?11, auto_backfill = ?12,
+             webhook_ids = ?13, email_to = ?14, updated_at = datetime('now')
+         WHERE id = ?15",
+        params![
+            name,
+            cadence,
+            time_of_day,
+            day_of_week,
+            scope_kind,
+            input.folder_id,
+            input.feed_id,
+            scope_label,
+            days,
+            i64::from(input.enabled),
+            backfill_days,
+            i64::from(input.auto_backfill),
+            webhook_ids_json,
+            email_to,
+            id,
+        ],
+    )?;
+    if changed == 0 {
+        return Err(AppError::other("briefing schedule not found"));
+    }
+    get_briefing_schedule(conn, id)?.ok_or_else(|| AppError::other("briefing schedule not found"))
+}
+
+pub fn set_briefing_schedule_enabled(
+    conn: &Connection,
+    id: i64,
+    enabled: bool,
+) -> AppResult<BriefingSchedule> {
+    let changed = conn.execute(
+        "UPDATE briefing_schedules SET enabled = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![i64::from(enabled), id],
+    )?;
+    if changed == 0 {
+        return Err(AppError::other("briefing schedule not found"));
+    }
+    get_briefing_schedule(conn, id)?.ok_or_else(|| AppError::other("briefing schedule not found"))
+}
+
+pub fn delete_briefing_schedule(conn: &Connection, id: i64) -> AppResult<()> {
+    conn.execute("DELETE FROM briefing_schedules WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+fn row_to_briefing_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<BriefingRun> {
+    let logs_raw: String = r.get(7)?;
+    let delivery_logs: Vec<BriefingDeliveryLog> =
+        serde_json::from_str(&logs_raw).unwrap_or_default();
+    Ok(BriefingRun {
+        id: r.get(0)?,
+        schedule_id: r.get(1)?,
+        schedule_name: r.get(2)?,
+        scheduled_date: r.get(3)?,
+        trigger_kind: r.get(4)?,
+        status: r.get(5)?,
+        briefing_id: r.get(6)?,
+        error_message: r.get(8)?,
+        delivery_logs,
+        started_at: r.get(9)?,
+        finished_at: r.get(10)?,
+    })
+}
+
+pub fn list_briefing_runs(
+    conn: &Connection,
+    schedule_id: Option<i64>,
+    limit: i64,
+) -> AppResult<Vec<BriefingRun>> {
+    let lim = limit.clamp(1, 200);
+    if let Some(sid) = schedule_id {
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.schedule_id, COALESCE(s.name, ''), r.scheduled_date, r.trigger_kind,
+                    r.status, r.briefing_id, r.delivery_log_json, r.error_message,
+                    r.started_at, r.finished_at
+             FROM briefing_runs r
+             LEFT JOIN briefing_schedules s ON s.id = r.schedule_id
+             WHERE r.schedule_id = ?1
+             ORDER BY r.scheduled_date DESC, r.id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![sid, lim], row_to_briefing_run)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.schedule_id, COALESCE(s.name, ''), r.scheduled_date, r.trigger_kind,
+                    r.status, r.briefing_id, r.delivery_log_json, r.error_message,
+                    r.started_at, r.finished_at
+             FROM briefing_runs r
+             LEFT JOIN briefing_schedules s ON s.id = r.schedule_id
+             ORDER BY datetime(r.started_at) DESC, r.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![lim], row_to_briefing_run)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+/// Return a map of `scheduled_date -> status` for all recorded runs of a schedule,
+/// plus any dates that already have a saved `ai_briefings` row for that schedule.
+pub fn list_briefing_run_statuses_for_schedule(
+    conn: &Connection,
+    schedule_id: i64,
+) -> AppResult<HashMap<String, String>> {
+    let mut out = HashMap::new();
+    let mut stmt =
+        conn.prepare("SELECT scheduled_date, status FROM briefing_runs WHERE schedule_id = ?1")?;
+    let rows = stmt.query_map(params![schedule_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (date, status) = row?;
+        out.insert(date, status);
+    }
+    let mut bstmt = conn.prepare(
+        "SELECT DISTINCT scheduled_date FROM ai_briefings
+         WHERE schedule_id = ?1 AND scheduled_date IS NOT NULL",
+    )?;
+    let brows = bstmt.query_map(params![schedule_id], |r| r.get::<_, String>(0))?;
+    for date in brows {
+        out.entry(date?).or_insert_with(|| "succeeded".to_string());
+    }
+    Ok(out)
+}
+
+/// Idempotently claim a `(schedule_id, scheduled_date)` execution slot.
+///
+/// - When `allow_retry` is `false`: returns `Ok(None)` if any run row already
+///   exists for `(schedule_id, scheduled_date)` or a briefing already exists
+///   for that schedule and date.
+/// - When `allow_retry` is `true`: allows re-claiming a `'failed'` or
+///   `'skipped_empty'` row (resets it to `'running'`), while still refusing to
+///   duplicate an already `'succeeded'` or `'running'` slot.
+pub fn claim_briefing_run(
+    conn: &Connection,
+    schedule_id: i64,
+    scheduled_date: &str,
+    trigger_kind: &str,
+    allow_retry: bool,
+) -> AppResult<Option<i64>> {
+    let existing_briefing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM ai_briefings WHERE schedule_id = ?1 AND scheduled_date = ?2 LIMIT 1",
+            params![schedule_id, scheduled_date],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing_briefing.is_some() {
+        return Ok(None);
+    }
+
+    let existing: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT id, status FROM briefing_runs WHERE schedule_id = ?1 AND scheduled_date = ?2",
+            params![schedule_id, scheduled_date],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+
+    match existing {
+        Some((run_id, status)) => {
+            if allow_retry && (status == "failed" || status == "skipped_empty") {
+                conn.execute(
+                    "UPDATE briefing_runs
+                     SET trigger_kind = ?1, status = 'running', error_message = NULL,
+                         delivery_log_json = '[]', started_at = datetime('now'), finished_at = NULL
+                     WHERE id = ?2",
+                    params![trigger_kind, run_id],
+                )?;
+                Ok(Some(run_id))
+            } else {
+                Ok(None)
+            }
+        }
+        None => {
+            conn.execute(
+                "INSERT INTO briefing_runs(schedule_id, scheduled_date, trigger_kind, status)
+                 VALUES (?1, ?2, ?3, 'running')",
+                params![schedule_id, scheduled_date, trigger_kind],
+            )?;
+            Ok(Some(conn.last_insert_rowid()))
+        }
+    }
+}
+
+pub fn complete_briefing_run_success(
+    conn: &Connection,
+    run_id: i64,
+    schedule_id: i64,
+    scheduled_date: &str,
+    briefing_id: i64,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE briefing_runs
+         SET status = 'succeeded', briefing_id = ?1, error_message = NULL,
+             finished_at = datetime('now')
+         WHERE id = ?2",
+        params![briefing_id, run_id],
+    )?;
+    conn.execute(
+        "UPDATE briefing_schedules
+         SET last_run_at = datetime('now'), last_run_date = ?1,
+             last_status = 'ok', last_error = NULL, updated_at = datetime('now')
+         WHERE id = ?2",
+        params![scheduled_date, schedule_id],
+    )?;
+    Ok(())
+}
+
+pub fn complete_briefing_run_failure(
+    conn: &Connection,
+    run_id: i64,
+    schedule_id: i64,
+    scheduled_date: &str,
+    status: &str,
+    error_message: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE briefing_runs
+         SET status = ?1, error_message = ?2, finished_at = datetime('now')
+         WHERE id = ?3",
+        params![status, error_message, run_id],
+    )?;
+    let sched_status = if status == "skipped_empty" {
+        "skipped"
+    } else {
+        "error"
+    };
+    conn.execute(
+        "UPDATE briefing_schedules
+         SET last_run_at = datetime('now'), last_run_date = ?1,
+             last_status = ?2, last_error = ?3, updated_at = datetime('now')
+         WHERE id = ?4",
+        params![scheduled_date, sched_status, error_message, schedule_id],
+    )?;
+    Ok(())
+}
+
+pub fn update_briefing_run_delivery_logs(
+    conn: &Connection,
+    run_id: i64,
+    logs: &[BriefingDeliveryLog],
+) -> AppResult<()> {
+    let json = serde_json::to_string(logs).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "UPDATE briefing_runs SET delivery_log_json = ?1 WHERE id = ?2",
+        params![json, run_id],
+    )?;
+    Ok(())
+}
+
+pub fn get_briefing_run(conn: &Connection, run_id: i64) -> AppResult<Option<BriefingRun>> {
+    let row = conn
+        .query_row(
+            "SELECT r.id, r.schedule_id, COALESCE(s.name, ''), r.scheduled_date, r.trigger_kind,
+                    r.status, r.briefing_id, r.delivery_log_json, r.error_message,
+                    r.started_at, r.finished_at
+             FROM briefing_runs r
+             LEFT JOIN briefing_schedules s ON s.id = r.schedule_id
+             WHERE r.id = ?1",
+            params![run_id],
+            row_to_briefing_run,
+        )
+        .optional()?;
+    Ok(row)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8618,6 +9169,76 @@ pub fn tool_list_recent_articles(
         sql.push_str(" AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', ?)");
         vals.push(Value::Text(format!("-{d} days")));
     }
+    sql.push_str(
+        " ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC LIMIT ?",
+    );
+    vals.push(Value::Integer(limit.clamp(1, 40)));
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(vals), |r| {
+            Ok(ToolArticleHit {
+                id: r.get(0)?,
+                feed_id: r.get(1)?,
+                feed_title: r.get(2)?,
+                title: r.get(3)?,
+                author: r.get(4)?,
+                url: r.get(5)?,
+                published_at: r.get(6)?,
+                is_read: r.get::<_, i64>(7)? != 0,
+                is_starred: r.get::<_, i64>(8)? != 0,
+                snippet: r.get(9)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Like [`tool_list_recent_articles`], but anchored to an explicit UTC upper
+/// bound `until_utc` (`YYYY-MM-DD HH:MM:SS` or RFC3339) so missed-day backfill
+/// queries articles from `[until_utc - days, until_utc]`.
+#[allow(clippy::too_many_arguments)]
+pub fn tool_list_articles_window(
+    conn: &Connection,
+    feed_id: Option<i64>,
+    folder_id: Option<i64>,
+    unread_only: bool,
+    starred_only: bool,
+    days: i64,
+    until_utc: &str,
+    limit: i64,
+) -> AppResult<Vec<ToolArticleHit>> {
+    let mut sql = String::from(
+        "SELECT a.id, a.feed_id, f.title, a.title, a.author, a.url,
+                COALESCE(a.published_at, a.fetched_at), a.is_read, a.is_starred,
+                substr(a.body_text, 1, 360)
+         FROM articles a
+         JOIN feeds f ON f.id = a.feed_id
+         WHERE 1 = 1",
+    );
+    let mut vals: Vec<Value> = Vec::new();
+    if let Some(fid) = feed_id {
+        sql.push_str(" AND a.feed_id = ?");
+        vals.push(Value::Integer(fid));
+    }
+    if let Some(foid) = folder_id {
+        sql.push_str(" AND f.folder_id = ?");
+        vals.push(Value::Integer(foid));
+    }
+    if unread_only {
+        sql.push_str(" AND a.is_read = 0");
+    }
+    if starred_only {
+        sql.push_str(" AND a.is_starred = 1");
+    }
+    let d = days.clamp(1, 30);
+    sql.push_str(
+        " AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime(?, ?)
+          AND datetime(COALESCE(a.published_at, a.fetched_at)) <= datetime(?)",
+    );
+    vals.push(Value::Text(until_utc.to_string()));
+    vals.push(Value::Text(format!("-{d} days")));
+    vals.push(Value::Text(until_utc.to_string()));
     sql.push_str(
         " ORDER BY datetime(COALESCE(a.published_at, a.fetched_at)) DESC, a.id DESC LIMIT ?",
     );
@@ -11357,9 +11978,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v43 (serverless cloud sync metadata);
+        // `to_latest` now includes v44 (serverless cloud sync metadata);
         // v29's own tables are asserted below.
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -11389,7 +12010,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -11476,7 +12097,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -11565,7 +12186,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
 
         let old_index: i64 = conn
             .query_row(
@@ -11730,7 +12351,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -11751,7 +12372,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -11791,7 +12412,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -11978,7 +12599,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -11997,7 +12618,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT article_id, lang, block_key, source_hash, translated_html
@@ -12026,7 +12647,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT duration_secs, transcript_url, transcript_type,
@@ -12073,7 +12694,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
 
         let before = get_article(&conn, article_id).unwrap();
         assert_eq!(before.chapters_url, None);
@@ -12115,7 +12736,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT article_id, position_secs, duration_secs, updated_at
@@ -12127,7 +12748,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_v40_applies_cleanly_from_v39() {
+    fn migration_v43_applies_cleanly_from_v39() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         MIGRATIONS.to_version(&mut conn, 39).unwrap();
@@ -12135,7 +12756,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT feed_id, script_name, args, timeout_secs
@@ -12143,6 +12764,23 @@ mod tests {
             )
             .is_ok(),
             "v40 creates custom_script_sources table"
+        );
+        assert!(
+            conn.prepare(
+                "SELECT id, cadence, time_of_day, backfill_days FROM briefing_schedules LIMIT 0"
+            )
+            .is_ok(),
+            "v43 creates briefing_schedules table"
+        );
+        assert!(
+            conn.prepare("SELECT id, schedule_id, scheduled_date, status, delivery_log_json FROM briefing_runs LIMIT 0")
+                .is_ok(),
+            "v43 creates briefing_runs table"
+        );
+        assert!(
+            conn.prepare("SELECT schedule_id, scheduled_date FROM ai_briefings LIMIT 0")
+                .is_ok(),
+            "v43 adds schedule provenance columns to ai_briefings"
         );
     }
 
@@ -12165,7 +12803,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         let feed = feed_by_id(&conn, 1).unwrap().unwrap();
         assert_eq!(feed.title, "Existing");
         assert_eq!(feed.consecutive_failures, 0);
@@ -12176,21 +12814,21 @@ mod tests {
     }
 
     #[test]
-    fn migration_v43_applies_cleanly_from_v42() {
+    fn migration_v44_applies_cleanly_from_v43() {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-        MIGRATIONS.to_version(&mut conn, 42).unwrap();
+        MIGRATIONS.to_version(&mut conn, 43).unwrap();
         MIGRATIONS.to_latest(&mut conn).unwrap();
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 43);
+        assert_eq!(version, 44);
         assert!(
             conn.prepare(
                 "SELECT domain, record_key, deleted_at FROM cloud_sync_tombstones LIMIT 0"
             )
             .is_ok(),
-            "v43 creates cloud_sync_tombstones"
+            "v44 creates cloud_sync_tombstones"
         );
         assert!(
             conn.prepare(
@@ -12198,14 +12836,14 @@ mod tests {
                  FROM cloud_sync_article_timestamps LIMIT 0"
             )
             .is_ok(),
-            "v43 creates cloud_sync_article_timestamps"
+            "v44 creates cloud_sync_article_timestamps"
         );
         assert!(
             conn.prepare(
                 "SELECT domain, local_id, sync_key, updated_at FROM cloud_sync_entity_meta LIMIT 0"
             )
             .is_ok(),
-            "v43 creates cloud_sync_entity_meta"
+            "v44 creates cloud_sync_entity_meta"
         );
     }
 
@@ -12373,7 +13011,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44,
+            40, 41, 42, 43, 44, 45,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -12385,7 +13023,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(43)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(44)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -12397,27 +13035,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 44 {
+            if version == 45 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 44).unwrap();
+                conn.pragma_update(None, "user_version", 45).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 44 {
+            if version == 45 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    44
+                    45
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    43
+                    44
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -20821,6 +21459,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn briefing_schedule_crud_and_idempotent_runs() {
+        let (conn, _feed_id) = test_db();
+        let created = create_briefing_schedule(
+            &conn,
+            &BriefingScheduleInput {
+                name: "Morning Unread".to_string(),
+                cadence: "daily".to_string(),
+                time_of_day: "07:30".to_string(),
+                day_of_week: None,
+                scope_kind: "unread".to_string(),
+                folder_id: None,
+                feed_id: None,
+                scope_label: "Unread".to_string(),
+                days: 1,
+                enabled: true,
+                backfill_days: 3,
+                auto_backfill: true,
+                webhook_ids: vec!["wh-1".to_string()],
+                email_to: "reader@example.com".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(created.time_of_day, "07:30");
+        assert_eq!(created.webhook_ids, vec!["wh-1"]);
+        assert_eq!(list_briefing_schedules(&conn).unwrap().len(), 1);
+
+        let paused = set_briefing_schedule_enabled(&conn, created.id, false).unwrap();
+        assert!(!paused.enabled);
+
+        // First claim succeeds; duplicate claim for the same date returns None.
+        let run_id = claim_briefing_run(&conn, created.id, "2026-05-10", "scheduled", false)
+            .unwrap()
+            .expect("first claim should succeed");
+        assert!(
+            claim_briefing_run(&conn, created.id, "2026-05-10", "scheduled", false)
+                .unwrap()
+                .is_none()
+        );
+
+        // Mark failed, then retry claim with allow_retry=true succeeds while allow_retry=false skips.
+        complete_briefing_run_failure(
+            &conn,
+            run_id,
+            created.id,
+            "2026-05-10",
+            "failed",
+            "budget cap reached",
+        )
+        .unwrap();
+        assert!(
+            claim_briefing_run(&conn, created.id, "2026-05-10", "scheduled", false)
+                .unwrap()
+                .is_none()
+        );
+        let retried = claim_briefing_run(&conn, created.id, "2026-05-10", "manual_retry", true)
+            .unwrap()
+            .expect("retry claim should reuse failed row");
+        assert_eq!(retried, run_id);
+
+        // Save briefing with schedule provenance and complete run; retries must now be refused.
+        let briefing = save_ai_briefing_with_schedule(
+            &conn,
+            "Unread · 1d · 2026-05-10",
+            "Unread",
+            1,
+            5,
+            "## Summary\nHello",
+            Some(created.id),
+            Some("2026-05-10"),
+        )
+        .unwrap();
+        complete_briefing_run_success(&conn, run_id, created.id, "2026-05-10", briefing.id)
+            .unwrap();
+        assert!(
+            claim_briefing_run(&conn, created.id, "2026-05-10", "manual_retry", true)
+                .unwrap()
+                .is_none()
+        );
+
+        let log = BriefingDeliveryLog {
+            channel: "webhook".to_string(),
+            target_id: "wh-1".to_string(),
+            target_label: "Slack".to_string(),
+            status: "ok".to_string(),
+            error: None,
+            delivered_at: "2026-05-10T07:31:00Z".to_string(),
+        };
+        update_briefing_run_delivery_logs(&conn, run_id, std::slice::from_ref(&log)).unwrap();
+        let runs = list_briefing_runs(&conn, Some(created.id), 10).unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "succeeded");
+        assert_eq!(runs[0].delivery_logs, vec![log]);
+
+        delete_briefing_schedule(&conn, created.id).unwrap();
+        assert!(list_briefing_schedules(&conn).unwrap().is_empty());
     }
 
     #[test]

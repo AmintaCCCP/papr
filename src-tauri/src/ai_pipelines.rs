@@ -110,6 +110,12 @@ pub(crate) struct BriefingRequest {
     pub scope_label: String,
     pub bypass_budget_once: bool,
     pub cancel: Option<Arc<CancelSignal>>,
+    /// Optional UTC upper bound (`YYYY-MM-DD HH:MM:SS`) for historical backfill.
+    pub as_of_utc: Option<String>,
+    /// Schedule that triggered this briefing, if any.
+    pub schedule_id: Option<i64>,
+    /// Local calendar date (`YYYY-MM-DD`) satisfied by this scheduled/backfill run.
+    pub scheduled_date: Option<String>,
 }
 
 /// Terminal outcome of [`run_briefing`], letting desktop and LAN web map
@@ -135,13 +141,23 @@ pub(crate) async fn run_briefing(
     let feed_id = req.feed_id;
     let unread_only = req.unread_only;
     let starred_only = req.starred_only;
+    let as_of_utc = req.as_of_utc.clone();
 
     let (resolved, articles, lang) = state
         .db
         .read(move |conn| {
-            Ok::<_, AppError>((
-                resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
-                db::tool_list_recent_articles(
+            let articles = match as_of_utc.as_deref() {
+                Some(until) => db::tool_list_articles_window(
+                    conn,
+                    feed_id,
+                    folder_id,
+                    unread_only,
+                    starred_only,
+                    days,
+                    until,
+                    40,
+                )?,
+                None => db::tool_list_recent_articles(
                     conn,
                     feed_id,
                     folder_id,
@@ -152,6 +168,10 @@ pub(crate) async fn run_briefing(
                     Some(days),
                     40,
                 )?,
+            };
+            Ok::<_, AppError>((
+                resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
+                articles,
                 response_language(conn),
             ))
         })
@@ -224,23 +244,30 @@ pub(crate) async fn run_briefing(
         return Ok(BriefingOutcome::Empty);
     }
 
-    let title = format!("{} · {days}d", req.scope_label);
+    let title = match req.scheduled_date.as_deref() {
+        Some(date) => format!("{} · {days}d · {date}", req.scope_label),
+        None => format!("{} · {days}d", req.scope_label),
+    };
     let scope_label_db = req.scope_label;
     let text_db = outcome.text.trim().to_string();
     let cancel_db = cancel.clone();
+    let schedule_id_db = req.schedule_id;
+    let scheduled_date_db = req.scheduled_date;
     let saved = state
         .db
         .write(move |conn| {
             if cancel_db.as_ref().is_some_and(|c| c.is_cancelled()) {
                 Ok(None)
             } else {
-                Ok::<_, AppError>(Some(db::save_ai_briefing(
+                Ok::<_, AppError>(Some(db::save_ai_briefing_with_schedule(
                     conn,
                     &title,
                     &scope_label_db,
                     days,
                     article_count,
                     &text_db,
+                    schedule_id_db,
+                    scheduled_date_db.as_deref(),
                 )?))
             }
         })

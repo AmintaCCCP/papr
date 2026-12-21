@@ -32,16 +32,31 @@ fn merge_lww_bool(a_val: bool, a_ts: &str, b_val: bool, b_ts: &str) -> (bool, St
 }
 
 /// Pick the newer of two tombstoned records (`updated_at` wins; on exact
-/// timestamp tie, `deleted == true` wins deterministically).
-fn pick_newer<T>(a: T, b: T, ts: impl Fn(&T) -> &str, deleted: impl Fn(&T) -> bool) -> T {
+/// timestamp tie, `deleted == true` wins deterministically, and otherwise the
+/// canonical JSON ordering decides so both devices converge to the same record
+/// regardless of which side is local).
+fn pick_newer<T>(a: T, b: T, ts: impl Fn(&T) -> &str, deleted: impl Fn(&T) -> bool) -> T
+where
+    T: serde::Serialize,
+{
     match cmp_ts(ts(&a), ts(&b)) {
         Ordering::Greater => a,
         Ordering::Less => b,
         Ordering::Equal => {
-            if deleted(&b) && !deleted(&a) {
-                b
+            if deleted(&b) != deleted(&a) {
+                if deleted(&b) {
+                    b
+                } else {
+                    a
+                }
             } else {
-                a
+                let a_json = serde_json::to_string(&a).unwrap_or_default();
+                let b_json = serde_json::to_string(&b).unwrap_or_default();
+                if a_json < b_json {
+                    b
+                } else {
+                    a
+                }
             }
         }
     }
@@ -92,6 +107,17 @@ pub fn merge_subscriptions(
     out
 }
 
+/// Deterministically pick one of two optional identity fields so equal-key
+/// records merge to the same value regardless of argument order.
+fn pick_opt(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(std::cmp::max(x, y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
 /// Merge `article_state` domain by `(feed_url, article_key)` with independent
 /// per-flag LWW timestamps.
 pub fn merge_article_states(
@@ -125,8 +151,8 @@ pub fn merge_article_states(
                 ArticleStateRecord {
                     feed_url: existing.feed_url,
                     article_key: existing.article_key,
-                    article_url: existing.article_url.or(rec.article_url),
-                    guid: existing.guid.or(rec.guid),
+                    article_url: pick_opt(existing.article_url, rec.article_url),
+                    guid: pick_opt(existing.guid, rec.guid),
                     is_read,
                     is_read_at,
                     is_starred,
@@ -222,4 +248,64 @@ pub fn merge_rules(local: Vec<RuleSyncRecord>, remote: Vec<RuleSyncRecord>) -> V
         }
     }
     map.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(pos: i64, ts: &str, deleted: bool) -> SubscriptionRecord {
+        SubscriptionRecord::Folder(FolderSyncRecord {
+            name: "Tech".to_string(),
+            position: pos,
+            updated_at: ts.to_string(),
+            deleted,
+        })
+    }
+
+    #[test]
+    fn equal_timestamp_tie_breaks_are_order_independent() {
+        let a = folder(1, "2026-01-01T00:00:00.000Z", false);
+        let b = folder(2, "2026-01-01T00:00:00.000Z", false);
+        assert_eq!(
+            merge_subscriptions(vec![a.clone()], vec![b.clone()]),
+            merge_subscriptions(vec![b.clone()], vec![a.clone()])
+        );
+
+        let live = folder(1, "2026-01-01T00:00:00.000Z", false);
+        let tomb = folder(1, "2026-01-01T00:00:00.000Z", true);
+        let lr = merge_subscriptions(vec![live.clone()], vec![tomb.clone()]);
+        let rl = merge_subscriptions(vec![tomb], vec![live]);
+        assert_eq!(lr, rl);
+        assert!(matches!(
+            lr.first(),
+            Some(SubscriptionRecord::Folder(f)) if f.deleted
+        ));
+    }
+
+    #[test]
+    fn article_state_ties_converge_symmetrically() {
+        let base = |read: bool, url: &str| ArticleStateRecord {
+            feed_url: "https://feed.example/rss".to_string(),
+            article_key: "https://site.example/a".to_string(),
+            article_url: Some(url.to_string()),
+            guid: Some("guid-1".to_string()),
+            is_read: read,
+            is_read_at: if read {
+                "2026-01-01T00:00:00.000Z".to_string()
+            } else {
+                String::new()
+            },
+            is_starred: false,
+            is_starred_at: String::new(),
+            read_later: false,
+            read_later_at: String::new(),
+        };
+        let a = base(true, "https://site.example/a");
+        let b = base(false, "https://site.example/alt");
+        assert_eq!(
+            merge_article_states(vec![a.clone()], vec![b.clone()]),
+            merge_article_states(vec![b], vec![a])
+        );
+    }
 }

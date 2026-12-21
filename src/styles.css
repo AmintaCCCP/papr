@@ -3555,6 +3555,271 @@ button.art:focus-visible {
   padding-bottom: 14px;
   border-bottom: 1px solid var(--hair);
 }
+.briefing-count-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+}
+.briefing-schedules-drawer {
+  border-bottom: 1px solid var(--hair);
+  background: var(--panel-2);
+  padding: 16px 20px;
+  max-height: 55vh;
+  overflow-y: auto;
+}
+.briefing-schedules-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.briefing-schedules-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.briefing-schedules-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.briefing-schedules-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.briefing-schedules-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.briefing-schedule-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.briefing-schedule-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px;
+}
+.briefing-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.briefing-field input,
+.briefing-field select {
+  height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+}
+.briefing-field-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+}
+.briefing-delivery-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hair);
+}
+.briefing-webhook-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.briefing-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--control-border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+.briefing-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.briefing-form-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.briefing-schedules-empty {
+  margin: 4px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.briefing-schedule-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.briefing-schedule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.briefing-schedule-row.paused {
+  opacity: 0.72;
+}
+.briefing-schedule-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.briefing-schedule-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.briefing-schedule-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--hair);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.briefing-schedule-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.briefing-schedule-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.briefing-smtp-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  margin-top: 4px;
+  border-top: 1px solid var(--hair);
+}
+.briefing-gap-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--hair);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 12px;
+}
+.briefing-gap-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.briefing-history-failed {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  background: var(--panel-2);
+}
+.briefing-failed-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.briefing-failed-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--danger);
+}
+.briefing-failed-reason {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.briefing-retry-btn {
+  flex-shrink: 0;
+}
+.briefing-delivery-logs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.briefing-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--hair);
+  background: var(--panel-2);
+  color: var(--muted);
+}
+.briefing-status-pill.ok {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+.briefing-status-pill.error {
+  color: var(--danger);
+  border-color: var(--danger);
+}
 .briefing-article-actions {
   display: flex;
   align-items: center;

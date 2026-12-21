@@ -396,7 +396,73 @@
     "loadErrorDesc": "请检查网络连接或本地缓存后重试。",
     "historyLoadError": "无法加载历史记录",
     "generateNew": "生成新简报",
-    "deletedToast": "已删除简报"
+    "deletedToast": "已删除简报",
+    "weekdays": {
+      "sun": "周日",
+      "mon": "周一",
+      "tue": "周二",
+      "wed": "周三",
+      "thu": "周四",
+      "fri": "周五",
+      "sat": "周六"
+    },
+    "schedule": {
+      "title": "定时简报计划",
+      "subtitle": "按本地时间自动生成周期性简报，并支持错过的日期自动补生成。",
+      "button": "定时计划",
+      "add": "新建计划",
+      "name": "名称",
+      "namePlaceholder": "每日科技早报",
+      "cadence": "周期",
+      "daily": "每天",
+      "weekly": "每周",
+      "time": "本地时间",
+      "weekday": "星期",
+      "backfillDays": "错过补生成范围",
+      "backfillOff": "关闭",
+      "backfillWindow": "{{count}} 天",
+      "autoBackfill": "启动时自动补生成错过的简报",
+      "empty": "还没有定时计划。添加一个计划即可自动生成简报。",
+      "paused": "已暂停",
+      "pause": "暂停",
+      "resume": "恢复",
+      "nextToday": "下次：今天 {{time}}",
+      "nextTomorrow": "下次：明天 {{time}}",
+      "nextWeekday": "下次：{{weekday}} {{time}}",
+      "created": "已创建定时简报计划",
+      "updated": "已更新定时简报计划",
+      "deleted": "已删除定时简报计划",
+      "autoTag": "定时",
+      "statusError": "失败"
+    },
+    "backfill": {
+      "banner": "近 7 天内有 {{count}} 期定时简报未生成",
+      "action": "立即补生成",
+      "running": "正在补生成…",
+      "done": "已补生成 {{count}} 期简报"
+    },
+    "delivery": {
+      "webhooks": "Webhook 推送",
+      "webhookCount": "{{count}} 个 Webhook",
+      "emailTo": "收件邮箱（逗号分隔）",
+      "emailBadge": "邮件",
+      "ok": "已投递",
+      "failed": "投递失败"
+    },
+    "smtp": {
+      "title": "邮件投递 (SMTP)",
+      "subtitle": "可选配置 SMTP 服务器，用于将定时简报发送到邮箱。凭据仅保存在本地。",
+      "enable": "启用 SMTP 邮件投递",
+      "host": "SMTP 主机",
+      "port": "端口",
+      "username": "用户名",
+      "password": "密码",
+      "from": "发件人地址",
+      "saved": "SMTP 设置已保存",
+      "test": "发送测试邮件",
+      "testTo": "测试收件人邮箱",
+      "testOk": "测试邮件已发送"
+    }
   },
   "reader": {
     "fullTextExtracted": "已提取全文",
@@ -1287,6 +1353,8 @@
       "badgeDesc": "在程序坞图标上显示未读文章数",
       "sound": "通知声音",
       "soundDesc": "通知出现时播放系统提示音",
+      "briefing": "定时简报通知",
+      "briefingDesc": "定时 AI 简报生成完成或失败时发送系统通知",
       "dnd": "勿扰",
       "dndNight": "夜间勿扰",
       "dndNightDesc": "22:00 — 08:00 之间不显示通知"

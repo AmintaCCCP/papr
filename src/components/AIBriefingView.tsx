@@ -1,4 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -15,7 +16,10 @@ import {
 import { usePlayer } from "../player";
 import { useUi } from "../store";
 import { reportError, toast, withUndo } from "../toast";
-import type { AiBriefing } from "../types";
+import type { AiBriefing, BriefingRun } from "../types";
+import BriefingSchedulesPanel, {
+  computeNextRunLabel,
+} from "./BriefingSchedulesPanel";
 import Icon from "./Icon";
 import { ListSkeleton, StateView } from "./StateView";
 
@@ -56,12 +60,27 @@ export default function AIBriefingView() {
     queryKey: ["ai-briefings"],
     queryFn: api.aiListBriefings,
   });
+  const schedules = useQuery({
+    queryKey: ["briefing-schedules"],
+    queryFn: api.briefingListSchedules,
+  });
+  const runs = useQuery({
+    queryKey: ["briefing-runs"],
+    queryFn: () => api.briefingListRuns(null, 40),
+  });
+  const gaps = useQuery({
+    queryKey: ["briefing-gaps"],
+    queryFn: api.briefingListGaps,
+  });
 
   const [days, setDays] = useState<number>(1);
   const [scopeKey, setScopeKey] = useState<string>("all");
   const [selectedId, setSelectedId] = useState<number | null>(
     selectedBriefingId,
   );
+  const [schedulesOpen, setSchedulesOpen] = useState(false);
+  const [backfilling, setBackfilling] = useState(false);
+  const [retryingKey, setRetryingKey] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState("");
   const [exportingAudio, setExportingAudio] = useState(false);
@@ -96,6 +115,111 @@ export default function AIBriefingView() {
     }
     return list[0] ?? null;
   }, [list, selectedId]);
+
+  const scheduleList = schedules.data ?? [];
+  const enabledSchedules = useMemo(
+    () => scheduleList.filter((s) => s.enabled),
+    [scheduleList],
+  );
+  const nextRunSummary = useMemo(() => {
+    const first = enabledSchedules[0];
+    return first ? computeNextRunLabel(first, t) : null;
+  }, [enabledSchedules, t]);
+
+  const failedRuns = useMemo(
+    () => (runs.data ?? []).filter((r) => r.status === "failed"),
+    [runs.data],
+  );
+  const runByBriefingId = useMemo(() => {
+    const map = new Map<number, BriefingRun>();
+    for (const r of runs.data ?? []) {
+      if (r.briefingId != null) {
+        map.set(r.briefingId, r);
+      }
+    }
+    return map;
+  }, [runs.data]);
+  const activeRun = activeBriefing
+    ? (runByBriefingId.get(activeBriefing.id) ?? null)
+    : null;
+  const gapList = gaps.data ?? [];
+
+  // Auto-refresh briefing history, schedules, runs, and gaps when background
+  // scheduler or backfill completes or updates delivery logs.
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+    const register = (p: Promise<() => void>) => {
+      void p
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisteners.push(fn);
+        })
+        .catch(() => {});
+    };
+    register(
+      listen<{ briefingId?: number | null }>("briefings-updated", (ev) => {
+        if (disposed) return;
+        void qc.invalidateQueries({ queryKey: ["ai-briefings"] });
+        void qc.invalidateQueries({ queryKey: ["briefing-schedules"] });
+        void qc.invalidateQueries({ queryKey: ["briefing-runs"] });
+        void qc.invalidateQueries({ queryKey: ["briefing-gaps"] });
+        if (ev.payload?.briefingId && !streaming) {
+          setSelectedId(ev.payload.briefingId);
+        }
+      }),
+    );
+    register(
+      listen<{ briefingId?: number | null }>("open-briefing", (ev) => {
+        if (disposed) return;
+        if (ev.payload?.briefingId) {
+          setSelectedId(ev.payload.briefingId);
+        }
+      }),
+    );
+    return () => {
+      disposed = true;
+      for (const fn of unlisteners) fn();
+    };
+  }, [qc, streaming]);
+
+  const runBackfill = async () => {
+    if (backfilling) return;
+    setBackfilling(true);
+    try {
+      const created = await api.briefingBackfillGaps(null);
+      await qc.invalidateQueries({ queryKey: ["ai-briefings"] });
+      await qc.invalidateQueries({ queryKey: ["briefing-runs"] });
+      await qc.invalidateQueries({ queryKey: ["briefing-gaps"] });
+      toast.show(t("briefing.backfill.done", { count: created.length }));
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setBackfilling(false);
+    }
+  };
+
+  const retryFailedRun = async (run: BriefingRun) => {
+    const key = `${run.scheduleId}:${run.scheduledDate}`;
+    if (retryingKey === key) return;
+    setRetryingKey(key);
+    try {
+      const updated = await api.briefingRetryRun(
+        run.scheduleId,
+        run.scheduledDate,
+      );
+      await qc.invalidateQueries({ queryKey: ["ai-briefings"] });
+      await qc.invalidateQueries({ queryKey: ["briefing-runs"] });
+      await qc.invalidateQueries({ queryKey: ["briefing-schedules"] });
+      if (updated.briefingId != null) {
+        setSelectedId(updated.briefingId);
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setRetryingKey(null);
+    }
+  };
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: unmount-only cleanup
   useEffect(() => {
@@ -465,6 +589,22 @@ export default function AIBriefingView() {
             ))}
           </select>
 
+          <button
+            type="button"
+            className={`s-btn ${schedulesOpen ? "active" : ""}`}
+            aria-expanded={schedulesOpen}
+            title={nextRunSummary ?? t("briefing.schedule.title")}
+            onClick={() => setSchedulesOpen((v) => !v)}
+          >
+            <Icon name="clock" size={13} />
+            {t("briefing.schedule.button")}
+            {enabledSchedules.length > 0 && (
+              <span className="briefing-count-badge">
+                {enabledSchedules.length}
+              </span>
+            )}
+          </button>
+
           {streaming ? (
             <button type="button" className="s-btn" onClick={stop}>
               <Icon name="x" size={13} />
@@ -478,6 +618,37 @@ export default function AIBriefingView() {
           )}
         </div>
       </div>
+
+      {schedulesOpen && (
+        <div className="briefing-schedules-drawer">
+          <BriefingSchedulesPanel
+            defaultDays={days}
+            defaultScopeKey={scopeKey}
+            onClose={() => setSchedulesOpen(false)}
+          />
+        </div>
+      )}
+
+      {gapList.length > 0 && (
+        <div className="briefing-gap-banner" role="status">
+          <div className="briefing-gap-text">
+            <Icon name="clock" size={14} />
+            <span>
+              {t("briefing.backfill.banner", { count: gapList.length })}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="s-btn primary"
+            disabled={backfilling}
+            onClick={runBackfill}
+          >
+            {backfilling
+              ? t("briefing.backfill.running")
+              : t("briefing.backfill.action")}
+          </button>
+        </div>
+      )}
 
       <div className="briefing-body">
         <aside className="briefing-history" aria-label={t("briefing.history")}>
@@ -496,12 +667,50 @@ export default function AIBriefingView() {
                 disabled: briefings.isFetching,
               }}
             />
-          ) : list.length === 0 ? (
+          ) : list.length === 0 && failedRuns.length === 0 ? (
             <div className="briefing-history-empty">
               {t("briefing.noHistory")}
             </div>
           ) : (
             <div className="briefing-history-list">
+              {failedRuns.map((run) => {
+                const key = `${run.scheduleId}:${run.scheduledDate}`;
+                return (
+                  <div
+                    key={`failed-${run.id}`}
+                    className="briefing-history-item briefing-history-failed"
+                  >
+                    <div className="briefing-failed-info">
+                      <span className="briefing-history-title">
+                        {run.scheduleName || t("briefing.title")}
+                      </span>
+                      <span className="briefing-history-meta">
+                        <span>{run.scheduledDate}</span>
+                        <span>·</span>
+                        <span className="briefing-failed-label">
+                          {t("briefing.schedule.statusError")}
+                        </span>
+                      </span>
+                      {run.errorMessage && (
+                        <span
+                          className="briefing-failed-reason"
+                          title={run.errorMessage}
+                        >
+                          {run.errorMessage}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="s-btn briefing-retry-btn"
+                      disabled={retryingKey === key}
+                      onClick={() => retryFailedRun(run)}
+                    >
+                      {t("common.retry")}
+                    </button>
+                  </div>
+                );
+              })}
               {list.map((b) => {
                 const isSel = !streaming && activeBriefing?.id === b.id;
                 return (
@@ -523,6 +732,12 @@ export default function AIBriefingView() {
                             count: b.articleCount,
                           })}
                         </span>
+                        {b.scheduledDate && (
+                          <>
+                            <span>·</span>
+                            <span>{t("briefing.schedule.autoTag")}</span>
+                          </>
+                        )}
                       </span>
                     </button>
                     <button
@@ -598,6 +813,25 @@ export default function AIBriefingView() {
                         })}
                       </span>
                     </div>
+                    {activeRun && activeRun.deliveryLogs.length > 0 && (
+                      <div className="briefing-delivery-logs">
+                        {activeRun.deliveryLogs.map((log) => (
+                          <span
+                            key={`${log.channel}-${log.targetId}-${log.deliveredAt}`}
+                            className={`briefing-status-pill ${log.status === "ok" ? "ok" : "error"}`}
+                            title={log.error ?? log.deliveredAt}
+                          >
+                            {log.channel === "email"
+                              ? t("briefing.delivery.emailBadge")
+                              : log.targetLabel}
+                            :{" "}
+                            {log.status === "ok"
+                              ? t("briefing.delivery.ok")
+                              : log.error || t("briefing.delivery.failed")}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                   <div className="briefing-article-actions">
                     <button
