@@ -12607,15 +12607,31 @@ mark.hl-mark-pulse {
   min-width: 0;
 }
 
-/* Feed Health Auditor modal */
+/* Feed Health Auditor modal — single-pane shell matching .topic-dialog and
+   .topic-health-window: override .settings-window's 230px/1fr two-column grid
+   so .settings-content spans the full dialog width and .settings-scroll owns
+   internal vertical scrolling up to max-height. */
 .feed-health-window {
+  display: flex;
+  flex-direction: column;
   width: min(780px, 94vw);
+  max-width: min(780px, 94vw);
+  height: auto;
   max-height: min(82vh, 720px);
+}
+.feed-health-window .settings-content {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.feed-health-window .settings-header h2 {
+  padding-right: 56px;
 }
 .feed-health-body {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
+  padding-bottom: 24px;
 }
 .feed-health-tabs {
   display: flex;
@@ -12658,6 +12674,7 @@ mark.hl-mark-pulse {
 }
 .feed-health-window-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -12706,6 +12723,7 @@ mark.hl-mark-pulse {
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  flex-shrink: 0;
   font-size: 12px;
   color: var(--ink);
   cursor: pointer;
@@ -12788,6 +12806,7 @@ mark.hl-mark-pulse {
   flex-wrap: wrap;
   align-items: baseline;
   gap: 6px;
+  min-width: 0;
 }
 .feed-health-row-title {
   font-size: 13px;
@@ -12796,6 +12815,7 @@ mark.hl-mark-pulse {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
   max-width: 100%;
 }
 .feed-health-row-host {
@@ -12804,6 +12824,8 @@ mark.hl-mark-pulse {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
 }
 .feed-health-row-badges {
   display: flex;
@@ -12837,4 +12859,5 @@ mark.hl-mark-pulse {
   color: var(--warn);
   line-height: 1.4;
   word-break: break-word;
+  overflow-wrap: anywhere;
 }
