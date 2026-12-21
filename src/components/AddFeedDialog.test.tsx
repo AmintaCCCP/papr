@@ -5,6 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import { flushVirtualizerTimers } from "../test/virtualizerTeardown";
 import type {
+  CustomScriptConfig,
+  CustomScriptListResponse,
+  CustomScriptPreviewResponse,
   DiscoveryResult,
   Feed,
   Folder,
@@ -201,6 +204,71 @@ const h = vi.hoisted(() => ({
       return feed;
     },
   ),
+  customScriptsEnabled: false,
+  listCustomScripts: vi.fn(
+    async (): Promise<CustomScriptListResponse> => ({
+      enabled: h.customScriptsEnabled,
+      scriptsDir: "/tmp/papr/scripts",
+      scripts: [
+        { name: "portal.py", extension: "py" },
+        { name: "digest.sh", extension: "sh" },
+      ],
+    }),
+  ),
+  setSetting: vi.fn(async (key: string, value: string) => {
+    if (key === "custom_scripts_enabled") {
+      h.customScriptsEnabled = value === "true";
+    }
+  }),
+  previewCustomScriptFeed: vi.fn(
+    async (
+      _config: CustomScriptConfig,
+    ): Promise<CustomScriptPreviewResponse> => ({
+      feedTitle: "Internal Portal",
+      siteUrl: "https://portal.internal",
+      totalItems: 7,
+      samples: [
+        {
+          title: "Portal Release 1",
+          url: "https://portal.internal/1",
+          summary: "First update",
+          publishedAt: "2026-04-01",
+        },
+        {
+          title: "Portal Release 2",
+          url: "https://portal.internal/2",
+          summary: "Second update",
+          publishedAt: "2026-04-02",
+        },
+      ],
+    }),
+  ),
+  addCustomScriptFeed: vi.fn(
+    async (
+      title: string | null,
+      config: CustomScriptConfig,
+      folderId?: number | null,
+    ): Promise<Feed> => {
+      const feed: Feed = {
+        id: h.feeds.length + 1,
+        title: title ?? config.scriptName,
+        feedUrl: `custom-script://${config.scriptName}`,
+        siteUrl: "https://portal.internal",
+        description: null,
+        faviconUrl: null,
+        folderId: folderId ?? null,
+        unreadCount: 2,
+        fetchError: null,
+        lastFetchedAt: "2026-04-02T00:00:00Z",
+        refreshIntervalMin: null,
+        sourceType: "custom_script",
+        openMode: null,
+        autoTranslate: false,
+      };
+      h.feeds = [...h.feeds, feed];
+      return feed;
+    },
+  ),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -224,6 +292,10 @@ vi.mock("../api", async (importOriginal) => {
     searchArticlesHybrid: h.searchArticlesHybrid,
     previewHtmlSelectorFeed: h.previewHtmlSelectorFeed,
     addHtmlSelectorFeed: h.addHtmlSelectorFeed,
+    listCustomScripts: h.listCustomScripts,
+    setSetting: h.setSetting,
+    previewCustomScriptFeed: h.previewCustomScriptFeed,
+    addCustomScriptFeed: h.addCustomScriptFeed,
   };
 });
 
@@ -233,6 +305,7 @@ let realOffsetHeight: PropertyDescriptor | undefined;
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   h.feeds = [];
+  h.customScriptsEnabled = false;
   vi.clearAllMocks();
   realGetBoundingClientRect = Object.getOwnPropertyDescriptor(
     window.HTMLElement.prototype,
@@ -632,6 +705,64 @@ describe("Web Page (HTML selector) builder in AddFeedDialog", () => {
     await waitFor(() => {
       expect(getByText("Post 1")).toBeTruthy();
       expect(subscribeBtn.disabled).toBe(false);
+    });
+  });
+
+  it("shows opt-in warning when custom scripts are disabled, then lets user enable, preview, and subscribe", async () => {
+    const onClose = vi.fn();
+    const onToast = vi.fn();
+    const { getByRole, getByText } = renderAddSource({
+      initialTab: "script",
+      onClose,
+      onToast,
+    });
+
+    await waitFor(() => {
+      expect(getByText("Custom scripts are disabled")).toBeTruthy();
+    });
+
+    const subscribeBtn = getByRole("button", {
+      name: "Subscribe",
+    }) as HTMLButtonElement;
+    expect(subscribeBtn.disabled).toBe(true);
+
+    // Opt in to custom scripts
+    fireEvent.click(getByRole("button", { name: "Enable Custom Scripts" }));
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "custom_scripts_enabled",
+        "true",
+      );
+      expect(getByRole("button", { name: "Test & Preview" })).toBeTruthy();
+    });
+
+    // Run Test & Preview on the auto-selected first script (portal.py)
+    fireEvent.click(getByRole("button", { name: "Test & Preview" }));
+    await waitFor(() => {
+      expect(h.previewCustomScriptFeed).toHaveBeenCalledWith({
+        scriptName: "portal.py",
+        args: null,
+        timeoutSecs: 30,
+      });
+      expect(getByText("Portal Release 1")).toBeTruthy();
+      expect(getByText("Portal Release 2")).toBeTruthy();
+    });
+
+    // Subscribe to the custom script feed
+    expect(subscribeBtn.disabled).toBe(false);
+    fireEvent.click(subscribeBtn);
+    await waitFor(() => {
+      expect(h.addCustomScriptFeed).toHaveBeenCalledWith(
+        "Internal Portal",
+        {
+          scriptName: "portal.py",
+          args: null,
+          timeoutSecs: 30,
+        },
+        null,
+      );
+      expect(onToast).toHaveBeenCalledWith("Subscribed to Internal Portal");
+      expect(onClose).toHaveBeenCalledTimes(1);
     });
   });
 });

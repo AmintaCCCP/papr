@@ -1,0 +1,316 @@
+// @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  waitFor,
+} from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "../i18n";
+import { useToasts } from "../toast";
+import type { FeedHealthItem, FeedHealthSummary, Folder } from "../types";
+
+const h = vi.hoisted(() => ({
+  getFeedHealthSummary: vi.fn(),
+  listFolders: vi.fn(),
+  bulkRetryFeeds: vi.fn(),
+  bulkSetFeedsPaused: vi.fn(),
+  bulkMoveFeeds: vi.fn(),
+  bulkDeleteFeeds: vi.fn(),
+}));
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    getFeedHealthSummary: h.getFeedHealthSummary,
+    listFolders: h.listFolders,
+    bulkRetryFeeds: h.bulkRetryFeeds,
+    bulkSetFeedsPaused: h.bulkSetFeedsPaused,
+    bulkMoveFeeds: h.bulkMoveFeeds,
+    bulkDeleteFeeds: h.bulkDeleteFeeds,
+  };
+});
+
+import FeedHealthDialog from "./FeedHealthDialog";
+
+function makeItem(over: Partial<FeedHealthItem> = {}): FeedHealthItem {
+  return {
+    id: 1,
+    title: "Broken Feed",
+    feedUrl: "https://broken.example.com/rss.xml",
+    siteUrl: "https://broken.example.com",
+    folderId: null,
+    folderName: null,
+    sourceType: "rss",
+    faviconUrl: null,
+    refreshIntervalMin: 30,
+    effectiveIntervalMin: 30,
+    isPaused: false,
+    consecutiveFailures: 5,
+    lastFetchedAt: "2026-04-01 10:00:00",
+    lastSuccessAt: "2026-03-31 10:00:00",
+    lastErrorClass: "gone",
+    fetchError: "HTTP 410 Gone",
+    nextRetryAt: null,
+    autoPausedAt: "2026-04-01 10:00:00",
+    lastArticleAt: "2026-03-30 12:00:00",
+    lagMinutes: 200,
+    recentArticleCount: 0,
+    recentUnreadCount: 0,
+    unreadCount: 0,
+    totalArticles: 10,
+    categories: ["failing"],
+    ...over,
+  };
+}
+
+function makeSummary(over: Partial<FeedHealthSummary> = {}): FeedHealthSummary {
+  const failingItem = makeItem({
+    id: 1,
+    title: "Gone Blog",
+    lastErrorClass: "gone",
+    autoPausedAt: "2026-04-01 10:00:00",
+    isPaused: true,
+    consecutiveFailures: 5,
+    categories: ["failing"],
+  });
+  const failingActive = makeItem({
+    id: 2,
+    title: "Flaky News",
+    feedUrl: "https://flaky.example.com/feed",
+    siteUrl: "https://flaky.example.com",
+    lastErrorClass: "timeout",
+    autoPausedAt: null,
+    isPaused: false,
+    consecutiveFailures: 2,
+    nextRetryAt: "2026-04-01 12:00:00",
+    fetchError: "request timed out",
+    categories: ["failing"],
+  });
+  const laggingItem = makeItem({
+    id: 3,
+    title: "Slow Site",
+    feedUrl: "https://slow.example.com/feed",
+    siteUrl: "https://slow.example.com",
+    lastErrorClass: null,
+    fetchError: null,
+    autoPausedAt: null,
+    isPaused: false,
+    consecutiveFailures: 0,
+    lagMinutes: 240,
+    categories: ["lagging"],
+  });
+  const dormantItem = makeItem({
+    id: 4,
+    title: "Quiet Journal",
+    feedUrl: "https://quiet.example.com/feed",
+    siteUrl: "https://quiet.example.com",
+    lastErrorClass: null,
+    fetchError: null,
+    autoPausedAt: null,
+    isPaused: false,
+    consecutiveFailures: 0,
+    lastArticleAt: "2025-12-01 00:00:00",
+    categories: ["dormant"],
+  });
+  const noisyItem = makeItem({
+    id: 5,
+    title: "Firehose Wire",
+    feedUrl: "https://wire.example.com/feed",
+    siteUrl: "https://wire.example.com",
+    lastErrorClass: null,
+    fetchError: null,
+    autoPausedAt: null,
+    isPaused: false,
+    consecutiveFailures: 0,
+    recentUnreadCount: 64,
+    categories: ["high_noise"],
+  });
+  return {
+    dormantDays: 30,
+    highNoiseDays: 7,
+    highNoiseThreshold: 30,
+    totalFeeds: 5,
+    counts: {
+      failing: 2,
+      lagging: 1,
+      dormant: 1,
+      highNoise: 1,
+      autoPaused: 1,
+    },
+    items: [failingItem, failingActive, laggingItem, dormantItem, noisyItem],
+    ...over,
+  };
+}
+
+const FOLDERS: Folder[] = [
+  { id: 10, name: "Archive", position: 0 },
+  { id: 11, name: "Tech", position: 1 },
+];
+
+function renderDialog(onClose = vi.fn()) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  const utils = render(
+    <QueryClientProvider client={qc}>
+      <FeedHealthDialog onClose={onClose} />
+    </QueryClientProvider>,
+  );
+  return { ...utils, qc, onClose };
+}
+
+describe("FeedHealthDialog", () => {
+  beforeEach(() => {
+    h.getFeedHealthSummary.mockReset();
+    h.listFolders.mockReset();
+    h.bulkRetryFeeds.mockReset();
+    h.bulkSetFeedsPaused.mockReset();
+    h.bulkMoveFeeds.mockReset();
+    h.bulkDeleteFeeds.mockReset();
+    h.listFolders.mockResolvedValue(FOLDERS);
+    h.getFeedHealthSummary.mockResolvedValue(makeSummary());
+    useToasts.getState().clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("renders all four health tabs with counts, error classes, and switches dormant window", async () => {
+    const { findByText, getByRole, getByText } = renderDialog();
+
+    await findByText("Gone Blog");
+    expect(getByText("Flaky News")).toBeTruthy();
+    expect(getByText("Auto-paused")).toBeTruthy();
+    expect(getByText("Gone (410)")).toBeTruthy();
+    expect(getByText("Timeout")).toBeTruthy();
+
+    // Switch to Lagging tab
+    fireEvent.click(getByRole("tab", { name: /Lagging/i }));
+    await findByText("Slow Site");
+
+    // Switch to Dormant tab and change window to 60d
+    fireEvent.click(getByRole("tab", { name: /Dormant/i }));
+    await findByText("Quiet Journal");
+    fireEvent.click(getByRole("button", { name: "60d" }));
+    await waitFor(() =>
+      expect(h.getFeedHealthSummary).toHaveBeenCalledWith({ dormantDays: 60 }),
+    );
+
+    // Switch to High-noise tab
+    fireEvent.click(getByRole("tab", { name: /High-noise/i }));
+    await findByText("Firehose Wire");
+    expect(getByText(/64 unread in 7d/i)).toBeTruthy();
+  });
+
+  it("supports multi-select bulk Retry, Pause, Resume, and Move to folder", async () => {
+    h.bulkRetryFeeds.mockResolvedValue({
+      attempted: 2,
+      succeeded: 1,
+      failed: 1,
+    });
+    h.bulkSetFeedsPaused.mockResolvedValue(2);
+    h.bulkMoveFeeds.mockResolvedValue(2);
+
+    const { findByText, getByLabelText, getByRole } = renderDialog();
+    await findByText("Gone Blog");
+
+    // Select both failing feeds via select-all
+    fireEvent.click(getByLabelText("Select all"));
+
+    // Bulk Retry
+    fireEvent.click(getByRole("button", { name: /Retry/i }));
+    await waitFor(() => expect(h.bulkRetryFeeds).toHaveBeenCalledWith([1, 2]));
+
+    // Re-select and Bulk Resume (since feed 1 is paused)
+    fireEvent.click(getByLabelText("Select all"));
+    fireEvent.click(getByRole("button", { name: /Resume/i }));
+    await waitFor(() =>
+      expect(h.bulkSetFeedsPaused).toHaveBeenCalledWith([1, 2], false),
+    );
+
+    // Re-select and Bulk Pause (since feed 2 is active)
+    fireEvent.click(getByLabelText("Select all"));
+    fireEvent.click(getByRole("button", { name: /Pause/i }));
+    await waitFor(() =>
+      expect(h.bulkSetFeedsPaused).toHaveBeenCalledWith([1, 2], true),
+    );
+
+    // Re-select and Bulk Move to folder "Archive" (id 10)
+    fireEvent.click(getByLabelText("Select all"));
+    const select = getByLabelText("Move to folder…") as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: "10" } });
+    await waitFor(() =>
+      expect(h.bulkMoveFeeds).toHaveBeenCalledWith([1, 2], 10),
+    );
+  });
+
+  it("supports undoable bulk Unsubscribe via withUndo (undo restores without deleting)", async () => {
+    h.bulkDeleteFeeds.mockResolvedValue(1);
+    const { findByText, getByLabelText, getByRole, queryByText } =
+      renderDialog();
+    await findByText("Gone Blog");
+
+    // Select feed 1 ("Gone Blog") and click Unsubscribe
+    fireEvent.click(getByLabelText("Gone Blog"));
+    fireEvent.click(getByRole("button", { name: /Unsubscribe/i }));
+
+    // Optimistically removed from modal list
+    await waitFor(() => expect(queryByText("Gone Blog")).toBeNull());
+    expect(h.bulkDeleteFeeds).not.toHaveBeenCalled();
+
+    // Undo toast is active — trigger undo action
+    const undoToast = useToasts.getState().toasts.find((i) => i.action);
+    expect(undoToast).toBeTruthy();
+    act(() => {
+      undoToast?.action?.run();
+    });
+
+    // Feed reappears and backend delete was never called
+    await findByText("Gone Blog");
+    expect(h.bulkDeleteFeeds).not.toHaveBeenCalled();
+  });
+
+  it("commits bulkDeleteFeeds when undo window expires", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    h.bulkDeleteFeeds.mockResolvedValue(1);
+
+    const { findByText, getByLabelText, getByRole, queryByText } =
+      renderDialog();
+    await findByText("Gone Blog");
+
+    fireEvent.click(getByLabelText("Gone Blog"));
+    fireEvent.click(getByRole("button", { name: /Unsubscribe/i }));
+
+    await waitFor(() => expect(queryByText("Gone Blog")).toBeNull());
+
+    await act(async () => {
+      vi.advanceTimersByTime(6500);
+    });
+
+    await waitFor(() => expect(h.bulkDeleteFeeds).toHaveBeenCalledWith([1]));
+  });
+
+  it("closes on Escape key", async () => {
+    const onClose = vi.fn();
+    const { findByText } = renderDialog(onClose);
+    await findByText("Gone Blog");
+
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
