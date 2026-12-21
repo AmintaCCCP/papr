@@ -4106,6 +4106,50 @@
         return;
       }
 
+      const forwardId = inEntry ? Number(e.state.paprReader) : null;
+      const showingId = state.currentArticle ? state.currentArticle.id : null;
+      if (
+        steppedForwardInReader &&
+        forwardId != null &&
+        forwardId !== showingId
+      ) {
+        // Browser forward onto a later reader entry: keep what is on screen as
+        // the next back frame, then show the forward target.
+        if (state.currentArticle) {
+          const cur = state.currentArticle;
+          pushReaderNavFrame({
+            type: "article",
+            articleId: cur.id,
+            title: (cur.title || "").trim() || tr("untitled"),
+            scrollTop: $("reader-scroll").scrollTop || 0,
+            isMergedDigest: cur.articleKind === "ai_merged",
+          });
+        } else if (state.briefingOpen) {
+          const activeBriefing =
+            state.briefings.find((b) => b.id === state.briefingId) || null;
+          pushReaderNavFrame({
+            type: "briefing",
+            title:
+              (activeBriefing &&
+                activeBriefing.title &&
+                activeBriefing.title.trim()) ||
+              tr("briefing"),
+            scrollTop: $("briefing-content").scrollTop || 0,
+          });
+        }
+        if (state.briefingOpen) hideBriefing(true);
+        readerHistoryEntry = true;
+        readerEntryPushed = true;
+        readerHistoryDepth = Math.max(
+          readerHistoryDepth + 1,
+          typeof e.state.paprNavDepth === "number" ? e.state.paprNavDepth : 1,
+        );
+        briefingHistoryEntry = inBriefing;
+        highlightsHistoryEntry = inHighlights;
+        openArticle(forwardId, { preserveStack: true, historyMode: "none" });
+        return;
+      }
+
       const droppedBriefingEntry = briefingBackPending;
       briefingBackPending = false;
       const pendingNav = briefingPendingNav;
@@ -4134,7 +4178,15 @@
       }
       // Back/forward onto our entry (e.g. forward after closing) reopens the
       // reader; leaving it closes the reader instead of the app.
-      if (inEntry) restoreReader();
+      if (inEntry) {
+        const entryId = Number(e.state.paprReader);
+        const currentId = state.currentArticle ? state.currentArticle.id : null;
+        if (entryId !== currentId) {
+          openArticle(entryId, { preserveStack: true, historyMode: "none" });
+        } else {
+          restoreReader();
+        }
+      }
       // Close whenever our entry was left, not only when the view is already
       // showing: a restore fired above is still awaiting its article fetch, and
       // that fetch would otherwise pass the openSeq check and reopen the

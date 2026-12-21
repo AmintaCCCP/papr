@@ -794,4 +794,57 @@ describe("mobile-web reader navigation stack, return pill, and merged banner", (
       "Chain Article 12",
     );
   });
+
+  it("restores the forward citation target and keeps the back frame after browser back/forward", async () => {
+    const server = createServer("en");
+    const { history } = bootMobileApp(server);
+    await flushMicrotasks();
+
+    (
+      document.querySelector('.article-card[data-id="1"]') as HTMLElement
+    ).click();
+    await flushMicrotasks();
+
+    const readerScroll = document.getElementById("reader-scroll")!;
+    readerScroll.scrollTop = 260;
+    (
+      document.querySelector(
+        '.reader-merged-source-link[href="papr://article/2"]',
+      ) as HTMLElement
+    ).click();
+    await flushMicrotasks();
+    expect(document.querySelector(".reader-title")?.textContent).toBe(
+      "Original Launch Announcement",
+    );
+
+    history.simulateBrowserBack();
+    await flushMicrotasks();
+    expect(document.querySelector(".reader-title")?.textContent).toBe(
+      "Merged: Major Framework Release",
+    );
+    expect(
+      document
+        .getElementById("reader-return-bar")!
+        .classList.contains("hidden"),
+    ).toBe(true);
+
+    window.history.forward();
+    await flushMicrotasks();
+    expect(document.querySelector(".reader-title")?.textContent).toBe(
+      "Original Launch Announcement",
+    );
+    const returnBar = document.getElementById("reader-return-bar")!;
+    expect(returnBar.classList.contains("hidden")).toBe(false);
+    expect(document.getElementById("reader-return-label")!.textContent).toBe(
+      "Back to Merged: Major Framework Release",
+    );
+
+    document.getElementById("reader-return-pill")!.click();
+    await flushMicrotasks();
+    expect(document.querySelector(".reader-title")?.textContent).toBe(
+      "Merged: Major Framework Release",
+    );
+    expect(readerScroll.scrollTop).toBe(260);
+    expect(returnBar.classList.contains("hidden")).toBe(true);
+  });
 });
