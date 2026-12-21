@@ -85,11 +85,10 @@ The Cargo workspace root (`Cargo.toml`) includes three members: `src-tauri`, `cr
 
 ### CI Command Sequence
 
-The `rust` job in `.github/workflows/ci.yml` executes:
+The `rust` job in `.github/workflows/ci.yml` executes (Clippy type-checks and compiles all targets, so no separate `cargo check` step is needed):
 
 ```bash
 cargo fmt --all -- --check
-cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
