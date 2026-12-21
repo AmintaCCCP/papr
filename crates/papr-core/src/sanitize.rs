@@ -657,6 +657,32 @@ pub fn first_image(html: &str) -> Option<String> {
     })
 }
 
+/// Extract up to `max_urls` unique absolute `http://` / `https://` `<img src>`
+/// URLs from sanitized HTML, preserving document order.
+pub fn extract_image_urls(html: &str, max_urls: usize) -> Vec<String> {
+    if max_urls == 0 || !contains_img_tag(html) {
+        return Vec::new();
+    }
+    let frag = Html::parse_fragment(html);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for el in frag.select(&IMG_SELECTOR) {
+        let Some(src) = el.value().attr("src").map(str::trim) else {
+            continue;
+        };
+        if !(src.starts_with("http://") || src.starts_with("https://")) {
+            continue;
+        }
+        if seen.insert(src.to_string()) {
+            out.push(src.to_string());
+            if out.len() >= max_urls {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// HTML-escape a string for safe interpolation into element text or an
 /// attribute value. Escapes the five characters that can break out of either
 /// context (`& < > " '`).
@@ -1223,5 +1249,25 @@ mod tests {
             r#"<section class="yt-transcript"><p class="yt-cue"><button type="button" class="yt-ts" data-yt-start="75">1:15</button> <span class="yt-cue-text">Quantum mechanics explained.</span></p></section>"#,
         );
         assert_eq!(html_to_text(&html), "1:15 Quantum mechanics explained.");
+    }
+
+    #[test]
+    fn extract_image_urls_dedupes_filters_and_respects_cap() {
+        let html = r#"
+            <p><img src="https://ex.com/1.png"></p>
+            <p><img src="/relative.png"></p>
+            <p><img src="data:image/png;base64,AAAA"></p>
+            <p><img src="https://ex.com/1.png"></p>
+            <p><img src="http://ex.com/2.jpg"></p>
+            <p><img src="https://ex.com/3.webp"></p>
+        "#;
+        assert_eq!(
+            extract_image_urls(html, 2),
+            vec![
+                "https://ex.com/1.png".to_string(),
+                "http://ex.com/2.jpg".to_string(),
+            ]
+        );
+        assert!(extract_image_urls("<p>No images</p>", 5).is_empty());
     }
 }

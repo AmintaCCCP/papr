@@ -1040,4 +1040,88 @@ describe("Reader YouTube jump-to-time transcript", () => {
       ).toBe("Video");
     });
   });
+
+  it("hides and restores native yt-player when a [data-papr-overlay] element mounts and unmounts", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    h.getArticle.mockResolvedValue(h.youtubeArticleWithTranscript);
+    useUi.setState({ selectedArticleId: 501 });
+
+    const { container } = renderWithQc(<Reader onToast={() => {}} />);
+
+    const frameHost = await waitFor(() => {
+      const el = container.querySelector<HTMLDivElement>(
+        '.reader-yt-frame[data-yt-native="true"]',
+      );
+      expect(el).not.toBeNull();
+      return el as HTMLDivElement;
+    });
+    vi.spyOn(frameHost, "getBoundingClientRect").mockReturnValue({
+      left: 300,
+      top: 120,
+      right: 940,
+      bottom: 480,
+      width: 640,
+      height: 360,
+      x: 300,
+      y: 120,
+      toJSON: () => ({}),
+    });
+    const scroller = container.querySelector<HTMLDivElement>(".reader-scroll");
+    if (scroller) {
+      vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+        left: 260,
+        top: 50,
+        right: 1200,
+        bottom: 800,
+        width: 940,
+        height: 750,
+        x: 260,
+        y: 50,
+        toJSON: () => ({}),
+      });
+      fireEvent.scroll(scroller);
+    }
+
+    await waitFor(() => {
+      expect(h.setYoutubeViewBounds).toHaveBeenLastCalledWith({
+        x: 300,
+        y: 120,
+        width: 640,
+        height: 360,
+        visible: true,
+      });
+    });
+
+    // Mount a component-local popover with data-papr-overlay (without touching modalOpen).
+    const popover = document.createElement("div");
+    popover.setAttribute("data-papr-overlay", "popover");
+    act(() => {
+      document.body.appendChild(popover);
+    });
+
+    await waitFor(() => {
+      expect(h.setYoutubeViewBounds).toHaveBeenLastCalledWith({
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        visible: false,
+      });
+    });
+
+    // Removing the overlay restores yt-player visibility.
+    act(() => {
+      popover.remove();
+    });
+
+    await waitFor(() => {
+      expect(h.setYoutubeViewBounds).toHaveBeenLastCalledWith({
+        x: 300,
+        y: 120,
+        width: 640,
+        height: 360,
+        visible: true,
+      });
+    });
+  });
 });

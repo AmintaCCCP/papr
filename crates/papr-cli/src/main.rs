@@ -1850,24 +1850,32 @@ async fn cmd_refresh(
     // Progress is diagnostic — it goes to stderr so stdout stays pure data.
     // The agent CLI has no bundled engine, so rsshub feeds report their
     // actionable `rsshubEngineMissing` error instead of fetching.
-    let summary = refresh::refresh_core(&pool, &client, None, scope, |event| {
-        use papr_core::models::RefreshProgress::*;
-        match event {
-            Started { total } => eprintln!("refreshing {total} feed(s)…"),
-            FeedDone {
-                feed_id,
-                new_articles,
-                error,
-            } => {
-                if let Some(e) = error {
-                    eprintln!("  feed {feed_id}: error — {e}");
-                } else if new_articles > 0 {
-                    eprintln!("  feed {feed_id}: {new_articles} new");
+    let scripts_dir = path.parent().map(|p| p.join("scripts"));
+    let summary = refresh::refresh_core(
+        &pool,
+        &client,
+        None,
+        scripts_dir.as_deref(),
+        scope,
+        |event| {
+            use papr_core::models::RefreshProgress::*;
+            match event {
+                Started { total } => eprintln!("refreshing {total} feed(s)…"),
+                FeedDone {
+                    feed_id,
+                    new_articles,
+                    error,
+                } => {
+                    if let Some(e) = error {
+                        eprintln!("  feed {feed_id}: error — {e}");
+                    } else if new_articles > 0 {
+                        eprintln!("  feed {feed_id}: {new_articles} new");
+                    }
                 }
+                Finished { new_articles } => eprintln!("done — {new_articles} new article(s)"),
             }
-            Finished { new_articles } => eprintln!("done — {new_articles} new article(s)"),
-        }
-    })
+        },
+    )
     .await
     .map_err(db_err)?;
 

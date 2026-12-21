@@ -406,7 +406,7 @@ async fn permanent_301_and_308_redirects_update_feed_url_and_respect_guards() {
         .await;
 
     let client = fetch::build_client(10, "none");
-    refresh_core(&pool, &client, None, RefreshScope::All, |_| {})
+    refresh_core(&pool, &client, None, None, RefreshScope::All, |_| {})
         .await
         .unwrap();
 

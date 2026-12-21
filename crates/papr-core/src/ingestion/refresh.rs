@@ -15,9 +15,12 @@ use crate::ingestion::newsletter;
 use crate::ingestion::parsers::transport::jittered_delay_ms;
 use crate::ingestion::parsers::{self, kuaishou, x, xiaohongshu};
 use crate::ingestion::rsshub::{self, engine::EngineManager};
-use crate::ingestion::{fetch, html_selector, parse};
-use crate::models::{FeedErrorClass, HtmlSelectorRecipe, RefreshProgress, SourceType};
+use crate::ingestion::{custom_script, fetch, html_selector, parse};
+use crate::models::{
+    CustomScriptConfig, FeedErrorClass, HtmlSelectorRecipe, RefreshProgress, SourceType,
+};
 use rusqlite::Connection;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -45,6 +48,8 @@ pub struct RefreshSummary {
     /// Post-commit rule side effects (`notify` / `webhook`) for newly inserted
     /// articles, dispatched asynchronously after ingestion commits.
     pub post_commit_effects: Vec<db::PostCommitRuleEffect>,
+    /// Whether periodic article retention cleanup ran during this refresh.
+    pub retention_ran: bool,
 }
 
 /// Which feeds a refresh run should touch.
@@ -413,6 +418,7 @@ pub async fn refresh_core(
     db: &DbPool,
     client: &reqwest::Client,
     engine: Option<&EngineManager>,
+    scripts_dir: Option<&Path>,
     scope: RefreshScope,
     mut on_event: impl FnMut(RefreshProgress),
 ) -> AppResult<RefreshSummary> {
@@ -422,6 +428,8 @@ pub async fn refresh_core(
         parser_feeds,
         rsshub_feeds,
         html_selector_feeds,
+        custom_script_feeds,
+        custom_scripts_enabled,
         concurrency,
         dedup,
         rules,
@@ -441,14 +449,21 @@ pub async fn refresh_core(
                 .filter(|m| *m >= 5)
                 .map(|m| m.min(db::REFRESH_OFF_MINUTES))
                 .unwrap_or(30);
-            let (feeds, newsletters, parser_feeds, rsshub_feeds, html_selector_feeds) = match scope
-            {
+            let (
+                feeds,
+                newsletters,
+                parser_feeds,
+                rsshub_feeds,
+                html_selector_feeds,
+                custom_script_feeds,
+            ) = match scope {
                 RefreshScope::All => (
                     db::feeds_to_refresh(conn)?,
                     db::newsletter_sources_to_poll(conn).unwrap_or_default(),
                     db::parser_feeds_to_refresh(conn).unwrap_or_default(),
                     db::rsshub_feeds_to_refresh(conn).unwrap_or_default(),
                     db::html_selector_feeds_to_refresh(conn).unwrap_or_default(),
+                    db::custom_script_feeds_to_refresh(conn).unwrap_or_default(),
                 ),
                 RefreshScope::Due => (
                     db::feeds_due_for_refresh(conn, global_min)?,
@@ -456,16 +471,18 @@ pub async fn refresh_core(
                     db::parser_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
                     db::rsshub_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
                     db::html_selector_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
+                    db::custom_script_feeds_due_for_refresh(conn, global_min).unwrap_or_default(),
                 ),
-                // The HTTP fetch set excludes newsletter / parser / rsshub / html_selector
-                // sources (`NOT IN NON_HTTP_SOURCE_TYPES` in the queries), so each is
-                // polled by its own leg below instead.
+                // The HTTP fetch set excludes newsletter / parser / rsshub / html_selector /
+                // custom_script sources (`NOT IN NON_HTTP_SOURCE_TYPES` in the queries), so each
+                // is polled by its own leg below instead.
                 RefreshScope::Feed(id) => (
                     db::feeds_to_refresh_for_feed(conn, id)?,
                     db::newsletter_sources_for_feed(conn, id).unwrap_or_default(),
                     db::parser_feeds_for_feed(conn, id).unwrap_or_default(),
                     db::rsshub_feeds_for_feed(conn, id).unwrap_or_default(),
                     db::html_selector_feeds_for_feed(conn, id).unwrap_or_default(),
+                    db::custom_script_feeds_for_feed(conn, id).unwrap_or_default(),
                 ),
                 RefreshScope::Folder(id) => (
                     db::feeds_to_refresh_in_folder(conn, id)?,
@@ -473,8 +490,10 @@ pub async fn refresh_core(
                     db::parser_feeds_in_folder(conn, id).unwrap_or_default(),
                     db::rsshub_feeds_in_folder(conn, id).unwrap_or_default(),
                     db::html_selector_feeds_in_folder(conn, id).unwrap_or_default(),
+                    db::custom_script_feeds_in_folder(conn, id).unwrap_or_default(),
                 ),
             };
+            let custom_scripts_enabled = custom_script::is_enabled(conn);
             let concurrency =
                 db::setting_parsed::<i64>(conn, "net_concurrency", 6).clamp(1, 16) as usize;
             let dedup = db::setting_flag(conn, "dedup_enabled", false);
@@ -495,6 +514,8 @@ pub async fn refresh_core(
                 parser_feeds,
                 rsshub_feeds,
                 html_selector_feeds,
+                custom_script_feeds,
+                custom_scripts_enabled,
                 concurrency,
                 dedup,
                 rules,
@@ -511,6 +532,7 @@ pub async fn refresh_core(
         && parser_feeds.is_empty()
         && rsshub_feeds.is_empty()
         && html_selector_feeds.is_empty()
+        && custom_script_feeds.is_empty()
     {
         on_event(RefreshProgress::Started { total: 0 });
         on_event(RefreshProgress::Finished { new_articles: 0 });
@@ -518,6 +540,7 @@ pub async fn refresh_core(
             new_articles: 0,
             ran: false,
             post_commit_effects: Vec::new(),
+            retention_ran: false,
         });
     }
 
@@ -955,30 +978,49 @@ pub async fn refresh_core(
     )
     .await;
 
+    // Custom script feeds: run each local script inside `scripts_dir` with
+    // bounded concurrency and ingest parsed RSS/Atom/JSON Feed items.
+    total_new += poll_custom_scripts(
+        db,
+        scripts_dir,
+        custom_scripts_enabled,
+        custom_script_feeds,
+        concurrency,
+        dedup,
+        &rules,
+        &mut post_commit_effects,
+    )
+    .await;
+
     // Retention: drop old read articles when a finite window is configured. The
     // DELETE scans the whole table, so throttle it to once per day rather than
     // running on every refresh cycle. Skip acquiring the writer lock altogether
     // when the initial read snapshot showed retention is unset or not yet due.
+    let mut retention_ran = false;
     if retention_due {
-        db.write(|conn| {
-            let retention = db::get_setting(conn, "retention_days").ok().flatten();
-            if let Some(days) = retention.and_then(|v| v.parse::<i64>().ok()) {
-                let now = chrono::Utc::now().timestamp();
-                let last_run = db::setting_parsed::<i64>(conn, "retention_last_run", 0);
-                if now - last_run >= 86_400 {
-                    match db::cleanup_old_articles(conn, days) {
-                        Ok(removed) => {
-                            if removed > 0 {
-                                log::info!("retention: removed {removed} old articles");
+        retention_ran = db
+            .write(|conn| {
+                let retention = db::get_setting(conn, "retention_days").ok().flatten();
+                if let Some(days) = retention.and_then(|v| v.parse::<i64>().ok()) {
+                    let now = chrono::Utc::now().timestamp();
+                    let last_run = db::setting_parsed::<i64>(conn, "retention_last_run", 0);
+                    if now - last_run >= 86_400 {
+                        match db::cleanup_old_articles(conn, days) {
+                            Ok(removed) => {
+                                if removed > 0 {
+                                    log::info!("retention: removed {removed} old articles");
+                                }
+                                let _ =
+                                    db::set_setting(conn, "retention_last_run", &now.to_string());
+                                return true;
                             }
-                            let _ = db::set_setting(conn, "retention_last_run", &now.to_string());
+                            Err(e) => log::warn!("retention cleanup failed: {e}"),
                         }
-                        Err(e) => log::warn!("retention cleanup failed: {e}"),
                     }
                 }
-            }
-        })
-        .await;
+                false
+            })
+            .await;
     }
 
     on_event(RefreshProgress::Finished {
@@ -988,6 +1030,7 @@ pub async fn refresh_core(
         new_articles: total_new,
         ran: true,
         post_commit_effects,
+        retention_ran,
     })
 }
 
@@ -1141,6 +1184,153 @@ async fn poll_html_selectors(
                         last_modified.as_deref(),
                         None,
                     );
+                })
+                .await;
+            }
+        }
+    }
+    total_new
+}
+
+/// Poll `custom_script` feeds concurrently inside `scripts_dir`.
+///
+/// Never executes any script when `custom_scripts_enabled` is `false`. Per-feed
+/// execution, timeout, or feed-parsing failures are recorded in `fetch_error`
+/// without aborting sibling feeds.
+#[allow(clippy::too_many_arguments)]
+async fn poll_custom_scripts(
+    db: &DbPool,
+    scripts_dir: Option<&Path>,
+    custom_scripts_enabled: bool,
+    feeds: Vec<db::CustomScriptFeedToRefresh>,
+    concurrency: usize,
+    dedup: bool,
+    rules: &Arc<[crate::models::Rule]>,
+    post_effects: &mut Vec<db::PostCommitRuleEffect>,
+) -> usize {
+    if feeds.is_empty() {
+        return 0;
+    }
+
+    if !custom_scripts_enabled {
+        for (feed_id, _) in feeds {
+            db.write(move |conn| {
+                let _ = db::set_feed_error(conn, feed_id, "customScriptsDisabled");
+            })
+            .await;
+        }
+        return 0;
+    }
+
+    let Some(scripts_dir) = scripts_dir else {
+        for (feed_id, _) in feeds {
+            db.write(move |conn| {
+                let _ = db::set_feed_error(conn, feed_id, "customScriptNotFound");
+            })
+            .await;
+        }
+        return 0;
+    };
+
+    enum ScriptOutcome {
+        Parsed(Box<parse::RawParsedFeed>),
+        Failed(String),
+    }
+
+    let sem = Arc::new(Semaphore::new(concurrency.max(1)));
+    let scripts_dir = scripts_dir.to_path_buf();
+    let mut set: JoinSet<(i64, CustomScriptConfig, ScriptOutcome)> = JoinSet::new();
+
+    for (feed_id, config) in feeds {
+        let sem = sem.clone();
+        let dir = scripts_dir.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire().await;
+            let feed_url = custom_script::feed_url_for_config(&config);
+            let outcome = match custom_script::execute_script(&dir, &config).await {
+                Ok(stdout) => {
+                    match spawn_blocking_parse(move || parse::parse_feed_raw(&stdout, &feed_url))
+                        .await
+                    {
+                        Ok(Ok(raw)) => ScriptOutcome::Parsed(Box::new(raw)),
+                        Ok(Err(e)) => ScriptOutcome::Failed(e.to_string()),
+                        Err(e) => {
+                            ScriptOutcome::Failed(format!("custom_script parse task failed: {e}"))
+                        }
+                    }
+                }
+                Err(e) => ScriptOutcome::Failed(e.to_string()),
+            };
+            (feed_id, config, outcome)
+        });
+    }
+
+    let mut total_new = 0usize;
+    while let Some(joined) = set.join_next().await {
+        let Ok((feed_id, config, outcome)) = joined else {
+            continue;
+        };
+
+        // Guard against a config edited or feed deleted while this script was running.
+        let config_for_check = config.clone();
+        let stale = db
+            .read(move |conn| {
+                db::get_custom_script_config(conn, feed_id)
+                    .ok()
+                    .flatten()
+                    .is_none_or(|current| current != config_for_check)
+            })
+            .await;
+        if stale {
+            continue;
+        }
+
+        match outcome {
+            ScriptOutcome::Failed(err_msg) => {
+                let truncated = custom_script::truncate_stderr(
+                    err_msg.as_bytes(),
+                    custom_script::MAX_STDERR_BYTES,
+                );
+                log::warn!("custom_script poll failed (feed {feed_id}): {truncated}");
+                db.write(move |conn| {
+                    let _ = db::set_feed_error(conn, feed_id, &truncated);
+                })
+                .await;
+            }
+            ScriptOutcome::Parsed(raw) => {
+                let candidate_guids = raw.candidate_guids();
+                let known = if candidate_guids.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    db.read(move |conn| {
+                        db::filter_known_or_tombstoned_guids(conn, feed_id, &candidate_guids)
+                            .unwrap_or_default()
+                    })
+                    .await
+                };
+                let parsed = match spawn_blocking_parse(move || (*raw).materialize(&known)).await {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        let msg = format!("custom_script materialize task failed: {e}");
+                        db.write(move |conn| {
+                            let _ = db::set_feed_error(conn, feed_id, &msg);
+                        })
+                        .await;
+                        continue;
+                    }
+                };
+                total_new += upsert_articles(
+                    db,
+                    feed_id,
+                    &parsed.articles,
+                    dedup,
+                    rules,
+                    "custom_script",
+                    post_effects,
+                )
+                .await;
+                db.write(move |conn| {
+                    let _ = db::set_feed_fetch_state(conn, feed_id, None, None, None);
                 })
                 .await;
             }
@@ -2470,9 +2660,16 @@ mod tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         crate::sanitize::test_counters::reset();
-        let summary = refresh_core(&db, &client, None, RefreshScope::Feed(feed_id), |_| {})
-            .await
-            .unwrap();
+        let summary = refresh_core(
+            &db,
+            &client,
+            None,
+            None,
+            RefreshScope::Feed(feed_id),
+            |_| {},
+        )
+        .await
+        .unwrap();
         let counts = crate::sanitize::test_counters::snapshot();
         server.await.unwrap();
 
@@ -2786,7 +2983,7 @@ Content-Type: text/html; charset=utf-8\r\n\
         let client = fetch::build_client(10, "none");
 
         // Cycle 1: ok feed ingests 2 articles & stores ETag; broken feed records fetch_error without aborting.
-        let summary1 = refresh_core(&db, &client, None, RefreshScope::All, |_| {})
+        let summary1 = refresh_core(&db, &client, None, None, RefreshScope::All, |_| {})
             .await
             .unwrap();
         assert_eq!(summary1.new_articles, 2);
@@ -2804,9 +3001,16 @@ Content-Type: text/html; charset=utf-8\r\n\
         assert!(bad_feed.fetch_error.is_some());
 
         // Cycle 2: conditional GET returns 304 Not Modified -> 0 new articles.
-        let summary2 = refresh_core(&db, &client, None, RefreshScope::Feed(ok_feed_id), |_| {})
-            .await
-            .unwrap();
+        let summary2 = refresh_core(
+            &db,
+            &client,
+            None,
+            None,
+            RefreshScope::Feed(ok_feed_id),
+            |_| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(summary2.new_articles, 0);
 
         // Edit recipe -> clears etag so next refresh re-runs extraction with the new selectors.
@@ -2832,9 +3036,16 @@ Content-Type: text/html; charset=utf-8\r\n\
         })
         .await;
 
-        let summary3 = refresh_core(&db, &client, None, RefreshScope::Feed(ok_feed_id), |_| {})
-            .await
-            .unwrap();
+        let summary3 = refresh_core(
+            &db,
+            &client,
+            None,
+            None,
+            RefreshScope::Feed(ok_feed_id),
+            |_| {},
+        )
+        .await
+        .unwrap();
         assert_eq!(summary3.new_articles, 1);
 
         // Cascade delete: deleting the feed removes its stored recipe.
@@ -3011,7 +3222,7 @@ Content-Type: text/html; charset=utf-8\r\n\
 
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let t_start = std::time::Instant::now();
-            let summary = refresh_core(&db, &client, None, RefreshScope::All, |_| {})
+            let summary = refresh_core(&db, &client, None, None, RefreshScope::All, |_| {})
                 .await
                 .unwrap();
             let elapsed_ms = t_start.elapsed().as_millis();
@@ -3196,7 +3407,7 @@ Content-Type: text/html; charset=utf-8\r\n\
 
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let t_refresh = std::time::Instant::now();
-            let summary = refresh_core(&db, &client, None, RefreshScope::All, |_| {})
+            let summary = refresh_core(&db, &client, None, None, RefreshScope::All, |_| {})
                 .await
                 .unwrap();
             let refresh_elapsed = t_refresh.elapsed();
@@ -3381,7 +3592,7 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let mut feed_done_events: Vec<(i64, usize, Option<String>)> = Vec::new();
-        let summary = refresh_core(&db, &client, None, RefreshScope::All, |ev| {
+        let summary = refresh_core(&db, &client, None, None, RefreshScope::All, |ev| {
             if let RefreshProgress::FeedDone {
                 feed_id,
                 new_articles,
@@ -3490,9 +3701,16 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         db.reset_writer_acquisitions();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let summary = refresh_core(&db, &client, None, RefreshScope::Feed(feed_id), |_| {})
-            .await
-            .unwrap();
+        let summary = refresh_core(
+            &db,
+            &client,
+            None,
+            None,
+            RefreshScope::Feed(feed_id),
+            |_| {},
+        )
+        .await
+        .unwrap();
         server.await.unwrap();
 
         assert_eq!(summary.new_articles, 70);
@@ -3568,16 +3786,23 @@ Content-Type: text/html; charset=utf-8\r\n\
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let mut feed_done_events: Vec<(i64, usize, Option<String>)> = Vec::new();
-        let summary = refresh_core(&db, &client, None, RefreshScope::Feed(feed_id), |ev| {
-            if let RefreshProgress::FeedDone {
-                feed_id,
-                new_articles,
-                error,
-            } = ev
-            {
-                feed_done_events.push((feed_id, new_articles, error));
-            }
-        })
+        let summary = refresh_core(
+            &db,
+            &client,
+            None,
+            None,
+            RefreshScope::Feed(feed_id),
+            |ev| {
+                if let RefreshProgress::FeedDone {
+                    feed_id,
+                    new_articles,
+                    error,
+                } = ev
+                {
+                    feed_done_events.push((feed_id, new_articles, error));
+                }
+            },
+        )
         .await
         .unwrap();
         server.await.unwrap();
@@ -3606,5 +3831,206 @@ Content-Type: text/html; charset=utf-8\r\n\
         assert_eq!(row_count, 64);
         // The stale outcome must not overwrite the edited feed's metadata.
         assert_eq!(feed_title.as_deref(), Some("Init"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_core_polls_custom_scripts_with_gate_dedup_rules_and_error_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("papr.db");
+        let scripts_dir = dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+
+        std::fs::write(
+            scripts_dir.join("ok.sh"),
+            r#"#!/bin/sh
+cat <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Local Portal</title>
+  <link>https://portal.local</link>
+  <item>
+    <guid>script-guid-1</guid>
+    <title>Important Release</title>
+    <link>https://portal.local/1</link>
+    <description>Release details</description>
+  </item>
+  <item>
+    <guid>script-guid-2</guid>
+    <title>SPAM Promo</title>
+    <link>https://portal.local/2</link>
+    <description>Muted by rule</description>
+  </item>
+</channel></rss>
+EOF
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            scripts_dir.join("bad.sh"),
+            "#!/bin/sh\necho 'auth token expired' >&2\nexit 1\n",
+        )
+        .unwrap();
+
+        let db = DbPool::open(&db_path).unwrap();
+        let (ok_feed_id, bad_feed_id) = db
+            .write(|conn| {
+                let ok_id = db::insert_feed(
+                    conn,
+                    "custom-script://ok.sh",
+                    None,
+                    "Local Portal",
+                    None,
+                    SourceType::CustomScript,
+                    None,
+                )
+                .unwrap();
+                db::upsert_custom_script_config(
+                    conn,
+                    ok_id,
+                    &CustomScriptConfig {
+                        script_name: "ok.sh".into(),
+                        args: None,
+                        timeout_secs: 15,
+                    },
+                )
+                .unwrap();
+
+                let bad_id = db::insert_feed(
+                    conn,
+                    "custom-script://bad.sh",
+                    None,
+                    "Broken Portal",
+                    None,
+                    SourceType::CustomScript,
+                    None,
+                )
+                .unwrap();
+                db::upsert_custom_script_config(
+                    conn,
+                    bad_id,
+                    &CustomScriptConfig {
+                        script_name: "bad.sh".into(),
+                        args: None,
+                        timeout_secs: 15,
+                    },
+                )
+                .unwrap();
+
+                // Active filter rule that marks titles containing "SPAM" as read.
+                db::create_rule(
+                    conn,
+                    "Mute spam",
+                    None,
+                    &[vec![crate::models::RuleCondition {
+                        field: "title".into(),
+                        operator: "contains".into(),
+                        value: "SPAM".into(),
+                    }]],
+                    "read",
+                    &[],
+                )
+                .unwrap();
+                (ok_id, bad_id)
+            })
+            .await;
+
+        let client = fetch::build_client(10, "none");
+
+        // 1. With custom_scripts_enabled unset (default false), nothing executes.
+        let disabled_summary = refresh_core(
+            &db,
+            &client,
+            None,
+            Some(&scripts_dir),
+            RefreshScope::All,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(disabled_summary.new_articles, 0);
+        let ok_err: Option<String> = db
+            .read(move |conn| {
+                conn.query_row(
+                    "SELECT fetch_error FROM feeds WHERE id = ?1",
+                    rusqlite::params![ok_feed_id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            })
+            .await;
+        assert_eq!(ok_err.as_deref(), Some("customScriptsDisabled"));
+
+        // 2. Enable custom scripts and refresh all.
+        db.write(|conn| {
+            db::set_setting(conn, custom_script::SETTING_CUSTOM_SCRIPTS_ENABLED, "true").unwrap();
+        })
+        .await;
+
+        let summary = refresh_core(
+            &db,
+            &client,
+            None,
+            Some(&scripts_dir),
+            RefreshScope::All,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        // Rule marked SPAM as read on ingest, so 1 unread new article is counted.
+        assert_eq!(summary.new_articles, 1);
+
+        let (ok_fetched, ok_error, bad_error, total_count, unread_count) = db
+            .read(move |conn| {
+                let (ok_fetched, ok_error): (Option<String>, Option<String>) = conn
+                    .query_row(
+                        "SELECT last_fetched_at, fetch_error FROM feeds WHERE id = ?1",
+                        rusqlite::params![ok_feed_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                let bad_error: Option<String> = conn
+                    .query_row(
+                        "SELECT fetch_error FROM feeds WHERE id = ?1",
+                        rusqlite::params![bad_feed_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let total: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM articles WHERE feed_id = ?1",
+                        rusqlite::params![ok_feed_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let unread: i64 = db::count_feed_unread(conn, ok_feed_id).unwrap();
+                (ok_fetched, ok_error, bad_error, total, unread)
+            })
+            .await;
+        assert!(ok_fetched.is_some(), "last_fetched_at should be updated");
+        assert_eq!(ok_error, None);
+        assert_eq!(total_count, 2);
+        // Active filter rule marked the SPAM article read, leaving 1 unread.
+        assert_eq!(unread_count, 1);
+        assert!(
+            bad_error
+                .as_deref()
+                .is_some_and(|e| e.contains("auth token expired")),
+            "expected stderr in bad_feed fetch_error, got {bad_error:?}"
+        );
+
+        // 3. Re-refresh deduplicates by GUID and inserts 0 new articles.
+        let summary2 = refresh_core(
+            &db,
+            &client,
+            None,
+            Some(&scripts_dir),
+            RefreshScope::Feed(ok_feed_id),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary2.new_articles, 0);
     }
 }
