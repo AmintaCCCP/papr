@@ -4174,7 +4174,7 @@ function AdvancedSection({ onToast }: { onToast: (m: string) => void }) {
   );
 }
 
-/** Storage panel — real database size, retention cleanup, vacuum. */
+/** Storage panel — real database size, media cache, retention cleanup, vacuum. */
 function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -4187,6 +4187,32 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
     defaultValue: "forever",
     parse: (raw) => raw || "forever",
     serialize: (v) => v,
+  });
+  const mediaMaxSizeSetting = usePersistedSetting<string>({
+    settingKey: "media_cache_max_size_mb",
+    defaultValue: "200",
+    parse: (raw) => String(clampSetting(raw, 200, 50, 2048)),
+    serialize: (v) => v,
+    afterSave: async () => {
+      await api.pruneMediaCache();
+      await qc.invalidateQueries({ queryKey: ["storage-stats"] });
+    },
+  });
+  const mediaMaxAgeSetting = usePersistedSetting<string>({
+    settingKey: "media_cache_max_age_days",
+    defaultValue: "7",
+    parse: (raw) => String(clampSetting(raw, 7, 1, 90)),
+    serialize: (v) => v,
+    afterSave: async () => {
+      await api.pruneMediaCache();
+      await qc.invalidateQueries({ queryKey: ["storage-stats"] });
+    },
+  });
+  const prefetchSetting = usePersistedSetting<boolean>({
+    settingKey: "prefetch_fulltext_enabled",
+    defaultValue: true,
+    parse: (raw) => raw !== "0",
+    serialize: (v) => (v ? "1" : "0"),
   });
   const retention = retentionSetting.value;
   const [busy, setBusy] = useState(false);
@@ -4211,6 +4237,24 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
       setBusy(false);
     }
   };
+  const clearCache = async () => {
+    setBusy(true);
+    try {
+      const freed = await api.clearMediaCache();
+      await qc.invalidateQueries({ queryKey: ["storage-stats"] });
+      onToast(
+        freed > 0
+          ? t("settings.advanced.mediaCacheCleared", {
+              size: formatBytes(freed),
+            })
+          : t("settings.advanced.mediaCacheEmpty"),
+      );
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
   const vacuum = async () => {
     setBusy(true);
     try {
@@ -4225,6 +4269,8 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
   };
 
   const s = stats.data;
+  const mediaBytes = s?.mediaCacheBytes ?? 0;
+  const mediaFiles = s?.mediaCacheFiles ?? 0;
   return (
     <div className="settings-group">
       <h3 className="settings-group-title">{t("settings.advanced.storage")}</h3>
@@ -4285,6 +4331,90 @@ function StorageGroup({ onToast }: { onToast: (m: string) => void }) {
           disabled={busy}
         >
           {t("settings.advanced.compress")}
+        </button>
+      </Row>
+      <Row
+        label={t("settings.advanced.mediaCacheUsage")}
+        desc={
+          s
+            ? t("settings.advanced.mediaCacheUsageDesc", {
+                count: mediaFiles,
+              })
+            : t("settings.advanced.calculating")
+        }
+      >
+        <span className="s-value">{s ? formatBytes(mediaBytes) : "—"}</span>
+      </Row>
+      <Row
+        label={t("settings.advanced.mediaCacheMaxSize")}
+        desc={t("settings.advanced.mediaCacheMaxSizeDesc")}
+      >
+        <Select
+          value={mediaMaxSizeSetting.value}
+          options={[
+            {
+              value: "50",
+              label: `50${t("settings.advanced.megabytesUnit")}`,
+            },
+            {
+              value: "100",
+              label: `100${t("settings.advanced.megabytesUnit")}`,
+            },
+            {
+              value: "200",
+              label: `200${t("settings.advanced.megabytesUnit")}`,
+            },
+            {
+              value: "500",
+              label: `500${t("settings.advanced.megabytesUnit")}`,
+            },
+            {
+              value: "1024",
+              label: `1024${t("settings.advanced.megabytesUnit")}`,
+            },
+          ]}
+          onChange={(v) => {
+            void mediaMaxSizeSetting.commit(v);
+          }}
+        />
+      </Row>
+      <Row
+        label={t("settings.advanced.mediaCacheMaxAge")}
+        desc={t("settings.advanced.mediaCacheMaxAgeDesc")}
+      >
+        <Select
+          value={mediaMaxAgeSetting.value}
+          options={[
+            { value: "3", label: t("settings.advanced.mediaCacheAge3") },
+            { value: "7", label: t("settings.advanced.mediaCacheAge7") },
+            { value: "14", label: t("settings.advanced.mediaCacheAge14") },
+            { value: "30", label: t("settings.advanced.mediaCacheAge30") },
+          ]}
+          onChange={(v) => {
+            void mediaMaxAgeSetting.commit(v);
+          }}
+        />
+      </Row>
+      <Row
+        label={t("settings.advanced.prefetchFulltext")}
+        desc={t("settings.advanced.prefetchFulltextDesc")}
+      >
+        <Toggle
+          checked={prefetchSetting.value}
+          onChange={(v) => void prefetchSetting.commit(v)}
+        />
+      </Row>
+      <Row
+        label={t("settings.advanced.clearMediaCache")}
+        desc={t("settings.advanced.clearMediaCacheDesc")}
+      >
+        <button
+          type="button"
+          className="s-btn"
+          onClick={clearCache}
+          disabled={busy}
+        >
+          {t("settings.advanced.clearMediaCacheBtn")}
         </button>
       </Row>
     </div>

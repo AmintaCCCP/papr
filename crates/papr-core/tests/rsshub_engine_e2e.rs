@@ -66,9 +66,16 @@ async fn real_engine_refresh_ingests_articles() {
         .await;
 
     let client = fetch::build_client(30, "none");
-    let summary = refresh_core(&db, &client, Some(&manager), RefreshScope::All, |_| {})
-        .await
-        .expect("refresh");
+    let summary = refresh_core(
+        &db,
+        &client,
+        Some(&manager),
+        None,
+        RefreshScope::All,
+        |_| {},
+    )
+    .await
+    .expect("refresh");
 
     let ingested: i64 = db
         .read(move |conn| {

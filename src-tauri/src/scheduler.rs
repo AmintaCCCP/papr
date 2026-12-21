@@ -9,11 +9,18 @@
 use crate::embeddings::{self, EmbeddingSettings};
 use crate::error::AppResult;
 use crate::ingestion::refresh;
+use crate::media_cache::{MediaCache, MediaCacheSettings, PruneReport, MEDIA_CACHE_LAST_PRUNE_KEY};
 use crate::models::RefreshProgress;
 use crate::state::AppState;
-use crate::{db, notify, sync};
+use crate::{db, notify, sanitize, sync};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tauri::{ipc::Channel, AppHandle, Emitter, Manager};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinSet;
+use url::Url;
 
 // Re-exported so existing callers (`commands`, `tray`) keep referring to
 // `scheduler::RefreshScope` / `scheduler::NEWSLETTER_POLL_TIMEOUT_SECS`.
@@ -125,6 +132,7 @@ pub async fn refresh_all(
         &state.db,
         &client,
         Some(state.engine.as_ref()),
+        Some(state.scripts_dir.as_path()),
         scope,
         |event| {
             // Emit incremental sidebar updates as HTTP RSS feeds land so
@@ -204,6 +212,16 @@ pub async fn refresh_all(
 
     state.flush_unread_surfaces(app).await;
 
+    // Periodic disk media cache pruning: runs whenever article retention ran or
+    // once every 24 hours so expired/oversized media files are reclaimed even
+    // when article retention is set to "forever".
+    prune_media_cache_if_due(state.inner(), summary.retention_ran).await;
+
+    // Detached bounded background prefetch: extracts full text for newly
+    // ingested articles from `"extracted"` feeds and starred/read-later items,
+    // and caches their lead and body images on disk for offline reading.
+    spawn_background_prefetch(app.clone());
+
     // Opt-in AI triage for freshly ingested articles. It runs detached so a
     // slow local model never delays the refresh result; the run is budget
     // gated and non-blocking exactly like a manual run.
@@ -256,6 +274,298 @@ pub fn spawn_scheduler(app: AppHandle) {
             }
             crate::briefing_scheduler::spawn_due_briefings(&app);
             tokio::time::sleep(SCHEDULER_TICK).await;
+        }
+    });
+}
+
+// ─────────────────────── media cache pruning & prefetch ───────────────────────
+
+const PREFETCH_BATCH_LIMIT: usize = 20;
+const PREFETCH_CONCURRENCY: usize = 3;
+const MAX_PREFETCH_IMAGES_PER_ARTICLE: usize = 20;
+const PREFETCH_HOST_GAP: Duration = Duration::from_millis(400);
+
+/// Per-host request pacer so background prefetching never hammers a single
+/// publisher or triggers upstream rate limits.
+pub(crate) struct HostPacer {
+    min_gap: Duration,
+    last_seen: Mutex<HashMap<String, tokio::time::Instant>>,
+}
+
+impl HostPacer {
+    pub(crate) fn new(min_gap: Duration) -> Self {
+        Self {
+            min_gap,
+            last_seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Wait until at least `min_gap` has elapsed since the previous request to
+    /// `url`'s host.
+    pub(crate) async fn pace(&self, url: &str) {
+        let Some(host) = Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        else {
+            return;
+        };
+        let sleep_for = {
+            let mut map = self.last_seen.lock().await;
+            let now = tokio::time::Instant::now();
+            match map.get(&host).copied() {
+                Some(prev) => {
+                    let next_allowed = prev + self.min_gap;
+                    if next_allowed > now {
+                        map.insert(host, next_allowed);
+                        Some(next_allowed - now)
+                    } else {
+                        map.insert(host, now);
+                        None
+                    }
+                }
+                None => {
+                    map.insert(host, now);
+                    None
+                }
+            }
+        };
+        if let Some(delay) = sleep_for {
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
+struct PrefetchRunningGuard(Arc<AtomicBool>);
+impl Drop for PrefetchRunningGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Prune the disk media cache using current settings while protecting all
+/// images referenced by starred or read-later articles from age eviction.
+pub(crate) async fn prune_media_cache_with_state(state: &AppState) -> PruneReport {
+    let (settings, saved_urls) = state
+        .db
+        .read(|conn| {
+            let settings = MediaCacheSettings::from_conn(conn);
+            let saved = db::saved_article_image_urls(conn).unwrap_or_default();
+            (settings, saved)
+        })
+        .await;
+
+    let cache = state.media_cache.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let protected = MediaCache::keys_for_urls(saved_urls.iter().map(String::as_str));
+        cache.prune(settings.max_age_days, settings.max_bytes(), &protected)
+    })
+    .await
+    .unwrap_or_default();
+
+    let now = chrono::Utc::now().timestamp();
+    state
+        .db
+        .write(move |conn| {
+            let _ = db::set_setting(conn, MEDIA_CACHE_LAST_PRUNE_KEY, &now.to_string());
+        })
+        .await;
+
+    if report.removed_files > 0 {
+        log::info!(
+            "media cache prune: removed {} files ({} bytes)",
+            report.removed_files,
+            report.freed_bytes
+        );
+    }
+    report
+}
+
+/// Run periodic media cache pruning if `force` is set (e.g. article retention
+/// just ran) or at least 24 hours have passed since the last prune.
+pub(crate) async fn prune_media_cache_if_due(state: &AppState, force: bool) {
+    let due = if force {
+        true
+    } else {
+        state
+            .db
+            .read(|conn| {
+                let now = chrono::Utc::now().timestamp();
+                let last = db::setting_parsed::<i64>(conn, MEDIA_CACHE_LAST_PRUNE_KEY, 0);
+                now - last >= 86_400
+            })
+            .await
+    };
+    if due {
+        prune_media_cache_with_state(state).await;
+    }
+}
+
+fn collect_article_image_urls(
+    lead_image: Option<&str>,
+    html: Option<&str>,
+    max_images: usize,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if let Some(lead) = lead_image.map(str::trim) {
+        if (lead.starts_with("http://") || lead.starts_with("https://"))
+            && seen.insert(lead.to_string())
+        {
+            out.push(lead.to_string());
+        }
+    }
+    if let Some(body) = html {
+        for url in sanitize::extract_image_urls(body, max_images) {
+            if out.len() >= max_images {
+                break;
+            }
+            if seen.insert(url.clone()) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
+async fn prefetch_candidate(
+    state: &AppState,
+    candidate: db::PrefetchCandidate,
+    pacer: &HostPacer,
+) -> bool {
+    let mut extracted_now = false;
+    let mut body_html = candidate.extracted_html.or(candidate.content_html);
+    let mut lead_image = candidate.image_url;
+
+    if candidate.needs_extraction {
+        if let Some(url) = candidate.url.as_deref() {
+            pacer.pace(url).await;
+        }
+        match crate::commands::extract_fulltext_with_state(state, candidate.id).await {
+            Ok(extracted) => {
+                extracted_now = true;
+                if lead_image.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    lead_image = sanitize::first_image(&extracted);
+                }
+                body_html = Some(extracted);
+            }
+            Err(e) => {
+                log::debug!(
+                    "background prefetch extraction skipped/failed for article {}: {e}",
+                    candidate.id
+                );
+            }
+        }
+    }
+
+    let image_urls = collect_article_image_urls(
+        lead_image.as_deref(),
+        body_html.as_deref(),
+        MAX_PREFETCH_IMAGES_PER_ARTICLE,
+    );
+    for img_url in image_urls {
+        if state.media_cache.has(&img_url) {
+            continue;
+        }
+        pacer.pace(&img_url).await;
+        if let Err(e) =
+            crate::commands::fetch_image_bytes_cached(state, &img_url, candidate.url.as_deref())
+                .await
+        {
+            log::debug!("background image cache failed for {img_url}: {e}");
+        }
+    }
+
+    extracted_now
+}
+
+/// Spawn a detached, single-flight background prefetch pass for eligible
+/// articles (newly synced `"extracted"` feeds and starred / read-later items).
+pub fn spawn_background_prefetch(app: AppHandle) {
+    let state = app.state::<AppState>();
+    let flag = state.prefetch_running.clone();
+    if flag
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let _guard = PrefetchRunningGuard(flag);
+        let state = app.state::<AppState>();
+
+        let enabled = state
+            .db
+            .read(|conn| MediaCacheSettings::from_conn(conn).prefetch_enabled)
+            .await;
+        if !enabled {
+            return;
+        }
+
+        let candidates = state
+            .db
+            .read(|conn| db::list_prefetch_candidates(conn, PREFETCH_BATCH_LIMIT))
+            .await
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            return;
+        }
+
+        let sem = Arc::new(Semaphore::new(PREFETCH_CONCURRENCY));
+        let pacer = Arc::new(HostPacer::new(PREFETCH_HOST_GAP));
+        let mut set = JoinSet::new();
+
+        for candidate in candidates {
+            let sem = sem.clone();
+            let pacer = pacer.clone();
+            let app_handle = app.clone();
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return false;
+                };
+                let state = app_handle.state::<AppState>();
+                prefetch_candidate(state.inner(), candidate, &pacer).await
+            });
+        }
+
+        let mut any_extracted = false;
+        while let Some(res) = set.join_next().await {
+            if matches!(res, Ok(true)) {
+                any_extracted = true;
+            }
+        }
+        if any_extracted {
+            let _ = app.emit("feeds-updated", 0);
+        }
+    });
+}
+
+/// Spawn a lightweight background prefetch for a single article (called when
+/// the user stars an article or marks it as read-later).
+pub fn spawn_prefetch_article(app: AppHandle, article_id: i64) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let (enabled, candidate) = state
+            .db
+            .read(move |conn| {
+                let enabled = MediaCacheSettings::from_conn(conn).prefetch_enabled;
+                let candidate = if enabled {
+                    db::get_prefetch_candidate(conn, article_id).ok().flatten()
+                } else {
+                    None
+                };
+                (enabled, candidate)
+            })
+            .await;
+        if !enabled {
+            return;
+        }
+        let Some(candidate) = candidate else {
+            return;
+        };
+        let pacer = HostPacer::new(PREFETCH_HOST_GAP);
+        if prefetch_candidate(state.inner(), candidate, &pacer).await {
+            let _ = app.emit("feeds-updated", 0);
         }
     });
 }
@@ -561,5 +871,36 @@ mod tests {
         );
         st.mark_finished();
         assert_eq!(st.on_timer_fired(t0 + Duration::from_secs(3)), None);
+    }
+
+    #[test]
+    fn collect_article_image_urls_combines_lead_and_body_without_duplicates() {
+        let urls = collect_article_image_urls(
+            Some("https://cdn.example/lead.jpg"),
+            Some(
+                r#"<img src="https://cdn.example/lead.jpg"><img src="https://cdn.example/body1.png"><img src="https://cdn.example/body2.webp">"#,
+            ),
+            2,
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example/lead.jpg".to_string(),
+                "https://cdn.example/body1.png".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn host_pacer_spaces_same_host_and_allows_distinct_hosts() {
+        let pacer = HostPacer::new(Duration::from_millis(60));
+        let start = tokio::time::Instant::now();
+        pacer.pace("https://host-a.example/1.png").await;
+        // Distinct host should not wait on host-a.
+        pacer.pace("https://host-b.example/1.png").await;
+        assert!(start.elapsed() < Duration::from_millis(45));
+        // Second request to host-a must wait ~60ms.
+        pacer.pace("https://host-a.example/2.png").await;
+        assert!(start.elapsed() >= Duration::from_millis(50));
     }
 }
