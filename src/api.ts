@@ -790,6 +790,56 @@ export const freshrssConnect = (
 export const freshrssDisconnect = () => invoke<void>("freshrss_disconnect");
 export const freshrssSync = () => invoke<number>("freshrss_sync");
 
+// ── Serverless delta sync (Cloud Folder / WebDAV) ──
+export type CloudSyncProvider = "none" | "folder" | "webdav";
+export interface CloudSyncConfigInput {
+  provider: CloudSyncProvider;
+  folderPath?: string | null;
+  webdavUrl?: string | null;
+  webdavUsername?: string | null;
+  webdavPassword?: string | null;
+  allowInsecureHttp?: boolean;
+}
+export interface CloudSyncStatus {
+  provider: CloudSyncProvider;
+  configured: boolean;
+  folderPath: string | null;
+  webdavUrl: string | null;
+  webdavUsername: string | null;
+  hasPassword: boolean;
+  allowInsecureHttp: boolean;
+  lastSyncAt: string | null;
+  lastError: string | null;
+}
+export interface CloudSyncTestResult {
+  ok: boolean;
+  message: string;
+}
+export interface CloudSyncReport {
+  syncedAt: string;
+  skippedUnchanged: boolean;
+  domainsDownloaded: number;
+  domainsUploaded: number;
+  changesApplied: number;
+}
+export interface DetectedCloudFolder {
+  provider: string;
+  label: string;
+  path: string;
+}
+export const cloudSyncStatus = () =>
+  invoke<CloudSyncStatus>("cloud_sync_status");
+export const cloudSyncDetectFolders = () =>
+  invoke<DetectedCloudFolder[]>("cloud_sync_detect_folders");
+export const cloudSyncPickFolder = () =>
+  invoke<string | null>("cloud_sync_pick_folder");
+export const cloudSyncTest = (config: CloudSyncConfigInput) =>
+  invoke<CloudSyncTestResult>("cloud_sync_test", { config });
+export const cloudSyncSave = (config: CloudSyncConfigInput) =>
+  invoke<CloudSyncStatus>("cloud_sync_save", { config });
+export const cloudSyncDisconnect = () => invoke<void>("cloud_sync_disconnect");
+export const cloudSyncNow = () => invoke<CloudSyncReport>("cloud_sync_now");
+
 // ── tray ──
 export const refreshTray = () => invoke<void>("refresh_tray");
 

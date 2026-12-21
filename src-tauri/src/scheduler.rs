@@ -202,6 +202,16 @@ pub async fn refresh_all(
         Err(e) => log::warn!("sync failed: {e}"),
     }
 
+    // Reconcile serverless delta sync (Cloud Folder / WebDAV) independently of
+    // GReader sync. Emits `feeds-updated` only when remote changes were applied.
+    match crate::cloud_sync::run_if_enabled(&state.db, &client).await {
+        Ok(Some(report)) if report.changes_applied > 0 => {
+            let _ = app.emit("feeds-updated", 0);
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!("cloud sync failed: {e}"),
+    }
+
     state.flush_unread_surfaces(app).await;
 
     // Opt-in AI triage for freshly ingested articles. It runs detached so a
