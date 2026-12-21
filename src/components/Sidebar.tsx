@@ -27,8 +27,6 @@ const TopicHealthDialog = lazy(() => import("./TopicHealthDialog"));
 
 interface Props {
   onAddFeed: () => void;
-  /** Deprecated: Explore now lives inside the unified Add Source modal. */
-  onExplore?: () => void;
   onOpenSettings: (section?: string) => void;
   onSearchClick: () => void;
   /** Opens the feed-edit dialog (URL + per-feed settings) for one feed.
