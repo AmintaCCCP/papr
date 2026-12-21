@@ -12,6 +12,7 @@ import {
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useArticleActions } from "../hooks/articleActions";
+import { fetchErrorText } from "../lib/errors";
 import { isMac, modCombo } from "../lib/platform";
 import { TAG_PALETTE, tagColor } from "../lib/tagColors";
 import { useUi } from "../store";
@@ -34,6 +35,8 @@ interface Props {
   /** Opens the feed-edit dialog (URL + per-feed settings) for one feed.
    *  Owned by the App so the dialog joins the modalOpen mirror. */
   onEditFeed: (feed: Feed) => void;
+  /** Opens the Feed Health Auditor modal. */
+  onOpenFeedHealth?: () => void;
   /** Refresh feeds. With no scope refreshes everything (the toolbar button);
    *  pass `{ feedId }` or `{ folderId }` for the per-source context menus. */
   onRefresh: (scope?: { feedId?: number; folderId?: number }) => void;
@@ -102,20 +105,12 @@ function SbItem({
   );
 }
 
-/** A feed's `fetch_error` for display: coded errors (`xAuthRequired`, …)
- *  localize through `error.<code>`; free-form text (newsletter IMAP errors)
- *  shows as-is — `t()` echoes the key when no translation exists. */
-function fetchErrorText(code: string, t: (key: string) => string): string {
-  const key = `error.${code}`;
-  const msg = t(key);
-  return msg && msg !== key ? msg : code;
-}
-
 function Sidebar({
   onAddFeed,
   onOpenSettings,
   onSearchClick,
   onEditFeed,
+  onOpenFeedHealth,
   onRefresh,
   refreshing,
   onToast,
@@ -790,11 +785,19 @@ function Sidebar({
           e.preventDefault();
           setMenu({ x: e.clientX, y: e.clientY, kind: "feed", feed: f });
         }}
-        title={f.fetchError ? fetchErrorText(f.fetchError, t) : f.title}
+        title={
+          f.fetchError
+            ? fetchErrorText(f.fetchError, t)
+            : f.autoPausedAt
+              ? t("feedHealth.autoPaused")
+              : f.title
+        }
       >
         <FeedAvatar title={f.title} faviconUrl={f.faviconUrl} seed={f.id} />
         <span className="sb-label">{f.title}</span>
-        {f.fetchError && (
+        {(f.fetchError ||
+          f.autoPausedAt ||
+          (f.consecutiveFailures ?? 0) > 0) && (
           <span
             className="sb-warn"
             role="img"
@@ -923,6 +926,31 @@ function Sidebar({
           <span>{t("sidebar.feeds")}</span>
           {!(feeds.isSuccess && allFeeds.length === 0) && (
             <span className="sb-section-actions">
+              {(() => {
+                const unhealthyCount = allFeeds.filter(
+                  (f) =>
+                    f.autoPausedAt != null ||
+                    (f.consecutiveFailures ?? 0) > 0 ||
+                    f.fetchError != null,
+                ).length;
+                if (unhealthyCount === 0 || !onOpenFeedHealth) return null;
+                return (
+                  <button
+                    type="button"
+                    className="sb-health-badge"
+                    onClick={onOpenFeedHealth}
+                    title={t("feedHealth.sidebarBadgeTitle", {
+                      count: unhealthyCount,
+                    })}
+                    aria-label={t("feedHealth.sidebarBadgeTitle", {
+                      count: unhealthyCount,
+                    })}
+                  >
+                    <Icon name="alert" size={11} />
+                    <span>{unhealthyCount}</span>
+                  </button>
+                );
+              })()}
               <button
                 type="button"
                 className={unreadOnly ? "icon-btn-sm active" : "icon-btn-sm"}

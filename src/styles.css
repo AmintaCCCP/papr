@@ -5083,6 +5083,36 @@ svg.spinning {
   flex-shrink: 0;
 }
 
+.sb-health-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 6px;
+  margin-right: 4px;
+  border: 1px solid color-mix(in oklch, var(--warn) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in oklch, var(--warn) 14%, transparent);
+  color: var(--warn);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 0.12s,
+    border-color 0.12s;
+}
+.sb-health-badge:hover {
+  background: color-mix(in oklch, var(--warn) 22%, transparent);
+  border-color: var(--warn);
+}
+.sb-health-badge:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* rendered article images */
 /* Reader hero (the list-thumbnail shown above the body). It lives on
    `.reader-content`, not inside `.article-body`, so the `.article-body img`
@@ -12449,4 +12479,236 @@ mark.hl-mark-pulse {
 .settings-asr-key-wrap .settings-input {
   flex: 1;
   min-width: 0;
+}
+
+/* Feed Health Auditor modal */
+.feed-health-window {
+  width: min(780px, 94vw);
+  max-height: min(82vh, 720px);
+}
+.feed-health-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.feed-health-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  border-bottom: 1px solid var(--hair);
+  padding-bottom: 10px;
+}
+.feed-health-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--control-border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 0.12s,
+    color 0.12s,
+    border-color 0.12s;
+}
+.feed-health-tab:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.feed-health-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.feed-health-tab-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+.feed-health-window-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.feed-health-meta-label {
+  font-size: 12px;
+  color: var(--muted);
+}
+.feed-health-window-pills {
+  display: inline-flex;
+  gap: 4px;
+}
+.feed-health-pill-btn {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--control-border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.feed-health-pill-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.feed-health-pill-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+.feed-health-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--hover);
+}
+.feed-health-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+  user-select: none;
+}
+.feed-health-bulk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.feed-health-move-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--control-border);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 12px;
+  max-width: 160px;
+}
+.feed-health-move-select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.feed-health-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 36px 16px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.feed-health-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.feed-health-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  transition:
+    background 0.12s,
+    border-color 0.12s;
+}
+.feed-health-row:hover {
+  background: var(--hover);
+}
+.feed-health-row.selected {
+  border-color: var(--accent);
+  background: color-mix(in oklch, var(--accent-soft) 45%, transparent);
+}
+.feed-health-row.auto-paused {
+  border-left: 3px solid var(--warn);
+}
+.feed-health-checkbox {
+  margin-top: 4px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.feed-health-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.feed-health-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+.feed-health-row-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.feed-health-row-host {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.feed-health-row-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.feed-health-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--hair-strong);
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+.feed-health-chip.warn {
+  border-color: color-mix(in oklch, var(--warn) 45%, transparent);
+  background: color-mix(in oklch, var(--warn) 14%, transparent);
+  color: var(--warn);
+}
+.feed-health-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.feed-health-error-detail {
+  font-size: 11.5px;
+  color: var(--warn);
+  line-height: 1.4;
+  word-break: break-word;
 }

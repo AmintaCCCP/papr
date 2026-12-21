@@ -707,6 +707,16 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
              ALTER TABLE articles ADD COLUMN podcast_guide TEXT;
              ALTER TABLE articles ADD COLUMN podcast_deep_read TEXT;",
         ),
+        // v39: Structured feed health telemetry, exponential backoff, and
+        // auto-pause columns. Strictly additive so existing databases upgrade
+        // without data loss.
+        M::up(
+            "ALTER TABLE feeds ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE feeds ADD COLUMN last_success_at TEXT;
+             ALTER TABLE feeds ADD COLUMN last_error_class TEXT;
+             ALTER TABLE feeds ADD COLUMN next_retry_at TEXT;
+             ALTER TABLE feeds ADD COLUMN auto_paused_at TEXT;",
+        ),
     ])
 });
 
@@ -1304,7 +1314,9 @@ const FEED_COLUMNS: &str = "\
     SELECT f.id, f.feed_url, f.site_url, f.title, f.description, f.favicon_url, \
            f.folder_id, f.source_type, f.last_fetched_at, f.fetch_error, \
            (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND a.is_read = 0), \
-           f.refresh_interval_min, f.auto_translate, f.open_mode \
+           f.refresh_interval_min, f.auto_translate, f.open_mode, \
+           f.consecutive_failures, f.last_success_at, f.last_error_class, \
+           f.next_retry_at, f.auto_paused_at \
     FROM feeds f";
 
 pub fn list_feeds(conn: &Connection) -> AppResult<Vec<Feed>> {
@@ -1358,6 +1370,11 @@ fn map_feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Feed> {
         refresh_interval_min: r.get(11)?,
         auto_translate: r.get::<_, i64>(12)? != 0,
         open_mode: r.get(13)?,
+        consecutive_failures: r.get(14)?,
+        last_success_at: r.get(15)?,
+        last_error_class: r.get(16)?,
+        next_retry_at: r.get(17)?,
+        auto_paused_at: r.get(18)?,
     })
 }
 
@@ -1410,6 +1427,8 @@ where
         RefreshQueryScope::Due(global_min) => {
             let sql = format!(
                 "{base_sql} {clause} COALESCE({feed_prefix}refresh_interval_min, ?1) < ?2\n\
+                 AND {feed_prefix}auto_paused_at IS NULL\n\
+                 AND ({feed_prefix}next_retry_at IS NULL OR datetime({feed_prefix}next_retry_at) <= datetime('now'))\n\
                  AND ( {feed_prefix}last_fetched_at IS NULL\n\
                        OR (julianday('now') - julianday({feed_prefix}last_fetched_at)) * 1440.0\n\
                           >= COALESCE({feed_prefix}refresh_interval_min, ?1) )"
@@ -1564,6 +1583,23 @@ pub fn update_feed_meta(
     Ok(())
 }
 
+/// Number of consecutive failures after which a feed is automatically paused
+/// in background `Due` scheduling until the user retries or resumes it.
+pub const AUTO_PAUSE_FAILURE_THRESHOLD: i64 = 5;
+
+/// Upper bound on exponential backoff delay (24 hours in minutes).
+pub const MAX_BACKOFF_MINUTES: i64 = 24 * 60;
+
+/// Compute the exponential backoff delay (in minutes) for a failed fetch.
+pub fn backoff_minutes_for_failure(consecutive_failures: i64, error_class: FeedErrorClass) -> i64 {
+    let base: i64 = match error_class {
+        FeedErrorClass::RateLimited => 30,
+        _ => 15,
+    };
+    let shift = consecutive_failures.saturating_sub(1).clamp(0, 10) as u32;
+    base.saturating_mul(1_i64 << shift).min(MAX_BACKOFF_MINUTES)
+}
+
 pub fn set_feed_fetch_state(
     conn: &Connection,
     id: i64,
@@ -1571,19 +1607,39 @@ pub fn set_feed_fetch_state(
     last_modified: Option<&str>,
     error: Option<&str>,
 ) -> AppResult<()> {
-    conn.execute(
-        "UPDATE feeds SET etag = ?2, last_modified = ?3, fetch_error = ?4,
-                          last_fetched_at = datetime('now')
-         WHERE id = ?1",
-        params![id, etag, last_modified, error],
-    )?;
+    if let Some(err) = error {
+        conn.execute(
+            "UPDATE feeds SET etag = ?2, last_modified = ?3 WHERE id = ?1",
+            params![id, etag, last_modified],
+        )?;
+        record_feed_failure(conn, id, err, FeedErrorClass::NetworkError)?;
+    } else {
+        conn.execute(
+            "UPDATE feeds SET etag = ?2, last_modified = ?3, fetch_error = NULL,
+                              last_fetched_at = datetime('now'),
+                              last_success_at = datetime('now'),
+                              consecutive_failures = 0,
+                              last_error_class = NULL,
+                              next_retry_at = NULL,
+                              auto_paused_at = NULL
+             WHERE id = ?1",
+            params![id, etag, last_modified],
+        )?;
+    }
     Ok(())
 }
 
 /// Record a successful fetch that produced no changes (304 Not Modified).
 pub fn touch_feed(conn: &Connection, id: i64) -> AppResult<()> {
     conn.execute(
-        "UPDATE feeds SET last_fetched_at = datetime('now'), fetch_error = NULL WHERE id = ?1",
+        "UPDATE feeds SET last_fetched_at = datetime('now'),
+                          last_success_at = datetime('now'),
+                          fetch_error = NULL,
+                          last_error_class = NULL,
+                          consecutive_failures = 0,
+                          next_retry_at = NULL,
+                          auto_paused_at = NULL
+         WHERE id = ?1",
         params![id],
     )?;
     Ok(())
@@ -1598,18 +1654,353 @@ pub fn feed_last_fetched(conn: &Connection, id: i64) -> AppResult<Option<String>
     )?)
 }
 
+/// Record a failed fetch with a structured [`FeedErrorClass`], incrementing
+/// `consecutive_failures`, applying capped exponential backoff to
+/// `next_retry_at`, and setting `auto_paused_at` when HTTP `410 Gone` is
+/// observed or the hard-failure threshold is reached.
+pub fn record_feed_failure(
+    conn: &Connection,
+    id: i64,
+    error: &str,
+    error_class: FeedErrorClass,
+) -> AppResult<()> {
+    let current_failures: i64 = conn
+        .query_row(
+            "SELECT consecutive_failures FROM feeds WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let next_failures = current_failures.saturating_add(1);
+    let should_auto_pause =
+        error_class == FeedErrorClass::Gone || next_failures >= AUTO_PAUSE_FAILURE_THRESHOLD;
+
+    if should_auto_pause {
+        conn.execute(
+            "UPDATE feeds SET last_fetched_at = datetime('now'),
+                              fetch_error = ?2,
+                              last_error_class = ?3,
+                              consecutive_failures = ?4,
+                              next_retry_at = NULL,
+                              auto_paused_at = COALESCE(auto_paused_at, datetime('now'))
+             WHERE id = ?1",
+            params![id, error, error_class.as_str(), next_failures],
+        )?;
+    } else {
+        let delay_minutes = backoff_minutes_for_failure(next_failures, error_class);
+        let modifier = format!("+{delay_minutes} minutes");
+        conn.execute(
+            "UPDATE feeds SET last_fetched_at = datetime('now'),
+                              fetch_error = ?2,
+                              last_error_class = ?3,
+                              consecutive_failures = ?4,
+                              next_retry_at = datetime('now', ?5),
+                              auto_paused_at = NULL
+             WHERE id = ?1",
+            params![id, error, error_class.as_str(), next_failures, modifier],
+        )?;
+    }
+    Ok(())
+}
+
 /// Record a failed fetch, keeping the previous content untouched.
 pub fn set_feed_error(conn: &Connection, id: i64, error: &str) -> AppResult<()> {
-    conn.execute(
-        "UPDATE feeds SET last_fetched_at = datetime('now'), fetch_error = ?2 WHERE id = ?1",
-        params![id, error],
+    record_feed_failure(conn, id, error, FeedErrorClass::NetworkError)
+}
+
+/// Persist a permanent (`301`/`308`) redirect target for `feed_id` while
+/// guarding against concurrent user edits (`feed_url = expected_old_url`) and
+/// `feeds.feed_url` uniqueness collisions with another subscription.
+///
+/// Returns `Ok(true)` if the row's `feed_url` was updated, `Ok(false)` when
+/// skipped (unchanged, stale, or colliding).
+pub fn update_feed_url_on_permanent_redirect(
+    conn: &Connection,
+    feed_id: i64,
+    expected_old_url: &str,
+    new_url: &str,
+) -> AppResult<bool> {
+    let trimmed = new_url.trim();
+    if trimmed.is_empty() || trimmed == expected_old_url {
+        return Ok(false);
+    }
+    let collision: bool = conn
+        .query_row(
+            "SELECT 1 FROM feeds WHERE feed_url = ?1 AND id != ?2 LIMIT 1",
+            params![trimmed, feed_id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if collision {
+        log::warn!(
+            "skipping permanent redirect for feed {feed_id} to {trimmed}: URL already subscribed"
+        );
+        return Ok(false);
+    }
+    let changed = conn.execute(
+        "UPDATE feeds SET feed_url = ?3 WHERE id = ?1 AND feed_url = ?2",
+        params![feed_id, expected_old_url, trimmed],
     )?;
-    Ok(())
+    Ok(changed > 0)
 }
 
 pub fn delete_feed(conn: &Connection, id: i64) -> AppResult<()> {
     conn.execute("DELETE FROM feeds WHERE id = ?1", params![id])?;
     Ok(())
+}
+
+/// Pause or resume a batch of feeds.
+///
+/// Pausing sets `refresh_interval_min = REFRESH_OFF_MINUTES` (without deleting
+/// any rows or articles). Resuming clears `auto_paused_at`, `next_retry_at`,
+/// `consecutive_failures`, `fetch_error`, `last_error_class`, and reverts an
+/// explicit "never" interval back to the global default (`NULL`).
+pub fn bulk_set_feeds_paused(
+    conn: &Connection,
+    feed_ids: &[i64],
+    paused: bool,
+) -> AppResult<usize> {
+    if feed_ids.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut updated = 0usize;
+    for &id in feed_ids {
+        let changed = if paused {
+            tx.execute(
+                "UPDATE feeds SET refresh_interval_min = ?2
+                 WHERE id = ?1 AND source_type != 'ai_dedup'",
+                params![id, REFRESH_OFF_MINUTES],
+            )?
+        } else {
+            tx.execute(
+                "UPDATE feeds SET auto_paused_at = NULL,
+                                  next_retry_at = NULL,
+                                  consecutive_failures = 0,
+                                  fetch_error = NULL,
+                                  last_error_class = NULL,
+                                  refresh_interval_min = CASE
+                                      WHEN refresh_interval_min >= ?2 THEN NULL
+                                      ELSE refresh_interval_min
+                                  END
+                 WHERE id = ?1 AND source_type != 'ai_dedup'",
+                params![id, REFRESH_OFF_MINUTES],
+            )?
+        };
+        updated += changed;
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
+/// Move a batch of feeds into `folder_id` (or ungrouped when `None`).
+pub fn bulk_move_feeds(
+    conn: &Connection,
+    feed_ids: &[i64],
+    folder_id: Option<i64>,
+) -> AppResult<usize> {
+    if feed_ids.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut updated = 0usize;
+    for &id in feed_ids {
+        updated += tx.execute(
+            "UPDATE feeds SET folder_id = ?2
+             WHERE id = ?1 AND source_type != 'ai_dedup'",
+            params![id, folder_id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(updated)
+}
+
+/// Delete a batch of feeds in a single transaction, returning the deleted
+/// [`Feed`] snapshots so callers can perform any post-delete cleanup (such as
+/// clearing parser state).
+pub fn bulk_delete_feeds(conn: &Connection, feed_ids: &[i64]) -> AppResult<Vec<Feed>> {
+    if feed_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut deleted = Vec::new();
+    for &id in feed_ids {
+        if let Some(feed) = feed_by_id(&tx, id)? {
+            if feed.source_type == SourceType::AiDedup.as_str() {
+                continue;
+            }
+            tx.execute("DELETE FROM feeds WHERE id = ?1", params![id])?;
+            deleted.push(feed);
+        }
+    }
+    tx.commit()?;
+    Ok(deleted)
+}
+
+/// Audit all user-subscribed feeds (excluding hidden `ai_dedup` sources) and
+/// classify them into Failing, Lagging, Dormant, and High-noise buckets.
+pub fn get_feed_health_summary(
+    conn: &Connection,
+    dormant_days: i64,
+    high_noise_days: i64,
+    high_noise_threshold: i64,
+) -> AppResult<FeedHealthSummary> {
+    let dormant_days = dormant_days.clamp(1, 3650);
+    let high_noise_days = high_noise_days.clamp(1, 365);
+    let high_noise_threshold = high_noise_threshold.clamp(1, 10_000);
+    let global_interval_min = setting_parsed::<i64>(conn, "refresh_interval_min", 30);
+    let recent_modifier = format!("-{high_noise_days} days");
+
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.feed_url, f.site_url, f.title, f.favicon_url,
+                f.folder_id, fo.name, f.source_type,
+                f.last_fetched_at, f.last_success_at, f.fetch_error,
+                f.last_error_class, f.consecutive_failures,
+                f.next_retry_at, f.auto_paused_at, f.refresh_interval_min,
+                (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND a.is_read = 0) AS unread_count,
+                (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id) AS total_articles,
+                (SELECT COUNT(*) FROM articles a
+                  WHERE a.feed_id = f.id
+                    AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', ?1)) AS recent_article_count,
+                (SELECT COUNT(*) FROM articles a
+                  WHERE a.feed_id = f.id
+                    AND a.is_read = 0
+                    AND datetime(COALESCE(a.published_at, a.fetched_at)) >= datetime('now', ?1)) AS recent_unread_count,
+                (SELECT MAX(datetime(COALESCE(a.published_at, a.fetched_at)))
+                   FROM articles a WHERE a.feed_id = f.id) AS last_article_at,
+                CASE
+                    WHEN COALESCE(
+                             f.last_success_at,
+                             CASE WHEN f.fetch_error IS NULL AND f.consecutive_failures = 0 THEN f.last_fetched_at END
+                         ) IS NOT NULL
+                    THEN CAST((julianday('now') - julianday(COALESCE(
+                             f.last_success_at,
+                             CASE WHEN f.fetch_error IS NULL AND f.consecutive_failures = 0 THEN f.last_fetched_at END
+                         ))) * 1440.0 AS INTEGER)
+                    WHEN f.last_fetched_at IS NOT NULL OR f.created_at IS NOT NULL
+                    THEN CAST((julianday('now') - julianday(COALESCE(f.last_fetched_at, f.created_at))) * 1440.0 AS INTEGER)
+                    ELSE NULL
+                END AS lag_minutes,
+                CAST((julianday('now') - julianday(COALESCE(
+                    (SELECT MAX(datetime(COALESCE(a.published_at, a.fetched_at)))
+                       FROM articles a WHERE a.feed_id = f.id),
+                    f.created_at
+                ))) AS REAL) AS days_since_activity
+         FROM feeds f
+         LEFT JOIN folders fo ON fo.id = f.folder_id
+         WHERE f.source_type != 'ai_dedup'
+         ORDER BY f.consecutive_failures DESC, f.title COLLATE NOCASE ASC",
+    )?;
+
+    let mut counts = FeedHealthCounts::default();
+    let mut items = Vec::new();
+    let mut total_feeds = 0usize;
+
+    let rows = stmt.query_map(params![recent_modifier], |r| {
+        let refresh_interval_min: Option<i64> = r.get(15)?;
+        let effective_interval_min = refresh_interval_min.unwrap_or(global_interval_min);
+        let auto_paused_at: Option<String> = r.get(14)?;
+        let consecutive_failures: i64 = r.get(12)?;
+        let fetch_error: Option<String> = r.get(10)?;
+        let recent_unread_count: i64 = r.get(19)?;
+        let lag_minutes: Option<i64> = r.get(21)?;
+        let days_since_activity: Option<f64> = r.get(22)?;
+
+        let is_auto_paused = auto_paused_at.is_some();
+        let is_manually_paused = effective_interval_min >= REFRESH_OFF_MINUTES;
+        let is_paused = is_auto_paused || is_manually_paused;
+
+        let mut categories = Vec::new();
+        let is_failing = consecutive_failures > 0 || is_auto_paused || fetch_error.is_some();
+        if is_failing {
+            categories.push("failing".to_string());
+        }
+
+        let lag_threshold_min = (effective_interval_min.saturating_mul(3)).max(90);
+        let is_lagging = !is_manually_paused && lag_minutes.is_some_and(|m| m > lag_threshold_min);
+        if is_lagging {
+            categories.push("lagging".to_string());
+        }
+
+        let is_dormant = days_since_activity.is_some_and(|d| d >= dormant_days as f64);
+        if is_dormant {
+            categories.push("dormant".to_string());
+        }
+
+        let is_high_noise = recent_unread_count >= high_noise_threshold;
+        if is_high_noise {
+            categories.push("high_noise".to_string());
+        }
+
+        Ok((
+            is_failing,
+            is_auto_paused,
+            is_lagging,
+            is_dormant,
+            is_high_noise,
+            FeedHealthItem {
+                id: r.get(0)?,
+                feed_url: r.get(1)?,
+                site_url: r.get(2)?,
+                title: r.get(3)?,
+                favicon_url: r.get(4)?,
+                folder_id: r.get(5)?,
+                folder_name: r.get(6)?,
+                source_type: r.get(7)?,
+                last_fetched_at: r.get(8)?,
+                last_success_at: r.get(9)?,
+                fetch_error,
+                last_error_class: r.get(11)?,
+                consecutive_failures,
+                next_retry_at: r.get(13)?,
+                auto_paused_at,
+                refresh_interval_min,
+                effective_interval_min,
+                is_paused,
+                unread_count: r.get(16)?,
+                total_articles: r.get(17)?,
+                recent_article_count: r.get(18)?,
+                recent_unread_count,
+                last_article_at: r.get(20)?,
+                lag_minutes,
+                categories,
+            },
+        ))
+    })?;
+
+    for row in rows {
+        let (is_failing, is_auto_paused, is_lagging, is_dormant, is_high_noise, item) = row?;
+        total_feeds += 1;
+        if is_failing {
+            counts.failing += 1;
+        }
+        if is_auto_paused {
+            counts.auto_paused += 1;
+        }
+        if is_lagging {
+            counts.lagging += 1;
+        }
+        if is_dormant {
+            counts.dormant += 1;
+        }
+        if is_high_noise {
+            counts.high_noise += 1;
+        }
+        if !item.categories.is_empty() {
+            items.push(item);
+        }
+    }
+
+    Ok(FeedHealthSummary {
+        dormant_days,
+        high_noise_days,
+        high_noise_threshold,
+        total_feeds,
+        counts,
+        items,
+    })
 }
 
 /// Feeds for OPML export as `(title, feed_url, folder)` tuples. Newsletter,
@@ -9829,9 +10220,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v37 (`article_translation_blocks`);
+        // `to_latest` now includes v39 (feed health telemetry columns);
         // v29's own tables are asserted below.
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -9861,7 +10252,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -9948,7 +10339,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -10019,8 +10410,16 @@ mod tests {
         )
         .unwrap();
 
-        let v31_feeds = serde_json::to_string(&list_feeds(&conn).unwrap()).unwrap();
-        let v31_feed_a = serde_json::to_string(&feed_by_id(&conn, feed_a).unwrap()).unwrap();
+        let v31_feed_unreads: Vec<(i64, i64)> = conn
+            .prepare(
+                "SELECT f.id, (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND a.is_read = 0)
+                 FROM feeds f WHERE f.source_type != 'ai_dedup' ORDER BY f.title COLLATE NOCASE",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         let v31_folders = serde_json::to_string(&list_folders(&conn).unwrap()).unwrap();
         let v31_unread_a = count_feed_unread(&conn, feed_a).unwrap();
         let v31_smart = smart_counts(&conn).unwrap();
@@ -10029,7 +10428,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
 
         let old_index: i64 = conn
             .query_row(
@@ -10055,15 +10454,17 @@ mod tests {
             assert_eq!(exists, 1, "v32 creates {index}");
         }
 
-        // Exact byte-for-byte parity across all sidebar count queries,
+        // Exact parity across all sidebar count queries,
         // including hidden `ai_dedup` feed handling and empty folders.
+        let latest_feed_unreads: Vec<(i64, i64)> = list_feeds(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.id, f.unread_count))
+            .collect();
+        assert_eq!(latest_feed_unreads, v31_feed_unreads);
         assert_eq!(
-            serde_json::to_string(&list_feeds(&conn).unwrap()).unwrap(),
-            v31_feeds
-        );
-        assert_eq!(
-            serde_json::to_string(&feed_by_id(&conn, feed_a).unwrap()).unwrap(),
-            v31_feed_a
+            feed_by_id(&conn, feed_a).unwrap().unwrap().unread_count,
+            v31_unread_a
         );
         assert_eq!(
             serde_json::to_string(&list_folders(&conn).unwrap()).unwrap(),
@@ -10192,7 +10593,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -10213,7 +10614,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -10253,7 +10654,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -10440,7 +10841,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -10459,7 +10860,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         assert!(
             conn.prepare(
                 "SELECT article_id, lang, block_key, source_hash, translated_html
@@ -10488,7 +10889,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 38);
+        assert_eq!(version, 39);
         assert!(
             conn.prepare(
                 "SELECT duration_secs, transcript_url, transcript_type,
@@ -10498,6 +10899,35 @@ mod tests {
             .is_ok(),
             "v38 adds podcast duration, transcript, and study cache columns to articles"
         );
+    }
+
+    #[test]
+    fn migration_v39_applies_cleanly_from_v38() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 38).unwrap();
+        conn.execute(
+            "INSERT INTO feeds(id, feed_url, title) VALUES(1, 'https://example.com/rss', 'Existing')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO articles(feed_id, guid, title) VALUES(1, 'g1', 'Existing Article')",
+            [],
+        )
+        .unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 39);
+        let feed = feed_by_id(&conn, 1).unwrap().unwrap();
+        assert_eq!(feed.title, "Existing");
+        assert_eq!(feed.consecutive_failures, 0);
+        assert!(feed.last_success_at.is_none());
+        assert!(feed.last_error_class.is_none());
+        assert!(feed.next_retry_at.is_none());
+        assert!(feed.auto_paused_at.is_none());
     }
 
     #[test]
@@ -10593,6 +11023,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+            40,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -10604,7 +11035,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(38)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(39)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -10616,27 +11047,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 39 {
+            if version == 40 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 39).unwrap();
+                conn.pragma_update(None, "user_version", 40).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 39 {
+            if version == 40 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    39
+                    40
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    38
+                    39
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn

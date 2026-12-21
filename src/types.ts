@@ -241,6 +241,19 @@ export interface Folder {
   unreadCount?: number;
 }
 
+export type FeedErrorClass =
+  | "not_found"
+  | "gone"
+  | "rate_limited"
+  | "server_error"
+  | "tls_error"
+  | "timeout"
+  | "parse_error"
+  | "network_error";
+
+export type FeedHealthCategory =
+  "failing" | "lagging" | "dormant" | "high_noise";
+
 export interface Feed {
   id: number;
   feedUrl: string;
@@ -263,6 +276,68 @@ export interface Feed {
    *  or the embedded web view of the original page. `null` follows the default
    *  behaviour (reader view, honouring the global auto-extract preference). */
   openMode: "reader" | "extracted" | "web" | null;
+  /** Consecutive failed fetch/parse attempts since the last success. */
+  consecutiveFailures?: number;
+  /** Timestamp of the last successful fetch (200 or 304). */
+  lastSuccessAt?: string | null;
+  /** Structured error class for the latest failure. */
+  lastErrorClass?: FeedErrorClass | string | null;
+  /** Earliest timestamp when background scheduling may retry this feed. */
+  nextRetryAt?: string | null;
+  /** Timestamp when this feed was auto-paused after repeated hard failures or HTTP 410. */
+  autoPausedAt?: string | null;
+}
+
+export interface FeedHealthCounts {
+  failing: number;
+  autoPaused: number;
+  lagging: number;
+  dormant: number;
+  highNoise: number;
+}
+
+export interface FeedHealthItem {
+  id: number;
+  feedUrl: string;
+  siteUrl: string | null;
+  title: string;
+  faviconUrl: string | null;
+  folderId: number | null;
+  folderName: string | null;
+  sourceType: SourceType;
+  lastFetchedAt: string | null;
+  lastSuccessAt: string | null;
+  fetchError: string | null;
+  lastErrorClass: FeedErrorClass | string | null;
+  consecutiveFailures: number;
+  nextRetryAt: string | null;
+  autoPausedAt: string | null;
+  refreshIntervalMin: number | null;
+  effectiveIntervalMin: number;
+  isPaused: boolean;
+  unreadCount: number;
+  totalArticles: number;
+  recentArticleCount: number;
+  recentUnreadCount: number;
+  lastArticleAt: string | null;
+  lagMinutes: number | null;
+  categories: FeedHealthCategory[];
+}
+
+export interface FeedHealthSummary {
+  dormantDays: number;
+  highNoiseDays: number;
+  highNoiseThreshold: number;
+  totalFeeds: number;
+  counts: FeedHealthCounts;
+  items: FeedHealthItem[];
+}
+
+export interface BulkRetryResult {
+  attempted: number;
+  succeeded: number;
+  failed: number;
+  newArticles: number;
 }
 
 export interface Enclosure {
