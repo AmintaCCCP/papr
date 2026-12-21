@@ -16,7 +16,9 @@ use crate::ingestion::parsers::transport::jittered_delay_ms;
 use crate::ingestion::parsers::{self, kuaishou, x, xiaohongshu};
 use crate::ingestion::rsshub::{self, engine::EngineManager};
 use crate::ingestion::{custom_script, fetch, html_selector, parse};
-use crate::models::{CustomScriptConfig, HtmlSelectorRecipe, RefreshProgress, SourceType};
+use crate::models::{
+    CustomScriptConfig, FeedErrorClass, HtmlSelectorRecipe, RefreshProgress, SourceType,
+};
 use rusqlite::Connection;
 use std::path::Path;
 use std::sync::Arc;
@@ -165,7 +167,9 @@ async fn upsert_articles(
 
 /// Outcome of fetching one feed.
 enum Outcome {
-    NotModified,
+    NotModified {
+        permanent_redirect: Option<String>,
+    },
     Updated {
         /// Boxed so the outcome stays small while it travels through the
         /// join set: the stage-1 feed holds every raw entry until
@@ -176,6 +180,7 @@ enum Outcome {
         /// against (not necessarily the `feeds.feed_url` it was requested
         /// with).
         doc_url: String,
+        permanent_redirect: Option<String>,
         etag: Option<String>,
         last_modified: Option<String>,
     },
@@ -183,10 +188,14 @@ enum Outcome {
     UpdatedParsed {
         parsed: Box<parse::ParsedFeed>,
         doc_url: String,
+        permanent_redirect: Option<String>,
         etag: Option<String>,
         last_modified: Option<String>,
     },
-    Failed(String),
+    Failed {
+        class: FeedErrorClass,
+        message: String,
+    },
 }
 
 async fn spawn_blocking_parse<F, R>(f: F) -> Result<R, tokio::task::JoinError>
@@ -226,10 +235,13 @@ async fn fetch_one(
     last_modified: Option<String>,
 ) -> Outcome {
     match fetch::conditional_get(client, url, etag.as_deref(), last_modified.as_deref()).await {
-        Ok(fetch::Fetched::NotModified) => Outcome::NotModified,
+        Ok(fetch::Fetched::NotModified { permanent_redirect }) => {
+            Outcome::NotModified { permanent_redirect }
+        }
         Ok(fetch::Fetched::Body {
             bytes,
             doc_url,
+            permanent_redirect,
             etag,
             last_modified,
         }) => {
@@ -246,11 +258,18 @@ async fn fetch_one(
                     Ok(Ok(parsed)) => Outcome::UpdatedParsed {
                         parsed: Box::new(parsed),
                         doc_url,
+                        permanent_redirect,
                         etag,
                         last_modified,
                     },
-                    Ok(Err(e)) => Outcome::Failed(e.to_string()),
-                    Err(e) => Outcome::Failed(format!("xiaoyuzhou parse task failed: {e}")),
+                    Ok(Err(e)) => Outcome::Failed {
+                        class: FeedErrorClass::ParseError,
+                        message: e.to_string(),
+                    },
+                    Err(e) => Outcome::Failed {
+                        class: FeedErrorClass::ParseError,
+                        message: format!("xiaoyuzhou parse task failed: {e}"),
+                    },
                 }
             } else {
                 let parse_doc_url = doc_url.clone();
@@ -260,15 +279,25 @@ async fn fetch_one(
                     Ok(Ok(raw_feed)) => Outcome::Updated {
                         raw_feed: Box::new(raw_feed),
                         doc_url,
+                        permanent_redirect,
                         etag,
                         last_modified,
                     },
-                    Ok(Err(e)) => Outcome::Failed(e.to_string()),
-                    Err(e) => Outcome::Failed(format!("feed parse task failed: {e}")),
+                    Ok(Err(e)) => Outcome::Failed {
+                        class: FeedErrorClass::ParseError,
+                        message: e.to_string(),
+                    },
+                    Err(e) => Outcome::Failed {
+                        class: FeedErrorClass::ParseError,
+                        message: format!("feed parse task failed: {e}"),
+                    },
                 }
             }
         }
-        Err(e) => Outcome::Failed(e.to_string()),
+        Err(e) => Outcome::Failed {
+            class: fetch::classify_app_error(&e),
+            message: e.to_string(),
+        },
     }
 }
 
@@ -428,17 +457,19 @@ where
     .await
 }
 
-/// Record `err_msg` on `feed_id` if its URL has not changed since the fetch
-/// started. Returns `true` when the feed is stale and the error was dropped.
+/// Record `err_msg` (classified as `class`) on `feed_id` if its URL has not
+/// changed since the fetch started. Returns `true` when the feed is stale and
+/// the error was dropped.
 async fn record_feed_error_if_fresh(
     db: &DbPool,
     feed_id: i64,
     expected_url: &str,
     err_msg: String,
+    class: FeedErrorClass,
 ) -> bool {
     matches!(
         with_fresh_feed_tx(db, feed_id, expected_url, None, move |tx| {
-            let _ = db::set_feed_error(tx, feed_id, &err_msg);
+            let _ = db::record_feed_failure(tx, feed_id, &err_msg, class);
         })
         .await,
         FreshFeedTx::Stale
@@ -448,6 +479,7 @@ async fn record_feed_error_if_fresh(
 struct ParsedFeedCommit<'a> {
     feed_id: i64,
     expected_url: &'a str,
+    permanent_redirect: Option<String>,
     parsed: parse::ParsedFeed,
     etag: Option<String>,
     last_modified: Option<String>,
@@ -514,6 +546,8 @@ async fn commit_parsed_feed_if_fresh(
     let rules = Arc::clone(commit.rules);
     let feed_id = commit.feed_id;
     let dedup = commit.dedup;
+    let expected_url_for_redirect = commit.expected_url.to_string();
+    let permanent_redirect = commit.permanent_redirect;
     let title = commit.parsed.title;
     let site_url = commit.parsed.site_url;
     let description = commit.parsed.description;
@@ -527,6 +561,14 @@ async fn commit_parsed_feed_if_fresh(
         commit.expected_url,
         Some(commit.final_warn),
         move |tx| {
+            if let Some(ref target) = permanent_redirect {
+                let _ = db::update_feed_url_on_permanent_redirect(
+                    tx,
+                    feed_id,
+                    &expected_url_for_redirect,
+                    target,
+                );
+            }
             let summary = if articles.is_empty() {
                 db::BatchUpsertSummary::default()
             } else {
@@ -739,20 +781,31 @@ pub async fn refresh_core(
         // inside the outcome's write transaction (with a cheap `db.read`
         // pre-check before materializing `Updated` feeds).
         match outcome {
-            Outcome::NotModified => {
+            Outcome::NotModified { permanent_redirect } => {
+                let expected_url = feed_url.clone();
                 let _ = with_fresh_feed_tx(db, feed_id, &feed_url, None, move |tx| {
+                    if let Some(ref target) = permanent_redirect {
+                        let _ = db::update_feed_url_on_permanent_redirect(
+                            tx,
+                            feed_id,
+                            &expected_url,
+                            target,
+                        );
+                    }
                     let _ = db::touch_feed(tx, feed_id);
                 })
                 .await;
             }
-            Outcome::Failed(e) => {
-                if !record_feed_error_if_fresh(db, feed_id, &feed_url, e.clone()).await {
-                    error = Some(e);
+            Outcome::Failed { class, message } => {
+                if !record_feed_error_if_fresh(db, feed_id, &feed_url, message.clone(), class).await
+                {
+                    error = Some(message);
                 }
             }
             Outcome::Updated {
                 raw_feed,
                 doc_url,
+                permanent_redirect,
                 etag,
                 last_modified,
             } => {
@@ -772,6 +825,7 @@ pub async fn refresh_core(
                                 ParsedFeedCommit {
                                     feed_id,
                                     expected_url: &feed_url,
+                                    permanent_redirect,
                                     parsed,
                                     etag,
                                     last_modified,
@@ -786,7 +840,14 @@ pub async fn refresh_core(
                             .await;
                         }
                         Err(e) => {
-                            if !record_feed_error_if_fresh(db, feed_id, &feed_url, e.clone()).await
+                            if !record_feed_error_if_fresh(
+                                db,
+                                feed_id,
+                                &feed_url,
+                                e.clone(),
+                                FeedErrorClass::ParseError,
+                            )
+                            .await
                             {
                                 error = Some(e);
                             }
@@ -797,6 +858,7 @@ pub async fn refresh_core(
             Outcome::UpdatedParsed {
                 parsed,
                 doc_url,
+                permanent_redirect,
                 etag,
                 last_modified,
             } => {
@@ -808,6 +870,7 @@ pub async fn refresh_core(
                         ParsedFeedCommit {
                             feed_id,
                             expected_url: &feed_url,
+                            permanent_redirect,
                             parsed,
                             etag,
                             last_modified,
@@ -973,12 +1036,13 @@ async fn poll_html_selectors(
             )
             .await
             {
-                Ok(fetch::Fetched::NotModified) => HtmlOutcome::NotModified,
+                Ok(fetch::Fetched::NotModified { .. }) => HtmlOutcome::NotModified,
                 Ok(fetch::Fetched::Body {
                     bytes,
                     doc_url,
                     etag,
                     last_modified,
+                    ..
                 }) => {
                     let recipe_for_parse = recipe.clone();
                     match spawn_blocking_parse(move || {
@@ -2169,12 +2233,15 @@ async fn poll_rsshub(
             )
             .await
             {
-                Ok(fetch::Fetched::NotModified) => Outcome::NotModified,
+                Ok(fetch::Fetched::NotModified { .. }) => Outcome::NotModified {
+                    permanent_redirect: None,
+                },
                 Ok(fetch::Fetched::Body {
                     bytes,
                     doc_url,
                     etag,
                     last_modified,
+                    ..
                 }) => {
                     let parse_doc_url = doc_url.clone();
                     match spawn_blocking_parse(move || {
@@ -2185,19 +2252,29 @@ async fn poll_rsshub(
                         Ok(Ok(raw_feed)) => Outcome::Updated {
                             raw_feed: Box::new(raw_feed),
                             doc_url,
+                            permanent_redirect: None,
                             etag,
                             last_modified,
                         },
                         // The document came back but is not a feed: a login page,
                         // a rate-limit notice, an HTML error from the route.
-                        Ok(Err(_)) => Outcome::Failed(rsshub::engine::CODE_ROUTE_FETCH.to_string()),
+                        Ok(Err(_)) => Outcome::Failed {
+                            class: FeedErrorClass::ParseError,
+                            message: rsshub::engine::CODE_ROUTE_FETCH.to_string(),
+                        },
                         Err(e) => {
                             log::warn!("rsshub parse task failed (feed {feed_id}): {e}");
-                            Outcome::Failed(rsshub::engine::CODE_ROUTE_FETCH.to_string())
+                            Outcome::Failed {
+                                class: FeedErrorClass::ParseError,
+                                message: rsshub::engine::CODE_ROUTE_FETCH.to_string(),
+                            }
                         }
                     }
                 }
-                Err(_) => Outcome::Failed(rsshub::engine::CODE_ROUTE_FETCH.to_string()),
+                Err(e) => Outcome::Failed {
+                    class: fetch::classify_app_error(&e),
+                    message: rsshub::engine::CODE_ROUTE_FETCH.to_string(),
+                },
             };
             (feed_id, url, outcome)
         });
@@ -2209,21 +2286,22 @@ async fn poll_rsshub(
         };
         engine.touch().await;
         match outcome {
-            Outcome::NotModified => {
+            Outcome::NotModified { .. } => {
                 db.write(move |conn| {
                     let _ = db::touch_feed(conn, feed_id);
                 })
                 .await;
             }
-            Outcome::Failed(e) => {
+            Outcome::Failed { class, message } => {
                 db.write(move |conn| {
-                    let _ = db::set_feed_error(conn, feed_id, &e);
+                    let _ = db::record_feed_failure(conn, feed_id, &message, class);
                 })
                 .await;
             }
             Outcome::Updated {
                 raw_feed,
                 doc_url: _,
+                permanent_redirect: _,
                 etag,
                 last_modified,
             } => {
@@ -3789,6 +3867,7 @@ Content-Type: text/html; charset=utf-8\r\n\
             ParsedFeedCommit {
                 feed_id: edited_id,
                 expected_url: old_url,
+                permanent_redirect: None,
                 parsed: make_parsed("ep-stale-edit", "Stale Podcast Title"),
                 etag: Some("\"stale-etag\"".into()),
                 last_modified: None,
@@ -3809,6 +3888,7 @@ Content-Type: text/html; charset=utf-8\r\n\
             ParsedFeedCommit {
                 feed_id: deleted_id,
                 expected_url: del_url,
+                permanent_redirect: None,
                 parsed: make_parsed("ep-stale-del", "Deleted Podcast Title"),
                 etag: None,
                 last_modified: None,
@@ -3845,6 +3925,7 @@ Content-Type: text/html; charset=utf-8\r\n\
             ParsedFeedCommit {
                 feed_id: edited_id,
                 expected_url: new_url,
+                permanent_redirect: None,
                 parsed: make_parsed("ep-fresh", "Fresh Podcast Title"),
                 etag: Some("\"fresh-etag\"".into()),
                 last_modified: None,
