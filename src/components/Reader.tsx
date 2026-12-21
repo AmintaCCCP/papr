@@ -71,6 +71,7 @@ import {
   type YoutubeViewBounds,
 } from "../lib/youtube";
 import { type AudioTrack, usePlayer } from "../player";
+import { usePodcastAsr } from "../podcastAsr";
 import {
   type PodcastTab,
   type PreferredTranslationMode,
@@ -79,11 +80,7 @@ import {
 } from "../store";
 import { reportError, toast, UNDO_MS, useToasts } from "../toast";
 import { useTranslationJobs } from "../translation";
-import type {
-  ArticleDetail,
-  Highlight,
-  PodcastAsrProgressEvent,
-} from "../types";
+import type { ArticleDetail, Highlight } from "../types";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
@@ -1652,6 +1649,9 @@ function Reader({ onToast }: Props) {
   const chaptersWrapRef = useRef<HTMLDivElement>(null);
   const podcastAutoTranslatedRef = useRef<number | null>(null);
   const podcastSubtitleInitRef = useRef<number | null>(null);
+  const asrRunningForId = usePodcastAsr((s) =>
+    id != null ? s.transcriptions[id]?.status === "running" : false,
+  );
 
   // Reset podcast sub-view & chapters popover when switching articles,
   // honoring the user's Podcast Settings (`podcastDefaultTab` + `podcastStudyTabsEnabled`).
@@ -1660,7 +1660,9 @@ function Reader({ onToast }: Props) {
     setChaptersOpen(false);
     const preferred = prefs.podcastDefaultTab;
     const studyEnabled = prefs.podcastStudyTabsEnabled;
-    if (
+    if (asrRunningForId) {
+      setPodcastView("transcript");
+    } else if (
       studyEnabled &&
       (preferred === "guide" || preferred === "deepread") &&
       primaryAudioTrack
@@ -1675,6 +1677,7 @@ function Reader({ onToast }: Props) {
     }
   }, [
     id,
+    asrRunningForId,
     hasPodcastTranscript,
     primaryAudioTrack,
     prefs.podcastDefaultTab,
@@ -1760,17 +1763,10 @@ function Reader({ onToast }: Props) {
     staleTime: 30_000,
   });
 
-  const [asrState, setAsrState] = useState<{
-    articleId: number;
-    runId: string;
-    running: boolean;
-    progress: PodcastAsrProgressEvent | null;
-    error: string | null;
-  } | null>(null);
-  const asrRunRef = useRef<{ articleId: number; runId: string } | null>(null);
-
-  const asrActiveForThis = asrState?.articleId === a?.id;
-  const asrRunningForThis = Boolean(asrActiveForThis && asrState?.running);
+  const asrJob = usePodcastAsr((s) =>
+    a?.id != null ? (s.transcriptions[a.id] ?? null) : null,
+  );
+  const asrRunningForThis = asrJob?.status === "running";
   const effectiveAsrMode = podcastAsrConfig?.mode ?? prefs.podcastAsrMode;
   const effectiveAsrCloudProvider =
     podcastAsrConfig?.cloudProvider ?? prefs.podcastAsrCloudProvider;
@@ -1787,92 +1783,19 @@ function Reader({ onToast }: Props) {
     return false;
   }, [effectiveAsrMode, podcastAsrConfig]);
 
-  const startPodcastAsr = useCallback(async () => {
+  const startPodcastAsr = useCallback(() => {
     if (!a || !primaryAudioTrack) return;
-    const existing = asrRunRef.current;
-    if (existing) {
-      if (existing.articleId === a.id) return;
-      asrRunRef.current = null;
-      void api.cancelPodcastAsr(existing.runId);
-    }
-    const articleId = a.id;
-    const runId = `asr-${articleId}-${Date.now()}`;
-    asrRunRef.current = { articleId, runId };
     setPodcastView("transcript");
-    setAsrState({
-      articleId,
-      runId,
-      running: true,
-      progress: {
-        runId,
-        stage: "downloading_audio",
-        progress: 0,
-        elapsedSecs: 0,
-      },
-      error: null,
+    usePodcastAsr.getState().startTranscription(a.id, {
+      queryClient: qc,
+      articleTitle: a.title,
     });
-    try {
-      await api.transcribePodcastAudio(articleId, runId, (ev) => {
-        if (asrRunRef.current?.runId !== runId) return;
-        setAsrState((prev) =>
-          prev?.runId === runId ? { ...prev, progress: ev } : prev,
-        );
-      });
-      void qc.invalidateQueries({ queryKey: ["article", articleId] });
-      if (asrRunRef.current?.runId === runId) {
-        asrRunRef.current = null;
-        setAsrState((prev) => (prev?.runId === runId ? null : prev));
-      }
-      if (useUi.getState().selectedArticleId === articleId) {
-        setShowExtracted(true);
-        setPodcastView("transcript");
-      }
-    } catch (err) {
-      if (asrRunRef.current?.runId !== runId) return;
-      asrRunRef.current = null;
-      const msg = errorText(err);
-      const isCancelled =
-        typeof err === "object" &&
-        err !== null &&
-        "code" in err &&
-        (err as { code?: string }).code === "asrCancelled";
-      if (isCancelled) {
-        setAsrState((prev) => (prev?.runId === runId ? null : prev));
-      } else {
-        setAsrState((prev) =>
-          prev && prev.runId === runId
-            ? { ...prev, running: false, error: msg }
-            : prev,
-        );
-        onToast(msg);
-      }
-    }
-  }, [a, primaryAudioTrack, qc, onToast]);
+  }, [a, primaryAudioTrack, qc]);
 
   const cancelPodcastAsrRun = useCallback(() => {
-    const active = asrRunRef.current;
-    if (!active) return;
-    void api.cancelPodcastAsr(active.runId);
-  }, []);
-
-  const asrArticleId = a?.id ?? null;
-  useEffect(() => {
-    const active = asrRunRef.current;
-    if (!active || active.articleId === asrArticleId) return;
-    asrRunRef.current = null;
-    void api.cancelPodcastAsr(active.runId);
-    setAsrState((prev) => (prev?.runId === active.runId ? null : prev));
-  }, [asrArticleId]);
-
-  useEffect(
-    () => () => {
-      const active = asrRunRef.current;
-      if (!active) return;
-      asrRunRef.current = null;
-      void api.cancelPodcastAsr(active.runId);
-    },
-    [],
-  );
+    if (!a) return;
+    usePodcastAsr.getState().cancelTranscription(a.id);
+  }, [a]);
 
   const bodyHtml = useMemo(() => {
     const raw = displayBody || noContentHtml;
@@ -4909,7 +4832,7 @@ function Reader({ onToast }: Props) {
                             if (asrRunningForThis || asrNeedsConfig) {
                               setPodcastView("transcript");
                             } else {
-                              void startPodcastAsr();
+                              startPodcastAsr();
                             }
                           }}
                         >
@@ -5070,11 +4993,9 @@ function Reader({ onToast }: Props) {
                   asrEngineLabel={asrEngineLabel}
                   asrNeedsConfig={asrNeedsConfig}
                   asrRunning={asrRunningForThis}
-                  asrProgress={
-                    asrActiveForThis ? (asrState?.progress ?? null) : null
-                  }
-                  asrError={asrActiveForThis ? (asrState?.error ?? null) : null}
-                  onStartAsr={() => void startPodcastAsr()}
+                  asrProgress={asrJob?.progress ?? null}
+                  asrError={asrJob?.error ?? null}
+                  onStartAsr={startPodcastAsr}
                   onCancelAsr={cancelPodcastAsrRun}
                 />
               </div>

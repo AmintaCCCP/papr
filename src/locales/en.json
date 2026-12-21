@@ -671,6 +671,7 @@
       "asrModelInstalled": "Installed ({{size}})",
       "asrModelNotInstalled": "Not downloaded",
       "asrDownloadModel": "Download Model",
+      "asrModelDownloadComplete": "Local ASR model downloaded",
       "asrDeleteModel": "Delete Model",
       "asrCloudProvider": "Cloud ASR provider",
       "asrCloudProviderDesc": "Choose a preset speech-to-text service or configure any OpenAI-compatible endpoint.",
