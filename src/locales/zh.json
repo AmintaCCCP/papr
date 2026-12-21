@@ -682,6 +682,7 @@
       "asrModelInstalled": "已下载 ({{size}})",
       "asrModelNotInstalled": "未下载",
       "asrDownloadModel": "下载模型",
+      "asrModelDownloadComplete": "本地 ASR 模型已下载完成",
       "asrDeleteModel": "删除模型",
       "asrCloudProvider": "云端 ASR 服务商",
       "asrCloudProviderDesc": "选择内置语音转文字服务预设，或配置任意 OpenAI 兼容接口。",

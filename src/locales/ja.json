@@ -682,6 +682,7 @@
       "asrModelInstalled": "ダウンロード済み ({{size}})",
       "asrModelNotInstalled": "未ダウンロード",
       "asrDownloadModel": "モデルをダウンロード",
+      "asrModelDownloadComplete": "ローカル ASR モデルのダウンロードが完了しました",
       "asrDeleteModel": "モデルを削除",
       "asrCloudProvider": "クラウド ASR プロバイダー",
       "asrCloudProviderDesc": "プリセットの音声認識サービスを選択するか、OpenAI 互換エンドポイントを設定します。",

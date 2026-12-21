@@ -4,7 +4,7 @@
 // `keydown` listener, and a `setTimeout(0)` so the very click/keypress that
 // opened the popover does not immediately close it. Centralised here.
 
-import { type RefObject, useEffect } from "react";
+import { type RefObject, useEffect, useRef } from "react";
 import { registerOverlayEscape } from "../lib/overlay";
 
 interface Options {
@@ -21,18 +21,22 @@ export function useDismiss(
   onClose: () => void,
   { onFocusOut = false }: Options = {},
 ) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
+    const close = () => onCloseRef.current();
     const onDown = (e: MouseEvent) => {
-      if (!ref.current?.contains(e.target as Node)) onClose();
+      if (!ref.current?.contains(e.target as Node)) close();
     };
     const onBlur = (e: FocusEvent) => {
       const next = e.relatedTarget as Node | null;
-      if (next && !ref.current?.contains(next)) onClose();
+      if (next && !ref.current?.contains(next)) close();
     };
     let unregisterEscape: (() => void) | null = null;
     const tm = window.setTimeout(() => {
       document.addEventListener("mousedown", onDown);
-      unregisterEscape = registerOverlayEscape(onClose);
+      unregisterEscape = registerOverlayEscape(close);
       if (onFocusOut) document.addEventListener("focusout", onBlur);
     }, 0);
     return () => {
@@ -41,5 +45,5 @@ export function useDismiss(
       unregisterEscape?.();
       document.removeEventListener("focusout", onBlur);
     };
-  }, [ref, onClose, onFocusOut]);
+  }, [ref, onFocusOut]);
 }
