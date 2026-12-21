@@ -189,6 +189,14 @@
           <button type="button" class="connection-retry-btn"></button>
         </div>
 
+        <div id="reader-hl-fallback" class="reader-hl-fallback hidden" role="status" aria-live="polite">
+          <div class="reader-hl-fallback-body">
+            <div id="reader-hl-fallback-msg" class="reader-hl-fallback-msg"></div>
+            <blockquote id="reader-hl-fallback-quote" class="reader-hl-fallback-quote hidden"></blockquote>
+          </div>
+          <button id="reader-hl-fallback-close" class="icon-btn reader-hl-fallback-close" type="button" aria-label="Close">✕</button>
+        </div>
+
         <main id="reader-scroll" class="reader-scroll">
           <article id="reader-article" class="reader-article"></article>
         </main>
@@ -297,6 +305,12 @@
           <button id="typo-reset-btn" class="sheet-cancel" type="button">恢复默认</button>
           <button id="typo-close-btn" class="sheet-cancel" type="button">关闭</button>
         </div>
+      </div>
+      <div id="highlight-note-sheet" class="action-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="hl-note-sheet-title">
+        <div class="sheet-handle"></div>
+        <div class="sheet-title" id="hl-note-sheet-title">高亮笔记</div>
+        <div id="hl-note-sheet-body" class="hl-note-sheet-body"></div>
+        <button id="hl-note-sheet-close" class="sheet-cancel" type="button">关闭</button>
       </div>
 
       <!-- Confirmation Action Sheet -->
