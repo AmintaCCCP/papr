@@ -12,6 +12,12 @@ import { describe, expect, it } from "vitest";
 const require = createRequire(import.meta.url);
 const PaprDetect = require("../src/detect.js");
 
+interface DetectedFeed {
+  feedUrl: string;
+  title: string;
+  kind: string;
+}
+
 const {
   detectDeclaredFeeds,
   detectWellKnown,
@@ -56,7 +62,7 @@ describe("detectDeclaredFeeds", () => {
       ],
       "https://x.com",
     );
-    expect(feeds.map((f) => f.feedUrl)).toEqual([
+    expect(feeds.map((f: DetectedFeed) => f.feedUrl)).toEqual([
       "https://x.com/atom",
       "https://x.com/feed.json",
     ]);
@@ -349,7 +355,7 @@ describe("detectFeeds", () => {
       ],
     });
     expect(feeds.length).toBeGreaterThanOrEqual(1);
-    expect(feeds.some((f) => f.kind === "declared")).toBe(true);
+    expect(feeds.some((f: DetectedFeed) => f.kind === "declared")).toBe(true);
   });
 
   it("deduplicates a declared feed that equals the well-known feed", () => {
@@ -363,7 +369,7 @@ describe("detectFeeds", () => {
         },
       ],
     });
-    const urls = feeds.map((f) => f.feedUrl);
+    const urls = feeds.map((f: DetectedFeed) => f.feedUrl);
     expect(new Set(urls).size).toBe(urls.length);
   });
 
