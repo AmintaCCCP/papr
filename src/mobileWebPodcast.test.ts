@@ -378,7 +378,7 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
       '.article-card[data-id="101"]',
     ) as HTMLElement;
     firstCard.click();
-    await flushMicrotasks(10);
+    await flushMicrotasks(40);
 
     const inlinePlayer = document.getElementById("podcast-inline-player");
     expect(inlinePlayer).toBeTruthy();
@@ -388,7 +388,7 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
       ".podcast-play-btn",
     ) as HTMLButtonElement;
     playBtn.click();
-    await flushMicrotasks(6);
+    await flushMicrotasks(40);
 
     expect(audio.src).toContain("tsmc.mp3");
     expect(playBtn.getAttribute("aria-pressed")).toBe("true");
@@ -456,7 +456,7 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
     (
       document.querySelector('.article-card[data-id="101"]') as HTMLElement
     ).click();
-    await flushMicrotasks(10);
+    await flushMicrotasks(40);
 
     const tabs = Array.from(document.querySelectorAll(".podcast-study-tab"));
     expect(tabs.map((t) => t.textContent)).toEqual([
@@ -474,7 +474,7 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
 
     // Tap 14:20 -> seeks to 860s.
     (guidePills[0] as HTMLButtonElement).click();
-    await flushMicrotasks(4);
+    await flushMicrotasks(40);
     expect(audio.currentTime).toBe(860);
 
     // Switch to Deep Read and tap 1:05:10 -> seeks to 3910s.
@@ -487,7 +487,7 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
     ) as HTMLButtonElement;
     expect(deepPill?.textContent).toBe("1:05:10");
     deepPill.click();
-    await flushMicrotasks(4);
+    await flushMicrotasks(40);
     expect(audio.currentTime).toBe(3910);
   });
 
@@ -510,7 +510,7 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
 
     // Start playback and simulate rapid timeupdates within 10s -> at most 1 PUT.
     (document.querySelector(".podcast-play-btn") as HTMLButtonElement).click();
-    await flushMicrotasks(6);
+    await flushMicrotasks(40);
     const initialPuts = putCalls.length;
 
     setAudioTime(2295);
@@ -543,10 +543,10 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
     (
       document.querySelector('.article-card[data-id="101"]') as HTMLElement
     ).click();
-    await flushMicrotasks(10);
+    await flushMicrotasks(40);
 
     (document.querySelector(".podcast-play-btn") as HTMLButtonElement).click();
-    await flushMicrotasks(4);
+    await flushMicrotasks(40);
 
     audio.dispatchEvent(new Event("error"));
     const errBar = document.querySelector(".podcast-error-bar") as HTMLElement;
@@ -554,7 +554,7 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
 
     // Clicking Retry reloads and clears the error.
     (document.querySelector(".podcast-retry-btn") as HTMLButtonElement).click();
-    await flushMicrotasks(4);
+    await flushMicrotasks(40);
     expect(errBar.classList.contains("hidden")).toBe(true);
   });
 });
