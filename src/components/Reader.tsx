@@ -503,6 +503,12 @@ function Reader({ onToast }: Props) {
   const typoBtnRef = useRef<HTMLButtonElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
+  const [bodyMountVersion, setBodyMountVersion] = useState(0);
+  const setBodyRef = useCallback((node: HTMLDivElement | null) => {
+    if (bodyRef.current === node) return;
+    bodyRef.current = node;
+    setBodyMountVersion((v) => v + 1);
+  }, []);
   const ytSlotRef = useRef<HTMLDivElement>(null);
   const ytFrameHostRef = useRef<HTMLDivElement>(null);
   const ytIframeRef = useRef<HTMLIFrameElement>(null);
@@ -3729,6 +3735,7 @@ function Reader({ onToast }: Props) {
           onToast={onToast}
           bodyRef={bodyRef}
           bodyVersion={displayBody}
+          bodyMountVersion={bodyMountVersion}
           onMutePhrase={(phrase, pos) =>
             setMutePopover({ phrase, x: pos.x, y: pos.y })
           }
@@ -5028,10 +5035,7 @@ function Reader({ onToast }: Props) {
             {primaryAudioTrack &&
             prefs.podcastStudyTabsEnabled &&
             (podcastView === "guide" || podcastView === "deepread") ? (
-              <div
-                className="article-body podcast-study-body-wrap"
-                ref={bodyRef}
-              >
+              <div className="article-body podcast-study-body-wrap">
                 <PodcastStudyPanel
                   key={`${a.id}-${podcastView}`}
                   kind={podcastView}
@@ -5042,10 +5046,7 @@ function Reader({ onToast }: Props) {
               </div>
             ) : (hasPodcastTranscript || Boolean(primaryAudioTrack)) &&
               podcastView === "transcript" ? (
-              <div
-                className="article-body podcast-transcript-body"
-                ref={bodyRef}
-              >
+              <div className="article-body podcast-transcript-body">
                 <PodcastTranscriptView
                   articleId={a.id}
                   articleTitle={a.title}
@@ -5083,7 +5084,7 @@ function Reader({ onToast }: Props) {
               /* biome-ignore lint/a11y/noStaticElementInteractions: pre-existing accessibility pattern preserved during Biome adoption */
               <div
                 className="article-body"
-                ref={bodyRef}
+                ref={setBodyRef}
                 onClick={handleBodyClick}
                 // biome-ignore lint/security/noDangerouslySetInnerHtml: sanitized HTML content rendered intentionally
                 dangerouslySetInnerHTML={bodyHtml}
