@@ -103,8 +103,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Linux + Windows. The two macOS legs are a separate job below so the
-        # arm64 one can start before x64, like in the Build workflow.
+        # Linux + Windows. The two macOS legs are a separate job below,
+        # mirroring the Build workflow.
         include:
           - platform: ubuntu-22.04
             os: linux
@@ -323,10 +323,12 @@ jobs:
           asset=$(echo papr-${{ matrix.cli_target }}.*)
           gh release upload "$RELEASE_TAG" "$asset" --clobber --repo "$GH_REPO"
 
-  # macOS legs, arm64 first: `max-parallel: 1` lets the arm64 leg get the
-  # scarce hosted macOS runner before x64 competes for one. Both run on the
-  # newest image and build natively — no cross-compilation. Steps are shared
-  # with the job above via the YAML anchor so the two cannot drift apart.
+  # macOS legs: both run concurrently on independent hosted macOS runner pools
+  # (`macos-26` and `macos-26-intel`) and build natively — no cross-compilation.
+  # Each leg uses a distinct rust-cache key and disjoint asset names, and
+  # `finalize-appimage` rebuilds `latest.json` deterministically after all
+  # platform legs complete. Steps are shared with the job above via the YAML
+  # anchor so the two cannot drift apart.
   release-macos:
     needs: frontend
     permissions:
@@ -334,7 +336,6 @@ jobs:
     timeout-minutes: 75
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         include:
           - platform: macos-26
