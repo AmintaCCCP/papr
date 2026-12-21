@@ -11,6 +11,13 @@ on:
         required: false
         type: string
 
+# Serialize overlapping tag-push and manual dispatch runs for the same release
+# tag instead of cancelling in-flight uploads or letting two runs race on the
+# same draft release assets and updater manifest.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   # Build the web frontend once and hand it to every platform leg, instead of
   # running tsc + vite four times in parallel.
@@ -59,13 +66,57 @@ jobs:
             exit 1
           fi
 
-          tauri_version=$(jq -er '.version' src-tauri/tauri.conf.json)
-          tag_version="${tag#v}"
-          tag_version="${tag_version%%+*}"
-          if [ "$tag_version" != "${tauri_version%%+*}" ]; then
-            echo "::error::Release tag '$tag' does not match src-tauri/tauri.conf.json version '$tauri_version' (expected 'v$tauri_version')"
-            exit 1
-          fi
+          python3 - "$tag" <<'PY'
+          import json
+          import pathlib
+          import sys
+          import tomllib
+
+          tag = sys.argv[1]
+          tag_version = tag.removeprefix("v").split("+", 1)[0]
+
+          manifests = [
+              ("src-tauri/tauri.conf.json", "json"),
+              ("package.json", "json"),
+              ("src-tauri/Cargo.toml", "toml"),
+              ("crates/papr-core/Cargo.toml", "toml"),
+              ("crates/papr-cli/Cargo.toml", "toml"),
+          ]
+
+          mismatches = []
+          for rel_path, fmt in manifests:
+              path = pathlib.Path(rel_path)
+              if not path.is_file():
+                  mismatches.append((rel_path, "<missing>"))
+                  continue
+              try:
+                  text = path.read_text(encoding="utf-8")
+                  if fmt == "json":
+                      version = json.loads(text).get("version")
+                  else:
+                      version = tomllib.loads(text).get("package", {}).get("version")
+              except (OSError, json.JSONDecodeError, tomllib.TOMLDecodeError) as exc:
+                  mismatches.append((rel_path, f"<parse error: {exc}>"))
+                  continue
+              if not isinstance(version, str) or not version:
+                  mismatches.append((rel_path, "<missing or invalid version>"))
+                  continue
+              if version.split("+", 1)[0] != tag_version:
+                  mismatches.append((rel_path, version))
+
+          if mismatches:
+              details = ", ".join(f"{path}={version}" for path, version in mismatches)
+              print(
+                  f"::error::Release tag '{tag}' (expected version '{tag_version}') does not match all manifests: {details}",
+                  file=sys.stderr,
+              )
+              for rel_path, version in mismatches:
+                  print(
+                      f"  - {rel_path}: found '{version}', expected '{tag_version}'",
+                      file=sys.stderr,
+                  )
+              sys.exit(1)
+          PY
 
           echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
 
@@ -197,7 +248,9 @@ jobs:
           else
             # No updater key configured — disable createUpdaterArtifacts so
             # the build still completes; bundles stay unsigned for the updater.
-            echo 'EXTRA_BUILD_ARGS=--config {"bundle":{"createUpdaterArtifacts":false}}' >> "$GITHUB_ENV"
+            # Wrap the JSON in single quotes so tauri-action's string-argv
+            # tokenizer preserves the inner double quotes.
+            printf '%s\n' "EXTRA_BUILD_ARGS=--config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'" >> "$GITHUB_ENV"
           fi
 
           # The whole Apple signing/notarization set only matters when a

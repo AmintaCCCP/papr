@@ -264,7 +264,9 @@ jobs:
           else
             # No updater key configured — disable createUpdaterArtifacts so
             # the build still completes; bundles stay unsigned for the updater.
-            echo 'EXTRA_BUILD_ARGS=--config {"bundle":{"createUpdaterArtifacts":false}}' >> "$GITHUB_ENV"
+            # Wrap the JSON in single quotes so tauri-action's string-argv
+            # tokenizer preserves the inner double quotes.
+            printf '%s\n' "EXTRA_BUILD_ARGS=--config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'" >> "$GITHUB_ENV"
           fi
 
           # The whole Apple signing/notarization set only matters when a
