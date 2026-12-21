@@ -12,7 +12,6 @@ import * as api from "../api";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
-import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
 import { dispatchOpenSettings } from "../lib/settingsNav";
@@ -130,21 +129,9 @@ export default function TopicEditorDialog({
     inputRef.current?.focus();
   }, []);
 
-  // Escape closes the dialog wherever focus sits inside it; an IME candidate
-  // cancel (isComposingKey) must not.
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
+  // Escape closes the dialog wherever focus sits inside it;
+  // `registerOverlayEscape` skips IME composition cancels in capture phase.
+  useEffect(() => registerOverlayEscape(onClose), [onClose]);
 
   const input = useMemo<TopicInput>(
     () => ({
