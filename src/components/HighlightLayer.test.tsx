@@ -489,4 +489,138 @@ describe("HighlightLayer", () => {
     });
     expect(useUi.getState().pendingHighlightScroll).toBeNull();
   });
+
+  it("rebinds selection, mark click, and MutationObserver when Show Notes mounts after starting unmounted", async () => {
+    const html = "<p>Show notes link and summary sentence.</p>";
+    const saved: Highlight = {
+      id: 61,
+      articleId: 1,
+      quote: "summary",
+      prefix: "Show notes link and ",
+      suffix: " sentence.",
+      textOffset: 20,
+      color: "yellow",
+      note: "Show notes note",
+      createdAt: "2026-12-20T00:00:00Z",
+    };
+    h.listHighlights.mockResolvedValue([saved]);
+
+    const bodyRef = createRef<HTMLDivElement>();
+    // Initially unmounted (simulating opening a podcast episode on Transcript)
+    const { container, rerender } = render(
+      <HighlightLayer
+        articleId={1}
+        bodyRef={bodyRef}
+        bodyVersion={html}
+        bodyMountVersion={0}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(h.listHighlights).toHaveBeenCalledWith(1);
+    });
+    expect(container.querySelector("mark[data-hl]")).toBeNull();
+
+    // Switch to Show Notes: body container mounts and bodyMountVersion increments
+    rerender(
+      <>
+        <div
+          ref={bodyRef}
+          className="article-body"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: test fixture
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+        <HighlightLayer
+          articleId={1}
+          bodyRef={bodyRef}
+          bodyVersion={html}
+          bodyMountVersion={1}
+        />
+      </>,
+    );
+
+    const mark = await waitFor(() => {
+      const m = container.querySelector<HTMLElement>('mark[data-hl="61"]');
+      if (!m) throw new Error("mark not rendered after mount");
+      return m;
+    });
+
+    // Clicking the mark opens the edit popover
+    await act(async () => {
+      fireEvent.click(mark);
+    });
+    await waitFor(() => {
+      expect(container.querySelector(".hl-popover")).toBeTruthy();
+    });
+
+    // Selecting text in Show Notes opens .hl-toolbar
+    const bodyEl = bodyRef.current;
+    const textNode = bodyEl?.querySelector("p")?.firstChild;
+    if (!bodyEl || !textNode) throw new Error("missing text node");
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 10);
+    range.getBoundingClientRect = () =>
+      ({
+        left: 100,
+        top: 120,
+        width: 80,
+        height: 16,
+        right: 180,
+        bottom: 136,
+        x: 100,
+        y: 120,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+
+    await act(async () => {
+      fireEvent.mouseUp(bodyEl);
+      await new Promise((r) => window.setTimeout(r, 10));
+    });
+
+    await waitFor(() => {
+      expect(container.querySelector(".hl-toolbar")).toBeTruthy();
+    });
+
+    // Leaving Show Notes unmounts the container and dismisses .hl-toolbar and .hl-popover
+    rerender(
+      <HighlightLayer
+        articleId={1}
+        bodyRef={bodyRef}
+        bodyVersion={html}
+        bodyMountVersion={2}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector(".hl-toolbar")).toBeNull();
+      expect(container.querySelector(".hl-popover")).toBeNull();
+    });
+
+    // Returning to Show Notes re-applies existing <mark> highlights cleanly
+    rerender(
+      <>
+        <div
+          ref={bodyRef}
+          className="article-body"
+          // biome-ignore lint/security/noDangerouslySetInnerHtml: test fixture
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+        <HighlightLayer
+          articleId={1}
+          bodyRef={bodyRef}
+          bodyVersion={html}
+          bodyMountVersion={3}
+        />
+      </>,
+    );
+
+    await waitFor(() => {
+      expect(container.querySelector('mark[data-hl="61"]')).toBeTruthy();
+    });
+    window.getSelection()?.removeAllRanges();
+  });
 });

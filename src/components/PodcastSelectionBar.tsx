@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { registerOverlayEscape } from "../lib/overlay";
 import { formatTimestamp } from "../lib/podcast";
+import { clampAxis } from "../lib/viewport";
 import { type AudioTrack, usePlayer } from "../player";
 import { useUi } from "../store";
 import Icon from "./Icon";
@@ -18,7 +25,7 @@ interface Props {
 interface SelectionState {
   text: string;
   top: number;
-  left: number;
+  anchorX: number;
   timestampSec: number | null;
 }
 
@@ -88,6 +95,8 @@ export default function PodcastSelectionBar({
   const seekTo = usePlayer((s) => s.seekTo);
   const askAiWithSelectionPrompt = useUi((s) => s.askAiWithSelectionPrompt);
   const [sel, setSel] = useState<SelectionState | null>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  const [clampedLeft, setClampedLeft] = useState(8);
 
   const updateSelection = useCallback(() => {
     const container = containerRef.current;
@@ -117,26 +126,44 @@ export default function PodcastSelectionBar({
     const rect = range.getBoundingClientRect();
     const containerRect = container.getBoundingClientRect();
     const top = Math.max(8, rect.top - containerRect.top - 42);
-    const left = Math.max(
-      8,
-      Math.min(
-        containerRect.width - 260,
-        rect.left - containerRect.left + rect.width / 2 - 120,
-      ),
-    );
+    const anchorX = rect.left - containerRect.left + rect.width / 2;
     const timestampSec = resolveTimestamp
       ? resolveTimestamp(range.startContainer)
       : defaultResolveTimestamp(range.startContainer, container);
 
-    setSel({ text, top, left, timestampSec });
+    setSel({ text, top, anchorX, timestampSec });
   }, [containerRef, resolveTimestamp]);
+
+  useLayoutEffect(() => {
+    if (!sel) return;
+    const bar = barRef.current;
+    const container = containerRef.current;
+    if (!bar || !container) return;
+    const barWidth = bar.getBoundingClientRect().width || bar.offsetWidth;
+    const containerWidth =
+      container.clientWidth || container.getBoundingClientRect().width;
+    setClampedLeft(
+      clampAxis(sel.anchorX - barWidth / 2, barWidth, containerWidth, 8),
+    );
+  }, [sel, containerRef]);
+
+  const isOpen = sel !== null;
+  useEffect(() => {
+    if (!isOpen) return;
+    return registerOverlayEscape(() => setSel(null));
+  }, [isOpen]);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
+    let timer: number | null = null;
     const onMouseUp = () => {
+      if (timer !== null) window.clearTimeout(timer);
       // Defer a tick so the browser finalizes selection range.
-      window.setTimeout(updateSelection, 0);
+      timer = window.setTimeout(() => {
+        timer = null;
+        updateSelection();
+      }, 0);
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (e.shiftKey) updateSelection();
@@ -151,17 +178,12 @@ export default function PodcastSelectionBar({
     container.addEventListener("keyup", onKeyUp);
     document.addEventListener("selectionchange", onSelectionChange);
     return () => {
+      if (timer !== null) window.clearTimeout(timer);
       container.removeEventListener("mouseup", onMouseUp);
       container.removeEventListener("keyup", onKeyUp);
       document.removeEventListener("selectionchange", onSelectionChange);
     };
   }, [containerRef, updateSelection]);
-
-  const isOpen = sel !== null;
-  useEffect(() => {
-    if (!isOpen) return;
-    return registerOverlayEscape(() => setSel(null));
-  }, [isOpen]);
 
   if (!sel) return null;
 
@@ -202,11 +224,12 @@ export default function PodcastSelectionBar({
 
   return (
     <div
+      ref={barRef}
       className="podcast-selection-bar"
+      data-papr-overlay="popover"
       role="toolbar"
       aria-label={t("reader.podcastSelectionActions")}
-      data-papr-overlay="popover"
-      style={{ top: sel.top, left: sel.left }}
+      style={{ top: sel.top, left: clampedLeft }}
       onMouseDown={(e) => e.preventDefault()}
     >
       <button
