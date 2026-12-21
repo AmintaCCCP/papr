@@ -5670,11 +5670,6 @@ svg.spinning {
   letter-spacing: -0.02em;
   color: var(--ink);
 }
-.explore-sub {
-  margin: 3px 0 0;
-  font-size: 12.5px;
-  color: var(--muted);
-}
 .explore-close {
   flex-shrink: 0;
   display: inline-flex;
