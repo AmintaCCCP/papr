@@ -6,10 +6,11 @@ import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorCode, errorText } from "../lib/errors";
-import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
 import type {
+  CustomScriptConfig,
+  CustomScriptPreviewResponse,
   DiscoveryResult,
   FoloListPreview,
   HtmlPreviewResponse,
@@ -29,7 +30,8 @@ export type AddSourceTab =
   | "rsshub"
   | "newsletter"
   | "import"
-  | "webpage";
+  | "webpage"
+  | "script";
 
 interface Props {
   onClose: () => void;
@@ -169,6 +171,76 @@ export default function AddFeedDialog({
   );
   const [htmlRecipeDirty, setHtmlRecipeDirty] = useState(false);
   const htmlReqSeqRef = useRef(0);
+
+  // ── custom script tab state ──
+  const [scriptName, setScriptName] = useState("");
+  const [scriptTitle, setScriptTitle] = useState("");
+  const [scriptArgs, setScriptArgs] = useState("");
+  const [scriptTimeout, setScriptTimeout] = useState("30");
+  const [scriptPreview, setScriptPreview] =
+    useState<CustomScriptPreviewResponse | null>(null);
+  const [scriptConfigDirty, setScriptConfigDirty] = useState(false);
+
+  const customScripts = useQuery({
+    queryKey: ["custom-scripts"],
+    queryFn: () => api.listCustomScripts(),
+    enabled: tab === "script",
+  });
+
+  useEffect(() => {
+    const list = customScripts.data?.scripts ?? [];
+    if (list.length > 0 && !scriptName) {
+      setScriptName(list[0].name);
+    }
+  }, [customScripts.data?.scripts, scriptName]);
+
+  const enableCustomScripts = useMutation({
+    mutationFn: () => api.setSetting("custom_scripts_enabled", "true"),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["custom-scripts"] });
+    },
+  });
+
+  const parseScriptTimeout = (raw: string): number => {
+    const n = Number(raw.trim());
+    if (!Number.isInteger(n) || n < 1 || n > 60) return 30;
+    return n;
+  };
+
+  const buildScriptConfig = (): CustomScriptConfig => ({
+    scriptName: scriptName.trim(),
+    args: scriptArgs.trim() || null,
+    timeoutSecs: parseScriptTimeout(scriptTimeout),
+  });
+
+  const previewScript = useMutation({
+    mutationFn: (config: CustomScriptConfig) =>
+      api.previewCustomScriptFeed(config),
+    onSuccess: (res) => {
+      setScriptPreview(res);
+      setScriptConfigDirty(false);
+      if (!scriptTitle.trim() && res.feedTitle) {
+        setScriptTitle(res.feedTitle);
+      }
+    },
+    onError: () => {
+      setScriptPreview(null);
+    },
+  });
+
+  const addScriptFeed = useMutation({
+    mutationFn: () =>
+      api.addCustomScriptFeed(
+        scriptTitle.trim() || null,
+        buildScriptConfig(),
+        folderId,
+      ),
+    onSuccess: (feed) => {
+      actions.refreshAfterBulk();
+      onToast(t("addFeed.subscribed", { title: feed.title }));
+      onClose();
+    },
+  });
 
   const buildHtmlRecipe = (overrideUrl?: string): HtmlSelectorRecipe => ({
     targetUrl: (overrideUrl ?? htmlUrl).trim(),
@@ -440,6 +512,10 @@ export default function AddFeedDialog({
           htmlItemSel.trim() !== "" || htmlTitleSel.trim() !== "";
         runHtmlPreview(htmlUrl, hasManual ? buildHtmlRecipe() : null);
       }
+    } else if (tab === "script") {
+      if (scriptCanSubscribe) {
+        addScriptFeed.mutate();
+      }
     }
   };
 
@@ -460,29 +536,18 @@ export default function AddFeedDialog({
   };
 
   // Escape closes the dialog from anywhere inside it, not just the input.
-  // The `isComposingKey` guard skips the Escape that only cancels an IME
-  // candidate window (the URL/host fields are live CJK input targets) —
-  // dismissing a composition must not tear the dialog down. An inner modal
-  // (e.g. RSSHub env editor or uninstall confirm) renders its own
-  // `.modal-backdrop` inside this dialog — while one is up it owns Escape, so
-  // the outer close stands down rather than tearing down both layers at once.
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(() => {
-      if (dialogRef.current?.querySelector(".modal-backdrop")) return;
-      onClose();
-    });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      if (dialogRef.current?.querySelector(".modal-backdrop")) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
+  // `registerOverlayEscape` skips IME composition cancels in capture phase.
+  // An inner modal (e.g. RSSHub env editor or uninstall confirm) renders its
+  // own `.modal-backdrop` inside this dialog — while one is up it owns Escape,
+  // so the outer close stands down rather than tearing down both layers at once.
+  useEffect(
+    () =>
+      registerOverlayEscape(() => {
+        if (dialogRef.current?.querySelector(".modal-backdrop")) return;
+        onClose();
+      }),
+    [onClose],
+  );
 
   const newsletterReady =
     nlHost.trim() !== "" && nlUser.trim() !== "" && nlPass !== "";
@@ -496,6 +561,12 @@ export default function AddFeedDialog({
     !htmlRecipeDirty &&
     !previewHtml.isPending &&
     !addHtmlFeed.isPending;
+
+  const scriptCanSubscribe =
+    Boolean(customScripts.data?.enabled) &&
+    scriptName.trim() !== "" &&
+    !previewScript.isPending &&
+    !addScriptFeed.isPending;
 
   const showDiscovery = tab === "feed" && debounced.length >= 2;
   const hasResults = grouped.scraped.length > 0 || grouped.byCategory.size > 0;
@@ -587,6 +658,15 @@ export default function AddFeedDialog({
               onClick={() => setTab("webpage")}
             >
               {t("addFeed.tabWebPage")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "script"}
+              className={`seg-btn${tab === "script" ? " active" : ""}`}
+              onClick={() => setTab("script")}
+            >
+              {t("addFeed.tabScript")}
             </button>
             <button
               type="button"
@@ -1190,6 +1270,242 @@ export default function AddFeedDialog({
               </div>
             </div>
           </div>
+        ) : tab === "script" ? (
+          <div className="add-source-form-body">
+            <div className="html-builder">
+              <p className="modal-hint">{t("addFeed.scriptHint")}</p>
+
+              {customScripts.data && !customScripts.data.enabled ? (
+                <div className="folo-preview" role="alert">
+                  <div className="folo-head">
+                    <span className="folo-title">
+                      {t("addFeed.scriptDisabledTitle")}
+                    </span>
+                  </div>
+                  <p className="modal-hint" style={{ marginTop: 6 }}>
+                    {t("addFeed.scriptDisabledDesc")}
+                  </p>
+                  <p className="modal-hint" style={{ marginTop: 4 }}>
+                    <strong>{t("addFeed.scriptDirLabel")}:</strong>{" "}
+                    <code>{customScripts.data.scriptsDir}</code>
+                  </p>
+                  <div style={{ marginTop: 10 }}>
+                    <button
+                      type="button"
+                      className="s-btn primary"
+                      disabled={enableCustomScripts.isPending}
+                      onClick={() => enableCustomScripts.mutate()}
+                    >
+                      <Icon name="terminal" size={12} />
+                      {enableCustomScripts.isPending
+                        ? t("addFeed.scriptEnabling")
+                        : t("addFeed.scriptEnableBtn")}
+                    </button>
+                  </div>
+                  {enableCustomScripts.isError && (
+                    <div className="modal-error" style={{ marginTop: 8 }}>
+                      {errorText(enableCustomScripts.error)}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="html-builder-url-row">
+                    <select
+                      className="modal-input"
+                      aria-label={t("addFeed.scriptSelectLabel")}
+                      value={scriptName}
+                      onChange={(e) => {
+                        setScriptName(e.target.value);
+                        setScriptConfigDirty(true);
+                        addScriptFeed.reset();
+                      }}
+                    >
+                      <option value="">
+                        {t("addFeed.scriptSelectPlaceholder")}
+                      </option>
+                      {(customScripts.data?.scripts ?? []).map((s) => (
+                        <option key={s.name} value={s.name}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="s-btn"
+                      disabled={customScripts.isFetching}
+                      onClick={() => customScripts.refetch()}
+                    >
+                      {t("addFeed.scriptRefreshList")}
+                    </button>
+                    <button
+                      type="button"
+                      className="s-btn"
+                      disabled={
+                        !customScripts.data?.enabled ||
+                        !scriptName.trim() ||
+                        previewScript.isPending
+                      }
+                      onClick={() => {
+                        addScriptFeed.reset();
+                        previewScript.mutate(buildScriptConfig());
+                      }}
+                    >
+                      {previewScript.isPending
+                        ? t("addFeed.scriptRunning")
+                        : t("addFeed.scriptTestPreview")}
+                    </button>
+                  </div>
+
+                  {customScripts.data?.scriptsDir && (
+                    <p className="modal-hint" style={{ marginTop: 4 }}>
+                      <strong>{t("addFeed.scriptDirLabel")}:</strong>{" "}
+                      <code>{customScripts.data.scriptsDir}</code>
+                    </p>
+                  )}
+
+                  {customScripts.data &&
+                    customScripts.data.scripts.length === 0 && (
+                      <div className="html-preview-stale">
+                        {t("addFeed.scriptEmptyDir")}
+                      </div>
+                    )}
+
+                  <div className="html-builder-columns">
+                    <div className="html-builder-controls">
+                      <label className="html-field">
+                        <span className="html-field-label">
+                          {t("addFeed.scriptTitleLabel")}
+                        </span>
+                        <input
+                          className="modal-input"
+                          type="text"
+                          placeholder={t("addFeed.scriptTitlePlaceholder")}
+                          {...NO_AUTOCORRECT}
+                          value={scriptTitle}
+                          onChange={(e) => setScriptTitle(e.target.value)}
+                        />
+                      </label>
+                      <label className="html-field">
+                        <span className="html-field-label">
+                          {t("addFeed.scriptArgsLabel")}
+                        </span>
+                        <input
+                          className="modal-input html-mono-input"
+                          type="text"
+                          placeholder={t("addFeed.scriptArgsPlaceholder")}
+                          {...NO_AUTOCORRECT}
+                          value={scriptArgs}
+                          onChange={(e) => {
+                            setScriptArgs(e.target.value);
+                            setScriptConfigDirty(true);
+                            addScriptFeed.reset();
+                          }}
+                        />
+                      </label>
+                      <label className="html-field">
+                        <span className="html-field-label">
+                          {t("addFeed.scriptTimeoutLabel")}
+                        </span>
+                        <input
+                          className="modal-input"
+                          type="number"
+                          min={1}
+                          max={60}
+                          value={scriptTimeout}
+                          onChange={(e) => {
+                            setScriptTimeout(e.target.value);
+                            setScriptConfigDirty(true);
+                            addScriptFeed.reset();
+                          }}
+                        />
+                      </label>
+
+                      {previewScript.isError && (
+                        <div className="modal-error">
+                          {errorText(previewScript.error)}
+                        </div>
+                      )}
+                      {addScriptFeed.isError && (
+                        <div className="modal-error">
+                          {errorText(addScriptFeed.error)}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="html-preview-pane">
+                      <div className="html-preview-head">
+                        <span className="html-preview-heading">
+                          {t("addFeed.htmlPreviewHeading")}
+                        </span>
+                        {scriptPreview && scriptPreview.totalItems > 0 && (
+                          <span className="html-preview-count">
+                            {t("addFeed.scriptPreviewCount", {
+                              shown: Math.min(scriptPreview.samples.length, 5),
+                              total: scriptPreview.totalItems,
+                            })}
+                          </span>
+                        )}
+                      </div>
+
+                      {scriptConfigDirty && scriptPreview && (
+                        <div className="html-preview-stale">
+                          {t("addFeed.scriptPreviewStale")}
+                        </div>
+                      )}
+
+                      {!scriptPreview ? (
+                        <div className="html-preview-stale">
+                          {previewScript.isPending
+                            ? t("addFeed.scriptRunning")
+                            : t("addFeed.scriptHint")}
+                        </div>
+                      ) : scriptPreview.samples.length === 0 ? (
+                        <div className="html-preview-stale">
+                          {t("addFeed.scriptPreviewEmpty")}
+                        </div>
+                      ) : (
+                        <div className="html-preview-list">
+                          {scriptPreview.samples
+                            .slice(0, 5)
+                            .map((item, idx) => (
+                              <div
+                                // biome-ignore lint/suspicious/noArrayIndexKey: preview items may share URLs or lack unique IDs
+                                key={`${idx}-${item.url ?? item.title}`}
+                                className="html-preview-item"
+                              >
+                                <div className="html-preview-title">
+                                  {item.title}
+                                </div>
+                                {(item.publishedAt || item.url) && (
+                                  <div className="html-preview-meta">
+                                    {item.publishedAt && (
+                                      <span className="html-preview-date">
+                                        {item.publishedAt}
+                                      </span>
+                                    )}
+                                    {item.url && (
+                                      <span className="html-preview-url">
+                                        {item.url}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                {item.summary && (
+                                  <p className="html-preview-summary">
+                                    {item.summary}
+                                  </p>
+                                )}
+                              </div>
+                            ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
         ) : (
           <div className="add-source-form-body">
             <div className="add-source-form-inner">
@@ -1345,6 +1661,18 @@ export default function AddFeedDialog({
                   >
                     <Icon name="plus" size={12} />
                     {addHtmlFeed.isPending
+                      ? t("addFeed.adding")
+                      : t("addFeed.subscribe")}
+                  </button>
+                ) : tab === "script" ? (
+                  <button
+                    type="button"
+                    className="s-btn primary"
+                    onClick={submit}
+                    disabled={!scriptCanSubscribe}
+                  >
+                    <Icon name="plus" size={12} />
+                    {addScriptFeed.isPending
                       ? t("addFeed.adding")
                       : t("addFeed.subscribe")}
                   </button>

@@ -19,9 +19,47 @@ export type SourceType =
   | "rsshub"
   /** A web page scraped via CSS selectors (see ingestion::html_selector). */
   | "html_selector"
+  /** A local user-supplied script executed from Papr's `scripts` directory. */
+  | "custom_script"
   /** The hidden per-folder / global virtual source that holds AI-deduplicated
    *  merged articles (never listed in the sidebar or refreshed). */
   | "ai_dedup";
+
+/** Persisted configuration for a `custom_script` feed. */
+export interface CustomScriptConfig {
+  scriptName: string;
+  args: string | null;
+  timeoutSecs: number;
+}
+
+/** One discovered script file inside Papr's `scripts` directory. */
+export interface CustomScriptEntry {
+  name: string;
+  extension: string | null;
+}
+
+/** Response for `list_custom_scripts`. */
+export interface CustomScriptListResponse {
+  enabled: boolean;
+  scriptsDir: string;
+  scripts: CustomScriptEntry[];
+}
+
+/** One sample article shown in the custom script preview pane (at most 5). */
+export interface CustomScriptPreviewItem {
+  title: string;
+  url: string | null;
+  summary: string | null;
+  publishedAt: string | null;
+}
+
+/** Result of running and parsing a custom script during preview. */
+export interface CustomScriptPreviewResponse {
+  feedTitle: string | null;
+  siteUrl: string | null;
+  totalItems: number;
+  samples: CustomScriptPreviewItem[];
+}
 
 /** Persisted CSS selector recipe for an `html_selector` feed. */
 export interface HtmlSelectorRecipe {
@@ -184,6 +222,14 @@ export interface PodcastTranscriptResult {
   cues: PodcastTranscriptCue[];
   html: string;
   format: string;
+}
+
+/** Persisted cross-device podcast playback position (mirrors models::PlaybackPosition). */
+export interface PlaybackPosition {
+  articleId: number;
+  positionSecs: number;
+  durationSecs: number | null;
+  updatedAt: number;
 }
 
 /** One feed of a Folo list, as the import preview renders it (mirrors
@@ -964,6 +1010,8 @@ export type McpIntegrationKind = "mcp-server" | "session-start-hook";
 
 export type McpAccessMode = "read-only" | "allow-writes";
 
+export type McpTransport = "stdio" | "http";
+
 export type McpClientState =
   "configured" | "needs-update" | "not-configured" | "not-installed";
 
@@ -977,7 +1025,9 @@ export interface McpClientStatus {
   needsUpdate: boolean;
   status: McpClientState;
   accessMode: McpAccessMode | null;
+  transport: McpTransport | null;
   configuredCommand: string | null;
+  configuredUrl: string | null;
   configError: string | null;
 }
 
@@ -1000,6 +1050,7 @@ export interface McpHttpServerStatus {
   port: number;
   url: string;
   allowWrites: boolean;
+  lastError: string | null;
 }
 
 // ── Podcast Audio ASR (mirrors papr_core::podcast_asr) ──

@@ -31,6 +31,7 @@ import {
   scrollCompensation,
 } from "../lib/currentList";
 import { relTime } from "../lib/feedMeta";
+import { imageDataUrl } from "../lib/imageBytes";
 import { isComposingKey } from "../lib/ime";
 import { isMac, modCombo } from "../lib/platform";
 import { resolveRowTranslation } from "../lib/rowTranslation";
@@ -1777,26 +1778,93 @@ function ArticleList({ onToast }: Props) {
   );
 }
 
-/** Card-view thumbnail: the article image, or nothing. When a card has no
- *  usable image — none supplied and none extractable from the body, or the
- *  image fails to load — the card simply renders without a thumbnail rather
- *  than showing a generic placeholder. */
-function CardThumb({ article }: { article: ArticleSummary }) {
-  const [broken, setBroken] = useState(false);
-  // The virtualizer recycles this instance across rows — clear the error
-  // flag whenever the image URL changes.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: pre-existing hook dependency list preserved during Biome adoption
-  useEffect(() => setBroken(false), [article.imageUrl]);
+const MAX_RECOVERED_THUMBS = 200;
+const recoveredThumbCache = new Map<string, string>();
 
-  if (!article.imageUrl || broken) return null;
+function rememberRecoveredThumb(url: string, dataUrl: string) {
+  if (recoveredThumbCache.has(url)) {
+    recoveredThumbCache.delete(url);
+  } else if (recoveredThumbCache.size >= MAX_RECOVERED_THUMBS) {
+    const oldest = recoveredThumbCache.keys().next().value;
+    if (oldest !== undefined) recoveredThumbCache.delete(oldest);
+  }
+  recoveredThumbCache.set(url, dataUrl);
+}
+
+/** Reset the in-memory recovered thumbnail cache (used in tests). */
+export function resetRecoveredThumbCache() {
+  recoveredThumbCache.clear();
+}
+
+/** Card-view thumbnail: the article image, or nothing. When a card has no
+ *  usable image — none supplied and none extractable from the body, or both
+ *  the direct load and the backend disk-cache/Referer fallback fail — the card
+ *  renders without a thumbnail rather than showing a generic placeholder. */
+export function CardThumb({ article }: { article: ArticleSummary }) {
+  const imageUrl = article.imageUrl;
+  const [recovered, setRecovered] = useState<{
+    url: string;
+    src: string;
+  } | null>(() => {
+    const cached = imageUrl ? recoveredThumbCache.get(imageUrl) : undefined;
+    return imageUrl && cached ? { url: imageUrl, src: cached } : null;
+  });
+  const [broken, setBroken] = useState(false);
+  const retriedUrlRef = useRef<string | null>(null);
+  const activeUrlRef = useRef<string | null>(imageUrl);
+  activeUrlRef.current = imageUrl;
+
+  // The virtualizer recycles this instance across rows — reset error/recovery
+  // state whenever the image URL changes.
+  useEffect(() => {
+    setBroken(false);
+    retriedUrlRef.current = null;
+    const cached = imageUrl ? recoveredThumbCache.get(imageUrl) : undefined;
+    setRecovered(imageUrl && cached ? { url: imageUrl, src: cached } : null);
+  }, [imageUrl]);
+
+  if (!imageUrl || broken) return null;
+
+  // Ignore a recovered image belonging to the previous recycled row.
+  const recoveredSrc = recovered?.url === imageUrl ? recovered.src : null;
+  const src = recoveredSrc ?? imageUrl;
+
+  const handleError = () => {
+    // If a recovered data: URL itself failed to decode, or we already tried
+    // backend recovery for this URL, give up cleanly.
+    if (
+      recoveredSrc ||
+      retriedUrlRef.current === imageUrl ||
+      !/^https?:\/\//.test(imageUrl)
+    ) {
+      setBroken(true);
+      return;
+    }
+    retriedUrlRef.current = imageUrl;
+    const targetUrl = imageUrl;
+    api
+      .fetchImage(targetUrl, article.url)
+      .then((buf) => {
+        const dataUrl = imageDataUrl(targetUrl, buf);
+        rememberRecoveredThumb(targetUrl, dataUrl);
+        if (activeUrlRef.current === targetUrl) {
+          setRecovered({ url: targetUrl, src: dataUrl });
+        }
+      })
+      .catch(() => {
+        if (activeUrlRef.current === targetUrl) {
+          setBroken(true);
+        }
+      });
+  };
 
   return (
     <div className="art-thumb">
       <img
-        src={article.imageUrl}
+        src={src}
         alt=""
         loading="lazy"
-        onError={() => setBroken(true)}
+        onError={handleError}
         style={{
           position: "absolute",
           inset: 0,
@@ -2073,7 +2141,11 @@ const ArticleListRow = memo(function ArticleListRow({
           // engine), so it gets no source badge.
           feed.sourceType !== "rsshub" && (
             <span className="src-badge">
-              {feed.sourceType === "html_selector" ? "web" : feed.sourceType}
+              {feed.sourceType === "html_selector"
+                ? "web"
+                : feed.sourceType === "custom_script"
+                  ? "script"
+                  : feed.sourceType}
             </span>
           )
         )}

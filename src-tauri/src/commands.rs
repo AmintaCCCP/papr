@@ -17,7 +17,7 @@ use crate::ingestion::newsletter::{self, NewsletterConfig};
 use crate::ingestion::parsers;
 use crate::ingestion::rsshub;
 use crate::ingestion::sources::{self, Normalized};
-use crate::ingestion::{fetch, html_selector, parse};
+use crate::ingestion::{custom_script, fetch, html_selector, parse};
 
 use crate::embeddings::EmbeddingSettings;
 use crate::folo;
@@ -610,6 +610,182 @@ pub async fn update_html_selector_recipe(
         .write(move |conn| {
             db::update_html_selector_feed_recipe(conn, feed_id, &normalized)?;
             db::feed_by_id(conn, feed_id)?.ok_or_else(|| AppError::code("htmlRecipeNotFound"))
+        })
+        .await
+}
+
+/// List available local scripts inside Papr's `scripts` directory together with
+/// whether `custom_scripts_enabled` is turned on and the resolved directory path.
+#[tauri::command]
+pub async fn list_custom_scripts(
+    state: State<'_, AppState>,
+) -> AppResult<CustomScriptListResponse> {
+    let enabled = state.db.read(custom_script::is_enabled).await;
+    let scripts_dir = state.scripts_dir.clone();
+    let _ = std::fs::create_dir_all(&scripts_dir);
+    let scripts = custom_script::list_scripts(&scripts_dir)?;
+    Ok(CustomScriptListResponse {
+        enabled,
+        scripts_dir: scripts_dir.display().to_string(),
+        scripts,
+    })
+}
+
+/// Run a local script inside Papr's `scripts` directory and preview up to 5
+/// parsed & sanitized articles. Refuses to execute unless `custom_scripts_enabled`
+/// is explicitly turned on.
+#[tauri::command]
+pub async fn preview_custom_script_feed(
+    state: State<'_, AppState>,
+    config: CustomScriptConfig,
+) -> AppResult<CustomScriptPreviewResponse> {
+    if !state.db.read(custom_script::is_enabled).await {
+        return Err(AppError::code("customScriptsDisabled"));
+    }
+    custom_script::preview_script(&state.scripts_dir, &config).await
+}
+
+/// Subscribe to a local custom script feed: validates config, verifies
+/// `custom_scripts_enabled`, executes the script once to ingest initial
+/// articles, persists `custom_script_sources`, and updates `last_fetched_at`.
+#[tauri::command]
+pub async fn add_custom_script_feed(
+    state: State<'_, AppState>,
+    title: Option<String>,
+    config: CustomScriptConfig,
+    folder_id: Option<i64>,
+) -> AppResult<Feed> {
+    if !state.db.read(custom_script::is_enabled).await {
+        return Err(AppError::code("customScriptsDisabled"));
+    }
+    let normalized = custom_script::validate_config(&config)?;
+    let feed_url = custom_script::feed_url_for_config(&normalized);
+
+    let check_url = feed_url.clone();
+    state
+        .db
+        .read(move |conn| {
+            if db::find_feed_by_url(conn, &check_url)?.is_some() {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+            Ok(())
+        })
+        .await?;
+
+    let stdout = custom_script::execute_script(&state.scripts_dir, &normalized).await?;
+    let parsed = parse::parse_feed_raw(&stdout, &feed_url)?.materialize(&HashSet::new());
+
+    let feed_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            parsed
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| normalized.script_name.clone());
+    let site_url = parsed.site_url.filter(|u| u != &feed_url);
+    let description = parsed.description;
+    let favicon = parsed.icon;
+    let articles = parsed.articles;
+
+    state
+        .db
+        .write(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            if db::find_feed_by_url(&tx, &feed_url)?.is_some() {
+                return Err(AppError::code("alreadySubscribed"));
+            }
+            let feed_id = db::insert_feed(
+                &tx,
+                &feed_url,
+                site_url.as_deref(),
+                &feed_title,
+                description.as_deref(),
+                SourceType::CustomScript,
+                folder_id,
+            )?;
+            db::upsert_custom_script_config(&tx, feed_id, &normalized)?;
+            if let Some(fav) = &favicon {
+                db::update_feed_meta(&tx, feed_id, None, None, None, Some(fav))?;
+            }
+            let dedup = db::setting_flag(&tx, "dedup_enabled", false);
+            let rules = db::active_rules(&tx).unwrap_or_default();
+            db::upsert_articles_in_tx(
+                &tx,
+                feed_id,
+                &articles,
+                dedup,
+                &rules,
+                db::BatchErrorMode::FailFast,
+            )?;
+            db::set_feed_fetch_state(&tx, feed_id, None, None, None)?;
+            let last_fetched_at = db::feed_last_fetched(&tx, feed_id).ok().flatten();
+            let unread = db::count_feed_unread(&tx, feed_id)?;
+            tx.commit()?;
+
+            Ok(Feed {
+                id: feed_id,
+                feed_url,
+                site_url,
+                title: feed_title,
+                description,
+                favicon_url: favicon,
+                folder_id,
+                source_type: SourceType::CustomScript.as_str().to_string(),
+                last_fetched_at,
+                fetch_error: None,
+                unread_count: unread,
+                refresh_interval_min: None,
+                auto_translate: false,
+                open_mode: None,
+            })
+        })
+        .await
+}
+
+/// Fetch the saved custom script configuration for a `custom_script` feed.
+#[tauri::command]
+pub async fn get_custom_script_config(
+    state: State<'_, AppState>,
+    feed_id: i64,
+) -> AppResult<CustomScriptConfig> {
+    state
+        .db
+        .read(move |conn| {
+            db::get_custom_script_config(conn, feed_id)?
+                .ok_or_else(|| AppError::code("customScriptNotFound"))
+        })
+        .await
+}
+
+/// Validate, test-run, and update an existing `custom_script` feed's
+/// configuration, clearing any previous `fetch_error`.
+#[tauri::command]
+pub async fn update_custom_script_config(
+    state: State<'_, AppState>,
+    feed_id: i64,
+    config: CustomScriptConfig,
+) -> AppResult<Feed> {
+    if !state.db.read(custom_script::is_enabled).await {
+        return Err(AppError::code("customScriptsDisabled"));
+    }
+    let normalized = custom_script::validate_config(&config)?;
+    let feed_url = custom_script::feed_url_for_config(&normalized);
+
+    let stdout = custom_script::execute_script(&state.scripts_dir, &normalized).await?;
+    parse::parse_feed_raw(&stdout, &feed_url)?;
+
+    state
+        .db
+        .write(move |conn| {
+            db::update_custom_script_feed_config(conn, feed_id, &normalized, &feed_url)?;
+            db::feed_by_id(conn, feed_id)?.ok_or_else(|| AppError::code("customScriptNotFound"))
         })
         .await
 }
@@ -1808,16 +1984,24 @@ pub async fn mark_starred(app: AppHandle, id: i64, starred: bool) -> AppResult<(
     };
     if newly_starred {
         let _ = app.emit("triage-updated", ());
+        crate::scheduler::spawn_prefetch_article(app.clone(), id);
     }
     Ok(())
 }
 
 #[tauri::command]
-pub async fn mark_read_later(state: State<'_, AppState>, id: i64, value: bool) -> AppResult<()> {
-    state
-        .db
-        .write(move |conn| db::set_read_later(conn, id, value))
-        .await
+pub async fn mark_read_later(app: AppHandle, id: i64, value: bool) -> AppResult<()> {
+    {
+        let state = app.state::<AppState>();
+        state
+            .db
+            .write(move |conn| db::set_read_later(conn, id, value))
+            .await?;
+    }
+    if value {
+        crate::scheduler::spawn_prefetch_article(app, id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1949,6 +2133,42 @@ pub(crate) async fn extract_fulltext_with_state(
         })
         .await?;
     Ok(extracted)
+}
+
+/// Load the synced podcast playback position for an article from SQLite.
+#[tauri::command]
+pub async fn get_playback_position(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<Option<PlaybackPosition>> {
+    state
+        .db
+        .read(move |conn| db::get_playback_position(conn, article_id))
+        .await
+}
+
+/// Persist (or near-end clear) a podcast playback position in SQLite using
+/// latest-`updated_at`-wins reconciliation.
+#[tauri::command]
+pub async fn save_playback_position(
+    state: State<'_, AppState>,
+    article_id: i64,
+    position_secs: f64,
+    duration_secs: Option<f64>,
+    updated_at: Option<i64>,
+) -> AppResult<Option<PlaybackPosition>> {
+    let ts = updated_at.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    });
+    state
+        .db
+        .write(move |conn| {
+            db::upsert_playback_position(conn, article_id, position_secs, duration_secs, ts)
+        })
+        .await
 }
 
 /// Fetch, parse, and cache a podcast episode's `<podcast:transcript>` (WebVTT,
@@ -2299,24 +2519,67 @@ fn image_bytes_response(bytes: Vec<u8>) -> Response {
     Response::new(bytes)
 }
 
-/// Fetch an image's bytes for the webview — the retry path for images the
-/// webview itself failed to load. See [`fetch_image_bytes`] for why the fetch
-/// lives in Rust.
+/// Fetch an image's bytes, serving from the bounded on-disk media cache on hit
+/// and persisting newly downloaded bytes on miss while keeping the existing
+/// `referer_candidates` fallback and `MAX_IMAGE_BYTES` check.
+pub(crate) async fn fetch_image_bytes_cached(
+    state: &AppState,
+    url: &str,
+    page_url: Option<&str>,
+) -> AppResult<Vec<u8>> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(AppError::code("badImageUrl"));
+    }
+
+    let cache = state.media_cache.clone();
+    let url_for_get = url.to_string();
+    if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || cache.get(&url_for_get)).await {
+        return Ok(cached);
+    }
+
+    let http = state.http();
+    let bytes = fetch_image_bytes(&http, url, page_url).await?;
+
+    // Persist to disk cache with configured size cap and saved-article protection.
+    let (max_bytes, saved_urls) = state
+        .db
+        .read(|conn| {
+            let max_bytes = crate::media_cache::MediaCacheSettings::from_conn(conn).max_bytes();
+            let saved = db::saved_article_image_urls(conn).unwrap_or_default();
+            (max_bytes, saved)
+        })
+        .await;
+    let cache = state.media_cache.clone();
+    let url_for_put = url.to_string();
+    let bytes_for_put = bytes.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let protected =
+            crate::media_cache::MediaCache::keys_for_urls(saved_urls.iter().map(String::as_str));
+        if let Err(e) = cache.put(&url_for_put, &bytes_for_put, max_bytes, &protected) {
+            log::debug!("media cache write skipped: {e}");
+        }
+    })
+    .await;
+
+    Ok(bytes)
+}
+
+/// Fetch an image's bytes for the webview — checks the local disk cache first
+/// and falls back to the Referer-walking HTTP fetch on a miss.
 #[tauri::command]
 pub async fn fetch_image(
     state: State<'_, AppState>,
     url: String,
     page_url: Option<String>,
 ) -> AppResult<Response> {
-    let http = state.http();
-    let bytes = fetch_image_bytes(&http, &url, page_url.as_deref()).await?;
+    let bytes = fetch_image_bytes_cached(&state, &url, page_url.as_deref()).await?;
     Ok(image_bytes_response(bytes))
 }
 
 /// The reader's "Save image" action. Fetches the bytes through the same
-/// hotlink-protection walk as [`fetch_image`], then hands them to a native save
-/// dialog and writes the chosen file — all in Rust, so a large image never
-/// round-trips the JSON-shaped IPC channel as a number array.
+/// cache + hotlink-protection walk as [`fetch_image`], then hands them to a
+/// native save dialog and writes the chosen file — all in Rust, so a large
+/// image never round-trips the JSON-shaped IPC channel as a number array.
 ///
 /// Returns `false` when the user cancels the dialog; the frontend shows a
 /// success toast only when a file was actually written.
@@ -2324,8 +2587,8 @@ pub async fn fetch_image(
 pub async fn save_image(app: AppHandle, url: String, page_url: Option<String>) -> AppResult<bool> {
     // Fetch first: a failed or unsupported URL errors out without ever showing
     // a dangling save dialog.
-    let http = app.state::<AppState>().http();
-    let bytes = fetch_image_bytes(&http, &url, page_url.as_deref()).await?;
+    let state = app.state::<AppState>();
+    let bytes = fetch_image_bytes_cached(&state, &url, page_url.as_deref()).await?;
     let path = app
         .dialog()
         .file()
@@ -5452,27 +5715,57 @@ pub struct StorageStats {
     db_bytes: i64,
     article_count: i64,
     feed_count: i64,
+    media_cache_bytes: u64,
+    media_cache_files: u64,
 }
 
 #[tauri::command]
 pub async fn storage_stats(state: State<'_, AppState>) -> AppResult<StorageStats> {
     let (db_bytes, article_count, feed_count) = state.db.read(db::storage_stats).await?;
+    let cache = state.media_cache.clone();
+    let cache_stats = tokio::task::spawn_blocking(move || cache.stats())
+        .await
+        .unwrap_or_default();
     Ok(StorageStats {
         db_bytes,
         article_count,
         feed_count,
+        media_cache_bytes: cache_stats.total_bytes,
+        media_cache_files: cache_stats.file_count,
     })
 }
 
-/// Delete read articles older than `days` (starred / read-later are kept).
+/// Clear all cached media files on disk and return the number of bytes freed.
+#[tauri::command]
+pub async fn clear_media_cache(state: State<'_, AppState>) -> AppResult<u64> {
+    let cache = state.media_cache.clone();
+    tokio::task::spawn_blocking(move || cache.clear())
+        .await
+        .map_err(|e| AppError::other(format!("media cache clear task: {e}")))?
+        .map_err(|e| AppError::other(format!("media cache clear failed: {e}")))
+}
+
+/// Prune the disk media cache using the configured max age and max size limits,
+/// preserving images belonging to starred or read-later articles during age pruning.
+/// Returns the number of bytes freed.
+#[tauri::command]
+pub async fn prune_media_cache(state: State<'_, AppState>) -> AppResult<u64> {
+    let report = crate::scheduler::prune_media_cache_with_state(&state).await;
+    Ok(report.freed_bytes)
+}
+
+/// Delete read articles older than `days` (starred / read-later are kept) and
+/// prune expired/oversized media cache files.
 #[tauri::command]
 pub async fn cleanup_articles(app: AppHandle, days: i64) -> AppResult<usize> {
     let n = {
         let state = app.state::<AppState>();
-        state
+        let removed = state
             .db
             .write(move |conn| db::cleanup_old_articles(conn, days))
-            .await?
+            .await?;
+        crate::scheduler::prune_media_cache_with_state(state.inner()).await;
+        removed
     };
     let _ = app.emit("feeds-updated", 0);
     Ok(n)
@@ -5490,12 +5783,14 @@ pub async fn reset_settings(state: State<'_, AppState>) -> AppResult<()> {
     state.db.write(db::reset_settings).await
 }
 
-/// Delete all feeds, folders and articles. Irreversible.
+/// Delete all feeds, folders, articles, and cached media. Irreversible.
 #[tauri::command]
 pub async fn clear_all_data(app: AppHandle) -> AppResult<()> {
     {
         let state = app.state::<AppState>();
         state.db.write(db::clear_all_data).await?;
+        let cache = state.media_cache.clone();
+        let _ = tokio::task::spawn_blocking(move || cache.clear()).await;
     }
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
@@ -7116,9 +7411,12 @@ pub struct McpConnectResult {
 }
 
 #[tauri::command]
-pub async fn mcp_get_status() -> AppResult<crate::mcp_setup::McpSetupStatus> {
-    tauri::async_runtime::spawn_blocking(|| {
-        crate::mcp_setup::inspect_clients().map_err(AppError::other)
+pub async fn mcp_get_status(
+    state: State<'_, AppState>,
+) -> AppResult<crate::mcp_setup::McpSetupStatus> {
+    let http_ctx = crate::mcp_server::local_http_context(&state).await;
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::mcp_setup::inspect_clients_for_http(Some(&http_ctx)).map_err(AppError::other)
     })
     .await
     .map_err(|e| AppError::other(format!("mcp_get_status task failed: {e}")))?
@@ -7126,16 +7424,63 @@ pub async fn mcp_get_status() -> AppResult<crate::mcp_setup::McpSetupStatus> {
 
 #[tauri::command]
 pub async fn mcp_connect_client(
+    state: State<'_, AppState>,
     client: crate::mcp_setup::ClientTarget,
     allow_writes: bool,
 ) -> AppResult<McpConnectResult> {
+    let http_ctx = crate::mcp_server::local_http_context(&state).await;
     tauri::async_runtime::spawn_blocking(move || {
-        let bin = crate::mcp_setup::detect_cli_binary()
-            .ok_or_else(|| AppError::other("papr CLI binary not found in PATH"))?;
-        let bin_str = bin.display().to_string();
-        let installed = crate::mcp_setup::install_client(client, &bin_str, allow_writes, None)
+        let cli_bin = crate::mcp_setup::detect_cli_binary().map(|p| p.display().to_string());
+        let installed = match client.integration_kind() {
+            crate::mcp_setup::IntegrationKind::SessionStartHook => {
+                let bin = cli_bin.ok_or_else(|| {
+                    AppError::other("papr CLI binary not found in PATH")
+                })?;
+                crate::mcp_setup::install_client(client, &bin, allow_writes, None)
+                    .map_err(AppError::other)?
+            }
+            crate::mcp_setup::IntegrationKind::McpServer => {
+                let existing_transport =
+                    crate::mcp_setup::inspect_clients_for_http(Some(&http_ctx))
+                        .ok()
+                        .and_then(|s| s.clients.into_iter().find(|c| c.id == client))
+                        .and_then(|c| c.transport);
+
+                match existing_transport {
+                    Some(crate::mcp_setup::McpTransport::Http) => {
+                        crate::mcp_setup::install_mcp_http_client(client, &http_ctx.url)
+                            .map_err(AppError::other)?
+                    }
+                    Some(crate::mcp_setup::McpTransport::Stdio) => {
+                        if let Some(bin) = cli_bin {
+                            crate::mcp_setup::install_client(client, &bin, allow_writes, None)
+                                .map_err(AppError::other)?
+                        } else if http_ctx.running {
+                            crate::mcp_setup::install_mcp_http_client(client, &http_ctx.url)
+                                .map_err(AppError::other)?
+                        } else {
+                            return Err(AppError::other("papr CLI binary not found in PATH"));
+                        }
+                    }
+                    None => {
+                        if let Some(bin) = cli_bin {
+                            crate::mcp_setup::install_client(client, &bin, allow_writes, None)
+                                .map_err(AppError::other)?
+                        } else if http_ctx.running {
+                            crate::mcp_setup::install_mcp_http_client(client, &http_ctx.url)
+                                .map_err(AppError::other)?
+                        } else {
+                            return Err(AppError::other(
+                                "papr CLI binary not found in PATH and local HTTP server is not running",
+                            ));
+                        }
+                    }
+                }
+            }
+        };
+
+        let status = crate::mcp_setup::inspect_clients_for_http(Some(&http_ctx))
             .map_err(AppError::other)?;
-        let status = crate::mcp_setup::inspect_clients().map_err(AppError::other)?;
         Ok(McpConnectResult {
             action: installed.action,
             config_path: installed.config_path,

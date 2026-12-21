@@ -7,8 +7,8 @@
 // crate paths so the rest of the app keeps referring to `crate::db`,
 // `crate::ingestion`, etc. unchanged.
 pub use papr_core::{
-    ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp, mcp_setup, models, opml,
-    podcast_asr, sanitize, search, sync, topics, triage,
+    ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp, mcp_setup, media_cache,
+    models, opml, podcast_asr, sanitize, search, sync, topics, triage,
 };
 
 mod ai_pipelines;
@@ -147,19 +147,26 @@ pub fn run() {
 
             // Offline embedding engine: model files live next to the database.
             let models_dir = app.path().app_data_dir()?.join("models");
+            let scripts_dir = app.path().app_data_dir()?.join("scripts");
             let embeddings = std::sync::Arc::new(embeddings::EmbeddingManager::new(
                 models_dir.clone(),
                 http.clone(),
             ));
+
+            // Bounded on-disk image cache under the app data directory.
+            let media_cache_dir = app.path().app_data_dir()?.join("media-cache");
+            let media_cache = std::sync::Arc::new(media_cache::MediaCache::new(media_cache_dir));
 
             let pool = db::DbPool::from_connections(conn, readers);
             app.manage(AppState::new(
                 pool,
                 db_path.clone(),
                 models_dir,
+                scripts_dir,
                 http,
                 engine,
                 embeddings,
+                media_cache,
             ));
 
             // ── papr:// deep links (feature F6) ───────────────────────
@@ -283,6 +290,7 @@ pub fn run() {
                         mcp_server::start_server_locked(&mcp_handle, port, allow_writes).await
                     {
                         log::warn!("auto-start MCP HTTP server failed: {e}");
+                        mcp_server::set_last_error(&state, Some(e.to_string()));
                     }
                 }
             });
@@ -334,6 +342,11 @@ pub fn run() {
             commands::add_html_selector_feed,
             commands::get_html_selector_recipe,
             commands::update_html_selector_recipe,
+            commands::list_custom_scripts,
+            commands::preview_custom_script_feed,
+            commands::add_custom_script_feed,
+            commands::get_custom_script_config,
+            commands::update_custom_script_config,
             commands::search_feed_directory,
             commands::search_podcasts,
             commands::delete_feed,
@@ -353,6 +366,8 @@ pub fn run() {
             commands::mark_all_read,
             commands::smart_counts,
             commands::extract_fulltext,
+            commands::get_playback_position,
+            commands::save_playback_position,
             commands::fetch_podcast_transcript,
             commands::get_podcast_asr_status,
             commands::download_podcast_asr_model,
@@ -406,6 +421,8 @@ pub fn run() {
             commands::ai_translate,
             commands::translate_article_preview,
             commands::storage_stats,
+            commands::clear_media_cache,
+            commands::prune_media_cache,
             commands::search_articles_hybrid,
             commands::get_related_articles,
             commands::embedding_get_status,

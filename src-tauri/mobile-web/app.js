@@ -1,6 +1,4 @@
-(function () {
-  "use strict";
-
+(() => {
   if (window.navigator.standalone === true) {
     document.documentElement.classList.add("is-standalone");
   }
@@ -28,6 +26,8 @@
       highlights: "高亮笔记",
       highlightsEmpty: "还没有保存的高亮笔记",
       highlightsLoadError: "无法加载高亮笔记",
+      highlightNoteTitle: "高亮笔记",
+      highlightNotFound: "在当前视图中未能定位到该高亮原文",
       backToTop: "回到顶部",
       readingProgress: "阅读进度",
       summarize: "总结",
@@ -61,6 +61,9 @@
       dedupCancelled: "已取消去重",
       dedupSearchBlocked: "搜索时无法去重，请先清空搜索",
       dedupDisabled: "桌面端未开启手机端 AI 去重",
+      backToSource: "返回：{{title}}",
+      mergedBanner: "由 {{count}} 篇相似报道综合整理",
+      sourceUnavailable: "该引用原文已被清理或退订",
       briefing: "AI 简报",
       briefingGenerate: "生成简报",
       briefingGenerating: "生成中…",
@@ -146,6 +149,21 @@
       minsAgo: "{{n}}分钟前",
       hoursAgo: "{{n}}小时前",
       daysAgo: "{{n}}天前",
+      podcast: "播客",
+      podcastPlay: "播放",
+      podcastPause: "暂停",
+      podcastSeekBack: "快退 15 秒",
+      podcastSeekForward: "快进 30 秒",
+      podcastSpeed: "播放倍速",
+      podcastScrub: "播放进度",
+      podcastSynced: "已同步",
+      podcastSyncing: "同步中…",
+      podcastLoadError: "音频加载失败或缓冲超时",
+      podcastShowNotes: "节目简介",
+      podcastEpisodeGuide: "单集导读",
+      podcastDeepRead: "深度精读",
+      podcastMiniPlayer: "迷你播客播放器",
+      podcastCloseMini: "关闭播放器",
     },
     en: {
       unread: "Unread",
@@ -169,6 +187,8 @@
       highlights: "Highlights",
       highlightsEmpty: "No highlights saved yet",
       highlightsLoadError: "Couldn't load highlights",
+      highlightNoteTitle: "Highlight Note",
+      highlightNotFound: "Couldn't locate this highlight in the current view",
       backToTop: "Back to top",
       readingProgress: "Reading progress",
       summarize: "Summary",
@@ -202,6 +222,9 @@
       dedupCancelled: "Dedup cancelled",
       dedupSearchBlocked: "Clear the search before running dedup",
       dedupDisabled: "AI dedup is disabled for the mobile web service",
+      backToSource: "Back to {{title}}",
+      mergedBanner: "Synthesized from {{count}} overlapping articles",
+      sourceUnavailable: "Original article was purged or unsubscribed",
       briefing: "AI Briefing",
       briefingGenerate: "Generate",
       briefingGenerating: "Generating…",
@@ -293,6 +316,21 @@
       minsAgo: "{{n}}m",
       hoursAgo: "{{n}}h",
       daysAgo: "{{n}}d",
+      podcast: "Podcast",
+      podcastPlay: "Play",
+      podcastPause: "Pause",
+      podcastSeekBack: "Rewind 15 seconds",
+      podcastSeekForward: "Forward 30 seconds",
+      podcastSpeed: "Playback speed",
+      podcastScrub: "Playback progress",
+      podcastSynced: "Synced",
+      podcastSyncing: "Syncing…",
+      podcastLoadError: "Audio failed to load or stalled",
+      podcastShowNotes: "Show Notes",
+      podcastEpisodeGuide: "Episode Guide",
+      podcastDeepRead: "Deep Read",
+      podcastMiniPlayer: "Podcast mini player",
+      podcastCloseMini: "Close mini player",
     },
     ja: {
       unread: "未読",
@@ -316,6 +354,9 @@
       highlights: "ハイライト",
       highlightsEmpty: "保存されたハイライトはありません",
       highlightsLoadError: "ハイライトを読み込めませんでした",
+      highlightNoteTitle: "ハイライトのメモ",
+      highlightNotFound:
+        "現在の表示ではこのハイライトの位置を見つけられませんでした",
       backToTop: "先頭に戻る",
       readingProgress: "読書進捗",
       summarize: "要約",
@@ -351,6 +392,9 @@
       dedupSearchBlocked:
         "検索中は重複整理を実行できません。検索をクリアしてください",
       dedupDisabled: "モバイル Web の AI 重複整理が無効になっています",
+      backToSource: "{{title}} に戻る",
+      mergedBanner: "{{count}} 件の関連記事を統合",
+      sourceUnavailable: "元の記事は削除または購読解除されています",
       briefing: "AI ブリーフィング",
       briefingGenerate: "生成",
       briefingGenerating: "生成中…",
@@ -444,6 +488,21 @@
       minsAgo: "{{n}}分前",
       hoursAgo: "{{n}}時間前",
       daysAgo: "{{n}}日前",
+      podcast: "ポッドキャスト",
+      podcastPlay: "再生",
+      podcastPause: "一時停止",
+      podcastSeekBack: "15秒戻る",
+      podcastSeekForward: "30秒進む",
+      podcastSpeed: "再生速度",
+      podcastScrub: "再生位置",
+      podcastSynced: "同期済み",
+      podcastSyncing: "同期中…",
+      podcastLoadError: "音声の読み込みに失敗しました",
+      podcastShowNotes: "番組ノート",
+      podcastEpisodeGuide: "エピソードガイド",
+      podcastDeepRead: "ディープリード",
+      podcastMiniPlayer: "ミニポッドキャストプレーヤー",
+      podcastCloseMini: "ミニプレーヤーを閉じる",
     },
   };
 
@@ -558,6 +617,10 @@
     hasMore: false,
     loadingList: false,
     currentArticle: null,
+    podcastTab: "show-notes",
+    articleHighlights: [],
+    unmatchedHighlightId: null,
+    readerNavStack: [],
     translationMode: "original",
     translating: false,
     summarizing: false,
@@ -1327,6 +1390,12 @@
     $("typo-align-label").textContent = tr("typoAlign");
     $("typo-reset-btn").textContent = tr("typoReset");
     $("typo-close-btn").textContent = tr("close");
+    if ($("hl-note-sheet-title")) {
+      $("hl-note-sheet-title").textContent = tr("highlightNoteTitle");
+    }
+    if ($("hl-note-sheet-close")) {
+      $("hl-note-sheet-close").textContent = tr("close");
+    }
     document.querySelectorAll("#typo-font-pills .typo-pill").forEach((btn) => {
       const f = btn.dataset.font;
       btn.textContent =
@@ -1359,6 +1428,7 @@
       ["reader-fulltext-btn", "extractFulltext"],
       ["reader-prev-btn", "prevArticle"],
       ["reader-next-btn", "nextArticle"],
+      ["reader-hl-fallback-close", "close"],
     ]) {
       const el = $(id);
       if (!el) continue;
@@ -1375,6 +1445,7 @@
       if (key) el.textContent = tr(key);
     });
     if (state.currentArticle) updateReaderBarLabels();
+    updateReaderReturnPill();
     applyDocumentLang(state.lang);
     renderConnectionBanners();
     updatePairSheetCopy();
@@ -1702,6 +1773,1135 @@
     return span;
   }
 
+  // ── Podcast helpers, shared <audio> controller, Media Session & sync ──
+  const PODCAST_RATES = [0.75, 1, 1.25, 1.5, 2];
+  const PODCAST_RATE_KEY = "papr_mobile_podcast_rate";
+  const PODCAST_POS_KEY = "papr_mobile_podcast_positions";
+  const PODCAST_SYNC_THROTTLE_MS = 10000;
+  const PODCAST_NEAR_END_CLEAR_SECS = 15;
+  const PODCAST_STALL_TIMEOUT_MS = 15000;
+
+  function loadPodcastRate() {
+    try {
+      const raw = Number(localStorage.getItem(PODCAST_RATE_KEY));
+      return PODCAST_RATES.includes(raw) ? raw : 1;
+    } catch {
+      return 1;
+    }
+  }
+
+  function savePodcastRate(rate) {
+    try {
+      localStorage.setItem(PODCAST_RATE_KEY, String(rate));
+    } catch {}
+  }
+
+  function loadLocalPodcastPositions() {
+    try {
+      const raw = localStorage.getItem(PODCAST_POS_KEY);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return {};
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (
+          v &&
+          typeof v === "object" &&
+          typeof v.positionSecs === "number" &&
+          Number.isFinite(v.positionSecs) &&
+          v.positionSecs >= 0
+        ) {
+          out[k] = {
+            positionSecs: v.positionSecs,
+            updatedAt:
+              typeof v.updatedAt === "number" && Number.isFinite(v.updatedAt)
+                ? v.updatedAt
+                : 0,
+          };
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  function writeLocalPodcastPositions(map) {
+    try {
+      const keys = Object.keys(map);
+      if (keys.length > 200) {
+        const excess = keys.length - 200;
+        for (let i = 0; i < excess; i += 1) {
+          delete map[keys[i]];
+        }
+      }
+      localStorage.setItem(PODCAST_POS_KEY, JSON.stringify(map));
+    } catch {}
+  }
+
+  function getLocalPodcastPosition(articleId) {
+    const entry = loadLocalPodcastPositions()[String(articleId)];
+    return entry && entry.positionSecs > 0 ? entry : null;
+  }
+
+  function setLocalPodcastPosition(articleId, positionSecs, updatedAt) {
+    const map = loadLocalPodcastPositions();
+    const key = String(articleId);
+    delete map[key];
+    map[key] = {
+      positionSecs: Math.floor(positionSecs),
+      updatedAt: updatedAt || Date.now(),
+    };
+    writeLocalPodcastPositions(map);
+  }
+
+  function clearLocalPodcastPosition(articleId) {
+    const map = loadLocalPodcastPositions();
+    const key = String(articleId);
+    if (key in map) {
+      delete map[key];
+      writeLocalPodcastPositions(map);
+    }
+  }
+
+  function formatClock(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+    const total = Math.floor(seconds);
+    const sec = String(total % 60).padStart(2, "0");
+    const min = Math.floor(total / 60) % 60;
+    const hr = Math.floor(total / 3600);
+    return hr > 0
+      ? `${hr}:${String(min).padStart(2, "0")}:${sec}`
+      : `${min}:${sec}`;
+  }
+
+  function formatDurationBadge(seconds) {
+    if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) {
+      return null;
+    }
+    const total = Math.floor(seconds);
+    const hr = Math.floor(total / 3600);
+    const min = Math.floor((total % 3600) / 60);
+    if (hr > 0) {
+      return min > 0 ? `${hr}h ${min}m` : `${hr}h`;
+    }
+    if (min > 0) {
+      return `${min}m`;
+    }
+    return formatClock(total);
+  }
+
+  function formatRateLabel(rate) {
+    return `${rate}x`;
+  }
+
+  function parseTimestampSeconds(token) {
+    const trimmed = String(token || "").trim();
+    const m = trimmed.match(
+      /^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?$/,
+    );
+    if (!m) return null;
+    const hasHours = m[1] !== undefined;
+    const hours = hasHours ? Number(m[1]) : 0;
+    const minutes = Number(m[2]);
+    const seconds = Number(m[3]);
+    const millis = m[4] ? Number(m[4].padEnd(3, "0")) : 0;
+    if (seconds >= 60) return null;
+    if (hasHours && minutes >= 60) return null;
+    if (!hasHours && minutes > 99) return null;
+    return hours * 3600 + minutes * 60 + seconds + millis / 1000;
+  }
+
+  const SKIP_LINKIFY_TAGS = new Set([
+    "A",
+    "BUTTON",
+    "CODE",
+    "PRE",
+    "SCRIPT",
+    "STYLE",
+    "TEXTAREA",
+    "INPUT",
+  ]);
+  const INLINE_TS_RE =
+    /(^|[^\d:/\w])(\[|\()?((?:\d{1,2}:)?\d{1,2}:\d{2})(\]|\))?(?=$|[^\d:/\w])/g;
+
+  function linkifyTimestampsInHtml(html) {
+    if (!html || !/\d:\d{2}/.test(html)) return html;
+    try {
+      const container = document.createElement("div");
+      container.innerHTML = html;
+      let changed = false;
+
+      const walk = (node) => {
+        if (node.nodeType === 1) {
+          if (SKIP_LINKIFY_TAGS.has(node.tagName.toUpperCase())) return;
+          for (const child of Array.from(node.childNodes)) {
+            walk(child);
+          }
+          return;
+        }
+        if (node.nodeType !== 3) return;
+        const text = node.textContent || "";
+        if (!/\d:\d{2}/.test(text)) return;
+
+        let lastIndex = 0;
+        const frag = document.createDocumentFragment();
+        let localChanged = false;
+        INLINE_TS_RE.lastIndex = 0;
+
+        for (const match of text.matchAll(INLINE_TS_RE)) {
+          const full = match[0];
+          const prefix = match[1];
+          const openBracket = match[2] || "";
+          const token = match[3];
+          const closeBracket = match[4] || "";
+          const secs = parseTimestampSeconds(token);
+          if (secs === null) continue;
+          const balanced =
+            (!openBracket && !closeBracket) ||
+            (openBracket === "[" && closeBracket === "]") ||
+            (openBracket === "(" && closeBracket === ")");
+          const matchStart = match.index || 0;
+          const prefixEnd =
+            matchStart + prefix.length + (balanced ? 0 : openBracket.length);
+
+          if (prefixEnd > lastIndex) {
+            frag.appendChild(
+              document.createTextNode(text.slice(lastIndex, prefixEnd)),
+            );
+          }
+
+          const btn = document.createElement("button");
+          btn.setAttribute("type", "button");
+          btn.setAttribute("class", "podcast-ts-pill");
+          btn.setAttribute("data-podcast-start", String(Math.floor(secs)));
+          btn.textContent = token;
+          frag.appendChild(btn);
+
+          lastIndex =
+            matchStart + full.length - (balanced ? 0 : closeBracket.length);
+          localChanged = true;
+        }
+
+        if (localChanged) {
+          if (lastIndex < text.length) {
+            frag.appendChild(document.createTextNode(text.slice(lastIndex)));
+          }
+          if (node.parentNode) {
+            node.parentNode.replaceChild(frag, node);
+            changed = true;
+          }
+        }
+      };
+
+      walk(container);
+      return changed ? container.innerHTML : html;
+    } catch {
+      return html;
+    }
+  }
+
+  function findAudioEnclosure(article) {
+    if (!article || !Array.isArray(article.enclosures)) return null;
+    return (
+      article.enclosures.find(
+        (enc) =>
+          enc &&
+          typeof enc.url === "string" &&
+          enc.url.trim() &&
+          ((typeof enc.mimeType === "string" &&
+            enc.mimeType.toLowerCase().startsWith("audio")) ||
+            /\.(mp3|m4a|ogg|opus|wav|aac)(\?|$)/i.test(enc.url)),
+      ) || null
+    );
+  }
+
+  function createPodcastBadgeEl(label) {
+    const span = document.createElement("span");
+    span.className = "article-podcast-badge";
+    span.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 18v-6a9 9 0 0 1 18 0v6" /><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" /></svg><span class="article-podcast-badge-text"></span>';
+    const textEl = span.querySelector(".article-podcast-badge-text");
+    if (textEl) textEl.textContent = label;
+    return span;
+  }
+
+  const PLAY_SVG =
+    '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4" /></svg>';
+  const PAUSE_SVG =
+    '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1" /><rect x="14" y="4" width="4" height="16" rx="1" /></svg>';
+  const SYNC_CHECK_SVG =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm-1.1 14.2-3.6-3.6 1.4-1.4 2.2 2.2 4.8-4.8 1.4 1.4z" /></svg>';
+
+  const podcastState = {
+    track: null,
+    playing: false,
+    currentTime: 0,
+    duration: 0,
+    rate: loadPodcastRate(),
+    error: null,
+    syncStatus: "idle",
+    pendingSeek: null,
+    loading: false,
+    lastServerSyncAt: 0,
+    stallTimer: null,
+    syncSeq: 0,
+  };
+
+  function getPodcastAudioEl() {
+    return $("podcast-audio");
+  }
+
+  function clearStallTimer() {
+    if (podcastState.stallTimer !== null) {
+      clearTimeout(podcastState.stallTimer);
+      podcastState.stallTimer = null;
+    }
+  }
+
+  function pushPlaybackPosition(
+    articleId,
+    seconds,
+    duration,
+    updatedAt,
+    immediate,
+    useKeepalive,
+  ) {
+    if (!Number.isFinite(seconds) || seconds < 0) return;
+    const cleanDur =
+      typeof duration === "number" && Number.isFinite(duration) && duration > 0
+        ? duration
+        : null;
+    const nearEnd =
+      cleanDur !== null && seconds >= cleanDur - PODCAST_NEAR_END_CLEAR_SECS;
+    const ts = updatedAt || Date.now();
+
+    if (seconds < 1 || nearEnd) {
+      clearLocalPodcastPosition(articleId);
+    } else {
+      setLocalPodcastPosition(articleId, seconds, ts);
+    }
+
+    const now = Date.now();
+    if (
+      !immediate &&
+      !nearEnd &&
+      seconds >= 1 &&
+      now - podcastState.lastServerSyncAt < PODCAST_SYNC_THROTTLE_MS
+    ) {
+      return;
+    }
+    podcastState.lastServerSyncAt = now;
+    if (podcastState.track && podcastState.track.articleId === articleId) {
+      podcastState.syncStatus = "syncing";
+      updateInlinePodcastPlayerUi();
+    }
+
+    const payload = JSON.stringify({
+      positionSecs: seconds < 1 || nearEnd ? seconds : Math.floor(seconds),
+      durationSecs: cleanDur,
+      updatedAt: ts,
+    });
+    const url = `/api/articles/${articleId}/playback-position`;
+
+    if (useKeepalive) {
+      try {
+        const headers = { "Content-Type": "application/json" };
+        const token = getToken();
+        if (token) headers.Authorization = `Bearer ${token}`;
+        fetch(url, {
+          method: "PUT",
+          headers,
+          body: payload,
+          keepalive: true,
+        }).catch(() => {});
+      } catch {}
+      return;
+    }
+
+    apiFetch(url, {
+      method: "PUT",
+      body: payload,
+    })
+      .then((res) => {
+        if (
+          res &&
+          res.position &&
+          typeof res.position.positionSecs === "number"
+        ) {
+          setLocalPodcastPosition(
+            articleId,
+            res.position.positionSecs,
+            res.position.updatedAt || ts,
+          );
+        }
+        if (podcastState.track && podcastState.track.articleId === articleId) {
+          podcastState.syncStatus = "synced";
+          updateInlinePodcastPlayerUi();
+        }
+      })
+      .catch(() => {});
+  }
+
+  async function fetchAndReconcilePlaybackPosition(articleId, knownDuration) {
+    const seq = ++podcastState.syncSeq;
+    const local = getLocalPodcastPosition(articleId);
+    try {
+      const res = await apiFetch(
+        `/api/articles/${articleId}/playback-position`,
+      );
+      if (seq !== podcastState.syncSeq) return null;
+      const remote = res && res.position ? res.position : null;
+      let resolved = local ? local.positionSecs : null;
+
+      if (
+        remote &&
+        typeof remote.positionSecs === "number" &&
+        Number.isFinite(remote.positionSecs) &&
+        remote.positionSecs > 0
+      ) {
+        const remoteTs =
+          typeof remote.updatedAt === "number" &&
+          Number.isFinite(remote.updatedAt)
+            ? remote.updatedAt
+            : 0;
+        if (!local || remoteTs >= local.updatedAt) {
+          resolved = Math.floor(remote.positionSecs);
+          setLocalPodcastPosition(articleId, resolved, remoteTs);
+        } else {
+          // Local is strictly newer — push up to server.
+          pushPlaybackPosition(
+            articleId,
+            local.positionSecs,
+            knownDuration,
+            local.updatedAt,
+            true,
+            false,
+          );
+        }
+      } else if (local && local.positionSecs > 0) {
+        pushPlaybackPosition(
+          articleId,
+          local.positionSecs,
+          knownDuration,
+          local.updatedAt,
+          true,
+          false,
+        );
+      }
+
+      if (podcastState.track && podcastState.track.articleId === articleId) {
+        podcastState.syncStatus = "synced";
+        const audio = getPodcastAudioEl();
+        if (
+          resolved !== null &&
+          resolved > 0 &&
+          podcastState.pendingSeek === null &&
+          audio &&
+          !podcastState.playing &&
+          Math.abs((audio.currentTime || 0) - resolved) > 1.5
+        ) {
+          const dur =
+            Number.isFinite(audio.duration) && audio.duration > 0
+              ? audio.duration
+              : podcastState.duration;
+          if (!dur || resolved < dur - PODCAST_NEAR_END_CLEAR_SECS) {
+            if (audio.readyState >= 1) {
+              audio.currentTime = resolved;
+              podcastState.currentTime = resolved;
+            } else {
+              podcastState.pendingSeek = resolved;
+              podcastState.currentTime = resolved;
+            }
+          }
+        }
+      }
+      updateInlinePodcastPlayerUi();
+      updateMiniPlayerUi();
+      return resolved;
+    } catch {
+      return local ? local.positionSecs : null;
+    }
+  }
+
+  function updateMediaSession() {
+    const ms =
+      typeof navigator !== "undefined" ? navigator.mediaSession : undefined;
+    const track = podcastState.track;
+    if (!ms) return;
+    if (!track) {
+      try {
+        ms.playbackState = "none";
+      } catch {}
+      return;
+    }
+    if (typeof MediaMetadata !== "undefined") {
+      try {
+        ms.metadata = new MediaMetadata({
+          title: track.title,
+          artist: track.feedTitle,
+          artwork: track.artwork ? [{ src: track.artwork }] : [],
+        });
+      } catch {}
+    }
+    try {
+      ms.playbackState = podcastState.playing ? "playing" : "paused";
+    } catch {}
+    const bind = (action, handler) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {}
+    };
+    bind("play", () => {
+      if (podcastState.track) {
+        const audio = getPodcastAudioEl();
+        if (audio) audio.play().catch(() => {});
+      }
+    });
+    bind("pause", () => {
+      const audio = getPodcastAudioEl();
+      if (audio) audio.pause();
+    });
+    bind("seekbackward", (details) => {
+      const offset = (details && details.seekOffset) || 15;
+      seekPodcastBy(-offset);
+    });
+    bind("seekforward", (details) => {
+      const offset = (details && details.seekOffset) || 30;
+      seekPodcastBy(offset);
+    });
+    bind("seekto", (details) => {
+      if (
+        details &&
+        details.seekTime != null &&
+        Number.isFinite(details.seekTime)
+      ) {
+        seekPodcastTo(details.seekTime);
+      }
+    });
+    if (
+      typeof ms.setPositionState === "function" &&
+      podcastState.duration > 0 &&
+      Number.isFinite(podcastState.duration)
+    ) {
+      try {
+        ms.setPositionState({
+          duration: podcastState.duration,
+          playbackRate: podcastState.rate,
+          position: Math.min(
+            podcastState.duration,
+            Math.max(0, podcastState.currentTime),
+          ),
+        });
+      } catch {}
+    }
+  }
+
+  function buildPodcastTrack(article) {
+    const enc = findAudioEnclosure(article);
+    if (!enc) return null;
+    const artwork = article.imageUrl
+      ? proxyImageUrl(article.imageUrl, article.url)
+      : "";
+    return {
+      articleId: article.id,
+      title: (article.title || "").trim() || tr("untitled"),
+      feedTitle: article.feedTitle || "",
+      src: enc.url,
+      artwork,
+      durationSecs:
+        typeof article.durationSecs === "number" && article.durationSecs > 0
+          ? article.durationSecs
+          : null,
+    };
+  }
+
+  function loadPodcastTrack(track, options) {
+    const audio = getPodcastAudioEl();
+    if (!audio || !track) return;
+    const opts = options || {};
+
+    // Flush outgoing track's position before switching.
+    if (
+      podcastState.track &&
+      podcastState.track.articleId !== track.articleId &&
+      podcastState.currentTime > 0
+    ) {
+      pushPlaybackPosition(
+        podcastState.track.articleId,
+        podcastState.currentTime,
+        podcastState.duration,
+        Date.now(),
+        true,
+        false,
+      );
+    }
+
+    const isSameTrack =
+      podcastState.track &&
+      podcastState.track.articleId === track.articleId &&
+      podcastState.track.src === track.src;
+
+    if (!isSameTrack || opts.forceReload) {
+      clearStallTimer();
+      podcastState.track = track;
+      podcastState.error = null;
+      podcastState.loading = true;
+      podcastState.lastServerSyncAt = 0;
+      const local = getLocalPodcastPosition(track.articleId);
+      const startPos =
+        typeof opts.seekTo === "number" && Number.isFinite(opts.seekTo)
+          ? Math.max(0, opts.seekTo)
+          : local
+            ? local.positionSecs
+            : 0;
+      podcastState.pendingSeek = startPos > 0 ? startPos : null;
+      podcastState.currentTime = startPos;
+      podcastState.duration = track.durationSecs || 0;
+      podcastState.syncStatus = local ? "synced" : "idle";
+      audio.src = track.src;
+      audio.playbackRate = podcastState.rate;
+      audio.defaultPlaybackRate = podcastState.rate;
+      audio.load();
+      if (startPos > 0 && audio.readyState >= 1) {
+        try {
+          audio.currentTime = startPos;
+        } catch {}
+      }
+      if (opts.seekTo == null) {
+        void fetchAndReconcilePlaybackPosition(
+          track.articleId,
+          track.durationSecs,
+        );
+      }
+    } else if (
+      typeof opts.seekTo === "number" &&
+      Number.isFinite(opts.seekTo)
+    ) {
+      seekPodcastTo(opts.seekTo);
+    }
+
+    if (opts.autoplay) {
+      podcastState.error = null;
+      const p = audio.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          podcastState.playing = true;
+          updateMediaSession();
+          updateInlinePodcastPlayerUi();
+          updateMiniPlayerUi();
+        }).catch(() => {
+          podcastState.playing = false;
+          updateInlinePodcastPlayerUi();
+          updateMiniPlayerUi();
+        });
+      } else {
+        podcastState.playing = true;
+      }
+    }
+
+    updateMediaSession();
+    updateInlinePodcastPlayerUi();
+    updateMiniPlayerUi();
+  }
+
+  function togglePodcastPlay(article) {
+    const audio = getPodcastAudioEl();
+    if (!audio) return;
+    if (article) {
+      const track = buildPodcastTrack(article);
+      if (!track) return;
+      if (
+        !podcastState.track ||
+        podcastState.track.articleId !== track.articleId ||
+        podcastState.error
+      ) {
+        loadPodcastTrack(track, {
+          autoplay: true,
+          forceReload: Boolean(podcastState.error),
+        });
+        return;
+      }
+    }
+    if (!podcastState.track) return;
+    if (podcastState.playing) {
+      audio.pause();
+    } else {
+      if (podcastState.error) {
+        loadPodcastTrack(podcastState.track, {
+          autoplay: true,
+          forceReload: true,
+        });
+        return;
+      }
+      podcastState.error = null;
+      const p = audio.play();
+      if (p && typeof p.catch === "function") {
+        p.catch(() => {
+          podcastState.playing = false;
+          updateInlinePodcastPlayerUi();
+          updateMiniPlayerUi();
+        });
+      }
+    }
+  }
+
+  function seekPodcastTo(seconds, article) {
+    if (!Number.isFinite(seconds)) return;
+    const clamped = Math.max(0, seconds);
+    if (
+      article &&
+      (!podcastState.track || podcastState.track.articleId !== article.id)
+    ) {
+      const track = buildPodcastTrack(article);
+      if (!track) return;
+      loadPodcastTrack(track, { seekTo: clamped, autoplay: true });
+      pushPlaybackPosition(
+        track.articleId,
+        clamped,
+        track.durationSecs,
+        Date.now(),
+        true,
+        false,
+      );
+      return;
+    }
+    const audio = getPodcastAudioEl();
+    if (!audio || !podcastState.track) return;
+    const dur =
+      Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : podcastState.duration;
+    const target = dur > 0 ? Math.min(dur, clamped) : clamped;
+    if (audio.readyState >= 1) {
+      audio.currentTime = target;
+      podcastState.pendingSeek = null;
+    } else {
+      podcastState.pendingSeek = target;
+    }
+    podcastState.currentTime = target;
+    pushPlaybackPosition(
+      podcastState.track.articleId,
+      target,
+      dur,
+      Date.now(),
+      true,
+      false,
+    );
+    updateMediaSession();
+    updateInlinePodcastPlayerUi();
+    updateMiniPlayerUi();
+  }
+
+  function seekPodcastBy(delta, article) {
+    if (
+      article &&
+      (!podcastState.track || podcastState.track.articleId !== article.id)
+    ) {
+      const local = getLocalPodcastPosition(article.id);
+      const base = local ? local.positionSecs : 0;
+      seekPodcastTo(Math.max(0, base + delta), article);
+      return;
+    }
+    seekPodcastTo(Math.max(0, podcastState.currentTime + delta));
+  }
+
+  function cyclePodcastRate() {
+    const idx = PODCAST_RATES.indexOf(podcastState.rate);
+    const next = PODCAST_RATES[(idx + 1) % PODCAST_RATES.length];
+    podcastState.rate = next;
+    savePodcastRate(next);
+    const audio = getPodcastAudioEl();
+    if (audio) {
+      audio.defaultPlaybackRate = next;
+      audio.playbackRate = next;
+    }
+    updateMediaSession();
+    updateInlinePodcastPlayerUi();
+  }
+
+  function closePodcastPlayer() {
+    const audio = getPodcastAudioEl();
+    if (podcastState.track && podcastState.currentTime > 0) {
+      pushPlaybackPosition(
+        podcastState.track.articleId,
+        podcastState.currentTime,
+        podcastState.duration,
+        Date.now(),
+        true,
+        false,
+      );
+    }
+    clearStallTimer();
+    podcastState.loading = true;
+    if (audio) {
+      audio.pause();
+      audio.removeAttribute("src");
+      try {
+        audio.load();
+      } catch {}
+    }
+    podcastState.track = null;
+    podcastState.playing = false;
+    podcastState.currentTime = 0;
+    podcastState.duration = 0;
+    podcastState.error = null;
+    podcastState.pendingSeek = null;
+    podcastState.loading = false;
+    updateMediaSession();
+    updateInlinePodcastPlayerUi();
+    updateMiniPlayerUi();
+  }
+
+  function highlightActiveTimestampPills(currentSecs) {
+    const pills = document.querySelectorAll(
+      "#reader-article .podcast-ts-pill[data-podcast-start]",
+    );
+    if (!pills.length) return;
+    let bestPill = null;
+    let bestStart = -1;
+    for (const pill of pills) {
+      const start = Number(pill.getAttribute("data-podcast-start"));
+      if (
+        Number.isFinite(start) &&
+        start <= currentSecs &&
+        start >= bestStart
+      ) {
+        bestStart = start;
+        bestPill = pill;
+      }
+    }
+    for (const pill of pills) {
+      pill.classList.toggle("is-active", pill === bestPill);
+    }
+  }
+
+  function updateInlinePodcastPlayerUi() {
+    const card = $("podcast-inline-player");
+    if (!card) return;
+    const cardArticleId = Number(card.getAttribute("data-article-id"));
+    const isLoaded =
+      podcastState.track !== null &&
+      podcastState.track.articleId === cardArticleId;
+
+    let cur = 0;
+    let dur = 0;
+    let isPlaying = false;
+    let err = null;
+    let syncStatus = "idle";
+
+    if (isLoaded) {
+      cur = podcastState.currentTime;
+      dur = podcastState.duration;
+      isPlaying = podcastState.playing;
+      err = podcastState.error;
+      syncStatus = podcastState.syncStatus;
+    } else {
+      const local = getLocalPodcastPosition(cardArticleId);
+      cur = local ? local.positionSecs : 0;
+      const a = state.currentArticle;
+      dur =
+        a && a.id === cardArticleId && a.durationSecs > 0 ? a.durationSecs : 0;
+      syncStatus = local ? "synced" : "idle";
+    }
+
+    const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
+    const scrubber = card.querySelector(".podcast-scrubber");
+    if (scrubber) {
+      scrubber.max = String(dur > 0 ? Math.floor(dur) : 100);
+      scrubber.value = String(dur > 0 ? Math.floor(cur) : 0);
+      scrubber.style.setProperty("--progress", `${pct.toFixed(1)}%`);
+    }
+
+    const elapsedEl = card.querySelector(".podcast-time-elapsed");
+    if (elapsedEl) elapsedEl.textContent = formatClock(cur);
+
+    const remEl = card.querySelector(".podcast-time-remaining");
+    if (remEl) {
+      remEl.textContent =
+        dur > 0 ? `-${formatClock(Math.max(0, dur - cur))}` : "--:--";
+    }
+
+    const syncEl = card.querySelector(".podcast-sync-status");
+    if (syncEl) {
+      if (syncStatus === "syncing") {
+        syncEl.classList.remove("hidden");
+        syncEl.innerHTML = `${SYNC_CHECK_SVG}<span>${escapeHtml(tr("podcastSyncing"))}</span>`;
+      } else if (syncStatus === "synced") {
+        syncEl.classList.remove("hidden");
+        syncEl.innerHTML = `${SYNC_CHECK_SVG}<span>${escapeHtml(tr("podcastSynced"))}</span>`;
+      } else {
+        syncEl.classList.add("hidden");
+      }
+    }
+
+    const playBtn = card.querySelector(".podcast-play-btn");
+    if (playBtn) {
+      playBtn.innerHTML = isPlaying ? PAUSE_SVG : PLAY_SVG;
+      playBtn.setAttribute(
+        "aria-label",
+        isPlaying ? tr("podcastPause") : tr("podcastPlay"),
+      );
+      playBtn.setAttribute("aria-pressed", isPlaying ? "true" : "false");
+    }
+
+    const speedBtn = card.querySelector(".podcast-speed-btn");
+    if (speedBtn) {
+      speedBtn.textContent = formatRateLabel(podcastState.rate);
+    }
+
+    const errBar = card.querySelector(".podcast-error-bar");
+    if (errBar) {
+      errBar.classList.toggle("hidden", !err);
+      const errText = errBar.querySelector(".podcast-error-text");
+      if (errText && err) errText.textContent = err;
+    }
+
+    if (isLoaded && cur > 0) {
+      highlightActiveTimestampPills(cur);
+    }
+  }
+
+  function updateMiniPlayerUi() {
+    const mini = $("podcast-mini-player");
+    const appShell = $("app");
+    if (!mini || !appShell) return;
+
+    const readerActive = $("reader-view").classList.contains("active");
+    const track = podcastState.track;
+    const viewingActiveEpisode =
+      readerActive &&
+      state.currentArticle &&
+      track &&
+      state.currentArticle.id === track.articleId;
+    const show = Boolean(track) && !viewingActiveEpisode;
+
+    mini.classList.toggle("hidden", !show);
+    appShell.classList.toggle("has-mini-player", show);
+    appShell.classList.toggle("is-reader-active", readerActive);
+
+    if (!track) return;
+
+    const titleEl = $("podcast-mini-title");
+    if (titleEl) setTextIfChanged(titleEl, track.title);
+
+    const artEl = $("podcast-mini-art");
+    const fallbackEl = $("podcast-mini-art-fallback");
+    if (artEl && fallbackEl) {
+      if (track.artwork) {
+        if (artEl.getAttribute("src") !== track.artwork) {
+          artEl.setAttribute("src", track.artwork);
+        }
+        artEl.classList.remove("hidden");
+        fallbackEl.classList.add("hidden");
+      } else {
+        artEl.classList.add("hidden");
+        fallbackEl.classList.remove("hidden");
+      }
+    }
+
+    const playBtn = $("podcast-mini-play");
+    if (playBtn) {
+      playBtn.innerHTML = podcastState.playing ? PAUSE_SVG : PLAY_SVG;
+      playBtn.setAttribute(
+        "aria-label",
+        podcastState.playing ? tr("podcastPause") : tr("podcastPlay"),
+      );
+    }
+
+    const fillEl = $("podcast-mini-progress-fill");
+    if (fillEl) {
+      const pct =
+        podcastState.duration > 0
+          ? Math.min(
+              100,
+              Math.max(
+                0,
+                (podcastState.currentTime / podcastState.duration) * 100,
+              ),
+            )
+          : 0;
+      fillEl.style.width = `${pct.toFixed(1)}%`;
+    }
+  }
+
+  function initPodcastAudioController() {
+    const audio = getPodcastAudioEl();
+    if (!audio) return;
+
+    audio.addEventListener("loadedmetadata", () => {
+      podcastState.loading = false;
+      clearStallTimer();
+      const dur = audio.duration;
+      if (Number.isFinite(dur) && dur > 0) {
+        podcastState.duration = dur;
+      }
+      audio.playbackRate = podcastState.rate;
+      if (podcastState.pendingSeek !== null) {
+        const target =
+          podcastState.duration > 0
+            ? Math.min(podcastState.duration, podcastState.pendingSeek)
+            : podcastState.pendingSeek;
+        audio.currentTime = target;
+        podcastState.currentTime = target;
+        podcastState.pendingSeek = null;
+      }
+      updateMediaSession();
+      updateInlinePodcastPlayerUi();
+      updateMiniPlayerUi();
+    });
+
+    audio.addEventListener("timeupdate", () => {
+      const cur = audio.currentTime;
+      const dur =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration
+          : podcastState.duration;
+      if (Number.isFinite(cur) && cur >= 0) {
+        podcastState.currentTime = cur;
+      }
+      if (dur > 0) {
+        podcastState.duration = dur;
+      }
+      if (podcastState.track && podcastState.playing && cur > 0) {
+        pushPlaybackPosition(
+          podcastState.track.articleId,
+          cur,
+          dur,
+          Date.now(),
+          false,
+          false,
+        );
+      }
+      updateInlinePodcastPlayerUi();
+      updateMiniPlayerUi();
+    });
+
+    audio.addEventListener("play", () => {
+      podcastState.loading = false;
+      podcastState.playing = true;
+      podcastState.error = null;
+      clearStallTimer();
+      updateMediaSession();
+      updateInlinePodcastPlayerUi();
+      updateMiniPlayerUi();
+    });
+
+    audio.addEventListener("playing", () => {
+      podcastState.error = null;
+      clearStallTimer();
+      updateInlinePodcastPlayerUi();
+    });
+
+    audio.addEventListener("pause", () => {
+      if (podcastState.loading) return;
+      podcastState.playing = false;
+      clearStallTimer();
+      const pos =
+        Number.isFinite(audio.currentTime) && audio.currentTime > 0
+          ? audio.currentTime
+          : podcastState.currentTime;
+      podcastState.currentTime = pos;
+      if (podcastState.track && pos > 0) {
+        pushPlaybackPosition(
+          podcastState.track.articleId,
+          pos,
+          podcastState.duration,
+          Date.now(),
+          true,
+          false,
+        );
+      }
+      updateMediaSession();
+      updateInlinePodcastPlayerUi();
+      updateMiniPlayerUi();
+    });
+
+    audio.addEventListener("ended", () => {
+      podcastState.playing = false;
+      clearStallTimer();
+      if (podcastState.track) {
+        const dur =
+          podcastState.duration > 0
+            ? podcastState.duration
+            : podcastState.currentTime;
+        pushPlaybackPosition(
+          podcastState.track.articleId,
+          dur,
+          dur,
+          Date.now(),
+          true,
+          false,
+        );
+      }
+      updateMediaSession();
+      updateInlinePodcastPlayerUi();
+      updateMiniPlayerUi();
+    });
+
+    audio.addEventListener("error", () => {
+      if (!podcastState.track) return;
+      clearStallTimer();
+      podcastState.loading = false;
+      podcastState.playing = false;
+      podcastState.error = tr("podcastLoadError");
+      updateMediaSession();
+      updateInlinePodcastPlayerUi();
+      updateMiniPlayerUi();
+    });
+
+    audio.addEventListener("stalled", () => {
+      if (!podcastState.track || !podcastState.playing) return;
+      clearStallTimer();
+      podcastState.stallTimer = setTimeout(() => {
+        if (
+          podcastState.track &&
+          podcastState.playing &&
+          audio.readyState < 3
+        ) {
+          podcastState.error = tr("podcastLoadError");
+          updateInlinePodcastPlayerUi();
+        }
+      }, PODCAST_STALL_TIMEOUT_MS);
+    });
+
+    const miniOpen = $("podcast-mini-open");
+    if (miniOpen) {
+      miniOpen.addEventListener("click", () => {
+        if (podcastState.track) {
+          openArticle(podcastState.track.articleId);
+        }
+      });
+    }
+    const miniPlay = $("podcast-mini-play");
+    if (miniPlay) {
+      miniPlay.addEventListener("click", () => togglePodcastPlay());
+    }
+    const miniClose = $("podcast-mini-close");
+    if (miniClose) {
+      miniClose.addEventListener("click", () => closePodcastPlayer());
+    }
+
+    window.addEventListener("pagehide", () => {
+      const pos =
+        Number.isFinite(audio.currentTime) && audio.currentTime > 0
+          ? audio.currentTime
+          : podcastState.currentTime;
+      if (podcastState.track && pos > 0) {
+        pushPlaybackPosition(
+          podcastState.track.articleId,
+          pos,
+          podcastState.duration,
+          Date.now(),
+          true,
+          true,
+        );
+      }
+    });
+  }
+
   function createArticleCardEl(a) {
     const card = document.createElement("div");
     card.className = "article-card";
@@ -1746,8 +2946,24 @@
       if (feedEl) setTextIfChanged(feedEl, a.feedTitle || "");
 
       const timeEl = meta.querySelector(".article-time");
+      let podcastEl = meta.querySelector(".article-podcast-badge");
       let starEl = meta.querySelector(".article-star-badge");
       let bookmarkEl = meta.querySelector(".article-bookmark-badge");
+
+      const isPodcast = a.sourceType === "podcast";
+      const durBadge = formatDurationBadge(a.durationSecs);
+      if (isPodcast || durBadge) {
+        const badgeText = durBadge || tr("podcast");
+        if (!podcastEl) {
+          podcastEl = createPodcastBadgeEl(badgeText);
+          meta.insertBefore(podcastEl, starEl || bookmarkEl || timeEl);
+        } else {
+          const textEl = podcastEl.querySelector(".article-podcast-badge-text");
+          if (textEl) setTextIfChanged(textEl, badgeText);
+        }
+      } else if (podcastEl) {
+        podcastEl.remove();
+      }
 
       if (a.isStarred) {
         if (!starEl) {
@@ -1946,6 +3162,341 @@
     topBtn.classList.toggle("hidden", !showTop);
   }
 
+  const HIGHLIGHT_COLOR_KEYS = new Set([
+    "yellow",
+    "green",
+    "blue",
+    "pink",
+    "purple",
+  ]);
+
+  function normalizeHighlightColor(color) {
+    return HIGHLIGHT_COLOR_KEYS.has(color) ? color : "yellow";
+  }
+
+  function allOccurrences(haystack, needle) {
+    const hits = [];
+    if (!needle) return hits;
+    let from = 0;
+    for (;;) {
+      const i = haystack.indexOf(needle, from);
+      if (i === -1) break;
+      hits.push(i);
+      from = i + 1;
+    }
+    return hits;
+  }
+
+  function commonSuffixLen(a, b) {
+    let n = 0;
+    while (
+      n < a.length &&
+      n < b.length &&
+      a[a.length - 1 - n] === b[b.length - 1 - n]
+    ) {
+      n += 1;
+    }
+    return n;
+  }
+
+  function commonPrefixLen(a, b) {
+    let n = 0;
+    while (n < a.length && n < b.length && a[n] === b[n]) {
+      n += 1;
+    }
+    return n;
+  }
+
+  function highlightContextScore(text, pos, quoteLen, anchor) {
+    const prefix = anchor.prefix || "";
+    const suffix = anchor.suffix || "";
+    const before = text.slice(Math.max(0, pos - prefix.length), pos);
+    const after = text.slice(pos + quoteLen, pos + quoteLen + suffix.length);
+    return commonSuffixLen(before, prefix) + commonPrefixLen(after, suffix);
+  }
+
+  // Mirror desktop `src/lib/anchor.ts`: exact textOffset first, then best
+  // prefix/suffix context score (breaking ties by proximity to textOffset),
+  // falling back to the first occurrence of the quote.
+  function findHighlightAnchor(text, anchor) {
+    const quote =
+      anchor && typeof anchor.quote === "string" ? anchor.quote : "";
+    if (quote.length === 0) return null;
+
+    const off = typeof anchor.textOffset === "number" ? anchor.textOffset : -1;
+    if (off >= 0 && off + quote.length <= text.length) {
+      if (text.slice(off, off + quote.length) === quote) {
+        return { start: off, end: off + quote.length };
+      }
+    }
+
+    const hits = allOccurrences(text, quote);
+    if (hits.length === 0) return null;
+    if (hits.length === 1) {
+      return { start: hits[0], end: hits[0] + quote.length };
+    }
+
+    let best = hits[0];
+    let bestScore = -1;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    for (const pos of hits) {
+      const score = highlightContextScore(text, pos, quote.length, anchor);
+      const distance = off >= 0 ? Math.abs(pos - off) : pos;
+      if (
+        score > bestScore ||
+        (score === bestScore && distance < bestDistance)
+      ) {
+        best = pos;
+        bestScore = score;
+        bestDistance = distance;
+      }
+    }
+    return { start: best, end: best + quote.length };
+  }
+
+  function collectTextSpans(root) {
+    const spans = [];
+    let text = "";
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (parent && parent.closest("mark.papr-hl")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    let n = walker.nextNode();
+    while (n) {
+      spans.push({ node: n, start: text.length });
+      text += n.data;
+      n = walker.nextNode();
+    }
+    return { spans, text };
+  }
+
+  function clearInlineHighlights(root) {
+    root.querySelectorAll("mark.papr-hl").forEach((mark) => {
+      const parent = mark.parentNode;
+      if (!parent) return;
+      while (mark.firstChild) parent.insertBefore(mark.firstChild, mark);
+      parent.removeChild(mark);
+      parent.normalize();
+    });
+  }
+
+  function wrapHighlightRange(spans, start, end, group) {
+    const primary = group[0];
+    const ids = group.map((h) => h.id);
+    const color = normalizeHighlightColor(primary.color);
+    const hasNote = group.some((h) => h.note && h.note.trim());
+    const marks = [];
+    for (const span of spans) {
+      const nodeEnd = span.start + span.node.data.length;
+      if (nodeEnd <= start || span.start >= end) continue;
+
+      const localStart = Math.max(0, start - span.start);
+      const localEnd = Math.min(span.node.data.length, end - span.start);
+      if (localEnd <= localStart) continue;
+
+      const range = document.createRange();
+      range.setStart(span.node, localStart);
+      range.setEnd(span.node, localEnd);
+
+      const mark = document.createElement("mark");
+      mark.className = "papr-hl";
+      mark.dataset.hlId = String(primary.id);
+      if (ids.length > 1) mark.dataset.hlIds = ids.join(",");
+      mark.dataset.hlColor = color;
+      if (hasNote) mark.dataset.note = "1";
+      try {
+        range.surroundContents(mark);
+        marks.push(mark);
+      } catch {
+        // Ignore partial non-text boundary errors rather than breaking rendering.
+      }
+    }
+    return marks;
+  }
+
+  function applyInlineHighlights(root, highlights) {
+    if (!root) return;
+    clearInlineHighlights(root);
+    if (!Array.isArray(highlights) || highlights.length === 0) return;
+
+    const { text: initialText } = collectTextSpans(root);
+    const initialLen = new Map();
+    const groups = new Map();
+    for (const hl of highlights) {
+      const range = findHighlightAnchor(initialText, hl);
+      if (!range) continue;
+      const key = `${range.start}:${range.end}`;
+      initialLen.set(hl.id, range.end - range.start);
+      const group = groups.get(key);
+      if (group) group.push(hl);
+      else groups.set(key, [hl]);
+    }
+
+    const orderedKeys = [...groups.keys()].sort((x, y) => {
+      const gx = groups.get(x);
+      const gy = groups.get(y);
+      const dx = initialLen.get(gx[0].id) ?? Number.POSITIVE_INFINITY;
+      const dy = initialLen.get(gy[0].id) ?? Number.POSITIVE_INFINITY;
+      if (dx !== dy) return dx - dy;
+      return (
+        Math.min(...gx.map((h) => h.textOffset ?? 0)) -
+        Math.min(...gy.map((h) => h.textOffset ?? 0))
+      );
+    });
+
+    for (const key of orderedKeys) {
+      const group = groups.get(key);
+      const { spans, text } = collectTextSpans(root);
+      const resolvedByRange = new Map();
+      for (const hl of group) {
+        const range = findHighlightAnchor(text, hl);
+        if (!range) continue;
+        const rKey = `${range.start}:${range.end}`;
+        const bucket = resolvedByRange.get(rKey);
+        if (bucket) bucket.members.push(hl);
+        else
+          resolvedByRange.set(rKey, {
+            start: range.start,
+            end: range.end,
+            members: [hl],
+          });
+      }
+      const buckets = [...resolvedByRange.values()].sort(
+        (a, b) => a.end - a.start - (b.end - b.start),
+      );
+      for (const bucket of buckets) {
+        const fresh =
+          buckets.length > 1 ? collectTextSpans(root) : { spans, text };
+        const range =
+          buckets.length > 1
+            ? findHighlightAnchor(fresh.text, bucket.members[0])
+            : bucket;
+        if (range) {
+          wrapHighlightRange(
+            fresh.spans,
+            range.start,
+            range.end,
+            bucket.members,
+          );
+        }
+      }
+    }
+  }
+
+  function findHighlightMark(root, highlightId) {
+    if (!root || highlightId == null) return null;
+    const targetId = String(highlightId);
+    const marks = root.querySelectorAll("mark.papr-hl");
+    for (const mark of marks) {
+      if (mark.dataset.hlId === targetId) return mark;
+      if (
+        mark.dataset.hlIds &&
+        mark.dataset.hlIds.split(",").includes(targetId)
+      ) {
+        return mark;
+      }
+    }
+    return null;
+  }
+
+  let highlightPulseTimer = null;
+  let highlightPulseEl = null;
+  function clearHighlightPulse() {
+    if (highlightPulseTimer) {
+      clearTimeout(highlightPulseTimer);
+      highlightPulseTimer = null;
+    }
+    if (highlightPulseEl) {
+      highlightPulseEl.classList.remove("hl-mark-pulse");
+      highlightPulseEl = null;
+    }
+  }
+
+  function scrollAndPulseHighlightMark(mark) {
+    if (!mark) return;
+    clearHighlightPulse();
+    if (typeof mark.scrollIntoView === "function") {
+      mark.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    mark.classList.remove("hl-mark-pulse");
+    // Force reflow so re-jumping to the same highlight restarts the pulse.
+    void mark.offsetWidth;
+    mark.classList.add("hl-mark-pulse");
+    highlightPulseEl = mark;
+    highlightPulseTimer = setTimeout(() => {
+      mark.classList.remove("hl-mark-pulse");
+      if (highlightPulseEl === mark) highlightPulseEl = null;
+      highlightPulseTimer = null;
+    }, 1400);
+  }
+
+  function showHighlightFallback(highlight, highlightId) {
+    const banner = $("reader-hl-fallback");
+    if (!banner) return;
+    state.unmatchedHighlightId = highlightId != null ? highlightId : null;
+    const msgEl = $("reader-hl-fallback-msg");
+    if (msgEl) msgEl.textContent = tr("highlightNotFound");
+    const quoteEl = $("reader-hl-fallback-quote");
+    if (quoteEl) {
+      const quote =
+        highlight && typeof highlight.quote === "string"
+          ? highlight.quote.trim()
+          : "";
+      if (quote) {
+        quoteEl.textContent = quote;
+        quoteEl.setAttribute(
+          "data-color",
+          normalizeHighlightColor(highlight.color),
+        );
+        quoteEl.classList.remove("hidden");
+      } else {
+        quoteEl.textContent = "";
+        quoteEl.classList.add("hidden");
+      }
+    }
+    banner.classList.remove("hidden");
+  }
+
+  function hideHighlightFallback() {
+    state.unmatchedHighlightId = null;
+    const banner = $("reader-hl-fallback");
+    if (banner) banner.classList.add("hidden");
+  }
+
+  function openHighlightNoteSheet(highlights) {
+    const sheet = $("highlight-note-sheet");
+    const body = $("hl-note-sheet-body");
+    if (!sheet || !body || !Array.isArray(highlights) || !highlights.length) {
+      return;
+    }
+    $("more-sheet").classList.add("hidden");
+    $("integration-sheet").classList.add("hidden");
+    $("typography-sheet").classList.add("hidden");
+    const moreBtn = $("btn-more");
+    if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
+    const typoBtn = $("reader-typo-btn");
+    if (typoBtn) typoBtn.setAttribute("aria-expanded", "false");
+
+    body.innerHTML = highlights
+      .map((hl) => {
+        const color = escapeHtml(normalizeHighlightColor(hl.color));
+        const quote = (hl.quote || "").trim();
+        const note = (hl.note || "").trim();
+        return `<div class="hl-note-item">
+          ${quote ? `<blockquote class="hl-note-quote" data-color="${color}">${escapeHtml(quote)}</blockquote>` : ""}
+          <p class="hl-note-text">${escapeHtml(note)}</p>
+        </div>`;
+      })
+      .join("");
+    $("sheet-backdrop").classList.remove("hidden");
+    sheet.classList.remove("hidden");
+  }
+
   function renderReader() {
     const a = state.currentArticle;
     if (!a) return;
@@ -1991,6 +3542,45 @@
          <p class="reader-title-tr">${escapeHtml(trTitle)}</p>`
       : `<h1 class="reader-title">${escapeHtml(primaryTitle)}</h1>`;
 
+    let mergedBannerHtml = "";
+    if (
+      a.articleKind === "ai_merged" &&
+      Array.isArray(a.mergedSources) &&
+      a.mergedSources.length > 0
+    ) {
+      const sourceItemsHtml = a.mergedSources
+        .map((src, idx) => {
+          const srcTitle = (src.title || "").trim() || tr("untitled");
+          const srcFeed = (src.feedTitle || "").trim();
+          const feedSpan = srcFeed
+            ? `<span class="reader-merged-source-feed">${escapeHtml(srcFeed)}</span>`
+            : "";
+          const titleSpan = `<span class="reader-merged-source-title">${escapeHtml(srcTitle)}</span>`;
+          const textWrap = `<span class="reader-merged-source-text">${feedSpan}${titleSpan}</span>`;
+          if (src.articleId != null) {
+            const pos = src.position != null ? src.position : idx + 1;
+            return `<li><a class="reader-merged-source-link" href="papr://article/${escapeHtml(String(src.articleId))}" data-ai-position="${escapeHtml(String(pos))}">${textWrap}<svg class="reader-merged-source-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6" /></svg></a></li>`;
+          }
+          const extUrl = typeof src.url === "string" ? src.url.trim() : "";
+          if (extUrl && /^https?:\/\//i.test(extUrl)) {
+            return `<li><a class="reader-merged-source-link is-external" href="${escapeHtml(extUrl)}" target="_blank" rel="noopener noreferrer">${textWrap}<svg class="reader-merged-source-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" /></svg></a></li>`;
+          }
+          return `<li><button type="button" class="reader-merged-source-link is-unavailable" data-unavailable-source="true">${textWrap}</button></li>`;
+        })
+        .join("");
+      mergedBannerHtml = `<section class="reader-merged-banner">
+        <div class="reader-merged-head">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="12 2 2 7 12 12 22 7 12 2" />
+            <polyline points="2 17 12 22 22 17" />
+            <polyline points="2 12 12 17 22 12" />
+          </svg>
+          <span>${escapeHtml(tr("mergedBanner", { count: a.mergedSources.length }))}</span>
+        </div>
+        <ul class="reader-merged-sources">${sourceItemsHtml}</ul>
+      </section>`;
+    }
+
     let summaryHtml = "";
     if (a.aiSummary && a.aiSummary.trim()) {
       summaryHtml = `<section class="ai-summary-card">
@@ -2008,6 +3598,8 @@
     const bylineParts = [];
     if (a.author) bylineParts.push(escapeHtml(a.author));
     if (a.publishedAt) bylineParts.push(escapeHtml(relTime(a.publishedAt)));
+    const bylineDur = formatDurationBadge(a.durationSecs);
+    if (bylineDur) bylineParts.push(escapeHtml(bylineDur));
     if (mode === "bilingual") {
       bylineParts.push(
         `<span class="reader-badge">${escapeHtml(tr("bilingualBadge"))}</span>`,
@@ -2018,15 +3610,115 @@
       );
     }
 
+    const audioEnc = findAudioEnclosure(a);
+    let podcastPlayerHtml = "";
+    if (audioEnc) {
+      podcastPlayerHtml = `<section id="podcast-inline-player" class="podcast-player-card" data-article-id="${a.id}" aria-label="${escapeHtml(tr("podcast"))}">
+        <div class="podcast-scrubber-wrap">
+          <input type="range" class="podcast-scrubber" min="0" max="100" value="0" step="1" aria-label="${escapeHtml(tr("podcastScrub"))}" />
+          <div class="podcast-time-row">
+            <span class="podcast-time-elapsed">0:00</span>
+            <span class="podcast-sync-status hidden"></span>
+            <span class="podcast-time-remaining">--:--</span>
+          </div>
+        </div>
+        <div class="podcast-controls-row">
+          <button type="button" class="podcast-speed-btn" aria-label="${escapeHtml(tr("podcastSpeed"))}">${escapeHtml(formatRateLabel(podcastState.rate))}</button>
+          <div class="podcast-transport">
+            <button type="button" class="podcast-seek-btn" data-seek-delta="-15" aria-label="${escapeHtml(tr("podcastSeekBack"))}">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                <path d="M3 3v5h5" />
+              </svg>
+              <span class="podcast-seek-label">-15s</span>
+            </button>
+            <button type="button" class="podcast-play-btn" aria-label="${escapeHtml(tr("podcastPlay"))}" aria-pressed="false">${PLAY_SVG}</button>
+            <button type="button" class="podcast-seek-btn" data-seek-delta="30" aria-label="${escapeHtml(tr("podcastSeekForward"))}">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-3-6.7L21 8" />
+                <path d="M21 3v5h-5" />
+              </svg>
+              <span class="podcast-seek-label">+30s</span>
+            </button>
+          </div>
+          <span class="podcast-indicator-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 18v-6a9 9 0 0 1 18 0v6" />
+              <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z" />
+            </svg>
+          </span>
+        </div>
+        <div class="podcast-error-bar hidden" role="alert">
+          <span class="podcast-error-text"></span>
+          <button type="button" class="podcast-retry-btn">${escapeHtml(tr("retry"))}</button>
+        </div>
+      </section>`;
+    }
+
+    const hasGuide = Boolean(a.podcastGuide && a.podcastGuide.trim());
+    const hasDeepRead = Boolean(a.podcastDeepRead && a.podcastDeepRead.trim());
+    const hasStudyTabs = hasGuide || hasDeepRead;
+    let activeTab = state.podcastTab || "show-notes";
+    if (activeTab === "episode-guide" && !hasGuide) activeTab = "show-notes";
+    if (activeTab === "deep-read" && !hasDeepRead) activeTab = "show-notes";
+    state.podcastTab = activeTab;
+
+    let studyTabsHtml = "";
+    if (hasStudyTabs) {
+      const tabs = [{ key: "show-notes", label: tr("podcastShowNotes") }];
+      if (hasGuide) {
+        tabs.push({ key: "episode-guide", label: tr("podcastEpisodeGuide") });
+      }
+      if (hasDeepRead) {
+        tabs.push({ key: "deep-read", label: tr("podcastDeepRead") });
+      }
+      studyTabsHtml = `<nav class="podcast-study-tabs" role="tablist" aria-label="${escapeHtml(tr("podcast"))}">${tabs
+        .map(
+          (t) =>
+            `<button type="button" role="tab" class="podcast-study-tab${t.key === activeTab ? " is-active" : ""}" data-podcast-tab="${t.key}" aria-selected="${t.key === activeTab ? "true" : "false"}">${escapeHtml(t.label)}</button>`,
+        )
+        .join("")}</nav>`;
+    }
+
+    let mainContentHtml = "";
+    if (activeTab === "episode-guide" && hasGuide) {
+      mainContentHtml = `<div class="podcast-study-body" data-study-panel="episode-guide">${linkifyTimestampsInHtml(renderMarkdown(a.podcastGuide))}</div>`;
+    } else if (activeTab === "deep-read" && hasDeepRead) {
+      mainContentHtml = `<div class="podcast-study-body" data-study-panel="deep-read">${linkifyTimestampsInHtml(renderMarkdown(a.podcastDeepRead))}</div>`;
+    } else {
+      const finalBodyHtml = audioEnc
+        ? linkifyTimestampsInHtml(bodyHtml)
+        : bodyHtml;
+      mainContentHtml = `<div class="reader-content">${finalBodyHtml}</div>`;
+    }
+
     $("reader-article").innerHTML = `
       ${titleHtml}
       <div class="reader-byline">${bylineParts.join(" · ")}</div>
+      ${podcastPlayerHtml}
+      ${mergedBannerHtml}
       ${summaryHtml}
-      <div class="reader-content">${bodyHtml}</div>
+      ${studyTabsHtml}
+      ${mainContentHtml}
     `;
+
+    updateInlinePodcastPlayerUi();
+    updateMiniPlayerUi();
+    const contentEl = $("reader-article").querySelector(".reader-content");
+    if (contentEl && state.articleHighlights.length > 0) {
+      applyInlineHighlights(contentEl, state.articleHighlights);
+    }
+    if (
+      state.unmatchedHighlightId != null &&
+      contentEl &&
+      findHighlightMark(contentEl, state.unmatchedHighlightId)
+    ) {
+      hideHighlightFallback();
+    }
 
     updateReaderBarLabels();
     updateReaderNav();
+    updateReaderReturnPill();
     updateReaderScrollUi();
   }
 
@@ -2227,6 +3919,8 @@
   const starMutSeq = new Map();
   const readLaterMutSeq = new Map();
 
+  const READER_NAV_STACK_MAX = 10;
+
   // True while our own history entry (pushed when the reader opens) is on the
   // stack. Seeded from history.state so a reload with the reader open still
   // knows to pop it. `closeReader` and `popstate` both clear it exactly once,
@@ -2237,14 +3931,188 @@
   // Whether *this* page load pushed that entry. After a reload it did not, so
   // history.back() would leave the app instead of popping our own entry.
   let readerEntryPushed = false;
+  // Number of reader history entries pushed in this session (1 for the root
+  // reader open, +1 per citation hop).
+  let readerHistoryDepth = readerHistoryEntry ? 1 : 0;
+  // Count of programmatic history.back()/go() calls initiated by our UI buttons
+  // so the matching async popstate events do not double-pop `readerNavStack`.
+  let readerPendingBacks = 0;
 
-  function renderReaderError(id, msg) {
+  function updateReaderReturnPill() {
+    const bar = $("reader-return-bar");
+    const pill = $("reader-return-pill");
+    const labelEl = $("reader-return-label");
+    if (!bar || !pill || !labelEl) return;
+    const top = state.readerNavStack[state.readerNavStack.length - 1] || null;
+    if (!top) {
+      bar.classList.add("hidden");
+      labelEl.textContent = "";
+      pill.removeAttribute("title");
+      pill.removeAttribute("aria-label");
+      return;
+    }
+    const sourceTitle =
+      (top.title || "").trim() ||
+      (top.type === "briefing" ? tr("briefing") : tr("untitled"));
+    const label = tr("backToSource", { title: sourceTitle });
+    labelEl.textContent = label;
+    pill.title = label;
+    pill.setAttribute("aria-label", label);
+    bar.classList.remove("hidden");
+  }
+
+  function pushReaderNavFrame(frame) {
+    state.readerNavStack = [
+      ...state.readerNavStack.slice(-(READER_NAV_STACK_MAX - 1)),
+      frame,
+    ];
+    updateReaderReturnPill();
+  }
+
+  function clearReaderNavStack() {
+    if (state.readerNavStack.length === 0) return;
+    state.readerNavStack = [];
+    updateReaderReturnPill();
+  }
+
+  function handleReaderCitationJump(targetId, linkEl) {
+    const a = state.currentArticle;
+    if (!a || targetId === a.id) return;
+    if (a.articleKind === "ai_merged") {
+      const sources = Array.isArray(a.mergedSources) ? a.mergedSources : [];
+      if (!sources.some((s) => s.articleId === targetId)) {
+        const position = Number(linkEl?.getAttribute("data-ai-position") ?? 0);
+        const snapshot =
+          sources.find((s) => s.position === position)?.url ?? null;
+        if (snapshot && /^https?:\/\//i.test(snapshot.trim())) {
+          window.open(snapshot.trim(), "_blank", "noopener,noreferrer");
+        } else {
+          showToast(tr("sourceUnavailable"));
+        }
+        return;
+      }
+    }
+    pushReaderNavFrame({
+      type: "article",
+      articleId: a.id,
+      title: (a.title || "").trim() || tr("untitled"),
+      scrollTop: $("reader-scroll").scrollTop || 0,
+      isMergedDigest: a.articleKind === "ai_merged",
+    });
+    const nextDepth = readerHistoryDepth + 1;
+    try {
+      window.history.pushState(
+        { paprReader: targetId, paprNavDepth: nextDepth },
+        "",
+      );
+      readerHistoryEntry = true;
+      readerEntryPushed = true;
+      readerHistoryDepth = nextDepth;
+    } catch {}
+    openArticle(targetId, { preserveStack: true, historyMode: "pushed" });
+  }
+
+  function jumpFromBriefingToArticle(targetId) {
+    const activeBriefing =
+      state.briefings.find((b) => b.id === state.briefingId) || null;
+    const title =
+      (activeBriefing && activeBriefing.title && activeBriefing.title.trim()) ||
+      tr("briefing");
+    const scrollTop = $("briefing-content").scrollTop || 0;
+    pushReaderNavFrame({
+      type: "briefing",
+      title,
+      scrollTop,
+    });
+    state.briefingOpen = false;
+    $("briefing-view").classList.remove("active");
+    renderDrawer();
+    $("reader-view").classList.add("active");
+    const nextDepth = 1;
+    try {
+      window.history.pushState(
+        { paprReader: targetId, paprNavDepth: nextDepth },
+        "",
+      );
+      readerHistoryEntry = true;
+      readerEntryPushed = true;
+      readerHistoryDepth = nextDepth;
+    } catch {}
+    openArticle(targetId, { preserveStack: true, historyMode: "pushed" });
+  }
+
+  function stepBackReader(fromHistory) {
+    if (state.readerNavStack.length === 0) {
+      closeReader(fromHistory);
+      return;
+    }
+    const frame = state.readerNavStack[state.readerNavStack.length - 1];
+    state.readerNavStack = state.readerNavStack.slice(0, -1);
+    updateReaderReturnPill();
+
+    if (frame.type === "briefing") {
+      openSeq += 1;
+      closeAllSheets();
+      $("reader-view").classList.remove("active");
+      state.currentArticle = null;
+      updateReaderScrollUi();
+      const pushed = readerEntryPushed;
+      readerHistoryEntry = false;
+      readerEntryPushed = false;
+      readerHistoryDepth = 0;
+
+      state.briefingOpen = true;
+      $("briefing-view").classList.add("active");
+      renderDrawer();
+      const content = $("briefing-content");
+      if (!content.innerHTML) renderBriefing();
+      content.scrollTop = frame.scrollTop || 0;
+
+      if (!fromHistory && pushed) {
+        readerPendingBacks += 1;
+        try {
+          window.history.back();
+        } catch {
+          readerPendingBacks = Math.max(0, readerPendingBacks - 1);
+        }
+      }
+      return;
+    }
+
+    readerHistoryDepth = Math.max(1, readerHistoryDepth - 1);
+    openArticle(frame.articleId, {
+      preserveStack: true,
+      historyMode: "none",
+      restoreScrollTop: frame.scrollTop || 0,
+    });
+    if (!fromHistory && readerEntryPushed) {
+      readerPendingBacks += 1;
+      try {
+        window.history.back();
+      } catch {
+        readerPendingBacks = Math.max(0, readerPendingBacks - 1);
+      }
+    }
+  }
+
+  function handleReaderBack() {
+    if (state.readerNavStack.length > 0) {
+      stepBackReader(false);
+    } else {
+      closeReader(false);
+    }
+  }
+
+  function renderReaderError(id, msg, options) {
     state.readerError = msg;
     state.currentArticle = null;
+    state.articleHighlights = [];
     state.translating = false;
     state.summarizing = false;
+    hideHighlightFallback();
     closeAllSheets();
     updateReaderNav();
+    updateReaderReturnPill();
     for (const [btnId, cls] of [
       ["btn-translate", "is-active"],
       ["btn-summarize", "is-active"],
@@ -2268,19 +4136,50 @@
     </div>`;
     const btn = $("reader-retry-btn");
     if (btn) {
-      btn.addEventListener("click", () => openArticle(id));
+      btn.addEventListener("click", () =>
+        openArticle(id, {
+          ...options,
+          preserveStack: true,
+          historyMode: "none",
+        }),
+      );
     }
   }
 
-  async function openArticle(id) {
+  async function openArticle(id, options = {}) {
+    const {
+      preserveStack = false,
+      historyMode = "auto",
+      restoreScrollTop = 0,
+    } = options;
     const seq = ++openSeq;
+    const rawTargetId =
+      options && options.targetHighlightId != null
+        ? Number(options.targetHighlightId)
+        : null;
+    const targetHighlightId =
+      rawTargetId != null && !Number.isNaN(rawTargetId) ? rawTargetId : null;
     state.lastArticleId = id;
     state.readerError = null;
+    hideHighlightFallback();
+    clearHighlightPulse();
+    if (!preserveStack) {
+      clearReaderNavStack();
+    }
     try {
-      const detail = await apiFetch(`/api/articles/${id}`);
+      const [detail, highlights] = await Promise.all([
+        apiFetch(`/api/articles/${id}`),
+        apiFetch(`/api/articles/${id}/highlights`).catch(() => []),
+      ]);
       if (seq !== openSeq) return;
       const wasOpen = $("reader-view").classList.contains("active");
+      const prevId = state.currentArticle ? state.currentArticle.id : null;
+      const shouldMarkRead = !detail.isRead;
       state.currentArticle = detail;
+      if (prevId !== detail.id) {
+        state.podcastTab = "show-notes";
+      }
+      state.articleHighlights = Array.isArray(highlights) ? highlights : [];
       state.translationMode = detail.translatedHtml
         ? hasTranslatedBlocks(detail)
           ? "bilingual"
@@ -2288,32 +4187,67 @@
         : "original";
       state.translating = false;
       state.summarizing = false;
-      $("reader-scroll").scrollTop = 0;
-      updateReaderScrollUi();
+      if (shouldMarkRead) {
+        patchLocalArticle(id, { isRead: true });
+      }
       $("reader-view").classList.add("active");
-      // One history entry per reader *session*: the first open pushes, then
-      // prev/next navigate inside the same entry so system back closes the
-      // reader instead of leaving the app.
-      if (!wasOpen && !readerHistoryEntry) {
-        try {
-          window.history.pushState({ paprReader: detail.id }, "");
-          readerHistoryEntry = true;
-          readerEntryPushed = true;
-        } catch {}
-      } else if (readerHistoryEntry) {
-        // Prev/next reuses the session's entry — point it at the article now
-        // on screen, so a reload reopens this one, not the first opened.
-        try {
-          window.history.replaceState({ paprReader: detail.id }, "");
-        } catch {}
+      if (findAudioEnclosure(detail)) {
+        void fetchAndReconcilePlaybackPosition(detail.id, detail.durationSecs);
+      }
+      // One history entry per plain reader *session*: the first open pushes,
+      // then prev/next navigate inside the same entry so system back closes
+      // the reader instead of leaving the app. Citation hops push their own
+      // entries before calling openArticle with historyMode: "pushed".
+      if (historyMode === "auto") {
+        if (!wasOpen && !readerHistoryEntry) {
+          try {
+            window.history.pushState(
+              { paprReader: detail.id, paprNavDepth: 0 },
+              "",
+            );
+            readerHistoryEntry = true;
+            readerEntryPushed = true;
+            readerHistoryDepth = 1;
+          } catch {}
+        } else if (readerHistoryEntry) {
+          // Prev/next reuses the session's entry — point it at the article now
+          // on screen, so a reload reopens this one, not the first opened.
+          try {
+            window.history.replaceState(
+              { paprReader: detail.id, paprNavDepth: 0 },
+              "",
+            );
+          } catch {}
+        }
       }
       renderReader();
 
-      if (!detail.isRead) {
+      if (targetHighlightId != null) {
+        const contentEl = $("reader-article").querySelector(".reader-content");
+        const match = contentEl
+          ? findHighlightMark(contentEl, targetHighlightId)
+          : null;
+        if (match) {
+          scrollAndPulseHighlightMark(match);
+          updateReaderScrollUi();
+        } else {
+          $("reader-scroll").scrollTop = 0;
+          updateReaderScrollUi();
+          const fallbackHl =
+            state.articleHighlights.find((h) => h.id === targetHighlightId) ||
+            state.highlights.find((h) => h.id === targetHighlightId) ||
+            null;
+          showHighlightFallback(fallbackHl, targetHighlightId);
+        }
+      } else {
+        $("reader-scroll").scrollTop = restoreScrollTop || 0;
+        updateReaderScrollUi();
+      }
+
+      if (shouldMarkRead) {
         const mutSeq = (readMutSeq.get(id) || 0) + 1;
         readMutSeq.set(id, mutSeq);
-        patchLocalArticle(id, { isRead: true });
-        renderReader();
+
         apiFetch(`/api/articles/${id}/read`, {
           method: "POST",
           body: JSON.stringify({ read: true }),
@@ -2333,14 +4267,15 @@
         const msg = formatApiError(e);
         const wasOpen = $("reader-view").classList.contains("active");
         $("reader-view").classList.add("active");
-        if (!wasOpen && !readerHistoryEntry) {
+        if (historyMode === "auto" && !wasOpen && !readerHistoryEntry) {
           try {
-            window.history.pushState({ paprReader: id }, "");
+            window.history.pushState({ paprReader: id, paprNavDepth: 0 }, "");
             readerHistoryEntry = true;
             readerEntryPushed = true;
+            readerHistoryDepth = 1;
           } catch {}
         }
-        renderReaderError(id, msg);
+        renderReaderError(id, msg, options);
       }
     }
   }
@@ -2398,14 +4333,21 @@
     // reader. Navigation inside an open reader is unaffected — every
     // openArticle call bumps openSeq itself.
     openSeq += 1;
+    clearHighlightPulse();
+    hideHighlightFallback();
     closeAllSheets();
+    clearReaderNavStack();
     $("reader-view").classList.remove("active");
     state.currentArticle = null;
+    state.articleHighlights = [];
+    updateMiniPlayerUi();
     updateReaderScrollUi();
     const hadEntry = readerHistoryEntry;
     const pushed = readerEntryPushed;
+    const depth = readerHistoryDepth;
     readerHistoryEntry = false;
     readerEntryPushed = false;
+    readerHistoryDepth = 0;
     // Pop our own entry so the stack never keeps a dangling one. Skipped when
     // the browser already popped it (system back), otherwise back would leave
     // the app. After a reload the entry came from the previous page load, so
@@ -2413,11 +4355,18 @@
     if (hadEntry && !fromHistory) {
       try {
         if (pushed) {
-          window.history.back();
+          readerPendingBacks += 1;
+          if (depth > 1) {
+            window.history.go(-depth);
+          } else {
+            window.history.back();
+          }
         } else {
           window.history.replaceState(null, "", window.location.pathname);
         }
-      } catch {}
+      } catch {
+        readerPendingBacks = Math.max(0, readerPendingBacks - 1);
+      }
     }
   }
 
@@ -2428,7 +4377,9 @@
   function restoreReader() {
     const entryId = window.history.state && window.history.state.paprReader;
     if (!state.currentArticle) {
-      if (entryId != null) openArticle(entryId);
+      if (entryId != null) {
+        openArticle(entryId, { preserveStack: true, historyMode: "none" });
+      }
       return;
     }
     $("reader-view").classList.add("active");
@@ -2531,7 +4482,7 @@
   const MOBILE_FONT_PROBE_BASES = ["monospace", "serif", "sans-serif"];
   const MOBILE_FONT_PROBE_TEXT = "mmmmmmmmmmlli10测试漢字";
   const mobileFontAvailabilityCache = new Map();
-  let mobileFontProbeCtx = undefined;
+  let mobileFontProbeCtx;
   let mobileFontProbeBaseWidths = null;
 
   function sanitizeCustomFont(raw) {
@@ -2785,6 +4736,8 @@
     $("more-sheet").classList.add("hidden");
     $("integration-sheet").classList.add("hidden");
     $("typography-sheet").classList.add("hidden");
+    const hlNoteSheet = $("highlight-note-sheet");
+    if (hlNoteSheet) hlNoteSheet.classList.add("hidden");
     const moreBtn = $("btn-more");
     if (moreBtn) moreBtn.setAttribute("aria-expanded", "false");
     const typoBtn = $("reader-typo-btn");
@@ -3008,7 +4961,10 @@
         state.readerError &&
         state.lastArticleId != null
       ) {
-        await openArticle(state.lastArticleId);
+        await openArticle(state.lastArticleId, {
+          preserveStack: true,
+          historyMode: "none",
+        });
       }
     } finally {
       reconnectingInFlight = false;
@@ -3607,7 +5563,7 @@
         sourceParts.push(h.articleTitle || tr("untitled"));
         const sourceLabel = sourceParts.join(" · ");
         const timeStr = relTime(h.createdAt);
-        return `<button type="button" class="highlight-card" data-article-id="${escapeHtml(h.articleId)}">
+        return `<button type="button" class="highlight-card" data-article-id="${escapeHtml(h.articleId)}" data-highlight-id="${escapeHtml(h.id)}">
           <blockquote class="highlight-quote" data-color="${color}">${escapeHtml(h.quote || "")}</blockquote>
           ${noteHtml}
           <div class="highlight-meta">
@@ -3640,7 +5596,7 @@
       if (toggleBtn) {
         e.stopPropagation();
         const fid = toggleBtn.getAttribute("data-folder-id");
-        const nextCollapsed = !Boolean(state.collapsedFolders[fid]);
+        const nextCollapsed = !state.collapsedFolders[fid];
         if (nextCollapsed) {
           state.collapsedFolders[fid] = true;
         } else {
@@ -3753,11 +5709,18 @@
       if (!card) return;
       const articleId = Number(card.getAttribute("data-article-id"));
       if (Number.isNaN(articleId)) return;
+      const rawHlId = card.getAttribute("data-highlight-id");
+      const targetHighlightId =
+        rawHlId !== null && rawHlId !== "" && !Number.isNaN(Number(rawHlId))
+          ? Number(rawHlId)
+          : null;
+      const openOpts =
+        targetHighlightId != null ? { targetHighlightId } : undefined;
       hideHighlights();
       if (highlightsBackPending) {
-        highlightsPendingNav = () => openArticle(articleId);
+        highlightsPendingNav = () => openArticle(articleId, openOpts);
       } else {
-        openArticle(articleId);
+        openArticle(articleId, openOpts);
       }
     });
     $("briefing-generate").addEventListener("click", generateBriefing);
@@ -3772,7 +5735,8 @@
           renderBriefingControls();
         });
       });
-    // `papr://article/<id>` citations jump to the article in the mobile reader.
+    // `papr://article/<id>` citations jump to the article in the mobile reader
+    // while keeping the briefing on `readerNavStack` so Back returns to it.
     $("briefing-content").addEventListener("click", (e) => {
       const a = e.target.closest && e.target.closest("a[href]");
       if (!a) return;
@@ -3780,14 +5744,7 @@
       const m = /^papr:\/\/article\/(\d+)$/i.exec(href);
       if (!m) return;
       e.preventDefault();
-      hideBriefing();
-      // A button close pops its entry asynchronously; the article must push
-      // only after that pop, or the pop would land on the article entry.
-      if (briefingBackPending) {
-        briefingPendingNav = () => openArticle(Number(m[1]));
-      } else {
-        openArticle(Number(m[1]));
-      }
+      jumpFromBriefingToArticle(Number(m[1]));
     });
     $("dedup-cancel-btn").addEventListener("click", cancelDedup);
 
@@ -3798,7 +5755,8 @@
       searchTimer = setTimeout(() => loadArticles(true), 250);
     });
 
-    $("back-btn").addEventListener("click", () => closeReader(false));
+    $("back-btn").addEventListener("click", handleReaderBack);
+    $("reader-return-pill").addEventListener("click", handleReaderBack);
 
     $("reader-prev-btn").addEventListener("click", () => goAdjacentArticle(-1));
     $("reader-next-btn").addEventListener("click", () => goAdjacentArticle(1));
@@ -3815,10 +5773,82 @@
       if (document.visibilityState === "visible") restoreReader();
     });
 
-    // System/Android back: close the reader rather than leaving the app. The
-    // entry is ours only when state.paprReader is set; anything else is the
-    // user navigating back out of the app.
+    // System/Android back: step through `readerNavStack` or close the reader
+    // rather than leaving the app. The entry is ours only when state.paprReader
+    // is set; anything else is the user navigating back out of the app.
     window.addEventListener("popstate", (e) => {
+      const inEntry = Boolean(e.state && e.state.paprReader);
+      const inBriefing = Boolean(e.state && e.state.paprBriefing);
+      const inHighlights = Boolean(e.state && e.state.paprHighlights);
+
+      if (readerPendingBacks > 0) {
+        readerPendingBacks -= 1;
+        readerHistoryEntry = inEntry;
+        briefingHistoryEntry = inBriefing;
+        highlightsHistoryEntry = inHighlights;
+        return;
+      }
+
+      const steppedForwardInReader =
+        inEntry &&
+        typeof e.state.paprNavDepth === "number" &&
+        e.state.paprNavDepth > readerHistoryDepth;
+      if (
+        state.readerNavStack.length > 0 &&
+        $("reader-view").classList.contains("active") &&
+        !steppedForwardInReader
+      ) {
+        stepBackReader(true);
+        readerHistoryEntry = inEntry;
+        briefingHistoryEntry = inBriefing;
+        highlightsHistoryEntry = inHighlights;
+        return;
+      }
+
+      const forwardId = inEntry ? Number(e.state.paprReader) : null;
+      const showingId = state.currentArticle ? state.currentArticle.id : null;
+      if (
+        steppedForwardInReader &&
+        forwardId != null &&
+        forwardId !== showingId
+      ) {
+        // Browser forward onto a later reader entry: keep what is on screen as
+        // the next back frame, then show the forward target.
+        if (state.currentArticle) {
+          const cur = state.currentArticle;
+          pushReaderNavFrame({
+            type: "article",
+            articleId: cur.id,
+            title: (cur.title || "").trim() || tr("untitled"),
+            scrollTop: $("reader-scroll").scrollTop || 0,
+            isMergedDigest: cur.articleKind === "ai_merged",
+          });
+        } else if (state.briefingOpen) {
+          const activeBriefing =
+            state.briefings.find((b) => b.id === state.briefingId) || null;
+          pushReaderNavFrame({
+            type: "briefing",
+            title:
+              (activeBriefing &&
+                activeBriefing.title &&
+                activeBriefing.title.trim()) ||
+              tr("briefing"),
+            scrollTop: $("briefing-content").scrollTop || 0,
+          });
+        }
+        if (state.briefingOpen) hideBriefing(true);
+        readerHistoryEntry = true;
+        readerEntryPushed = true;
+        readerHistoryDepth = Math.max(
+          readerHistoryDepth + 1,
+          typeof e.state.paprNavDepth === "number" ? e.state.paprNavDepth : 1,
+        );
+        briefingHistoryEntry = inBriefing;
+        highlightsHistoryEntry = inHighlights;
+        openArticle(forwardId, { preserveStack: true, historyMode: "none" });
+        return;
+      }
+
       const droppedBriefingEntry = briefingBackPending;
       briefingBackPending = false;
       const pendingNav = briefingPendingNav;
@@ -3827,11 +5857,9 @@
       highlightsBackPending = false;
       const pendingHlNav = highlightsPendingNav;
       highlightsPendingNav = null;
-      const inEntry = Boolean(e.state && e.state.paprReader);
       const wasOurs = readerHistoryEntry;
       readerHistoryEntry = inEntry;
       // Same pattern for the briefing view.
-      const inBriefing = Boolean(e.state && e.state.paprBriefing);
       const wasBriefing = briefingHistoryEntry;
       briefingHistoryEntry = inBriefing;
       if (inBriefing) {
@@ -3840,7 +5868,6 @@
         hideBriefing(true);
       }
       // Same pattern for the highlights view.
-      const inHighlights = Boolean(e.state && e.state.paprHighlights);
       const wasHighlights = highlightsHistoryEntry;
       highlightsHistoryEntry = inHighlights;
       if (inHighlights) {
@@ -3850,7 +5877,15 @@
       }
       // Back/forward onto our entry (e.g. forward after closing) reopens the
       // reader; leaving it closes the reader instead of the app.
-      if (inEntry) restoreReader();
+      if (inEntry) {
+        const entryId = Number(e.state.paprReader);
+        const currentId = state.currentArticle ? state.currentArticle.id : null;
+        if (entryId !== currentId) {
+          openArticle(entryId, { preserveStack: true, historyMode: "none" });
+        } else {
+          restoreReader();
+        }
+      }
       // Close whenever our entry was left, not only when the view is already
       // showing: a restore fired above is still awaiting its article fetch, and
       // that fetch would otherwise pass the openSeq check and reopen the
@@ -3861,21 +5896,132 @@
     });
 
     // Never navigate the PWA away on an article link: in-app `papr://article/<id>`
-    // citations (in article bodies, merged digests, and AI summaries) open
-    // directly in the reader, while http(s) links open in a new tab.
+    // citations (in article bodies, merged digests, and AI summaries) push onto
+    // `readerNavStack` and open directly in the reader, while http(s) links open
+    // in a new tab.
     $("reader-article").addEventListener("click", (e) => {
+      const target = e.target;
+      if (target && target.closest) {
+        const playBtn = target.closest(".podcast-play-btn");
+        if (playBtn) {
+          togglePodcastPlay(state.currentArticle);
+          return;
+        }
+        const seekBtn = target.closest(".podcast-seek-btn[data-seek-delta]");
+        if (seekBtn) {
+          const delta = Number(seekBtn.getAttribute("data-seek-delta"));
+          if (Number.isFinite(delta)) {
+            seekPodcastBy(delta, state.currentArticle);
+          }
+          return;
+        }
+        const speedBtn = target.closest(".podcast-speed-btn");
+        if (speedBtn) {
+          cyclePodcastRate();
+          return;
+        }
+        const retryBtn = target.closest(".podcast-retry-btn");
+        if (retryBtn && state.currentArticle) {
+          const track = buildPodcastTrack(state.currentArticle);
+          if (track) {
+            loadPodcastTrack(track, { autoplay: true, forceReload: true });
+          }
+          return;
+        }
+        const tabBtn = target.closest(".podcast-study-tab[data-podcast-tab]");
+        if (tabBtn) {
+          const nextTab = tabBtn.getAttribute("data-podcast-tab");
+          if (nextTab && nextTab !== state.podcastTab) {
+            state.podcastTab = nextTab;
+            renderReader();
+          }
+          return;
+        }
+        const tsPill = target.closest(".podcast-ts-pill[data-podcast-start]");
+        if (tsPill) {
+          const secs = Number(tsPill.getAttribute("data-podcast-start"));
+          if (Number.isFinite(secs)) {
+            seekPodcastTo(secs, state.currentArticle);
+          }
+          return;
+        }
+      }
+
+      if (target instanceof Element) {
+        const noteMark = target.closest("mark.papr-hl[data-note]");
+        if (noteMark) {
+          const ids = noteMark.dataset.hlIds
+            ? noteMark.dataset.hlIds
+                .split(",")
+                .map((s) => Number(s))
+                .filter((n) => !Number.isNaN(n))
+            : [Number(noteMark.dataset.hlId)].filter((n) => !Number.isNaN(n));
+          const matched = state.articleHighlights.filter(
+            (h) => ids.includes(h.id) && h.note && h.note.trim(),
+          );
+          if (matched.length > 0) {
+            e.preventDefault();
+            e.stopPropagation();
+            openHighlightNoteSheet(matched);
+            return;
+          }
+        }
+        const unavailableBtn = target.closest("[data-unavailable-source]");
+        if (unavailableBtn) {
+          e.preventDefault();
+          showToast(tr("sourceUnavailable"));
+          return;
+        }
+      }
       const a = e.target.closest && e.target.closest("a[href]");
       if (!a) return;
       const href = (a.getAttribute("href") || "").trim();
       const paprMatch = /^papr:\/\/article\/(\d+)$/i.exec(href);
       if (paprMatch) {
         e.preventDefault();
-        openArticle(Number(paprMatch[1]));
+        handleReaderCitationJump(Number(paprMatch[1]), a);
         return;
       }
       if (!/^https?:\/\//i.test(href)) return;
       a.target = "_blank";
       a.rel = "noopener noreferrer";
+    });
+
+    $("reader-article").addEventListener("input", (e) => {
+      const scrubber =
+        e.target &&
+        e.target.classList &&
+        e.target.classList.contains("podcast-scrubber")
+          ? e.target
+          : null;
+      if (!scrubber) return;
+      const val = Number(scrubber.value);
+      const max = Number(scrubber.max) || 0;
+      const pct = max > 0 ? Math.min(100, Math.max(0, (val / max) * 100)) : 0;
+      scrubber.style.setProperty("--progress", `${pct.toFixed(1)}%`);
+      const card = $("podcast-inline-player");
+      if (card) {
+        const elapsedEl = card.querySelector(".podcast-time-elapsed");
+        if (elapsedEl) elapsedEl.textContent = formatClock(val);
+        const remEl = card.querySelector(".podcast-time-remaining");
+        if (remEl && max > 0) {
+          remEl.textContent = `-${formatClock(Math.max(0, max - val))}`;
+        }
+      }
+    });
+
+    $("reader-article").addEventListener("change", (e) => {
+      const scrubber =
+        e.target &&
+        e.target.classList &&
+        e.target.classList.contains("podcast-scrubber")
+          ? e.target
+          : null;
+      if (!scrubber) return;
+      const val = Number(scrubber.value);
+      if (Number.isFinite(val)) {
+        seekPodcastTo(val, state.currentArticle);
+      }
     });
 
     $("reader-scroll").addEventListener("scroll", updateReaderScrollUi, {
@@ -4125,6 +6271,15 @@
     $("sheet-backdrop").addEventListener("click", closeAllSheets);
     $("more-sheet-cancel").addEventListener("click", closeAllSheets);
     $("sheet-cancel").addEventListener("click", closeAllSheets);
+    if ($("hl-note-sheet-close")) {
+      $("hl-note-sheet-close").addEventListener("click", closeAllSheets);
+    }
+    if ($("reader-hl-fallback-close")) {
+      $("reader-hl-fallback-close").addEventListener(
+        "click",
+        hideHighlightFallback,
+      );
+    }
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
       if (!$("pair-sheet").classList.contains("hidden")) {
@@ -4134,7 +6289,9 @@
       } else if (
         !$("more-sheet").classList.contains("hidden") ||
         !$("integration-sheet").classList.contains("hidden") ||
-        !$("typography-sheet").classList.contains("hidden")
+        !$("typography-sheet").classList.contains("hidden") ||
+        ($("highlight-note-sheet") &&
+          !$("highlight-note-sheet").classList.contains("hidden"))
       ) {
         closeAllSheets();
       } else if ($("drawer").classList.contains("open")) {
@@ -4329,5 +6486,6 @@
   }
 
   initScrollActivity();
+  initPodcastAudioController();
   init();
 })();

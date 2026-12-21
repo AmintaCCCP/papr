@@ -39,6 +39,12 @@ pub enum SourceType {
     /// URL; the CSS selector recipe lives in `html_selector_recipes`.
     #[serde(rename = "html_selector")]
     HtmlSelector,
+    /// A local user-supplied script executed from Papr's `scripts` directory
+    /// (see `ingestion::custom_script`). The script writes an RSS, Atom, or
+    /// JSON Feed document to `stdout`; its configuration lives in
+    /// `custom_script_sources`.
+    #[serde(rename = "custom_script")]
+    CustomScript,
     /// A hidden per-folder / global virtual source holding AI-merged articles
     /// produced by the deduplication pipeline (`papr-internal://ai-dedup/…`).
     /// Never listed in the sidebar, never refreshed, never exported (see
@@ -62,9 +68,60 @@ impl SourceType {
             SourceType::Kuaishou => "kuaishou",
             SourceType::Rsshub => "rsshub",
             SourceType::HtmlSelector => "html_selector",
+            SourceType::CustomScript => "custom_script",
             SourceType::AiDedup => "ai_dedup",
         }
     }
+}
+
+/// Persisted configuration for a `custom_script` feed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScriptConfig {
+    /// Relative script path inside Papr's `scripts` directory (e.g. `portal.py`).
+    pub script_name: String,
+    /// Optional whitespace-delimited arguments passed to the script (no shell).
+    pub args: Option<String>,
+    /// Execution timeout in seconds (1..=60, default 30).
+    pub timeout_secs: u32,
+}
+
+/// One discovered script file inside Papr's `scripts` directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScriptEntry {
+    pub name: String,
+    pub extension: Option<String>,
+}
+
+/// Response for `list_custom_scripts`: opt-in status, resolved `scripts`
+/// directory path, and available script files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScriptListResponse {
+    pub enabled: bool,
+    pub scripts_dir: String,
+    pub scripts: Vec<CustomScriptEntry>,
+}
+
+/// One sample article shown in the custom script preview pane (at most 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScriptPreviewItem {
+    pub title: String,
+    pub url: Option<String>,
+    pub summary: Option<String>,
+    pub published_at: Option<String>,
+}
+
+/// Result of running and parsing a custom script during preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomScriptPreviewResponse {
+    pub feed_title: Option<String>,
+    pub site_url: Option<String>,
+    pub total_items: usize,
+    pub samples: Vec<CustomScriptPreviewItem>,
 }
 
 /// Persisted CSS selector recipe for an `html_selector` feed.
@@ -552,6 +609,17 @@ pub struct ArticleDetail {
     /// Cached AI-generated Intensive / Deep Read (精读) Markdown for podcast episodes.
     #[serde(default)]
     pub podcast_deep_read: Option<String>,
+}
+
+/// Persisted cross-device podcast playback position for an episode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackPosition {
+    pub article_id: i64,
+    pub position_secs: f64,
+    pub duration_secs: Option<f64>,
+    /// Unix epoch milliseconds of the last position update (latest wins).
+    pub updated_at: i64,
 }
 
 /// One podcast returned by the iTunes Search API.

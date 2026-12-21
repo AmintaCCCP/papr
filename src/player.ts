@@ -6,6 +6,7 @@
 // positions, Up Next queue, and sleep timer state.
 
 import { create } from "zustand";
+import * as api from "./api";
 
 export interface AudioTrack {
   kind: "audio";
@@ -53,6 +54,14 @@ const POSITIONS_KEY = "player.positions";
 const QUEUE_KEY = "player.queue";
 const MAX_SAVED_POSITIONS = 200;
 const NEAR_END_CLEAR_SECS = 15;
+const SERVER_SYNC_THROTTLE_MS = 10_000;
+
+interface StoredPosition {
+  positionSecs: number;
+  updatedAt: number;
+}
+
+const lastServerSyncAt = new Map<number, number>();
 
 interface PlayerState {
   track: Track | null;
@@ -92,8 +101,14 @@ interface PlayerState {
   setDuration: (duration: number) => void;
   seekTo: (seconds: number) => void;
   clearSeekTarget: () => void;
-  savePosition: (articleId: number, seconds: number, duration?: number) => void;
+  savePosition: (
+    articleId: number,
+    seconds: number,
+    duration?: number,
+    options?: { immediate?: boolean },
+  ) => void;
   getSavedPosition: (articleId: number) => number | null;
+  syncSavedPosition: (articleId: number) => Promise<number | null>;
   clearSavedPosition: (articleId: number) => void;
   enqueue: (track: AudioTrack) => void;
   enqueueNext: (track: AudioTrack) => void;
@@ -132,7 +147,7 @@ function loadAutoScroll(): boolean {
   return raw === null ? true : raw !== "false";
 }
 
-function loadPositions(): Record<string, number> {
+function loadPositions(): Record<string, StoredPosition> {
   try {
     const raw = localStorage.getItem(POSITIONS_KEY);
     if (!raw) return {};
@@ -140,10 +155,27 @@ function loadPositions(): Record<string, number> {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return {};
     }
-    const out: Record<string, number> = {};
+    const out: Record<string, StoredPosition> = {};
     for (const [k, v] of Object.entries(parsed)) {
       if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
-        out[k] = v;
+        out[k] = { positionSecs: v, updatedAt: 0 };
+      } else if (
+        v &&
+        typeof v === "object" &&
+        !Array.isArray(v) &&
+        typeof (v as StoredPosition).positionSecs === "number" &&
+        Number.isFinite((v as StoredPosition).positionSecs) &&
+        (v as StoredPosition).positionSecs >= 0
+      ) {
+        const ts =
+          typeof (v as StoredPosition).updatedAt === "number" &&
+          Number.isFinite((v as StoredPosition).updatedAt)
+            ? (v as StoredPosition).updatedAt
+            : 0;
+        out[k] = {
+          positionSecs: (v as StoredPosition).positionSecs,
+          updatedAt: ts,
+        };
       }
     }
     return out;
@@ -152,7 +184,7 @@ function loadPositions(): Record<string, number> {
   }
 }
 
-function writePositions(map: Record<string, number>): void {
+function writePositions(map: Record<string, StoredPosition>): void {
   try {
     const keys = Object.keys(map);
     if (keys.length > MAX_SAVED_POSITIONS) {
@@ -165,6 +197,33 @@ function writePositions(map: Record<string, number>): void {
   } catch {
     // Ignore storage quota errors.
   }
+}
+
+function pushPositionToBackend(
+  articleId: number,
+  seconds: number,
+  duration: number | undefined,
+  updatedAt: number,
+  immediate: boolean,
+): void {
+  let saveFn: typeof api.savePlaybackPosition | undefined;
+  try {
+    saveFn = api.savePlaybackPosition;
+  } catch {
+    return;
+  }
+  if (typeof saveFn !== "function") return;
+  const now = Date.now();
+  const prev = lastServerSyncAt.get(articleId) ?? 0;
+  if (!immediate && now - prev < SERVER_SYNC_THROTTLE_MS) {
+    return;
+  }
+  lastServerSyncAt.set(articleId, now);
+  const cleanDur =
+    duration !== undefined && Number.isFinite(duration) && duration > 0
+      ? duration
+      : null;
+  void saveFn(articleId, seconds, cleanDur, updatedAt).catch(() => {});
 }
 
 function loadQueue(): AudioTrack[] {
@@ -306,33 +365,102 @@ export const usePlayer = create<PlayerState>((set, get) => ({
     }));
   },
   clearSeekTarget: () => set({ seekTarget: null }),
-  savePosition: (articleId, seconds, duration) => {
+  savePosition: (articleId, seconds, duration, options) => {
     if (!Number.isFinite(seconds)) return;
     const key = String(articleId);
+    const now = Date.now();
     const map = loadPositions();
-    if (
-      seconds < 1 ||
-      (duration !== undefined &&
-        Number.isFinite(duration) &&
-        duration > 0 &&
-        seconds >= duration - NEAR_END_CLEAR_SECS)
-    ) {
+    const nearEnd =
+      duration !== undefined &&
+      Number.isFinite(duration) &&
+      duration > 0 &&
+      seconds >= duration - NEAR_END_CLEAR_SECS;
+    if (seconds < 1 || nearEnd) {
       if (key in map) {
         delete map[key];
         writePositions(map);
       }
+      pushPositionToBackend(articleId, seconds, duration, now, true);
       return;
     }
+    const floored = Math.floor(seconds);
     delete map[key];
-    map[key] = Math.floor(seconds);
+    map[key] = { positionSecs: floored, updatedAt: now };
     writePositions(map);
+    pushPositionToBackend(
+      articleId,
+      floored,
+      duration,
+      now,
+      Boolean(options?.immediate),
+    );
   },
   getSavedPosition: (articleId) => {
     const map = loadPositions();
-    const val = map[String(articleId)];
-    return typeof val === "number" && Number.isFinite(val) && val > 0
-      ? val
+    const entry = map[String(articleId)];
+    return entry &&
+      typeof entry.positionSecs === "number" &&
+      Number.isFinite(entry.positionSecs) &&
+      entry.positionSecs > 0
+      ? entry.positionSecs
       : null;
+  },
+  syncSavedPosition: async (articleId) => {
+    const key = String(articleId);
+    const map = loadPositions();
+    const local = map[key] ?? null;
+    let getFn: typeof api.getPlaybackPosition | undefined;
+    try {
+      getFn = api.getPlaybackPosition;
+    } catch {
+      return local && local.positionSecs > 0 ? local.positionSecs : null;
+    }
+    if (typeof getFn !== "function") {
+      return local && local.positionSecs > 0 ? local.positionSecs : null;
+    }
+    try {
+      const remote = await getFn(articleId);
+      if (
+        remote &&
+        Number.isFinite(remote.positionSecs) &&
+        remote.positionSecs > 0
+      ) {
+        const remotePos = Math.floor(remote.positionSecs);
+        const remoteTs = Number.isFinite(remote.updatedAt)
+          ? remote.updatedAt
+          : 0;
+        if (!local || remoteTs >= local.updatedAt) {
+          const latestMap = loadPositions();
+          delete latestMap[key];
+          latestMap[key] = { positionSecs: remotePos, updatedAt: remoteTs };
+          writePositions(latestMap);
+          return remotePos;
+        }
+        // Local is strictly newer — push it up to SQLite.
+        pushPositionToBackend(
+          articleId,
+          local.positionSecs,
+          undefined,
+          local.updatedAt,
+          true,
+        );
+        return local.positionSecs;
+      }
+      if (local && local.positionSecs > 0) {
+        // Server has no record; push local cache to SQLite so mobile can resume.
+        pushPositionToBackend(
+          articleId,
+          local.positionSecs,
+          undefined,
+          local.updatedAt || Date.now(),
+          true,
+        );
+        return local.positionSecs;
+      }
+      return null;
+    } catch {
+      return local && local.positionSecs > 0 ? local.positionSecs : null;
+    }
   },
   clearSavedPosition: (articleId) => {
     const key = String(articleId);
@@ -341,6 +469,7 @@ export const usePlayer = create<PlayerState>((set, get) => ({
       delete map[key];
       writePositions(map);
     }
+    pushPositionToBackend(articleId, 0, undefined, Date.now(), true);
   },
   enqueue: (track) =>
     set((s) => {

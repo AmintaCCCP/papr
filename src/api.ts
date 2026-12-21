@@ -14,6 +14,9 @@ import type {
   ArticlePreviewTranslation,
   ArticleQuery,
   ArticleSummary,
+  CustomScriptConfig,
+  CustomScriptListResponse,
+  CustomScriptPreviewResponse,
   DedupEvent,
   DiscoveryResult,
   EmbeddingIndexStatus,
@@ -34,6 +37,7 @@ import type {
   NewsletterInput,
   OllamaModelInfo,
   ParserTestResult,
+  PlaybackPosition,
   PodcastAsrConfig,
   PodcastAsrConfigInput,
   PodcastAsrProgressEvent,
@@ -169,6 +173,21 @@ export const updateHtmlSelectorRecipe = (
   feedId: number,
   recipe: HtmlSelectorRecipe,
 ) => invoke<Feed>("update_html_selector_recipe", { feedId, recipe });
+export const listCustomScripts = () =>
+  invoke<CustomScriptListResponse>("list_custom_scripts");
+export const previewCustomScriptFeed = (config: CustomScriptConfig) =>
+  invoke<CustomScriptPreviewResponse>("preview_custom_script_feed", { config });
+export const addCustomScriptFeed = (
+  title: string | null,
+  config: CustomScriptConfig,
+  folderId: number | null,
+) => invoke<Feed>("add_custom_script_feed", { title, config, folderId });
+export const getCustomScriptConfig = (feedId: number) =>
+  invoke<CustomScriptConfig>("get_custom_script_config", { feedId });
+export const updateCustomScriptConfig = (
+  feedId: number,
+  config: CustomScriptConfig,
+) => invoke<Feed>("update_custom_script_config", { feedId, config });
 /**
  * Discover feeds matching a query — curated directory + live page scrape.
  * `lang` is the UI language; the curated directory is scoped to it so the
@@ -179,6 +198,22 @@ export const searchFeedDirectory = (query: string, lang: string) =>
 /** Search Apple's iTunes Podcast directory for podcasts with RSS feeds. */
 export const searchPodcasts = (query: string, lang: string) =>
   invoke<PodcastSearchResult[]>("search_podcasts", { query, lang });
+/** Load the synced podcast playback position for an article from SQLite. */
+export const getPlaybackPosition = (articleId: number) =>
+  invoke<PlaybackPosition | null>("get_playback_position", { articleId });
+/** Persist (or near-end clear) a podcast playback position in SQLite. */
+export const savePlaybackPosition = (
+  articleId: number,
+  positionSecs: number,
+  durationSecs?: number | null,
+  updatedAt?: number,
+) =>
+  invoke<PlaybackPosition | null>("save_playback_position", {
+    articleId,
+    positionSecs,
+    durationSecs: durationSecs ?? null,
+    updatedAt: updatedAt ?? null,
+  });
 /** Fetch, parse, and cache a podcast episode's `<podcast:transcript>` cues. */
 export const fetchPodcastTranscript = (articleId: number) =>
   invoke<PodcastTranscriptResult>("fetch_podcast_transcript", { articleId });
@@ -761,8 +796,12 @@ export interface StorageStats {
   dbBytes: number;
   articleCount: number;
   feedCount: number;
+  mediaCacheBytes?: number;
+  mediaCacheFiles?: number;
 }
 export const storageStats = () => invoke<StorageStats>("storage_stats");
+export const clearMediaCache = () => invoke<number>("clear_media_cache");
+export const pruneMediaCache = () => invoke<number>("prune_media_cache");
 export const cleanupArticles = (days: number) =>
   invoke<number>("cleanup_articles", { days });
 export const vacuumDb = () => invoke<void>("vacuum_db");
