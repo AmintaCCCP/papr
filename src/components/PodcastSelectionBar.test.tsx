@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import { registerOverlayEscape } from "../lib/overlay";
 import { type AudioTrack, usePlayer } from "../player";
+import ConfirmDialog from "./ConfirmDialog";
 import PodcastSelectionBar from "./PodcastSelectionBar";
 
 vi.mock("../api", async (importOriginal) => {
@@ -34,9 +35,13 @@ const audioTrack: AudioTrack = {
 function SelectionHost({
   timestampSec = 5025,
   text = "Selected podcast phrase near right edge",
+  showDialog = false,
+  onCloseDialog = () => {},
 }: {
   timestampSec?: number | null;
   text?: string;
+  showDialog?: boolean;
+  onCloseDialog?: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   return (
@@ -55,6 +60,15 @@ function SelectionHost({
         articleTitle="Episode 42"
         audioTrack={audioTrack}
       />
+      {showDialog && (
+        <ConfirmDialog
+          title="Confirm"
+          message="Are you sure?"
+          confirmLabel="OK"
+          onConfirm={() => {}}
+          onClose={onCloseDialog}
+        />
+      )}
     </div>
   );
 }
@@ -252,7 +266,7 @@ describe("PodcastSelectionBar", () => {
     expect(bar.style.left).toBe("8px");
   });
 
-  it("dismisses via registerOverlayEscape without triggering unrelated bubble-phase Escape listeners", async () => {
+  it("ignores IME Escape and dismisses via capture-phase registerOverlayEscape without triggering bubble-phase listeners", async () => {
     const { container } = render(<SelectionHost timestampSec={120} />);
     const shell = container.querySelector<HTMLElement>(
       ".podcast-transcript-shell",
@@ -274,28 +288,68 @@ describe("PodcastSelectionBar", () => {
       await new Promise((r) => window.setTimeout(r, 10));
     });
 
-    await waitFor(() => {
-      expect(container.querySelector(".podcast-selection-bar")).toBeTruthy();
+    const toolbar = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".podcast-selection-bar");
+      if (!el) throw new Error("selection bar not mounted");
+      return el;
     });
+    expect(toolbar.getAttribute("data-papr-overlay")).toBe("popover");
+
+    // IME-composing Escape must not close the toolbar.
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    expect(container.querySelector(".podcast-selection-bar")).toBeTruthy();
+
+    const keyCode229Ev = new KeyboardEvent("keydown", {
+      key: "Escape",
+      cancelable: true,
+      bubbles: true,
+    });
+    Object.defineProperty(keyCode229Ev, "keyCode", { value: 229 });
+    window.dispatchEvent(keyCode229Ev);
+    expect(container.querySelector(".podcast-selection-bar")).toBeTruthy();
 
     const bubbleListener = vi.fn();
     window.addEventListener("keydown", bubbleListener);
+    const escEv = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
     try {
       await act(async () => {
-        window.dispatchEvent(
-          new KeyboardEvent("keydown", {
-            key: "Escape",
-            bubbles: true,
-            cancelable: true,
-          }),
-        );
+        window.dispatchEvent(escEv);
       });
     } finally {
       window.removeEventListener("keydown", bubbleListener);
     }
 
+    expect(escEv.defaultPrevented).toBe(true);
     expect(container.querySelector(".podcast-selection-bar")).toBeNull();
     expect(bubbleListener).not.toHaveBeenCalled();
+  });
+
+  it("retains Shift-key selection updates on keyup", async () => {
+    const { container } = render(<SelectionHost timestampSec={42} />);
+    const shell = container.querySelector<HTMLElement>(
+      ".podcast-transcript-shell",
+    );
+    const para = container.querySelector<HTMLElement>(".podcast-cue-text");
+    if (!shell || !para || !para.firstChild) {
+      throw new Error("missing fixture elements");
+    }
+
+    mockSelection(para.firstChild, {
+      left: 120,
+      top: 100,
+      width: 140,
+      height: 20,
+    });
+
+    fireEvent.keyUp(shell, { key: "ArrowRight", shiftKey: true });
+
+    await waitFor(() => {
+      expect(container.querySelector(".podcast-selection-bar")).toBeTruthy();
+    });
   });
 
   it("defers Escape to a higher-priority overlay registered after PodcastSelectionBar", async () => {
@@ -342,5 +396,63 @@ describe("PodcastSelectionBar", () => {
 
     expect(topModalClose).toHaveBeenCalledTimes(1);
     expect(container.querySelector(".podcast-selection-bar")).toBeTruthy();
+  });
+
+  it("respects LIFO Escape order when a modal is opened above PodcastSelectionBar", async () => {
+    const closeDialog = vi.fn();
+    const { container, rerender } = render(<SelectionHost timestampSec={42} />);
+    const shell = container.querySelector<HTMLElement>(
+      ".podcast-transcript-shell",
+    );
+    const para = container.querySelector<HTMLElement>(".podcast-cue-text");
+    if (!shell || !para || !para.firstChild) {
+      throw new Error("missing fixture elements");
+    }
+
+    mockSelection(para.firstChild, {
+      left: 120,
+      top: 100,
+      width: 140,
+      height: 20,
+    });
+
+    fireEvent.mouseUp(shell);
+    await waitFor(() => {
+      expect(container.querySelector(".podcast-selection-bar")).toBeTruthy();
+    });
+
+    rerender(
+      <SelectionHost
+        timestampSec={42}
+        showDialog
+        onCloseDialog={closeDialog}
+      />,
+    );
+
+    // First Escape closes only the topmost dialog, leaving PodcastSelectionBar open.
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(closeDialog).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".podcast-selection-bar")).toBeTruthy();
+
+    // Unmount dialog, then second Escape closes PodcastSelectionBar.
+    rerender(<SelectionHost timestampSec={42} showDialog={false} />);
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(container.querySelector(".podcast-selection-bar")).toBeNull();
   });
 });

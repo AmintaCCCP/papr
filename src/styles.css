@@ -11834,6 +11834,23 @@ mark.hl-mark-pulse {
   user-select: all;
 }
 
+.mcp-http-error {
+  margin-top: 10px;
+  margin-bottom: 0;
+}
+
+.mcp-http-error-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mcp-http-error-hint {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
 .mcp-json-toolbar {
   display: flex;
   align-items: center;

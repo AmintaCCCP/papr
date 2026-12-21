@@ -30,7 +30,11 @@ import {
   parseIntegrations,
 } from "../lib/integrations";
 import { renderMarkdown } from "../lib/markdown";
-import { hasActiveOverlay, registerOverlayEscape } from "../lib/overlay";
+import {
+  hasActiveOverlay,
+  registerOverlayEscape,
+  useAnyOverlayOpen,
+} from "../lib/overlay";
 import {
   isParserSourceType,
   PARSER_META,
@@ -1132,7 +1136,9 @@ function Reader({ onToast }: Props) {
   // keep syncing while hidden, below).
   const modalOpen = useUi((s) => s.modalOpen);
   const menuOpen = useUi((s) => s.menuOpen);
-  const overlayOpen = modalOpen || menuOpen || tagPick != null;
+  const domOverlayOpen = useAnyOverlayOpen();
+  const overlayOpen =
+    modalOpen || menuOpen || tagPick != null || domOverlayOpen;
   // Read the latest value inside the lifecycle effect without making it a
   // dependency — overlays toggle visibility (below), never the webview's life.
   const overlayOpenRef = useRef(overlayOpen);
@@ -1735,14 +1741,13 @@ function Reader({ onToast }: Props) {
         setChaptersOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setChaptersOpen(false);
-    };
     document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+    const unregisterEscape = registerOverlayEscape(() =>
+      setChaptersOpen(false),
+    );
     return () => {
       document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      unregisterEscape();
     };
   }, [chaptersOpen]);
 
@@ -2928,19 +2933,6 @@ function Reader({ onToast }: Props) {
     ro?.observe(host);
     if (scroller) ro?.observe(scroller);
 
-    const mo =
-      typeof MutationObserver !== "undefined"
-        ? new MutationObserver(onLayoutEvent)
-        : null;
-    if (mo && document.body) {
-      mo.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["data-papr-overlay"],
-      });
-    }
-
     return () => {
       cancelled = true;
       open = false;
@@ -2950,7 +2942,6 @@ function Reader({ onToast }: Props) {
       window.removeEventListener("resize", onLayoutEvent);
       playerEl?.removeEventListener("animationend", onLayoutEvent);
       ro?.disconnect();
-      mo?.disconnect();
       enqueueYtLifecycle(async () => {
         await api.closeYoutubeView().catch(() => {});
       });
@@ -4793,6 +4784,7 @@ function Reader({ onToast }: Props) {
                             className="podcast-chapters-popover"
                             role="menu"
                             aria-label={t("reader.podcastChaptersLabel")}
+                            data-papr-overlay="popover"
                           >
                             <div className="podcast-chapters-header">
                               {t("reader.podcastChaptersLabel")}
