@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   hasActiveOverlay,
@@ -7,6 +8,7 @@ import {
   OVERLAY_ATTR,
   OVERLAY_ID_ATTR,
   registerOverlayEscape,
+  useAnyOverlayOpen,
 } from "./overlay";
 
 describe("overlay helper", () => {
@@ -93,5 +95,117 @@ describe("overlay helper", () => {
     expect(onEscape).not.toHaveBeenCalled();
 
     unregister();
+  });
+});
+
+describe("useAnyOverlayOpen", () => {
+  afterEach(() => {
+    document.body.innerHTML = "";
+  });
+
+  it("tracks mounted overlays and attribute mutations on document.body", async () => {
+    const { result, unmount } = renderHook(() => useAnyOverlayOpen());
+    expect(result.current).toBe(false);
+
+    // Adding a [data-papr-overlay] node flips state to true.
+    const modal = document.createElement("div");
+    modal.setAttribute(OVERLAY_ATTR, "modal");
+    act(() => {
+      document.body.appendChild(modal);
+    });
+    await waitFor(() => {
+      expect(result.current).toBe(true);
+    });
+
+    // Removing the node flips state back to false.
+    act(() => {
+      modal.remove();
+    });
+    await waitFor(() => {
+      expect(result.current).toBe(false);
+    });
+
+    // Adding and removing the attribute on an already-mounted element updates state.
+    const existing = document.createElement("div");
+    document.body.appendChild(existing);
+    act(() => {
+      existing.setAttribute(OVERLAY_ATTR, "popover");
+    });
+    await waitFor(() => {
+      expect(result.current).toBe(true);
+    });
+
+    act(() => {
+      existing.removeAttribute(OVERLAY_ATTR);
+    });
+    await waitFor(() => {
+      expect(result.current).toBe(false);
+    });
+
+    unmount();
+  });
+
+  it("starts true when an overlay is already mounted before the hook mounts", () => {
+    const existing = document.createElement("div");
+    existing.setAttribute(OVERLAY_ATTR, "popover");
+    document.body.appendChild(existing);
+
+    const { result, unmount } = renderHook(() => useAnyOverlayOpen());
+    expect(result.current).toBe(true);
+    unmount();
+  });
+
+  it("deduplicates updates so unrelated DOM mutations and stacked overlays do not re-render", async () => {
+    let renders = 0;
+    const { result, unmount } = renderHook(() => {
+      renders += 1;
+      return useAnyOverlayOpen();
+    });
+    expect(result.current).toBe(false);
+    const baselineRenders = renders;
+
+    // Unrelated DOM mutations should not trigger any re-render.
+    const plain = document.createElement("div");
+    await act(async () => {
+      document.body.appendChild(plain);
+      plain.setAttribute("data-unrelated", "1");
+      plain.textContent = "hello";
+      await Promise.resolve();
+    });
+    expect(result.current).toBe(false);
+    expect(renders).toBe(baselineRenders);
+
+    // Mounting the first overlay triggers a single transition to true.
+    const first = document.createElement("div");
+    first.setAttribute(OVERLAY_ATTR, "popover");
+    act(() => {
+      document.body.appendChild(first);
+    });
+    await waitFor(() => {
+      expect(result.current).toBe(true);
+    });
+    const afterFirstOverlayRenders = renders;
+
+    // Stacking a second overlay and removing it while the first stays open must not re-render.
+    const second = document.createElement("div");
+    second.setAttribute(OVERLAY_ATTR, "modal");
+    await act(async () => {
+      document.body.appendChild(second);
+      await Promise.resolve();
+      second.remove();
+      await Promise.resolve();
+    });
+    expect(result.current).toBe(true);
+    expect(renders).toBe(afterFirstOverlayRenders);
+
+    // Removing the last overlay transitions back to false.
+    act(() => {
+      first.remove();
+    });
+    await waitFor(() => {
+      expect(result.current).toBe(false);
+    });
+
+    unmount();
   });
 });
