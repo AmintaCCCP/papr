@@ -66,4 +66,71 @@ describe("usePlayer store (audio + tts)", () => {
     expect(usePlayer.getState().voiceUri).toBe("en-us-alex");
     expect(usePlayer.getState().autoScroll).toBe(false);
   });
+
+  it("supports briefing TTS tracks and distinguishes them from article TTS tracks", () => {
+    const briefingTrack = {
+      kind: "tts" as const,
+      briefingId: 42,
+      title: "Morning Briefing",
+      feedTitle: "AI Briefing",
+      sentences: ["First takeaway.", "Second takeaway."],
+      bodyVersion: "briefing:42:35",
+    };
+
+    usePlayer.getState().play(briefingTrack);
+    const active = usePlayer.getState().track;
+    expect(active?.kind).toBe("tts");
+    expect(usePlayer.getState().playing).toBe(true);
+    if (active?.kind === "tts") {
+      expect(active.briefingId).toBe(42);
+      expect(active.articleId).toBeUndefined();
+    }
+
+    // Re-playing the same briefing track toggles play/pause.
+    usePlayer.getState().play(briefingTrack);
+    expect(usePlayer.getState().playing).toBe(false);
+
+    // Switching to another briefing replaces the track and resets sentenceIndex.
+    usePlayer.getState().jumpToSentence(1);
+    expect(usePlayer.getState().sentenceIndex).toBe(1);
+    usePlayer.getState().play({
+      ...briefingTrack,
+      briefingId: 43,
+      bodyVersion: "briefing:43:35",
+    });
+    expect(usePlayer.getState().playing).toBe(true);
+    expect(usePlayer.getState().sentenceIndex).toBe(0);
+    const nextTrack = usePlayer.getState().track;
+    if (nextTrack?.kind === "tts") {
+      expect(nextTrack.briefingId).toBe(43);
+    }
+  });
+
+  it("updates chapters on the active audio track via setTrackChapters", () => {
+    usePlayer.getState().play({
+      kind: "audio",
+      articleId: 77,
+      title: "Episode 77",
+      feedTitle: "Podcast",
+      src: "https://example.com/ep77.mp3",
+    });
+    const chapters = [
+      { startSec: 0, title: "Intro" },
+      { startSec: 180, title: "Main Topic" },
+    ];
+    usePlayer.getState().setTrackChapters(77, chapters);
+    const track = usePlayer.getState().track;
+    expect(track?.kind).toBe("audio");
+    if (track?.kind === "audio") {
+      expect(track.chapters).toEqual(chapters);
+    }
+    // Non-matching articleId does not overwrite chapters.
+    usePlayer
+      .getState()
+      .setTrackChapters(999, [{ startSec: 0, title: "Other" }]);
+    const after = usePlayer.getState().track;
+    if (after?.kind === "audio") {
+      expect(after.chapters).toEqual(chapters);
+    }
+  });
 });

@@ -161,6 +161,8 @@ fn migration_and_backoff_skip_due_until_retry_or_auto_pause() {
             duration_secs: None,
             transcript_url: None,
             transcript_type: None,
+            chapters_url: None,
+            chapters_json: None,
         };
         db::upsert_article(conn, feed_id, &art, false, &[]).unwrap();
 

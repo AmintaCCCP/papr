@@ -7,8 +7,10 @@ import {
   formatTimestamp,
   linkifyTimestampsInHtml,
   parseChaptersFromShowNotes,
+  parseStructuredChapters,
   parseTimestampSeconds,
   parseTranscriptCuesFromHtml,
+  resolvePodcastChapters,
   stripInlineTimestampsInHtml,
 } from "./podcast";
 
@@ -123,5 +125,64 @@ describe("podcast utilities", () => {
     expect(out).not.toContain("[01:23]");
     expect(out).not.toContain("(1:02:03)");
     expect(out).toContain("<code>[03:45]</code>");
+  });
+
+  it("parses structured chapters JSON and skips hidden toc=false entries", () => {
+    const raw = JSON.stringify({
+      version: "1.2.0",
+      chapters: [
+        { startTime: 120, title: "Deep Dive", url: "https://example.com/deep" },
+        { startTime: 60, title: "Hidden Sponsor", toc: false },
+        { startTime: 0, title: "Intro" },
+      ],
+    });
+    expect(parseStructuredChapters(raw)).toEqual([
+      { startSec: 0, title: "Intro", url: null, img: null },
+      {
+        startSec: 120,
+        title: "Deep Dive",
+        url: "https://example.com/deep",
+        img: null,
+      },
+    ]);
+  });
+
+  it("prefers structured RSS chapters over show-notes and falls back cleanly", () => {
+    const showNotes = `
+      <ul>
+        <li>00:00 Show notes intro</li>
+        <li>05:00 Show notes main</li>
+      </ul>
+    `;
+    const structuredJson = JSON.stringify([
+      { startSec: 0, title: "Official Intro" },
+      { startSec: 240, title: "Official Topic" },
+    ]);
+
+    const preferred = resolvePodcastChapters({
+      chaptersJson: structuredJson,
+      showNotesHtml: showNotes,
+    });
+    expect(preferred.source).toBe("structured");
+    expect(preferred.chapters.map((c) => c.title)).toEqual([
+      "Official Intro",
+      "Official Topic",
+    ]);
+
+    const fallback = resolvePodcastChapters({
+      chaptersJson: null,
+      showNotesHtml: showNotes,
+    });
+    expect(fallback.source).toBe("shownotes");
+    expect(fallback.chapters.map((c) => c.title)).toEqual([
+      "Show notes intro",
+      "Show notes main",
+    ]);
+
+    const empty = resolvePodcastChapters({
+      chaptersJson: null,
+      showNotesHtml: "<p>No timestamps here.</p>",
+    });
+    expect(empty).toEqual({ chapters: [], source: "none" });
   });
 });

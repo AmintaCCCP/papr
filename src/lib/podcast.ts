@@ -1,11 +1,112 @@
 // Pure podcast helpers: timestamp formatting/parsing, show-notes chapter
 // extraction, transcript cue lookup/parsing, and safe timestamp linkification.
 
-import type { PodcastTranscriptCue } from "../types";
+import type {
+  PodcastTranscriptCue,
+  PodcastChapter as StructuredPodcastChapter,
+} from "../types";
 
 export interface PodcastChapter {
   startSec: number;
   title: string;
+  url?: string | null;
+  img?: string | null;
+}
+
+/**
+ * Parse a cached `chaptersJson` string (either a JSON array of
+ * `{ startSec, title, url?, img? }` or a Podcasting 2.0 `{ chapters: [...] }`
+ * object) into normalized, chronologically sorted `PodcastChapter[]`.
+ */
+export function parseStructuredChapters(
+  rawJson: string | null | undefined,
+): PodcastChapter[] {
+  if (!rawJson?.trim()) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    const list: unknown[] = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.chapters)
+        ? parsed.chapters
+        : [];
+    const seen = new Set<number>();
+    const out: PodcastChapter[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      if (obj.toc === false) continue;
+      const rawStart =
+        typeof obj.startSec === "number"
+          ? obj.startSec
+          : typeof obj.startTime === "number"
+            ? obj.startTime
+            : Number.NaN;
+      if (!Number.isFinite(rawStart) || rawStart < 0) continue;
+      const title = typeof obj.title === "string" ? obj.title.trim() : "";
+      if (!title) continue;
+      const rounded = Math.floor(rawStart);
+      if (seen.has(rounded)) continue;
+      seen.add(rounded);
+      out.push({
+        startSec: rounded,
+        title,
+        url:
+          typeof obj.url === "string" && obj.url.trim() ? obj.url.trim() : null,
+        img:
+          typeof obj.img === "string" && obj.img.trim() ? obj.img.trim() : null,
+      });
+    }
+    out.sort((a, b) => a.startSec - b.startSec);
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Resolve chapters for a podcast episode: prefers structured RSS chapters
+ * (`<podcast:chapters>` / `<psc:chapters>`) over heuristic show-notes parsing,
+ * falling back to `parseChaptersFromShowNotes` when structured chapters are absent.
+ */
+export function resolvePodcastChapters(options: {
+  fetchedChapters?: readonly StructuredPodcastChapter[] | null;
+  chaptersJson?: string | null;
+  showNotesHtml?: string | null;
+}): {
+  chapters: PodcastChapter[];
+  source: "structured" | "shownotes" | "none";
+} {
+  const fetched = (options.fetchedChapters ?? [])
+    .filter(
+      (c) =>
+        Number.isFinite(c.startSec) &&
+        c.startSec >= 0 &&
+        typeof c.title === "string" &&
+        c.title.trim().length > 0,
+    )
+    .map((c) => ({
+      startSec: Math.floor(c.startSec),
+      title: c.title.trim(),
+      url: c.url ?? null,
+      img: c.img ?? null,
+    }))
+    .sort((a, b) => a.startSec - b.startSec);
+
+  if (fetched.length > 0) {
+    return { chapters: fetched, source: "structured" };
+  }
+
+  const fromJson = parseStructuredChapters(options.chaptersJson);
+  if (fromJson.length > 0) {
+    return { chapters: fromJson, source: "structured" };
+  }
+
+  const fromNotes = parseChaptersFromShowNotes(options.showNotesHtml);
+  if (fromNotes.length > 0) {
+    return { chapters: fromNotes, source: "shownotes" };
+  }
+
+  return { chapters: [], source: "none" };
 }
 
 /** Format seconds as `m:ss` or `h:mm:ss`. Negative / non-finite returns `0:00`. */

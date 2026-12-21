@@ -79,6 +79,15 @@ pub struct WebServerHandle {
     join: Option<tauri::async_runtime::JoinHandle<()>>,
 }
 
+/// Loopback-only HTTP server dedicated to serving cached offline podcast audio
+/// with HTTP Range-request support so desktop `PlayerBar` can seek offline
+/// episodes even when the LAN mobile web server is disabled.
+pub struct LocalMediaServerHandle {
+    pub port: u16,
+    pub token: String,
+    _shutdown: watch::Sender<bool>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebServerStatus {
@@ -352,8 +361,8 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
         let mut consecutive_errs: u32 = 0;
         loop {
             tokio::select! {
-                _ = rx.changed() => {
-                    if *rx.borrow() {
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
                         break;
                     }
                 }
@@ -1742,6 +1751,14 @@ async fn handle_article_route(
             let state = app.state::<AppState>();
             serve_article_highlights(&state.db, id).await
         }
+        (m @ (Method::GET | Method::HEAD), Some("audio")) => {
+            let range = req
+                .headers()
+                .get(header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            serve_podcast_media_by_article_id(&app, id, range.as_deref(), m == Method::HEAD).await
+        }
         (Method::GET, Some("playback-position")) => {
             let state = app.state::<AppState>();
             serve_get_playback_position(&state.db, id).await
@@ -1881,6 +1898,311 @@ async fn handle_article_route(
         }
         _ => text_resp(StatusCode::NOT_FOUND, "text/plain", "Not Found"),
     }
+}
+
+// ─────────────────────── Offline Podcast Media (HTTP Range) ───────────────────────
+
+/// Parse a single HTTP `Range: bytes=...` header against a file of `total_len` bytes.
+/// Returns `Some((start, end_inclusive))` on a valid satisfiable range, or `None`
+/// if malformed or unsatisfiable.
+pub(crate) fn parse_byte_range(header_val: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = header_val.trim().strip_prefix("bytes=")?.trim();
+    // Only single-range requests are needed for HTMLAudioElement seeking.
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+
+    if start_s.is_empty() {
+        // Suffix range: `bytes=-N`
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        end_s.parse::<u64>().ok()?.min(total_len - 1)
+    };
+    if end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Read the requested byte range (or full file) from disk and build an HTTP
+/// response with `Accept-Ranges: bytes`, `Content-Range` (for 206), `Content-Length`,
+/// and CORS headers so Tauri's webview `<audio>` element can seek freely.
+pub(crate) async fn serve_cached_audio_file(
+    path: &std::path::Path,
+    mime_type: &str,
+    range_header: Option<&str>,
+    head_only: bool,
+) -> Resp {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(m) if m.is_file() => m,
+        _ => return text_resp(StatusCode::NOT_FOUND, "text/plain", "Audio file not found"),
+    };
+    let total_len = meta.len();
+
+    let (status, start, end) = match range_header {
+        Some(raw) => match parse_byte_range(raw, total_len) {
+            Some((s, e)) => (StatusCode::PARTIAL_CONTENT, s, e),
+            None => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+        },
+        None => {
+            if total_len == 0 {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, mime_type)
+                    .header(header::CONTENT_LENGTH, "0")
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            (StatusCode::OK, 0, total_len - 1)
+        }
+    };
+
+    let content_len = end - start + 1;
+    let body_bytes = if head_only {
+        Bytes::new()
+    } else {
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(f) => f,
+            Err(_) => {
+                return text_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "text/plain",
+                    "Failed to open cached audio",
+                )
+            }
+        };
+        if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+            return text_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "text/plain",
+                "Failed to seek cached audio",
+            );
+        }
+        let mut buf = vec![0u8; content_len as usize];
+        if file.read_exact(&mut buf).await.is_err() {
+            return text_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "text/plain",
+                "Failed to read cached audio",
+            );
+        }
+        Bytes::from(buf)
+    };
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime_type)
+        .header(header::CONTENT_LENGTH, content_len.to_string())
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
+
+    if status == StatusCode::PARTIAL_CONTENT {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{total_len}"),
+        );
+    }
+
+    builder.body(Full::new(body_bytes)).unwrap()
+}
+
+async fn serve_podcast_media_by_article_id(
+    app: &AppHandle,
+    article_id: i64,
+    range_header: Option<&str>,
+    head_only: bool,
+) -> Resp {
+    let state = app.state::<AppState>();
+    let download = match state
+        .db
+        .read(move |conn| db::get_podcast_download(conn, article_id))
+        .await
+    {
+        Ok(Some(d)) => d,
+        _ => return text_resp(StatusCode::NOT_FOUND, "text/plain", "Episode not cached"),
+    };
+
+    let Some(valid_path) =
+        papr_core::podcast_downloads::verified_cached_file(&download, &state.podcast_cache_dir)
+    else {
+        return text_resp(StatusCode::NOT_FOUND, "text/plain", "Cached file missing");
+    };
+
+    // Touch LRU access timestamp asynchronously without blocking playback.
+    let db_pool = state.db.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = db_pool
+            .write(move |conn| db::touch_podcast_download_access(conn, article_id))
+            .await;
+    });
+
+    let mime = download.mime_type.as_deref().unwrap_or("audio/mpeg");
+    serve_cached_audio_file(&valid_path, mime, range_header, head_only).await
+}
+
+/// Ensure the loopback-only local podcast media HTTP server is running and
+/// return its `(port, token)` so desktop `PlayerBar` can stream cached audio
+/// via `http://127.0.0.1:{port}/media/{token}/{article_id}` with Range support.
+pub(crate) async fn ensure_local_media_server(app: &AppHandle) -> AppResult<(u16, String)> {
+    let state = app.state::<AppState>();
+    {
+        let guard = state
+            .local_media_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Ok((existing.port, existing.token.clone()));
+        }
+    }
+
+    let _op = state.local_media_lock.lock().await;
+    {
+        let guard = state
+            .local_media_server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Ok((existing.port, existing.token.clone()));
+        }
+    }
+
+    let addr: SocketAddr = ([127, 0, 0, 1], 0).into();
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| AppError::other(format!("Failed to bind local media server: {e}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| AppError::other(format!("Local media server addr: {e}")))?
+        .port();
+    let token = random_code(24);
+    let (tx, mut rx) = watch::channel(false);
+    let app_clone = app.clone();
+    let token_clone = token.clone();
+
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rx.changed() => {
+                    if *rx.borrow() {
+                        break;
+                    }
+                }
+                accept = listener.accept() => {
+                    let Ok((stream, _)) = accept else { continue };
+                    let app_req = app_clone.clone();
+                    let tok_req = token_clone.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let service = service_fn(move |req| {
+                            handle_local_media_request(app_req.clone(), tok_req.clone(), req)
+                        });
+                        let _ = http1::Builder::new()
+                            .header_read_timeout(HEADER_READ_TIMEOUT)
+                            .serve_connection(io, service)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+
+    let mut guard = state
+        .local_media_server
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = Some(LocalMediaServerHandle {
+        port,
+        token: token.clone(),
+        _shutdown: tx,
+    });
+    Ok((port, token))
+}
+
+async fn handle_local_media_request(
+    app: AppHandle,
+    expected_token: String,
+    req: Request<Incoming>,
+) -> Result<Resp, hyper::Error> {
+    let method = req.method().clone();
+    if method == Method::OPTIONS {
+        return Ok(Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range")
+            .body(Full::new(Bytes::new()))
+            .unwrap());
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return Ok(text_resp(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "text/plain",
+            "Method Not Allowed",
+        ));
+    }
+
+    let path = req.uri().path();
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let [prefix, tok, id_str] = segments.as_slice() else {
+        return Ok(text_resp(StatusCode::NOT_FOUND, "text/plain", "Not Found"));
+    };
+    if *prefix != "media" || *tok != expected_token {
+        return Ok(text_resp(
+            StatusCode::UNAUTHORIZED,
+            "text/plain",
+            "Unauthorized",
+        ));
+    }
+    let Ok(article_id) = id_str.parse::<i64>() else {
+        return Ok(text_resp(
+            StatusCode::BAD_REQUEST,
+            "text/plain",
+            "Invalid article id",
+        ));
+    };
+
+    let range = req
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok(serve_podcast_media_by_article_id(
+        &app,
+        article_id,
+        range.as_deref(),
+        method == Method::HEAD,
+    )
+    .await)
 }
 
 // ─────────────────────────── Integration helpers ───────────────────────────
@@ -2707,6 +3029,48 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[tokio::test]
+    async fn cached_audio_range_requests_return_200_206_and_416() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_byte_range("bytes=50-", 100), Some((50, 99)));
+        assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=100-120", 100), None);
+        assert_eq!(parse_byte_range("bytes=20-10", 100), None);
+
+        let path = std::env::temp_dir().join(format!("papr-range-test-{}.mp3", std::process::id()));
+        let payload = b"0123456789abcdefghij";
+        std::fs::write(&path, payload).unwrap();
+
+        // Full 200 OK
+        let full = serve_cached_audio_file(&path, "audio/mpeg", None, false).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        let full_bytes = http_body_util::BodyExt::collect(full.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(full_bytes.as_ref(), payload);
+
+        // Partial 206
+        let partial = serve_cached_audio_file(&path, "audio/mpeg", Some("bytes=5-14"), false).await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 5-14/20"
+        );
+        let partial_bytes = http_body_util::BodyExt::collect(partial.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(partial_bytes.as_ref(), b"56789abcde");
+
+        // Unsatisfiable 416
+        let oob = serve_cached_audio_file(&path, "audio/mpeg", Some("bytes=99-120"), false).await;
+        assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
