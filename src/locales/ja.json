@@ -209,9 +209,6 @@
     "htmlPreviewButton": "プレビュー"
   },
   "explore": {
-    "title": "フィードを見つける",
-    "subtitle": "厳選された有名フィードのディレクトリを閲覧します。",
-    "feedCount": "{{n}} 件の厳選フィード — カテゴリを選んで購読します。",
     "searchPlaceholder": "ディレクトリを検索…",
     "searchLabel": "フィードディレクトリを検索",
     "categories": "カテゴリ",
@@ -222,9 +219,7 @@
     "subscribedToast": "{{title}} を購読しました",
     "loading": "ディレクトリを読み込み中…",
     "error": "ディレクトリを読み込めませんでした — 再試行してください。",
-    "noResults": "一致する項目がありません — 別のキーワードかカテゴリをお試しください。",
-    "folderLabel": "新しい購読を入れるフォルダ",
-    "noFolder": "フォルダなし"
+    "noResults": "一致する項目がありません — 別のキーワードかカテゴリをお試しください。"
   },
   "app": {
     "resizeSidebar": "サイドバーの幅を調整",
@@ -957,6 +952,7 @@
         "httpEndpointLabel": "MCP エンドポイント URL",
         "httpCopyUrl": "URL をコピー",
         "httpInvalidPort": "1024〜65535 のポート番号を入力してください。",
+        "httpErrorHint": "別のポートを選択してサーバーを起動してください。",
         "snippetTransportLabel": "設定スニペットのトランスポート",
         "snippetStdio": "stdio",
         "snippetHttp": "HTTP",
@@ -1116,8 +1112,6 @@
       "clear": "認証情報を消去"
     },
     "rsshub": {
-      "marketTitle": "RSSHub ルートマーケット",
-      "marketSub": "ルートをインストールして rsshub:// リンクで購読 — すべてローカルエンジンで実行され、ホスト型インスタンスには依存しません。",
       "tabMarket": "マーケット",
       "tabInstalled": "インストール済み",
       "routeCountOne": "1 ルート",

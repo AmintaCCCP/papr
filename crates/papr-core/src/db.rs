@@ -707,7 +707,20 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
              ALTER TABLE articles ADD COLUMN podcast_guide TEXT;
              ALTER TABLE articles ADD COLUMN podcast_deep_read TEXT;",
         ),
-        // v39: per-feed local script runner configuration for `custom_script` feeds.
+        // v39: Cross-device podcast playback position sync store. Uses Unix
+        // epoch milliseconds in `updated_at` for latest-timestamp-wins
+        // reconciliation across desktop and mobile clients.
+        M::up(
+            r#"
+            CREATE TABLE podcast_playback_positions (
+                article_id    INTEGER PRIMARY KEY REFERENCES articles(id) ON DELETE CASCADE,
+                position_secs REAL    NOT NULL,
+                duration_secs REAL,
+                updated_at    INTEGER NOT NULL
+            );
+            "#,
+        ),
+        // v40: per-feed local script runner configuration for `custom_script` feeds.
         M::up(
             r#"
             CREATE TABLE custom_script_sources (
@@ -9783,6 +9796,99 @@ pub fn topic_summary_rows(
     Ok(rows)
 }
 
+/// Clear saved playback positions once within this many seconds of episode end,
+/// matching desktop `NEAR_END_CLEAR_SECS`.
+pub const NEAR_END_CLEAR_SECS: f64 = 15.0;
+
+/// Load the persisted playback position for an article, if any.
+pub fn get_playback_position(
+    conn: &Connection,
+    article_id: i64,
+) -> AppResult<Option<PlaybackPosition>> {
+    let row = conn
+        .query_row(
+            "SELECT article_id, position_secs, duration_secs, updated_at
+             FROM podcast_playback_positions
+             WHERE article_id = ?1",
+            params![article_id],
+            |r| {
+                Ok(PlaybackPosition {
+                    article_id: r.get(0)?,
+                    position_secs: r.get(1)?,
+                    duration_secs: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
+}
+
+/// Delete any persisted playback position for an article.
+pub fn delete_playback_position(conn: &Connection, article_id: i64) -> AppResult<()> {
+    conn.execute(
+        "DELETE FROM podcast_playback_positions WHERE article_id = ?1",
+        params![article_id],
+    )?;
+    Ok(())
+}
+
+/// Persist or clear an episode's playback position using latest-`updated_at`-wins
+/// reconciliation.
+///
+/// - Rejects non-finite or negative `position_secs`.
+/// - Returns `AppError::NotFound` if `article_id` does not exist.
+/// - If an existing row has a strictly newer `updated_at`, keeps and returns
+///   the existing row unchanged so stale tabs cannot rewind newer progress.
+/// - If `position_secs < 1.0` or within [`NEAR_END_CLEAR_SECS`] of a positive
+///   `duration_secs`, clears the saved position and returns `Ok(None)`.
+pub fn upsert_playback_position(
+    conn: &Connection,
+    article_id: i64,
+    position_secs: f64,
+    duration_secs: Option<f64>,
+    updated_at: i64,
+) -> AppResult<Option<PlaybackPosition>> {
+    if !position_secs.is_finite() || position_secs < 0.0 {
+        return Err(AppError::other("invalid playback position"));
+    }
+    let clean_duration = duration_secs.filter(|d| d.is_finite() && *d > 0.0);
+
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM articles WHERE id = ?1)",
+        params![article_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(AppError::other("article not found"));
+    }
+
+    if let Some(existing) = get_playback_position(conn, article_id)? {
+        if existing.updated_at > updated_at {
+            return Ok(Some(existing));
+        }
+    }
+
+    let near_end = clean_duration.is_some_and(|d| position_secs >= d - NEAR_END_CLEAR_SECS);
+    if position_secs < 1.0 || near_end {
+        delete_playback_position(conn, article_id)?;
+        return Ok(None);
+    }
+
+    conn.execute(
+        "INSERT INTO podcast_playback_positions (article_id, position_secs, duration_secs, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(article_id) DO UPDATE SET
+             position_secs = excluded.position_secs,
+             duration_secs = excluded.duration_secs,
+             updated_at    = excluded.updated_at
+         WHERE excluded.updated_at >= podcast_playback_positions.updated_at",
+        params![article_id, position_secs, clean_duration, updated_at],
+    )?;
+
+    get_playback_position(conn, article_id)
+}
+
 /// A fully-migrated in-memory connection for tests in other modules that
 /// exercise settings-backed behaviour (parsers, sync, …). Test-only: the
 /// migrations and function registration here mirror [`open`]'s setup.
@@ -9980,7 +10086,7 @@ mod tests {
             .unwrap();
         // `to_latest` now includes v37 (`article_translation_blocks`);
         // v29's own tables are asserted below.
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -10010,7 +10116,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -10097,7 +10203,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -10178,7 +10284,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
 
         let old_index: i64 = conn
             .query_row(
@@ -10341,7 +10447,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -10362,7 +10468,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -10402,7 +10508,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -10589,7 +10695,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -10608,7 +10714,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
         assert!(
             conn.prepare(
                 "SELECT article_id, lang, block_key, source_hash, translated_html
@@ -10637,7 +10743,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
         assert!(
             conn.prepare(
                 "SELECT duration_secs, transcript_url, transcript_type,
@@ -10658,14 +10764,34 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 39);
+        assert_eq!(version, 40);
+        assert!(
+            conn.prepare(
+                "SELECT article_id, position_secs, duration_secs, updated_at
+                 FROM podcast_playback_positions LIMIT 0"
+            )
+            .is_ok(),
+            "v39 creates podcast_playback_positions table"
+        );
+    }
+
+    #[test]
+    fn migration_v40_applies_cleanly_from_v39() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 39).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 40);
         assert!(
             conn.prepare(
                 "SELECT feed_id, script_name, args, timeout_secs
                  FROM custom_script_sources LIMIT 0"
             )
             .is_ok(),
-            "v39 creates custom_script_sources table"
+            "v40 creates custom_script_sources table"
         );
     }
 
@@ -10833,7 +10959,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40,
+            40, 41,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -10845,7 +10971,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(39)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(40)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -10857,27 +10983,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 40 {
+            if version == 41 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 40).unwrap();
+                conn.pragma_update(None, "user_version", 41).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 40 {
+            if version == 41 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    40
+                    41
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    39
+                    40
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -19053,5 +19179,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn playback_position_store_reconciles_latest_timestamp_and_clears_near_end() {
+        let conn = test_conn();
+        let feed_id = insert_feed(
+            &conn,
+            "https://example.com/pod.xml",
+            None,
+            "Podcast Feed",
+            None,
+            SourceType::Podcast,
+            None,
+        )
+        .unwrap();
+        add_article(&conn, feed_id, "ep-1", "Episode 1", "Show notes");
+        let aid: i64 = conn
+            .query_row("SELECT id FROM articles WHERE guid = 'ep-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        // Initially absent.
+        assert_eq!(get_playback_position(&conn, aid).unwrap(), None);
+
+        // Save initial progress.
+        let saved = upsert_playback_position(&conn, aid, 120.5, Some(1800.0), 1_000)
+            .unwrap()
+            .expect("position saved");
+        assert_eq!(saved.article_id, aid);
+        assert_eq!(saved.position_secs, 120.5);
+        assert_eq!(saved.duration_secs, Some(1800.0));
+        assert_eq!(saved.updated_at, 1_000);
+
+        // Stale write with older updated_at must NOT rewind newer progress.
+        let kept = upsert_playback_position(&conn, aid, 45.0, Some(1800.0), 900)
+            .unwrap()
+            .expect("newer position preserved");
+        assert_eq!(kept.position_secs, 120.5);
+        assert_eq!(kept.updated_at, 1_000);
+
+        // Stale near-end clear with older updated_at must NOT clear newer progress.
+        let kept_after_stale_clear =
+            upsert_playback_position(&conn, aid, 1795.0, Some(1800.0), 950)
+                .unwrap()
+                .expect("newer position preserved over stale clear");
+        assert_eq!(kept_after_stale_clear.position_secs, 120.5);
+
+        // Newer write advances progress.
+        let advanced = upsert_playback_position(&conn, aid, 420.0, Some(1800.0), 2_000)
+            .unwrap()
+            .expect("position updated");
+        assert_eq!(advanced.position_secs, 420.0);
+        assert_eq!(advanced.updated_at, 2_000);
+
+        // Within 15s of completion clears the saved position.
+        let cleared = upsert_playback_position(&conn, aid, 1786.0, Some(1800.0), 3_000).unwrap();
+        assert_eq!(cleared, None);
+        assert_eq!(get_playback_position(&conn, aid).unwrap(), None);
+
+        // Missing article returns not found error.
+        let missing_err =
+            upsert_playback_position(&conn, 999_999, 60.0, Some(600.0), 4_000).unwrap_err();
+        assert!(missing_err.to_string().contains("not found"));
     }
 }

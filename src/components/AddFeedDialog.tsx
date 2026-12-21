@@ -6,7 +6,6 @@ import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorCode, errorText } from "../lib/errors";
-import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
 import type {
@@ -537,29 +536,18 @@ export default function AddFeedDialog({
   };
 
   // Escape closes the dialog from anywhere inside it, not just the input.
-  // The `isComposingKey` guard skips the Escape that only cancels an IME
-  // candidate window (the URL/host fields are live CJK input targets) —
-  // dismissing a composition must not tear the dialog down. An inner modal
-  // (e.g. RSSHub env editor or uninstall confirm) renders its own
-  // `.modal-backdrop` inside this dialog — while one is up it owns Escape, so
-  // the outer close stands down rather than tearing down both layers at once.
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(() => {
-      if (dialogRef.current?.querySelector(".modal-backdrop")) return;
-      onClose();
-    });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      if (dialogRef.current?.querySelector(".modal-backdrop")) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
+  // `registerOverlayEscape` skips IME composition cancels in capture phase.
+  // An inner modal (e.g. RSSHub env editor or uninstall confirm) renders its
+  // own `.modal-backdrop` inside this dialog — while one is up it owns Escape,
+  // so the outer close stands down rather than tearing down both layers at once.
+  useEffect(
+    () =>
+      registerOverlayEscape(() => {
+        if (dialogRef.current?.querySelector(".modal-backdrop")) return;
+        onClose();
+      }),
+    [onClose],
+  );
 
   const newsletterReady =
     nlHost.trim() !== "" && nlUser.trim() !== "" && nlPass !== "";

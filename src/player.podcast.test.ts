@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import * as api from "./api";
 import { type AudioTrack, usePlayer } from "./player";
 
 const ep1: AudioTrack = {
@@ -128,5 +129,39 @@ describe("usePlayer store podcast upgrades", () => {
 
     store.clearSleepTimer();
     expect(usePlayer.getState().sleepTimer).toBeNull();
+  });
+
+  it("reconciles SQLite playback positions using latest updatedAt wins", async () => {
+    const getSpy = vi.spyOn(api, "getPlaybackPosition").mockResolvedValue({
+      articleId: 101,
+      positionSecs: 512,
+      durationSecs: 1800,
+      updatedAt: Date.now() + 60_000,
+    });
+    const saveSpy = vi
+      .spyOn(api, "savePlaybackPosition")
+      .mockResolvedValue(null);
+
+    const store = usePlayer.getState();
+    store.savePosition(101, 120, 1800, { immediate: true });
+    expect(saveSpy).toHaveBeenCalledWith(101, 120, 1800, expect.any(Number));
+
+    // Server has a strictly newer timestamp -> local cache adopts server position.
+    const synced = await store.syncSavedPosition(101);
+    expect(synced).toBe(512);
+    expect(store.getSavedPosition(101)).toBe(512);
+
+    // Server has an older timestamp -> local cache wins and pushes up.
+    getSpy.mockResolvedValueOnce({
+      articleId: 101,
+      positionSecs: 60,
+      durationSecs: 1800,
+      updatedAt: 1000,
+    });
+    const kept = await store.syncSavedPosition(101);
+    expect(kept).toBe(512);
+
+    getSpy.mockRestore();
+    saveSpy.mockRestore();
   });
 });
