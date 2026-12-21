@@ -1740,18 +1740,54 @@ function Reader({ onToast }: Props) {
     };
   }, [chaptersOpen]);
 
+  const [officialTranscriptError, setOfficialTranscriptError] = useState<{
+    articleId: number;
+    message: string;
+  } | null>(null);
+
   const loadPodcastTranscript = useMutation({
     mutationFn: (articleId: number) => api.fetchPodcastTranscript(articleId),
+    onMutate: (articleId) => {
+      setOfficialTranscriptError((prev) =>
+        prev?.articleId === articleId ? null : prev,
+      );
+      setAsrState((prev) =>
+        prev && prev.articleId === articleId && !prev.running ? null : prev,
+      );
+    },
     onSuccess: (_res, articleId) => {
+      setOfficialTranscriptError((prev) =>
+        prev?.articleId === articleId ? null : prev,
+      );
       void qc.invalidateQueries({ queryKey: ["article", articleId] });
       if (useUi.getState().selectedArticleId !== articleId) return;
       setShowExtracted(true);
       setPodcastView("transcript");
     },
-    onError: (err) => {
-      onToast(errorText(err));
+    onError: (err, articleId) => {
+      const msg = errorText(err);
+      onToast(msg);
+      if (useUi.getState().selectedArticleId === articleId) {
+        setOfficialTranscriptError({ articleId, message: msg });
+        setPodcastView("transcript");
+      }
     },
   });
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: id intentionally clears per-article transcript error on article switch
+  useEffect(() => {
+    setOfficialTranscriptError(null);
+  }, [id]);
+
+  const officialTranscriptErrorForThis =
+    officialTranscriptError && officialTranscriptError.articleId === a?.id
+      ? officialTranscriptError.message
+      : null;
+  const loadingOfficialTranscriptForThis = Boolean(
+    a &&
+      loadPodcastTranscript.isPending &&
+      loadPodcastTranscript.variables === a.id,
+  );
 
   const { data: podcastAsrConfig } = useQuery({
     queryKey: ["podcast-asr-config"],
@@ -1787,67 +1823,79 @@ function Reader({ onToast }: Props) {
     return false;
   }, [effectiveAsrMode, podcastAsrConfig]);
 
-  const startPodcastAsr = useCallback(async () => {
-    if (!a || !primaryAudioTrack) return;
-    const existing = asrRunRef.current;
-    if (existing) {
-      if (existing.articleId === a.id) return;
-      asrRunRef.current = null;
-      void api.cancelPodcastAsr(existing.runId);
-    }
-    const articleId = a.id;
-    const runId = `asr-${articleId}-${Date.now()}`;
-    asrRunRef.current = { articleId, runId };
-    setPodcastView("transcript");
-    setAsrState({
-      articleId,
-      runId,
-      running: true,
-      progress: {
-        runId,
-        stage: "downloading_audio",
-        progress: 0,
-        elapsedSecs: 0,
-      },
-      error: null,
-    });
-    try {
-      await api.transcribePodcastAudio(articleId, runId, (ev) => {
-        if (asrRunRef.current?.runId !== runId) return;
-        setAsrState((prev) =>
-          prev?.runId === runId ? { ...prev, progress: ev } : prev,
-        );
-      });
-      void qc.invalidateQueries({ queryKey: ["article", articleId] });
-      if (asrRunRef.current?.runId === runId) {
+  const startPodcastAsr = useCallback(
+    async (forceAsr?: boolean) => {
+      if (!a || !primaryAudioTrack) return;
+      const existing = asrRunRef.current;
+      if (existing) {
+        if (existing.articleId === a.id) return;
         asrRunRef.current = null;
-        setAsrState((prev) => (prev?.runId === runId ? null : prev));
+        void api.cancelPodcastAsr(existing.runId);
       }
-      if (useUi.getState().selectedArticleId === articleId) {
-        setShowExtracted(true);
-        setPodcastView("transcript");
-      }
-    } catch (err) {
-      if (asrRunRef.current?.runId !== runId) return;
-      asrRunRef.current = null;
-      const msg = errorText(err);
-      const isCancelled =
-        typeof err === "object" &&
-        err !== null &&
-        "code" in err &&
-        (err as { code?: string }).code === "asrCancelled";
-      if (isCancelled) {
-        setAsrState((prev) => (prev?.runId === runId ? null : prev));
-      } else {
-        setAsrState((prev) =>
-          prev && prev.runId === runId
-            ? { ...prev, running: false, error: msg }
-            : prev,
+      const articleId = a.id;
+      const runId = `asr-${articleId}-${Date.now()}`;
+      const shouldForceAsr = forceAsr ?? Boolean(a.transcriptUrl);
+      asrRunRef.current = { articleId, runId };
+      setPodcastView("transcript");
+      setAsrState({
+        articleId,
+        runId,
+        running: true,
+        progress: {
+          runId,
+          stage: "downloading_audio",
+          progress: 0,
+          elapsedSecs: 0,
+        },
+        error: null,
+      });
+      try {
+        await api.transcribePodcastAudio(
+          articleId,
+          runId,
+          (ev) => {
+            if (asrRunRef.current?.runId !== runId) return;
+            setAsrState((prev) =>
+              prev?.runId === runId ? { ...prev, progress: ev } : prev,
+            );
+          },
+          shouldForceAsr,
         );
-        onToast(msg);
+        setOfficialTranscriptError((prev) =>
+          prev?.articleId === articleId ? null : prev,
+        );
+        void qc.invalidateQueries({ queryKey: ["article", articleId] });
+        if (asrRunRef.current?.runId === runId) {
+          asrRunRef.current = null;
+          setAsrState((prev) => (prev?.runId === runId ? null : prev));
+        }
+        if (useUi.getState().selectedArticleId === articleId) {
+          setShowExtracted(true);
+          setPodcastView("transcript");
+        }
+      } catch (err) {
+        if (asrRunRef.current?.runId !== runId) return;
+        asrRunRef.current = null;
+        const msg = errorText(err);
+        const isCancelled =
+          typeof err === "object" &&
+          err !== null &&
+          "code" in err &&
+          (err as { code?: string }).code === "asrCancelled";
+        if (isCancelled) {
+          setAsrState((prev) => (prev?.runId === runId ? null : prev));
+        } else {
+          setAsrState((prev) =>
+            prev && prev.runId === runId
+              ? { ...prev, running: false, error: msg }
+              : prev,
+          );
+          onToast(msg);
+        }
       }
-    }
-  }, [a, primaryAudioTrack, qc, onToast]);
+    },
+    [a, primaryAudioTrack, qc, onToast],
+  );
 
   const cancelPodcastAsrRun = useCallback(() => {
     const active = asrRunRef.current;
@@ -4887,12 +4935,14 @@ function Reader({ onToast }: Props) {
                       <button
                         type="button"
                         className="episode-action-btn"
-                        disabled={loadPodcastTranscript.isPending}
+                        disabled={
+                          loadingOfficialTranscriptForThis || asrRunningForThis
+                        }
                         onClick={() => loadPodcastTranscript.mutate(a.id)}
                       >
                         <Icon name="text" size={12} />
                         <span>
-                          {loadPodcastTranscript.isPending
+                          {loadingOfficialTranscriptForThis
                             ? t("reader.podcastLoadingTranscript")
                             : t("reader.podcastLoadTranscript")}
                         </span>
@@ -4901,7 +4951,9 @@ function Reader({ onToast }: Props) {
 
                     {i === 0 &&
                       !hasPodcastTranscript &&
-                      !canLoadPodcastTranscript && (
+                      (!canLoadPodcastTranscript ||
+                        Boolean(officialTranscriptErrorForThis) ||
+                        asrRunningForThis) && (
                         <button
                           type="button"
                           className="episode-action-btn"
@@ -4909,7 +4961,7 @@ function Reader({ onToast }: Props) {
                             if (asrRunningForThis || asrNeedsConfig) {
                               setPodcastView("transcript");
                             } else {
-                              void startPodcastAsr();
+                              void startPodcastAsr(Boolean(a.transcriptUrl));
                             }
                           }}
                         >
@@ -5066,7 +5118,8 @@ function Reader({ onToast }: Props) {
                   onLoadOfficialTranscript={() =>
                     loadPodcastTranscript.mutate(a.id)
                   }
-                  loadingOfficialTranscript={loadPodcastTranscript.isPending}
+                  loadingOfficialTranscript={loadingOfficialTranscriptForThis}
+                  officialTranscriptError={officialTranscriptErrorForThis}
                   asrEngineLabel={asrEngineLabel}
                   asrNeedsConfig={asrNeedsConfig}
                   asrRunning={asrRunningForThis}
@@ -5074,7 +5127,9 @@ function Reader({ onToast }: Props) {
                     asrActiveForThis ? (asrState?.progress ?? null) : null
                   }
                   asrError={asrActiveForThis ? (asrState?.error ?? null) : null}
-                  onStartAsr={() => void startPodcastAsr()}
+                  onStartAsr={() =>
+                    void startPodcastAsr(Boolean(a.transcriptUrl))
+                  }
                   onCancelAsr={cancelPodcastAsrRun}
                 />
               </div>

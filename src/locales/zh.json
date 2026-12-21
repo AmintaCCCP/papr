@@ -1549,6 +1549,7 @@
     "invalidTopicThreshold": "灵敏度必须在 0.84 到 0.90 之间",
     "emptyTag": "标签不能为空",
     "podcastNoAudio": "该单集没有可转录的音频附件",
+    "podcastNoTranscript": "无法从该单集的 RSS 源中加载有效的官方文稿",
     "asrCancelled": "已取消音频转录",
     "asrMissingApiKey": "缺少云端 ASR API Key — 请前往「设置 → 播客与收听」配置",
     "asrCloudNotConfigured": "云端 ASR 接口未配置 — 请检查「设置 → 播客与收听」",
