@@ -568,4 +568,23 @@ describe("McpClientsGroup", () => {
       );
     });
   });
+
+  it("surfaces HTTP errors inline even while another server keeps running", async () => {
+    h.mcpHttpStatus.mockResolvedValue(
+      makeHttpStatus({
+        running: true,
+        port: 14321,
+        url: "http://127.0.0.1:14321/mcp",
+        lastError: "failed to bind 127.0.0.1:14329: Address already in use",
+      }),
+    );
+
+    const { getByTestId, getByText } = renderGroup();
+    await waitFor(() => {
+      expect(getByText("Running · Read-only")).toBeTruthy();
+      expect(getByTestId("mcp-http-error").textContent).toContain(
+        "Address already in use",
+      );
+    });
+  });
 });

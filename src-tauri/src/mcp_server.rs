@@ -185,7 +185,10 @@ pub(crate) async fn start_server_locked(
             tx.commit()?;
             Ok(())
         })
-        .await?;
+        .await
+        .inspect_err(|err| {
+            set_last_error(&state, Some(err.to_string()));
+        })?;
 
     stop_server_await(app).await;
 
@@ -250,10 +253,10 @@ pub async fn mcp_http_status(state: State<'_, AppState>) -> AppResult<McpHttpSer
         let guard = state.mcp_server.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|h| (h.port, h.allow_writes))
     };
-    if let Some((port, allow_writes)) = running {
-        return Ok(build_status(true, port, allow_writes, None));
-    }
     let last_error = get_last_error(&state);
+    if let Some((port, allow_writes)) = running {
+        return Ok(build_status(true, port, allow_writes, last_error));
+    }
     let (_, port, allow_writes) = state.db.read(read_saved_config).await;
     Ok(build_status(false, port, allow_writes, last_error))
 }

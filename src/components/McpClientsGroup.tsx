@@ -202,7 +202,7 @@ export default function McpClientsGroup() {
   const cliDetected = status?.cliDetected ?? false;
   const cliPath = status?.cliPath ?? null;
   const httpRunning = httpStatus?.running ?? false;
-  const httpLastError = !httpRunning ? (httpStatus?.lastError ?? null) : null;
+  const httpLastError = httpStatus?.lastError ?? null;
 
   useEffect(() => {
     if (
@@ -293,12 +293,7 @@ export default function McpClientsGroup() {
       setPortInput(String(next.port));
       setPortTouched(false);
       void qc.invalidateQueries({ queryKey: ["mcp-status"] });
-    } catch (err) {
-      const msg = errorText(err);
-      qc.setQueryData<McpHttpServerStatus | undefined>(
-        ["mcp-http-status"],
-        (prev) => (prev ? { ...prev, running: false, lastError: msg } : prev),
-      );
+    } catch {
       void qc.invalidateQueries({ queryKey: ["mcp-http-status"] });
     } finally {
       setHttpBusy(false);
