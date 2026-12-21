@@ -6,6 +6,7 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
@@ -62,6 +63,61 @@ const h = vi.hoisted(() => {
       async (allowWrites: boolean) =>
         `{\n  "mcpServers": {\n    "papr": {\n      "command": "/usr/local/bin/papr",\n      "args": ["mcp", "${allowWrites ? "--allow-writes" : "--read-only"}"]\n    }\n  }\n}`,
     ),
+    freshrssStatus: vi.fn(async () => ({
+      connected: false,
+      url: null,
+      provider: "freshrss" as const,
+    })),
+    mobileWebStatus: vi.fn(async () => ({
+      running: false,
+      url: null,
+      port: 8765,
+      token: "",
+      qrDataUrl: null,
+      qrExpiresAt: null,
+      stableUrl: null,
+      dedupEnabled: false,
+    })),
+    cloudSyncStatus: vi.fn(async () => ({
+      provider: "none" as const,
+      configured: false,
+      folderPath: null as string | null,
+      webdavUrl: null as string | null,
+      webdavUsername: null as string | null,
+      hasPassword: false,
+      allowInsecureHttp: false,
+      lastSyncAt: null as string | null,
+      lastError: null as string | null,
+    })),
+    cloudSyncDetectFolders: vi.fn(async () => [
+      {
+        provider: "icloud",
+        label: "iCloud Drive",
+        path: "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/PaprSync",
+      },
+    ]),
+    cloudSyncPickFolder: vi.fn(async (): Promise<string | null> => null),
+    cloudSyncTest: vi.fn(async () => ({ ok: true, message: "ok" })),
+    cloudSyncSave: vi.fn(async () => ({
+      provider: "folder" as const,
+      configured: true,
+      folderPath:
+        "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/PaprSync",
+      webdavUrl: null,
+      webdavUsername: null,
+      hasPassword: false,
+      allowInsecureHttp: false,
+      lastSyncAt: null,
+      lastError: null,
+    })),
+    cloudSyncDisconnect: vi.fn(async () => {}),
+    cloudSyncNow: vi.fn(async () => ({
+      syncedAt: "2026-12-21T08:00:00.000Z",
+      skippedUnchanged: false,
+      domainsDownloaded: 1,
+      domainsUploaded: 1,
+      changesApplied: 3,
+    })),
   };
 });
 
@@ -97,6 +153,15 @@ vi.mock("../api", async (importOriginal) => {
     exportOpml: h.exportOpml,
     mcpGetStatus: h.mcpGetStatus,
     mcpGetConfigSnippet: h.mcpGetConfigSnippet,
+    freshrssStatus: h.freshrssStatus,
+    mobileWebStatus: h.mobileWebStatus,
+    cloudSyncStatus: h.cloudSyncStatus,
+    cloudSyncDetectFolders: h.cloudSyncDetectFolders,
+    cloudSyncPickFolder: h.cloudSyncPickFolder,
+    cloudSyncTest: h.cloudSyncTest,
+    cloudSyncSave: h.cloudSyncSave,
+    cloudSyncDisconnect: h.cloudSyncDisconnect,
+    cloudSyncNow: h.cloudSyncNow,
   };
 });
 
@@ -484,6 +549,64 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
         expect.stringContaining('"eagle":{"enabled":true}'),
       );
     });
+  });
+
+  it("configures Cloud Folder sync using detected cloud drive and verifies connection", async () => {
+    const { findByRole, getByRole, findByText } = renderDialog("sync");
+
+    const icloudChip = await findByRole("button", { name: "iCloud Drive" });
+    fireEvent.click(icloudChip);
+
+    const testBtn = getByRole("button", { name: "Test connection" });
+    fireEvent.click(testBtn);
+
+    await findByText("Connection verified");
+    expect(h.cloudSyncTest).toHaveBeenCalledWith({
+      provider: "folder",
+      folderPath:
+        "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/PaprSync",
+    });
+
+    const saveBtn = getByRole("button", { name: "Save & Enable" });
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(h.cloudSyncSave).toHaveBeenCalledWith({
+        provider: "folder",
+        folderPath:
+          "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/PaprSync",
+      });
+    });
+  });
+
+  it("shows WebDAV error feedback on failed test and supports Sync Now when configured", async () => {
+    h.cloudSyncTest.mockRejectedValueOnce({
+      code: "cloudSyncInsecureHttp",
+      detail: null,
+    });
+    const { findByTestId } = renderDialog("sync");
+    const group = await findByTestId("cloud-sync-group");
+    const scoped = within(group);
+
+    fireEvent.click(scoped.getByRole("button", { name: "WebDAV" }));
+
+    fireEvent.change(
+      scoped.getByPlaceholderText(
+        "WebDAV URL, e.g. https://dav.example.com/papr",
+      ),
+      { target: { value: "http://dav.example.com/papr" } },
+    );
+    fireEvent.change(scoped.getByPlaceholderText("Username"), {
+      target: { value: "alice" },
+    });
+    fireEvent.change(scoped.getByPlaceholderText("App password"), {
+      target: { value: "secret" },
+    });
+
+    fireEvent.click(scoped.getByRole("button", { name: "Test connection" }));
+
+    const alert = await scoped.findByRole("alert");
+    expect(alert.textContent).toContain("Plaintext HTTP");
   });
 
   it("defaults auto_mark_read_days to off and persists selected threshold in Storage", async () => {

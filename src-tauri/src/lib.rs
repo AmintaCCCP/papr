@@ -7,8 +7,8 @@
 // crate paths so the rest of the app keeps referring to `crate::db`,
 // `crate::ingestion`, etc. unchanged.
 pub use papr_core::{
-    ai, db, dedup, embeddings, error, extraction, folo, ingestion, mcp, mcp_setup, media_cache,
-    models, opml, podcast_asr, sanitize, search, sync, topics, triage,
+    ai, cloud_sync, db, dedup, embeddings, error, extraction, folo, ingestion, mcp, mcp_setup,
+    media_cache, models, opml, podcast_asr, sanitize, search, sync, topics, triage,
 };
 
 mod ai_pipelines;
@@ -483,6 +483,13 @@ pub fn run() {
             commands::freshrss_disconnect,
             commands::freshrss_status,
             commands::freshrss_sync,
+            commands::cloud_sync_status,
+            commands::cloud_sync_detect_folders,
+            commands::cloud_sync_pick_folder,
+            commands::cloud_sync_test,
+            commands::cloud_sync_save,
+            commands::cloud_sync_disconnect,
+            commands::cloud_sync_now,
             commands::refresh_tray,
             commands::set_native_backing,
             commands::take_pending_deep_link,

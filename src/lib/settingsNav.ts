@@ -263,6 +263,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "lan",
       "cloud",
       "backup",
+      "webdav",
+      "icloud",
+      "dropbox",
+      "onedrive",
+      "folder",
     ],
   },
   {

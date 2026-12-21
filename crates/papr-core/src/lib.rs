@@ -12,6 +12,7 @@
 #![recursion_limit = "512"]
 pub mod ai;
 pub mod briefing_audio;
+pub mod cloud_sync;
 pub mod db;
 pub mod dedup;
 pub mod dedup_eval;
