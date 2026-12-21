@@ -2430,6 +2430,284 @@ pub async fn fetch_podcast_transcript(
     Ok(PodcastTranscriptResult { html, cues })
 }
 
+/// Fetch and cache structured Podcasting 2.0 chapters (`<podcast:chapters>`)
+/// on demand for a podcast episode. Returns cached inline or previously fetched
+/// chapters immediately when already stored on the article row.
+#[tauri::command]
+pub async fn fetch_podcast_chapters(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<Vec<papr_core::models::PodcastChapter>> {
+    let (cached_json, chapters_url) = state
+        .db
+        .read(move |conn| {
+            let detail = db::get_article(conn, article_id)?;
+            Ok::<_, AppError>((detail.chapters_json, detail.chapters_url))
+        })
+        .await?;
+
+    if let Some(raw) = cached_json.as_deref() {
+        if let Ok(parsed) = podcast::parse_podcast_chapters_json(raw) {
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
+        }
+    }
+
+    let Some(url) = chapters_url else {
+        return Ok(Vec::new());
+    };
+
+    let http = state.http();
+    let (canonical_json, chapters) = podcast::fetch_and_parse_chapters(&http, &url).await?;
+    if !chapters.is_empty() {
+        state
+            .db
+            .write(move |conn| db::set_article_chapters(conn, article_id, &canonical_json))
+            .await?;
+    }
+    Ok(chapters)
+}
+
+/// Stream-download a podcast episode's enclosure into the local offline cache,
+/// emitting `"podcast-download-progress"` events and enforcing the configured
+/// cache disk quota with LRU eviction of finished episodes.
+#[tauri::command]
+pub async fn download_podcast_episode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<papr_core::models::PodcastDownload> {
+    let (audio_url, audio_mime, existing) = state
+        .db
+        .read(move |conn| {
+            let detail = db::get_article(conn, article_id)?;
+            let existing = db::get_podcast_download(conn, article_id)?;
+            let enclosure = detail
+                .enclosures
+                .into_iter()
+                .filter(|enc| !enc.url.trim().is_empty())
+                .find(|enc| {
+                    let url_path = enc
+                        .url
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or(enc.url.as_str())
+                        .to_ascii_lowercase();
+                    enc.mime_type
+                        .as_deref()
+                        .is_some_and(|m| m.starts_with("audio"))
+                        || url_path.ends_with(".mp3")
+                        || url_path.ends_with(".m4a")
+                        || url_path.ends_with(".ogg")
+                        || url_path.ends_with(".opus")
+                        || url_path.ends_with(".wav")
+                        || url_path.ends_with(".aac")
+                        || url_path.ends_with(".flac")
+                })
+                .ok_or_else(|| AppError::code("podcastNoAudio"))?;
+            Ok::<_, AppError>((enclosure.url, enclosure.mime_type, existing))
+        })
+        .await?;
+
+    if let Some(row) = existing {
+        if papr_core::podcast_downloads::verified_cached_file(&row, &state.podcast_cache_dir)
+            .is_some()
+        {
+            let _ = state
+                .db
+                .write(move |conn| db::touch_podcast_download_access(conn, article_id))
+                .await;
+            return Ok(row);
+        }
+    }
+
+    let cache_dir = state.podcast_cache_dir.clone();
+    let filename = papr_core::podcast_downloads::episode_cache_filename(
+        article_id,
+        &audio_url,
+        audio_mime.as_deref(),
+    );
+    let initial_path =
+        papr_core::podcast_downloads::resolve_safe_cache_path(&cache_dir, &filename)?;
+    let initial_path_str = initial_path.to_string_lossy().into_owned();
+    let url_for_db = audio_url.clone();
+    let mime_for_db = audio_mime.clone();
+    state
+        .db
+        .write(move |conn| {
+            db::upsert_podcast_download(
+                conn,
+                article_id,
+                &url_for_db,
+                &initial_path_str,
+                mime_for_db.as_deref(),
+                None,
+            )
+        })
+        .await?;
+
+    let cancel = state.register_podcast_download(article_id);
+    let http = state.http();
+    let app_handle = app.clone();
+
+    let res = papr_core::podcast_downloads::download_episode_to_cache(
+        &http,
+        &cache_dir,
+        article_id,
+        &audio_url,
+        audio_mime.as_deref(),
+        &cancel,
+        move |event| {
+            let _ = app_handle.emit("podcast-download-progress", &event);
+        },
+    )
+    .await;
+
+    state.finish_podcast_download(article_id, &cancel);
+
+    match res {
+        Ok((final_path, final_mime, bytes)) => {
+            let final_path_str = final_path.to_string_lossy().into_owned();
+            let cache_dir_for_evict = cache_dir.clone();
+            let completed = state
+                .db
+                .write(move |conn| {
+                    let row = db::complete_podcast_download(
+                        conn,
+                        article_id,
+                        &final_path_str,
+                        final_mime.as_deref(),
+                        bytes as i64,
+                    )?;
+                    let quota_bytes = papr_core::podcast_downloads::read_cache_quota_bytes(conn);
+                    let _ = papr_core::podcast_downloads::evict_podcast_cache_if_needed(
+                        conn,
+                        &cache_dir_for_evict,
+                        quota_bytes,
+                        Some(article_id),
+                    );
+                    Ok::<_, AppError>(row)
+                })
+                .await?;
+            Ok(completed)
+        }
+        Err(err) => {
+            let cancelled = cancel.is_cancelled();
+            let err_msg = err.to_string();
+            let _ = state
+                .db
+                .write(move |conn| {
+                    if cancelled {
+                        let _ = db::delete_podcast_download(conn, article_id);
+                    } else {
+                        let _ =
+                            db::fail_podcast_download(conn, article_id, "failed", Some(&err_msg));
+                    }
+                    Ok::<_, AppError>(())
+                })
+                .await;
+            Err(err)
+        }
+    }
+}
+
+/// Cancel an active podcast episode download and remove any partial file.
+#[tauri::command]
+pub async fn cancel_podcast_download(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<bool> {
+    state.cancel_podcast_download(article_id);
+    let cache_dir = state.podcast_cache_dir.clone();
+    let _ = state
+        .db
+        .write(move |conn| {
+            papr_core::podcast_downloads::delete_cached_episode(conn, &cache_dir, article_id)
+        })
+        .await;
+    Ok(true)
+}
+
+/// Delete a cached podcast episode file and remove its database record.
+#[tauri::command]
+pub async fn delete_podcast_download(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<bool> {
+    state.cancel_podcast_download(article_id);
+    let cache_dir = state.podcast_cache_dir.clone();
+    state
+        .db
+        .write(move |conn| {
+            papr_core::podcast_downloads::delete_cached_episode(conn, &cache_dir, article_id)
+        })
+        .await?;
+    Ok(true)
+}
+
+/// Fetch the current offline cache metadata for a single podcast episode.
+#[tauri::command]
+pub async fn get_podcast_download(
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<Option<papr_core::models::PodcastDownload>> {
+    let cache_dir = state.podcast_cache_dir.clone();
+    let row = state
+        .db
+        .read(move |conn| db::get_podcast_download(conn, article_id))
+        .await?;
+    if let Some(ref dl) = row {
+        if dl.status == "completed"
+            && papr_core::podcast_downloads::verified_cached_file(dl, &cache_dir).is_none()
+        {
+            let _ = state
+                .db
+                .write(move |conn| db::delete_podcast_download(conn, article_id))
+                .await;
+            return Ok(None);
+        }
+    }
+    Ok(row)
+}
+
+/// List all offline podcast download records (most recently accessed first).
+#[tauri::command]
+pub async fn list_podcast_downloads(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<papr_core::models::PodcastDownload>> {
+    state.db.read(db::list_podcast_downloads).await
+}
+
+/// Resolve a local HTTP Range-capable playback URL for an offline-cached
+/// podcast episode, or `None` if the episode is not cached locally.
+#[tauri::command]
+pub async fn get_podcast_audio_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    article_id: i64,
+) -> AppResult<Option<String>> {
+    let cache_dir = state.podcast_cache_dir.clone();
+    let row = state
+        .db
+        .read(move |conn| db::get_podcast_download(conn, article_id))
+        .await?;
+    let Some(dl) = row else {
+        return Ok(None);
+    };
+    if papr_core::podcast_downloads::verified_cached_file(&dl, &cache_dir).is_none() {
+        return Ok(None);
+    }
+    let _ = state
+        .db
+        .write(move |conn| db::touch_podcast_download_access(conn, article_id))
+        .await;
+    let (port, token) = crate::web_server::ensure_local_media_server(&app).await?;
+    Ok(Some(format!(
+        "http://127.0.0.1:{port}/media/{token}/{article_id}"
+    )))
+}
+
 /// Inspect local Qwen3-ASR 0.6B model & CrispASR binary install status.
 #[tauri::command]
 pub async fn get_podcast_asr_status(
@@ -5537,6 +5815,109 @@ pub async fn ai_delete_briefing(state: State<'_, AppState>, id: i64) -> AppResul
         .await
 }
 
+/// Export a saved AI briefing as a playable WAV audio file with audible section
+/// pauses and embedded RIFF INFO + cue/label section metadata via a native save
+/// dialog (no external FFmpeg required). Returns `None` if the user cancels.
+#[tauri::command]
+pub async fn export_briefing_audio(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    briefing_id: i64,
+) -> AppResult<Option<String>> {
+    let (briefing, tts_cfg) = state
+        .db
+        .read(move |conn| {
+            let briefing = db::get_ai_briefing(conn, briefing_id)?;
+            let provider = db::get_setting(conn, "ai_provider")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let tts_api_key = db::get_setting(conn, "tts_api_key")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if provider.eq_ignore_ascii_case("openai") {
+                        db::get_setting(conn, "ai_api_key")
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())
+                    } else {
+                        None
+                    }
+                });
+            let tts_base_url = db::get_setting(conn, "tts_base_url")
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    if provider.eq_ignore_ascii_case("openai") {
+                        db::get_setting(conn, "ai_base_url")
+                            .ok()
+                            .flatten()
+                            .filter(|s| !s.trim().is_empty())
+                    } else {
+                        None
+                    }
+                });
+            let tts_model = db::get_setting(conn, "tts_model").ok().flatten();
+            let tts_voice = db::get_setting(conn, "tts_voice").ok().flatten();
+            let cfg = papr_core::briefing_audio::BriefingTtsConfig {
+                api_key: tts_api_key,
+                base_url: tts_base_url,
+                model: tts_model,
+                voice: tts_voice,
+            };
+            Ok::<_, AppError>((briefing, cfg))
+        })
+        .await?;
+
+    let safe_stem: String = briefing
+        .title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == ' ' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let file_name = if safe_stem.is_empty() {
+        format!("briefing-{briefing_id}.wav")
+    } else {
+        format!("{safe_stem}.wav")
+    };
+
+    let path = app
+        .dialog()
+        .file()
+        .add_filter("WAV Audio", &["wav"])
+        .set_file_name(&file_name)
+        .blocking_save_file();
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let path = path
+        .into_path()
+        .map_err(|_| AppError::other("save dialog returned a non-file path"))?;
+    let saved_path = path.to_string_lossy().into_owned();
+
+    let http = state.http();
+    let wav_bytes = papr_core::briefing_audio::synthesize_briefing_wav(
+        &http,
+        &briefing.title,
+        &briefing.content,
+        Some(&tts_cfg),
+    )
+    .await?;
+
+    write_bytes(path, wav_bytes).await?;
+    Ok(Some(saved_path))
+}
+
 /// Generate a scoped, time-windowed AI briefing with clickable `papr://article/<id>`
 /// citations, streaming live and persisting the finished briefing to SQLite.
 #[tauri::command]
@@ -5568,6 +5949,9 @@ pub async fn ai_generate_briefing(
             scope_label,
             bypass_budget_once: bypass_budget_once.unwrap_or(false),
             cancel: Some(Arc::clone(&cancel)),
+            as_of_utc: None,
+            schedule_id: None,
+            scheduled_date: None,
         },
         move |tok| {
             if cancel_sink.is_cancelled() {
@@ -5592,6 +5976,120 @@ pub async fn ai_generate_briefing(
             Err(e)
         }
     }
+}
+
+#[tauri::command]
+pub async fn briefing_list_schedules(
+    state: State<'_, AppState>,
+) -> AppResult<Vec<crate::models::BriefingSchedule>> {
+    state.db.read(db::list_briefing_schedules).await
+}
+
+#[tauri::command]
+pub async fn briefing_create_schedule(
+    state: State<'_, AppState>,
+    input: crate::models::BriefingScheduleInput,
+) -> AppResult<crate::models::BriefingSchedule> {
+    state
+        .db
+        .write(move |conn| db::create_briefing_schedule(conn, &input))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_update_schedule(
+    state: State<'_, AppState>,
+    id: i64,
+    input: crate::models::BriefingScheduleInput,
+) -> AppResult<crate::models::BriefingSchedule> {
+    state
+        .db
+        .write(move |conn| db::update_briefing_schedule(conn, id, &input))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_toggle_schedule(
+    state: State<'_, AppState>,
+    id: i64,
+    enabled: bool,
+) -> AppResult<crate::models::BriefingSchedule> {
+    state
+        .db
+        .write(move |conn| db::set_briefing_schedule_enabled(conn, id, enabled))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_delete_schedule(state: State<'_, AppState>, id: i64) -> AppResult<()> {
+    state
+        .db
+        .write(move |conn| db::delete_briefing_schedule(conn, id))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_list_runs(
+    state: State<'_, AppState>,
+    schedule_id: Option<i64>,
+    limit: Option<i64>,
+) -> AppResult<Vec<crate::models::BriefingRun>> {
+    let lim = limit.unwrap_or(50);
+    state
+        .db
+        .read(move |conn| db::list_briefing_runs(conn, schedule_id, lim))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_list_gaps(app: AppHandle) -> AppResult<Vec<crate::models::BriefingGap>> {
+    crate::briefing_scheduler::list_missed_gaps(&app).await
+}
+
+#[tauri::command]
+pub async fn briefing_backfill_gaps(
+    app: AppHandle,
+    schedule_id: Option<i64>,
+) -> AppResult<Vec<crate::models::BriefingRun>> {
+    crate::briefing_scheduler::run_manual_backfill(&app, schedule_id).await
+}
+
+#[tauri::command]
+pub async fn briefing_retry_run(
+    app: AppHandle,
+    schedule_id: i64,
+    scheduled_date: String,
+) -> AppResult<crate::models::BriefingRun> {
+    crate::briefing_scheduler::retry_briefing_run(&app, schedule_id, &scheduled_date).await
+}
+
+#[tauri::command]
+pub async fn briefing_get_smtp_config(
+    state: State<'_, AppState>,
+) -> AppResult<crate::models::BriefingSmtpConfig> {
+    Ok(state
+        .db
+        .read(crate::briefing_delivery::load_smtp_config)
+        .await)
+}
+
+#[tauri::command]
+pub async fn briefing_save_smtp_config(
+    state: State<'_, AppState>,
+    config: crate::models::BriefingSmtpConfig,
+) -> AppResult<()> {
+    state
+        .db
+        .write(move |conn| crate::briefing_delivery::save_smtp_config(conn, &config))
+        .await
+}
+
+#[tauri::command]
+pub async fn briefing_test_smtp(
+    config: crate::models::BriefingSmtpConfig,
+    test_to: Option<String>,
+) -> AppResult<()> {
+    crate::briefing_delivery::test_briefing_smtp(&config, test_to.as_deref()).await
 }
 
 /// Undo one AI merge: delete the digest, restore its originals to unread
@@ -6096,6 +6594,64 @@ pub async fn freshrss_sync(app: AppHandle) -> AppResult<usize> {
     let _ = app.emit("feeds-updated", 0);
     refresh_unread_surfaces(&app).await;
     Ok(n)
+}
+
+// ─────────────────────────── serverless sync (Cloud Folder / WebDAV) ───────────────────────────
+
+#[tauri::command]
+pub async fn cloud_sync_status(app: AppHandle) -> AppResult<crate::cloud_sync::CloudSyncStatus> {
+    crate::cloud_sync::get_status(&app.state::<AppState>().db).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_detect_folders() -> AppResult<Vec<crate::cloud_sync::DetectedCloudFolder>> {
+    Ok(crate::cloud_sync::detect_cloud_folders())
+}
+
+#[tauri::command]
+pub async fn cloud_sync_pick_folder(app: AppHandle) -> AppResult<Option<String>> {
+    let Some(path) = app.dialog().file().blocking_pick_folder() else {
+        return Ok(None);
+    };
+    let path = path
+        .into_path()
+        .map_err(|e| AppError::other(format!("invalid folder path: {e}")))?;
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn cloud_sync_test(
+    app: AppHandle,
+    config: crate::cloud_sync::CloudSyncConfigInput,
+) -> AppResult<crate::cloud_sync::CloudSyncTestResult> {
+    let state = app.state::<AppState>();
+    crate::cloud_sync::test_connection(&state.db, &state.http(), &config).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_save(
+    app: AppHandle,
+    config: crate::cloud_sync::CloudSyncConfigInput,
+) -> AppResult<crate::cloud_sync::CloudSyncStatus> {
+    crate::cloud_sync::save_config(&app.state::<AppState>().db, config).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_disconnect(app: AppHandle) -> AppResult<()> {
+    crate::cloud_sync::disconnect(&app.state::<AppState>().db).await
+}
+
+#[tauri::command]
+pub async fn cloud_sync_now(app: AppHandle) -> AppResult<crate::cloud_sync::CloudSyncReport> {
+    let report = {
+        let state = app.state::<AppState>();
+        crate::cloud_sync::sync_now(&state.db, &state.http()).await?
+    };
+    if report.changes_applied > 0 {
+        let _ = app.emit("feeds-updated", 0);
+        refresh_unread_surfaces(&app).await;
+    }
+    Ok(report)
 }
 
 /// Rebuild the tray menu — used after a language change.

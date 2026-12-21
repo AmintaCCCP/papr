@@ -31,6 +31,7 @@ on:
 permissions:
   actions: write
   contents: read
+  pull-requests: read
 
 jobs:
   retry-cancelled:
@@ -50,15 +51,43 @@ jobs:
           WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
           EVENT: ${{ github.event.workflow_run.event }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          # Stop retrying Build push runs for branches that have already been
-          # merged and deleted so they don't compete for scarce macOS runners.
-          if [ "$EVENT" = "push" ] && [ "$WORKFLOW_NAME" = "Build" ] && [ -n "$BRANCH" ]; then
+          # Never retry Build runs for the PR screenshot asset branch.
+          if [ "$WORKFLOW_NAME" = "Build" ] && [ "$BRANCH" = "stitch/pr-assets" ]; then
+            echo "::notice::branch '$BRANCH' is the PR screenshot asset branch; skipping retry"
+            exit 0
+          fi
+
+          # Stop retrying non-main Build push runs for branches that have been
+          # deleted, merged into main, or whose associated pull requests are all
+          # closed/merged so they don't compete for scarce macOS runners.
+          if [ "$EVENT" = "push" ] && [ "$WORKFLOW_NAME" = "Build" ] && [ -n "$BRANCH" ] && [ "$BRANCH" != "main" ]; then
             encoded_branch=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$BRANCH")
             if ! gh api "repos/$REPO/branches/$encoded_branch" >/dev/null 2>&1; then
               echo "::notice::branch '$BRANCH' no longer exists (likely merged and deleted); skipping retry"
               exit 0
+            fi
+
+            if [ -n "$HEAD_SHA" ]; then
+              if compare_json=$(gh api "repos/$REPO/compare/main...$HEAD_SHA" 2>/dev/null); then
+                compare_status=$(printf '%s' "$compare_json" | jq -r '.status // empty')
+                ahead_by=$(printf '%s' "$compare_json" | jq -r '.ahead_by // empty')
+                if [ "$compare_status" = "behind" ] || [ "$compare_status" = "identical" ] || [ "$ahead_by" = "0" ]; then
+                  echo "::notice::commit $HEAD_SHA on '$BRANCH' is already merged into main (status=${compare_status:-unknown}, ahead_by=${ahead_by:-0}); skipping retry"
+                  exit 0
+                fi
+              fi
+
+              if prs_json=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls?per_page=100" 2>/dev/null); then
+                pr_total=$(printf '%s' "$prs_json" | jq 'if type == "array" then length else 0 end')
+                pr_open=$(printf '%s' "$prs_json" | jq 'if type == "array" then [.[] | select(.state == "open")] | length else 0 end')
+                if [ "$pr_total" -gt 0 ] && [ "$pr_open" -eq 0 ]; then
+                  echo "::notice::all $pr_total pull request(s) associated with commit $HEAD_SHA on '$BRANCH' are closed or merged; skipping retry"
+                  exit 0
+                fi
+              fi
             fi
           fi
 

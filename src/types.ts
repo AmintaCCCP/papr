@@ -224,6 +224,39 @@ export interface PodcastTranscriptResult {
   format: string;
 }
 
+/** One structured podcast chapter from `<podcast:chapters>` or `<psc:chapters>`
+ *  (mirrors models::PodcastChapter). */
+export interface PodcastChapter {
+  startSec: number;
+  title: string;
+  url?: string | null;
+  img?: string | null;
+}
+
+/** Persisted offline podcast download record (mirrors models::PodcastDownload). */
+export interface PodcastDownload {
+  articleId: number;
+  url: string;
+  filePath: string;
+  mimeType: string | null;
+  totalBytes: number | null;
+  downloadedBytes: number;
+  /** "downloading" | "completed" | "failed" | "cancelled" */
+  status: string;
+  error: string | null;
+  createdAt: string;
+  lastAccessedAt: string;
+}
+
+/** Progress event emitted on `"podcast-download-progress"` while downloading an episode. */
+export interface PodcastDownloadProgressEvent {
+  articleId: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  status: string;
+  error?: string | null;
+}
+
 /** Persisted cross-device podcast playback position (mirrors models::PlaybackPosition). */
 export interface PlaybackPosition {
   articleId: number;
@@ -599,6 +632,10 @@ export interface ArticleDetail {
   transcriptUrl?: string | null;
   /** MIME type of `<podcast:transcript>`, if present. */
   transcriptType?: string | null;
+  /** Podcasting 2.0 `<podcast:chapters>` JSON URL, if present. */
+  chaptersUrl?: string | null;
+  /** Cached structured chapters JSON (inline `<psc:chapters>` or fetched `<podcast:chapters>`). */
+  chaptersJson?: string | null;
   podcastGuide?: string | null;
   podcastDeepRead?: string | null;
 }
@@ -757,6 +794,95 @@ export interface AiBriefing {
   articleCount: number;
   content: string;
   createdAt: string;
+  scheduleId?: number | null;
+  scheduledDate?: string | null;
+}
+
+export type BriefingCadence = "daily" | "weekly";
+export type BriefingScopeKind =
+  "all" | "unread" | "starred" | "folder" | "feed";
+
+export interface BriefingSchedule {
+  id: number;
+  name: string;
+  cadence: BriefingCadence;
+  timeOfDay: string;
+  dayOfWeek: number | null;
+  scopeKind: BriefingScopeKind;
+  folderId: number | null;
+  feedId: number | null;
+  scopeLabel: string;
+  days: number;
+  enabled: boolean;
+  backfillDays: number;
+  autoBackfill: boolean;
+  webhookIds: string[];
+  emailTo: string;
+  lastRunAt: string | null;
+  lastRunDate: string | null;
+  lastStatus: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BriefingScheduleInput {
+  name: string;
+  cadence: BriefingCadence;
+  timeOfDay: string;
+  dayOfWeek: number | null;
+  scopeKind: BriefingScopeKind;
+  folderId: number | null;
+  feedId: number | null;
+  scopeLabel: string;
+  days: number;
+  enabled: boolean;
+  backfillDays: number;
+  autoBackfill: boolean;
+  webhookIds: string[];
+  emailTo: string;
+}
+
+export interface BriefingDeliveryLog {
+  channel: "webhook" | "email" | string;
+  targetId: string;
+  targetLabel: string;
+  status: "ok" | "error" | string;
+  error?: string | null;
+  deliveredAt: string;
+}
+
+export interface BriefingRun {
+  id: number;
+  scheduleId: number;
+  scheduleName: string;
+  scheduledDate: string;
+  triggerKind: "scheduled" | "backfill" | "manual_retry" | string;
+  status: "running" | "succeeded" | "failed" | "skipped_empty" | string;
+  briefingId: number | null;
+  errorMessage: string | null;
+  deliveryLogs: BriefingDeliveryLog[];
+  startedAt: string;
+  finishedAt: string | null;
+}
+
+export interface BriefingGap {
+  scheduleId: number;
+  scheduleName: string;
+  scheduledDate: string;
+  scopeLabel: string;
+  days: number;
+}
+
+export interface BriefingSmtpConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  password: string;
+  from: string;
+  useTls: boolean;
+  starttls: boolean;
 }
 
 /** Batch-level translation progress (mirrors commands::TranslateEvent). */

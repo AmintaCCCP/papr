@@ -141,10 +141,11 @@ pub(crate) async fn run_integration_with_state(
     Ok(RunOutcome { url })
 }
 
-/// Bounded concurrency and per-request timeout for rule-triggered webhooks so
-/// slow or unreachable endpoints never stall feed refresh or starve resources.
-const RULE_WEBHOOK_CONCURRENCY: usize = 4;
-const RULE_WEBHOOK_TIMEOUT_SECS: u64 = 15;
+/// Bounded concurrency and per-request timeout for rule-triggered and
+/// briefing webhooks so slow or unreachable endpoints never stall feed refresh
+/// or starve resources.
+pub(crate) const RULE_WEBHOOK_CONCURRENCY: usize = 4;
+pub(crate) const RULE_WEBHOOK_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +160,8 @@ struct StoredIntegrationsBlob {
 #[serde(rename_all = "camelCase")]
 struct StoredCustomWebhook {
     id: String,
+    #[serde(default)]
+    name: String,
     kind: String,
     method: Option<String>,
     url: Option<String>,
@@ -288,6 +291,306 @@ pub(crate) async fn dispatch_rule_webhooks(
     }
 
     while set.join_next().await.is_some() {}
+}
+
+/// Briefing-specific placeholder context for outbound webhook templates.
+pub(crate) struct BriefingPlaceholderContext<'a> {
+    pub title: &'a str,
+    pub scope: &'a str,
+    pub days: String,
+    pub article_count: String,
+    pub content_markdown: &'a str,
+    pub summary: String,
+    pub published_at: &'a str,
+}
+
+const BRIEFING_PLACEHOLDER_TOKENS: [&str; 9] = [
+    "[title]",
+    "[scope]",
+    "[days]",
+    "[article_count]",
+    "[content_markdown]",
+    "[summary]",
+    "[description]",
+    "[published_at]",
+    "[url]",
+];
+
+fn briefing_token_value<'a>(ctx: &'a BriefingPlaceholderContext<'_>, token: &str) -> &'a str {
+    match token {
+        "[title]" => ctx.title,
+        "[scope]" => ctx.scope,
+        "[days]" => ctx.days.as_str(),
+        "[article_count]" => ctx.article_count.as_str(),
+        "[content_markdown]" => ctx.content_markdown,
+        "[summary]" | "[description]" => ctx.summary.as_str(),
+        "[published_at]" => ctx.published_at,
+        "[url]" => "papr://briefing",
+        _ => "",
+    }
+}
+
+pub(crate) fn replace_briefing_placeholders(
+    template: &str,
+    ctx: &BriefingPlaceholderContext<'_>,
+    mode: TokenMode,
+) -> String {
+    let escape = |value: &str| match mode {
+        TokenMode::Url => url_encode(value),
+        TokenMode::Raw => value.to_string(),
+        TokenMode::Json { json_body } => {
+            if json_body {
+                json_escape(value)
+            } else {
+                value.to_string()
+            }
+        }
+    };
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    'scan: while !rest.is_empty() {
+        for token in BRIEFING_PLACEHOLDER_TOKENS {
+            if let Some(after) = rest.strip_prefix(token) {
+                out.push_str(&escape(briefing_token_value(ctx, token)));
+                rest = after;
+                continue 'scan;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty checked above");
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
+fn briefing_effective_headers(
+    method: &str,
+    headers: &std::collections::HashMap<String, String>,
+    ctx: &BriefingPlaceholderContext<'_>,
+    has_body: bool,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut has_content_type = false;
+    for (key, value) in headers {
+        let key = key.trim().to_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let value = replace_briefing_placeholders(value, ctx, TokenMode::Raw);
+        if key == "content-type" && !value.trim().is_empty() {
+            has_content_type = true;
+        }
+        out.push((key, value));
+    }
+    let body_method = matches!(method, "POST" | "PUT" | "PATCH");
+    if has_body && body_method && !has_content_type {
+        out.push(("content-type".to_string(), "application/json".to_string()));
+    }
+    out
+}
+
+/// Send one briefing payload to a custom webhook with redacted errors.
+async fn send_briefing_webhook(
+    client: &Client,
+    wh: &StoredCustomWebhook,
+    briefing: &crate::models::AiBriefing,
+) -> AppResult<()> {
+    let raw_method = require(&wh.method, "webhook method")?.to_ascii_uppercase();
+    if !WEBHOOK_METHODS.contains(&raw_method.as_str()) {
+        return Err(AppError::code("integrationMethodInvalid"));
+    }
+    let method = Method::from_bytes(raw_method.as_bytes())
+        .map_err(|_| AppError::code("integrationMethodInvalid"))?;
+    let raw_url = require(&wh.url, "webhook URL")?;
+
+    let summary: String = briefing
+        .content
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(320)
+        .collect();
+    let tmpl_ctx = BriefingPlaceholderContext {
+        title: briefing.title.as_str(),
+        scope: briefing.scope_label.as_str(),
+        days: briefing.days.to_string(),
+        article_count: briefing.article_count.to_string(),
+        content_markdown: briefing.content.as_str(),
+        summary,
+        published_at: briefing.created_at.as_str(),
+    };
+    let url = replace_briefing_placeholders(raw_url, &tmpl_ctx, TokenMode::Url);
+    let headers = wh.headers.clone().unwrap_or_default();
+    let has_body = wh.body.as_deref().is_some_and(|b| !b.trim().is_empty())
+        || matches!(raw_method.as_str(), "POST" | "PUT" | "PATCH");
+    let resolved_headers = briefing_effective_headers(&raw_method, &headers, &tmpl_ctx, has_body);
+    let json_body = resolved_headers
+        .iter()
+        .any(|(k, v)| k == "content-type" && v.to_lowercase().contains("application/json"));
+
+    let body = match wh.body.as_deref().filter(|b| !b.trim().is_empty()) {
+        Some(template) => Some(replace_briefing_placeholders(
+            template,
+            &tmpl_ctx,
+            TokenMode::Json { json_body },
+        )),
+        None if matches!(raw_method.as_str(), "POST" | "PUT" | "PATCH") => Some(
+            serde_json::to_string(&json!({
+                "title": briefing.title,
+                "scope": briefing.scope_label,
+                "days": briefing.days,
+                "article_count": briefing.article_count,
+                "content_markdown": briefing.content,
+                "created_at": briefing.created_at,
+            }))
+            .unwrap_or_default(),
+        ),
+        None => None,
+    };
+
+    let mut req = client.request(method, &url);
+    for (name, value) in &resolved_headers {
+        req = match (
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            reqwest::header::HeaderValue::from_str(value),
+        ) {
+            (Ok(n), Ok(v)) => req.header(n, v),
+            _ => {
+                return Err(AppError::other(format!(
+                    "invalid header name or value: {name}"
+                )))
+            }
+        };
+    }
+    match body {
+        Some(b) => finish(req.body(b)).await?,
+        None => finish(req).await?,
+    };
+    Ok(())
+}
+
+/// Dispatch a generated briefing to all configured custom webhooks outside any
+/// SQLite write transaction, with bounded concurrency and `RULE_WEBHOOK_TIMEOUT_SECS`
+/// timeout. Returns per-target delivery logs with redacted error messages.
+pub(crate) async fn dispatch_briefing_webhooks(
+    app: &AppHandle,
+    briefing: &crate::models::AiBriefing,
+    webhook_ids: &[String],
+) -> Vec<crate::models::BriefingDeliveryLog> {
+    if webhook_ids.is_empty() {
+        return Vec::new();
+    }
+    let state = tauri::Manager::state::<AppState>(app);
+    let raw_blob = state
+        .db
+        .read(|conn| crate::db::get_setting(conn, "integrations").ok().flatten())
+        .await;
+    let parsed: Option<StoredIntegrationsBlob> = raw_blob
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let mut webhooks_by_id: std::collections::HashMap<String, StoredCustomWebhook> =
+        std::collections::HashMap::new();
+    if let Some(p) = parsed {
+        for item in p.customs {
+            if item.kind == "webhook" {
+                webhooks_by_id.insert(item.id.clone(), item);
+            }
+        }
+    }
+
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(RULE_WEBHOOK_CONCURRENCY));
+    let mut set = tokio::task::JoinSet::new();
+    let client = state.http();
+
+    for wid in webhook_ids {
+        let now_str = chrono::Utc::now().to_rfc3339();
+        let Some(wh) = webhooks_by_id.remove(wid) else {
+            let missing_id = wid.clone();
+            set.spawn(async move {
+                crate::models::BriefingDeliveryLog {
+                    channel: "webhook".to_string(),
+                    target_id: missing_id.clone(),
+                    target_label: missing_id,
+                    status: "error".to_string(),
+                    error: Some("webhook not found in integrations".to_string()),
+                    delivered_at: now_str,
+                }
+            });
+            continue;
+        };
+        let label = if wh.name.trim().is_empty() {
+            wh.id.clone()
+        } else {
+            wh.name.clone()
+        };
+        let target_id = wh.id.clone();
+        let client = client.clone();
+        let briefing = briefing.clone();
+        let sem = std::sync::Arc::clone(&sem);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire().await else {
+                return crate::models::BriefingDeliveryLog {
+                    channel: "webhook".to_string(),
+                    target_id,
+                    target_label: label,
+                    status: "error".to_string(),
+                    error: Some("delivery cancelled".to_string()),
+                    delivered_at: chrono::Utc::now().to_rfc3339(),
+                };
+            };
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(RULE_WEBHOOK_TIMEOUT_SECS),
+                send_briefing_webhook(&client, &wh, &briefing),
+            )
+            .await;
+            let delivered_at = chrono::Utc::now().to_rfc3339();
+            match res {
+                Ok(Ok(())) => crate::models::BriefingDeliveryLog {
+                    channel: "webhook".to_string(),
+                    target_id,
+                    target_label: label,
+                    status: "ok".to_string(),
+                    error: None,
+                    delivered_at,
+                },
+                Ok(Err(e)) => {
+                    log::warn!("briefing webhook '{target_id}' failed: {e}");
+                    crate::models::BriefingDeliveryLog {
+                        channel: "webhook".to_string(),
+                        target_id,
+                        target_label: label,
+                        status: "error".to_string(),
+                        error: Some(e.to_string()),
+                        delivered_at,
+                    }
+                }
+                Err(_) => {
+                    let msg = format!("timed out after {RULE_WEBHOOK_TIMEOUT_SECS}s");
+                    log::warn!("briefing webhook '{target_id}' {msg}");
+                    crate::models::BriefingDeliveryLog {
+                        channel: "webhook".to_string(),
+                        target_id,
+                        target_label: label,
+                        status: "error".to_string(),
+                        error: Some(msg),
+                        delivered_at,
+                    }
+                }
+            }
+        });
+    }
+
+    let mut logs = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(log_entry) = res {
+            logs.push(log_entry);
+        }
+    }
+    logs
 }
 
 /// Generate, persist, and store on `article` the AI summary used as the
@@ -2003,5 +2306,40 @@ mod tests {
 
         let bad_json = parse_eagle_response("not json").unwrap_err();
         assert_eq!(bad_json.code_str(), "eagleFailed");
+    }
+
+    #[test]
+    fn briefing_placeholders_substitute_and_escape_properly() {
+        let ctx = BriefingPlaceholderContext {
+            title: "Morning \"Unread\" · 1d",
+            scope: "Unread",
+            days: "1".to_string(),
+            article_count: "12".to_string(),
+            content_markdown: "## Highlights\n- Line with \"quotes\" & [title]",
+            summary: "Line with \"quotes\"".to_string(),
+            published_at: "2026-05-10 07:30:00",
+        };
+        let tpl = r#"{"title":"[title]","scope":"[scope]","days":[days],"count":[article_count],"md":"[content_markdown]"}"#;
+        let rendered =
+            replace_briefing_placeholders(tpl, &ctx, TokenMode::Json { json_body: true });
+        let parsed: serde_json::Value =
+            serde_json::from_str(&rendered).expect("rendered JSON should be valid");
+        assert_eq!(parsed["title"], "Morning \"Unread\" · 1d");
+        assert_eq!(parsed["scope"], "Unread");
+        assert_eq!(parsed["days"], 1);
+        assert_eq!(parsed["count"], 12);
+        // Literal `[title]` inside content_markdown must not be re-expanded.
+        assert_eq!(
+            parsed["md"],
+            "## Highlights\n- Line with \"quotes\" & [title]"
+        );
+
+        let url = replace_briefing_placeholders(
+            "https://hooks.example.com/briefing?t=[title]&s=[scope]",
+            &ctx,
+            TokenMode::Url,
+        );
+        assert!(url.contains("s=Unread"));
+        assert!(!url.contains(' '));
     }
 }

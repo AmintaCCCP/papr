@@ -106,6 +106,48 @@ describe("PlayerBar podcast features", () => {
     expect(usePlayer.getState().queue).toHaveLength(1);
   });
 
+  it("renders a chapter selector popover and seeks when a chapter is clicked", () => {
+    usePlayer.getState().play({
+      ...ep1,
+      chapters: [
+        { startSec: 0, title: "Welcome" },
+        { startSec: 420, title: "Structured Chapters" },
+      ],
+    });
+
+    const { container } = render(<PlayerBar />);
+    const audio = container.querySelector("audio") as HTMLAudioElement;
+    const chaptersBtn = screen.getByRole("button", { name: /chapters/i });
+    fireEvent.click(chaptersBtn);
+
+    const chapterItem = screen.getByRole("menuitem", {
+      name: /Structured Chapters/i,
+    });
+    fireEvent.click(chapterItem);
+
+    expect(audio.currentTime).toBe(420);
+    expect(usePlayer.getState().currentTime).toBe(420);
+  });
+
+  it("routes PlayerBar title clicks back to AIBriefingView for spoken briefings", () => {
+    useUi.setState({ briefingOpen: false, selectedBriefingId: null });
+    usePlayer.getState().play({
+      kind: "tts",
+      briefingId: 88,
+      title: "Morning Digest",
+      feedTitle: "AI Briefing",
+      sentences: ["Hello world."],
+      bodyVersion: "briefing:88:12",
+    });
+
+    render(<PlayerBar />);
+    const titleBtn = screen.getByRole("button", { name: /Morning Digest/i });
+    fireEvent.click(titleBtn);
+
+    expect(useUi.getState().briefingOpen).toBe(true);
+    expect(useUi.getState().selectedBriefingId).toBe(88);
+  });
+
   it("renders Up Next queue popover with reorder and remove controls", () => {
     usePlayer.getState().play(ep1);
     usePlayer.getState().enqueue(ep2);

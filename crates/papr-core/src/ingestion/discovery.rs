@@ -173,14 +173,16 @@ pub fn normalize_query_url(query: &str) -> String {
 pub enum DeepLink {
     /// `papr://subscribe?url=<encoded feed url>` — subscribe to a feed.
     Subscribe { url: String },
+    /// `papr://briefing` or `papr://briefing?id=<id>` — focus the AI Briefing view.
+    Briefing { briefing_id: Option<i64> },
 }
 
-/// Parse a `papr://subscribe?url=<encoded>` deep link into a [`DeepLink`].
+/// Parse a `papr://` deep link into a [`DeepLink`].
 ///
 /// Pure and total: returns `None` for anything that is not a well-formed
-/// subscribe link — wrong scheme, wrong host/action, a missing or empty `url`
-/// parameter, or input that does not parse as a URL at all. URL-encoding in
-/// the `url` query value is decoded (`url` crate's `query_pairs`).
+/// supported link — wrong scheme, wrong host/action, a missing or empty `url`
+/// parameter for `subscribe`, or input that does not parse as a URL at all.
+/// URL-encoding in query values is decoded (`url` crate's `query_pairs`).
 pub fn parse_deep_link(input: &str) -> Option<DeepLink> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -197,20 +199,29 @@ pub fn parse_deep_link(input: &str) -> Option<DeepLink> {
         Some(h) if !h.is_empty() => h.to_string(),
         _ => parsed.path().trim_matches('/').to_string(),
     };
-    if action != "subscribe" {
-        return None;
+    match action.as_str() {
+        "subscribe" => {
+            let target = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "url")
+                .map(|(_, v)| v.into_owned())?;
+            let target = target.trim();
+            if target.is_empty() {
+                return None;
+            }
+            Some(DeepLink::Subscribe {
+                url: target.to_string(),
+            })
+        }
+        "briefing" => {
+            let briefing_id = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "id")
+                .and_then(|(_, v)| v.trim().parse::<i64>().ok());
+            Some(DeepLink::Briefing { briefing_id })
+        }
+        _ => None,
     }
-    let target = parsed
-        .query_pairs()
-        .find(|(k, _)| k == "url")
-        .map(|(_, v)| v.into_owned())?;
-    let target = target.trim();
-    if target.is_empty() {
-        return None;
-    }
-    Some(DeepLink::Subscribe {
-        url: target.to_string(),
-    })
 }
 
 #[cfg(test)]
