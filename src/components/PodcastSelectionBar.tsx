@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { registerOverlayEscape } from "../lib/overlay";
 import { formatTimestamp } from "../lib/podcast";
 import { type AudioTrack, usePlayer } from "../player";
 import { useUi } from "../store";
@@ -138,10 +139,6 @@ export default function PodcastSelectionBar({
       window.setTimeout(updateSelection, 0);
     };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setSel(null);
-        return;
-      }
       if (e.shiftKey) updateSelection();
     };
     const onSelectionChange = () => {
@@ -159,6 +156,12 @@ export default function PodcastSelectionBar({
       document.removeEventListener("selectionchange", onSelectionChange);
     };
   }, [containerRef, updateSelection]);
+
+  const isOpen = sel !== null;
+  useEffect(() => {
+    if (!isOpen) return;
+    return registerOverlayEscape(() => setSel(null));
+  }, [isOpen]);
 
   if (!sel) return null;
 
@@ -202,6 +205,7 @@ export default function PodcastSelectionBar({
       className="podcast-selection-bar"
       role="toolbar"
       aria-label={t("reader.podcastSelectionActions")}
+      data-papr-overlay="popover"
       style={{ top: sel.top, left: sel.left }}
       onMouseDown={(e) => e.preventDefault()}
     >
