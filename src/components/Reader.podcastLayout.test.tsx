@@ -1,5 +1,4 @@
 // @vitest-environment jsdom
-// @ts-expect-error @types/node is not installed in tsconfig.json
 import { readFileSync } from "node:fs";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
