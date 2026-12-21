@@ -6856,6 +6856,129 @@ pub fn storage_stats(conn: &Connection) -> AppResult<(i64, i64, i64)> {
     Ok((page_count * page_size, articles, feeds))
 }
 
+/// Collect all lead and body image URLs referenced by starred or read-later
+/// articles so normal age pruning of the disk media cache never evicts them.
+pub fn saved_article_image_urls(conn: &Connection) -> AppResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT image_url, content_html, extracted_html
+           FROM articles
+          WHERE is_starred = 1 OR read_later = 1",
+    )?;
+    let mut seen = std::collections::HashSet::new();
+    let mut urls = Vec::new();
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (image_url, content_html, extracted_html) = row?;
+        if let Some(u) = image_url.map(|s| s.trim().to_string()) {
+            if (u.starts_with("http://") || u.starts_with("https://")) && seen.insert(u.clone()) {
+                urls.push(u);
+            }
+        }
+        for html in [extracted_html, content_html].into_iter().flatten() {
+            for u in crate::sanitize::extract_image_urls(&html, 50) {
+                if seen.insert(u.clone()) {
+                    urls.push(u);
+                }
+            }
+        }
+    }
+    Ok(urls)
+}
+
+/// An article eligible for background full-text extraction and/or disk image caching.
+#[derive(Clone, Debug)]
+pub struct PrefetchCandidate {
+    pub id: i64,
+    pub url: Option<String>,
+    pub image_url: Option<String>,
+    pub content_html: Option<String>,
+    pub extracted_html: Option<String>,
+    pub needs_extraction: bool,
+}
+
+fn prefetch_candidate_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PrefetchCandidate> {
+    let id: i64 = r.get(0)?;
+    let url: Option<String> = r.get(1)?;
+    let image_url: Option<String> = r.get(2)?;
+    let content_html: Option<String> = r.get(3)?;
+    let extracted_html: Option<String> = r.get(4)?;
+    let transcript_url: Option<String> = r.get(5)?;
+    let article_kind: String = r.get(6)?;
+    let feed_source_type: String = r.get(7)?;
+    let is_parser = crate::ingestion::parsers::is_parser_source_type(&feed_source_type);
+    let is_digest = article_kind == "ai_merged" || feed_source_type == "ai_dedup";
+    let has_source = url.is_some() || transcript_url.is_some();
+    let needs_extraction = extracted_html.is_none() && has_source && !is_parser && !is_digest;
+    Ok(PrefetchCandidate {
+        id,
+        url,
+        image_url,
+        content_html,
+        extracted_html,
+        needs_extraction,
+    })
+}
+
+/// Return a bounded list of recent articles eligible for background prefetch:
+/// - Starred or read-later articles (full text if missing + images)
+/// - Articles from feeds with `open_mode = 'extracted'` (full text if missing + images)
+///
+/// Parser feeds and AI-merged digests are never marked `needs_extraction`.
+pub fn list_prefetch_candidates(
+    conn: &Connection,
+    limit: usize,
+) -> AppResult<Vec<PrefetchCandidate>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.url, a.image_url, a.content_html, a.extracted_html,
+                a.transcript_url, a.article_kind, f.source_type
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+          WHERE (a.is_starred = 1 OR a.read_later = 1 OR f.open_mode = 'extracted')
+            AND a.article_kind != 'ai_merged'
+            AND f.source_type != 'ai_dedup'
+          ORDER BY
+            CASE WHEN a.extracted_html IS NULL THEN 0 ELSE 1 END,
+            CASE WHEN a.is_starred = 1 OR a.read_later = 1 THEN 0 ELSE 1 END,
+            datetime(COALESCE(a.published_at, a.fetched_at)) DESC,
+            a.id DESC
+          LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], prefetch_candidate_from_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Fetch a single article's prefetch metadata (used when starring or saving for later).
+pub fn get_prefetch_candidate(
+    conn: &Connection,
+    article_id: i64,
+) -> AppResult<Option<PrefetchCandidate>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id, a.url, a.image_url, a.content_html, a.extracted_html,
+                a.transcript_url, a.article_kind, f.source_type
+           FROM articles a
+           JOIN feeds f ON f.id = a.feed_id
+          WHERE a.id = ?1",
+    )?;
+    let mut rows = stmt.query_map(params![article_id], prefetch_candidate_from_row)?;
+    match rows.next() {
+        Some(row) => Ok(Some(row?)),
+        None => Ok(None),
+    }
+}
+
 /// Delete read articles older than `days`, keeping starred / read-later ones.
 /// Returns the number removed. Age is the effective date —
 /// COALESCE(published_at, fetched_at) — so a dateless article is retained by
@@ -19244,6 +19367,129 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prefetch_candidates_target_extracted_feeds_and_saved_articles_only() {
+        let conn = test_conn();
+        let extracted_feed = insert_feed(
+            &conn,
+            "https://extracted.example/rss",
+            None,
+            "Extracted",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+        set_feed_open_mode(&conn, extracted_feed, Some("extracted")).unwrap();
+
+        let reader_feed = insert_feed(
+            &conn,
+            "https://reader.example/rss",
+            None,
+            "Reader",
+            None,
+            SourceType::Rss,
+            None,
+        )
+        .unwrap();
+
+        let parser_feed = insert_feed(
+            &conn,
+            "https://x.com/user",
+            None,
+            "X Feed",
+            None,
+            SourceType::X,
+            None,
+        )
+        .unwrap();
+        set_feed_open_mode(&conn, parser_feed, Some("extracted")).unwrap();
+
+        let insert_and_id = |feed_id: i64, art: NewArticle| -> i64 {
+            let guid = art.guid.clone();
+            upsert_article(&conn, feed_id, &art, false, &[]).unwrap();
+            conn.query_row(
+                "SELECT id FROM articles WHERE feed_id = ?1 AND guid = ?2",
+                params![feed_id, guid],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        let a_extracted = insert_and_id(
+            extracted_feed,
+            NewArticle {
+                guid: "e1".into(),
+                url: Some("https://extracted.example/p1".into()),
+                title: "Extracted Post".into(),
+                image_url: Some("https://extracted.example/thumb.jpg".into()),
+                ..Default::default()
+            },
+        );
+        let a_reader_plain = insert_and_id(
+            reader_feed,
+            NewArticle {
+                guid: "r1".into(),
+                url: Some("https://reader.example/p1".into()),
+                title: "Plain Reader Post".into(),
+                ..Default::default()
+            },
+        );
+        let a_starred = insert_and_id(
+            reader_feed,
+            NewArticle {
+                guid: "r2".into(),
+                url: Some("https://reader.example/p2".into()),
+                title: "Starred Post".into(),
+                image_url: Some("https://reader.example/star-lead.jpg".into()),
+                content_html: Some(
+                    r#"<p><img src="https://reader.example/star-body.png"></p>"#.into(),
+                ),
+                ..Default::default()
+            },
+        );
+        set_starred(&conn, a_starred, true).unwrap();
+
+        let a_later = insert_and_id(
+            reader_feed,
+            NewArticle {
+                guid: "r3".into(),
+                url: Some("https://reader.example/p3".into()),
+                title: "Read Later Post".into(),
+                image_url: Some("https://reader.example/later-lead.jpg".into()),
+                ..Default::default()
+            },
+        );
+        set_read_later(&conn, a_later, true).unwrap();
+
+        let a_parser = insert_and_id(
+            parser_feed,
+            NewArticle {
+                guid: "p1".into(),
+                url: Some("https://x.com/user/status/1".into()),
+                title: "Parser Post".into(),
+                ..Default::default()
+            },
+        );
+
+        let candidates = list_prefetch_candidates(&conn, 20).unwrap();
+        let by_id: std::collections::HashMap<i64, PrefetchCandidate> =
+            candidates.into_iter().map(|c| (c.id, c)).collect();
+
+        assert!(by_id.get(&a_extracted).is_some_and(|c| c.needs_extraction));
+        assert!(by_id.get(&a_starred).is_some_and(|c| c.needs_extraction));
+        assert!(by_id.get(&a_later).is_some_and(|c| c.needs_extraction));
+        assert!(!by_id.contains_key(&a_reader_plain));
+        // Parser feed must never be flagged for full-text extraction.
+        assert!(by_id.get(&a_parser).is_none_or(|c| !c.needs_extraction));
+
+        let saved_imgs = saved_article_image_urls(&conn).unwrap();
+        assert!(saved_imgs.contains(&"https://reader.example/star-lead.jpg".to_string()));
+        assert!(saved_imgs.contains(&"https://reader.example/star-body.png".to_string()));
+        assert!(saved_imgs.contains(&"https://reader.example/later-lead.jpg".to_string()));
+        assert!(!saved_imgs.contains(&"https://extracted.example/thumb.jpg".to_string()));
     }
 
     #[test]

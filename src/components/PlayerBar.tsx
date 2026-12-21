@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
+import { registerOverlayEscape } from "../lib/overlay";
 import { cancelSpeech, resolveVoice } from "../lib/tts";
 import { type AudioTrack, PLAYBACK_RATES, usePlayer } from "../player";
 import { useUi } from "../store";
@@ -123,14 +124,11 @@ export default function PlayerBar() {
         setOpenMenu(null);
       }
     };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenMenu(null);
-    };
     document.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    const unregisterEscape = registerOverlayEscape(() => setOpenMenu(null));
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      unregisterEscape();
     };
   }, [openMenu]);
 
@@ -889,6 +887,7 @@ export default function PlayerBar() {
               className="player-popover player-sleep-popover"
               role="menu"
               aria-label={t("player.sleepTimer")}
+              data-papr-overlay="popover"
             >
               <div className="player-popover-header">
                 <span>{t("player.sleepTimer")}</span>
@@ -960,6 +959,7 @@ export default function PlayerBar() {
               className="player-popover player-queue-popover"
               role="dialog"
               aria-label={t("player.queue")}
+              data-papr-overlay="popover"
             >
               <div className="player-popover-header">
                 <span>

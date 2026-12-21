@@ -36,6 +36,8 @@ interface Props {
   /** Load official `<podcast:transcript>` when present. */
   onLoadOfficialTranscript?: () => void;
   loadingOfficialTranscript?: boolean;
+  /** Error message from the most recent failed official transcript fetch. */
+  officialTranscriptError?: string | null;
   /** Active ASR engine label shown in the fallback state (e.g. Local · Qwen3-ASR 0.6B). */
   asrEngineLabel?: string;
   /** True when Cloud ASR is active and missing a required API key / base URL. */
@@ -111,6 +113,7 @@ export default function PodcastTranscriptView({
   hasOfficialTranscript = false,
   onLoadOfficialTranscript,
   loadingOfficialTranscript = false,
+  officialTranscriptError = null,
   asrEngineLabel,
   asrNeedsConfig = false,
   asrRunning = false,
@@ -264,6 +267,9 @@ export default function PodcastTranscriptView({
         : formatBytesCompact(asrProgress?.downloadedBytes ?? 0)
       : null;
 
+    const showOfficialFallback =
+      hasOfficialTranscript && Boolean(officialTranscriptError || asrError);
+
     return (
       <div className="podcast-transcript-shell" ref={shellRef}>
         <div className="podcast-asr-empty">
@@ -271,7 +277,7 @@ export default function PodcastTranscriptView({
             <span className="podcast-asr-badge">
               <Icon name="headphones" size={13} />
               <span>
-                {hasOfficialTranscript
+                {hasOfficialTranscript && !asrRunning
                   ? t("reader.podcastOfficialTranscript")
                   : (asrEngineLabel ?? t("reader.podcastAsrEngineLocal"))}
               </span>
@@ -323,7 +329,9 @@ export default function PodcastTranscriptView({
                 </button>
               </div>
             </div>
-          ) : hasOfficialTranscript && onLoadOfficialTranscript ? (
+          ) : hasOfficialTranscript &&
+            onLoadOfficialTranscript &&
+            !showOfficialFallback ? (
             <div className="podcast-asr-actions">
               <button
                 type="button"
@@ -341,6 +349,11 @@ export default function PodcastTranscriptView({
             </div>
           ) : (
             <>
+              {officialTranscriptError && (
+                <p className="podcast-asr-error" role="alert">
+                  {officialTranscriptError}
+                </p>
+              )}
               {asrNeedsConfig && (
                 <p className="podcast-asr-warn">
                   {t("reader.podcastAsrMissingConfig")}
@@ -360,6 +373,21 @@ export default function PodcastTranscriptView({
                   >
                     <Icon name="sparkle" size={14} />
                     <span>{t("reader.podcastAsrTranscribe")}</span>
+                  </button>
+                )}
+                {showOfficialFallback && onLoadOfficialTranscript && (
+                  <button
+                    type="button"
+                    className="podcast-asr-btn secondary"
+                    disabled={loadingOfficialTranscript}
+                    onClick={onLoadOfficialTranscript}
+                  >
+                    <Icon name="refresh" size={13} />
+                    <span>
+                      {loadingOfficialTranscript
+                        ? t("reader.podcastLoadingTranscript")
+                        : t("common.retry")}
+                    </span>
                   </button>
                 )}
                 <button

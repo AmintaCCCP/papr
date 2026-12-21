@@ -44,8 +44,11 @@ const h = vi.hoisted(() => {
       dbBytes: 1024,
       articleCount: 10,
       feedCount: 2,
-      cacheBytes: 512,
+      mediaCacheBytes: 2 * 1024 * 1024,
+      mediaCacheFiles: 12,
     })),
+    clearMediaCache: vi.fn(async () => 2 * 1024 * 1024),
+    pruneMediaCache: vi.fn(async () => 0),
     engineStatus: vi.fn(async () => ({ installed: false, info: null })),
     rsshubRoutesInstalled: vi.fn(async () => []),
     importOpml: vi.fn(async () => 4),
@@ -142,6 +145,8 @@ vi.mock("../api", async (importOriginal) => {
     embeddingGetStatus: h.embeddingGetStatus,
     triageListInterestSignals: h.triageListInterestSignals,
     storageStats: h.storageStats,
+    clearMediaCache: h.clearMediaCache,
+    pruneMediaCache: h.pruneMediaCache,
     engineStatus: h.engineStatus,
     rsshubRoutesInstalled: h.rsshubRoutesInstalled,
     importOpml: h.importOpml,
@@ -189,8 +194,11 @@ beforeEach(async () => {
     dbBytes: 1024,
     articleCount: 10,
     feedCount: 2,
-    cacheBytes: 512,
+    mediaCacheBytes: 2 * 1024 * 1024,
+    mediaCacheFiles: 12,
   });
+  h.clearMediaCache.mockReset().mockResolvedValue(2 * 1024 * 1024);
+  h.pruneMediaCache.mockReset().mockResolvedValue(0);
   h.engineStatus
     .mockReset()
     .mockResolvedValue({ installed: false, info: null });
@@ -599,5 +607,60 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
 
     const alert = await scoped.findByRole("alert");
     expect(alert.textContent).toContain("Plaintext HTTP");
+  });
+
+  it("displays media cache stats, persists prefetch/age/size settings, and clears media cache", async () => {
+    const { container, findByText, findByRole, getByText } =
+      renderDialog("advanced");
+
+    // Shows accurate media cache disk usage and file count.
+    expect(await findByText("2.0 MB")).toBeTruthy();
+    expect(getByText("12 cached images for offline reading")).toBeTruthy();
+
+    // Persists max cache size and max age changes and prunes the cache.
+    const selects = container.querySelectorAll("select.s-select");
+    const maxSizeSelect = selects[1] as HTMLSelectElement;
+    const maxAgeSelect = selects[2] as HTMLSelectElement;
+    expect(maxSizeSelect.value).toBe("200");
+    expect(maxAgeSelect.value).toBe("7");
+
+    fireEvent.change(maxSizeSelect, { target: { value: "500" } });
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "media_cache_max_size_mb",
+        "500",
+      );
+      expect(h.pruneMediaCache).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.change(maxAgeSelect, { target: { value: "14" } });
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "media_cache_max_age_days",
+        "14",
+      );
+      expect(h.pruneMediaCache).toHaveBeenCalledTimes(2);
+    });
+
+    // Toggles background full-text prefetch.
+    const prefetchToggle = container.querySelector(
+      'input[type="checkbox"]',
+    ) as HTMLInputElement;
+    expect(prefetchToggle.checked).toBe(true);
+    fireEvent.click(prefetchToggle);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "prefetch_fulltext_enabled",
+        "0",
+      );
+    });
+
+    // Clears the media cache on click and refreshes storage stats.
+    const clearBtn = await findByRole("button", { name: "Clear cache" });
+    fireEvent.click(clearBtn);
+
+    await waitFor(() => {
+      expect(h.clearMediaCache).toHaveBeenCalledTimes(1);
+    });
   });
 });
