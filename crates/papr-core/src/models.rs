@@ -560,6 +560,17 @@ pub struct ArticleDetail {
     pub chapters_json: Option<String>,
 }
 
+/// Persisted cross-device podcast playback position for an episode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackPosition {
+    pub article_id: i64,
+    pub position_secs: f64,
+    pub duration_secs: Option<f64>,
+    /// Unix epoch milliseconds of the last position update (latest wins).
+    pub updated_at: i64,
+}
+
 /// One podcast returned by the iTunes Search API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

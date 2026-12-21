@@ -6,7 +6,6 @@ import { useArticleActions } from "../hooks/articleActions";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
-import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
 import type { Feed, HtmlPreviewResponse, HtmlSelectorRecipe } from "../types";
@@ -125,19 +124,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
     };
   }, []);
 
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
+  useEffect(() => registerOverlayEscape(onClose), [onClose]);
 
   const urlEditable = feed.sourceType === "rss" || isHtmlSelector;
   const urlChanged = feed.sourceType === "rss" && url.trim() !== feed.feedUrl;

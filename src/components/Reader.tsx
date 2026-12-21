@@ -3107,6 +3107,7 @@ function Reader({ onToast }: Props) {
       const next = Boolean(event.payload?.signedIn);
       const prev = ytSignedInRef.current;
       setYtSignedIn(next);
+      setActiveYtSec(null);
       if (next && !prev) {
         onToast(t("reader.ytSignedInToast"));
       }
@@ -3134,6 +3135,7 @@ function Reader({ onToast }: Props) {
   }, [onToast, t]);
 
   const handleYoutubeReload = useCallback(() => {
+    setActiveYtSec(null);
     if (ytNativeFailed) {
       setYtNativeFailed(false);
       return;

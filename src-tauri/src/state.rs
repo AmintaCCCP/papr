@@ -297,6 +297,8 @@ pub struct AppState {
     pub local_media_lock: Mutex<()>,
     /// Running local MCP Streamable HTTP server handle, if started.
     pub mcp_server: std::sync::Mutex<Option<crate::mcp_server::McpHttpServerHandle>>,
+    /// Most recent bind or startup error for the local MCP HTTP server.
+    pub mcp_server_last_error: std::sync::Mutex<Option<String>>,
     /// Serializes MCP HTTP server start/stop operations.
     pub mcp_server_lock: Mutex<()>,
     /// Running loopback HTTP bridge for embedded YouTube players, if started.
@@ -341,6 +343,7 @@ impl AppState {
             local_media_server: std::sync::Mutex::new(None),
             local_media_lock: Mutex::new(()),
             mcp_server: std::sync::Mutex::new(None),
+            mcp_server_last_error: std::sync::Mutex::new(None),
             mcp_server_lock: Mutex::new(()),
             yt_embed: std::sync::Mutex::new(None),
             yt_embed_lock: Mutex::new(()),

@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useBackdropClose } from "../hooks/useBackdropClose";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
 
@@ -37,23 +36,9 @@ export default function PromptDialog({
   }, [initialValue]);
 
   // Escape must close the dialog regardless of which control has focus —
-  // an input-level handler dies as soon as the user tabs to a button. The
-  // `isComposingKey` guard skips the Escape that only cancels an IME
-  // candidate window — this dialog exists for typing CJK names, so losing
-  // the typed text to a composition cancel would be destructive.
-  useEffect(() => {
-    const unregisterEscape = registerOverlayEscape(onClose);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || isComposingKey(e) || e.defaultPrevented) return;
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("keydown", onKey, true);
-      unregisterEscape();
-    };
-  }, [onClose]);
+  // an input-level handler dies as soon as the user tabs to a button.
+  // `registerOverlayEscape` skips IME composition cancels in capture phase.
+  useEffect(() => registerOverlayEscape(onClose), [onClose]);
 
   const submit = () => {
     const v = value.trim();

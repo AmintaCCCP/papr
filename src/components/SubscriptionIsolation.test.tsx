@@ -324,7 +324,6 @@ describe("Isolated Zustand subscriptions and Sidebar equality", () => {
       <QueryClientProvider client={qc}>
         <Sidebar
           onAddFeed={() => {}}
-          onExplore={() => {}}
           onOpenSettings={() => {}}
           onSearchClick={() => {}}
           onEditFeed={() => {}}

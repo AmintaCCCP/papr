@@ -289,6 +289,7 @@ pub fn run() {
                         mcp_server::start_server_locked(&mcp_handle, port, allow_writes).await
                     {
                         log::warn!("auto-start MCP HTTP server failed: {e}");
+                        mcp_server::set_last_error(&state, Some(e.to_string()));
                     }
                 }
             });
@@ -359,6 +360,8 @@ pub fn run() {
             commands::mark_all_read,
             commands::smart_counts,
             commands::extract_fulltext,
+            commands::get_playback_position,
+            commands::save_playback_position,
             commands::fetch_podcast_transcript,
             commands::fetch_podcast_chapters,
             commands::download_podcast_episode,
