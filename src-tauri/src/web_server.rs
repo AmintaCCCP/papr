@@ -361,8 +361,8 @@ pub(crate) async fn start_server_locked(app: &AppHandle, port: u16) -> AppResult
         let mut consecutive_errs: u32 = 0;
         loop {
             tokio::select! {
-                _ = rx.changed() => {
-                    if *rx.borrow() {
+                changed = rx.changed() => {
+                    if changed.is_err() || *rx.borrow() {
                         break;
                     }
                 }

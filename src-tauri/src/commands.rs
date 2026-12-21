@@ -2486,18 +2486,25 @@ pub async fn download_podcast_episode(
             let enclosure = detail
                 .enclosures
                 .into_iter()
+                .filter(|enc| !enc.url.trim().is_empty())
                 .find(|enc| {
+                    let url_path = enc
+                        .url
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or(enc.url.as_str())
+                        .to_ascii_lowercase();
                     enc.mime_type
                         .as_deref()
                         .is_some_and(|m| m.starts_with("audio"))
-                        || enc.url.to_ascii_lowercase().ends_with(".mp3")
-                        || enc.url.to_ascii_lowercase().ends_with(".m4a")
-                        || enc.url.to_ascii_lowercase().ends_with(".ogg")
-                        || enc.url.to_ascii_lowercase().ends_with(".opus")
-                        || enc.url.to_ascii_lowercase().ends_with(".wav")
-                        || enc.url.to_ascii_lowercase().ends_with(".aac")
+                        || url_path.ends_with(".mp3")
+                        || url_path.ends_with(".m4a")
+                        || url_path.ends_with(".ogg")
+                        || url_path.ends_with(".opus")
+                        || url_path.ends_with(".wav")
+                        || url_path.ends_with(".aac")
+                        || url_path.ends_with(".flac")
                 })
-                .filter(|enc| !enc.url.trim().is_empty())
                 .ok_or_else(|| AppError::code("podcastNoAudio"))?;
             Ok::<_, AppError>((enclosure.url, enclosure.mime_type, existing))
         })

@@ -13,6 +13,7 @@ use reqwest::Client;
 use serde_json::json;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
@@ -235,13 +236,6 @@ pub fn decode_audio_to_mono_pcm(
         .ok_or_else(|| AppError::other("no audio track found"))?;
     let track_id = track.id;
     let src_rate = track.codec_params.sample_rate.unwrap_or(target_rate);
-    let channels = track
-        .codec_params
-        .channels
-        .map(|c| c.count())
-        .unwrap_or(1)
-        .max(1);
-
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| AppError::other(format!("audio decoder init failed: {e}")))?;
@@ -270,7 +264,7 @@ pub fn decode_audio_to_mono_pcm(
             Err(_) => break,
         };
         let spec = *decoded.spec();
-        let ch = spec.channels.count().max(channels);
+        let ch = spec.channels.count().max(1);
         let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         sbuf.copy_interleaved_ref(decoded);
         let interleaved = sbuf.samples();
@@ -537,8 +531,10 @@ async fn synthesize_openai_tts(
 
 /// Synthesize a single text chunk using the host OS speech synthesizer into mono PCM.
 async fn synthesize_os_tts(text: &str, temp_dir: &Path, idx: usize) -> AppResult<Vec<i16>> {
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let out_wav = temp_dir.join(format!(
-        "papr-briefing-seg-{}-{idx}.wav",
+        "papr-briefing-seg-{}-{idx}-{seq}.wav",
         std::process::id()
     ));
     let text_owned = text.to_string();

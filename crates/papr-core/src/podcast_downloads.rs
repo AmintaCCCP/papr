@@ -278,6 +278,10 @@ where
         let _ = tokio::fs::remove_file(&part_path).await;
         return Err(AppError::code("podcastDownloadCancelled"));
     }
+    if downloaded == 0 {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(AppError::other("podcast download returned an empty body"));
+    }
 
     tokio::fs::rename(&part_path, &final_path)
         .await
