@@ -156,10 +156,6 @@ export const openYoutubeView = (videoId: string, b: YoutubeViewBoundsPayload) =>
 export const setYoutubeViewBounds = (b: YoutubeViewBoundsPayload) =>
   invoke<void>("set_youtube_view_bounds", { ...b });
 
-/** Show or hide the YouTube child webview without tearing it down. */
-export const setYoutubeViewVisible = (visible: boolean) =>
-  invoke<void>("set_youtube_view_visible", { visible });
-
 /** Seek and resume playback in the YouTube child webview (transcript jump). */
 export const seekYoutubeView = (seconds: number) =>
   invoke<void>("seek_youtube_view", { seconds });

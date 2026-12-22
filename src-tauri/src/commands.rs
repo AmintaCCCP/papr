@@ -3859,7 +3859,7 @@ fn export_wkwebview_a4_pdf(
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
     window
         .with_webview(move |webview| {
-            let outcome = unsafe {
+            let outcome: Result<(), String> = (|| unsafe {
                 use objc2::msg_send;
                 use objc2::runtime::{AnyClass, AnyObject};
                 use objc2_foundation::{NSSize, NSString, NSURL};
@@ -3913,7 +3913,7 @@ fn export_wkwebview_a4_pdf(
                 } else {
                     Err("NSPrintOperation did not complete".to_string())
                 }
-            };
+            })();
             let _ = tx.send(outcome);
         })
         .map_err(|e| format!("webview handle unavailable: {e}"))?;

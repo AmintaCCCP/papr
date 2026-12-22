@@ -339,12 +339,6 @@ pub fn preview_html(
     })
 }
 
-/// Auto-suggest candidate repeating article containers for an HTML document.
-pub fn suggest_recipes(html: &str, doc_url: &str) -> Vec<HtmlSelectorSuggestion> {
-    let document = Html::parse_document(html);
-    suggest_recipes_from_document(&document, doc_url)
-}
-
 fn suggest_recipes_from_document(document: &Html, doc_url: &str) -> Vec<HtmlSelectorSuggestion> {
     let base_url = Url::parse(doc_url).ok();
     let mut candidate_selectors: Vec<String> = Vec::new();
@@ -1014,10 +1008,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         prefix
     }
 }
-
-/// Keep a tiny helper map for deduplicating titles when testing/debugging.
-#[allow(dead_code)]
-fn _unused_map_guard(_: HashMap<String, usize>) {}
 
 #[cfg(test)]
 mod tests {

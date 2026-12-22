@@ -3,7 +3,7 @@
 //! recommendations. Pure `rusqlite` + Rust — no native SQLite extension.
 
 use crate::db;
-use crate::embeddings::{dot_product, Embedder, FlatVectorIndex};
+use crate::embeddings::{dot_product, FlatVectorIndex};
 use crate::error::AppResult;
 use crate::models::ArticleSummary;
 use rusqlite::{params, Connection};
@@ -807,12 +807,6 @@ pub fn related_articles(
         return Ok(Vec::new());
     };
     find_related_from_flat_index(conn, model_id, target_id, target_vec, &index, limit)
-}
-
-/// Convenience for callers that hold an embedder: the model id the vectors
-/// must be looked up under.
-pub fn model_id_for(embedder: &dyn Embedder) -> &str {
-    embedder.model_id()
 }
 
 #[cfg(test)]

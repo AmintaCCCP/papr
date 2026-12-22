@@ -17,11 +17,14 @@
 
 pub mod http;
 
+use crate::agent_helpers::{
+    self, clamp_limit, clamp_offset, count_articles, detail_flags, table_exists, truncate,
+};
 use crate::db;
 use crate::embeddings::{EmbeddingManager, EmbeddingSettings};
-use crate::error::{AppError, AppResult};
-use crate::ingestion::{fetch, refresh};
-use crate::models::{AiBriefing, ArticleDetail, ArticleQuery, TriageFilter};
+use crate::error::AppError;
+use crate::ingestion::refresh;
+use crate::models::{AiBriefing, ArticleQuery, TriageFilter};
 use crate::search::{self, SearchMode};
 use crate::topics;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -694,125 +697,20 @@ fn db_err(e: AppError) -> ToolErr {
     ToolErr::Runtime(e.to_string())
 }
 
-fn clamp_limit(n: i64) -> i64 {
-    n.max(1)
-}
-
-fn clamp_offset(n: i64) -> i64 {
-    n.max(0)
-}
-
-fn detail_flags(a: &ArticleDetail) -> String {
-    let mut v = vec![if a.is_read { "read" } else { "unread" }];
-    if a.is_starred {
-        v.push("star");
-    }
-    if a.read_later {
-        v.push("later");
-    }
-    v.join(".")
-}
-
-fn truncate(text: &str, budget: usize) -> (String, usize, bool) {
-    let total = text.chars().count();
-    if total <= budget {
-        return (text.to_string(), total, false);
-    }
-    let shown: String = text.chars().take(budget).collect();
-    (shown, total, true)
-}
-
 fn ensure_db(path: &Path) -> Result<(), ToolErr> {
-    if path.exists() {
-        return Ok(());
-    }
-    Err(ToolErr::Runtime(format!(
-        "no Papr database at {}",
-        path.display()
-    )))
+    agent_helpers::ensure_db(path).map_err(db_err)
 }
 
 fn open_ro(path: &Path) -> Result<Connection, ToolErr> {
-    ensure_db(path)?;
-    db::open_reader(path).map_err(db_err)
+    agent_helpers::open_ro(path).map_err(db_err)
 }
 
 fn open_rw(path: &Path) -> Result<Connection, ToolErr> {
-    ensure_db(path)?;
-    db::open(path).map_err(db_err)
-}
-
-fn table_exists(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        params![name],
-        |r| r.get::<_, i64>(0),
-    )
-    .map(|n| n != 0)
-    .unwrap_or(false)
+    agent_helpers::open_rw(path).map_err(db_err)
 }
 
 fn http_client() -> Result<reqwest::Client, ToolErr> {
-    use std::time::Duration;
-    reqwest::Client::builder()
-        .user_agent(fetch::USER_AGENT)
-        .use_rustls_tls()
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| ToolErr::Runtime(format!("http client: {e}")))
-}
-
-fn count_articles(conn: &Connection, query: &ArticleQuery, unread_only: bool) -> AppResult<i64> {
-    let unread = if unread_only { " AND is_read = 0" } else { "" };
-    let (sql, param): (String, Option<i64>) = match query {
-        ArticleQuery::All | ArticleQuery::Unread => (
-            format!("SELECT count(*) FROM articles WHERE 1=1{unread}"),
-            None,
-        ),
-        ArticleQuery::Starred => (
-            format!("SELECT count(*) FROM articles WHERE is_starred = 1{unread}"),
-            None,
-        ),
-        ArticleQuery::ReadLater => (
-            format!("SELECT count(*) FROM articles WHERE read_later = 1{unread}"),
-            None,
-        ),
-        ArticleQuery::Feed(id) => (
-            format!("SELECT count(*) FROM articles WHERE feed_id = ?1{unread}"),
-            Some(*id),
-        ),
-        ArticleQuery::Folder(id) => (
-            format!(
-                "SELECT count(*) FROM articles WHERE feed_id IN \
-                 (SELECT id FROM feeds WHERE folder_id = ?1){unread}"
-            ),
-            Some(*id),
-        ),
-        ArticleQuery::Tag(id) => (
-            format!(
-                "SELECT count(*) FROM articles WHERE id IN \
-                 (SELECT article_id FROM article_tags WHERE tag_id = ?1){unread}"
-            ),
-            Some(*id),
-        ),
-        ArticleQuery::Topic(id) => (
-            format!(
-                "SELECT count(*) FROM articles WHERE id IN \
-                 (SELECT article_id FROM topic_articles WHERE topic_id = ?1){unread}"
-            ),
-            Some(*id),
-        ),
-        ArticleQuery::AiDedup => (
-            format!("SELECT count(*) FROM articles WHERE article_kind = 'ai_merged'{unread}"),
-            None,
-        ),
-    };
-    let count = match param {
-        Some(p) => conn.query_row(&sql, [p], |r| r.get::<_, i64>(0))?,
-        None => conn.query_row(&sql, [], |r| r.get::<_, i64>(0))?,
-    };
-    Ok(count)
+    agent_helpers::http_client().map_err(db_err)
 }
 
 fn tool_ok(payload: Value) -> Value {
@@ -954,34 +852,20 @@ fn tool_list_articles(path: &Path, args: &Value) -> Result<Value, ToolErr> {
     };
 
     let conn = open_ro(path)?;
-    let has_triage = table_exists(&conn, "article_triage");
-    if !has_triage && triage_filter != TriageFilter::All {
-        return Err(ToolErr::Runtime(
+    let (rows, total) = agent_helpers::list_articles_with_total_compat(
+        &conn,
+        &query,
+        unread_only,
+        limit,
+        offset,
+        triage_filter,
+    )
+    .map_err(db_err)?
+    .ok_or_else(|| {
+        ToolErr::Runtime(
             "Database has not been migrated for AI triage (no article_triage table)".into(),
-        ));
-    }
-
-    let (rows, total) = if has_triage {
-        let rows = db::list_articles_with_triage(
-            &conn,
-            &query,
-            unread_only,
-            None,
-            false,
-            limit,
-            offset,
-            triage_filter,
         )
-        .map_err(db_err)?;
-        let total = db::count_articles_with_triage(&conn, &query, unread_only, triage_filter)
-            .map_err(db_err)?;
-        (rows, total)
-    } else {
-        let rows = db::list_articles(&conn, &query, unread_only, None, false, limit, offset)
-            .map_err(db_err)?;
-        let total = count_articles(&conn, &query, unread_only).map_err(db_err)?;
-        (rows, total)
-    };
+    })?;
 
     let articles: Vec<Value> = rows
         .iter()
@@ -1420,14 +1304,7 @@ fn tool_get_briefing(path: &Path, args: &Value) -> Result<Value, ToolErr> {
 fn tool_list_highlights(path: &Path, args: &Value) -> Result<Value, ToolErr> {
     let article_id = opt_i64(args, "article_id")?;
     let conn = open_ro(path)?;
-    let items: Vec<crate::models::Highlight> = match article_id {
-        Some(id) => db::list_highlights(&conn, id).map_err(db_err)?,
-        None => db::list_all_highlights(&conn)
-            .map_err(db_err)?
-            .into_iter()
-            .map(|h| h.highlight)
-            .collect(),
-    };
+    let items = agent_helpers::list_highlights_opt(&conn, article_id).map_err(db_err)?;
     let rows: Vec<Value> = items
         .iter()
         .map(|h| {

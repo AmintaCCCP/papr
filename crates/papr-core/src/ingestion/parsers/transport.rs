@@ -13,7 +13,6 @@
 //! - Response reads are capped ([`read_capped`]) — an unbounded SSR page is
 //!   an OOM vector.
 
-use chrono::Utc;
 use rand::Rng;
 
 /// One bundled browser profile: UA string plus the matching sec-ch-ua
@@ -116,12 +115,6 @@ pub fn jittered_delay_ms(base_ms: u64) -> u64 {
 /// Sleep `delay_ms` milliseconds.
 pub async fn pace(delay_ms: u64) {
     tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-}
-
-/// The current unix time in whole milliseconds — the `ets`/`loadts`-style
-/// values some sites echo back in cookies or forms.
-pub fn unix_ms() -> i64 {
-    Utc::now().timestamp_millis()
 }
 
 #[cfg(test)]

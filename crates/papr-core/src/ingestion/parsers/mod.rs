@@ -34,11 +34,6 @@ pub const KUAISHOU: &str = "kuaishou";
 /// Every parser id papr ships, in settings-page display order.
 pub const PARSER_IDS: &[&str] = &[X, XIAOHONGSHU, KUAISHOU];
 
-/// The `source_type` values owned by built-in parsers, as a SQL fragment for
-/// the `IN (…)` lists the refresh / export / sync queries filter with. Kept
-/// in one place so a new parser cannot be half-registered.
-pub const PARSER_SOURCE_TYPES_SQL: &str = "'x', 'xiaohongshu', 'kuaishou'";
-
 /// `true` when `source_type` belongs to a built-in parser. Such feeds are
 /// excluded from the plain-HTTP refresh / OPML-export / sync queries and are
 /// handled by the parser leg instead. Grows with [`PARSER_IDS`] as new
