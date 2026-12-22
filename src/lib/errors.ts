@@ -52,3 +52,31 @@ export function fetchErrorText(
   const msg = t(key);
   return msg && msg !== key ? msg : code;
 }
+
+const CODED_ERROR_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_]*$/;
+
+/** Format a persisted backend error string produced by `AppError::Coded`
+ *  (`"cloudSyncAuthFailed"`) or `AppError::CodedDetail`
+ *  (`"cloudSyncNetworkError: timeout"`). Known `error.<code>` keys resolve
+ *  through i18n with `{{detail}}` interpolated; unknown or legacy free-form
+ *  strings fall back safely to the raw text. */
+export function persistedErrorText(
+  raw: string,
+  translate: (key: string, opts?: Record<string, unknown>) => string = (
+    key,
+    opts,
+  ) => i18n.t(key, opts),
+): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+
+  const colonIdx = trimmed.indexOf(":");
+  const code = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx).trim();
+  const detail = colonIdx === -1 ? "" : trimmed.slice(colonIdx + 1).trim();
+
+  if (!CODED_ERROR_KEY_RE.test(code)) return raw;
+
+  const key = `error.${code}`;
+  const msg = translate(key, { detail });
+  return msg && msg !== key ? msg : raw;
+}

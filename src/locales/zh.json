@@ -227,7 +227,12 @@
     "htmlRecipeHeading": "HTML 选择器规则",
     "htmlRecipeHint": "当网站改版时可在此修改目标网址或 CSS 选择器。保存后将清除缓存头，下次刷新立即重新抓取。",
     "htmlRecipeLoading": "正在加载选择器规则…",
-    "htmlPreviewButton": "预览"
+    "htmlPreviewButton": "预览",
+    "scriptHeading": "自定义脚本",
+    "scriptHint": "更新脚本文件、命令行参数或超时时间。保存后会清除此前的抓取错误，下次刷新将使用新配置。",
+    "scriptLoading": "正在加载脚本配置…",
+    "scriptDisabledBanner": "自定义脚本当前已禁用。请在「设置 → 高级」中重新启用后再测试或修改脚本配置。",
+    "scriptMissingOption": "{{name}}（缺失）"
   },
   "explore": {
     "searchPlaceholder": "搜索目录…",
@@ -1091,7 +1096,10 @@
       "cloudNeverSynced": "尚未同步",
       "cloudSyncUpToDate": "已是最新状态",
       "cloudSyncDone": "云同步完成 · 已应用 {{changes}} 项变更",
-      "cloudHint": "仅同步紧凑的 JSONL 元数据，绝不上传文章正文 HTML、全文索引、向量缓存或账号密码。刷新订阅时自动运行。"
+      "cloudHint": "仅同步紧凑的 JSONL 元数据，绝不上传文章正文 HTML、全文索引、向量缓存或账号密码。刷新订阅时自动运行。",
+      "cloudEdit": "编辑",
+      "cloudDisconnectConfirmTitle": "断开云同步？",
+      "cloudDisconnectConfirmMessage": "这将清除本设备保存的云同步文件夹或 WebDAV 凭据以及同步状态。本地订阅和文章不会被删除。"
     },
     "integrations": {
       "general": "通用",
@@ -1511,7 +1519,10 @@
       "translateLangDesc": "文章翻译成的默认语言。默认跟随界面语言；可在阅读界面按文章临时切换",
       "translateLangLabel": "翻译语言",
       "dedupMaxCandidates": "AI 去重候选上限",
-      "dedupMaxCandidatesDesc": "每次去重最多分析的未读文章数（10-1000）"
+      "dedupMaxCandidatesDesc": "每次去重最多分析的未读文章数（10-1000）",
+      "customScriptsTitle": "自定义脚本",
+      "customScriptsEnabled": "启用自定义脚本订阅源",
+      "customScriptsEnabledDesc": "允许 Papr 在刷新或预览自定义脚本订阅源时运行脚本目录中的本地脚本"
     },
     "about": {
       "tagline": "把信息流，变回一份安静的读物",
@@ -2116,6 +2127,10 @@
       "timeout": "请求超时",
       "parse_error": "解析错误",
       "network_error": "网络错误"
-    }
+    },
+    "openFeed": "打开订阅源",
+    "openFeedAria": "打开 {{title}}",
+    "editFeed": "编辑订阅源",
+    "editFeedAria": "编辑 {{title}}"
   }
 }

@@ -182,4 +182,70 @@ describe("ErrorBoundary", () => {
     expect(alert.style.color).toContain("var(--ink");
     expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
   });
+
+  it("registers modal overlayScope with data-papr-overlay, omits inline opaque background, and dismisses on Escape", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const onDismiss = vi.fn();
+
+    render(
+      <ErrorBoundary
+        variant="pane"
+        className="pane-error--modal"
+        overlayScope="modal"
+        onDismiss={onDismiss}
+      >
+        <Bomb shouldThrow={true} />
+      </ErrorBoundary>,
+    );
+
+    const alert = screen.getByRole("alert");
+    expect(alert.getAttribute("data-papr-overlay")).toBe("modal");
+    // Inline background is omitted so .pane-error--modal translucent scrim applies.
+    expect(alert.style.background).toBe("");
+
+    // Pressing Escape invokes onDismiss via registerOverlayEscape.
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it("cleans up Escape registration on Retry so stale handlers never leak", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const onDismiss = vi.fn();
+    const flag = { shouldThrow: true };
+
+    render(
+      <ErrorBoundary
+        variant="pane"
+        className="pane-error--modal"
+        overlayScope="modal"
+        onDismiss={onDismiss}
+      >
+        <RefBomb flag={flag} />
+      </ErrorBoundary>,
+    );
+
+    expect(screen.getByRole("alert").getAttribute("data-papr-overlay")).toBe(
+      "modal",
+    );
+
+    flag.shouldThrow = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.getByTestId("healthy-pane")).toBeTruthy();
+
+    // After recovery, Escape must no longer trigger onDismiss.
+    window.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
 });

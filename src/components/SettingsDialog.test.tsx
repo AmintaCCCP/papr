@@ -9,6 +9,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CloudSyncStatus } from "../api";
 import i18n from "../i18n";
 import { useToasts } from "../toast";
 import SettingsDialog from "./SettingsDialog";
@@ -78,17 +79,19 @@ const h = vi.hoisted(() => {
       stableUrl: null,
       dedupEnabled: false,
     })),
-    cloudSyncStatus: vi.fn(async () => ({
-      provider: "none" as const,
-      configured: false,
-      folderPath: null as string | null,
-      webdavUrl: null as string | null,
-      webdavUsername: null as string | null,
-      hasPassword: false,
-      allowInsecureHttp: false,
-      lastSyncAt: null as string | null,
-      lastError: null as string | null,
-    })),
+    cloudSyncStatus: vi.fn(
+      async (): Promise<CloudSyncStatus> => ({
+        provider: "none",
+        configured: false,
+        folderPath: null,
+        webdavUrl: null,
+        webdavUsername: null,
+        hasPassword: false,
+        allowInsecureHttp: false,
+        lastSyncAt: null,
+        lastError: null,
+      }),
+    ),
     cloudSyncDetectFolders: vi.fn(async () => [
       {
         provider: "icloud",
@@ -98,18 +101,20 @@ const h = vi.hoisted(() => {
     ]),
     cloudSyncPickFolder: vi.fn(async (): Promise<string | null> => null),
     cloudSyncTest: vi.fn(async () => ({ ok: true, message: "ok" })),
-    cloudSyncSave: vi.fn(async () => ({
-      provider: "folder" as const,
-      configured: true,
-      folderPath:
-        "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/PaprSync",
-      webdavUrl: null,
-      webdavUsername: null,
-      hasPassword: false,
-      allowInsecureHttp: false,
-      lastSyncAt: null,
-      lastError: null,
-    })),
+    cloudSyncSave: vi.fn(
+      async (): Promise<CloudSyncStatus> => ({
+        provider: "folder",
+        configured: true,
+        folderPath:
+          "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/PaprSync",
+        webdavUrl: null,
+        webdavUsername: null,
+        hasPassword: false,
+        allowInsecureHttp: false,
+        lastSyncAt: null,
+        lastError: null,
+      }),
+    ),
     cloudSyncDisconnect: vi.fn(async () => {}),
     cloudSyncNow: vi.fn(async () => ({
       syncedAt: "2026-12-21T08:00:00.000Z",
@@ -206,6 +211,38 @@ beforeEach(async () => {
   h.importOpml.mockReset().mockResolvedValue(4);
   h.exportOpml.mockReset().mockResolvedValue("<opml/>");
   h.saveTextFile.mockReset().mockResolvedValue(true);
+  h.cloudSyncStatus.mockReset().mockResolvedValue({
+    provider: "none" as const,
+    configured: false,
+    folderPath: null,
+    webdavUrl: null,
+    webdavUsername: null,
+    hasPassword: false,
+    allowInsecureHttp: false,
+    lastSyncAt: null,
+    lastError: null,
+  });
+  h.cloudSyncTest.mockReset().mockResolvedValue({ ok: true, message: "ok" });
+  h.cloudSyncSave.mockReset().mockResolvedValue({
+    provider: "folder" as const,
+    configured: true,
+    folderPath:
+      "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/PaprSync",
+    webdavUrl: null,
+    webdavUsername: null,
+    hasPassword: false,
+    allowInsecureHttp: false,
+    lastSyncAt: null,
+    lastError: null,
+  });
+  h.cloudSyncDisconnect.mockReset().mockResolvedValue(undefined);
+  h.cloudSyncNow.mockReset().mockResolvedValue({
+    syncedAt: "2026-12-21T08:00:00.000Z",
+    skippedUnchanged: false,
+    domainsDownloaded: 1,
+    domainsUploaded: 1,
+    changesApplied: 3,
+  });
 });
 
 afterEach(() => {
@@ -682,6 +719,189 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
 
     await waitFor(() => {
       expect(h.clearMediaCache).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("supports inline Cloud Sync edit, Cancel restore, empty password preservation, initial sync, and disconnect confirmation", async () => {
+    const configuredStatus = {
+      provider: "webdav" as const,
+      configured: true,
+      folderPath: null,
+      webdavUrl: "https://dav.example.com/papr",
+      webdavUsername: "alice",
+      hasPassword: true,
+      allowInsecureHttp: false,
+      lastSyncAt: null,
+      lastError: "cloudSyncAuthFailed",
+    };
+    h.cloudSyncStatus.mockResolvedValue(configuredStatus);
+    h.cloudSyncTest.mockResolvedValue({ ok: true, message: "ok" });
+    h.cloudSyncSave.mockResolvedValue({
+      ...configuredStatus,
+      webdavUrl: "https://dav.example.com/updated",
+      lastError: null,
+    });
+    h.cloudSyncNow.mockResolvedValue({
+      syncedAt: "2026-12-22T01:00:00.000Z",
+      skippedUnchanged: false,
+      domainsDownloaded: 1,
+      domainsUploaded: 1,
+      changesApplied: 2,
+    });
+    h.cloudSyncDisconnect.mockResolvedValue(undefined);
+
+    const { findByTestId, findByRole, queryByRole } = renderDialog("sync");
+    const group = await findByTestId("cloud-sync-group");
+    const scoped = within(group);
+
+    // Persisted coded error is localized rather than shown as raw code.
+    const alert = await scoped.findByRole("alert");
+    expect(alert.textContent).toBe(i18n.t("error.cloudSyncAuthFailed"));
+
+    // Enter inline edit mode.
+    fireEvent.click(scoped.getByRole("button", { name: "Edit" }));
+    const urlInput = scoped.getByPlaceholderText(
+      "WebDAV URL, e.g. https://dav.example.com/papr",
+    ) as HTMLInputElement;
+    expect(urlInput.value).toBe("https://dav.example.com/papr");
+
+    // Edit URL then Cancel restores saved URL and exits edit mode without disconnecting.
+    fireEvent.change(urlInput, {
+      target: { value: "https://dav.example.com/temporary" },
+    });
+    fireEvent.click(scoped.getByRole("button", { name: "Cancel" }));
+    expect(scoped.getByRole("button", { name: "Sync now" })).toBeTruthy();
+    expect(h.cloudSyncDisconnect).not.toHaveBeenCalled();
+
+    // Re-enter edit mode, verify restored URL, update URL while leaving password empty, and save.
+    fireEvent.click(scoped.getByRole("button", { name: "Edit" }));
+    const restoredUrlInput = scoped.getByPlaceholderText(
+      "WebDAV URL, e.g. https://dav.example.com/papr",
+    ) as HTMLInputElement;
+    expect(restoredUrlInput.value).toBe("https://dav.example.com/papr");
+
+    fireEvent.change(restoredUrlInput, {
+      target: { value: "https://dav.example.com/updated" },
+    });
+    fireEvent.click(scoped.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(h.cloudSyncTest).toHaveBeenCalledWith({
+        provider: "webdav",
+        webdavUrl: "https://dav.example.com/updated",
+        webdavUsername: "alice",
+        webdavPassword: undefined,
+        allowInsecureHttp: false,
+      });
+      expect(h.cloudSyncSave).toHaveBeenCalledWith({
+        provider: "webdav",
+        webdavUrl: "https://dav.example.com/updated",
+        webdavUsername: "alice",
+        webdavPassword: undefined,
+        allowInsecureHttp: false,
+      });
+      expect(h.cloudSyncNow).toHaveBeenCalledTimes(1);
+    });
+
+    // Clicking Disconnect prompts confirmation before clearing credentials.
+    fireEvent.click(scoped.getByRole("button", { name: "Disconnect" }));
+    const confirmDialog = await findByRole("alertdialog");
+    expect(h.cloudSyncDisconnect).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Disconnect" }),
+    );
+    await waitFor(() => {
+      expect(h.cloudSyncDisconnect).toHaveBeenCalledTimes(1);
+    });
+    expect(queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("keeps saved Cloud Sync config and shows error if automatic initial sync fails", async () => {
+    const savedStatus = {
+      provider: "folder" as const,
+      configured: true,
+      folderPath: "/tmp/PaprSync",
+      webdavUrl: null,
+      webdavUsername: null,
+      hasPassword: false,
+      allowInsecureHttp: false,
+      lastSyncAt: null,
+      lastError: "cloudSyncNetworkError: timeout",
+    };
+    h.cloudSyncStatus
+      .mockResolvedValueOnce({
+        provider: "none" as const,
+        configured: false,
+        folderPath: null,
+        webdavUrl: null,
+        webdavUsername: null,
+        hasPassword: false,
+        allowInsecureHttp: false,
+        lastSyncAt: null,
+        lastError: null,
+      })
+      .mockResolvedValue(savedStatus);
+    h.cloudSyncTest.mockResolvedValue({ ok: true, message: "ok" });
+    h.cloudSyncSave.mockResolvedValue(savedStatus);
+    h.cloudSyncNow.mockRejectedValueOnce({
+      code: "cloudSyncNetworkError",
+      detail: "timeout",
+    });
+
+    const { findByTestId } = renderDialog("sync");
+    const group = await findByTestId("cloud-sync-group");
+    const scoped = within(group);
+
+    const folderInput = scoped.getByPlaceholderText(
+      i18n.t("settings.sync.cloudFolderPlaceholder"),
+    );
+    fireEvent.change(folderInput, { target: { value: "/tmp/PaprSync" } });
+    fireEvent.click(scoped.getByRole("button", { name: "Save & Enable" }));
+
+    await waitFor(() => {
+      expect(h.cloudSyncSave).toHaveBeenCalledTimes(1);
+      expect(h.cloudSyncNow).toHaveBeenCalledTimes(1);
+    });
+
+    const alert = await scoped.findByRole("alert");
+    expect(alert.textContent).toContain("timeout");
+    expect(scoped.getByRole("button", { name: "Sync now" })).toBeTruthy();
+  });
+
+  it("toggles custom_scripts_enabled in Advanced settings and persists true/false", async () => {
+    let stored: string | null = "true";
+    h.getSetting.mockImplementation(async (key: string) =>
+      key === "custom_scripts_enabled" ? stored : null,
+    );
+    h.setSetting.mockImplementation(async (key: string, value: string) => {
+      if (key === "custom_scripts_enabled") stored = value;
+    });
+
+    const { findByLabelText } = renderDialog("advanced");
+    const toggle = (await findByLabelText(
+      i18n.t("settings.advanced.customScriptsEnabled"),
+    )) as HTMLInputElement;
+
+    await waitFor(() => {
+      expect(toggle.checked).toBe(true);
+    });
+
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "custom_scripts_enabled",
+        "false",
+      );
+      expect(toggle.checked).toBe(false);
+    });
+
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "custom_scripts_enabled",
+        "true",
+      );
+      expect(toggle.checked).toBe(true);
     });
   });
 });

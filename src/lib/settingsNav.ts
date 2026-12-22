@@ -344,6 +344,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "proxy",
       "network",
       "timeout",
+      "custom script",
+      "scripts",
       "reset",
       "danger",
     ],
