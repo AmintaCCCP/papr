@@ -849,6 +849,30 @@ pub struct Highlight {
     /// Optional user note; an empty string means no note.
     pub note: String,
     pub created_at: String,
+    /// FSRS memory stability in days (None for unreviewed highlights).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stability: Option<f64>,
+    /// FSRS item difficulty on [1.0, 10.0] (None for unreviewed highlights).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub difficulty: Option<f64>,
+    /// Total number of completed FSRS reviews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reps: Option<i64>,
+    /// Number of times a reviewed highlight lapsed (`Again`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lapses: Option<i64>,
+    /// FSRS lifecycle state (`new`, `learning`, `review`, `relearning`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// RFC 3339 timestamp of the most recent review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewed_at: Option<String>,
+    /// RFC 3339 timestamp when the highlight is next due for review (`None` = immediately eligible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<String>,
+    /// When true, excluded from the daily FSRS review queue and resurfacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_suspended: Option<bool>,
 }
 
 /// A highlight joined with its parent article and feed metadata for the

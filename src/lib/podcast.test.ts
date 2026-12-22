@@ -185,4 +185,23 @@ describe("podcast utilities", () => {
     });
     expect(empty).toEqual({ chapters: [], source: "none" });
   });
+
+  it("deduplicates fetchedChapters by integer second matching parseStructuredChapters", () => {
+    const resolved = resolvePodcastChapters({
+      fetchedChapters: [
+        { startSec: 120.8, title: "Second Segment" },
+        { startSec: 10.2, title: "First Segment" },
+        { startSec: 10.9, title: "Duplicate Same Second" },
+        { startSec: -5, title: "Invalid Negative" },
+        { startSec: 20, title: "   " },
+      ],
+    });
+    expect(resolved).toEqual({
+      source: "structured",
+      chapters: [
+        { startSec: 10, title: "First Segment", url: null, img: null },
+        { startSec: 120, title: "Second Segment", url: null, img: null },
+      ],
+    });
+  });
 });

@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { registerOverlayEscape } from "../lib/overlay";
-import { formatTimestamp } from "../lib/podcast";
+import { formatTimestamp, resolvePodcastChapters } from "../lib/podcast";
 import { cancelSpeech, resolveVoice } from "../lib/tts";
 import { type AudioTrack, PLAYBACK_RATES, usePlayer } from "../player";
 import { useUi } from "../store";
@@ -87,6 +87,12 @@ export default function PlayerBar() {
   const lastSavedAtRef = useRef(0);
   const activeArticleIdRef = useRef<number | null>(null);
   const endedArticleIdRef = useRef<number | null>(null);
+  // Track local-vs-remote audio source resolution and bounded one-shot fallback.
+  const sourceReadyRef = useRef(false);
+  const [sourceReadyRev, setSourceReadyRev] = useState(0);
+  const activeSourceKindRef = useRef<"local" | "remote" | null>(null);
+  const remoteFallbackUsedRef = useRef(false);
+  const fallbackResumeTimeRef = useRef<number | null>(null);
 
   // Web Speech TTS state.
   const {
@@ -167,6 +173,10 @@ export default function PlayerBar() {
     endedArticleIdRef.current = null;
     activeArticleIdRef.current = audioArticleId;
     lastSavedAtRef.current = 0;
+    sourceReadyRef.current = false;
+    activeSourceKindRef.current = null;
+    remoteFallbackUsedRef.current = false;
+    fallbackResumeTimeRef.current = null;
 
     if (!el) return;
     if (!audioSrc) {
@@ -181,8 +191,6 @@ export default function PlayerBar() {
       return;
     }
     loadingRef.current = true;
-    el.src = audioSrc;
-    el.load();
     const initialTime = usePlayer.getState().seekTarget ?? 0;
     const initialDur =
       track?.kind === "audio" && track.durationSecs ? track.durationSecs : 0;
@@ -201,23 +209,59 @@ export default function PlayerBar() {
     } catch {
       // Partial test mocks may omit getPodcastAudioUrl.
     }
+
+    const assignSource = (
+      resolvedUrl: string,
+      kind: "local" | "remote",
+      notifyEffect: boolean,
+    ) => {
+      activeSourceKindRef.current = kind;
+      sourceReadyRef.current = true;
+      loadingRef.current = true;
+      el.src = resolvedUrl;
+      el.load();
+      el.defaultPlaybackRate = usePlayer.getState().rate;
+      el.playbackRate = usePlayer.getState().rate;
+      if (notifyEffect) {
+        setSourceReadyRev((r) => r + 1);
+      }
+    };
+
     if (audioArticleId !== null && getAudioUrl) {
+      el.pause();
       void Promise.resolve(getAudioUrl(audioArticleId))
         .then((localUrl) => {
-          if (cancelled || !localUrl || el.src === localUrl) return;
-          const prevTime = el.currentTime;
-          const wasPlaying = usePlayer.getState().playing;
-          loadingRef.current = true;
-          el.src = localUrl;
-          el.load();
-          if (prevTime > 0) {
-            el.currentTime = prevTime;
+          if (cancelled) return;
+          const cur = usePlayer.getState().track;
+          if (
+            !cur ||
+            cur.kind !== "audio" ||
+            cur.articleId !== audioArticleId ||
+            cur.src !== audioSrc
+          ) {
+            return;
           }
-          if (wasPlaying) {
-            el.play().catch(() => {});
+          if (localUrl) {
+            assignSource(localUrl, "local", true);
+          } else {
+            assignSource(audioSrc, "remote", true);
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (cancelled) return;
+          const cur = usePlayer.getState().track;
+          if (
+            !cur ||
+            cur.kind !== "audio" ||
+            cur.articleId !== audioArticleId ||
+            cur.src !== audioSrc
+          ) {
+            return;
+          }
+          assignSource(audioSrc, "remote", true);
+        });
+    } else {
+      assignSource(audioSrc, "remote", false);
     }
 
     if (audioArticleId !== null && usePlayer.getState().seekTarget === null) {
@@ -268,9 +312,11 @@ export default function PlayerBar() {
   }, [isAudio, seekTarget, seekRevision, setCurrentTime, clearSeekTarget]);
 
   // Reflect play/pause intent onto the <audio> element for podcast tracks.
+  // Wait until local-vs-remote source resolution assigns `el.src`.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: sourceReadyRev re-runs play intent once async source resolution or remote fallback completes
   useEffect(() => {
     const el = audioRef.current;
-    if (!el || !audioSrc) return;
+    if (!el || !audioSrc || !sourceReadyRef.current) return;
     if (playing) {
       if (failed) {
         setFailed(false);
@@ -281,7 +327,7 @@ export default function PlayerBar() {
     } else {
       el.pause();
     }
-  }, [playing, audioSrc, setPlaying, failed]);
+  }, [playing, audioSrc, setPlaying, failed, sourceReadyRev]);
 
   // Keep the element's speed in sync with the store.
   // biome-ignore lint/correctness/useExhaustiveDependencies: audioSrc re-applies playbackRate whenever a new audio src loads
@@ -600,6 +646,18 @@ export default function PlayerBar() {
         ? clock(sleepRemainingSec)
         : null;
 
+  const activeChapter =
+    isAudio && track.chapters && track.chapters.length > 0
+      ? (track.chapters.find((ch, idx) => {
+          const nextStart =
+            idx + 1 < (track.chapters?.length ?? 0)
+              ? (track.chapters?.[idx + 1]?.startSec ??
+                Number.POSITIVE_INFINITY)
+              : Number.POSITIVE_INFINITY;
+          return time >= ch.startSec && time < nextStart;
+        }) ?? null)
+      : null;
+
   return (
     <div className="player-bar" ref={barRef}>
       {/* biome-ignore lint/a11y/useMediaCaption: pre-existing accessibility pattern preserved during Biome adoption */}
@@ -632,6 +690,7 @@ export default function PlayerBar() {
           if (isAudio && track) {
             const pendingSeek = usePlayer.getState().seekTarget;
             if (pendingSeek !== null) {
+              fallbackResumeTimeRef.current = null;
               const clamped =
                 Number.isFinite(dur) && dur > 0
                   ? Math.min(dur, Math.max(0, pendingSeek))
@@ -640,6 +699,16 @@ export default function PlayerBar() {
               setTime(clamped);
               setCurrentTime(clamped);
               clearSeekTarget();
+            } else if (fallbackResumeTimeRef.current !== null) {
+              const resumeAt = fallbackResumeTimeRef.current;
+              fallbackResumeTimeRef.current = null;
+              const clamped =
+                Number.isFinite(dur) && dur > 0
+                  ? Math.min(dur, Math.max(0, resumeAt))
+                  : Math.max(0, resumeAt);
+              e.currentTarget.currentTime = clamped;
+              setTime(clamped);
+              setCurrentTime(clamped);
             } else {
               const saved = getSavedPosition(track.articleId);
               if (
@@ -710,6 +779,10 @@ export default function PlayerBar() {
                     ) {
                       return;
                     }
+                    const resolved = resolvePodcastChapters({
+                      chaptersJson: detail.chaptersJson,
+                      showNotesHtml: detail.contentHtml,
+                    });
                     usePlayer.getState().play({
                       kind: "audio",
                       articleId: detail.id,
@@ -719,7 +792,45 @@ export default function PlayerBar() {
                       src: audio.url,
                       artwork: detail.imageUrl,
                       durationSecs: detail.durationSecs ?? null,
+                      chapters:
+                        resolved.chapters.length > 0
+                          ? resolved.chapters
+                          : undefined,
                     });
+                    if (
+                      detail.chaptersUrl &&
+                      !detail.chaptersJson &&
+                      typeof api.fetchPodcastChapters === "function"
+                    ) {
+                      const nextArticleId = detail.id;
+                      void Promise.resolve(
+                        api.fetchPodcastChapters(nextArticleId),
+                      )
+                        .then((fetchedChapters) => {
+                          const activeTrack = usePlayer.getState().track;
+                          if (
+                            !activeTrack ||
+                            activeTrack.kind !== "audio" ||
+                            activeTrack.articleId !== nextArticleId
+                          ) {
+                            return;
+                          }
+                          const updated = resolvePodcastChapters({
+                            fetchedChapters,
+                            chaptersJson: detail.chaptersJson,
+                            showNotesHtml: detail.contentHtml,
+                          });
+                          if (updated.chapters.length > 0) {
+                            usePlayer
+                              .getState()
+                              .setTrackChapters(
+                                nextArticleId,
+                                updated.chapters,
+                              );
+                          }
+                        })
+                        .catch(() => {});
+                    }
                   })
                   .catch(() => {});
                 return;
@@ -738,8 +849,36 @@ export default function PlayerBar() {
             setPlaying(false);
           }
         }}
-        onError={() => {
+        onError={(e) => {
           if (!isAudio) return;
+          if (
+            activeSourceKindRef.current === "local" &&
+            !remoteFallbackUsedRef.current &&
+            audioSrc
+          ) {
+            const el = e.currentTarget;
+            const pendingSeek = usePlayer.getState().seekTarget;
+            if (pendingSeek === null) {
+              const curPos =
+                Number.isFinite(el.currentTime) && el.currentTime > 0
+                  ? el.currentTime
+                  : time > 0
+                    ? time
+                    : null;
+              fallbackResumeTimeRef.current = curPos;
+            }
+            remoteFallbackUsedRef.current = true;
+            activeSourceKindRef.current = "remote";
+            sourceReadyRef.current = true;
+            loadingRef.current = true;
+            setFailed(false);
+            el.src = audioSrc;
+            el.load();
+            el.defaultPlaybackRate = usePlayer.getState().rate;
+            el.playbackRate = usePlayer.getState().rate;
+            setSourceReadyRev((r) => r + 1);
+            return;
+          }
           setFailed(true);
           setPlaying(false);
         }}
@@ -913,18 +1052,27 @@ export default function PlayerBar() {
             onClick={() =>
               setOpenMenu((prev) => (prev === "chapters" ? null : "chapters"))
             }
-            title={t("player.chapters")}
+            title={
+              activeChapter
+                ? `${t("player.chapters")}: ${activeChapter.title}`
+                : t("player.chapters")
+            }
             aria-label={t("player.chapters")}
             aria-expanded={openMenu === "chapters"}
           >
             <Icon name="bookmark" size={14} />
-            <span className="player-pill-text">{track.chapters.length}</span>
+            <span
+              className={`player-pill-text${activeChapter ? " player-chapter-pill-text" : ""}`}
+            >
+              {activeChapter ? activeChapter.title : track.chapters.length}
+            </span>
           </button>
           {openMenu === "chapters" && (
             <div
               className="player-popover player-chapters-popover"
               role="menu"
               aria-label={t("player.chapters")}
+              data-papr-overlay="popover"
             >
               <div className="player-popover-header">
                 <span>
@@ -950,6 +1098,7 @@ export default function PlayerBar() {
                         className={`player-chapter-btn${active ? " active" : ""}`}
                         onClick={() => {
                           seek(ch.startSec);
+                          setPlaying(true);
                           setOpenMenu(null);
                         }}
                       >

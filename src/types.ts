@@ -648,6 +648,16 @@ export interface SmartCounts {
   highlights?: number;
 }
 
+/** FSRS recall rating for spaced repetition review. */
+export type ReviewRating = "again" | "hard" | "good" | "easy";
+
+/** Summary returned by `export_highlights_ankiconnect`. */
+export interface AnkiExportResult {
+  added: number;
+  duplicates: number;
+  total: number;
+}
+
 /** A user highlight / annotation (mirrors models::Highlight). */
 export interface Highlight {
   id: number;
@@ -659,6 +669,14 @@ export interface Highlight {
   color: string;
   note: string;
   createdAt: string;
+  stability?: number | null;
+  difficulty?: number | null;
+  reps?: number;
+  lapses?: number;
+  state?: "new" | "learning" | "review" | "relearning" | string;
+  lastReviewedAt?: string | null;
+  dueAt?: string | null;
+  reviewSuspended?: boolean;
 }
 
 /** A highlight joined with parent article & feed metadata (mirrors models::HighlightWithArticle). */

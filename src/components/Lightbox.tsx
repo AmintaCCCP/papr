@@ -11,6 +11,14 @@ interface Props {
   /** Index of the image the user clicked. */
   index: number;
   onClose: () => void;
+  /** Optional Copy image handler. */
+  onCopyImage?: (index: number) => void;
+  /** Whether an image copy is currently in flight. */
+  copyingImage?: boolean;
+  /** Optional Save to local handler. */
+  onSaveImage?: (index: number) => void;
+  /** Whether a local image save is currently in flight. */
+  savingImage?: boolean;
   /** Optional one-click Save to Eagle handler when Eagle integration is enabled. */
   onSaveToEagle?: (index: number) => void;
   /** Whether an Eagle save is currently in flight. */
@@ -35,6 +43,10 @@ export default function Lightbox({
   srcs,
   index,
   onClose,
+  onCopyImage,
+  copyingImage,
+  onSaveImage,
+  savingImage,
   onSaveToEagle,
   savingEagle,
 }: Props) {
@@ -222,36 +234,88 @@ export default function Lightbox({
         onClose();
       }}
     >
-      {onSaveToEagle && (
+      {/* biome-ignore lint/a11y/useKeyWithClickEvents: stops backdrop click propagation on the toolbar container */}
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: toolbar container only stops backdrop click */}
+      <div className="lightbox-toolbar" onClick={stop}>
+        {onCopyImage && (
+          <button
+            type="button"
+            className="lightbox-btn lightbox-action"
+            aria-label={t("reader.copyImage")}
+            title={
+              copyingImage ? t("reader.copyingImage") : t("reader.copyImage")
+            }
+            aria-busy={copyingImage}
+            disabled={copyingImage}
+            onClick={(e) => {
+              stop(e);
+              onCopyImage(i);
+            }}
+          >
+            <Icon
+              name={copyingImage ? "refresh" : "copy"}
+              size={18}
+              className={copyingImage ? "spinning" : undefined}
+            />
+          </button>
+        )}
+
+        {onSaveImage && (
+          <button
+            type="button"
+            className="lightbox-btn lightbox-action"
+            aria-label={t("reader.saveImageToLocal")}
+            title={
+              savingImage
+                ? t("reader.savingImage")
+                : t("reader.saveImageToLocal")
+            }
+            aria-busy={savingImage}
+            disabled={savingImage}
+            onClick={(e) => {
+              stop(e);
+              onSaveImage(i);
+            }}
+          >
+            <Icon
+              name={savingImage ? "refresh" : "download"}
+              size={18}
+              className={savingImage ? "spinning" : undefined}
+            />
+          </button>
+        )}
+
+        {onSaveToEagle && (
+          <button
+            type="button"
+            className="lightbox-btn lightbox-eagle"
+            aria-label={t("reader.saveToEagle")}
+            title={t("reader.saveToEagle")}
+            aria-busy={savingEagle}
+            disabled={savingEagle}
+            onClick={(e) => {
+              stop(e);
+              onSaveToEagle(i);
+            }}
+          >
+            <Icon
+              name={savingEagle ? "refresh" : "eagle"}
+              size={18}
+              className={savingEagle ? "spinning" : undefined}
+            />
+          </button>
+        )}
+
         <button
           type="button"
-          className="lightbox-btn lightbox-eagle"
-          aria-label={t("reader.saveToEagle")}
-          title={t("reader.saveToEagle")}
-          aria-busy={savingEagle}
-          disabled={savingEagle}
-          onClick={(e) => {
-            stop(e);
-            onSaveToEagle(i);
-          }}
+          className="lightbox-btn lightbox-close"
+          aria-label={t("reader.lightboxClose")}
+          title={t("reader.lightboxClose")}
+          onClick={onClose}
         >
-          <Icon
-            name={savingEagle ? "refresh" : "eagle"}
-            size={18}
-            className={savingEagle ? "spinning" : undefined}
-          />
+          <Icon name="x" size={20} />
         </button>
-      )}
-
-      <button
-        type="button"
-        className="lightbox-btn lightbox-close"
-        aria-label={t("reader.lightboxClose")}
-        title={t("reader.lightboxClose")}
-        onClick={onClose}
-      >
-        <Icon name="x" size={20} />
-      </button>
+      </div>
 
       {many && (
         <button
