@@ -109,7 +109,7 @@ jobs:
         run: |
           set -euo pipefail
           mac='[
-            {"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"]},
+            {"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]},
             {"target":"x86_64-apple-darwin","candidates":["macos-15-intel","macos-26-intel"]}
           ]'
           linux='{"platform":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"}'
@@ -135,7 +135,7 @@ jobs:
             all | "")
               non_mac="[$linux,$windows]"
               if [ "$EVENT" = "push" ]; then
-                macos='[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"]}]'
+                macos='[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
               else
                 macos=$mac
               fi
@@ -204,7 +204,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: ${{ startsWith(matrix.platform, 'macos') && matrix.target || '' }}
+          targets: ${{ runner.os == 'macOS' && matrix.target || '' }}
 
       # rust-cache resolves the target dir as `<workspace>/target`. The Cargo
       # workspace root is the repo root (./Cargo.toml), so that path is
@@ -294,7 +294,7 @@ jobs:
           # as one shell-style argument: whatever the tokenizer does with bare
           # quotes, the config never splits or loses its inner quotes.
           args: >-
-            ${{ startsWith(matrix.platform, 'macos') && format('--target {0}', matrix.target) || '' }}
+            ${{ runner.os == 'macOS' && format('--target {0}', matrix.target) || '' }}
             --config '{"build":{"beforeBuildCommand":""}}' ${{ env.EXTRA_BUILD_ARGS }} -- --locked
 
       # upload-artifact can't consume tauri-action's artifactPaths output —
@@ -324,7 +324,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.macos_targets != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
       actions: write
       contents: read
@@ -349,6 +349,7 @@ jobs:
             --repo "$REPO" \
             --targets "$MACOS_TARGETS" \
             --request-prefix "build-${RUN_ID}-${RUN_ATTEMPT}" \
+            --timeout-seconds 90 \
             --output-name macos
 
   # macOS legs. A push carries one leg (arm64); a dispatch may carry both, and
