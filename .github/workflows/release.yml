@@ -390,7 +390,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          # Always run the selector from the dispatched workflow ref, not the
+          # older `inputs.tag` commit (which may predate this script).
           persist-credentials: false
 
       - name: Select fastest available macOS runner pools
