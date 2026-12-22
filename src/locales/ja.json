@@ -22,7 +22,8 @@
     "clearFilters": "フィルターをクリア",
     "loadingMore": "さらに読み込み中…",
     "loadMoreError": "続きを読み込めませんでした。",
-    "skipToContent": "メインコンテンツへスキップ"
+    "skipToContent": "メインコンテンツへスキップ",
+    "edit": "編集"
   },
   "crash": {
     "title": "問題が発生しました",
@@ -474,7 +475,13 @@
       "emailTo": "送信先メール（カンマ区切り）",
       "emailBadge": "メール",
       "ok": "配信済み",
-      "failed": "配信失敗"
+      "failed": "配信失敗",
+      "noWebhooksHint": "カスタム Webhook が未設定です。連携設定で追加するとブリーフィングを自動配信できます。",
+      "setupWebhook": "Webhook を設定",
+      "smtpReady": "SMTP 有効",
+      "smtpDisabledHint": "設定で SMTP メール配信が無効になっています。SMTP を設定するまでメールは送信されません。",
+      "configureSmtp": "SMTP を設定",
+      "smtpDisabledSaveWarn": "スケジュールを保存しましたが、SMTP が無効なためメールは送信されません。"
     },
     "smtp": {
       "title": "メール配信 (SMTP)",
@@ -489,7 +496,10 @@
       "test": "テストメール送信",
       "testTo": "テスト送信先メール",
       "testOk": "テストメールを送信しました"
-    }
+    },
+    "exportingAudioProgress": "書き出し中 {{current}}/{{total}}…",
+    "revealAudioFile": "ファイルを表示",
+    "openTtsSettings": "TTS 設定"
   },
   "reader": {
     "fullTextExtracted": "全文を抽出しました",
@@ -1595,7 +1605,25 @@
       "semanticScope": "インデックス範囲",
       "semanticScope90d": "過去 90 日",
       "semanticScope365d": "過去 1 年",
-      "semanticScopeAll": "すべての記事"
+      "semanticScopeAll": "すべての記事",
+      "ttsTitle": "ブリーフィング音声書き出し (TTS)",
+      "ttsDesc": "AI ブリーフィングを WAV 音声ファイルとして書き出す際の音声合成を設定します。",
+      "ttsMode": "音声エンジン",
+      "ttsModeAuto": "自動（クラウド設定時はクラウド、未設定時は OS 音声）",
+      "ttsModeCloud": "クラウド TTS（OpenAI 互換）",
+      "ttsModeOs": "OS 音声のみ",
+      "ttsApiKey": "TTS API キー",
+      "ttsApiKeyDesc": "任意の専用キー。空欄でプライマリに OpenAI が選ばれている場合は自動的に引き継ぎます。",
+      "ttsShowKey": "API キーを表示",
+      "ttsHideKey": "API キーを隠す",
+      "ttsBaseUrl": "TTS ベース URL",
+      "ttsBaseUrlDesc": "OpenAI 互換の /audio/speech エンドポイントのベース URL。",
+      "ttsModel": "TTS モデル",
+      "ttsVoice": "音声",
+      "ttsSourceDedicated": "現在のソース：専用クラウド TTS キー",
+      "ttsSourceInherited": "現在のソース：プライマリ OpenAI 設定を継承",
+      "ttsSourceOs": "現在のソース：OS 標準の音声合成",
+      "ttsSourceMissingKey": "クラウド TTS モードには TTS API キー、またはプライマリ OpenAI 設定が必要です。"
     }
   },
   "sidebar": {
@@ -1808,7 +1836,10 @@
     "asrDecodeFailed": "ポッドキャスト音声のデコードに失敗しました: {{detail}}",
     "asrModelDownloadFailed": "ローカル ASR モデルのダウンロードに失敗しました: {{detail}}",
     "asrUnsupportedPlatform": "このプラットフォームではローカル CrispASR が利用できません — 「設定 → ポッドキャストとリスニング」でクラウド API に切り替えてください",
-    "asrEmptyTranscript": "音声からテキストを検出できませんでした"
+    "asrEmptyTranscript": "音声からテキストを検出できませんでした",
+    "ttsNoOsEngine": "ローカル音声エンジン（espeak-ng / espeak / pico2wave）が見つかりません。インストールするか、設定 → AI でクラウド TTS を設定してください。",
+    "ttsCloudFailed": "クラウド TTS の書き出しに失敗しました：{{detail}}",
+    "ttsCloudKeyMissing": "クラウド TTS が選択されていますが、TTS API キーが未設定です。設定 → AI で追加してください。"
   },
   "highlights": {
     "toolbarLabel": "ハイライトの色",

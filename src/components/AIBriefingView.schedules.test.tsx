@@ -8,6 +8,12 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import i18n from "../i18n";
+import {
+  consumeSettingsScrollTarget,
+  SETTINGS_OPEN_EVENT,
+} from "../lib/settingsNav";
+import { useToasts } from "../toast";
 import type {
   AiBriefing,
   BriefingGap,
@@ -43,6 +49,7 @@ const h = vi.hoisted(() => {
     ),
     listFolders: vi.fn(async () => []),
     listFeeds: vi.fn(async () => []),
+    getSetting: vi.fn(async (_key: string): Promise<string | null> => null),
     getSettings: vi.fn(async () => ({})),
     aiListBriefings: vi.fn(async (): Promise<AiBriefing[]> => []),
     aiGenerateBriefing: vi.fn(),
@@ -82,6 +89,7 @@ vi.mock("../api", async (importOriginal) => {
     ...actual,
     listFolders: h.listFolders,
     listFeeds: h.listFeeds,
+    getSetting: h.getSetting,
     getSettings: h.getSettings,
     aiListBriefings: h.aiListBriefings,
     aiGenerateBriefing: h.aiGenerateBriefing,
@@ -115,6 +123,7 @@ vi.mock("../toast", async (importOriginal) => {
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn(async () => {}),
+  revealItemInDir: vi.fn(async () => {}),
 }));
 
 const sampleSchedule = (
@@ -159,7 +168,18 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
     h.listen.mockClear();
     h.listFolders.mockReset().mockResolvedValue([]);
     h.listFeeds.mockReset().mockResolvedValue([]);
+    h.getSetting.mockReset().mockResolvedValue(null);
     h.getSettings.mockReset().mockResolvedValue({});
+    h.briefingGetSmtpConfig.mockReset().mockResolvedValue({
+      enabled: false,
+      host: "",
+      port: 587,
+      username: "",
+      password: "",
+      fromAddress: "",
+      useTls: true,
+    });
+    useToasts.getState().clear();
     h.aiListBriefings.mockReset().mockResolvedValue([]);
     h.briefingListSchedules.mockReset().mockResolvedValue([]);
     h.briefingCreateSchedule.mockReset();
@@ -391,5 +411,129 @@ describe("AIBriefingView schedules, backfill, delivery, and live refresh", () =>
         now,
       ),
     ).toContain("briefing.schedule.nextWeekday");
+  });
+
+  it("shows SMTP warning, Configure SMTP deep-link, empty webhooks hint, and warns on save when SMTP is disabled", async () => {
+    await i18n.changeLanguage("en");
+    h.briefingCreateSchedule.mockResolvedValue(sampleSchedule({ id: 9 }));
+
+    const openedSections: string[] = [];
+    const onOpenSettings = (e: Event) => {
+      openedSections.push((e as CustomEvent<string>).detail);
+    };
+    window.addEventListener(SETTINGS_OPEN_EVENT, onOpenSettings);
+
+    try {
+      const { container, getByText, findByText } = renderView();
+      fireEvent.click(getByText("Schedules"));
+      await waitFor(() => {
+        expect(h.briefingGetSmtpConfig).toHaveBeenCalled();
+      });
+
+      fireEvent.click(getByText("New schedule"));
+
+      // Empty webhooks state + Set Up Webhook deep-link
+      const setupWhBtn = await findByText("Set Up Webhook");
+      fireEvent.click(setupWhBtn);
+      expect(openedSections).toContain("integrations");
+
+      // SMTP disabled warning + Configure SMTP deep-link
+      const configSmtpBtn = await findByText("Configure SMTP");
+      fireEvent.click(configSmtpBtn);
+      expect(openedSections).toContain("ai");
+      expect(consumeSettingsScrollTarget("briefing-smtp-section")).toBe(true);
+
+      // Saving with non-empty emailTo while SMTP is disabled pushes a non-blocking warning toast
+      const emailInput = container.querySelector(
+        'input[placeholder="you@example.com"]',
+      ) as HTMLInputElement;
+      fireEvent.change(emailInput, { target: { value: "alerts@example.com" } });
+      fireEvent.click(getByText("Save"));
+
+      await waitFor(() => {
+        expect(h.briefingCreateSchedule).toHaveBeenCalledTimes(1);
+        expect(
+          useToasts
+            .getState()
+            .toasts.some((toastItem) =>
+              toastItem.text.includes("SMTP is currently disabled"),
+            ),
+        ).toBe(true);
+      });
+    } finally {
+      window.removeEventListener(SETTINGS_OPEN_EVENT, onOpenSettings);
+      useToasts.getState().clear();
+    }
+  });
+
+  it("toggles webhook chip active class and aria-pressed, renders localized Edit label, and closes drawer on Escape", async () => {
+    h.briefingListSchedules.mockResolvedValue([sampleSchedule()]);
+    h.getSetting.mockImplementation(async (key: string) => {
+      if (key === "integrations") {
+        return JSON.stringify({
+          builtins: {},
+          customs: [
+            {
+              id: "wh-1",
+              name: "Slack Hook",
+              kind: "webhook",
+              url: "https://hooks.example.com/1",
+              enabled: true,
+            },
+          ],
+        });
+      }
+      return null;
+    });
+
+    const { container, getByText, findByRole } = renderView();
+
+    // Check localized Edit labels across en, zh, ja
+    await i18n.changeLanguage("en");
+    fireEvent.click(getByText("Schedules"));
+    await waitFor(() => {
+      expect(
+        container
+          .querySelector(".briefing-schedules-drawer")
+          ?.getAttribute("data-papr-overlay"),
+      ).toBe("popover");
+      expect(container.textContent).toContain("Edit");
+    });
+
+    await act(async () => {
+      await i18n.changeLanguage("zh");
+    });
+    expect(container.textContent).toContain("编辑");
+
+    await act(async () => {
+      await i18n.changeLanguage("ja");
+    });
+    expect(container.textContent).toContain("編集");
+
+    await act(async () => {
+      await i18n.changeLanguage("en");
+    });
+
+    // Open New schedule and toggle webhook chip
+    fireEvent.click(getByText("New schedule"));
+    const chip = await findByRole("button", { name: "Slack Hook" });
+    expect(chip.getAttribute("aria-pressed")).toBe("false");
+    expect(chip.className).not.toContain("active");
+
+    fireEvent.click(chip);
+    expect(chip.getAttribute("aria-pressed")).toBe("true");
+    expect(chip.className).toContain("active");
+
+    // Pressing Escape closes the schedules drawer
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(container.querySelector(".briefing-schedules-drawer")).toBeNull();
   });
 });

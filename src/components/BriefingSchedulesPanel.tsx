@@ -1,9 +1,15 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { parseIntegrations } from "../lib/integrations";
-import { reportError, toast } from "../toast";
+import {
+  consumeSettingsScrollTarget,
+  dispatchOpenSettings,
+  requestSettingsScrollTarget,
+  SETTINGS_OPEN_EVENT,
+} from "../lib/settingsNav";
+import { reportError, toast, useToasts } from "../toast";
 import type {
   BriefingCadence,
   BriefingSchedule,
@@ -107,8 +113,8 @@ export default function BriefingSchedulesPanel({
   const smtpQuery = useQuery({
     queryKey: ["briefing-smtp"],
     queryFn: api.briefingGetSmtpConfig,
-    enabled: showSmtp,
   });
+  const smtpBoxRef = useRef<HTMLDivElement>(null);
 
   const customWebhooks = useMemo(() => {
     const parsed = parseIntegrations(integrationsRaw.data ?? null);
@@ -149,6 +155,30 @@ export default function BriefingSchedulesPanel({
       setSmtp(smtpQuery.data);
     }
   }, [smtpQuery.data]);
+
+  useEffect(() => {
+    if (!showSmtp) return;
+    const scrollIfRequested = () => {
+      if (!consumeSettingsScrollTarget("briefing-smtp-section")) return;
+      const el = smtpBoxRef.current;
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    };
+    scrollIfRequested();
+    window.addEventListener(SETTINGS_OPEN_EVENT, scrollIfRequested);
+    return () => {
+      window.removeEventListener(SETTINGS_OPEN_EVENT, scrollIfRequested);
+    };
+  }, [showSmtp]);
+
+  const smtpLoaded = smtpQuery.isSuccess;
+  const smtpReady = Boolean(smtp.enabled && smtp.host.trim());
+
+  const openSmtpSettings = () => {
+    requestSettingsScrollTarget("briefing-smtp-section");
+    dispatchOpenSettings("ai");
+  };
 
   const resolveScope = (
     key: string,
@@ -267,6 +297,20 @@ export default function BriefingSchedulesPanel({
       } else {
         await api.briefingCreateSchedule(input);
         toast.show(t("briefing.schedule.created"));
+      }
+      if (input.emailTo && smtpLoaded && !smtpReady) {
+        useToasts.getState().push({
+          text: t("briefing.delivery.smtpDisabledSaveWarn"),
+          tone: "default",
+          priority: "high",
+          duration: 6000,
+          action: !showSmtp
+            ? {
+                label: t("briefing.delivery.configureSmtp"),
+                run: openSmtpSettings,
+              }
+            : undefined,
+        });
       }
       setEditingId(null);
       await qc.invalidateQueries({ queryKey: ["briefing-schedules"] });
@@ -481,9 +525,9 @@ export default function BriefingSchedulesPanel({
           </div>
 
           <div className="briefing-delivery-fields">
-            {customWebhooks.length > 0 && (
-              <div className="briefing-field">
-                <span>{t("briefing.delivery.webhooks")}</span>
+            <div className="briefing-field">
+              <span>{t("briefing.delivery.webhooks")}</span>
+              {customWebhooks.length > 0 ? (
                 <div className="briefing-webhook-chips">
                   {customWebhooks.map((wh) => {
                     const active = webhookIds.includes(wh.id);
@@ -491,6 +535,7 @@ export default function BriefingSchedulesPanel({
                       <button
                         key={wh.id}
                         type="button"
+                        aria-pressed={active}
                         className={`briefing-chip ${active ? "active" : ""}`}
                         onClick={() => toggleWebhook(wh.id)}
                       >
@@ -499,19 +544,59 @@ export default function BriefingSchedulesPanel({
                     );
                   })}
                 </div>
-              </div>
-            )}
+              ) : (
+                <div className="briefing-delivery-hint">
+                  <span className="briefing-delivery-hint-text">
+                    {t("briefing.delivery.noWebhooksHint")}
+                  </span>
+                  <button
+                    type="button"
+                    className="s-btn"
+                    onClick={() => dispatchOpenSettings("integrations")}
+                  >
+                    {t("briefing.delivery.setupWebhook")}
+                  </button>
+                </div>
+              )}
+            </div>
 
-            <label className="briefing-field">
-              <span>{t("briefing.delivery.emailTo")}</span>
-              <input
-                className="s-text-input"
-                type="text"
-                value={emailTo}
-                onChange={(e) => setEmailTo(e.target.value)}
-                placeholder="you@example.com"
-              />
-            </label>
+            <div className="briefing-field">
+              <label className="briefing-field">
+                <span>{t("briefing.delivery.emailTo")}</span>
+                <input
+                  className="s-text-input"
+                  type="text"
+                  value={emailTo}
+                  onChange={(e) => setEmailTo(e.target.value)}
+                  placeholder="you@example.com"
+                />
+              </label>
+              {smtpLoaded && smtpReady && (
+                <div className="briefing-delivery-hint ok" role="status">
+                  <span className="briefing-delivery-hint-text">
+                    <Icon name="check" size={12} />
+                    {t("briefing.delivery.smtpReady")}
+                  </span>
+                </div>
+              )}
+              {smtpLoaded && !smtpReady && (
+                <div className="briefing-delivery-hint warn" role="status">
+                  <span className="briefing-delivery-hint-text">
+                    <Icon name="alert" size={12} />
+                    {t("briefing.delivery.smtpDisabledHint")}
+                  </span>
+                  {!showSmtp && (
+                    <button
+                      type="button"
+                      className="s-btn"
+                      onClick={openSmtpSettings}
+                    >
+                      {t("briefing.delivery.configureSmtp")}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           <div className="briefing-form-footer">
@@ -620,7 +705,11 @@ export default function BriefingSchedulesPanel({
       )}
 
       {showSmtp && (
-        <div className="briefing-smtp-box">
+        <div
+          id="briefing-smtp-section"
+          ref={smtpBoxRef}
+          className="briefing-smtp-box"
+        >
           <div className="briefing-schedules-head">
             <div>
               <div className="briefing-schedules-title">

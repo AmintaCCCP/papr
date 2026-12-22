@@ -223,6 +223,17 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "fallback",
       "summary",
       "prompt",
+      "briefing",
+      "briefings",
+      "schedule",
+      "schedules",
+      "smtp",
+      "email",
+      "delivery",
+      "tts",
+      "audio",
+      "speech",
+      "voice",
     ],
   },
   {
@@ -295,6 +306,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "windsurf",
       "codex",
       "opencode",
+      "briefing",
+      "delivery",
     ],
   },
   {
@@ -392,6 +405,21 @@ export function resolveSettingsSection(raw: unknown): SettingsSectionId {
 
 export function getSettingsSection(id: SettingsSectionId): SettingsSectionMeta {
   return SECTION_BY_ID[id];
+}
+
+let pendingSettingsScrollTarget: string | null = null;
+
+/** Record a DOM element ID inside Settings that should be scrolled into view
+ *  once its section mounts or becomes active. */
+export function requestSettingsScrollTarget(elementId: string): void {
+  pendingSettingsScrollTarget = elementId;
+}
+
+/** Consume the pending scroll target if it matches `elementId`. */
+export function consumeSettingsScrollTarget(elementId: string): boolean {
+  if (pendingSettingsScrollTarget !== elementId) return false;
+  pendingSettingsScrollTarget = null;
+  return true;
 }
 
 /** Dispatch the window-level open-settings event with a statically checked

@@ -301,4 +301,39 @@ describe("overlay Escape wiring", () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("closes only a popover drawer above a lower Escape handler on first Escape", () => {
+    const closeView = vi.fn();
+    const closeDrawer = vi.fn();
+    const { rerender } = render(
+      <>
+        <Popover onEscape={closeView} />
+        <Popover onEscape={closeDrawer} />
+      </>,
+    );
+
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(closeDrawer).toHaveBeenCalledTimes(1);
+    expect(closeView).not.toHaveBeenCalled();
+
+    rerender(<Popover onEscape={closeView} />);
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    });
+    expect(closeView).toHaveBeenCalledTimes(1);
+  });
 });

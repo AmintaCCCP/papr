@@ -4021,12 +4021,17 @@ function IntegrationsSection() {
   const update = (next: IntegrationSettings) => {
     const blob = JSON.stringify(next);
     qc.setQueryData(["integrations"], blob);
+    qc.setQueryData(["setting", "integrations"], blob);
     api
       .setSetting("integrations", blob)
-      .then(() => qc.invalidateQueries({ queryKey: ["integrations"] }))
+      .then(() => {
+        qc.invalidateQueries({ queryKey: ["integrations"] });
+        qc.invalidateQueries({ queryKey: ["setting", "integrations"] });
+      })
       .catch((e) => {
         reportError(e);
         qc.invalidateQueries({ queryKey: ["integrations"] });
+        qc.invalidateQueries({ queryKey: ["setting", "integrations"] });
       });
   };
   /** Apply a change against the *latest* cached blob, not the render that

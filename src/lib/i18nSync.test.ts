@@ -135,4 +135,22 @@ describe("locale key parity", () => {
 
     expect(unused, `Unused translation keys: ${unused.join(", ")}`).toEqual([]);
   });
+
+  it("every static t(...) key referenced in src/ exists in en.json", () => {
+    const srcCorpus = collectSourceCorpus(new URL("src/", REPO_ROOT));
+    const knownKeys = new Set(collectKeys(en));
+    const staticCallRe =
+      /(?:^|[^\w$])t\(\s*["']([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)+)["']/gm;
+    const missing = new Set<string>();
+    for (const match of srcCorpus.matchAll(staticCallRe)) {
+      const key = match[1];
+      if (!knownKeys.has(key)) {
+        missing.add(key);
+      }
+    }
+    expect(
+      Array.from(missing).sort(),
+      `Missing translation keys in en.json: ${Array.from(missing).sort().join(", ")}`,
+    ).toEqual([]);
+  });
 });

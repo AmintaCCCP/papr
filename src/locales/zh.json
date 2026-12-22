@@ -22,7 +22,8 @@
     "clearFilters": "清除筛选",
     "loadingMore": "正在加载更多…",
     "loadMoreError": "无法加载更多内容。",
-    "skipToContent": "跳至主要内容"
+    "skipToContent": "跳至主要内容",
+    "edit": "编辑"
   },
   "crash": {
     "title": "出了点问题",
@@ -474,7 +475,13 @@
       "emailTo": "收件邮箱（逗号分隔）",
       "emailBadge": "邮件",
       "ok": "已投递",
-      "failed": "投递失败"
+      "failed": "投递失败",
+      "noWebhooksHint": "尚未配置自定义 Webhook。前往集成设置添加一个，即可自动推送简报。",
+      "setupWebhook": "配置 Webhook",
+      "smtpReady": "SMTP 已就绪",
+      "smtpDisabledHint": "设置中未启用 SMTP 邮件发送。配置并启用 SMTP 前，邮件不会实际发出。",
+      "configureSmtp": "配置 SMTP",
+      "smtpDisabledSaveWarn": "定时计划已保存，但当前未启用 SMTP，邮件暂不会发送。"
     },
     "smtp": {
       "title": "邮件投递 (SMTP)",
@@ -489,7 +496,10 @@
       "test": "发送测试邮件",
       "testTo": "测试收件人邮箱",
       "testOk": "测试邮件已发送"
-    }
+    },
+    "exportingAudioProgress": "正在导出 {{current}}/{{total}}…",
+    "revealAudioFile": "在文件夹中显示",
+    "openTtsSettings": "TTS 设置"
   },
   "reader": {
     "fullTextExtracted": "已提取全文",
@@ -1595,7 +1605,25 @@
       "semanticScope": "索引范围",
       "semanticScope90d": "最近 90 天",
       "semanticScope365d": "最近一年",
-      "semanticScopeAll": "全部文章"
+      "semanticScopeAll": "全部文章",
+      "ttsTitle": "简报语音导出 (TTS)",
+      "ttsDesc": "配置导出 AI 简报 WAV 音频时使用的语音合成服务。",
+      "ttsMode": "语音引擎",
+      "ttsModeAuto": "自动（有云端密钥时使用云端，否则使用系统语音）",
+      "ttsModeCloud": "云端 TTS（OpenAI 兼容）",
+      "ttsModeOs": "仅使用系统语音",
+      "ttsApiKey": "TTS API 密钥",
+      "ttsApiKeyDesc": "可选独立密钥。留空且主模型为 OpenAI 时将自动沿用其密钥。",
+      "ttsShowKey": "显示 API 密钥",
+      "ttsHideKey": "隐藏 API 密钥",
+      "ttsBaseUrl": "TTS Base URL",
+      "ttsBaseUrlDesc": "OpenAI 兼容的 /audio/speech 接口基础地址。",
+      "ttsModel": "TTS 模型",
+      "ttsVoice": "音色",
+      "ttsSourceDedicated": "当前来源：独立云端 TTS 密钥",
+      "ttsSourceInherited": "当前来源：沿用主模型 OpenAI 配置",
+      "ttsSourceOs": "当前来源：系统内置语音合成",
+      "ttsSourceMissingKey": "云端 TTS 模式需要填写 TTS API 密钥或将主模型设为 OpenAI。"
     }
   },
   "sidebar": {
@@ -1808,7 +1836,10 @@
     "asrDecodeFailed": "播客音频解码失败：{{detail}}",
     "asrModelDownloadFailed": "本地 ASR 模型下载失败：{{detail}}",
     "asrUnsupportedPlatform": "当前平台暂不支持本地 CrispASR 引擎 — 请前往「设置 → 播客与收听」切换云端 API",
-    "asrEmptyTranscript": "语音转录未识别到有效语音内容"
+    "asrEmptyTranscript": "语音转录未识别到有效语音内容",
+    "ttsNoOsEngine": "未找到本地语音引擎（espeak-ng、espeak 或 pico2wave）。请安装其中之一，或在“设置 → AI”中配置云端 TTS。",
+    "ttsCloudFailed": "云端 TTS 导出失败：{{detail}}",
+    "ttsCloudKeyMissing": "当前已选择云端 TTS 模式，但尚未配置 TTS API 密钥。请前往“设置 → AI”添加。"
   },
   "highlights": {
     "toolbarLabel": "高亮颜色",
