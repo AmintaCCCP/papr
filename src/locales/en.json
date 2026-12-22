@@ -2053,5 +2053,35 @@
       "parse_error": "Parse error",
       "network_error": "Network error"
     }
+  },
+  "quotePoster": {
+    "title": "Quote Poster Studio",
+    "openAction": "Quote Poster",
+    "previewLabel": "Quote poster live preview",
+    "styleLabel": "Style",
+    "templateLabel": "Template",
+    "ratioLabel": "Aspect ratio",
+    "includeNote": "Include personal note",
+    "copyPng": "Copy PNG",
+    "savePng": "Save PNG",
+    "copied": "Quote poster copied as PNG",
+    "saved": "Quote poster saved",
+    "copyUnsupported": "Clipboard image copy is not supported in this environment",
+    "group": {
+      "paper": "Paper",
+      "ink": "Dark Ink",
+      "botanical": "Botanical",
+      "mono": "Mono"
+    }
+  },
+  "export": {
+    "toolbarAction": "Export",
+    "menuLabel": "Export article",
+    "exportPdf": "Export PDF",
+    "exportMarkdown": "Export Markdown",
+    "pdfSaved": "A4 PDF saved",
+    "markdownSaved": "Markdown saved",
+    "chatRoleUser": "You",
+    "chatRoleAssistant": "AI Assistant"
   }
 }

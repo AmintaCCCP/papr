@@ -16,11 +16,13 @@ import { isComposingKey } from "../lib/ime";
 import { parseIntegrations } from "../lib/integrations";
 import { registerOverlayEscape } from "../lib/overlay";
 import { isMac } from "../lib/platform";
+import type { QuotePosterInput } from "../lib/quotePosterCanvas";
 import { saveTextFile } from "../lib/save";
 import { useUi } from "../store";
 import { reportError, withUndo } from "../toast";
 import type { HighlightWithArticle } from "../types";
 import Icon from "./Icon";
+import QuotePosterModal from "./QuotePosterModal";
 import { ListSkeleton, StateView } from "./StateView";
 
 type GroupMode = "recent" | "article";
@@ -63,6 +65,7 @@ export default function HighlightsView({ onToast }: Props) {
   const [draftNote, setDraftNote] = useState("");
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [posterInput, setPosterInput] = useState<QuotePosterInput | null>(null);
   const exportWrapRef = useRef<HTMLDivElement>(null);
 
   const highlightsQ = useQuery({
@@ -444,6 +447,23 @@ export default function HighlightsView({ onToast }: Props) {
             <button
               type="button"
               className="hl-lib-icon-btn"
+              onClick={() =>
+                setPosterInput({
+                  quote: hl.quote,
+                  note: hl.note,
+                  articleTitle: hl.articleTitle,
+                  feedTitle: hl.feedTitle,
+                  publishedAt: hl.publishedAt ?? hl.createdAt,
+                })
+              }
+              title={t("quotePoster.openAction")}
+              aria-label={t("quotePoster.openAction")}
+            >
+              <Icon name="image" size={12} />
+            </button>
+            <button
+              type="button"
+              className="hl-lib-icon-btn"
               onClick={() => startEditNote(hl)}
               title={
                 hl.note.trim()
@@ -750,6 +770,12 @@ export default function HighlightsView({ onToast }: Props) {
           </div>
         )}
       </div>
+      {posterInput && (
+        <QuotePosterModal
+          input={posterInput}
+          onClose={() => setPosterInput(null)}
+        />
+      )}
     </section>
   );
 }

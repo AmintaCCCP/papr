@@ -2053,5 +2053,35 @@
       "parse_error": "解析错误",
       "network_error": "网络错误"
     }
+  },
+  "quotePoster": {
+    "title": "金句海报工作室",
+    "openAction": "生成海报",
+    "previewLabel": "金句海报实时预览",
+    "styleLabel": "风格",
+    "templateLabel": "模板",
+    "ratioLabel": "画幅比例",
+    "includeNote": "包含个人批注",
+    "copyPng": "复制 PNG",
+    "savePng": "保存 PNG",
+    "copied": "已复制金句海报 PNG",
+    "saved": "已保存金句海报",
+    "copyUnsupported": "当前环境不支持复制图片到剪贴板",
+    "group": {
+      "paper": "纸感",
+      "ink": "深墨",
+      "botanical": "植染",
+      "mono": "等宽"
+    }
+  },
+  "export": {
+    "toolbarAction": "导出",
+    "menuLabel": "导出文章",
+    "exportPdf": "导出 PDF",
+    "exportMarkdown": "导出 Markdown",
+    "pdfSaved": "已保存 A4 PDF",
+    "markdownSaved": "已保存 Markdown",
+    "chatRoleUser": "你",
+    "chatRoleAssistant": "AI 助手"
   }
 }

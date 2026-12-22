@@ -2053,5 +2053,35 @@
       "parse_error": "解析エラー",
       "network_error": "ネットワークエラー"
     }
+  },
+  "quotePoster": {
+    "title": "引用ポスタースタジオ",
+    "openAction": "ポスター作成",
+    "previewLabel": "引用ポスターのライブプレビュー",
+    "styleLabel": "スタイル",
+    "templateLabel": "テンプレート",
+    "ratioLabel": "アスペクト比",
+    "includeNote": "個人メモを含める",
+    "copyPng": "PNG をコピー",
+    "savePng": "PNG を保存",
+    "copied": "引用ポスターを PNG としてコピーしました",
+    "saved": "引用ポスターを保存しました",
+    "copyUnsupported": "この環境では画像のクリップボードコピーに対応していません",
+    "group": {
+      "paper": "ペーパー",
+      "ink": "ダークインク",
+      "botanical": "ボタニカル",
+      "mono": "モノスペース"
+    }
+  },
+  "export": {
+    "toolbarAction": "エクスポート",
+    "menuLabel": "記事をエクスポート",
+    "exportPdf": "PDF をエクスポート",
+    "exportMarkdown": "Markdown をエクスポート",
+    "pdfSaved": "A4 PDF を保存しました",
+    "markdownSaved": "Markdown を保存しました",
+    "chatRoleUser": "あなた",
+    "chatRoleAssistant": "AI アシスタント"
   }
 }

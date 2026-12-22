@@ -4,7 +4,14 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ChatTurn } from "../api";
 import * as api from "../api";
+import {
+  buildAiChatPrintDocument,
+  exportDocumentAsPdf,
+  formatAiChatMarkdown,
+  safeFileStem,
+} from "../lib/exportDocument";
 import { renderMarkdown } from "../lib/markdown";
+import { saveTextFile } from "../lib/save";
 import { PANEL_BOUNDS, timelineContextRef, useUi } from "../store";
 import { reportError, toast, withUndo } from "../toast";
 import type { AiChatSession, AiContextRef, AiToolTrace } from "../types";
@@ -627,6 +634,48 @@ function AIChatPanel({
 
   const empty = messages.length === 0;
 
+  const activeSessionTitle = useMemo(() => {
+    if (activeSessionId && sessions.data) {
+      const found = sessions.data.find((s) => s.id === activeSessionId);
+      if (found?.title?.trim()) return found.title.trim();
+    }
+    const firstUser = messages.find((m) => m.role === "user");
+    if (firstUser?.content.trim()) {
+      return firstUser.content.trim().slice(0, 60);
+    }
+    return t("ai.title");
+  }, [activeSessionId, sessions.data, messages, t]);
+
+  const handleExportChatMarkdown = () => {
+    if (messages.length === 0) return;
+    const md = formatAiChatMarkdown(activeSessionTitle, messages, {
+      user: t("export.chatRoleUser"),
+      assistant: t("export.chatRoleAssistant"),
+    });
+    const stem = safeFileStem(activeSessionTitle, "ai-chat");
+    void saveTextFile(md, `${stem}.md`, "Markdown", ["md"]).then(
+      (saved) => {
+        if (saved) toast.show(t("export.markdownSaved"));
+      },
+      (err) => reportError(err),
+    );
+  };
+
+  const handleExportChatPdf = () => {
+    if (messages.length === 0) return;
+    const doc = buildAiChatPrintDocument(activeSessionTitle, messages, {
+      user: t("export.chatRoleUser"),
+      assistant: t("export.chatRoleAssistant"),
+      section: t("ai.title"),
+    });
+    void exportDocumentAsPdf(doc).then(
+      (status) => {
+        if (status === "saved") toast.show(t("export.pdfSaved"));
+      },
+      (err) => reportError(err),
+    );
+  };
+
   if (!open) return null;
 
   return (
@@ -654,6 +703,30 @@ function AIChatPanel({
         </span>
         <h3>{t("ai.title")}</h3>
         <div className="ai-head-actions">
+          {!empty && (
+            <>
+              <button
+                type="button"
+                className="tb-btn"
+                onClick={handleExportChatMarkdown}
+                disabled={busy}
+                title={t("export.exportMarkdown")}
+                aria-label={t("export.exportMarkdown")}
+              >
+                <Icon name="download" size={14} />
+              </button>
+              <button
+                type="button"
+                className="tb-btn"
+                onClick={handleExportChatPdf}
+                disabled={busy}
+                title={t("export.exportPdf")}
+                aria-label={t("export.exportPdf")}
+              >
+                <Icon name="printer" size={14} />
+              </button>
+            </>
+          )}
           <button
             type="button"
             className={`tb-btn ${historyOpen ? "on" : ""}`}

@@ -3,6 +3,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
 import { errorText } from "../lib/errors";
+import {
+  buildStudyPrintDocument,
+  exportDocumentAsPdf,
+} from "../lib/exportDocument";
 import { renderMarkdown } from "../lib/markdown";
 import {
   linkifyTimestampsInHtml,
@@ -156,6 +160,17 @@ export default function PodcastStudyPanel({
     );
   };
 
+  const handleExportPdf = () => {
+    if (!text) return;
+    const doc = buildStudyPrintDocument(kind, article, text, titleLabel);
+    void exportDocumentAsPdf(doc).then(
+      (status) => {
+        if (status === "saved") toast.show(t("export.pdfSaved"));
+      },
+      (err) => reportError(err),
+    );
+  };
+
   const handleContentClick = (e: React.MouseEvent<HTMLDivElement>) => {
     const sel = window.getSelection();
     if (sel && !sel.isCollapsed && sel.toString().trim().length > 0) {
@@ -224,18 +239,26 @@ export default function PodcastStudyPanel({
               <Icon name="copy" size={12} />
               <span>{t("reader.podcastCopyMarkdown")}</span>
             </button>
-            {kind === "deepread" && (
-              <button
-                type="button"
-                className="podcast-study-action-btn"
-                onClick={handleExport}
-                disabled={busy}
-                title={t("reader.podcastExportMarkdown")}
-              >
-                <Icon name="download" size={12} />
-                <span>{t("reader.podcastExportMarkdown")}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              className="podcast-study-action-btn"
+              onClick={handleExport}
+              disabled={busy}
+              title={t("reader.podcastExportMarkdown")}
+            >
+              <Icon name="download" size={12} />
+              <span>{t("reader.podcastExportMarkdown")}</span>
+            </button>
+            <button
+              type="button"
+              className="podcast-study-action-btn"
+              onClick={handleExportPdf}
+              disabled={busy}
+              title={t("export.exportPdf")}
+            >
+              <Icon name="printer" size={12} />
+              <span>{t("export.exportPdf")}</span>
+            </button>
             <button
               type="button"
               className="podcast-study-action-btn"
