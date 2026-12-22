@@ -12,6 +12,7 @@ import i18n from "../i18n";
 import * as markdown from "../lib/markdown";
 import { usePlayer } from "../player";
 import { useUi } from "../store";
+import { mockAnimationFrames } from "../test/rafMock";
 import { useToasts } from "../toast";
 import type { AiBriefing } from "../types";
 import AIBriefingView from "./AIBriefingView";
@@ -123,27 +124,12 @@ describe("AIBriefingView", () => {
   afterEach(() => cleanup());
 
   it("coalesces streaming delta bursts to one renderMarkdown call per animation frame", async () => {
-    const frameCallbacks = new Map<number, FrameRequestCallback>();
-    let nextFrameId = 1;
-    const rafSpy = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockImplementation((cb) => {
-        const id = nextFrameId++;
-        frameCallbacks.set(id, cb);
-        return id;
-      });
-    const cafSpy = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation((id) => {
-        frameCallbacks.delete(id);
-      });
+    const raf = mockAnimationFrames();
     const renderSpy = vi.spyOn(markdown, "renderMarkdown");
 
     const flushFrames = async () => {
-      const pending = Array.from(frameCallbacks.entries());
-      frameCallbacks.clear();
       await act(async () => {
-        for (const [, cb] of pending) cb(performance.now());
+        raf.flush();
       });
     };
 
@@ -172,7 +158,7 @@ describe("AIBriefingView", () => {
           emit({ type: "delta", data: `chunk${i} ` });
         }
       });
-      expect(frameCallbacks.size).toBe(1);
+      expect(raf.pendingCount).toBe(1);
       expect(renderSpy).toHaveBeenCalledTimes(0);
 
       await flushFrames();
@@ -187,7 +173,7 @@ describe("AIBriefingView", () => {
           emit({ type: "delta", data: `chunk${i} ` });
         }
       });
-      expect(frameCallbacks.size).toBe(1);
+      expect(raf.pendingCount).toBe(1);
       expect(renderSpy).toHaveBeenCalledTimes(1);
 
       await flushFrames();
@@ -199,27 +185,13 @@ describe("AIBriefingView", () => {
         resolveRun(null);
       });
     } finally {
-      rafSpy.mockRestore();
-      cafSpy.mockRestore();
+      raf.restore();
       renderSpy.mockRestore();
     }
   });
 
   it("flushes buffered deltas synchronously on done and error without dropping text", async () => {
-    const frameCallbacks = new Map<number, FrameRequestCallback>();
-    let nextFrameId = 1;
-    const rafSpy = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockImplementation((cb) => {
-        const id = nextFrameId++;
-        frameCallbacks.set(id, cb);
-        return id;
-      });
-    const cafSpy = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation((id) => {
-        frameCallbacks.delete(id);
-      });
+    const raf = mockAnimationFrames();
 
     try {
       // 1. Synchronous flush on done
@@ -246,7 +218,7 @@ describe("AIBriefingView", () => {
         emitDone({ type: "delta", data: "complete." });
         emitDone({ type: "done" });
       });
-      expect(frameCallbacks.size).toBe(0);
+      expect(raf.pendingCount).toBe(0);
       expect(container.textContent).toContain("Briefing complete.");
 
       await act(async () => {
@@ -272,7 +244,7 @@ describe("AIBriefingView", () => {
         emitErr({ type: "delta", data: "before failure." });
         emitErr({ type: "error", data: "rate limited" });
       });
-      expect(frameCallbacks.size).toBe(0);
+      expect(raf.pendingCount).toBe(0);
       expect(container.textContent).toContain("Partial before failure.");
       expect(h.toastError).toHaveBeenCalledWith("rate limited");
 
@@ -280,26 +252,12 @@ describe("AIBriefingView", () => {
         resolveErr(null);
       });
     } finally {
-      rafSpy.mockRestore();
-      cafSpy.mockRestore();
+      raf.restore();
     }
   });
 
   it("cancels pending animation frames and aborts on unmount without leaking stale callbacks", async () => {
-    const frameCallbacks = new Map<number, FrameRequestCallback>();
-    let nextFrameId = 1;
-    const rafSpy = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockImplementation((cb) => {
-        const id = nextFrameId++;
-        frameCallbacks.set(id, cb);
-        return id;
-      });
-    const cafSpy = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation((id) => {
-        frameCallbacks.delete(id);
-      });
+    const raf = mockAnimationFrames();
 
     try {
       let emit!: (e: { type: string; data?: string }) => void;
@@ -318,12 +276,12 @@ describe("AIBriefingView", () => {
       await act(async () => {
         emit({ type: "delta", data: "pending chunk" });
       });
-      expect(frameCallbacks.size).toBe(1);
-      const staleCb = Array.from(frameCallbacks.values())[0];
+      expect(raf.pendingCount).toBe(1);
+      const staleCb = Array.from(raf.callbacks.values())[0];
 
       unmount();
-      expect(cafSpy).toHaveBeenCalled();
-      expect(frameCallbacks.size).toBe(0);
+      expect(raf.cafSpy).toHaveBeenCalled();
+      expect(raf.pendingCount).toBe(0);
       expect(h.aiChatAbort).toHaveBeenCalledTimes(1);
 
       // Firing stale rAF or late delta events after unmount must be safe no-ops.
@@ -332,8 +290,7 @@ describe("AIBriefingView", () => {
         emit({ type: "delta", data: "late chunk" });
       }).not.toThrow();
     } finally {
-      rafSpy.mockRestore();
-      cafSpy.mockRestore();
+      raf.restore();
     }
   });
 
@@ -365,20 +322,7 @@ describe("AIBriefingView", () => {
   });
 
   it("keeps the new run's frame and buffered deltas when a stale frame callback fires", async () => {
-    const frameCallbacks = new Map<number, FrameRequestCallback>();
-    let nextFrameId = 1;
-    const rafSpy = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockImplementation((cb) => {
-        const id = nextFrameId++;
-        frameCallbacks.set(id, cb);
-        return id;
-      });
-    const cafSpy = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation((id) => {
-        frameCallbacks.delete(id);
-      });
+    const raf = mockAnimationFrames();
 
     try {
       let emitA!: (e: { type: string; data?: string }) => void;
@@ -401,14 +345,14 @@ describe("AIBriefingView", () => {
       await act(async () => {
         emitA({ type: "delta", data: "stale text" });
       });
-      expect(frameCallbacks.size).toBe(1);
-      const staleCb = Array.from(frameCallbacks.values())[0];
+      expect(raf.pendingCount).toBe(1);
+      const staleCb = Array.from(raf.callbacks.values())[0];
 
       await act(async () => {
         resolveA(null);
       });
       await waitFor(() => expect(genBtn()).not.toBeNull());
-      expect(frameCallbacks.size).toBe(0);
+      expect(raf.pendingCount).toBe(0);
 
       let emitB!: (e: { type: string; data?: string }) => void;
       h.aiGenerateBriefing.mockImplementationOnce((_args, onToken) => {
@@ -421,15 +365,15 @@ describe("AIBriefingView", () => {
       await act(async () => {
         emitB({ type: "delta", data: "fresh" });
       });
-      expect(frameCallbacks.size).toBe(1);
-      const freshCb = Array.from(frameCallbacks.values())[0];
+      expect(raf.pendingCount).toBe(1);
+      const freshCb = Array.from(raf.callbacks.values())[0];
 
       // A late old callback must not cancel the new run's frame or drop its buffer.
       await act(async () => {
         staleCb(performance.now());
         emitB({ type: "delta", data: " text" });
       });
-      expect(frameCallbacks.size).toBe(1);
+      expect(raf.pendingCount).toBe(1);
 
       await act(async () => {
         freshCb(performance.now());
@@ -437,8 +381,7 @@ describe("AIBriefingView", () => {
       expect(container.textContent).toContain("fresh text");
       expect(container.textContent).not.toContain("stale text");
     } finally {
-      rafSpy.mockRestore();
-      cafSpy.mockRestore();
+      raf.restore();
     }
   });
 
@@ -506,14 +449,13 @@ describe("AIBriefingView", () => {
       // Optimistically removed and Undo toast shown; backend not called yet.
       expect(container.querySelector(".briefing-history-item")).toBeNull();
       expect(h.aiDeleteBriefing).not.toHaveBeenCalled();
-      const undoAction = useToasts.getState().current?.action;
-      expect(undoAction?.label).toBe("Undo");
+      const undoToast = useToasts.getState().toasts.at(-1);
+      expect(undoToast?.action?.label).toBe("Undo");
 
       // Undo restores the briefing without calling backend delete.
-      const firstToastId = useToasts.getState().current?.id;
       act(() => {
-        undoAction?.run();
-        useToasts.getState().dismiss(firstToastId, "action");
+        undoToast?.action?.run();
+        useToasts.getState().dismiss(undoToast!.id, "action");
       });
       expect(container.textContent).toContain("Morning Digest");
       expect(h.aiDeleteBriefing).not.toHaveBeenCalled();
@@ -636,9 +578,9 @@ describe("AIBriefingView", () => {
     fireEvent.click(exportBtn);
     await waitFor(() => {
       expect(h.exportBriefingAudio).toHaveBeenCalledWith(21);
-      expect(useToasts.getState().current?.action?.label).toBe("Reveal");
+      expect(useToasts.getState().toasts.at(-1)?.action?.label).toBe("Reveal");
     });
-    useToasts.getState().current?.action?.run();
+    useToasts.getState().toasts.at(-1)?.action?.run();
     expect(h.revealItemInDir).toHaveBeenCalledWith("/tmp/morning-briefing.wav");
     usePlayer.getState().close();
     useToasts.getState().clear();
@@ -721,7 +663,7 @@ describe("AIBriefingView", () => {
     const delBtns = container.querySelectorAll("button.briefing-history-del");
     fireEvent.click(delBtns[0]);
     expect(usePlayer.getState().track).toBeNull();
-    expect(useToasts.getState().current?.action?.label).toBe("Undo");
+    expect(useToasts.getState().toasts.at(-1)?.action?.label).toBe("Undo");
 
     useToasts.getState().clear();
   });

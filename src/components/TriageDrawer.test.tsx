@@ -147,7 +147,7 @@ describe("TriageDrawer", () => {
   });
 
   it("formats structured backend errors on rescue failure without [object Object]", async () => {
-    useToasts.getState().dismiss();
+    useToasts.getState().clear();
     h.rescue.mockRejectedValueOnce({
       code: "database",
       detail: "database is locked",
@@ -159,9 +159,9 @@ describe("TriageDrawer", () => {
 
     fireEvent.click(getAllByText("Rescue")[0]);
     await waitFor(() =>
-      expect(useToasts.getState().current?.tone).toBe("error"),
+      expect(useToasts.getState().toasts.at(-1)?.tone).toBe("error"),
     );
-    const toastText = useToasts.getState().current?.text ?? "";
+    const toastText = useToasts.getState().toasts.at(-1)?.text ?? "";
     expect(toastText).not.toContain("[object Object]");
     expect(toastText).toContain("database is locked");
   });

@@ -5,9 +5,9 @@
 // and the result is injected via dangerouslySetInnerHTML inside a Tauri
 // webview — so every render is passed through an allowlist sanitizer first.
 
-import { marked } from "marked";
+import { Marked } from "marked";
 
-marked.setOptions({ breaks: true, gfm: true });
+const markdownParser = new Marked({ breaks: true, gfm: true });
 
 // Elements removed wholesale, including their text content.
 const DROP_TAGS = new Set([
@@ -142,7 +142,7 @@ export function renderMarkdown(
   text: string,
   options?: RenderMarkdownOptions,
 ): string {
-  const raw = marked.parse(text, { async: false });
+  const raw = markdownParser.parse(text, { async: false });
   // DOMParser documents are inert — nothing here executes.
   const doc = new DOMParser().parseFromString(raw, "text/html");
   for (const child of Array.from(doc.body.children)) sanitizeElement(child);
