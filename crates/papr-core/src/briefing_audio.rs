@@ -9,18 +9,15 @@
 //! markers — without requiring an external FFmpeg binary.
 
 use crate::error::{AppError, AppResult};
+use crate::podcast_asr::{
+    decode_media_source_to_mono_f32, f32_to_pcm_i16, finish_riff_wav, resample_mono_f32,
+    start_mono_pcm16_wav, write_riff_chunk,
+};
 use reqwest::Client;
 use serde_json::json;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
-use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 
 /// Target sample rate for stitched mono 16-bit PCM WAV output.
 pub const EXPORT_SAMPLE_RATE: u32 = 22_050;
@@ -228,7 +225,7 @@ pub fn clean_markdown_inline(input: &str) -> String {
 }
 
 /// Decode WAV, MP3, or other Symphonia-supported audio bytes into mono `i16` PCM
-/// at `target_rate` Hz using linear interpolation resampling.
+/// at `target_rate` Hz using the shared box-filtered resampler.
 pub fn decode_audio_to_mono_pcm(
     bytes: Vec<u8>,
     ext_hint: Option<&str>,
@@ -237,92 +234,10 @@ pub fn decode_audio_to_mono_pcm(
     if bytes.is_empty() {
         return Err(AppError::other("empty audio buffer"));
     }
-    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = ext_hint {
-        hint.with_extension(ext);
-    }
-    let probed = symphonia::default::get_probe()
-        .format(
-            &hint,
-            mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
-        )
-        .map_err(|e| AppError::other(format!("audio probe failed: {e}")))?;
-
-    let mut format = probed.format;
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or_else(|| AppError::other("no audio track found"))?;
-    let track_id = track.id;
-    let src_rate = track.codec_params.sample_rate.unwrap_or(target_rate);
-    let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| AppError::other(format!("audio decoder init failed: {e}")))?;
-
-    let mut mono_f32: Vec<f32> = Vec::new();
-    loop {
-        let packet = match format.next_packet() {
-            Ok(p) => p,
-            Err(SymphoniaError::IoError(err))
-                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
-                break;
-            }
-            Err(SymphoniaError::ResetRequired) => {
-                decoder.reset();
-                continue;
-            }
-            Err(_) => break,
-        };
-        if packet.track_id() != track_id {
-            continue;
-        }
-        let decoded = match decoder.decode(&packet) {
-            Ok(buf) => buf,
-            Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(_) => break,
-        };
-        let spec = *decoded.spec();
-        let ch = spec.channels.count().max(1);
-        let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        sbuf.copy_interleaved_ref(decoded);
-        let interleaved = sbuf.samples();
-        for frame in interleaved.chunks(ch) {
-            let sum: f32 = frame.iter().copied().sum();
-            mono_f32.push((sum / frame.len() as f32).clamp(-1.0, 1.0));
-        }
-    }
-
-    if mono_f32.is_empty() {
-        return Err(AppError::other("decoded audio contained zero samples"));
-    }
-
-    let resampled = resample_mono_f32(&mono_f32, src_rate, target_rate);
-    Ok(resampled
-        .into_iter()
-        .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
-        .collect())
-}
-
-fn resample_mono_f32(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
-    if src_rate == dst_rate || src_rate == 0 || dst_rate == 0 || samples.len() < 2 {
-        return samples.to_vec();
-    }
-    let ratio = src_rate as f64 / dst_rate as f64;
-    let out_len = ((samples.len() as f64) / ratio).round().max(1.0) as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let idx = (pos.floor() as usize).min(samples.len() - 1);
-        let next = (idx + 1).min(samples.len() - 1);
-        let frac = (pos - idx as f64) as f32;
-        out.push(samples[idx] * (1.0 - frac) + samples[next] * frac);
-    }
-    out
+    let mono_f32 =
+        decode_media_source_to_mono_f32(Box::new(Cursor::new(bytes)), ext_hint, target_rate, false)
+            .map_err(AppError::other)?;
+    Ok(mono_f32.into_iter().map(f32_to_pcm_i16).collect())
 }
 
 /// Stitch multiple mono 16-bit PCM segments with silence pauses between them
@@ -362,11 +277,7 @@ pub fn stitch_wav_with_pauses_and_markers(
                 .map(|&s| s as f32 / i16::MAX as f32)
                 .collect();
             let resampled = resample_mono_f32(&as_f32, seg.sample_rate, sample_rate);
-            pcm.extend(
-                resampled
-                    .into_iter()
-                    .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16),
-            );
+            pcm.extend(resampled.into_iter().map(f32_to_pcm_i16));
         }
     }
 
@@ -380,12 +291,6 @@ pub fn encode_wav_with_metadata(
     sample_rate: u32,
     markers: &[(u32, String)],
 ) -> Vec<u8> {
-    let channels: u16 = 1;
-    let bits_per_sample: u16 = 16;
-    let byte_rate: u32 = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
-    let block_align: u16 = channels * (bits_per_sample / 8);
-    let data_bytes_len = (pcm.len() * 2) as u32;
-
     // Build `cue ` chunk payload: 4-byte count + 24 bytes per cue point.
     let mut cue_payload = Vec::new();
     if !markers.is_empty() {
@@ -429,49 +334,18 @@ pub fn encode_wav_with_metadata(
         write_info_subchunk(&mut info_payload, *b"ICMT", &summary);
     }
 
-    let mut body = Vec::with_capacity(128 + data_bytes_len as usize);
-    body.extend_from_slice(b"WAVE");
-
-    // `fmt ` chunk
-    let mut fmt_payload = Vec::with_capacity(16);
-    fmt_payload.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    fmt_payload.extend_from_slice(&channels.to_le_bytes());
-    fmt_payload.extend_from_slice(&sample_rate.to_le_bytes());
-    fmt_payload.extend_from_slice(&byte_rate.to_le_bytes());
-    fmt_payload.extend_from_slice(&block_align.to_le_bytes());
-    fmt_payload.extend_from_slice(&bits_per_sample.to_le_bytes());
-    write_riff_chunk(&mut body, *b"fmt ", &fmt_payload);
-
-    // `data` chunk
-    body.extend_from_slice(b"data");
-    body.extend_from_slice(&data_bytes_len.to_le_bytes());
+    let mut wav = start_mono_pcm16_wav(sample_rate, pcm.len(), 128);
     for &sample in pcm {
-        body.extend_from_slice(&sample.to_le_bytes());
-    }
-    if data_bytes_len % 2 == 1 {
-        body.push(0);
+        wav.extend_from_slice(&sample.to_le_bytes());
     }
 
     if !cue_payload.is_empty() {
-        write_riff_chunk(&mut body, *b"cue ", &cue_payload);
-        write_riff_chunk(&mut body, *b"LIST", &adtl_payload);
+        write_riff_chunk(&mut wav, *b"cue ", &cue_payload);
+        write_riff_chunk(&mut wav, *b"LIST", &adtl_payload);
     }
-    write_riff_chunk(&mut body, *b"LIST", &info_payload);
-
-    let mut wav = Vec::with_capacity(8 + body.len());
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    wav.extend_from_slice(&body);
+    write_riff_chunk(&mut wav, *b"LIST", &info_payload);
+    finish_riff_wav(&mut wav);
     wav
-}
-
-fn write_riff_chunk(buf: &mut Vec<u8>, id: [u8; 4], payload: &[u8]) {
-    buf.extend_from_slice(&id);
-    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    buf.extend_from_slice(payload);
-    if payload.len() % 2 == 1 {
-        buf.push(0);
-    }
 }
 
 fn write_info_subchunk(buf: &mut Vec<u8>, id: [u8; 4], text: &str) {

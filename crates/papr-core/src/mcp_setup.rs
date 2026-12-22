@@ -647,18 +647,14 @@ fn is_valid_local_http_url(raw_url: &str, expected_port: u16) -> bool {
     parsed.port() == Some(expected_port)
 }
 
-fn inspect_mcp_json_client(
-    target: ClientTarget,
-    config_file: &Path,
+fn initial_client_status(
+    id: ClientTarget,
     config_path: String,
     installed: bool,
-    cli_path: Option<&str>,
-    path_env: Option<&OsStr>,
-    http: Option<&LocalHttpContext>,
 ) -> McpClientStatus {
-    let mut status = McpClientStatus {
-        id: target,
-        kind: IntegrationKind::McpServer,
+    McpClientStatus {
+        id,
+        kind: id.integration_kind(),
         config_path,
         installed,
         configured: false,
@@ -674,28 +670,59 @@ fn inspect_mcp_json_client(
         configured_command: None,
         configured_url: None,
         config_error: None,
-    };
-
-    if !config_file.is_file() {
-        return status;
     }
+}
 
-    let text = match std::fs::read_to_string(config_file) {
-        Ok(t) => t,
+fn read_config_text(config_file: &Path, status: &mut McpClientStatus) -> Option<String> {
+    if !config_file.is_file() {
+        return None;
+    }
+    match std::fs::read_to_string(config_file) {
+        Ok(text) => Some(text),
         Err(e) => {
             status.config_error = Some(format!("read failed: {e}"));
-            return status;
+            None
         }
-    };
-    if text.trim().is_empty() {
-        return status;
     }
-    let root: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
+}
+
+fn read_config_json(config_file: &Path, status: &mut McpClientStatus) -> Option<Value> {
+    let text = read_config_text(config_file, status)?;
+    if text.trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str(&text) {
+        Ok(v) => Some(v),
         Err(e) => {
             status.config_error = Some(format!("invalid JSON: {e}"));
-            return status;
+            None
         }
+    }
+}
+
+fn mark_client_configured(status: &mut McpClientStatus, binary_valid: bool, needs_update: bool) {
+    status.configured = true;
+    status.binary_valid = binary_valid;
+    status.needs_update = needs_update;
+    status.status = if needs_update {
+        ClientState::NeedsUpdate
+    } else {
+        ClientState::Configured
+    };
+}
+
+fn inspect_mcp_json_client(
+    target: ClientTarget,
+    config_file: &Path,
+    config_path: String,
+    installed: bool,
+    cli_path: Option<&str>,
+    path_env: Option<&OsStr>,
+    http: Option<&LocalHttpContext>,
+) -> McpClientStatus {
+    let mut status = initial_client_status(target, config_path, installed);
+    let Some(root) = read_config_json(config_file, &mut status) else {
+        return status;
     };
     let Some(entry) = root.get("mcpServers").and_then(|s| s.get("papr")) else {
         return status;
@@ -723,17 +750,10 @@ fn inspect_mcp_json_client(
             AccessMode::ReadOnly
         };
 
-        status.configured = true;
         status.transport = Some(McpTransport::Http);
         status.configured_url = entry_url;
         status.access_mode = Some(access_mode);
-        status.binary_valid = url_valid;
-        status.needs_update = !url_valid;
-        status.status = if status.needs_update {
-            ClientState::NeedsUpdate
-        } else {
-            ClientState::Configured
-        };
+        mark_client_configured(&mut status, url_valid, !url_valid);
         return status;
     }
 
@@ -758,17 +778,10 @@ fn inspect_mcp_json_client(
         .is_some_and(|c| is_configured_command_valid(c, path_env, cli_path));
     let needs_update = !binary_valid || !has_mcp_arg;
 
-    status.configured = true;
     status.transport = Some(McpTransport::Stdio);
     status.configured_command = cmd;
     status.access_mode = Some(access_mode);
-    status.binary_valid = binary_valid;
-    status.needs_update = needs_update;
-    status.status = if needs_update {
-        ClientState::NeedsUpdate
-    } else {
-        ClientState::Configured
-    };
+    mark_client_configured(&mut status, binary_valid, needs_update);
     status
 }
 
@@ -779,45 +792,9 @@ fn inspect_claude_code_client(
     cli_path: Option<&str>,
     path_env: Option<&OsStr>,
 ) -> McpClientStatus {
-    let mut status = McpClientStatus {
-        id: ClientTarget::Claude,
-        kind: IntegrationKind::SessionStartHook,
-        config_path,
-        installed,
-        configured: false,
-        binary_valid: false,
-        needs_update: false,
-        status: if installed {
-            ClientState::NotConfigured
-        } else {
-            ClientState::NotInstalled
-        },
-        access_mode: None,
-        transport: None,
-        configured_command: None,
-        configured_url: None,
-        config_error: None,
-    };
-
-    if !config_file.is_file() {
+    let mut status = initial_client_status(ClientTarget::Claude, config_path, installed);
+    let Some(root) = read_config_json(config_file, &mut status) else {
         return status;
-    }
-    let text = match std::fs::read_to_string(config_file) {
-        Ok(t) => t,
-        Err(e) => {
-            status.config_error = Some(format!("read failed: {e}"));
-            return status;
-        }
-    };
-    if text.trim().is_empty() {
-        return status;
-    }
-    let root: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            status.config_error = Some(format!("invalid JSON: {e}"));
-            return status;
-        }
     };
 
     let Some(sessions) = root
@@ -834,15 +811,8 @@ fn inspect_claude_code_client(
                 if let Some(cmd) = h.get("command").and_then(|c| c.as_str()) {
                     if is_papr_command(cmd) {
                         let binary_valid = is_configured_command_valid(cmd, path_env, cli_path);
-                        status.configured = true;
                         status.configured_command = Some(cmd.to_string());
-                        status.binary_valid = binary_valid;
-                        status.needs_update = !binary_valid;
-                        status.status = if status.needs_update {
-                            ClientState::NeedsUpdate
-                        } else {
-                            ClientState::Configured
-                        };
+                        mark_client_configured(&mut status, binary_valid, !binary_valid);
                         return status;
                     }
                 }
@@ -861,45 +831,9 @@ fn inspect_codex_client(
     cli_path: Option<&str>,
     path_env: Option<&OsStr>,
 ) -> McpClientStatus {
-    let mut status = McpClientStatus {
-        id: ClientTarget::Codex,
-        kind: IntegrationKind::SessionStartHook,
-        config_path,
-        installed,
-        configured: false,
-        binary_valid: false,
-        needs_update: false,
-        status: if installed {
-            ClientState::NotConfigured
-        } else {
-            ClientState::NotInstalled
-        },
-        access_mode: None,
-        transport: None,
-        configured_command: None,
-        configured_url: None,
-        config_error: None,
-    };
-
-    if !config_file.is_file() {
+    let mut status = initial_client_status(ClientTarget::Codex, config_path, installed);
+    let Some(root) = read_config_json(config_file, &mut status) else {
         return status;
-    }
-    let text = match std::fs::read_to_string(config_file) {
-        Ok(t) => t,
-        Err(e) => {
-            status.config_error = Some(format!("read failed: {e}"));
-            return status;
-        }
-    };
-    if text.trim().is_empty() {
-        return status;
-    }
-    let root: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            status.config_error = Some(format!("invalid JSON: {e}"));
-            return status;
-        }
     };
 
     let Some(sessions) = root.get("SessionStart").and_then(|s| s.as_array()) else {
@@ -913,15 +847,12 @@ fn inspect_codex_client(
                 let cfg_text =
                     std::fs::read_to_string(home.join(".codex/config.toml")).unwrap_or_default();
                 let hooks_feature_enabled = ensure_codex_hooks(&cfg_text).is_none();
-                status.configured = true;
                 status.configured_command = Some(cmd.to_string());
-                status.binary_valid = binary_valid;
-                status.needs_update = !binary_valid || !hooks_feature_enabled;
-                status.status = if status.needs_update {
-                    ClientState::NeedsUpdate
-                } else {
-                    ClientState::Configured
-                };
+                mark_client_configured(
+                    &mut status,
+                    binary_valid,
+                    !binary_valid || !hooks_feature_enabled,
+                );
                 return status;
             }
         }
@@ -963,49 +894,16 @@ fn inspect_opencode_client(
     cli_path: Option<&str>,
     path_env: Option<&OsStr>,
 ) -> McpClientStatus {
-    let mut status = McpClientStatus {
-        id: ClientTarget::OpenCode,
-        kind: IntegrationKind::SessionStartHook,
-        config_path,
-        installed,
-        configured: false,
-        binary_valid: false,
-        needs_update: false,
-        status: if installed {
-            ClientState::NotConfigured
-        } else {
-            ClientState::NotInstalled
-        },
-        access_mode: None,
-        transport: None,
-        configured_command: None,
-        configured_url: None,
-        config_error: None,
-    };
-
-    if !config_file.is_file() {
+    let mut status = initial_client_status(ClientTarget::OpenCode, config_path, installed);
+    let Some(text) = read_config_text(config_file, &mut status) else {
         return status;
-    }
-    let text = match std::fs::read_to_string(config_file) {
-        Ok(t) => t,
-        Err(e) => {
-            status.config_error = Some(format!("read failed: {e}"));
-            return status;
-        }
     };
     let cmd = extract_opencode_command(&text);
     let binary_valid = cmd
         .as_deref()
         .is_some_and(|c| is_configured_command_valid(c, path_env, cli_path));
-    status.configured = true;
     status.configured_command = cmd;
-    status.binary_valid = binary_valid;
-    status.needs_update = !binary_valid;
-    status.status = if status.needs_update {
-        ClientState::NeedsUpdate
-    } else {
-        ClientState::Configured
-    };
+    mark_client_configured(&mut status, binary_valid, !binary_valid);
     status
 }
 
