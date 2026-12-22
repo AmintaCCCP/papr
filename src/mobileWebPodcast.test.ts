@@ -1,7 +1,14 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import APP_JS from "../src-tauri/mobile-web/app.js?raw";
 import INDEX_HTML from "../src-tauri/mobile-web/index.html?raw";
+
+const STYLES_CSS = readFileSync(
+  resolve(__dirname, "../src-tauri/mobile-web/styles.css"),
+  "utf8",
+);
 
 interface SavedPos {
   articleId: number;
@@ -35,6 +42,18 @@ async function bootMobilePodcastApp(initialServerPos: SavedPos | null = null) {
   }
 
   let serverPos: SavedPos | null = initialServerPos;
+  let failPutPosition = false;
+  const failArticleIds = new Set<number>();
+  const briefings = [
+    {
+      id: 200,
+      title: "Daily Briefing",
+      scopeLabel: "All articles",
+      articleCount: 2,
+      content: "Read [Written Essay](papr://article/103).",
+      createdAt: "2026-12-19T08:00:00Z",
+    },
+  ];
   const putCalls: Array<{
     url: string;
     body: Record<string, unknown>;
@@ -163,6 +182,12 @@ async function bootMobilePodcastApp(initialServerPos: SavedPos | null = null) {
           headers: { "Content-Type": "application/json" },
         });
       }
+      if (url === "/api/briefings" && method === "GET") {
+        return new Response(JSON.stringify(briefings), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
       const posMatch = url.match(/\/api\/articles\/(\d+)\/playback-position$/);
       if (posMatch) {
         const aid = Number(posMatch[1]);
@@ -175,6 +200,9 @@ async function bootMobilePodcastApp(initialServerPos: SavedPos | null = null) {
           });
         }
         if (method === "PUT") {
+          if (failPutPosition) {
+            throw new TypeError("Failed to fetch");
+          }
           const parsed = JSON.parse(String(init?.body || "{}"));
           putCalls.push({
             url,
@@ -214,6 +242,12 @@ async function bootMobilePodcastApp(initialServerPos: SavedPos | null = null) {
       const detailMatch = url.match(/\/api\/articles\/(\d+)$/);
       if (detailMatch) {
         const aid = Number(detailMatch[1]);
+        if (failArticleIds.has(aid)) {
+          return new Response(JSON.stringify({ error: "Not found" }), {
+            status: 404,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         return new Response(JSON.stringify(details[aid] || details[103]), {
           status: 200,
           headers: { "Content-Type": "application/json" },
@@ -341,6 +375,10 @@ async function bootMobilePodcastApp(initialServerPos: SavedPos | null = null) {
     setReadyState: (r: number) => {
       audioReadyState = r;
     },
+    setFailPutPosition: (fail: boolean) => {
+      failPutPosition = fail;
+    },
+    failArticleIds,
   };
 }
 
@@ -556,5 +594,183 @@ describe("Mobile PWA podcast playback, study tabs, and synced positions", () => 
     (document.querySelector(".podcast-retry-btn") as HTMLButtonElement).click();
     await flushMicrotasks(40);
     expect(errBar.classList.contains("hidden")).toBe(true);
+  });
+
+  it("ignores horizontal swipes starting on .podcast-scrubber so scrubbing never triggers adjacent article navigation", async () => {
+    await bootMobilePodcastApp();
+
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(40);
+
+    const scrubber = document.querySelector(
+      ".podcast-scrubber",
+    ) as HTMLInputElement;
+    expect(scrubber).not.toBeNull();
+
+    const startEv = new Event("touchstart", { bubbles: true });
+    Object.defineProperty(startEv, "touches", {
+      value: [{ clientX: 260, clientY: 120 }],
+    });
+    const endEv = new Event("touchend", { bubbles: true });
+    Object.defineProperty(endEv, "changedTouches", {
+      value: [{ clientX: 120, clientY: 120 }],
+    });
+
+    scrubber.dispatchEvent(startEv);
+    scrubber.dispatchEvent(endEv);
+    await flushMicrotasks(30);
+
+    // Still on episode 101, not navigated to episode 102.
+    expect(document.querySelector(".reader-title")?.textContent).toContain(
+      "TSMC",
+    );
+  });
+
+  it("prevents timeupdate from overwriting scrubber DOM while actively dragging and resumes on release", async () => {
+    const { audio, setAudioTime } = await bootMobilePodcastApp();
+
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(40);
+
+    (document.querySelector(".podcast-play-btn") as HTMLButtonElement).click();
+    await flushMicrotasks(40);
+
+    const scrubber = document.querySelector(
+      ".podcast-scrubber",
+    ) as HTMLInputElement;
+    const elapsedEl = document.querySelector(
+      ".podcast-time-elapsed",
+    ) as HTMLElement;
+
+    // Begin dragging scrubber to 1200s (20:00).
+    scrubber.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    scrubber.value = "1200";
+    scrubber.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(elapsedEl.textContent).toBe("20:00");
+
+    // Incoming timeupdate at 45s must NOT overwrite scrubber value or elapsed clock.
+    setAudioTime(45);
+    audio.dispatchEvent(new Event("timeupdate"));
+    expect(scrubber.value).toBe("1200");
+    expect(elapsedEl.textContent).toBe("20:00");
+
+    // Release via change commits seek and resumes normal timeupdate updates.
+    scrubber.dispatchEvent(new Event("change", { bubbles: true }));
+    expect(audio.currentTime).toBe(1200);
+
+    setAudioTime(1210);
+    audio.dispatchEvent(new Event("timeupdate"));
+    expect(scrubber.value).toBe("1210");
+    expect(elapsedEl.textContent).toBe("20:10");
+  });
+
+  it("layers .podcast-mini-player below .drawer-backdrop and .drawer in styles.css", () => {
+    const miniMatch = STYLES_CSS.match(
+      /(?:^|\n)\.podcast-mini-player\s*\{[^}]*z-index:\s*(\d+)/,
+    );
+    const backdropMatch = STYLES_CSS.match(
+      /(?:^|\n)\.drawer-backdrop\s*\{[^}]*z-index:\s*(\d+)/,
+    );
+    const drawerMatch = STYLES_CSS.match(
+      /(?:^|\n)\.drawer\s*\{[^}]*z-index:\s*(\d+)/,
+    );
+
+    expect(miniMatch).not.toBeNull();
+    expect(backdropMatch).not.toBeNull();
+    expect(drawerMatch).not.toBeNull();
+
+    const miniZ = Number(miniMatch?.[1]);
+    const backdropZ = Number(backdropMatch?.[1]);
+    const drawerZ = Number(drawerMatch?.[1]);
+    expect(miniZ).toBe(15);
+    expect(miniZ).toBeLessThan(backdropZ);
+    expect(backdropZ).toBeLessThan(drawerZ);
+  });
+
+  it("updates mini-player visibility and .is-reader-active on Briefing return and reader load error while paused", async () => {
+    const { audio, failArticleIds } = await bootMobilePodcastApp();
+
+    // Play episode 101 then pause so podcastState.track remains loaded while paused.
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(40);
+    (document.querySelector(".podcast-play-btn") as HTMLButtonElement).click();
+    await flushMicrotasks(40);
+    audio.pause();
+    await flushMicrotasks(20);
+
+    const appShell = document.getElementById("app")!;
+    const miniPlayer = document.getElementById("podcast-mini-player")!;
+
+    // Open Briefing and jump to article 103 -> mini-player shows above reader bottom bar.
+    (document.querySelector('[data-nav="briefing"]') as HTMLElement).click();
+    await flushMicrotasks(40);
+    (
+      document.querySelector(
+        '#briefing-content a[href="papr://article/103"]',
+      ) as HTMLElement
+    ).click();
+    await flushMicrotasks(40);
+    expect(appShell.classList.contains("is-reader-active")).toBe(true);
+    expect(miniPlayer.classList.contains("hidden")).toBe(false);
+
+    // Step back to Briefing via return pill -> .is-reader-active clears immediately.
+    document.getElementById("reader-return-pill")?.click();
+    await flushMicrotasks(30);
+    expect(appShell.classList.contains("is-reader-active")).toBe(false);
+    expect(miniPlayer.classList.contains("hidden")).toBe(false);
+
+    // Return to article list, then open a failing article -> error view updates .is-reader-active.
+    document.getElementById("briefing-back-btn")?.click();
+    await flushMicrotasks(20);
+    failArticleIds.add(103);
+    (
+      document.querySelector('.article-card[data-id="103"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(40);
+    expect(
+      document.getElementById("reader-view")?.classList.contains("active"),
+    ).toBe(true);
+    expect(appShell.classList.contains("is-reader-active")).toBe(true);
+    expect(miniPlayer.classList.contains("hidden")).toBe(false);
+  });
+
+  it("marks playback sync status offline on failed PUT and flushes pending position on reconnectNow", async () => {
+    const { audio, putCalls, setAudioTime, setFailPutPosition } =
+      await bootMobilePodcastApp();
+
+    (
+      document.querySelector('.article-card[data-id="101"]') as HTMLElement
+    ).click();
+    await flushMicrotasks(40);
+    (document.querySelector(".podcast-play-btn") as HTMLButtonElement).click();
+    await flushMicrotasks(40);
+
+    // Simulate LAN disconnect during playback position sync.
+    setFailPutPosition(true);
+    setAudioTime(640);
+    audio.pause();
+    await flushMicrotasks(40);
+
+    const syncEl = document.querySelector(
+      ".podcast-sync-status",
+    ) as HTMLElement;
+    expect(syncEl.classList.contains("hidden")).toBe(false);
+    expect(syncEl.textContent).toBe("Offline · Pending");
+
+    // Recover LAN and trigger reconnectNow via browser online event.
+    setFailPutPosition(false);
+    const putsBeforeReconnect = putCalls.length;
+    window.dispatchEvent(new Event("online"));
+    await flushMicrotasks(50);
+
+    expect(putCalls.length).toBe(putsBeforeReconnect + 1);
+    expect(putCalls[putCalls.length - 1].body.positionSecs).toBe(640);
+    expect(syncEl.textContent).toBe("Synced");
   });
 });

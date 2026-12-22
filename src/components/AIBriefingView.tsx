@@ -31,6 +31,11 @@ function handleBriefingLinkClick(e: React.MouseEvent) {
   const href = link.getAttribute("href");
   if (!href) return;
   e.preventDefault();
+  const hlMatch = /^papr:\/\/highlight\/(\d+)\/(\d+)$/i.exec(href);
+  if (hlMatch) {
+    useUi.getState().openHighlight(Number(hlMatch[1]), Number(hlMatch[2]));
+    return;
+  }
   const m = /^papr:\/\/article\/(\d+)$/i.exec(href);
   if (m) {
     useUi.getState().openArticle(Number(m[1]));
@@ -72,6 +77,31 @@ export default function AIBriefingView() {
     queryKey: ["briefing-gaps"],
     queryFn: api.briefingListGaps,
   });
+  const resurfaceSetting = useQuery({
+    queryKey: ["setting", "briefing_resurface_highlights"],
+    queryFn: () => api.getSetting("briefing_resurface_highlights"),
+  });
+  const resurfaceEnabled =
+    resurfaceSetting.data !== "false" && resurfaceSetting.data !== "0";
+
+  const toggleResurface = () => {
+    const next = !resurfaceEnabled;
+    const val = next ? "true" : "false";
+    qc.setQueryData(["setting", "briefing_resurface_highlights"], val);
+    api
+      .setSetting("briefing_resurface_highlights", val)
+      .then(() =>
+        qc.invalidateQueries({
+          queryKey: ["setting", "briefing_resurface_highlights"],
+        }),
+      )
+      .catch((e) => {
+        reportError(e);
+        void qc.invalidateQueries({
+          queryKey: ["setting", "briefing_resurface_highlights"],
+        });
+      });
+  };
 
   const [days, setDays] = useState<number>(1);
   const [scopeKey, setScopeKey] = useState<string>("all");
@@ -588,6 +618,18 @@ export default function AIBriefingView() {
               </option>
             ))}
           </select>
+
+          <button
+            type="button"
+            className={`s-btn ${resurfaceEnabled ? "active" : ""}`}
+            aria-pressed={resurfaceEnabled}
+            disabled={streaming}
+            title={t("briefing.resurfaceHint")}
+            onClick={toggleResurface}
+          >
+            <Icon name="highlighter" size={13} />
+            {t("briefing.resurfaceToggle")}
+          </button>
 
           <button
             type="button"

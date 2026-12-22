@@ -1150,6 +1150,113 @@ function PodcastSection() {
     staleTime: 15_000,
   });
 
+  const DEFAULT_CACHE_QUOTA_MB = 2048;
+  const MIN_CACHE_QUOTA_MB = 64;
+
+  const { data: podcastDownloads = [] } = useQuery({
+    queryKey: ["podcast-downloads"],
+    queryFn: () =>
+      typeof api.listPodcastDownloads === "function"
+        ? api.listPodcastDownloads()
+        : Promise.resolve([]),
+    staleTime: 15_000,
+  });
+
+  const { data: savedQuotaRaw } = useQuery({
+    queryKey: ["setting", "podcast_cache_quota_mb"],
+    queryFn: () => api.getSetting("podcast_cache_quota_mb"),
+    staleTime: 15_000,
+  });
+
+  const activeQuotaMb = (() => {
+    if (!savedQuotaRaw) return DEFAULT_CACHE_QUOTA_MB;
+    const parsed = Number.parseInt(savedQuotaRaw.trim(), 10);
+    return Number.isSafeInteger(parsed) && parsed >= MIN_CACHE_QUOTA_MB
+      ? parsed
+      : DEFAULT_CACHE_QUOTA_MB;
+  })();
+
+  const [quotaInput, setQuotaInput] = useState(String(DEFAULT_CACHE_QUOTA_MB));
+  const [quotaError, setQuotaError] = useState<string | null>(null);
+  const [savingQuota, setSavingQuota] = useState(false);
+  const [deletingDownloadId, setDeletingDownloadId] = useState<number | null>(
+    null,
+  );
+  const [clearingDownloads, setClearingDownloads] = useState(false);
+  const [confirmClearDownloads, setConfirmClearDownloads] = useState(false);
+
+  useEffect(() => {
+    setQuotaInput(String(activeQuotaMb));
+    setQuotaError(null);
+  }, [activeQuotaMb]);
+
+  const completedDownloads = podcastDownloads.filter(
+    (item) => item.status === "completed",
+  );
+  const totalCachedBytes = completedDownloads.reduce(
+    (sum, item) => sum + (item.totalBytes ?? item.downloadedBytes ?? 0),
+    0,
+  );
+
+  const handleSaveQuota = async () => {
+    const trimmed = quotaInput.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      setQuotaError(t("settings.podcast.cacheQuotaInvalid"));
+      return;
+    }
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(parsed) || parsed < MIN_CACHE_QUOTA_MB) {
+      setQuotaError(t("settings.podcast.cacheQuotaInvalid"));
+      return;
+    }
+    setQuotaError(null);
+    setSavingQuota(true);
+    try {
+      await api.setSetting("podcast_cache_quota_mb", String(parsed));
+      qc.setQueryData(["setting", "podcast_cache_quota_mb"], String(parsed));
+      toast.show(t("settings.podcast.cacheQuotaSaved"));
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setSavingQuota(false);
+    }
+  };
+
+  const handleDeleteDownload = async (articleId: number) => {
+    setDeletingDownloadId(articleId);
+    try {
+      await api.deletePodcastDownload(articleId);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["podcast-downloads"] }),
+        qc.invalidateQueries({ queryKey: ["podcast-download", articleId] }),
+        qc.invalidateQueries({ queryKey: ["podcast-download"] }),
+      ]);
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setDeletingDownloadId(null);
+    }
+  };
+
+  const handleClearAllDownloads = async () => {
+    if (completedDownloads.length === 0) return;
+    setClearingDownloads(true);
+    try {
+      for (const item of completedDownloads) {
+        await api.deletePodcastDownload(item.articleId);
+      }
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["podcast-downloads"] }),
+        qc.invalidateQueries({ queryKey: ["podcast-download"] }),
+      ]);
+      toast.show(t("settings.podcast.cacheClearedToast"));
+    } catch (err) {
+      reportError(err);
+    } finally {
+      setClearingDownloads(false);
+    }
+  };
+
   const [cloudBaseUrl, setCloudBaseUrl] = useState("");
   const [cloudModel, setCloudModel] = useState("");
   const [cloudApiKey, setCloudApiKey] = useState("");
@@ -1630,6 +1737,129 @@ function PodcastSection() {
           />
         </Row>
       </div>
+
+      <div className="settings-group">
+        <h3 className="settings-group-title">
+          {t("settings.podcast.offlineDownloadsGroup")}
+        </h3>
+        <Row
+          label={t("settings.podcast.cacheUsage")}
+          desc={t("settings.podcast.cacheUsageDesc", {
+            used: formatBytes(totalCachedBytes),
+            quota: formatBytesCompact(activeQuotaMb * 1024 * 1024),
+            count: completedDownloads.length,
+          })}
+        >
+          <button
+            type="button"
+            className="s-btn"
+            disabled={completedDownloads.length === 0 || clearingDownloads}
+            onClick={() => setConfirmClearDownloads(true)}
+          >
+            {t("settings.podcast.cacheClearAll")}
+          </button>
+        </Row>
+        <Row
+          label={t("settings.podcast.cacheQuota")}
+          desc={t("settings.podcast.cacheQuotaDesc")}
+        >
+          <div className="settings-podcast-quota-wrap">
+            <input
+              type="number"
+              min={MIN_CACHE_QUOTA_MB}
+              step={64}
+              className="modal-input settings-podcast-quota-input"
+              aria-label={t("settings.podcast.cacheQuota")}
+              value={quotaInput}
+              onChange={(e) => {
+                setQuotaInput(e.target.value);
+                if (quotaError) setQuotaError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handleSaveQuota();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="s-btn"
+              disabled={savingQuota}
+              onClick={() => void handleSaveQuota()}
+            >
+              {t("settings.podcast.cacheQuotaSave")}
+            </button>
+          </div>
+        </Row>
+        {quotaError && (
+          <div className="settings-asr-error" role="alert">
+            {quotaError}
+          </div>
+        )}
+
+        <div className="settings-asr-card">
+          {completedDownloads.length === 0 ? (
+            <div className="settings-asr-card-desc">
+              {t("settings.podcast.cacheEmpty")}
+            </div>
+          ) : (
+            <ul className="settings-podcast-cache-list">
+              {completedDownloads.map((item) => {
+                const fileName =
+                  item.filePath.split(/[/\\]/).pop() || item.filePath;
+                const itemSize = item.totalBytes ?? item.downloadedBytes ?? 0;
+                return (
+                  <li
+                    key={item.articleId}
+                    className="settings-podcast-cache-item"
+                  >
+                    <div className="settings-podcast-cache-meta">
+                      <span className="settings-podcast-cache-title">
+                        {t("settings.podcast.cacheEpisodeFallback", {
+                          id: item.articleId,
+                        })}
+                      </span>
+                      <span
+                        className="settings-podcast-cache-sub"
+                        title={item.url}
+                      >
+                        {fileName} · {formatBytes(itemSize)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="s-btn"
+                      disabled={
+                        deletingDownloadId === item.articleId ||
+                        clearingDownloads
+                      }
+                      onClick={() => void handleDeleteDownload(item.articleId)}
+                    >
+                      {t("settings.podcast.cacheDeleteItem")}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
+      </div>
+
+      {confirmClearDownloads && (
+        <ConfirmDialog
+          title={t("settings.podcast.cacheClearAllConfirmTitle")}
+          message={t("settings.podcast.cacheClearAllConfirmMessage", {
+            count: completedDownloads.length,
+            size: formatBytes(totalCachedBytes),
+          })}
+          confirmLabel={t("settings.podcast.cacheClearAll")}
+          onConfirm={() => {
+            void handleClearAllDownloads();
+          }}
+          onClose={() => setConfirmClearDownloads(false)}
+        />
+      )}
     </>
   );
 }
@@ -3606,6 +3836,11 @@ const BUILTIN_FIELDS: Record<
   zotero: [{ key: "userId" }, { key: "token", password: true }],
   obsidian: [{ key: "vaultPath" }],
   eagle: [{ key: "endpoint", placeholder: "http://localhost:41595" }],
+  ankiconnect: [
+    { key: "endpoint", placeholder: "http://127.0.0.1:8765" },
+    { key: "deckName", placeholder: "Papr" },
+    { key: "noteType", placeholder: "Basic" },
+  ],
 };
 
 /** The icons offered in the picker grid. */

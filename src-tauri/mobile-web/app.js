@@ -28,6 +28,7 @@
       highlightsLoadError: "无法加载高亮笔记",
       highlightNoteTitle: "高亮笔记",
       highlightNotFound: "在当前视图中未能定位到该高亮原文",
+      highlightViewOriginal: "查看原文",
       backToTop: "回到顶部",
       readingProgress: "阅读进度",
       summarize: "总结",
@@ -158,6 +159,7 @@
       podcastScrub: "播放进度",
       podcastSynced: "已同步",
       podcastSyncing: "同步中…",
+      podcastSyncOffline: "离线 · 待同步",
       podcastLoadError: "音频加载失败或缓冲超时",
       podcastShowNotes: "节目简介",
       podcastEpisodeGuide: "单集导读",
@@ -189,6 +191,7 @@
       highlightsLoadError: "Couldn't load highlights",
       highlightNoteTitle: "Highlight Note",
       highlightNotFound: "Couldn't locate this highlight in the current view",
+      highlightViewOriginal: "View Original",
       backToTop: "Back to top",
       readingProgress: "Reading progress",
       summarize: "Summary",
@@ -325,6 +328,7 @@
       podcastScrub: "Playback progress",
       podcastSynced: "Synced",
       podcastSyncing: "Syncing…",
+      podcastSyncOffline: "Offline · Pending",
       podcastLoadError: "Audio failed to load or stalled",
       podcastShowNotes: "Show Notes",
       podcastEpisodeGuide: "Episode Guide",
@@ -357,6 +361,7 @@
       highlightNoteTitle: "ハイライトのメモ",
       highlightNotFound:
         "現在の表示ではこのハイライトの位置を見つけられませんでした",
+      highlightViewOriginal: "原文を表示",
       backToTop: "先頭に戻る",
       readingProgress: "読書進捗",
       summarize: "要約",
@@ -497,6 +502,7 @@
       podcastScrub: "再生位置",
       podcastSynced: "同期済み",
       podcastSyncing: "同期中…",
+      podcastSyncOffline: "オフライン・未同期",
       podcastLoadError: "音声の読み込みに失敗しました",
       podcastShowNotes: "番組ノート",
       podcastEpisodeGuide: "エピソードガイド",
@@ -1445,6 +1451,7 @@
       if (key) el.textContent = tr(key);
     });
     if (state.currentArticle) updateReaderBarLabels();
+    updateHighlightFallbackAction();
     updateReaderReturnPill();
     applyDocumentLang(state.lang);
     renderConnectionBanners();
@@ -2043,12 +2050,14 @@
     rate: loadPodcastRate(),
     error: null,
     syncStatus: "idle",
+    isScrubbing: false,
     pendingSeek: null,
     loading: false,
     lastServerSyncAt: 0,
     stallTimer: null,
     syncSeq: 0,
   };
+  const pendingPodcastPositions = new Map();
 
   function getPodcastAudioEl() {
     return $("podcast-audio");
@@ -2099,8 +2108,9 @@
       updateInlinePodcastPlayerUi();
     }
 
+    const posSecs = seconds < 1 || nearEnd ? seconds : Math.floor(seconds);
     const payload = JSON.stringify({
-      positionSecs: seconds < 1 || nearEnd ? seconds : Math.floor(seconds),
+      positionSecs: posSecs,
       durationSecs: cleanDur,
       updatedAt: ts,
     });
@@ -2126,6 +2136,10 @@
       body: payload,
     })
       .then((res) => {
+        const existing = pendingPodcastPositions.get(articleId);
+        if (existing && existing.updatedAt <= ts) {
+          pendingPodcastPositions.delete(articleId);
+        }
         if (
           res &&
           res.position &&
@@ -2138,11 +2152,78 @@
           );
         }
         if (podcastState.track && podcastState.track.articleId === articleId) {
-          podcastState.syncStatus = "synced";
+          podcastState.syncStatus = pendingPodcastPositions.has(articleId)
+            ? "offline"
+            : "synced";
           updateInlinePodcastPlayerUi();
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        const existing = pendingPodcastPositions.get(articleId);
+        if (!existing || existing.updatedAt <= ts) {
+          pendingPodcastPositions.set(articleId, {
+            articleId,
+            positionSecs: posSecs,
+            durationSecs: cleanDur,
+            updatedAt: ts,
+          });
+        }
+        if (podcastState.track && podcastState.track.articleId === articleId) {
+          podcastState.syncStatus = "offline";
+          updateInlinePodcastPlayerUi();
+        }
+      });
+  }
+
+  async function flushPendingPlaybackPositions() {
+    if (pendingPodcastPositions.size === 0) return;
+    const entries = Array.from(pendingPodcastPositions.values());
+    for (const entry of entries) {
+      const { articleId, positionSecs, durationSecs, updatedAt } = entry;
+      if (podcastState.track && podcastState.track.articleId === articleId) {
+        podcastState.syncStatus = "syncing";
+        updateInlinePodcastPlayerUi();
+      }
+      try {
+        const res = await apiFetch(
+          `/api/articles/${articleId}/playback-position`,
+          {
+            method: "PUT",
+            body: JSON.stringify({
+              positionSecs,
+              durationSecs,
+              updatedAt,
+            }),
+          },
+        );
+        const latest = pendingPodcastPositions.get(articleId);
+        if (latest && latest.updatedAt <= updatedAt) {
+          pendingPodcastPositions.delete(articleId);
+        }
+        if (
+          res &&
+          res.position &&
+          typeof res.position.positionSecs === "number"
+        ) {
+          setLocalPodcastPosition(
+            articleId,
+            res.position.positionSecs,
+            res.position.updatedAt || updatedAt,
+          );
+        }
+        if (podcastState.track && podcastState.track.articleId === articleId) {
+          podcastState.syncStatus = pendingPodcastPositions.has(articleId)
+            ? "offline"
+            : "synced";
+          updateInlinePodcastPlayerUi();
+        }
+      } catch {
+        if (podcastState.track && podcastState.track.articleId === articleId) {
+          podcastState.syncStatus = "offline";
+          updateInlinePodcastPlayerUi();
+        }
+      }
+    }
   }
 
   async function fetchAndReconcilePlaybackPosition(articleId, knownDuration) {
@@ -2548,6 +2629,7 @@
     podcastState.currentTime = 0;
     podcastState.duration = 0;
     podcastState.error = null;
+    podcastState.isScrubbing = false;
     podcastState.pendingSeek = null;
     podcastState.loading = false;
     updateMediaSession();
@@ -2604,24 +2686,30 @@
       const a = state.currentArticle;
       dur =
         a && a.id === cardArticleId && a.durationSecs > 0 ? a.durationSecs : 0;
-      syncStatus = local ? "synced" : "idle";
+      syncStatus = pendingPodcastPositions.has(cardArticleId)
+        ? "offline"
+        : local
+          ? "synced"
+          : "idle";
     }
 
-    const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
-    const scrubber = card.querySelector(".podcast-scrubber");
-    if (scrubber) {
-      scrubber.max = String(dur > 0 ? Math.floor(dur) : 100);
-      scrubber.value = String(dur > 0 ? Math.floor(cur) : 0);
-      scrubber.style.setProperty("--progress", `${pct.toFixed(1)}%`);
-    }
+    if (!podcastState.isScrubbing) {
+      const pct = dur > 0 ? Math.min(100, Math.max(0, (cur / dur) * 100)) : 0;
+      const scrubber = card.querySelector(".podcast-scrubber");
+      if (scrubber) {
+        scrubber.max = String(dur > 0 ? Math.floor(dur) : 100);
+        scrubber.value = String(dur > 0 ? Math.floor(cur) : 0);
+        scrubber.style.setProperty("--progress", `${pct.toFixed(1)}%`);
+      }
 
-    const elapsedEl = card.querySelector(".podcast-time-elapsed");
-    if (elapsedEl) elapsedEl.textContent = formatClock(cur);
+      const elapsedEl = card.querySelector(".podcast-time-elapsed");
+      if (elapsedEl) elapsedEl.textContent = formatClock(cur);
 
-    const remEl = card.querySelector(".podcast-time-remaining");
-    if (remEl) {
-      remEl.textContent =
-        dur > 0 ? `-${formatClock(Math.max(0, dur - cur))}` : "--:--";
+      const remEl = card.querySelector(".podcast-time-remaining");
+      if (remEl) {
+        remEl.textContent =
+          dur > 0 ? `-${formatClock(Math.max(0, dur - cur))}` : "--:--";
+      }
     }
 
     const syncEl = card.querySelector(".podcast-sync-status");
@@ -2632,6 +2720,9 @@
       } else if (syncStatus === "synced") {
         syncEl.classList.remove("hidden");
         syncEl.innerHTML = `${SYNC_CHECK_SVG}<span>${escapeHtml(tr("podcastSynced"))}</span>`;
+      } else if (syncStatus === "offline") {
+        syncEl.classList.remove("hidden");
+        syncEl.innerHTML = `<span>${escapeHtml(tr("podcastSyncOffline"))}</span>`;
       } else {
         syncEl.classList.add("hidden");
       }
@@ -3260,7 +3351,7 @@
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         const parent = node.parentElement;
-        if (parent && parent.closest("mark.papr-hl")) {
+        if (parent && parent.closest("mark.papr-hl, .papr-bilingual-tr")) {
           return NodeFilter.FILTER_REJECT;
         }
         return NodeFilter.FILTER_ACCEPT;
@@ -3435,6 +3526,16 @@
     }, 1400);
   }
 
+  function updateHighlightFallbackAction() {
+    const btn = $("reader-hl-fallback-original");
+    if (!btn) return;
+    btn.textContent = tr("highlightViewOriginal");
+    const show =
+      state.unmatchedHighlightId != null &&
+      state.translationMode !== "original";
+    btn.classList.toggle("hidden", !show);
+  }
+
   function showHighlightFallback(highlight, highlightId) {
     const banner = $("reader-hl-fallback");
     if (!banner) return;
@@ -3459,6 +3560,7 @@
         quoteEl.classList.add("hidden");
       }
     }
+    updateHighlightFallbackAction();
     banner.classList.remove("hidden");
   }
 
@@ -3466,6 +3568,7 @@
     state.unmatchedHighlightId = null;
     const banner = $("reader-hl-fallback");
     if (banner) banner.classList.add("hidden");
+    updateHighlightFallbackAction();
   }
 
   function openHighlightNoteSheet(highlights) {
@@ -3714,6 +3817,8 @@
       findHighlightMark(contentEl, state.unmatchedHighlightId)
     ) {
       hideHighlightFallback();
+    } else if (state.unmatchedHighlightId != null) {
+      updateHighlightFallbackAction();
     }
 
     updateReaderBarLabels();
@@ -3953,7 +4058,11 @@
     }
     const sourceTitle =
       (top.title || "").trim() ||
-      (top.type === "briefing" ? tr("briefing") : tr("untitled"));
+      (top.type === "highlights"
+        ? tr("highlights")
+        : top.type === "briefing"
+          ? tr("briefing")
+          : tr("untitled"));
     const label = tr("backToSource", { title: sourceTitle });
     labelEl.textContent = label;
     pill.title = label;
@@ -4041,6 +4150,38 @@
     openArticle(targetId, { preserveStack: true, historyMode: "pushed" });
   }
 
+  function jumpFromHighlightsToArticle(articleId, targetHighlightId) {
+    const listEl = $("highlights-list");
+    const scrollTop = listEl ? listEl.scrollTop || 0 : 0;
+    pushReaderNavFrame({
+      type: "highlights",
+      title: tr("highlights"),
+      scrollTop,
+    });
+    state.highlightsOpen = false;
+    $("highlights-view").classList.remove("active");
+    renderDrawer();
+    $("reader-view").classList.add("active");
+    const nextDepth = 1;
+    try {
+      window.history.pushState(
+        { paprReader: articleId, paprNavDepth: nextDepth },
+        "",
+      );
+      readerHistoryEntry = true;
+      readerEntryPushed = true;
+      readerHistoryDepth = nextDepth;
+    } catch {}
+    const openOpts = {
+      preserveStack: true,
+      historyMode: "pushed",
+    };
+    if (targetHighlightId != null) {
+      openOpts.targetHighlightId = targetHighlightId;
+    }
+    openArticle(articleId, openOpts);
+  }
+
   function stepBackReader(fromHistory) {
     if (state.readerNavStack.length === 0) {
       closeReader(fromHistory);
@@ -4056,6 +4197,7 @@
       $("reader-view").classList.remove("active");
       state.currentArticle = null;
       updateReaderScrollUi();
+      updateMiniPlayerUi();
       const pushed = readerEntryPushed;
       readerHistoryEntry = false;
       readerEntryPushed = false;
@@ -4067,6 +4209,38 @@
       const content = $("briefing-content");
       if (!content.innerHTML) renderBriefing();
       content.scrollTop = frame.scrollTop || 0;
+
+      if (!fromHistory && pushed) {
+        readerPendingBacks += 1;
+        try {
+          window.history.back();
+        } catch {
+          readerPendingBacks = Math.max(0, readerPendingBacks - 1);
+        }
+      }
+      return;
+    }
+
+    if (frame.type === "highlights") {
+      openSeq += 1;
+      closeAllSheets();
+      $("reader-view").classList.remove("active");
+      state.currentArticle = null;
+      updateReaderScrollUi();
+      updateMiniPlayerUi();
+      const pushed = readerEntryPushed;
+      readerHistoryEntry = false;
+      readerEntryPushed = false;
+      readerHistoryDepth = 0;
+
+      state.highlightsOpen = true;
+      $("highlights-view").classList.add("active");
+      renderDrawer();
+      const list = $("highlights-list");
+      if (list) {
+        if (!list.innerHTML) renderHighlights();
+        list.scrollTop = frame.scrollTop || 0;
+      }
 
       if (!fromHistory && pushed) {
         readerPendingBacks += 1;
@@ -4183,7 +4357,9 @@
       state.translationMode = detail.translatedHtml
         ? hasTranslatedBlocks(detail)
           ? "bilingual"
-          : "translation"
+          : targetHighlightId != null
+            ? "original"
+            : "translation"
         : "original";
       state.translating = false;
       state.summarizing = false;
@@ -4276,6 +4452,7 @@
           } catch {}
         }
         renderReaderError(id, msg, options);
+        updateMiniPlayerUi();
       }
     }
   }
@@ -4948,6 +5125,7 @@
         if (state.connection !== "offline") setConnectionState("offline");
         return;
       }
+      await flushPendingPlaybackPositions();
       const queryUnchanged =
         lastLoadedQueryKey !== null &&
         lastLoadedQueryKey === currentQueryKey() &&
@@ -5714,14 +5892,7 @@
         rawHlId !== null && rawHlId !== "" && !Number.isNaN(Number(rawHlId))
           ? Number(rawHlId)
           : null;
-      const openOpts =
-        targetHighlightId != null ? { targetHighlightId } : undefined;
-      hideHighlights();
-      if (highlightsBackPending) {
-        highlightsPendingNav = () => openArticle(articleId, openOpts);
-      } else {
-        openArticle(articleId, openOpts);
-      }
+      jumpFromHighlightsToArticle(articleId, targetHighlightId);
     });
     $("briefing-generate").addEventListener("click", generateBriefing);
     $("briefing-scope").addEventListener("change", (e) => {
@@ -5835,8 +6006,16 @@
               tr("briefing"),
             scrollTop: $("briefing-content").scrollTop || 0,
           });
+        } else if (state.highlightsOpen) {
+          const listEl = $("highlights-list");
+          pushReaderNavFrame({
+            type: "highlights",
+            title: tr("highlights"),
+            scrollTop: listEl ? listEl.scrollTop || 0 : 0,
+          });
         }
         if (state.briefingOpen) hideBriefing(true);
+        if (state.highlightsOpen) hideHighlights(true);
         readerHistoryEntry = true;
         readerEntryPushed = true;
         readerHistoryDepth = Math.max(
@@ -5987,14 +6166,50 @@
       a.rel = "noopener noreferrer";
     });
 
+    function isPodcastScrubberTarget(target) {
+      return Boolean(
+        target &&
+          target.classList &&
+          target.classList.contains("podcast-scrubber"),
+      );
+    }
+
+    function endPodcastScrub() {
+      if (!podcastState.isScrubbing) return;
+      podcastState.isScrubbing = false;
+    }
+
+    $("reader-article").addEventListener(
+      "pointerdown",
+      (e) => {
+        if (isPodcastScrubberTarget(e.target)) {
+          podcastState.isScrubbing = true;
+        }
+      },
+      { passive: true },
+    );
+
+    $("reader-article").addEventListener(
+      "touchstart",
+      (e) => {
+        if (isPodcastScrubberTarget(e.target)) {
+          podcastState.isScrubbing = true;
+        }
+      },
+      { passive: true },
+    );
+
+    window.addEventListener("pointerup", endPodcastScrub, { passive: true });
+    window.addEventListener("pointercancel", endPodcastScrub, {
+      passive: true,
+    });
+    window.addEventListener("touchend", endPodcastScrub, { passive: true });
+    window.addEventListener("touchcancel", endPodcastScrub, { passive: true });
+
     $("reader-article").addEventListener("input", (e) => {
-      const scrubber =
-        e.target &&
-        e.target.classList &&
-        e.target.classList.contains("podcast-scrubber")
-          ? e.target
-          : null;
+      const scrubber = isPodcastScrubberTarget(e.target) ? e.target : null;
       if (!scrubber) return;
+      podcastState.isScrubbing = true;
       const val = Number(scrubber.value);
       const max = Number(scrubber.max) || 0;
       const pct = max > 0 ? Math.min(100, Math.max(0, (val / max) * 100)) : 0;
@@ -6011,17 +6226,14 @@
     });
 
     $("reader-article").addEventListener("change", (e) => {
-      const scrubber =
-        e.target &&
-        e.target.classList &&
-        e.target.classList.contains("podcast-scrubber")
-          ? e.target
-          : null;
+      const scrubber = isPodcastScrubberTarget(e.target) ? e.target : null;
       if (!scrubber) return;
+      podcastState.isScrubbing = false;
       const val = Number(scrubber.value);
       if (Number.isFinite(val)) {
         seekPodcastTo(val, state.currentArticle);
       }
+      updateInlinePodcastPlayerUi();
     });
 
     $("reader-scroll").addEventListener("scroll", updateReaderScrollUi, {
@@ -6049,6 +6261,13 @@
       "touchstart",
       (e) => {
         if (e.touches.length !== 1) {
+          navTouch = null;
+          return;
+        }
+        if (
+          e.target instanceof Element &&
+          e.target.closest('input[type="range"], .podcast-scrubber')
+        ) {
           navTouch = null;
           return;
         }
@@ -6279,6 +6498,25 @@
         "click",
         hideHighlightFallback,
       );
+    }
+    if ($("reader-hl-fallback-original")) {
+      $("reader-hl-fallback-original").addEventListener("click", () => {
+        const targetId = state.unmatchedHighlightId;
+        state.translationMode = "original";
+        renderReader();
+        const contentEl = $("reader-article").querySelector(".reader-content");
+        const match =
+          targetId != null && contentEl
+            ? findHighlightMark(contentEl, targetId)
+            : null;
+        if (match) {
+          hideHighlightFallback();
+          scrollAndPulseHighlightMark(match);
+          updateReaderScrollUi();
+        } else {
+          updateHighlightFallbackAction();
+        }
+      });
     }
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;

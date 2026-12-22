@@ -21,6 +21,7 @@ pub mod error;
 pub mod extraction;
 pub mod folo;
 pub mod fonts;
+pub mod fsrs;
 pub mod ingestion;
 pub mod mcp;
 pub mod mcp_setup;
