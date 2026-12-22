@@ -40,6 +40,7 @@ DEFAULT_TIMEOUT_SECONDS = 240.0
 DEFAULT_POLL_INTERVAL_SECONDS = 5.0
 DEFAULT_CLEANUP_SWEEP_ATTEMPTS = 2
 DEFAULT_CLEANUP_SWEEP_INTERVAL_SECONDS = 3.0
+DEFAULT_API_TIMEOUT_SECONDS = 30.0
 
 TERMINAL_FAILED_CONCLUSIONS = frozenset(
     {"failure", "cancelled", "timed_out", "startup_failure", "action_required", "stale"}
@@ -152,6 +153,29 @@ def _extract_http_status(text: str) -> int | None:
 class GitHubActionsClient:
     """Thin wrapper around `gh api` for dispatching, listing, and cancelling probe runs."""
 
+    def __init__(self, *, api_timeout_seconds: float = DEFAULT_API_TIMEOUT_SECONDS) -> None:
+        self.api_timeout_seconds = api_timeout_seconds
+
+    def _run_gh(self, cmd: list[str], *, action: str) -> subprocess.CompletedProcess[str]:
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=self.api_timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise GitHubAPIError(
+                f"gh api {action} timed out after {self.api_timeout_seconds:g}s"
+            ) from exc
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise GitHubAPIError(
+                detail or f"gh api {action} failed with exit code {result.returncode}",
+                status_code=_extract_http_status(detail),
+            )
+        return result
+
     def dispatch_probe(
         self,
         repo: str,
@@ -173,13 +197,7 @@ class GitHubActionsClient:
             "-f",
             f"inputs[request_id]={request_id}",
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()
-            raise GitHubAPIError(
-                detail or f"gh api dispatch failed with exit code {result.returncode}",
-                status_code=_extract_http_status(detail),
-            )
+        self._run_gh(cmd, action="dispatch")
 
     def list_probe_runs(self, repo: str, workflow: str) -> list[dict[str, Any]]:
         cmd = [
@@ -187,13 +205,7 @@ class GitHubActionsClient:
             "api",
             f"repos/{repo}/actions/workflows/{workflow}/runs?event=workflow_dispatch&per_page=50",
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()
-            raise GitHubAPIError(
-                detail or f"gh api list runs failed with exit code {result.returncode}",
-                status_code=_extract_http_status(detail),
-            )
+        result = self._run_gh(cmd, action="list runs")
         payload = json.loads(result.stdout or "{}")
         runs = payload.get("workflow_runs", [])
         return runs if isinstance(runs, list) else []
@@ -206,13 +218,7 @@ class GitHubActionsClient:
             "POST",
             f"repos/{repo}/actions/runs/{run_id}/cancel",
         ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout or "").strip()
-            raise GitHubAPIError(
-                detail or f"gh api cancel failed with exit code {result.returncode}",
-                status_code=_extract_http_status(detail),
-            )
+        self._run_gh(cmd, action="cancel")
 
 
 def _make_request_id(prefix: str, target: str, nonce: str) -> str:
@@ -228,10 +234,16 @@ def _cancel_run_safe(
     reason: str,
     log: Callable[[str], None],
 ) -> bool:
+    """Attempt to cancel a probe run; return True if cancelled or terminally uncancelable."""
     try:
         client.cancel_run(repo, run_id)
         log(f"Cancelled probe run {run_id} ({reason})")
         return True
+    except GitHubAPIError as exc:
+        log(f"Note: could not cancel probe run {run_id} ({reason}): {exc}")
+        # 404 (gone) and 409 (already completed/cannot cancel) are terminal;
+        # transient errors (5xx, 429, timeout) return False so sweeps retry.
+        return exc.status_code in (404, 409)
     except Exception as exc:  # noqa: BLE001 - best-effort cleanup
         log(f"Note: could not cancel probe run {run_id} ({reason}): {exc}")
         return False
@@ -288,17 +300,21 @@ def _cancel_losers_for_race(
             if cancel_all
             else f"lost race to {race.winner} for {race.spec.target}"
         )
-        _cancel_run_safe(client, repo, run_id, reason=reason, log=log)
-        race.cancelled_run_ids.add(run_id)
+        if _cancel_run_safe(client, repo, run_id, reason=reason, log=log):
+            race.cancelled_run_ids.add(run_id)
 
 
-def _has_unseen_losers(races: list[TargetRace], *, cancel_all: bool) -> bool:
+def _has_pending_losers(races: list[TargetRace], *, cancel_all: bool) -> bool:
     for race in races:
         cancel_race_all = cancel_all or race.cancel_all_probes
         for runner in race.dispatched:
             if not cancel_race_all and runner == race.winner:
                 continue
-            if runner not in race.run_ids:
+            run_id = race.run_ids.get(runner)
+            if run_id is None:
+                return True
+            status, _ = race.run_statuses.get(runner, ("", None))
+            if status != "completed" and run_id not in race.cancelled_run_ids:
                 return True
     return False
 
@@ -501,7 +517,7 @@ def select_macos_runners(
             while (
                 not interrupted
                 and sweeps < cleanup_sweep_attempts
-                and _has_unseen_losers(dispatched_races, cancel_all=False)
+                and _has_pending_losers(dispatched_races, cancel_all=False)
             ):
                 sweeps += 1
                 if cleanup_sweep_interval_seconds > 0:
@@ -530,7 +546,14 @@ def write_github_output(output_path: str, name: str, value: str) -> None:
 
 
 def _install_signal_handlers() -> None:
+    interrupted = False
+
     def _handle_signal(signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        if interrupted:
+            # Allow in-flight finally-block probe cancellation to finish cleanly.
+            return
+        interrupted = True
         raise ProbeInterrupted(f"received signal {signum}")
 
     for sig in (signal.SIGINT, signal.SIGTERM):

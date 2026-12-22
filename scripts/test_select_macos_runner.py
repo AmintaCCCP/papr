@@ -37,13 +37,17 @@ class FakeActionsClient:
         *,
         dispatch_errors: dict[str, Exception] | None = None,
         poll_snapshots: list[list[dict] | Exception] | None = None,
-        cancel_errors: dict[int, Exception] | None = None,
+        cancel_errors: dict[int, Exception | list[Exception | None]] | None = None,
     ) -> None:
         self.dispatch_errors = dispatch_errors or {}
         self.poll_snapshots = list(poll_snapshots or [])
-        self.cancel_errors = cancel_errors or {}
+        self.cancel_errors: dict[int, Exception | list[Exception | None]] = {
+            k: (list(v) if isinstance(v, list) else v)
+            for k, v in (cancel_errors or {}).items()
+        }
         self.dispatched: list[tuple[str, str, str, str, str]] = []
         self.cancelled: list[int] = []
+        self.cancel_attempts: list[int] = []
         self.poll_count = 0
 
     def dispatch_probe(
@@ -74,8 +78,16 @@ class FakeActionsClient:
         return item
 
     def cancel_run(self, _repo: str, run_id: int) -> None:
+        self.cancel_attempts.append(run_id)
         if run_id in self.cancel_errors:
-            raise self.cancel_errors[run_id]
+            err = self.cancel_errors[run_id]
+            if isinstance(err, list):
+                if err:
+                    next_err = err.pop(0)
+                    if next_err is not None:
+                        raise next_err
+            else:
+                raise err
         self.cancelled.append(run_id)
 
 
@@ -469,6 +481,122 @@ class TestSelectMacosRunners(unittest.TestCase):
 
         self.assertEqual(result[0]["platform"], "macos-15")
         self.assertEqual(client.cancelled, [802])
+
+    def test_transient_cancel_error_is_retried_during_cleanup_sweep(self) -> None:
+        req_id = "build-10-1-aarch64-apple-darwin-1010"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14"]}]'
+        )
+        client = FakeActionsClient(
+            poll_snapshots=[
+                [
+                    make_run(901, "macos-15", req_id, status="in_progress"),
+                    make_run(902, "macos-14", req_id, status="queued"),
+                ],
+                [
+                    make_run(901, "macos-15", req_id, status="completed", conclusion="success"),
+                    make_run(902, "macos-14", req_id, status="queued"),
+                ],
+            ],
+            cancel_errors={
+                # First two attempts (poll + immediate finally) fail transiently;
+                # cleanup sweep retries and succeeds.
+                902: [
+                    selector.GitHubAPIError("HTTP 502 Bad Gateway", status_code=502),
+                    selector.GitHubAPIError("HTTP 503 Service Unavailable", status_code=503),
+                    None,
+                ],
+            },
+        )
+        clock = FakeClock()
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-10-1",
+            cleanup_sweep_attempts=2,
+            cleanup_sweep_interval_seconds=3.0,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            nonce_factory=lambda: "1010",
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(result[0]["platform"], "macos-15")
+        self.assertEqual(client.cancelled, [902])
+        self.assertEqual(client.cancel_attempts, [902, 902, 902])
+
+    def test_terminal_409_cancel_error_does_not_retry(self) -> None:
+        req_id = "build-11-1-aarch64-apple-darwin-1111"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14"]}]'
+        )
+        client = FakeActionsClient(
+            poll_snapshots=[
+                [
+                    make_run(911, "macos-15", req_id, status="in_progress"),
+                    make_run(912, "macos-14", req_id, status="queued"),
+                ]
+            ],
+            cancel_errors={
+                912: selector.GitHubAPIError(
+                    "HTTP 409: Cannot cancel a workflow run that is completed",
+                    status_code=409,
+                )
+            },
+        )
+        clock = FakeClock()
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-11-1",
+            cleanup_sweep_attempts=2,
+            cleanup_sweep_interval_seconds=3.0,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            nonce_factory=lambda: "1111",
+            log=lambda _m: None,
+        )
+
+        self.assertEqual(result[0]["platform"], "macos-15")
+        self.assertEqual(client.cancel_attempts, [912])
+        self.assertEqual(clock.now, 0.0)
+
+    def test_interrupt_cancels_all_known_pending_probes(self) -> None:
+        req_id = "build-12-1-aarch64-apple-darwin-1212"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14"]}]'
+        )
+        client = FakeActionsClient(
+            poll_snapshots=[
+                [
+                    make_run(921, "macos-15", req_id, status="queued"),
+                    make_run(922, "macos-14", req_id, status="queued"),
+                ]
+            ]
+        )
+
+        def interrupt_on_sleep(_seconds: float) -> None:
+            raise selector.ProbeInterrupted("received signal 15")
+
+        with self.assertRaises(selector.ProbeInterrupted):
+            selector.select_macos_runners(
+                specs,
+                repo="AmintaCCCP/papr",
+                client=client,
+                request_prefix="build-12-1",
+                timeout_seconds=60.0,
+                poll_interval_seconds=5.0,
+                monotonic=lambda: 0.0,
+                sleep=interrupt_on_sleep,
+                nonce_factory=lambda: "1212",
+                log=lambda _m: None,
+            )
+
+        self.assertEqual(sorted(client.cancelled), [921, 922])
 
     def test_write_github_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

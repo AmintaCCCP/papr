@@ -421,6 +421,7 @@ jobs:
   # the job above via the YAML anchor so the two cannot drift apart.
   release-macos:
     needs: [frontend, select-macos-runner]
+    if: needs.select-macos-runner.outputs.macos != '' && needs.select-macos-runner.outputs.macos != '[]'
     permissions:
       contents: write
     timeout-minutes: 75

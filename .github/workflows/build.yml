@@ -357,7 +357,7 @@ jobs:
   # cannot drift apart.
   build-macos:
     needs: [select-macos-runner, frontend]
-    if: needs.select-macos-runner.outputs.macos != '[]'
+    if: needs.select-macos-runner.outputs.macos != '' && needs.select-macos-runner.outputs.macos != '[]'
     permissions:
       contents: read
     timeout-minutes: 45
