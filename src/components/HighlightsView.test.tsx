@@ -22,6 +22,10 @@ const h = vi.hoisted(() => ({
   setHighlightColor: vi.fn(async () => {}),
   deleteHighlight: vi.fn(async () => {}),
   exportHighlightsObsidian: vi.fn(async () => "Papr Highlights 2026-12-19.md"),
+  exportHighlightsNotion: vi.fn(async () => ({
+    url: "https://notion.so/hl-page",
+  })),
+  exportHighlightsSiyuan: vi.fn(async () => "/Papr/Papr Highlights"),
   saveTextFile: vi.fn(async () => true),
 }));
 
@@ -35,6 +39,8 @@ vi.mock("../api", async (importOriginal) => {
     setHighlightColor: h.setHighlightColor,
     deleteHighlight: h.deleteHighlight,
     exportHighlightsObsidian: h.exportHighlightsObsidian,
+    exportHighlightsNotion: h.exportHighlightsNotion,
+    exportHighlightsSiyuan: h.exportHighlightsSiyuan,
   };
 });
 
@@ -99,6 +105,12 @@ beforeEach(async () => {
   h.exportHighlightsObsidian
     .mockReset()
     .mockResolvedValue("Papr Highlights 2026-12-19.md");
+  h.exportHighlightsNotion
+    .mockReset()
+    .mockResolvedValue({ url: "https://notion.so/hl-page" });
+  h.exportHighlightsSiyuan
+    .mockReset()
+    .mockResolvedValue("/Papr/Papr Highlights");
   h.saveTextFile.mockReset().mockResolvedValue(true);
   useUi.setState({
     highlightsOpen: true,
@@ -238,6 +250,79 @@ describe("HighlightsView", () => {
         "/vault/notes",
         expect.stringMatching(/\.md$/),
         expect.stringContaining("Papr Highlights"),
+      ),
+    );
+  });
+
+  it("exports highlights to Notion and SiYuan when configured and disables them when unconfigured", async () => {
+    const onToast = vi.fn();
+    renderView(onToast);
+    await waitFor(() => expect(screen.getByText("Export (2)")).toBeTruthy());
+
+    // Unconfigured state
+    fireEvent.click(screen.getByRole("button", { name: "Export (2)" }));
+    const notionDisabled = screen.getByRole("menuitem", {
+      name: "Send to Notion",
+    }) as HTMLButtonElement;
+    const siyuanDisabled = screen.getByRole("menuitem", {
+      name: "Send to SiYuan",
+    }) as HTMLButtonElement;
+    expect(notionDisabled.disabled).toBe(true);
+    expect(notionDisabled.title).toContain("Notion");
+    expect(siyuanDisabled.disabled).toBe(true);
+    expect(siyuanDisabled.title).toContain("SiYuan");
+
+    cleanup();
+
+    // Configured state
+    h.getSetting.mockResolvedValue(
+      JSON.stringify({
+        builtins: {
+          notion: { enabled: true, token: "ntn_1", databaseId: "db_1" },
+          siyuan: {
+            enabled: true,
+            endpoint: "http://127.0.0.1:6806",
+            token: "sy_1",
+            notebookId: "nb_1",
+            folderPath: "/Highlights",
+          },
+        },
+      }),
+    );
+    renderView(onToast);
+    await waitFor(() => expect(screen.getByText("Export (2)")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Export (2)" }));
+    const notionBtn = screen.getByRole("menuitem", {
+      name: "Send to Notion",
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(notionBtn.disabled).toBe(false));
+    fireEvent.click(notionBtn);
+    await waitFor(() =>
+      expect(h.exportHighlightsNotion).toHaveBeenCalledWith(
+        expect.objectContaining({
+          token: "ntn_1",
+          databaseId: "db_1",
+          content: expect.stringContaining(
+            "Warm paper surfaces keep focus on the prose.",
+          ),
+        }),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Export (2)" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Send to SiYuan" }));
+    await waitFor(() =>
+      expect(h.exportHighlightsSiyuan).toHaveBeenCalledWith(
+        expect.objectContaining({
+          endpoint: "http://127.0.0.1:6806",
+          token: "sy_1",
+          notebookId: "nb_1",
+          folderPath: "/Highlights",
+          content: expect.stringContaining(
+            "SQLite WAL mode keeps reads non-blocking.",
+          ),
+        }),
       ),
     );
   });

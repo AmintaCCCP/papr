@@ -291,4 +291,82 @@ describe("activeIntegrations", () => {
       config: { endpoint: "http://127.0.0.1:41595" },
     });
   });
+
+  it("parses and validates Notion with fieldMapping and SiYuan with folderPath", () => {
+    const parsed = parseIntegrations(
+      JSON.stringify({
+        builtins: {
+          notion: {
+            enabled: true,
+            token: " ntn_secret ",
+            databaseId: " db-123 ",
+            fieldMapping: {
+              title: " Name ",
+              url: " URL ",
+              tags: " Tags ",
+              unknown: "dropped",
+            },
+          },
+          siyuan: {
+            enabled: true,
+            endpoint: " http://127.0.0.1:6806 ",
+            token: " sy_token ",
+            notebookId: " 20260101-nb ",
+            folderPath: " /Papr ",
+          },
+        },
+      }),
+    );
+
+    expect(parsed.builtins.notion).toEqual({
+      enabled: true,
+      token: "ntn_secret",
+      databaseId: "db-123",
+      fieldMapping: {
+        title: "Name",
+        url: "URL",
+        tags: "Tags",
+      },
+    });
+    expect(parsed.builtins.siyuan).toEqual({
+      enabled: true,
+      endpoint: "http://127.0.0.1:6806",
+      token: "sy_token",
+      notebookId: "20260101-nb",
+      folderPath: "/Papr",
+    });
+
+    expect(builtinReady("notion", parsed.builtins.notion)).toBe(true);
+    expect(builtinReady("notion", { enabled: true, token: "ntn_secret" })).toBe(
+      false,
+    );
+    expect(builtinReady("siyuan", parsed.builtins.siyuan)).toBe(true);
+    expect(builtinReady("siyuan", { enabled: true, token: "sy_token" })).toBe(
+      false,
+    );
+
+    const active = activeIntegrations(parsed);
+    expect(active.map((a) => a.id)).toEqual(["notion", "siyuan"]);
+    expect(active[0]).toMatchObject({
+      id: "notion",
+      kind: "notion",
+      icon: "notion",
+      config: {
+        token: "ntn_secret",
+        databaseId: "db-123",
+        fieldMapping: { title: "Name", url: "URL", tags: "Tags" },
+      },
+    });
+    expect(active[1]).toMatchObject({
+      id: "siyuan",
+      kind: "siyuan",
+      icon: "siyuan",
+      config: {
+        endpoint: "http://127.0.0.1:6806",
+        token: "sy_token",
+        notebookId: "20260101-nb",
+        folderPath: "/Papr",
+      },
+    });
+  });
 });
