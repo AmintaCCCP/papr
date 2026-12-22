@@ -113,7 +113,7 @@ class TestParseTargetSpecs(unittest.TestCase):
             [
                 {
                     "target": "aarch64-apple-darwin",
-                    "candidates": ["macos-15", "macos-14", "macos-15", "macos-26"],
+                    "candidates": ["macos-15", "macos-26", "macos-15", "xcode-27"],
                 },
                 {
                     "cli_target": "x86_64-apple-darwin",
@@ -126,7 +126,7 @@ class TestParseTargetSpecs(unittest.TestCase):
         specs = selector.parse_target_specs(raw)
         self.assertEqual(len(specs), 2)
         self.assertEqual(specs[0].target, "aarch64-apple-darwin")
-        self.assertEqual(specs[0].candidates, ["macos-15", "macos-14", "macos-26"])
+        self.assertEqual(specs[0].candidates, ["macos-15", "macos-26", "xcode-27"])
         self.assertEqual(specs[1].target, "x86_64-apple-darwin")
         self.assertEqual(specs[1].candidates, ["macos-15-intel", "macos-26-intel"])
         self.assertEqual(specs[1].extra["os"], "macos")
@@ -145,21 +145,21 @@ class TestSelectMacosRunners(unittest.TestCase):
     def test_fastest_pool_wins_and_cancels_queued_losers(self) -> None:
         req_id = "build-42-1-aarch64-apple-darwin-aaaa1111"
         specs = selector.parse_target_specs(
-            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"]}]'
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
         )
         client = FakeActionsClient(
             poll_snapshots=[
                 [
                     make_run(101, "macos-15", req_id, status="queued"),
-                    make_run(102, "macos-14", req_id, status="queued"),
-                    make_run(103, "macos-26", req_id, status="queued"),
+                    make_run(102, "macos-26", req_id, status="queued"),
+                    make_run(103, "xcode-27", req_id, status="queued"),
                     # Unrelated concurrent run from another PR must never be cancelled
                     make_run(999, "macos-15", "build-99-1-aarch64-apple-darwin-ffff9999", status="queued"),
                 ],
                 [
                     make_run(101, "macos-15", req_id, status="queued"),
-                    make_run(102, "macos-14", req_id, status="in_progress"),
-                    make_run(103, "macos-26", req_id, status="queued"),
+                    make_run(102, "macos-26", req_id, status="queued"),
+                    make_run(103, "xcode-27", req_id, status="in_progress"),
                     make_run(999, "macos-15", "build-99-1-aarch64-apple-darwin-ffff9999", status="queued"),
                 ],
             ]
@@ -182,23 +182,23 @@ class TestSelectMacosRunners(unittest.TestCase):
 
         self.assertEqual(
             result,
-            [{"platform": "macos-14", "target": "aarch64-apple-darwin"}],
+            [{"platform": "xcode-27", "target": "aarch64-apple-darwin"}],
         )
-        self.assertEqual(sorted(client.cancelled), [101, 103])
-        self.assertNotIn(102, client.cancelled)
+        self.assertEqual(sorted(client.cancelled), [101, 102])
+        self.assertNotIn(103, client.cancelled)
         self.assertNotIn(999, client.cancelled)
 
     def test_same_poll_tie_prefers_earlier_candidate_order(self) -> None:
         req_id = "build-1-1-aarch64-apple-darwin-12345678"
         specs = selector.parse_target_specs(
-            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"]}]'
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
         )
         client = FakeActionsClient(
             poll_snapshots=[
                 [
                     make_run(201, "macos-15", req_id, status="completed", conclusion="success"),
-                    make_run(202, "macos-14", req_id, status="in_progress"),
-                    make_run(203, "macos-26", req_id, status="queued"),
+                    make_run(202, "macos-26", req_id, status="in_progress"),
+                    make_run(203, "xcode-27", req_id, status="queued"),
                 ]
             ]
         )
@@ -227,7 +227,7 @@ class TestSelectMacosRunners(unittest.TestCase):
                 [
                     {
                         "target": "aarch64-apple-darwin",
-                        "candidates": ["macos-15", "macos-14", "macos-26"],
+                        "candidates": ["macos-15", "macos-26", "xcode-27"],
                         "os": "macos",
                         "args": "--target aarch64-apple-darwin",
                         "cli_target": "aarch64-apple-darwin",
@@ -247,16 +247,16 @@ class TestSelectMacosRunners(unittest.TestCase):
                 # Poll 1: arm64 won by macos-26; x64 still queued
                 [
                     make_run(301, "macos-15", arm_req, status="queued"),
-                    make_run(302, "macos-14", arm_req, status="queued"),
-                    make_run(303, "macos-26", arm_req, status="in_progress"),
+                    make_run(302, "macos-26", arm_req, status="in_progress"),
+                    make_run(303, "xcode-27", arm_req, status="queued"),
                     make_run(401, "macos-15-intel", x64_req, status="queued"),
                     make_run(402, "macos-26-intel", x64_req, status="queued"),
                 ],
                 # Poll 2: x64 won by macos-15-intel
                 [
                     make_run(301, "macos-15", arm_req, status="completed", conclusion="cancelled"),
-                    make_run(302, "macos-14", arm_req, status="completed", conclusion="cancelled"),
-                    make_run(303, "macos-26", arm_req, status="completed", conclusion="success"),
+                    make_run(302, "macos-26", arm_req, status="completed", conclusion="success"),
+                    make_run(303, "xcode-27", arm_req, status="completed", conclusion="cancelled"),
                     make_run(401, "macos-15-intel", x64_req, status="in_progress"),
                     make_run(402, "macos-26-intel", x64_req, status="queued"),
                 ],
@@ -294,11 +294,11 @@ class TestSelectMacosRunners(unittest.TestCase):
                 },
             ],
         )
-        self.assertEqual(sorted(client.cancelled), [301, 302, 402])
+        self.assertEqual(sorted(client.cancelled), [301, 303, 402])
 
     def test_pre_merge_pr_404_falls_back_to_primary_pool(self) -> None:
         specs = selector.parse_target_specs(
-            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"]}]'
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
         )
         client = FakeActionsClient(
             dispatch_errors={
@@ -354,18 +354,18 @@ class TestSelectMacosRunners(unittest.TestCase):
     def test_partial_dispatch_rejection_still_races_remaining_candidates(self) -> None:
         req_id = "build-5-1-aarch64-apple-darwin-abcd"
         specs = selector.parse_target_specs(
-            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"]}]'
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
         )
         client = FakeActionsClient(
             dispatch_errors={
-                "macos-26": selector.GitHubAPIError(
+                "xcode-27": selector.GitHubAPIError(
                     "HTTP 422: invalid choice", status_code=422
                 )
             },
             poll_snapshots=[
                 [
                     make_run(501, "macos-15", req_id, status="queued"),
-                    make_run(502, "macos-14", req_id, status="in_progress"),
+                    make_run(502, "macos-26", req_id, status="in_progress"),
                 ]
             ],
         )
@@ -382,19 +382,19 @@ class TestSelectMacosRunners(unittest.TestCase):
             log=lambda _m: None,
         )
 
-        self.assertEqual(result[0]["platform"], "macos-14")
+        self.assertEqual(result[0]["platform"], "macos-26")
         self.assertEqual(client.cancelled, [501])
 
     def test_all_probes_failed_falls_back_immediately_without_timeout(self) -> None:
         req_id = "build-6-1-aarch64-apple-darwin-beef"
         specs = selector.parse_target_specs(
-            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14"]}]'
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","xcode-27"]}]'
         )
         client = FakeActionsClient(
             poll_snapshots=[
                 [
                     make_run(601, "macos-15", req_id, status="completed", conclusion="cancelled"),
-                    make_run(602, "macos-14", req_id, status="completed", conclusion="failure"),
+                    make_run(602, "xcode-27", req_id, status="completed", conclusion="failure"),
                 ]
             ]
         )
@@ -405,7 +405,7 @@ class TestSelectMacosRunners(unittest.TestCase):
             repo="AmintaCCCP/papr",
             client=client,
             request_prefix="build-6-1",
-            timeout_seconds=240.0,
+            timeout_seconds=90.0,
             monotonic=clock.monotonic,
             sleep=clock.sleep,
             nonce_factory=lambda: "beef",
@@ -418,14 +418,14 @@ class TestSelectMacosRunners(unittest.TestCase):
     def test_timeout_cancels_pending_probes_and_falls_back(self) -> None:
         req_id = "build-8-1-aarch64-apple-darwin-cafe"
         specs = selector.parse_target_specs(
-            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"]}]'
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
         )
         client = FakeActionsClient(
             poll_snapshots=[
                 [
                     make_run(701, "macos-15", req_id, status="queued"),
-                    make_run(702, "macos-14", req_id, status="queued"),
-                    make_run(703, "macos-26", req_id, status="queued"),
+                    make_run(702, "macos-26", req_id, status="queued"),
+                    make_run(703, "xcode-27", req_id, status="queued"),
                 ]
             ]
         )
@@ -448,19 +448,54 @@ class TestSelectMacosRunners(unittest.TestCase):
         # All pending probes (including fallback pool 701) are cancelled on timeout
         self.assertEqual(sorted(client.cancelled), [701, 702, 703])
 
-    def test_late_appearing_loser_is_cancelled_during_cleanup_sweep(self) -> None:
-        req_id = "build-9-1-aarch64-apple-darwin-9999"
+    def test_default_timeout_is_90_seconds_and_falls_back_promptly(self) -> None:
+        self.assertEqual(selector.DEFAULT_TIMEOUT_SECONDS, 90.0)
+        req_id = "build-8b-1-aarch64-apple-darwin-9090"
         specs = selector.parse_target_specs(
-            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14"]}]'
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
         )
         client = FakeActionsClient(
             poll_snapshots=[
-                # Poll 1: macos-15 already won, macos-14 hasn't appeared in API yet
+                [
+                    make_run(711, "macos-15", req_id, status="queued"),
+                    make_run(712, "macos-26", req_id, status="queued"),
+                    make_run(713, "xcode-27", req_id, status="queued"),
+                ]
+            ]
+        )
+        clock = FakeClock()
+        logs: list[str] = []
+
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-8b-1",
+            poll_interval_seconds=5.0,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            nonce_factory=lambda: "9090",
+            log=logs.append,
+        )
+
+        self.assertEqual(result[0]["platform"], "macos-15")
+        self.assertEqual(clock.now, 90.0)
+        self.assertEqual(sorted(client.cancelled), [711, 712, 713])
+        self.assertTrue(any("after 90s" in line for line in logs))
+
+    def test_late_appearing_loser_is_cancelled_during_cleanup_sweep(self) -> None:
+        req_id = "build-9-1-aarch64-apple-darwin-9999"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","xcode-27"]}]'
+        )
+        client = FakeActionsClient(
+            poll_snapshots=[
+                # Poll 1: macos-15 already won, xcode-27 hasn't appeared in API yet
                 [make_run(801, "macos-15", req_id, status="in_progress")],
-                # Cleanup sweep 1: macos-14 appears and gets cancelled
+                # Cleanup sweep 1: xcode-27 appears and gets cancelled
                 [
                     make_run(801, "macos-15", req_id, status="completed", conclusion="success"),
-                    make_run(802, "macos-14", req_id, status="queued"),
+                    make_run(802, "xcode-27", req_id, status="queued"),
                 ],
             ]
         )
@@ -485,17 +520,17 @@ class TestSelectMacosRunners(unittest.TestCase):
     def test_transient_cancel_error_is_retried_during_cleanup_sweep(self) -> None:
         req_id = "build-10-1-aarch64-apple-darwin-1010"
         specs = selector.parse_target_specs(
-            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14"]}]'
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","xcode-27"]}]'
         )
         client = FakeActionsClient(
             poll_snapshots=[
                 [
                     make_run(901, "macos-15", req_id, status="in_progress"),
-                    make_run(902, "macos-14", req_id, status="queued"),
+                    make_run(902, "xcode-27", req_id, status="queued"),
                 ],
                 [
                     make_run(901, "macos-15", req_id, status="completed", conclusion="success"),
-                    make_run(902, "macos-14", req_id, status="queued"),
+                    make_run(902, "xcode-27", req_id, status="queued"),
                 ],
             ],
             cancel_errors={
@@ -530,13 +565,13 @@ class TestSelectMacosRunners(unittest.TestCase):
     def test_terminal_409_cancel_error_does_not_retry(self) -> None:
         req_id = "build-11-1-aarch64-apple-darwin-1111"
         specs = selector.parse_target_specs(
-            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14"]}]'
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","xcode-27"]}]'
         )
         client = FakeActionsClient(
             poll_snapshots=[
                 [
                     make_run(911, "macos-15", req_id, status="in_progress"),
-                    make_run(912, "macos-14", req_id, status="queued"),
+                    make_run(912, "xcode-27", req_id, status="queued"),
                 ]
             ],
             cancel_errors={
@@ -568,13 +603,13 @@ class TestSelectMacosRunners(unittest.TestCase):
     def test_interrupt_cancels_all_known_pending_probes(self) -> None:
         req_id = "build-12-1-aarch64-apple-darwin-1212"
         specs = selector.parse_target_specs(
-            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14"]}]'
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","xcode-27"]}]'
         )
         client = FakeActionsClient(
             poll_snapshots=[
                 [
                     make_run(921, "macos-15", req_id, status="queued"),
-                    make_run(922, "macos-14", req_id, status="queued"),
+                    make_run(922, "xcode-27", req_id, status="queued"),
                 ]
             ]
         )

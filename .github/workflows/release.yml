@@ -381,7 +381,7 @@ jobs:
   # Windows legs. Losing probe runs are cancelled in `macos-runner-probe.yml`.
   select-macos-runner:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
       actions: write
       contents: read
@@ -404,17 +404,18 @@ jobs:
         run: |
           set -euo pipefail
           targets='[
-            {"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"],"os":"macos","args":"--target aarch64-apple-darwin","cli_target":"aarch64-apple-darwin"},
+            {"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"],"os":"macos","args":"--target aarch64-apple-darwin","cli_target":"aarch64-apple-darwin"},
             {"target":"x86_64-apple-darwin","candidates":["macos-15-intel","macos-26-intel"],"os":"macos","args":"--target x86_64-apple-darwin","cli_target":"x86_64-apple-darwin"}
           ]'
           python3 scripts/select-macos-runner.py \
             --repo "$REPO" \
             --targets "$targets" \
             --request-prefix "release-${RUN_ID}-${RUN_ATTEMPT}" \
+            --timeout-seconds 90 \
             --output-name macos
 
   # macOS legs: both run concurrently on the winning hosted macOS runner pools
-  # selected above (`macos-15`/`macos-14`/`macos-26` for arm64 and
+  # selected above (`macos-15`/`macos-26`/`xcode-27` for arm64 and
   # `macos-15-intel`/`macos-26-intel` for x64) and build natively — no
   # cross-compilation. Each leg uses a distinct rust-cache key and disjoint
   # asset names, and `finalize-appimage` rebuilds `latest.json`

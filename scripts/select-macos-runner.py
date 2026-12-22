@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Dynamic multi-pool GitHub-hosted macOS runner selector.
 
-Races candidate macOS runner pools (e.g. `macos-15`, `macos-14`, `macos-26` for
+Races candidate macOS runner pools (e.g. `macos-15`, `macos-26`, `xcode-27` for
 Apple Silicon, or `macos-15-intel`, `macos-26-intel` for Intel) by dispatching
 lightweight, cancelable probe runs of `.github/workflows/macos-runner-probe.yml`.
 
@@ -36,7 +36,7 @@ from typing import Any, Callable
 
 DEFAULT_PROBE_WORKFLOW = "macos-runner-probe.yml"
 DEFAULT_PROBE_REF = "main"
-DEFAULT_TIMEOUT_SECONDS = 240.0
+DEFAULT_TIMEOUT_SECONDS = 90.0
 DEFAULT_POLL_INTERVAL_SECONDS = 5.0
 DEFAULT_CLEANUP_SWEEP_ATTEMPTS = 2
 DEFAULT_CLEANUP_SWEEP_INTERVAL_SECONDS = 3.0
@@ -439,7 +439,7 @@ def select_macos_runners(
                     continue
 
                 # Evaluate candidates in preference order so same-poll ties prefer
-                # earlier pools (e.g. macos-15 over macos-14 over macos-26).
+                # earlier pools (e.g. macos-15 over macos-26 over xcode-27).
                 for runner in race.dispatched:
                     status, conclusion = race.run_statuses.get(runner, ("", None))
                     if status == "in_progress" or (
