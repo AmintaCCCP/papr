@@ -71,7 +71,7 @@ describe("ArticleList empty triage drawer shortcut", () => {
     fireEvent.keyDown(window, { altKey: true, code: "KeyD", key: "d" });
 
     await waitFor(() =>
-      expect(useToasts.getState().current?.text).toBe(
+      expect(useToasts.getState().toasts.at(-1)?.text).toBe(
         i18n.t("triage.drawerEmpty"),
       ),
     );
@@ -83,7 +83,7 @@ describe("ArticleList empty triage drawer shortcut", () => {
     window.dispatchEvent(new Event("papr:triage-toggle-drawer"));
 
     await waitFor(() =>
-      expect(useToasts.getState().current?.text).toBe(
+      expect(useToasts.getState().toasts.at(-1)?.text).toBe(
         i18n.t("triage.drawerEmpty"),
       ),
     );
@@ -95,7 +95,7 @@ describe("ArticleList empty triage drawer shortcut", () => {
     document.body.appendChild(input);
 
     fireEvent.keyDown(input, { altKey: true, code: "KeyD", key: "d" });
-    expect(useToasts.getState().current).toBeNull();
+    expect(useToasts.getState().toasts).toEqual([]);
 
     input.remove();
   });

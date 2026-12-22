@@ -4,6 +4,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ChatTurn } from "../api";
 import * as api from "../api";
+import { useStreamDeltaBatcher } from "../hooks/useStreamDeltaBatcher";
 import {
   buildAiChatPrintDocument,
   exportDocumentAsPdf,
@@ -182,19 +183,10 @@ function AIChatPanel({
   const runRef = useRef(0);
   const sessionLoadRef = useRef(0);
   const activeRunIdRef = useRef<string | null>(null);
-  const pendingDeltaRef = useRef("");
-  const rafIdRef = useRef<number | null>(null);
+  const deltaBatcher = useStreamDeltaBatcher();
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const stickToBottomRef = useRef(true);
-
-  const cancelPendingDelta = () => {
-    if (rafIdRef.current !== null) {
-      window.cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
-    }
-    pendingDeltaRef.current = "";
-  };
 
   // Auto-context tracks the currently open article, or the active timeline view
   // when no article is open — unless the user explicitly dismissed it.
@@ -256,10 +248,8 @@ function AIChatPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, busy, loadingSession, aiPendingPrompt]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: unmount-only cleanup
   useEffect(() => {
     return () => {
-      cancelPendingDelta();
       runRef.current = 0;
       if (activeRunIdRef.current) {
         api.aiChatAbort(activeRunIdRef.current).catch(() => {});
@@ -282,7 +272,7 @@ function AIChatPanel({
   };
 
   const abortActiveRun = () => {
-    cancelPendingDelta();
+    deltaBatcher.cancel();
     if (activeRunIdRef.current) {
       api.aiChatAbort(activeRunIdRef.current).catch(() => {});
       activeRunIdRef.current = null;
@@ -384,7 +374,6 @@ function AIChatPanel({
     contexts: AiContextRef[],
     sessionId: string,
   ) => {
-    cancelPendingDelta();
     setBusy(true);
     setFailed(false);
     const runId = ++runRef.current;
@@ -400,31 +389,9 @@ function AIChatPanel({
         return next;
       });
 
-    const flushDelta = () => {
-      // A stale run must not touch the shared frame id or buffer: they belong
-      // to the current run now. cancelPendingDelta() already cleared this run.
-      if (runRef.current !== runId) return;
-      if (rafIdRef.current !== null) {
-        window.cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = null;
-      }
-      const chunk = pendingDeltaRef.current;
-      if (!chunk) return;
-      pendingDeltaRef.current = "";
-      patchLast((m) => ({ ...m, content: m.content + chunk }));
-    };
-
-    const scheduleDeltaFlush = () => {
-      if (rafIdRef.current !== null) return;
-      rafIdRef.current = window.requestAnimationFrame(() => {
-        if (runRef.current !== runId) return;
-        rafIdRef.current = null;
-        const chunk = pendingDeltaRef.current;
-        if (!chunk) return;
-        pendingDeltaRef.current = "";
-        patchLast((m) => ({ ...m, content: m.content + chunk }));
-      });
-    };
+    const deltaRun = deltaBatcher.begin((chunk) =>
+      patchLast((m) => ({ ...m, content: m.content + chunk })),
+    );
 
     api
       .aiGlobalChat(
@@ -437,10 +404,9 @@ function AIChatPanel({
           if (runRef.current !== runId) return;
           if (ev.type === "delta") {
             if (!ev.data) return;
-            pendingDeltaRef.current += ev.data;
-            scheduleDeltaFlush();
+            deltaRun.push(ev.data);
           } else if (ev.type === "toolCall") {
-            flushDelta();
+            deltaRun.flush();
             patchLast((m) => ({
               ...m,
               tools: [
@@ -449,7 +415,7 @@ function AIChatPanel({
               ],
             }));
           } else if (ev.type === "toolResult") {
-            flushDelta();
+            deltaRun.flush();
             patchLast((m) => ({
               ...m,
               tools: (m.tools ?? []).map((tr) =>
@@ -457,9 +423,9 @@ function AIChatPanel({
               ),
             }));
           } else if (ev.type === "done") {
-            flushDelta();
+            deltaRun.flush();
           } else if (ev.type === "error") {
-            flushDelta();
+            deltaRun.flush();
             sawErrorEvent = true;
             setFailed(true);
             toast.error(ev.data);
@@ -470,14 +436,14 @@ function AIChatPanel({
       )
       .catch((e) => {
         if (runRef.current !== runId) return;
-        flushDelta();
+        deltaRun.flush();
         if (sawErrorEvent) return;
         setFailed(true);
         reportError(e);
       })
       .finally(() => {
         if (runRef.current === runId) {
-          flushDelta();
+          deltaRun.flush();
           activeRunIdRef.current = null;
           setBusy(false);
           qc.invalidateQueries({ queryKey: ["ai-sessions"] });

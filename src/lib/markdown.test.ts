@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { marked } from "marked";
 import { describe, expect, it } from "vitest";
 import { renderMarkdown, renderRsshubMarkdown } from "./markdown";
 
@@ -87,6 +88,13 @@ describe("renderMarkdown", () => {
       expect(a.getAttribute("href")).toBeNull();
     }
     expect(doc.querySelector("td")?.getAttribute("align")).toBeNull();
+  });
+
+  it("enables line breaks without mutating global marked defaults", () => {
+    expect(marked.defaults.breaks).toBe(false);
+    const html = renderMarkdown("line one\nline two");
+    expect(html).toContain("<br>");
+    expect(marked.defaults.breaks).toBe(false);
   });
 });
 

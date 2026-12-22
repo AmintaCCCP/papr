@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
 import * as markdown from "../lib/markdown";
 import { useUi } from "../store";
+import { mockAnimationFrames } from "../test/rafMock";
 import { useToasts } from "../toast";
 import type { AiChatSession, AiContextRef } from "../types";
 import AIChatPanel from "./AIChatPanel";
@@ -350,27 +351,12 @@ describe("AIChatPanel (Global)", () => {
   });
 
   it("skips renderMarkdown for historical turns and coalesces delta bursts per frame", async () => {
-    const frameCallbacks = new Map<number, FrameRequestCallback>();
-    let nextFrameId = 1;
-    const rafSpy = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockImplementation((cb) => {
-        const id = nextFrameId++;
-        frameCallbacks.set(id, cb);
-        return id;
-      });
-    const cafSpy = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation((id) => {
-        frameCallbacks.delete(id);
-      });
+    const raf = mockAnimationFrames();
     const renderSpy = vi.spyOn(markdown, "renderMarkdown");
 
     const flushFrames = async () => {
-      const pending = Array.from(frameCallbacks.entries());
-      frameCallbacks.clear();
       await act(async () => {
-        for (const [, cb] of pending) cb(performance.now());
+        raf.flush();
       });
     };
 
@@ -435,7 +421,7 @@ describe("AIChatPanel (Global)", () => {
           emit({ type: "delta", data: `chunk${i} ` });
         }
       });
-      expect(frameCallbacks.size).toBe(1);
+      expect(raf.pendingCount).toBe(1);
       expect(renderSpy).toHaveBeenCalledTimes(0);
 
       await flushFrames();
@@ -450,7 +436,7 @@ describe("AIChatPanel (Global)", () => {
           emit({ type: "delta", data: `chunk${i} ` });
         }
       });
-      expect(frameCallbacks.size).toBe(1);
+      expect(raf.pendingCount).toBe(1);
       expect(renderSpy).toHaveBeenCalledTimes(1);
 
       await flushFrames();
@@ -469,27 +455,13 @@ describe("AIChatPanel (Global)", () => {
       });
       expect(container.textContent).toContain("chunk19");
     } finally {
-      rafSpy.mockRestore();
-      cafSpy.mockRestore();
+      raf.restore();
       renderSpy.mockRestore();
     }
   });
 
   it("flushes buffered deltas synchronously before toolCall, toolResult, and error", async () => {
-    const frameCallbacks = new Map<number, FrameRequestCallback>();
-    let nextFrameId = 1;
-    const rafSpy = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockImplementation((cb) => {
-        const id = nextFrameId++;
-        frameCallbacks.set(id, cb);
-        return id;
-      });
-    const cafSpy = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation((id) => {
-        frameCallbacks.delete(id);
-      });
+    const raf = mockAnimationFrames();
 
     try {
       let emit!: (e: { type: string; data?: unknown }) => void;
@@ -524,7 +496,7 @@ describe("AIChatPanel (Global)", () => {
         });
       });
       expect(container.textContent).toContain("Before tool.");
-      expect(frameCallbacks.size).toBe(0);
+      expect(raf.pendingCount).toBe(0);
 
       await act(async () => {
         emit({ type: "delta", data: "After tool. " });
@@ -535,7 +507,7 @@ describe("AIChatPanel (Global)", () => {
       });
       expect(container.textContent).toContain("Before tool. After tool.");
       expect(container.textContent).toContain("2 hits");
-      expect(frameCallbacks.size).toBe(0);
+      expect(raf.pendingCount).toBe(0);
 
       await act(async () => {
         emit({ type: "delta", data: "Trailing before error." });
@@ -545,26 +517,12 @@ describe("AIChatPanel (Global)", () => {
       expect(container.textContent).toContain("Trailing before error.");
       expect(h.toastError).toHaveBeenCalledWith("boom");
     } finally {
-      rafSpy.mockRestore();
-      cafSpy.mockRestore();
+      raf.restore();
     }
   });
 
   it("cancels pending frames on new chat and unmount and preserves papr://article links", async () => {
-    const frameCallbacks = new Map<number, FrameRequestCallback>();
-    let nextFrameId = 1;
-    const rafSpy = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockImplementation((cb) => {
-        const id = nextFrameId++;
-        frameCallbacks.set(id, cb);
-        return id;
-      });
-    const cafSpy = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation((id) => {
-        frameCallbacks.delete(id);
-      });
+    const raf = mockAnimationFrames();
 
     try {
       let emit!: (e: { type: string; data?: unknown }) => void;
@@ -590,8 +548,8 @@ describe("AIChatPanel (Global)", () => {
       await act(async () => {
         emit({ type: "delta", data: "stale text" });
       });
-      expect(frameCallbacks.size).toBe(1);
-      const staleCb = Array.from(frameCallbacks.values())[0];
+      expect(raf.pendingCount).toBe(1);
+      const staleCb = Array.from(raf.callbacks.values())[0];
 
       // Start new chat cancels pending rAF and clears buffered text.
       const newChatBtn = container.querySelector(
@@ -600,8 +558,8 @@ describe("AIChatPanel (Global)", () => {
       await act(async () => {
         fireEvent.click(newChatBtn);
       });
-      expect(cafSpy).toHaveBeenCalled();
-      expect(frameCallbacks.size).toBe(0);
+      expect(raf.cafSpy).toHaveBeenCalled();
+      expect(raf.pendingCount).toBe(0);
 
       // Even if a stale rAF callback fires, it must not leak into the new chat.
       await act(async () => {
@@ -660,32 +618,18 @@ describe("AIChatPanel (Global)", () => {
       await act(async () => {
         emit2({ type: "delta", data: "pending before unmount" });
       });
-      expect(frameCallbacks.size).toBe(1);
+      expect(raf.pendingCount).toBe(1);
 
       unmount();
-      expect(frameCallbacks.size).toBe(0);
+      expect(raf.pendingCount).toBe(0);
       expect(h.aiChatAbort).toHaveBeenCalled();
     } finally {
-      rafSpy.mockRestore();
-      cafSpy.mockRestore();
+      raf.restore();
     }
   });
 
   it("keeps the new run's frame and buffered deltas when a stale frame callback fires", async () => {
-    const frameCallbacks = new Map<number, FrameRequestCallback>();
-    let nextFrameId = 1;
-    const rafSpy = vi
-      .spyOn(window, "requestAnimationFrame")
-      .mockImplementation((cb) => {
-        const id = nextFrameId++;
-        frameCallbacks.set(id, cb);
-        return id;
-      });
-    const cafSpy = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation((id) => {
-        frameCallbacks.delete(id);
-      });
+    const raf = mockAnimationFrames();
 
     try {
       let emitA!: (e: { type: string; data?: unknown }) => void;
@@ -711,8 +655,8 @@ describe("AIChatPanel (Global)", () => {
       await act(async () => {
         emitA({ type: "delta", data: "stale text" });
       });
-      expect(frameCallbacks.size).toBe(1);
-      const staleCb = Array.from(frameCallbacks.values())[0];
+      expect(raf.pendingCount).toBe(1);
+      const staleCb = Array.from(raf.callbacks.values())[0];
 
       // New chat cancels the old frame and clears the old buffer.
       const newChatBtn = container.querySelector(
@@ -721,7 +665,7 @@ describe("AIChatPanel (Global)", () => {
       await act(async () => {
         fireEvent.click(newChatBtn);
       });
-      expect(frameCallbacks.size).toBe(0);
+      expect(raf.pendingCount).toBe(0);
 
       let emitB!: (e: { type: string; data?: unknown }) => void;
       h.aiGlobalChat.mockImplementationOnce(
@@ -743,15 +687,15 @@ describe("AIChatPanel (Global)", () => {
       await act(async () => {
         emitB({ type: "delta", data: "fresh" });
       });
-      expect(frameCallbacks.size).toBe(1);
-      const freshCb = Array.from(frameCallbacks.values())[0];
+      expect(raf.pendingCount).toBe(1);
+      const freshCb = Array.from(raf.callbacks.values())[0];
 
       // A late old callback must not cancel the new run's frame or drop its buffer.
       await act(async () => {
         staleCb(performance.now());
         emitB({ type: "delta", data: " text" });
       });
-      expect(frameCallbacks.size).toBe(1);
+      expect(raf.pendingCount).toBe(1);
 
       await act(async () => {
         freshCb(performance.now());
@@ -759,8 +703,7 @@ describe("AIChatPanel (Global)", () => {
       expect(container.textContent).toContain("fresh text");
       expect(container.textContent).not.toContain("stale text");
     } finally {
-      rafSpy.mockRestore();
-      cafSpy.mockRestore();
+      raf.restore();
     }
   });
 
@@ -789,13 +732,12 @@ describe("AIChatPanel (Global)", () => {
 
       expect(container.querySelector(".ai-history-row")).toBeNull();
       expect(h.aiChatDeleteSession).not.toHaveBeenCalled();
-      const undoAction = useToasts.getState().current?.action;
-      expect(undoAction?.label).toBe("Undo");
+      const undoToast = useToasts.getState().toasts.at(-1);
+      expect(undoToast?.action?.label).toBe("Undo");
 
-      const firstToastId = useToasts.getState().current?.id;
       act(() => {
-        undoAction?.run();
-        useToasts.getState().dismiss(firstToastId, "action");
+        undoToast?.action?.run();
+        useToasts.getState().dismiss(undoToast!.id, "action");
       });
       expect(container.textContent).toContain("Saved Thread");
       expect(h.aiChatDeleteSession).not.toHaveBeenCalled();
