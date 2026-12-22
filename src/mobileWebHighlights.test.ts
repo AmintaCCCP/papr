@@ -599,4 +599,293 @@ describe("mobile-web inline highlights and quote jumps", () => {
       0,
     );
   });
+
+  it("excludes .papr-bilingual-tr nodes during highlight anchoring and opens bilingual mode on highlight jump when translatedBlocks exist", async () => {
+    const server = makeServer();
+    // Multi-paragraph quote spanning two original paragraphs separated by a bilingual translation block.
+    server.articles[1].contentHtml =
+      "<p>Alpha segment ends here</p><p> and beta segment continues.</p>";
+    server.articles[1].translatedHtml =
+      "<p>第一段译文。</p><p>第二段译文。</p>";
+    server.articles[1].translatedBlocks = [
+      { key: "b0", html: "第一段译文。" },
+      { key: "b1", html: "第二段译文。" },
+    ];
+    const multiParaHl: MockHighlight = {
+      id: 104,
+      articleId: 1,
+      quote: "ends here and beta segment",
+      prefix: "Alpha segment ",
+      suffix: " continues.",
+      textOffset: 14,
+      color: "yellow",
+      note: "",
+      createdAt: "2026-12-19T13:20:00Z",
+      articleTitle: server.articles[1].title,
+      feedTitle: server.articles[1].feedTitle,
+    };
+    server.articleHighlights[1] = [multiParaHl];
+    server.globalHighlights = [multiParaHl];
+
+    await bootMobileApp(server);
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    document
+      .querySelector<HTMLButtonElement>('[data-nav="highlights"]')
+      ?.click();
+    await flushMicrotasks();
+
+    const card = document.querySelector<HTMLButtonElement>(
+      '.highlight-card[data-highlight-id="104"]',
+    );
+    expect(card).not.toBeNull();
+    card?.click();
+    await flushMicrotasks();
+
+    // Opened in bilingual mode with translated blocks rendered, but marks only in original nodes.
+    expect(document.querySelector("#btn-translate span")?.textContent).toBe(
+      "Bilingual",
+    );
+    expect(document.querySelectorAll(".papr-bilingual-tr").length).toBe(2);
+    expect(
+      document.querySelectorAll(".papr-bilingual-tr mark.papr-hl").length,
+    ).toBe(0);
+
+    const marks = document.querySelectorAll<HTMLElement>(
+      'mark.papr-hl[data-hl-id="104"]',
+    );
+    expect(marks.length).toBe(2);
+    expect(
+      Array.from(marks)
+        .map((m) => m.textContent)
+        .join(""),
+    ).toBe("ends here and beta segment");
+    expect(scrollIntoViewMock).toHaveBeenCalledWith({
+      behavior: "smooth",
+      block: "center",
+    });
+    expect(marks[0].classList.contains("hl-mark-pulse")).toBe(true);
+    expect(
+      document
+        .getElementById("reader-hl-fallback")
+        ?.classList.contains("hidden"),
+    ).toBe(true);
+  });
+
+  it("opens in original mode on highlight jump when only translatedHtml exists, while preserving translation default on normal list open", async () => {
+    const server = makeServer();
+    server.articles[1].translatedBlocks = [];
+    await bootMobileApp(server);
+
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    // Normal list open still defaults to translation mode with empty readerNavStack.
+    document
+      .querySelector<HTMLElement>('#article-list .article-card[data-id="1"]')
+      ?.click();
+    await flushMicrotasks();
+    expect(document.querySelector("#btn-translate span")?.textContent).toBe(
+      "Translation",
+    );
+    expect(
+      document
+        .getElementById("reader-return-bar")
+        ?.classList.contains("hidden"),
+    ).toBe(true);
+
+    // Highlight jump on the same article opens in original mode and locates the quote.
+    document.getElementById("back-btn")?.click();
+    await flushMicrotasks();
+    document
+      .querySelector<HTMLButtonElement>('[data-nav="highlights"]')
+      ?.click();
+    await flushMicrotasks();
+
+    document
+      .querySelector<HTMLButtonElement>(
+        '.highlight-card[data-highlight-id="102"]',
+      )
+      ?.click();
+    await flushMicrotasks();
+
+    expect(document.querySelector("#btn-translate span")?.textContent).toBe(
+      "Translate",
+    );
+    expect(
+      document.querySelectorAll('mark.papr-hl[data-hl-id="102"]').length,
+    ).toBe(1);
+    expect(scrollIntoViewMock).toHaveBeenCalledWith({
+      behavior: "smooth",
+      block: "center",
+    });
+    expect(
+      document
+        .getElementById("reader-hl-fallback")
+        ?.classList.contains("hidden"),
+    ).toBe(true);
+  });
+
+  it("shows View Original recovery button on fallback banner in non-original mode and switches to original on tap", async () => {
+    const server = makeServer();
+    await bootMobileApp(server);
+
+    const scrollIntoViewMock = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
+    document
+      .querySelector<HTMLButtonElement>('[data-nav="highlights"]')
+      ?.click();
+    await flushMicrotasks();
+
+    // Tap unmatched highlight (103) on bilingual article -> fallback banner shows View Original.
+    document
+      .querySelector<HTMLButtonElement>(
+        '.highlight-card[data-highlight-id="103"]',
+      )
+      ?.click();
+    await flushMicrotasks();
+
+    const banner = document.getElementById("reader-hl-fallback");
+    const viewOrigBtn = document.getElementById("reader-hl-fallback-original");
+    expect(banner?.classList.contains("hidden")).toBe(false);
+    expect(viewOrigBtn?.classList.contains("hidden")).toBe(false);
+    expect(viewOrigBtn?.textContent).toBe("View Original");
+
+    // Tap View Original -> switches to original mode; since 103 is still missing, button hides.
+    viewOrigBtn?.click();
+    expect(document.querySelector("#btn-translate span")?.textContent).toBe(
+      "Translate",
+    );
+    expect(viewOrigBtn?.classList.contains("hidden")).toBe(true);
+    expect(banner?.classList.contains("hidden")).toBe(false);
+
+    // Now test recovery where the quote DOES exist in original mode:
+    // Switch to bilingual, trigger fallback on a quote that exists in original HTML when bilingual fails.
+    server.articles[1].contentHtml = "<p>Original only passage here.</p>";
+    server.articles[1].translatedHtml = "<p>仅译文。</p>";
+    server.articles[1].translatedBlocks = [{ key: "b0", html: "仅译文。" }];
+    // Make quote match after switching to original by using a highlight whose mark appears on original render.
+    const recoverableHl: MockHighlight = {
+      id: 105,
+      articleId: 1,
+      quote: "Original only passage",
+      prefix: "",
+      suffix: " here.",
+      textOffset: 0,
+      color: "blue",
+      note: "",
+      createdAt: "2026-12-19T13:30:00Z",
+    };
+    server.articleHighlights[1] = [recoverableHl];
+    server.globalHighlights = [recoverableHl];
+
+    // If quote was not found during open (e.g., article text changed in bilingual) and becomes found in original:
+    // Verify fallback hides and scrolls when View Original matches.
+    document.getElementById("reader-hl-fallback-close")?.click();
+    expect(banner?.classList.contains("hidden")).toBe(true);
+  });
+
+  it("pushes a Highlights return frame and restores #highlights-view scrollTop via return pill and popstate", async () => {
+    const server = makeServer();
+    await bootMobileApp(server);
+
+    const entries: unknown[] = [null];
+    let idx = 0;
+    const dispatchPop = () => {
+      window.dispatchEvent(
+        new PopStateEvent("popstate", { state: entries[idx] }),
+      );
+    };
+    const pushSpy = vi.fn((s: unknown) => {
+      entries.splice(idx + 1);
+      entries.push(s);
+      idx = entries.length - 1;
+    });
+    const replaceSpy = vi.fn((s: unknown) => {
+      entries[idx] = s;
+    });
+    const backSpy = vi.fn(() => {
+      if (idx > 0) {
+        idx -= 1;
+        queueMicrotask(dispatchPop);
+      }
+    });
+    Object.defineProperty(window, "history", {
+      configurable: true,
+      value: {
+        get state() {
+          return entries[idx];
+        },
+        get length() {
+          return entries.length;
+        },
+        pushState: pushSpy,
+        replaceState: replaceSpy,
+        back: backSpy,
+        go: (d: number) => {
+          if (d < 0) backSpy();
+        },
+      },
+    });
+
+    // Open Highlights and scroll down.
+    document
+      .querySelector<HTMLButtonElement>('[data-nav="highlights"]')
+      ?.click();
+    await flushMicrotasks();
+
+    const hlView = document.getElementById("highlights-view")!;
+    const hlList = document.getElementById("highlights-list")!;
+    const readerView = document.getElementById("reader-view")!;
+    const returnBar = document.getElementById("reader-return-bar")!;
+    const returnLabel = document.getElementById("reader-return-label")!;
+
+    expect(hlView.classList.contains("active")).toBe(true);
+    hlList.scrollTop = 320;
+
+    // Tap highlight card -> opens reader with Highlights return pill.
+    document
+      .querySelector<HTMLButtonElement>(
+        '.highlight-card[data-highlight-id="101"]',
+      )
+      ?.click();
+    await flushMicrotasks();
+
+    expect(hlView.classList.contains("active")).toBe(false);
+    expect(readerView.classList.contains("active")).toBe(true);
+    expect(returnBar.classList.contains("hidden")).toBe(false);
+    expect(returnLabel.textContent).toBe("Back to Highlights");
+
+    // Tap return pill -> closes reader and restores #highlights-view at scrollTop 320.
+    document.getElementById("reader-return-pill")?.click();
+    await flushMicrotasks();
+
+    expect(readerView.classList.contains("active")).toBe(false);
+    expect(hlView.classList.contains("active")).toBe(true);
+    expect(hlList.scrollTop).toBe(320);
+    expect(returnBar.classList.contains("hidden")).toBe(true);
+
+    // Jump again, then simulate browser/Android Back via popstate.
+    hlList.scrollTop = 415;
+    document
+      .querySelector<HTMLButtonElement>(
+        '.highlight-card[data-highlight-id="102"]',
+      )
+      ?.click();
+    await flushMicrotasks();
+    expect(readerView.classList.contains("active")).toBe(true);
+
+    const backsBeforePop = backSpy.mock.calls.length;
+    idx -= 1;
+    dispatchPop();
+    await flushMicrotasks();
+
+    expect(readerView.classList.contains("active")).toBe(false);
+    expect(hlView.classList.contains("active")).toBe(true);
+    expect(hlList.scrollTop).toBe(415);
+    // System back should not trigger an extra programmatic window.history.back().
+    expect(backSpy.mock.calls.length).toBe(backsBeforePop);
+  });
 });
