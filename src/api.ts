@@ -111,12 +111,25 @@ export const fetchImage = (url: string, pageUrl?: string | null) =>
     pageUrl: pageUrl ?? null,
   }).then(imageBytes);
 
-/** "Save image" via a native save dialog, entirely in Rust (fetch → dialog →
+/** Copy an article image's decoded bitmap to the native system clipboard in
+ *  Rust (fetch/cache + Referer walk or data: URL → decode → clipboard). */
+export const copyImage = (url: string, pageUrl?: string | null) =>
+  invoke<void>("copy_image", { url, pageUrl: pageUrl ?? null });
+
+/** "Save to local" via a native save dialog, entirely in Rust (fetch → dialog →
  *  write). Returns whether a file was actually written — false when the user
  *  cancels. Kept in Rust so a large image never round-trips the JSON IPC
  *  channel as a number array. */
-export const saveImage = (url: string, pageUrl?: string | null) =>
-  invoke<boolean>("save_image", { url, pageUrl: pageUrl ?? null });
+export const saveImage = (
+  url: string,
+  pageUrl?: string | null,
+  alt?: string | null,
+) =>
+  invoke<boolean>("save_image", {
+    url,
+    pageUrl: pageUrl ?? null,
+    alt: alt ?? null,
+  });
 
 /** Return the local loopback HTTP bridge origin (`http://localhost:<port>`)
  *  used to host embedded YouTube players with a valid HTTP `Referer` header
