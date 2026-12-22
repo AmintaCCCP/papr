@@ -4,6 +4,7 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { useStreamDeltaBatcher } from "../hooks/useStreamDeltaBatcher";
 import { errorCode, errorText } from "../lib/errors";
 import { renderMarkdown } from "../lib/markdown";
 import { registerOverlayEscape } from "../lib/overlay";
@@ -157,8 +158,7 @@ export default function AIBriefingView() {
   );
   const pendingDeleteRef = useRef<Set<number>>(new Set());
   const runIdRef = useRef<string | null>(null);
-  const pendingDeltaRef = useRef("");
-  const rafIdRef = useRef<number | null>(null);
+  const deltaBatcher = useStreamDeltaBatcher();
   const proseRef = useRef<HTMLDivElement>(null);
   const ttsSpansRef = useRef<DomSentence[]>([]);
 
@@ -177,14 +177,6 @@ export default function AIBriefingView() {
     setSelectedId(id);
     useUi.getState().openBriefing(id);
   }, []);
-
-  const cancelPendingDelta = () => {
-    if (rafIdRef.current !== null) {
-      window.cancelAnimationFrame(rafIdRef.current);
-      rafIdRef.current = null;
-    }
-    pendingDeltaRef.current = "";
-  };
 
   const list = briefings.data ?? [];
   const activeBriefing: AiBriefing | null = useMemo(() => {
@@ -313,10 +305,8 @@ export default function AIBriefingView() {
     }
   };
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: unmount-only cleanup
   useEffect(() => {
     return () => {
-      cancelPendingDelta();
       if (runIdRef.current) {
         api.aiChatAbort(runIdRef.current).catch(() => {});
         runIdRef.current = null;
@@ -382,39 +372,15 @@ export default function AIBriefingView() {
 
   const generate = async () => {
     if (streaming) return;
-    cancelPendingDelta();
     const scope = resolveScope();
     const runId = `briefing-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     runIdRef.current = runId;
     setStreaming(true);
     setStreamText("");
     let sawError = false;
-
-    const flushDelta = () => {
-      // A stale run must not touch the shared frame id or buffer: they belong
-      // to the current run now. cancelPendingDelta() already cleared this run.
-      if (runIdRef.current !== runId) return;
-      if (rafIdRef.current !== null) {
-        window.cancelAnimationFrame(rafIdRef.current);
-        rafIdRef.current = null;
-      }
-      const chunk = pendingDeltaRef.current;
-      if (!chunk) return;
-      pendingDeltaRef.current = "";
-      setStreamText((prev) => prev + chunk);
-    };
-
-    const scheduleDeltaFlush = () => {
-      if (rafIdRef.current !== null) return;
-      rafIdRef.current = window.requestAnimationFrame(() => {
-        if (runIdRef.current !== runId) return;
-        rafIdRef.current = null;
-        const chunk = pendingDeltaRef.current;
-        if (!chunk) return;
-        pendingDeltaRef.current = "";
-        setStreamText((prev) => prev + chunk);
-      });
-    };
+    const deltaRun = deltaBatcher.begin((chunk) =>
+      setStreamText((prev) => prev + chunk),
+    );
 
     try {
       const saved = await api.aiGenerateBriefing(
@@ -431,12 +397,11 @@ export default function AIBriefingView() {
           if (runIdRef.current !== runId) return;
           if (ev.type === "delta") {
             if (!ev.data) return;
-            pendingDeltaRef.current += ev.data;
-            scheduleDeltaFlush();
+            deltaRun.push(ev.data);
           } else if (ev.type === "done") {
-            flushDelta();
+            deltaRun.flush();
           } else if (ev.type === "error") {
-            flushDelta();
+            deltaRun.flush();
             sawError = true;
             toast.error(ev.data);
           }
@@ -445,7 +410,7 @@ export default function AIBriefingView() {
         useUi.getState().takeBudgetBypass(),
       );
       if (runIdRef.current !== runId) return;
-      flushDelta();
+      deltaRun.flush();
       if (saved) {
         await qc.invalidateQueries({ queryKey: ["ai-briefings"] });
         if (runIdRef.current === runId) {
@@ -454,12 +419,12 @@ export default function AIBriefingView() {
       }
     } catch (e) {
       if (runIdRef.current === runId) {
-        flushDelta();
+        deltaRun.flush();
         if (!sawError) reportError(e);
       }
     } finally {
       if (runIdRef.current === runId) {
-        flushDelta();
+        deltaRun.flush();
         runIdRef.current = null;
         setStreaming(false);
       }

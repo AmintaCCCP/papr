@@ -10,6 +10,7 @@ import {
 import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PANEL_BOUNDS, useUi } from "../store";
+import { mockAnimationFrames } from "../test/rafMock";
 import { toast as toastApi, useToasts } from "../toast";
 import type { ArticleSummary, Feed, Folder } from "../types";
 
@@ -155,14 +156,7 @@ describe("ResizeHandle direct CSS variable drag", () => {
   });
 
   it("updates CSS var via rAF during pointermove and commits once on pointerup", () => {
-    const rafCallbacks: FrameRequestCallback[] = [];
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
-      rafCallbacks.push(cb);
-      return rafCallbacks.length;
-    });
-    const cancelSpy = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation(() => {});
+    const raf = mockAnimationFrames();
 
     let currentWidth = 248;
     const onCommit = vi.fn((w: number) => {
@@ -190,11 +184,11 @@ describe("ResizeHandle direct CSS variable drag", () => {
     }
 
     // Only one rAF scheduled for the burst and zero commits during move.
-    expect(rafCallbacks).toHaveLength(1);
+    expect(raf.pendingCount).toBe(1);
     expect(onCommit).toHaveBeenCalledTimes(0);
 
     // Flushing the rAF updates the CSS variable directly.
-    rafCallbacks[0](16);
+    raf.flush(16);
     expect(
       document.documentElement.style.getPropertyValue("--col-sidebar"),
     ).toBe("308px");
@@ -202,10 +196,11 @@ describe("ResizeHandle direct CSS variable drag", () => {
 
     // One more move before pointerup schedules a second rAF which pointerup cancels.
     window.dispatchEvent(new MouseEvent("pointermove", { clientX: 320 }));
-    expect(rafCallbacks).toHaveLength(2);
+    expect(raf.pendingCount).toBe(1);
 
     window.dispatchEvent(new MouseEvent("pointerup", { clientX: 320 }));
-    expect(cancelSpy).toHaveBeenCalledWith(2);
+    expect(raf.cafSpy).toHaveBeenCalledWith(2);
+    expect(raf.pendingCount).toBe(0);
     expect(
       document.documentElement.style.getPropertyValue("--col-sidebar"),
     ).toBe("320px");
@@ -246,10 +241,7 @@ describe("ResizeHandle direct CSS variable drag", () => {
   });
 
   it("cleans up pending animation frame and body styles if unmounted mid-drag", () => {
-    vi.spyOn(window, "requestAnimationFrame").mockReturnValue(42);
-    const cancelSpy = vi
-      .spyOn(window, "cancelAnimationFrame")
-      .mockImplementation(() => {});
+    const raf = mockAnimationFrames();
     const onCommit = vi.fn();
 
     const { getByRole, unmount } = render(
@@ -267,9 +259,11 @@ describe("ResizeHandle direct CSS variable drag", () => {
     fireEvent.pointerDown(getByRole("separator"), { button: 0, clientX: 388 });
     window.dispatchEvent(new MouseEvent("pointermove", { clientX: 420 }));
     expect(document.body.style.cursor).toBe("col-resize");
+    expect(raf.pendingCount).toBe(1);
 
     unmount();
-    expect(cancelSpy).toHaveBeenCalledWith(42);
+    expect(raf.cafSpy).toHaveBeenCalledWith(1);
+    expect(raf.pendingCount).toBe(0);
     expect(document.body.style.cursor).toBe("");
     expect(document.body.style.userSelect).toBe("");
     expect(onCommit).not.toHaveBeenCalled();

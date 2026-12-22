@@ -259,8 +259,10 @@ describe("RsshubMarketplacePanel", () => {
     fireEvent.click(toggle);
 
     await waitFor(() => {
-      expect(useToasts.getState().current?.tone).toBe("error");
-      expect(useToasts.getState().current?.text).toContain("toggle failed");
+      expect(useToasts.getState().toasts.at(-1)?.tone).toBe("error");
+      expect(useToasts.getState().toasts.at(-1)?.text).toContain(
+        "toggle failed",
+      );
     });
     expect(onToast).not.toHaveBeenCalled();
     useToasts.getState().clear();
