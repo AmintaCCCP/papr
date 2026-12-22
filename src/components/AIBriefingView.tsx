@@ -1,11 +1,17 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as api from "../api";
+import { errorCode, errorText } from "../lib/errors";
 import { renderMarkdown } from "../lib/markdown";
+import { registerOverlayEscape } from "../lib/overlay";
 import { isMac } from "../lib/platform";
+import {
+  dispatchOpenSettings,
+  requestSettingsScrollTarget,
+} from "../lib/settingsNav";
 import {
   applyTtsHighlight,
   clearTtsHighlight,
@@ -15,7 +21,7 @@ import {
 } from "../lib/tts";
 import { usePlayer } from "../player";
 import { useUi } from "../store";
-import { reportError, toast, withUndo } from "../toast";
+import { reportError, toast, useToasts, withUndo } from "../toast";
 import type { AiBriefing, BriefingRun } from "../types";
 import BriefingSchedulesPanel, {
   computeNextRunLabel,
@@ -24,6 +30,31 @@ import Icon from "./Icon";
 import { ListSkeleton, StateView } from "./StateView";
 
 const DAY_OPTIONS = [1, 3, 7] as const;
+
+const UI_LANG_TO_BCP47: Record<string, string> = {
+  zh: "zh-CN",
+  ja: "ja-JP",
+  en: "en-US",
+};
+
+/** Infer a BCP-47 language hint for Web Speech from the spoken briefing text,
+ *  falling back to the active UI locale when the script is ambiguous. */
+export function detectBriefingLang(text: string, uiLang: string): string {
+  const sample = text.slice(0, 1200);
+  if (/[\u3040-\u30ff]/.test(sample)) return "ja-JP";
+  const cjkCount = (sample.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const latinCount = (sample.match(/[A-Za-z]/g) ?? []).length;
+  if (cjkCount >= 8 && cjkCount * 2 >= latinCount) return "zh-CN";
+  if (latinCount >= 12) return "en-US";
+  const short = uiLang.split("-")[0]?.toLowerCase() ?? "en";
+  return UI_LANG_TO_BCP47[short] ?? "en-US";
+}
+
+const TTS_SETTINGS_ERROR_CODES = new Set([
+  "ttsNoOsEngine",
+  "ttsCloudFailed",
+  "ttsCloudKeyMissing",
+]);
 
 function handleBriefingLinkClick(e: React.MouseEvent) {
   const link = (e.target as HTMLElement).closest("a");
@@ -47,7 +78,7 @@ function handleBriefingLinkClick(e: React.MouseEvent) {
 }
 
 export default function AIBriefingView() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const qc = useQueryClient();
   const askAiAboutBriefing = useUi((s) => s.askAiAboutBriefing);
   const selectedBriefingId = useUi((s) => s.selectedBriefingId);
@@ -113,7 +144,14 @@ export default function AIBriefingView() {
   const [retryingKey, setRetryingKey] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [streamText, setStreamText] = useState("");
-  const [exportingAudio, setExportingAudio] = useState(false);
+  const [exportingBriefingId, setExportingBriefingId] = useState<number | null>(
+    null,
+  );
+  const [exportProgress, setExportProgress] = useState<{
+    briefingId: number;
+    current: number;
+    total: number;
+  } | null>(null);
   const [pendingDeleteIds, setPendingDeleteIds] = useState<Set<number>>(
     () => new Set(),
   );
@@ -129,6 +167,16 @@ export default function AIBriefingView() {
       setSelectedId(selectedBriefingId);
     }
   }, [selectedBriefingId]);
+
+  useEffect(() => {
+    if (!schedulesOpen) return;
+    return registerOverlayEscape(() => setSchedulesOpen(false));
+  }, [schedulesOpen]);
+
+  const selectBriefing = useCallback((id: number) => {
+    setSelectedId(id);
+    useUi.getState().openBriefing(id);
+  }, []);
 
   const cancelPendingDelta = () => {
     if (rafIdRef.current !== null) {
@@ -203,15 +251,29 @@ export default function AIBriefingView() {
       listen<{ briefingId?: number | null }>("open-briefing", (ev) => {
         if (disposed) return;
         if (ev.payload?.briefingId) {
-          setSelectedId(ev.payload.briefingId);
+          selectBriefing(ev.payload.briefingId);
         }
+      }),
+    );
+    register(
+      listen<{
+        briefingId: number;
+        currentSection: number;
+        totalSections: number;
+      }>("briefing-audio-progress", (ev) => {
+        if (disposed || !ev.payload) return;
+        setExportProgress({
+          briefingId: ev.payload.briefingId,
+          current: ev.payload.currentSection,
+          total: ev.payload.totalSections,
+        });
       }),
     );
     return () => {
       disposed = true;
       for (const fn of unlisteners) fn();
     };
-  }, [qc, streaming]);
+  }, [qc, streaming, selectBriefing]);
 
   const runBackfill = async () => {
     if (backfilling) return;
@@ -429,6 +491,10 @@ export default function AIBriefingView() {
           old?.filter((b) => b.id !== id),
         );
         setSelectedId((cur) => (cur === id ? null : cur));
+        const player = usePlayer.getState();
+        if (player.track?.kind === "tts" && player.track.briefingId === id) {
+          player.close();
+        }
       },
       revert: () => {
         if (prev) qc.setQueryData(["ai-briefings"], prev);
@@ -509,7 +575,11 @@ export default function AIBriefingView() {
     }
     const root = proseRef.current;
     if (!root) return;
-    const spans = extractSentencesFromElement(root);
+    const langHint = detectBriefingLang(
+      `${activeBriefing.title} ${activeBriefing.content}`,
+      i18n.language,
+    );
+    const spans = extractSentencesFromElement(root, langHint);
     ttsSpansRef.current = spans;
     if (spans.length === 0) {
       toast.show(t("briefing.noSpeakableText"));
@@ -521,22 +591,66 @@ export default function AIBriefingView() {
       title: activeBriefing.title,
       feedTitle: t("briefing.title"),
       sentences: spans.map((s) => s.text),
+      lang: langHint,
       bodyVersion: briefingBodyVersion,
     });
   };
 
+  const isExportingActive =
+    activeBriefing != null && exportingBriefingId === activeBriefing.id;
+  const activeExportProgress =
+    isExportingActive && exportProgress?.briefingId === activeBriefing.id
+      ? exportProgress
+      : null;
+
   const handleExportAudio = async () => {
-    if (!activeBriefing || streaming || exportingAudio) return;
-    setExportingAudio(true);
+    if (
+      !activeBriefing ||
+      streaming ||
+      exportingBriefingId === activeBriefing.id
+    )
+      return;
+    const targetId = activeBriefing.id;
+    setExportingBriefingId(targetId);
+    setExportProgress(null);
     try {
-      const savedPath = await api.exportBriefingAudio(activeBriefing.id);
+      const savedPath = await api.exportBriefingAudio(targetId);
       if (savedPath) {
-        toast.show(t("briefing.exportAudioSuccess"));
+        useToasts.getState().push({
+          text: t("briefing.exportAudioSuccess"),
+          tone: "default",
+          priority: "high",
+          duration: 6000,
+          action: {
+            label: t("briefing.revealAudioFile"),
+            run: () => {
+              void revealItemInDir(savedPath).catch(reportError);
+            },
+          },
+        });
       }
     } catch (e) {
-      reportError(e);
+      const code = errorCode(e);
+      if (code && TTS_SETTINGS_ERROR_CODES.has(code)) {
+        useToasts.getState().push({
+          text: errorText(e),
+          tone: "error",
+          priority: "high",
+          duration: 8000,
+          action: {
+            label: t("briefing.openTtsSettings"),
+            run: () => {
+              requestSettingsScrollTarget("briefing-tts-section");
+              dispatchOpenSettings("ai");
+            },
+          },
+        });
+      } else {
+        reportError(e);
+      }
     } finally {
-      setExportingAudio(false);
+      setExportingBriefingId((cur) => (cur === targetId ? null : cur));
+      setExportProgress((cur) => (cur?.briefingId === targetId ? null : cur));
     }
   };
 
@@ -662,7 +776,7 @@ export default function AIBriefingView() {
       </div>
 
       {schedulesOpen && (
-        <div className="briefing-schedules-drawer">
+        <div className="briefing-schedules-drawer" data-papr-overlay="popover">
           <BriefingSchedulesPanel
             defaultDays={days}
             defaultScopeKey={scopeKey}
@@ -763,7 +877,7 @@ export default function AIBriefingView() {
                     <button
                       type="button"
                       className="briefing-history-select"
-                      onClick={() => setSelectedId(b.id)}
+                      onClick={() => selectBriefing(b.id)}
                     >
                       <span className="briefing-history-title">{b.title}</span>
                       <span className="briefing-history-meta">
@@ -896,11 +1010,16 @@ export default function AIBriefingView() {
                       type="button"
                       className="s-btn"
                       onClick={handleExportAudio}
-                      disabled={!renderedHtml || exportingAudio}
+                      disabled={!renderedHtml || isExportingActive}
                     >
                       <Icon name="download" size={13} />
-                      {exportingAudio
-                        ? t("briefing.exportingAudio")
+                      {isExportingActive
+                        ? activeExportProgress
+                          ? t("briefing.exportingAudioProgress", {
+                              current: activeExportProgress.current,
+                              total: activeExportProgress.total,
+                            })
+                          : t("briefing.exportingAudio")
                         : t("briefing.exportAudio")}
                     </button>
                     <button

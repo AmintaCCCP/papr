@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  consumeSettingsScrollTarget,
   getSettingsSection,
   matchesSettingsFilter,
+  requestSettingsScrollTarget,
   resolveSettingsSection,
   SETTINGS_GROUPS,
   SETTINGS_SECTIONS,
@@ -91,5 +93,34 @@ describe("settingsNav", () => {
     expect(
       matchesSettingsFilter(podcast, "guided reading", "Podcast & Listen", ""),
     ).toBe(true);
+
+    for (const kw of [
+      "briefing",
+      "briefings",
+      "schedule",
+      "schedules",
+      "smtp",
+      "email",
+      "delivery",
+      "tts",
+    ]) {
+      expect(
+        matchesSettingsFilter(ai, kw, "AI Models & Budget", ""),
+        `ai should match ${kw}`,
+      ).toBe(true);
+    }
+    expect(
+      matchesSettingsFilter(integrations, "briefing", "Integrations", ""),
+    ).toBe(true);
+    expect(
+      matchesSettingsFilter(integrations, "delivery", "Integrations", ""),
+    ).toBe(true);
+  });
+
+  it("consumes pending scroll targets once for matching element IDs", () => {
+    requestSettingsScrollTarget("briefing-smtp-section");
+    expect(consumeSettingsScrollTarget("other-section")).toBe(false);
+    expect(consumeSettingsScrollTarget("briefing-smtp-section")).toBe(true);
+    expect(consumeSettingsScrollTarget("briefing-smtp-section")).toBe(false);
   });
 });

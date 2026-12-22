@@ -104,8 +104,8 @@ const origGetBoundingClientRect = Element.prototype.getBoundingClientRect;
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   useToasts.getState().clear();
-  Element.prototype.getBoundingClientRect = function () {
-    return {
+  Element.prototype.getBoundingClientRect = () =>
+    ({
       x: 0,
       y: 0,
       top: 0,
@@ -115,8 +115,7 @@ beforeEach(async () => {
       width: 380,
       height: 600,
       toJSON: () => {},
-    } as DOMRect;
-  };
+    }) as DOMRect;
   Object.defineProperty(HTMLElement.prototype, "offsetHeight", {
     configurable: true,
     value: 600,
@@ -298,5 +297,67 @@ describe("ArticleList multi-select, directional mark-read, and Undo", () => {
     await waitFor(() => {
       expect(h.markArticlesRead).toHaveBeenCalledWith([1, 2, 3], false);
     });
+  });
+
+  it("renders bulk action bar in empty multiSelectMode with disabled mutations and docks it before TriageDrawer", async () => {
+    h.triageGetCounts.mockResolvedValue({
+      allVisible: 3,
+      pick: 1,
+      untriaged: 0,
+      lowReview: 2,
+      failed: 0,
+    });
+    const { container, findByText, getByRole, queryByRole } = renderList();
+    await findByText("Article 1");
+
+    // Enter multi-select mode with zero rows selected.
+    const selectBtn = getByRole("button", {
+      name: i18n.t("articleList.selectMode"),
+    });
+    fireEvent.click(selectBtn);
+
+    const bulkBar = getByRole("toolbar", {
+      name: i18n.t("articleList.bulkSelectedCount", { count: 0 }),
+    });
+    expect(bulkBar).toBeTruthy();
+
+    // Four bulk mutation buttons are disabled when selection is empty.
+    for (const key of [
+      "articleList.bulkMarkRead",
+      "articleList.bulkMarkUnread",
+      "articleList.bulkStar",
+      "articleList.bulkReadLater",
+    ] as const) {
+      const btn = getByRole("button", {
+        name: i18n.t(key),
+      }) as HTMLButtonElement;
+      expect(btn.disabled).toBe(true);
+    }
+
+    // Select All Loaded and Clear stay enabled.
+    const selectAllBtn = getByRole("button", {
+      name: i18n.t("articleList.bulkSelectAllLoaded"),
+    }) as HTMLButtonElement;
+    const clearBtn = getByRole("button", {
+      name: i18n.t("articleList.bulkClearSelection"),
+    }) as HTMLButtonElement;
+    expect(selectAllBtn.disabled).toBe(false);
+    expect(clearBtn.disabled).toBe(false);
+
+    // When TriageDrawer is mounted (lowReview > 0), .bulk-action-bar appears
+    // before .triage-drawer in DOM order so both stack in flow without overlap.
+    await waitFor(() => {
+      const drawer = container.querySelector(".triage-drawer");
+      expect(drawer).toBeTruthy();
+      expect(
+        bulkBar.compareDocumentPosition(drawer as Node) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    });
+
+    // Clear exits empty multi-select mode cleanly.
+    fireEvent.click(clearBtn);
+    expect(useUi.getState().multiSelectMode).toBe(false);
+    expect(queryByRole("toolbar")).toBeNull();
   });
 });

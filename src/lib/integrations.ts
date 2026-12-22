@@ -19,6 +19,8 @@ export type BuiltinKey =
   | "readeck"
   | "zotero"
   | "obsidian"
+  | "notion"
+  | "siyuan"
   | "eagle"
   | "ankiconnect";
 
@@ -30,6 +32,8 @@ export const BUILTIN_KEYS: BuiltinKey[] = [
   "readeck",
   "zotero",
   "obsidian",
+  "notion",
+  "siyuan",
   "eagle",
   "ankiconnect",
 ];
@@ -39,6 +43,29 @@ export type CustomKind = "webhook" | "urlScheme";
 
 export type IntegrationKind = BuiltinKey | CustomKind;
 
+/** Optional Notion database property names mapped from Papr article fields. */
+export interface NotionFieldMapping {
+  title?: string;
+  url?: string;
+  author?: string;
+  publishedAt?: string;
+  summary?: string;
+  feedTitle?: string;
+  tags?: string;
+}
+
+export const NOTION_MAPPING_FIELDS = [
+  "title",
+  "url",
+  "author",
+  "publishedAt",
+  "summary",
+  "feedTitle",
+  "tags",
+] as const;
+
+export type NotionMappingField = (typeof NOTION_MAPPING_FIELDS)[number];
+
 /** One built-in service's configuration. Only the fields its kind needs are
  *  ever written; the rest stay undefined. */
 export interface BuiltinConfig {
@@ -47,12 +74,12 @@ export interface BuiltinConfig {
   icon?: string;
   /** Cubox personal API URL. */
   apiUrl?: string;
-  /** Readwise / Outline / Readeck / Zotero token. */
+  /** Readwise / Outline / Readeck / Zotero / Notion / SiYuan token. */
   token?: string;
   /** Instapaper credentials. */
   username?: string;
   password?: string;
-  /** Outline / Readeck server root. */
+  /** Outline / Readeck / Eagle / SiYuan server root. */
   endpoint?: string;
   /** Outline collection name or UUID. */
   collection?: string;
@@ -60,6 +87,14 @@ export interface BuiltinConfig {
   userId?: string;
   /** Obsidian vault directory. */
   vaultPath?: string;
+  /** Notion target database ID. */
+  databaseId?: string;
+  /** Notion article-field to database-property name mapping. */
+  fieldMapping?: NotionFieldMapping;
+  /** SiYuan target notebook ID. */
+  notebookId?: string;
+  /** SiYuan optional document folder path inside the notebook (e.g. `/Papr`). */
+  folderPath?: string;
   /** AnkiConnect target deck name (defaults to `Papr`). */
   deckName?: string;
   /** AnkiConnect target note type / model (defaults to `Basic`). */
@@ -137,6 +172,18 @@ export const BUILTIN_META: Record<
     descKey: "settings.integrations.obsidian.desc",
     icon: "gem",
     color: "#8B5CF6",
+  },
+  notion: {
+    nameKey: "settings.integrations.notion.name",
+    descKey: "settings.integrations.notion.desc",
+    icon: "notion",
+    color: "#191919",
+  },
+  siyuan: {
+    nameKey: "settings.integrations.siyuan.name",
+    descKey: "settings.integrations.siyuan.desc",
+    icon: "siyuan",
+    color: "#D23F31",
   },
   eagle: {
     nameKey: "settings.integrations.eagle.name",
@@ -280,6 +327,8 @@ const ICON_NAMES: ReadonlySet<string> = new Set<IconName>([
   "flask",
   "gem",
   "eagle",
+  "notion",
+  "siyuan",
   "link",
   "terminal",
   "chat",
@@ -324,6 +373,23 @@ function cleanStr(v: unknown): string | undefined {
   return t === "" ? undefined : t;
 }
 
+/** Parse a Notion field mapping defensively: keep only known keys with
+ *  non-empty trimmed strings; returns undefined when empty. */
+function parseNotionFieldMapping(raw: unknown): NotionFieldMapping | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const o = raw as Record<string, unknown>;
+  const out: NotionFieldMapping = {};
+  let hasAny = false;
+  for (const field of NOTION_MAPPING_FIELDS) {
+    const val = cleanStr(o[field]);
+    if (val) {
+      out[field] = val;
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : undefined;
+}
+
 /** Parse one built-in config defensively: only known keys survive, strings
  *  are trimmed, everything else falls back to the default shape. */
 function parseBuiltin(raw: unknown): BuiltinConfig {
@@ -341,6 +407,10 @@ function parseBuiltin(raw: unknown): BuiltinConfig {
     collection: cleanStr(o.collection),
     userId: cleanStr(o.userId),
     vaultPath: cleanStr(o.vaultPath),
+    databaseId: cleanStr(o.databaseId),
+    fieldMapping: parseNotionFieldMapping(o.fieldMapping),
+    notebookId: cleanStr(o.notebookId),
+    folderPath: cleanStr(o.folderPath),
     deckName: cleanStr(o.deckName),
     noteType: cleanStr(o.noteType),
   };
@@ -443,6 +513,10 @@ function builtinRequired(
       return [cfg.userId, cfg.token];
     case "obsidian":
       return [cfg.vaultPath];
+    case "notion":
+      return [cfg.token, cfg.databaseId];
+    case "siyuan":
+      return [cfg.token, cfg.notebookId];
     case "eagle":
       // Zero-config by default (connects to local Eagle on http://localhost:41595).
       return [];

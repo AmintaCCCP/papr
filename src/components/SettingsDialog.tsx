@@ -19,7 +19,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { usePersistedSetting } from "../hooks/usePersistedSetting";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { LANGUAGES, type Language, setLanguage } from "../i18n";
-import { errorText } from "../lib/errors";
+import { errorText, persistedErrorText } from "../lib/errors";
 import { feedHost } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
@@ -33,6 +33,9 @@ import {
   type IntegrationSettings,
   MAX_ICON_BYTES,
   MAX_ICON_LENGTH,
+  NOTION_MAPPING_FIELDS,
+  type NotionFieldMapping,
+  type NotionMappingField,
   newIntegrationId,
   PLACEHOLDERS,
   parseIntegrations,
@@ -3044,13 +3047,27 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
   const [testState, setTestState] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
   const [inlineError, setInlineError] = useState<string | null>(null);
 
+  const hydrateFromStatus = (s: api.CloudSyncStatus | undefined) => {
+    if (!s) return;
+    if (s.provider === "webdav") setMode("webdav");
+    else if (s.provider === "folder") setMode("folder");
+    setFolderPath(s.folderPath ?? "");
+    setWebdavUrl(s.webdavUrl ?? "");
+    setWebdavUser(s.webdavUsername ?? "");
+    setWebdavPass("");
+    setAllowInsecureHttp(s.allowInsecureHttp);
+  };
+
   useEffect(() => {
+    if (editing) return;
     const s = status.data;
     if (!s) return;
     if (s.provider === "webdav") setMode("webdav");
@@ -3059,7 +3076,7 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
     if (s.webdavUrl) setWebdavUrl(s.webdavUrl);
     if (s.webdavUsername) setWebdavUser(s.webdavUsername);
     setAllowInsecureHttp(s.allowInsecureHttp);
-  }, [status.data]);
+  }, [status.data, editing]);
 
   const configured = status.data?.configured ?? false;
   const hasPassword = status.data?.hasPassword ?? false;
@@ -3121,10 +3138,12 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
     if (!canSubmit) return;
     setBusy(true);
     setInlineError(null);
+    const config = buildConfig();
     try {
-      await api.cloudSyncTest(buildConfig());
-      await api.cloudSyncSave(buildConfig());
+      await api.cloudSyncTest(config);
+      await api.cloudSyncSave(config);
       setWebdavPass("");
+      setEditing(false);
       setTestState({ ok: true, message: t("settings.sync.cloudTestOk") });
       await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
       onToast(t("settings.sync.cloudSaved"));
@@ -3132,9 +3151,47 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
       const msg = errorText(e);
       setInlineError(msg);
       reportError(e);
-    } finally {
       setBusy(false);
+      return;
     }
+
+    setBusy(false);
+    setSyncing(true);
+    try {
+      const report = await api.cloudSyncNow();
+      await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
+      if (report.changesApplied > 0) {
+        actions.refreshAfterBulk();
+      }
+      onToast(
+        report.skippedUnchanged
+          ? t("settings.sync.cloudSyncUpToDate")
+          : t("settings.sync.cloudSyncDone", {
+              changes: report.changesApplied,
+            }),
+      );
+    } catch (e) {
+      const msg = errorText(e);
+      setInlineError(msg);
+      await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
+      reportError(e);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const enterEditMode = () => {
+    hydrateFromStatus(status.data);
+    setTestState(null);
+    setInlineError(null);
+    setEditing(true);
+  };
+
+  const cancelEditMode = () => {
+    hydrateFromStatus(status.data);
+    setTestState(null);
+    setInlineError(null);
+    setEditing(false);
   };
 
   const disconnect = async () => {
@@ -3144,6 +3201,7 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
     try {
       await api.cloudSyncDisconnect();
       setWebdavPass("");
+      setEditing(false);
       await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
       onToast(t("settings.sync.cloudDisconnected"));
     } catch (e) {
@@ -3179,7 +3237,10 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
     }
   };
 
-  const activeError = inlineError || persistedError;
+  const localizedPersistedError = persistedError
+    ? persistedErrorText(persistedError)
+    : null;
+  const activeError = inlineError || localizedPersistedError;
   const formattedLastSync = lastSyncAt
     ? new Date(lastSyncAt).toLocaleString()
     : null;
@@ -3187,7 +3248,7 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
   return (
     <div className="settings-group" data-testid="cloud-sync-group">
       <h3 className="settings-group-title">{t("settings.sync.cloudTitle")}</h3>
-      {configured ? (
+      {configured && !editing ? (
         <>
           <div className="s-service">
             <div
@@ -3255,12 +3316,29 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
             <button
               type="button"
               className="s-btn"
-              onClick={disconnect}
+              onClick={enterEditMode}
+              disabled={busy || syncing}
+            >
+              {t("settings.sync.cloudEdit")}
+            </button>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => setConfirmingDisconnect(true)}
               disabled={busy || syncing}
             >
               {t("settings.sync.disconnect")}
             </button>
           </div>
+          {confirmingDisconnect && (
+            <ConfirmDialog
+              title={t("settings.sync.cloudDisconnectConfirmTitle")}
+              message={t("settings.sync.cloudDisconnectConfirmMessage")}
+              confirmLabel={t("settings.sync.disconnect")}
+              onConfirm={disconnect}
+              onClose={() => setConfirmingDisconnect(false)}
+            />
+          )}
           <p
             style={{
               fontSize: 12,
@@ -3469,8 +3547,20 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
             >
               {busy
                 ? t("settings.sync.cloudSaving")
-                : t("settings.sync.cloudSave")}
+                : editing
+                  ? t("common.save")
+                  : t("settings.sync.cloudSave")}
             </button>
+            {configured && editing && (
+              <button
+                type="button"
+                className="s-btn"
+                onClick={cancelEditMode}
+                disabled={busy || testing}
+              >
+                {t("common.cancel")}
+              </button>
+            )}
           </div>
           <p
             style={{
@@ -3732,7 +3822,10 @@ function SyncSection({ onToast }: { onToast: (m: string) => void }) {
 
 /** Which credential fields each built-in kind needs, in display order. Only
  *  string fields — `enabled` is the card's toggle, never a form field. */
-type BuiltinField = Exclude<keyof BuiltinConfig, "enabled">;
+type BuiltinField = Exclude<
+  keyof BuiltinConfig,
+  "enabled" | "icon" | "fieldMapping"
+>;
 const BUILTIN_FIELDS: Record<
   BuiltinKey,
   { key: BuiltinField; password?: boolean; placeholder?: string }[]
@@ -3748,6 +3841,13 @@ const BUILTIN_FIELDS: Record<
   readeck: [{ key: "endpoint" }, { key: "token", password: true }],
   zotero: [{ key: "userId" }, { key: "token", password: true }],
   obsidian: [{ key: "vaultPath" }],
+  notion: [{ key: "token", password: true }, { key: "databaseId" }],
+  siyuan: [
+    { key: "endpoint", placeholder: "http://127.0.0.1:6806" },
+    { key: "token", password: true },
+    { key: "notebookId" },
+    { key: "folderPath", placeholder: "/Papr" },
+  ],
   eagle: [{ key: "endpoint", placeholder: "http://localhost:41595" }],
   ankiconnect: [
     { key: "endpoint", placeholder: "http://127.0.0.1:8765" },
@@ -3771,6 +3871,8 @@ const PICKER_ICONS: IconName[] = [
   "globe",
   "flask",
   "gem",
+  "notion",
+  "siyuan",
   "eagle",
   "terminal",
   "layers",
@@ -3934,12 +4036,17 @@ function IntegrationsSection() {
   const update = (next: IntegrationSettings) => {
     const blob = JSON.stringify(next);
     qc.setQueryData(["integrations"], blob);
+    qc.setQueryData(["setting", "integrations"], blob);
     api
       .setSetting("integrations", blob)
-      .then(() => qc.invalidateQueries({ queryKey: ["integrations"] }))
+      .then(() => {
+        qc.invalidateQueries({ queryKey: ["integrations"] });
+        qc.invalidateQueries({ queryKey: ["setting", "integrations"] });
+      })
       .catch((e) => {
         reportError(e);
         qc.invalidateQueries({ queryKey: ["integrations"] });
+        qc.invalidateQueries({ queryKey: ["setting", "integrations"] });
       });
   };
   /** Apply a change against the *latest* cached blob, not the render that
@@ -4191,16 +4298,22 @@ function BuiltinCard({
       </div>
       {open && (
         <div className="integ-fields">
-          {BUILTIN_FIELDS[idKey].map((f) => (
-            <IntegTextField
-              key={f.key}
-              label={t(`settings.integrations.field.${f.key}`)}
-              password={f.password}
-              placeholder={f.placeholder}
-              value={cfg[f.key]}
-              onCommit={(v) => onChange({ ...cfg, [f.key]: v || undefined })}
-            />
-          ))}
+          {idKey === "notion" ? (
+            <NotionConfigFields cfg={cfg} onChange={onChange} />
+          ) : idKey === "siyuan" ? (
+            <SiYuanConfigFields cfg={cfg} onChange={onChange} />
+          ) : (
+            BUILTIN_FIELDS[idKey].map((f) => (
+              <IntegTextField
+                key={f.key}
+                label={t(`settings.integrations.field.${f.key}`)}
+                password={f.password}
+                placeholder={f.placeholder}
+                value={cfg[f.key]}
+                onCommit={(v) => onChange({ ...cfg, [f.key]: v || undefined })}
+              />
+            ))
+          )}
           <IconPicker
             icon={cfg.icon}
             fallback={meta.icon}
@@ -4212,6 +4325,367 @@ function BuiltinCard({
         </div>
       )}
     </div>
+  );
+}
+
+function notionMappingLabelKey(field: NotionMappingField): string {
+  switch (field) {
+    case "title":
+      return "settings.integrations.notionMapTitle";
+    case "url":
+      return "settings.integrations.notionMapUrl";
+    case "author":
+      return "settings.integrations.notionMapAuthor";
+    case "publishedAt":
+      return "settings.integrations.notionMapPublishedAt";
+    case "summary":
+      return "settings.integrations.notionMapSummary";
+    case "feedTitle":
+      return "settings.integrations.notionMapFeedTitle";
+    case "tags":
+      return "settings.integrations.notionMapTags";
+  }
+}
+
+/** Suggest initial Notion field mappings from a database's property schema. */
+function autoMatchNotionMapping(
+  properties: api.NotionDatabaseProperty[],
+  existing: NotionFieldMapping | undefined,
+): NotionFieldMapping {
+  const next: NotionFieldMapping = { ...(existing ?? {}) };
+  const findByType = (types: string[], nameHints: string[]) => {
+    const byHint = properties.find(
+      (p) =>
+        types.includes(p.propType) &&
+        nameHints.some((h) => p.name.toLowerCase().includes(h)),
+    );
+    return byHint?.name;
+  };
+  if (!next.title) {
+    next.title = properties.find((p) => p.propType === "title")?.name;
+  }
+  if (!next.url) {
+    next.url =
+      findByType(["url"], ["url", "link", "source"]) ??
+      properties.find((p) => p.propType === "url")?.name;
+  }
+  if (!next.author) {
+    next.author = findByType(["rich_text", "select"], ["author", "by", "作者"]);
+  }
+  if (!next.publishedAt) {
+    next.publishedAt =
+      findByType(["date"], ["publish", "date", "time", "发布", "日期"]) ??
+      properties.find((p) => p.propType === "date")?.name;
+  }
+  if (!next.summary) {
+    next.summary = findByType(
+      ["rich_text"],
+      ["summary", "excerpt", "desc", "摘要"],
+    );
+  }
+  if (!next.feedTitle) {
+    next.feedTitle = findByType(
+      ["rich_text", "select"],
+      ["feed", "source", "site", "来源"],
+    );
+  }
+  if (!next.tags) {
+    next.tags =
+      findByType(["multi_select"], ["tag", "label", "topic", "标签"]) ??
+      properties.find((p) => p.propType === "multi_select")?.name;
+  }
+  return next;
+}
+
+/** Notion credentials, database picker, and 7-field property mapping. */
+function NotionConfigFields({
+  cfg,
+  onChange,
+}: {
+  cfg: BuiltinConfig;
+  onChange: (cfg: BuiltinConfig) => void;
+}) {
+  const { t } = useTranslation();
+  const [databases, setDatabases] = useState<api.NotionDatabaseInfo[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const selectedDb = useMemo(
+    () => databases.find((d) => d.id === cfg.databaseId) ?? null,
+    [databases, cfg.databaseId],
+  );
+
+  const loadDatabases = async () => {
+    if (!cfg.token?.trim()) {
+      toast.error(t("error.noNotionToken"));
+      return;
+    }
+    setLoading(true);
+    try {
+      const list = await api.listNotionDatabases(cfg.token);
+      setDatabases(list);
+      if (list.length === 0) {
+        toast.show(t("settings.integrations.notionNoDatabases"));
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const setMappingField = (field: NotionMappingField, value: string) => {
+    const trimmed = value.trim();
+    const next: NotionFieldMapping = { ...(cfg.fieldMapping ?? {}) };
+    if (trimmed) next[field] = trimmed;
+    else delete next[field];
+    const hasAny = Object.values(next).some(Boolean);
+    onChange({ ...cfg, fieldMapping: hasAny ? next : undefined });
+  };
+
+  return (
+    <>
+      <IntegTextField
+        label={t("settings.integrations.field.token")}
+        password
+        placeholder="ntn_…"
+        value={cfg.token}
+        onCommit={(v) => onChange({ ...cfg, token: v || undefined })}
+      />
+      <div className="integ-field">
+        <span>{t("settings.integrations.field.databaseId")}</span>
+        <div className="integ-picker-row">
+          {databases.length > 0 ? (
+            <select
+              className="s-select"
+              aria-label={t("settings.integrations.field.databaseId")}
+              value={cfg.databaseId ?? ""}
+              onChange={(e) => {
+                const dbId = e.target.value || undefined;
+                const picked = databases.find((d) => d.id === dbId);
+                onChange({
+                  ...cfg,
+                  databaseId: dbId,
+                  fieldMapping: picked
+                    ? autoMatchNotionMapping(
+                        picked.properties,
+                        cfg.fieldMapping,
+                      )
+                    : cfg.fieldMapping,
+                });
+              }}
+            >
+              <option value="">
+                {t("settings.integrations.notionSelectDatabase")}
+              </option>
+              {databases.map((db) => (
+                <option key={db.id} value={db.id}>
+                  {db.title}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <IntegInlineInput
+              ariaLabel={t("settings.integrations.field.databaseId")}
+              placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+              value={cfg.databaseId}
+              onCommit={(v) => onChange({ ...cfg, databaseId: v || undefined })}
+            />
+          )}
+          <button
+            type="button"
+            className="s-btn"
+            disabled={loading || !cfg.token?.trim()}
+            onClick={() => void loadDatabases()}
+          >
+            {loading
+              ? t("settings.integrations.loadingTargets")
+              : t("settings.integrations.notionLoadDatabases")}
+          </button>
+        </div>
+      </div>
+
+      <div className="integ-mapping">
+        <div className="integ-mapping-title">
+          {t("settings.integrations.notionMappingTitle")}
+        </div>
+        <div className="integ-mapping-grid">
+          {NOTION_MAPPING_FIELDS.map((field) => {
+            const label = t(notionMappingLabelKey(field));
+            const current = cfg.fieldMapping?.[field] ?? "";
+            const compatibleProps = selectedDb
+              ? selectedDb.properties.filter((p) =>
+                  field === "title"
+                    ? p.propType === "title"
+                    : p.propType !== "title",
+                )
+              : [];
+            return (
+              <div className="integ-mapping-row" key={field}>
+                <span>{label}</span>
+                {selectedDb ? (
+                  <select
+                    className="s-select"
+                    aria-label={label}
+                    value={current}
+                    onChange={(e) => setMappingField(field, e.target.value)}
+                  >
+                    <option value="">
+                      {t("settings.integrations.notionMapSkip")}
+                    </option>
+                    {compatibleProps.map((p) => (
+                      <option key={p.name} value={p.name}>
+                        {p.name} ({p.propType})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <IntegInlineInput
+                    ariaLabel={label}
+                    placeholder={t(
+                      "settings.integrations.notionMapPlaceholder",
+                    )}
+                    value={current || undefined}
+                    onCommit={(v) => setMappingField(field, v)}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+}
+
+/** SiYuan endpoint, token, notebook picker, and optional folder path. */
+function SiYuanConfigFields({
+  cfg,
+  onChange,
+}: {
+  cfg: BuiltinConfig;
+  onChange: (cfg: BuiltinConfig) => void;
+}) {
+  const { t } = useTranslation();
+  const [notebooks, setNotebooks] = useState<api.SiYuanNotebook[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const loadNotebooks = async () => {
+    if (!cfg.token?.trim()) {
+      toast.error(t("error.integrationNotConfigured"));
+      return;
+    }
+    setLoading(true);
+    try {
+      const list = await api.listSiyuanNotebooks(cfg.endpoint, cfg.token);
+      const openList = list.filter((n) => !n.closed);
+      setNotebooks(openList);
+      if (openList.length === 0) {
+        toast.show(t("settings.integrations.siyuanNoNotebooks"));
+      }
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <>
+      <IntegTextField
+        label={t("settings.integrations.field.endpoint")}
+        placeholder="http://127.0.0.1:6806"
+        value={cfg.endpoint}
+        onCommit={(v) => onChange({ ...cfg, endpoint: v || undefined })}
+      />
+      <IntegTextField
+        label={t("settings.integrations.field.token")}
+        password
+        value={cfg.token}
+        onCommit={(v) => onChange({ ...cfg, token: v || undefined })}
+      />
+      <div className="integ-field">
+        <span>{t("settings.integrations.field.notebookId")}</span>
+        <div className="integ-picker-row">
+          {notebooks.length > 0 ? (
+            <select
+              className="s-select"
+              aria-label={t("settings.integrations.field.notebookId")}
+              value={cfg.notebookId ?? ""}
+              onChange={(e) =>
+                onChange({ ...cfg, notebookId: e.target.value || undefined })
+              }
+            >
+              <option value="">
+                {t("settings.integrations.siyuanSelectNotebook")}
+              </option>
+              {notebooks.map((nb) => (
+                <option key={nb.id} value={nb.id}>
+                  {nb.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <IntegInlineInput
+              ariaLabel={t("settings.integrations.field.notebookId")}
+              placeholder="20260101000000-xxxxxxx"
+              value={cfg.notebookId}
+              onCommit={(v) => onChange({ ...cfg, notebookId: v || undefined })}
+            />
+          )}
+          <button
+            type="button"
+            className="s-btn"
+            disabled={loading || !cfg.token?.trim()}
+            onClick={() => void loadNotebooks()}
+          >
+            {loading
+              ? t("settings.integrations.loadingTargets")
+              : t("settings.integrations.siyuanLoadNotebooks")}
+          </button>
+        </div>
+      </div>
+      <IntegTextField
+        label={t("settings.integrations.field.folderPath")}
+        placeholder="/Papr"
+        value={cfg.folderPath}
+        onCommit={(v) => onChange({ ...cfg, folderPath: v || undefined })}
+      />
+    </>
+  );
+}
+
+/** Inline text input without a wrapping `<label>` for picker/mapping rows. */
+function IntegInlineInput({
+  ariaLabel,
+  value,
+  placeholder,
+  onCommit,
+}: {
+  ariaLabel: string;
+  value: string | undefined;
+  placeholder?: string;
+  onCommit: (v: string) => void;
+}) {
+  const [draft, setDraft] = useState(value ?? "");
+  useEffect(() => setDraft(value ?? ""), [value]);
+  const commit = () => {
+    const trimmed = draft.trim();
+    if (trimmed !== (value ?? "")) onCommit(trimmed);
+  };
+  return (
+    <input
+      className="s-text-input"
+      type="text"
+      aria-label={ariaLabel}
+      placeholder={placeholder}
+      {...NO_AUTOCORRECT}
+      value={draft}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
+      }}
+    />
   );
 }
 
@@ -4878,8 +5352,41 @@ function AdvancedSection({ onToast }: { onToast: (m: string) => void }) {
     <>
       <StorageGroup onToast={onToast} />
       <NetworkGroup onToast={onToast} />
+      <CustomScriptsGroup />
       <DangerZone onToast={onToast} />
     </>
+  );
+}
+
+/** Custom Scripts panel — master enable/disable toggle for local script execution. */
+function CustomScriptsGroup() {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const customScriptsSetting = usePersistedSetting<boolean>({
+    settingKey: "custom_scripts_enabled",
+    defaultValue: false,
+    parse: (raw) => raw === "true" || raw === "1",
+    serialize: (v) => (v ? "true" : "false"),
+    afterSave: async () => {
+      await qc.invalidateQueries({ queryKey: ["custom-scripts"] });
+    },
+  });
+
+  return (
+    <div className="settings-group">
+      <h3 className="settings-group-title">
+        {t("settings.advanced.customScriptsTitle")}
+      </h3>
+      <Row
+        label={t("settings.advanced.customScriptsEnabled")}
+        desc={t("settings.advanced.customScriptsEnabledDesc")}
+      >
+        <Toggle
+          checked={customScriptsSetting.value}
+          onChange={(v) => void customScriptsSetting.commit(v)}
+        />
+      </Row>
+    </div>
   );
 }
 

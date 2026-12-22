@@ -22,7 +22,8 @@
     "clearFilters": "フィルターをクリア",
     "loadingMore": "さらに読み込み中…",
     "loadMoreError": "続きを読み込めませんでした。",
-    "skipToContent": "メインコンテンツへスキップ"
+    "skipToContent": "メインコンテンツへスキップ",
+    "edit": "編集"
   },
   "crash": {
     "title": "問題が発生しました",
@@ -227,7 +228,12 @@
     "htmlRecipeHeading": "HTML セレクター設定",
     "htmlRecipeHint": "サイトの構造が変わった場合に URL や CSS セレクターを修正できます。保存するとキャッシュヘッダーがリセットされ、次回更新時に再抽出されます。",
     "htmlRecipeLoading": "セレクター設定を読み込み中…",
-    "htmlPreviewButton": "プレビュー"
+    "htmlPreviewButton": "プレビュー",
+    "scriptHeading": "カスタムスクリプト",
+    "scriptHint": "スクリプトファイル、CLI 引数、またはタイムアウトを更新します。保存すると過去の取得エラーがクリアされ、次回の更新から新しい設定が使われます。",
+    "scriptLoading": "スクリプト設定を読み込み中…",
+    "scriptDisabledBanner": "カスタムスクリプトは現在無効になっています。スクリプト設定をテスト・更新するには「設定 → 詳細」で再度有効にしてください。",
+    "scriptMissingOption": "{{name}}（見つかりません）"
   },
   "explore": {
     "searchPlaceholder": "ディレクトリを検索…",
@@ -469,7 +475,13 @@
       "emailTo": "送信先メール（カンマ区切り）",
       "emailBadge": "メール",
       "ok": "配信済み",
-      "failed": "配信失敗"
+      "failed": "配信失敗",
+      "noWebhooksHint": "カスタム Webhook が未設定です。連携設定で追加するとブリーフィングを自動配信できます。",
+      "setupWebhook": "Webhook を設定",
+      "smtpReady": "SMTP 有効",
+      "smtpDisabledHint": "設定で SMTP メール配信が無効になっています。SMTP を設定するまでメールは送信されません。",
+      "configureSmtp": "SMTP を設定",
+      "smtpDisabledSaveWarn": "スケジュールを保存しましたが、SMTP が無効なためメールは送信されません。"
     },
     "smtp": {
       "title": "メール配信 (SMTP)",
@@ -484,7 +496,10 @@
       "test": "テストメール送信",
       "testTo": "テスト送信先メール",
       "testOk": "テストメールを送信しました"
-    }
+    },
+    "exportingAudioProgress": "書き出し中 {{current}}/{{total}}…",
+    "revealAudioFile": "ファイルを表示",
+    "openTtsSettings": "TTS 設定"
   },
   "reader": {
     "fullTextExtracted": "全文を抽出しました",
@@ -604,6 +619,7 @@
     "podcastViewMode": "エピソード表示",
     "podcastShowNotes": "ショーノート",
     "podcastTranscript": "書き起こし",
+    "podcastTabTranscript": "文字起こし",
     "podcastLoadTranscript": "書き起こしを読み込む",
     "podcastLoadingTranscript": "読み込み中…",
     "podcastTranscriptSearch": "書き起こしを検索…",
@@ -1091,7 +1107,10 @@
       "cloudNeverSynced": "未同期",
       "cloudSyncUpToDate": "すでに最新です",
       "cloudSyncDone": "クラウド同期が完了しました · {{changes}} 件の変更を適用",
-      "cloudHint": "軽量な JSONL メタデータのみを同期します。記事 HTML、全文検索インデックス、埋め込みキャッシュ、認証情報は送信されません。"
+      "cloudHint": "軽量な JSONL メタデータのみを同期します。記事 HTML、全文検索インデックス、埋め込みキャッシュ、認証情報は送信されません。",
+      "cloudEdit": "編集",
+      "cloudDisconnectConfirmTitle": "クラウド同期を切断しますか？",
+      "cloudDisconnectConfirmMessage": "この端末に保存されているクラウド同期フォルダまたは WebDAV の認証情報と同期状態が消去されます。ローカルのフィードや記事は保持されます。"
     },
     "integrations": {
       "general": "一般",
@@ -1197,6 +1216,9 @@
         "collection": "コレクション",
         "userId": "ユーザー ID",
         "vaultPath": "Vault パス",
+        "databaseId": "データベース",
+        "notebookId": "ノートブック",
+        "folderPath": "フォルダーパス",
         "deckName": "デッキ名",
         "noteType": "ノートタイプ"
       },
@@ -1235,6 +1257,33 @@
         "desc": "Vault にノートを書き込む"
       },
       "obsidianHint": "ローカル Vault フォルダーの絶対パス。保存のたびに frontmatter 付き Markdown ノートを書き込みます。",
+      "notion": {
+        "name": "Notion",
+        "desc": "Notion データベースに保存"
+      },
+      "notionHint": "Notion の内部インテグレーションを作成し、対象データベースに共有してからトークンを貼り付けてください。認証情報はこの端末のみに保存されます。",
+      "notionLoadDatabases": "データベースを読み込む",
+      "notionSelectDatabase": "データベースを選択…",
+      "notionNoDatabases": "この Notion インテグレーションに共有されたデータベースがありません",
+      "notionMappingTitle": "プロパティのマッピング",
+      "notionMapTitle": "タイトル",
+      "notionMapUrl": "URL",
+      "notionMapAuthor": "著者",
+      "notionMapPublishedAt": "公開日",
+      "notionMapSummary": "要約",
+      "notionMapFeedTitle": "ソースフィード",
+      "notionMapTags": "タグ",
+      "notionMapSkip": "— 既定 / スキップ —",
+      "notionMapPlaceholder": "プロパティ名",
+      "siyuan": {
+        "name": "SiYuan Note",
+        "desc": "SiYuan Note に保存"
+      },
+      "siyuanHint": "ローカルの SiYuan（既定 http://127.0.0.1:6806）またはリモートサーバーに「設定 → バージョン情報」の API トークンで接続します。認証情報はこの端末のみに保存されます。",
+      "siyuanLoadNotebooks": "ノートブックを読み込む",
+      "siyuanSelectNotebook": "ノートブックを選択…",
+      "siyuanNoNotebooks": "SiYuan に開いているノートブックが見つかりません",
+      "loadingTargets": "読み込み中…",
       "eagle": {
         "name": "Eagle",
         "desc": "画像を Eagle に保存"
@@ -1511,7 +1560,10 @@
       "translateLangDesc": "記事を翻訳する既定の言語。既定では UI 言語に従います。閲覧画面で記事ごとに一時的に切り替え可能",
       "translateLangLabel": "翻訳言語",
       "dedupMaxCandidates": "AI 重複排除の候補上限",
-      "dedupMaxCandidatesDesc": "1 回の重複排除で分析する未読記事の最大数（10〜1000）"
+      "dedupMaxCandidatesDesc": "1 回の重複排除で分析する未読記事の最大数（10〜1000）",
+      "customScriptsTitle": "カスタムスクリプト",
+      "customScriptsEnabled": "カスタムスクリプトフィードを有効にする",
+      "customScriptsEnabledDesc": "カスタムスクリプトフィードの更新やプレビュー時に、スクリプトフォルダ内のローカルスクリプトを実行できるようにします"
     },
     "about": {
       "tagline": "静かな紙のような RSS リーダー",
@@ -1584,7 +1636,25 @@
       "semanticScope": "インデックス範囲",
       "semanticScope90d": "過去 90 日",
       "semanticScope365d": "過去 1 年",
-      "semanticScopeAll": "すべての記事"
+      "semanticScopeAll": "すべての記事",
+      "ttsTitle": "ブリーフィング音声書き出し (TTS)",
+      "ttsDesc": "AI ブリーフィングを WAV 音声ファイルとして書き出す際の音声合成を設定します。",
+      "ttsMode": "音声エンジン",
+      "ttsModeAuto": "自動（クラウド設定時はクラウド、未設定時は OS 音声）",
+      "ttsModeCloud": "クラウド TTS（OpenAI 互換）",
+      "ttsModeOs": "OS 音声のみ",
+      "ttsApiKey": "TTS API キー",
+      "ttsApiKeyDesc": "任意の専用キー。空欄でプライマリに OpenAI が選ばれている場合は自動的に引き継ぎます。",
+      "ttsShowKey": "API キーを表示",
+      "ttsHideKey": "API キーを隠す",
+      "ttsBaseUrl": "TTS ベース URL",
+      "ttsBaseUrlDesc": "OpenAI 互換の /audio/speech エンドポイントのベース URL。",
+      "ttsModel": "TTS モデル",
+      "ttsVoice": "音声",
+      "ttsSourceDedicated": "現在のソース：専用クラウド TTS キー",
+      "ttsSourceInherited": "現在のソース：プライマリ OpenAI 設定を継承",
+      "ttsSourceOs": "現在のソース：OS 標準の音声合成",
+      "ttsSourceMissingKey": "クラウド TTS モードには TTS API キー、またはプライマリ OpenAI 設定が必要です。"
     }
   },
   "sidebar": {
@@ -1735,6 +1805,11 @@
     "imageCopyUnsupported": "このブラウザーでは画像のクリップボードコピーに対応していません",
     "imageCopyPermissionDenied": "クリップボードへのアクセスが拒否されました",
     "obsidianNoteExists": "同じ名前のノートが Vault に既に存在します",
+    "notionFailed": "Notion への保存に失敗しました: {{detail}}",
+    "notionRateLimited": "Notion API のレート制限に達しました — しばらくしてから再試行してください",
+    "siyuanUnreachable": "SiYuan に接続できませんでした — SiYuan が起動しているか確認してください",
+    "siyuanTimeout": "SiYuan へのリクエストがタイムアウトしました",
+    "siyuanFailed": "SiYuan への保存に失敗しました: {{detail}}",
     "aiEmptyResponse": "プロバイダが空の要約を返しました — モデルとプロンプトを確認してください",
     "parserDisabled": "このリンクは内蔵パーサーで処理されますが、対応するパーサーが無効です。設定 → パーサー で有効にしてください。",
     "parserUnknown": "不明なパーサーです。",
@@ -1797,7 +1872,10 @@
     "asrDecodeFailed": "ポッドキャスト音声のデコードに失敗しました: {{detail}}",
     "asrModelDownloadFailed": "ローカル ASR モデルのダウンロードに失敗しました: {{detail}}",
     "asrUnsupportedPlatform": "このプラットフォームではローカル CrispASR が利用できません — 「設定 → ポッドキャストとリスニング」でクラウド API に切り替えてください",
-    "asrEmptyTranscript": "音声からテキストを検出できませんでした"
+    "asrEmptyTranscript": "音声からテキストを検出できませんでした",
+    "ttsNoOsEngine": "ローカル音声エンジン（espeak-ng / espeak / pico2wave）が見つかりません。インストールするか、設定 → AI でクラウド TTS を設定してください。",
+    "ttsCloudFailed": "クラウド TTS の書き出しに失敗しました：{{detail}}",
+    "ttsCloudKeyMissing": "クラウド TTS が選択されていますが、TTS API キーが未設定です。設定 → AI で追加してください。"
   },
   "highlights": {
     "toolbarLabel": "ハイライトの色",
@@ -1831,13 +1909,20 @@
     "exportCopy": "Markdown をコピー",
     "exportSave": ".md ファイルとして保存…",
     "exportObsidian": "Obsidian ボールトへ送信",
+    "exportNotion": "Notion へ送信",
+    "exportSiyuan": "SiYuan へ送信",
     "exportAnki": "Anki へエクスポート",
     "exportCopied": "{{count}}件のハイライトを Markdown でコピーしました",
     "exportSaved": "{{count}}件のハイライトを Markdown で保存しました",
     "exportObsidianDone": "{{count}}件のハイライトを {{file}} に書き出しました",
+    "exportNotionDone": "{{count}}件のハイライトを Notion へエクスポートしました",
+    "exportNotionDoneWithLink": "{{count}}件のハイライトを Notion へエクスポートしました — {{url}}",
+    "exportSiyuanDone": "{{count}}件のハイライトを SiYuan（{{path}}）へエクスポートしました",
     "exportAnkiDone": "Anki に {{added}}枚のカードを追加しました",
     "exportAnkiDoneWithDuplicates": "Anki に {{added}}枚追加しました（重複 {{duplicates}}件をスキップ）",
     "obsidianNoVault": "先に 設定 → 連携 で Obsidian ボールトのパスを設定してください",
+    "notionNotConfigured": "先に 設定 → 連携 で Notion のトークンとデータベースを設定してください",
+    "siyuanNotConfigured": "先に 設定 → 連携 で SiYuan のトークンとノートブックを設定してください",
     "ankiNotEnabled": "先に 設定 → 連携 で AnkiConnect を有効にしてください",
     "randomWalkTitle": "ランダムウォーク",
     "randomWalkShuffle": "シャッフル",
@@ -2116,7 +2201,11 @@
       "timeout": "タイムアウト",
       "parse_error": "解析エラー",
       "network_error": "ネットワークエラー"
-    }
+    },
+    "openFeed": "フィードを開く",
+    "openFeedAria": "{{title}} を開く",
+    "editFeed": "フィードを編集",
+    "editFeedAria": "{{title}} を編集"
   },
   "quotePoster": {
     "title": "引用ポスタースタジオ",

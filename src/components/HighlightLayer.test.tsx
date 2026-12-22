@@ -22,6 +22,11 @@ const h = vi.hoisted(() => ({
   setHighlightColor: vi.fn(async () => {}),
   deleteHighlight: vi.fn(async () => {}),
   createHighlight: vi.fn(async () => 1),
+  getSetting: vi.fn<(k: string) => Promise<string | null>>(async () => null),
+  exportHighlightsNotion: vi.fn(async () => ({
+    url: "https://notion.so/page-123",
+  })),
+  exportHighlightsSiyuan: vi.fn(async () => "/Papr/Test - Highlights"),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -33,6 +38,9 @@ vi.mock("../api", async (importOriginal) => {
     setHighlightColor: h.setHighlightColor,
     deleteHighlight: h.deleteHighlight,
     createHighlight: h.createHighlight,
+    getSetting: h.getSetting,
+    exportHighlightsNotion: h.exportHighlightsNotion,
+    exportHighlightsSiyuan: h.exportHighlightsSiyuan,
   };
 });
 
@@ -45,6 +53,13 @@ beforeEach(async () => {
   h.setHighlightColor.mockReset().mockResolvedValue(undefined);
   h.deleteHighlight.mockReset().mockResolvedValue(undefined);
   h.createHighlight.mockReset().mockResolvedValue(1);
+  h.getSetting.mockReset().mockResolvedValue(null);
+  h.exportHighlightsNotion
+    .mockReset()
+    .mockResolvedValue({ url: "https://notion.so/page-123" });
+  h.exportHighlightsSiyuan
+    .mockReset()
+    .mockResolvedValue("/Papr/Test - Highlights");
 });
 
 afterEach(() => {
@@ -622,5 +637,112 @@ describe("HighlightLayer", () => {
       expect(container.querySelector('mark[data-hl="61"]')).toBeTruthy();
     });
     window.getSelection()?.removeAllRanges();
+  });
+
+  it("shows disabled Notion and SiYuan menu items with tooltips when unconfigured and exports when configured", async () => {
+    const html = "<p>Hello world today.</p>";
+    const single: Highlight = {
+      id: 9,
+      articleId: 1,
+      quote: "world",
+      prefix: "Hello ",
+      suffix: " today.",
+      textOffset: 6,
+      color: "yellow",
+      note: "Takeaway",
+      createdAt: "2026-12-22T00:00:00Z",
+    };
+
+    const { container } = renderLayer([single], html);
+    const trigger = await waitFor(() => {
+      const btn = container.querySelector<HTMLButtonElement>(
+        ".hl-export-wrap > button",
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+
+    // Unconfigured: both items disabled with guidance tooltips.
+    fireEvent.click(trigger);
+    await waitFor(() => {
+      const items = container.querySelectorAll<HTMLButtonElement>(
+        ".hl-export-menu .ctx-item",
+      );
+      expect(items).toHaveLength(5);
+      expect(items[3].disabled).toBe(true);
+      expect(items[3].title).toContain("Notion");
+      expect(items[4].disabled).toBe(true);
+      expect(items[4].title).toContain("SiYuan");
+    });
+
+    // Close menu, configure both Notion and SiYuan, then reopen and export.
+    fireEvent.click(trigger);
+    h.getSetting.mockResolvedValue(
+      JSON.stringify({
+        builtins: {
+          notion: {
+            enabled: true,
+            token: "ntn_tok",
+            databaseId: "db-42",
+            fieldMapping: { title: "Name" },
+          },
+          siyuan: {
+            enabled: true,
+            endpoint: "http://127.0.0.1:6806",
+            token: "sy_tok",
+            notebookId: "nb-1",
+            folderPath: "/Papr",
+          },
+        },
+      }),
+    );
+
+    fireEvent.click(trigger);
+    await waitFor(() => {
+      const items = container.querySelectorAll<HTMLButtonElement>(
+        ".hl-export-menu .ctx-item",
+      );
+      expect(items[3].disabled).toBe(false);
+      expect(items[4].disabled).toBe(false);
+    });
+
+    fireEvent.click(
+      container.querySelectorAll<HTMLButtonElement>(
+        ".hl-export-menu .ctx-item",
+      )[3],
+    );
+    await waitFor(() =>
+      expect(h.exportHighlightsNotion).toHaveBeenCalledWith(
+        expect.objectContaining({
+          token: "ntn_tok",
+          databaseId: "db-42",
+          content: expect.stringContaining("> world"),
+        }),
+      ),
+    );
+
+    fireEvent.click(trigger);
+    await waitFor(() => {
+      const items = container.querySelectorAll<HTMLButtonElement>(
+        ".hl-export-menu .ctx-item",
+      );
+      expect(items[4].disabled).toBe(false);
+    });
+    fireEvent.click(
+      container.querySelectorAll<HTMLButtonElement>(
+        ".hl-export-menu .ctx-item",
+      )[4],
+    );
+    await waitFor(() =>
+      expect(h.exportHighlightsSiyuan).toHaveBeenCalledWith(
+        expect.objectContaining({
+          endpoint: "http://127.0.0.1:6806",
+          token: "sy_tok",
+          notebookId: "nb-1",
+          folderPath: "/Papr",
+          content: expect.stringContaining("> world"),
+        }),
+      ),
+    );
   });
 });

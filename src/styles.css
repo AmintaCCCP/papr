@@ -1174,11 +1174,8 @@ button.art:focus-visible {
   border-color: var(--accent);
 }
 .bulk-action-bar {
-  position: absolute;
-  left: 10px;
-  right: 10px;
-  bottom: 12px;
-  z-index: 20;
+  flex: none;
+  margin: 8px 10px;
   background: var(--panel);
   border: 1px solid var(--hair);
   border-radius: 10px;
@@ -3632,7 +3629,7 @@ button.art:focus-visible {
   font-size: 12px;
   color: var(--muted);
 }
-.briefing-field input,
+.briefing-field input:not([type="checkbox"]),
 .briefing-field select {
   height: 30px;
   padding: 0 8px;
@@ -3644,11 +3641,19 @@ button.art:focus-visible {
 }
 .briefing-field-check {
   display: inline-flex;
+  flex-direction: row;
   align-items: center;
   gap: 8px;
   font-size: 12px;
   color: var(--ink);
   cursor: pointer;
+}
+.briefing-field-check input[type="checkbox"] {
+  width: auto;
+  height: auto;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
 }
 .briefing-delivery-fields {
   display: flex;
@@ -3656,6 +3661,49 @@ button.art:focus-visible {
   gap: 10px;
   padding-top: 8px;
   border-top: 1px solid var(--hair);
+}
+.briefing-delivery-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  background: var(--panel-2);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.briefing-delivery-hint.ok {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.briefing-delivery-hint.warn {
+  border-color: var(--danger);
+  color: var(--ink);
+}
+.briefing-delivery-hint-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.briefing-tts-key-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+.briefing-tts-key-row .s-text-input {
+  flex: 1;
+  min-width: 0;
+}
+.briefing-tts-status {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
 }
 .briefing-webhook-chips {
   display: flex;
@@ -3671,7 +3719,8 @@ button.art:focus-visible {
   font-size: 12px;
   cursor: pointer;
 }
-.briefing-chip.on {
+.briefing-chip.on,
+.briefing-chip.active {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-ink);
@@ -8673,6 +8722,52 @@ svg.spinning {
   letter-spacing: 0.05em;
 }
 .integ-field .s-text-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+.integ-picker-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.integ-picker-row .s-select,
+.integ-picker-row .s-text-input {
+  flex: 1;
+  min-width: 0;
+}
+.integ-picker-row .s-btn {
+  flex-shrink: 0;
+}
+.integ-mapping {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hair);
+}
+.integ-mapping-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--muted-2);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.integ-mapping-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+.integ-mapping-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.integ-mapping-row span {
+  font-size: 11px;
+  color: var(--muted);
+}
+.integ-mapping-row .s-select,
+.integ-mapping-row .s-text-input {
   width: 100%;
   box-sizing: border-box;
 }
@@ -13842,6 +13937,23 @@ mark.hl-mark-pulse {
   line-height: 1.4;
   word-break: break-word;
   overflow-wrap: anywhere;
+}
+.feed-health-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.feed-health-row-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 7px;
+  min-width: 26px;
+  min-height: 26px;
+  gap: 4px;
+  font-size: 11.5px;
 }
 
 /* ── Quote Poster Studio modal (single-pane .settings-window override) ──── */

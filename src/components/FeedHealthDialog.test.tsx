@@ -340,4 +340,35 @@ describe("FeedHealthDialog", () => {
     expect(contentBody).toMatch(/flex:\s*1\s+1\s+auto\b/);
     expect(contentBody).toMatch(/min-height:\s*0\b/);
   });
+
+  it("exposes per-row Open and Edit actions without toggling the row selection checkbox", async () => {
+    const onClose = vi.fn();
+    const onEditFeed = vi.fn();
+    const onOpenFeed = vi.fn();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { findByText, getByLabelText, getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <FeedHealthDialog
+          onClose={onClose}
+          onEditFeed={onEditFeed}
+          onOpenFeed={onOpenFeed}
+        />
+      </QueryClientProvider>,
+    );
+
+    await findByText("Gone Blog");
+
+    const checkbox = getByLabelText("Gone Blog") as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+
+    fireEvent.click(getByRole("button", { name: "Open Gone Blog" }));
+    expect(onOpenFeed).toHaveBeenCalledWith(1);
+    expect(checkbox.checked).toBe(false);
+
+    fireEvent.click(getByRole("button", { name: "Edit Gone Blog" }));
+    expect(onEditFeed).toHaveBeenCalledWith(1);
+    expect(checkbox.checked).toBe(false);
+  });
 });

@@ -1157,6 +1157,53 @@ export const exportHighlightsObsidian = (
     content,
   });
 
+export interface NotionDatabaseProperty {
+  name: string;
+  propType: string;
+}
+
+export interface NotionDatabaseInfo {
+  id: string;
+  title: string;
+  properties: NotionDatabaseProperty[];
+}
+
+export interface SiYuanNotebook {
+  id: string;
+  name: string;
+  closed: boolean;
+}
+
+export const listNotionDatabases = (token: string) =>
+  invoke<NotionDatabaseInfo[]>("list_notion_databases", { token });
+
+export const exportHighlightsNotion = (args: {
+  token: string;
+  databaseId: string;
+  title: string;
+  content: string;
+  url?: string | null;
+  fieldMapping?: Record<string, string | undefined>;
+}) => invoke<RunIntegrationOutcome>("export_highlights_notion", args);
+
+export const listSiyuanNotebooks = (
+  endpoint: string | undefined,
+  token: string,
+) =>
+  invoke<SiYuanNotebook[]>("list_siyuan_notebooks", {
+    endpoint: endpoint || null,
+    token,
+  });
+
+export const exportHighlightsSiyuan = (args: {
+  endpoint?: string | null;
+  token: string;
+  notebookId: string;
+  folderPath?: string | null;
+  title: string;
+  content: string;
+}) => invoke<string>("export_highlights_siyuan", args);
+
 export interface AnkiHighlightPayload {
   id: number;
   quote: string;
@@ -1178,7 +1225,6 @@ export const exportHighlightsAnkiConnect = (args: {
     noteType: args.noteType ?? null,
     highlights: args.highlights,
   });
-
 // ── newsletter sources (IMAP-polled email newsletters) ──
 export const addNewsletterSource = (input: NewsletterInput) =>
   invoke<Feed>("add_newsletter_source", { input });

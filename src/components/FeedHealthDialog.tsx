@@ -22,6 +22,8 @@ import Icon from "./Icon";
 
 interface Props {
   onClose: () => void;
+  onEditFeed?: (feedId: number) => void;
+  onOpenFeed?: (feedId: number) => void;
 }
 
 const TABS: FeedHealthCategory[] = [
@@ -55,7 +57,11 @@ function formatLagDuration(minutes: number | null): string {
   return `${days}d`;
 }
 
-export default function FeedHealthDialog({ onClose }: Props) {
+export default function FeedHealthDialog({
+  onClose,
+  onEditFeed,
+  onOpenFeed,
+}: Props) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const actions = useArticleActions();
@@ -681,6 +687,42 @@ export default function FeedHealthDialog({ onClose }: Props) {
                               </div>
                             )}
                           </div>
+                          {(onOpenFeed || onEditFeed) && (
+                            <div className="feed-health-row-actions">
+                              {onOpenFeed && (
+                                <button
+                                  type="button"
+                                  className="s-btn feed-health-row-action"
+                                  title={t("feedHealth.openFeed")}
+                                  aria-label={t("feedHealth.openFeedAria", {
+                                    title: item.title,
+                                  })}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenFeed(item.id);
+                                  }}
+                                >
+                                  <Icon name="open" size={12} />
+                                </button>
+                              )}
+                              {onEditFeed && (
+                                <button
+                                  type="button"
+                                  className="s-btn feed-health-row-action"
+                                  title={t("feedHealth.editFeed")}
+                                  aria-label={t("feedHealth.editFeedAria", {
+                                    title: item.title,
+                                  })}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onEditFeed(item.id);
+                                  }}
+                                >
+                                  <Icon name="settings" size={12} />
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </li>
                       );
                     })}

@@ -22,7 +22,8 @@
     "clearFilters": "Clear filters",
     "loadingMore": "Loading more…",
     "loadMoreError": "Couldn’t load more items.",
-    "skipToContent": "Skip to main content"
+    "skipToContent": "Skip to main content",
+    "edit": "Edit"
   },
   "crash": {
     "title": "Something went wrong",
@@ -227,7 +228,12 @@
     "htmlRecipeHeading": "HTML selector recipe",
     "htmlRecipeHint": "Update the page URL or CSS selectors when a site changes its markup. Saving clears cached headers so the next refresh re-runs extraction.",
     "htmlRecipeLoading": "Loading selector recipe…",
-    "htmlPreviewButton": "Preview"
+    "htmlPreviewButton": "Preview",
+    "scriptHeading": "Custom script",
+    "scriptHint": "Update the script file, CLI arguments, or timeout. Saving clears previous fetch errors so the next refresh uses the updated settings.",
+    "scriptLoading": "Loading script configuration…",
+    "scriptDisabledBanner": "Custom scripts are currently disabled. Re-enable them in Settings → Advanced to test or update script settings.",
+    "scriptMissingOption": "{{name}} (missing)"
   },
   "explore": {
     "searchPlaceholder": "Search the directory…",
@@ -469,7 +475,13 @@
       "emailTo": "Email recipients (comma-separated)",
       "emailBadge": "Email",
       "ok": "Delivered",
-      "failed": "Delivery failed"
+      "failed": "Delivery failed",
+      "noWebhooksHint": "No custom webhooks configured yet. Add one in Integrations to push briefings automatically.",
+      "setupWebhook": "Set Up Webhook",
+      "smtpReady": "SMTP ready",
+      "smtpDisabledHint": "SMTP email delivery is disabled in Settings. Email targets won’t be sent until SMTP is configured.",
+      "configureSmtp": "Configure SMTP",
+      "smtpDisabledSaveWarn": "Schedule saved, but SMTP is currently disabled so emails won’t be sent."
     },
     "smtp": {
       "title": "Email delivery (SMTP)",
@@ -484,7 +496,10 @@
       "test": "Send test email",
       "testTo": "Test recipient email",
       "testOk": "Test email sent"
-    }
+    },
+    "exportingAudioProgress": "Exporting {{current}}/{{total}}…",
+    "revealAudioFile": "Reveal",
+    "openTtsSettings": "TTS Settings"
   },
   "reader": {
     "fullTextExtracted": "Full text extracted",
@@ -604,6 +619,7 @@
     "podcastViewMode": "Episode view",
     "podcastShowNotes": "Show Notes",
     "podcastTranscript": "Transcript",
+    "podcastTabTranscript": "Transcript",
     "podcastLoadTranscript": "Load transcript",
     "podcastLoadingTranscript": "Loading…",
     "podcastTranscriptSearch": "Search transcript…",
@@ -1091,7 +1107,10 @@
       "cloudNeverSynced": "Not synced yet",
       "cloudSyncUpToDate": "Already up to date",
       "cloudSyncDone": "Cloud sync complete · {{changes}} changes applied",
-      "cloudHint": "Only compact JSONL metadata is synced — article HTML, FTS indexes, embeddings, and credentials are never uploaded. Runs automatically on feed refresh."
+      "cloudHint": "Only compact JSONL metadata is synced — article HTML, FTS indexes, embeddings, and credentials are never uploaded. Runs automatically on feed refresh.",
+      "cloudEdit": "Edit",
+      "cloudDisconnectConfirmTitle": "Disconnect cloud sync?",
+      "cloudDisconnectConfirmMessage": "This clears your saved cloud sync folder or WebDAV credentials and sync state on this device. Your local feeds and articles are kept."
     },
     "integrations": {
       "general": "General",
@@ -1197,6 +1216,9 @@
         "collection": "Collection",
         "userId": "User ID",
         "vaultPath": "Vault path",
+        "databaseId": "Database",
+        "notebookId": "Notebook",
+        "folderPath": "Folder path",
         "deckName": "Deck name",
         "noteType": "Note type"
       },
@@ -1235,6 +1257,33 @@
         "desc": "Write a note into your vault"
       },
       "obsidianHint": "Absolute path of the local vault folder; each save writes a Markdown note with frontmatter.",
+      "notion": {
+        "name": "Notion",
+        "desc": "Save to a Notion database"
+      },
+      "notionHint": "Create an internal Notion integration, share your target database with it, then paste the token here. Credentials stay local on this device.",
+      "notionLoadDatabases": "Load databases",
+      "notionSelectDatabase": "Select a database…",
+      "notionNoDatabases": "No databases shared with this Notion integration",
+      "notionMappingTitle": "Property mapping",
+      "notionMapTitle": "Title",
+      "notionMapUrl": "URL",
+      "notionMapAuthor": "Author",
+      "notionMapPublishedAt": "Published date",
+      "notionMapSummary": "Summary",
+      "notionMapFeedTitle": "Source feed",
+      "notionMapTags": "Tags",
+      "notionMapSkip": "— Default / skip —",
+      "notionMapPlaceholder": "Property name",
+      "siyuan": {
+        "name": "SiYuan Note",
+        "desc": "Save to SiYuan Note"
+      },
+      "siyuanHint": "Connects to local SiYuan (default http://127.0.0.1:6806) or a remote server with your API token from Settings → About. Credentials stay local on this device.",
+      "siyuanLoadNotebooks": "Load notebooks",
+      "siyuanSelectNotebook": "Select a notebook…",
+      "siyuanNoNotebooks": "No open notebooks found in SiYuan",
+      "loadingTargets": "Loading…",
       "eagle": {
         "name": "Eagle",
         "desc": "Save images to Eagle"
@@ -1511,7 +1560,10 @@
       "translateLangDesc": "Default language articles are translated into. Defaults to the interface language; switchable per article from the reader",
       "translateLangLabel": "Translation language",
       "dedupMaxCandidates": "AI dedup candidate cap",
-      "dedupMaxCandidatesDesc": "Max unread articles analysed per dedup run (10-1000)"
+      "dedupMaxCandidatesDesc": "Max unread articles analysed per dedup run (10-1000)",
+      "customScriptsTitle": "Custom Scripts",
+      "customScriptsEnabled": "Enable custom script feeds",
+      "customScriptsEnabledDesc": "Allow Papr to run local scripts from the scripts folder when refreshing or previewing custom script feeds"
     },
     "about": {
       "tagline": "A quiet, paper-like RSS reader",
@@ -1584,7 +1636,25 @@
       "semanticScope": "Index scope",
       "semanticScope90d": "Last 90 days",
       "semanticScope365d": "Last year",
-      "semanticScopeAll": "All articles"
+      "semanticScopeAll": "All articles",
+      "ttsTitle": "Spoken briefing audio (TTS)",
+      "ttsDesc": "Configure text-to-speech used when exporting AI briefings as WAV audio files.",
+      "ttsMode": "Speech engine",
+      "ttsModeAuto": "Auto (Cloud if configured, else OS)",
+      "ttsModeCloud": "Cloud TTS (OpenAI-compatible)",
+      "ttsModeOs": "OS speech only",
+      "ttsApiKey": "TTS API key",
+      "ttsApiKeyDesc": "Optional dedicated key. Leave blank to inherit the Primary OpenAI key when OpenAI is selected.",
+      "ttsShowKey": "Show API key",
+      "ttsHideKey": "Hide API key",
+      "ttsBaseUrl": "TTS Base URL",
+      "ttsBaseUrlDesc": "OpenAI-compatible /audio/speech endpoint base URL.",
+      "ttsModel": "TTS model",
+      "ttsVoice": "Voice",
+      "ttsSourceDedicated": "Active source: dedicated Cloud TTS key",
+      "ttsSourceInherited": "Active source: inherited from Primary OpenAI provider",
+      "ttsSourceOs": "Active source: host OS speech synthesizer",
+      "ttsSourceMissingKey": "Cloud TTS requires a TTS API key or an OpenAI Primary slot."
     }
   },
   "sidebar": {
@@ -1735,6 +1805,11 @@
     "imageCopyUnsupported": "This browser doesn't support copying images to the clipboard",
     "imageCopyPermissionDenied": "Clipboard permission was denied",
     "obsidianNoteExists": "A note with this name already exists in the vault",
+    "notionFailed": "Notion save failed: {{detail}}",
+    "notionRateLimited": "Notion API rate limit reached — try again in a moment",
+    "siyuanUnreachable": "Could not connect to SiYuan — make sure SiYuan is running",
+    "siyuanTimeout": "Request to SiYuan timed out",
+    "siyuanFailed": "SiYuan save failed: {{detail}}",
     "aiEmptyResponse": "The provider returned an empty summary — check the model and prompt",
     "parserDisabled": "This link is handled by a built-in parser that is disabled — enable it in Settings → Parsers.",
     "parserUnknown": "Unknown parser.",
@@ -1797,7 +1872,10 @@
     "asrDecodeFailed": "Could not decode podcast audio: {{detail}}",
     "asrModelDownloadFailed": "Could not download the local ASR model: {{detail}}",
     "asrUnsupportedPlatform": "Local CrispASR binary is not available for this platform — switch to Cloud API in Settings → Podcast & Listen",
-    "asrEmptyTranscript": "Audio transcription returned no speech"
+    "asrEmptyTranscript": "Audio transcription returned no speech",
+    "ttsNoOsEngine": "No local speech engine found (espeak-ng, espeak, or pico2wave). Install one or configure Cloud TTS in Settings → AI.",
+    "ttsCloudFailed": "Cloud TTS export failed: {{detail}}",
+    "ttsCloudKeyMissing": "Cloud TTS is selected, but no TTS API key is configured. Add one in Settings → AI."
   },
   "highlights": {
     "toolbarLabel": "Highlight color",
@@ -1831,13 +1909,20 @@
     "exportCopy": "Copy Markdown",
     "exportSave": "Save as .md file…",
     "exportObsidian": "Send to Obsidian vault",
+    "exportNotion": "Send to Notion",
+    "exportSiyuan": "Send to SiYuan",
     "exportAnki": "Export to Anki",
     "exportCopied": "Copied {{count}} highlights as Markdown",
     "exportSaved": "Saved {{count}} highlights to Markdown",
     "exportObsidianDone": "Exported {{count}} highlights to {{file}}",
+    "exportNotionDone": "Exported {{count}} highlights to Notion",
+    "exportNotionDoneWithLink": "Exported {{count}} highlights to Notion — {{url}}",
+    "exportSiyuanDone": "Exported {{count}} highlights to SiYuan ({{path}})",
     "exportAnkiDone": "Exported {{added}} cards to Anki",
     "exportAnkiDoneWithDuplicates": "Exported {{added}} cards to Anki ({{duplicates}} duplicate skipped)",
     "obsidianNoVault": "Configure your Obsidian vault path in Settings → Integrations first",
+    "notionNotConfigured": "Configure your Notion token and database in Settings → Integrations first",
+    "siyuanNotConfigured": "Configure your SiYuan token and notebook in Settings → Integrations first",
     "ankiNotEnabled": "Enable AnkiConnect in Settings → Integrations first",
     "randomWalkTitle": "Random Walk",
     "randomWalkShuffle": "Shuffle",
@@ -2116,7 +2201,11 @@
       "timeout": "Timeout",
       "parse_error": "Parse error",
       "network_error": "Network error"
-    }
+    },
+    "openFeed": "Open feed",
+    "openFeedAria": "Open {{title}}",
+    "editFeed": "Edit feed",
+    "editFeedAria": "Edit {{title}}"
   },
   "quotePoster": {
     "title": "Quote Poster Studio",

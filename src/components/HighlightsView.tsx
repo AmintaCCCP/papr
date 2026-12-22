@@ -105,9 +105,16 @@ export default function HighlightsView({ onToast }: Props) {
     () => parseIntegrations(integrationsQ.data ?? null),
     [integrationsQ.data],
   );
-
   const obsidianVaultPath =
     parsedIntegrations.builtins.obsidian.vaultPath?.trim() ?? "";
+  const notionCfg = parsedIntegrations.builtins.notion;
+  const siyuanCfg = parsedIntegrations.builtins.siyuan;
+  const notionReady = Boolean(
+    notionCfg.token?.trim() && notionCfg.databaseId?.trim(),
+  );
+  const siyuanReady = Boolean(
+    siyuanCfg.token?.trim() && siyuanCfg.notebookId?.trim(),
+  );
   const ankiConfig = parsedIntegrations.builtins.ankiconnect;
 
   // Refetch when highlights are mutated from Reader's HighlightLayer.
@@ -388,6 +395,71 @@ export default function HighlightsView({ onToast }: Props) {
     }
   };
 
+  const handleExportNotion = async () => {
+    if (exportTargets.length === 0) return;
+    setExportOpen(false);
+    if (!notionReady || !notionCfg.token || !notionCfg.databaseId) {
+      onToast(t("highlights.notionNotConfigured"));
+      return;
+    }
+    setExporting(true);
+    try {
+      const md = formatHighlightsMarkdown(exportTargets);
+      const outcome = await api.exportHighlightsNotion({
+        token: notionCfg.token,
+        databaseId: notionCfg.databaseId,
+        title: defaultHighlightsFilename().replace(/\.md$/i, ""),
+        content: md,
+        fieldMapping: notionCfg.fieldMapping as
+          | Record<string, string | undefined>
+          | undefined,
+      });
+      onToast(
+        outcome.url
+          ? t("highlights.exportNotionDoneWithLink", {
+              count: exportTargets.length,
+              url: outcome.url,
+            })
+          : t("highlights.exportNotionDone", { count: exportTargets.length }),
+      );
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleExportSiyuan = async () => {
+    if (exportTargets.length === 0) return;
+    setExportOpen(false);
+    if (!siyuanReady || !siyuanCfg.token || !siyuanCfg.notebookId) {
+      onToast(t("highlights.siyuanNotConfigured"));
+      return;
+    }
+    setExporting(true);
+    try {
+      const md = formatHighlightsMarkdown(exportTargets);
+      const docPath = await api.exportHighlightsSiyuan({
+        endpoint: siyuanCfg.endpoint ?? null,
+        token: siyuanCfg.token,
+        notebookId: siyuanCfg.notebookId,
+        folderPath: siyuanCfg.folderPath ?? null,
+        title: defaultHighlightsFilename().replace(/\.md$/i, ""),
+        content: md,
+      });
+      onToast(
+        t("highlights.exportSiyuanDone", {
+          count: exportTargets.length,
+          path: docPath,
+        }),
+      );
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setExporting(false);
+    }
+  };
+
   const handleExportAnki = async () => {
     if (exportTargets.length === 0) return;
     setExportOpen(false);
@@ -522,7 +594,6 @@ export default function HighlightsView({ onToast }: Props) {
     exportOpen,
     posterInput,
   ]);
-
   const renderItem = (hl: HighlightWithArticle, hideArticleMeta: boolean) => {
     const isActive =
       activeHighlightId === hl.id ||
@@ -794,6 +865,36 @@ export default function HighlightsView({ onToast }: Props) {
                 >
                   <Icon name="gem" size={13} />
                   <span>{t("highlights.exportObsidian")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="ctx-item"
+                  role="menuitem"
+                  disabled={!notionReady}
+                  title={
+                    notionReady
+                      ? t("highlights.exportNotion")
+                      : t("highlights.notionNotConfigured")
+                  }
+                  onClick={() => void handleExportNotion()}
+                >
+                  <Icon name="notion" size={13} />
+                  <span>{t("highlights.exportNotion")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="ctx-item"
+                  role="menuitem"
+                  disabled={!siyuanReady}
+                  title={
+                    siyuanReady
+                      ? t("highlights.exportSiyuan")
+                      : t("highlights.siyuanNotConfigured")
+                  }
+                  onClick={() => void handleExportSiyuan()}
+                >
+                  <Icon name="siyuan" size={13} />
+                  <span>{t("highlights.exportSiyuan")}</span>
                 </button>
                 <button
                   type="button"

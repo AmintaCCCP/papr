@@ -22,7 +22,8 @@
     "clearFilters": "清除筛选",
     "loadingMore": "正在加载更多…",
     "loadMoreError": "无法加载更多内容。",
-    "skipToContent": "跳至主要内容"
+    "skipToContent": "跳至主要内容",
+    "edit": "编辑"
   },
   "crash": {
     "title": "出了点问题",
@@ -227,7 +228,12 @@
     "htmlRecipeHeading": "HTML 选择器规则",
     "htmlRecipeHint": "当网站改版时可在此修改目标网址或 CSS 选择器。保存后将清除缓存头，下次刷新立即重新抓取。",
     "htmlRecipeLoading": "正在加载选择器规则…",
-    "htmlPreviewButton": "预览"
+    "htmlPreviewButton": "预览",
+    "scriptHeading": "自定义脚本",
+    "scriptHint": "更新脚本文件、命令行参数或超时时间。保存后会清除此前的抓取错误，下次刷新将使用新配置。",
+    "scriptLoading": "正在加载脚本配置…",
+    "scriptDisabledBanner": "自定义脚本当前已禁用。请在「设置 → 高级」中重新启用后再测试或修改脚本配置。",
+    "scriptMissingOption": "{{name}}（缺失）"
   },
   "explore": {
     "searchPlaceholder": "搜索目录…",
@@ -469,7 +475,13 @@
       "emailTo": "收件邮箱（逗号分隔）",
       "emailBadge": "邮件",
       "ok": "已投递",
-      "failed": "投递失败"
+      "failed": "投递失败",
+      "noWebhooksHint": "尚未配置自定义 Webhook。前往集成设置添加一个，即可自动推送简报。",
+      "setupWebhook": "配置 Webhook",
+      "smtpReady": "SMTP 已就绪",
+      "smtpDisabledHint": "设置中未启用 SMTP 邮件发送。配置并启用 SMTP 前，邮件不会实际发出。",
+      "configureSmtp": "配置 SMTP",
+      "smtpDisabledSaveWarn": "定时计划已保存，但当前未启用 SMTP，邮件暂不会发送。"
     },
     "smtp": {
       "title": "邮件投递 (SMTP)",
@@ -484,7 +496,10 @@
       "test": "发送测试邮件",
       "testTo": "测试收件人邮箱",
       "testOk": "测试邮件已发送"
-    }
+    },
+    "exportingAudioProgress": "正在导出 {{current}}/{{total}}…",
+    "revealAudioFile": "在文件夹中显示",
+    "openTtsSettings": "TTS 设置"
   },
   "reader": {
     "fullTextExtracted": "已提取全文",
@@ -604,6 +619,7 @@
     "podcastViewMode": "播客视图",
     "podcastShowNotes": "Shownotes",
     "podcastTranscript": "文字稿",
+    "podcastTabTranscript": "文字稿",
     "podcastLoadTranscript": "加载文字稿",
     "podcastLoadingTranscript": "加载中…",
     "podcastTranscriptSearch": "搜索文字稿…",
@@ -1091,7 +1107,10 @@
       "cloudNeverSynced": "尚未同步",
       "cloudSyncUpToDate": "已是最新状态",
       "cloudSyncDone": "云同步完成 · 已应用 {{changes}} 项变更",
-      "cloudHint": "仅同步紧凑的 JSONL 元数据，绝不上传文章正文 HTML、全文索引、向量缓存或账号密码。刷新订阅时自动运行。"
+      "cloudHint": "仅同步紧凑的 JSONL 元数据，绝不上传文章正文 HTML、全文索引、向量缓存或账号密码。刷新订阅时自动运行。",
+      "cloudEdit": "编辑",
+      "cloudDisconnectConfirmTitle": "断开云同步？",
+      "cloudDisconnectConfirmMessage": "这将清除本设备保存的云同步文件夹或 WebDAV 凭据以及同步状态。本地订阅和文章不会被删除。"
     },
     "integrations": {
       "general": "通用",
@@ -1197,6 +1216,9 @@
         "collection": "集合",
         "userId": "用户 ID",
         "vaultPath": "Vault 路径",
+        "databaseId": "数据库",
+        "notebookId": "笔记本",
+        "folderPath": "文档路径",
         "deckName": "牌组名称",
         "noteType": "笔记模板"
       },
@@ -1235,6 +1257,33 @@
         "desc": "在 Vault 中写入笔记"
       },
       "obsidianHint": "本地 Vault 文件夹的绝对路径；每次保存会写入一篇带 frontmatter 的 Markdown 笔记。",
+      "notion": {
+        "name": "Notion",
+        "desc": "保存到 Notion 数据库"
+      },
+      "notionHint": "创建 Notion 内部集成并将目标数据库授权给该集成，然后粘贴令牌。凭据仅保存在本设备本地。",
+      "notionLoadDatabases": "加载数据库",
+      "notionSelectDatabase": "选择数据库…",
+      "notionNoDatabases": "未找到已授权给该集成的 Notion 数据库",
+      "notionMappingTitle": "字段映射",
+      "notionMapTitle": "标题",
+      "notionMapUrl": "链接",
+      "notionMapAuthor": "作者",
+      "notionMapPublishedAt": "发布日期",
+      "notionMapSummary": "摘要",
+      "notionMapFeedTitle": "来源订阅",
+      "notionMapTags": "标签",
+      "notionMapSkip": "— 默认 / 跳过 —",
+      "notionMapPlaceholder": "属性名称",
+      "siyuan": {
+        "name": "思源笔记",
+        "desc": "保存到思源笔记"
+      },
+      "siyuanHint": "连接本地思源笔记（默认 http://127.0.0.1:6806）或远程服务，填写「设置 → 关于」中的 API Token。凭据仅保存在本设备本地。",
+      "siyuanLoadNotebooks": "加载笔记本",
+      "siyuanSelectNotebook": "选择笔记本…",
+      "siyuanNoNotebooks": "未在思源笔记中找到已打开的笔记本",
+      "loadingTargets": "加载中…",
       "eagle": {
         "name": "Eagle",
         "desc": "将图片保存到 Eagle"
@@ -1511,7 +1560,10 @@
       "translateLangDesc": "文章翻译成的默认语言。默认跟随界面语言；可在阅读界面按文章临时切换",
       "translateLangLabel": "翻译语言",
       "dedupMaxCandidates": "AI 去重候选上限",
-      "dedupMaxCandidatesDesc": "每次去重最多分析的未读文章数（10-1000）"
+      "dedupMaxCandidatesDesc": "每次去重最多分析的未读文章数（10-1000）",
+      "customScriptsTitle": "自定义脚本",
+      "customScriptsEnabled": "启用自定义脚本订阅源",
+      "customScriptsEnabledDesc": "允许 Papr 在刷新或预览自定义脚本订阅源时运行脚本目录中的本地脚本"
     },
     "about": {
       "tagline": "把信息流，变回一份安静的读物",
@@ -1584,7 +1636,25 @@
       "semanticScope": "索引范围",
       "semanticScope90d": "最近 90 天",
       "semanticScope365d": "最近一年",
-      "semanticScopeAll": "全部文章"
+      "semanticScopeAll": "全部文章",
+      "ttsTitle": "简报语音导出 (TTS)",
+      "ttsDesc": "配置导出 AI 简报 WAV 音频时使用的语音合成服务。",
+      "ttsMode": "语音引擎",
+      "ttsModeAuto": "自动（有云端密钥时使用云端，否则使用系统语音）",
+      "ttsModeCloud": "云端 TTS（OpenAI 兼容）",
+      "ttsModeOs": "仅使用系统语音",
+      "ttsApiKey": "TTS API 密钥",
+      "ttsApiKeyDesc": "可选独立密钥。留空且主模型为 OpenAI 时将自动沿用其密钥。",
+      "ttsShowKey": "显示 API 密钥",
+      "ttsHideKey": "隐藏 API 密钥",
+      "ttsBaseUrl": "TTS Base URL",
+      "ttsBaseUrlDesc": "OpenAI 兼容的 /audio/speech 接口基础地址。",
+      "ttsModel": "TTS 模型",
+      "ttsVoice": "音色",
+      "ttsSourceDedicated": "当前来源：独立云端 TTS 密钥",
+      "ttsSourceInherited": "当前来源：沿用主模型 OpenAI 配置",
+      "ttsSourceOs": "当前来源：系统内置语音合成",
+      "ttsSourceMissingKey": "云端 TTS 模式需要填写 TTS API 密钥或将主模型设为 OpenAI。"
     }
   },
   "sidebar": {
@@ -1735,6 +1805,11 @@
     "imageCopyUnsupported": "当前浏览器不支持将图片复制到剪贴板",
     "imageCopyPermissionDenied": "剪贴板写入权限被拒绝",
     "obsidianNoteExists": "Vault 中已存在同名笔记",
+    "notionFailed": "保存到 Notion 失败：{{detail}}",
+    "notionRateLimited": "触发 Notion API 速率限制，请稍后重试",
+    "siyuanUnreachable": "无法连接到思源笔记，请确认思源笔记正在运行",
+    "siyuanTimeout": "思源笔记请求超时",
+    "siyuanFailed": "保存到思源笔记失败：{{detail}}",
     "aiEmptyResponse": "服务商返回了空摘要——请检查模型与提示词",
     "parserDisabled": "该链接由内置解析器处理，但对应解析器未启用——请到 设置 → 解析器 中开启。",
     "parserUnknown": "未知的解析器。",
@@ -1797,7 +1872,10 @@
     "asrDecodeFailed": "播客音频解码失败：{{detail}}",
     "asrModelDownloadFailed": "本地 ASR 模型下载失败：{{detail}}",
     "asrUnsupportedPlatform": "当前平台暂不支持本地 CrispASR 引擎 — 请前往「设置 → 播客与收听」切换云端 API",
-    "asrEmptyTranscript": "语音转录未识别到有效语音内容"
+    "asrEmptyTranscript": "语音转录未识别到有效语音内容",
+    "ttsNoOsEngine": "未找到本地语音引擎（espeak-ng、espeak 或 pico2wave）。请安装其中之一，或在“设置 → AI”中配置云端 TTS。",
+    "ttsCloudFailed": "云端 TTS 导出失败：{{detail}}",
+    "ttsCloudKeyMissing": "当前已选择云端 TTS 模式，但尚未配置 TTS API 密钥。请前往“设置 → AI”添加。"
   },
   "highlights": {
     "toolbarLabel": "高亮颜色",
@@ -1831,13 +1909,20 @@
     "exportCopy": "复制 Markdown",
     "exportSave": "保存为 .md 文件…",
     "exportObsidian": "发送到 Obsidian 仓库",
+    "exportNotion": "发送到 Notion",
+    "exportSiyuan": "发送到思源笔记",
     "exportAnki": "导出到 Anki",
     "exportCopied": "已复制 {{count}} 条高亮为 Markdown",
     "exportSaved": "已将 {{count}} 条高亮保存为 Markdown",
     "exportObsidianDone": "已将 {{count}} 条高亮导出到 {{file}}",
+    "exportNotionDone": "已将 {{count}} 条高亮导出到 Notion",
+    "exportNotionDoneWithLink": "已将 {{count}} 条高亮导出到 Notion — {{url}}",
+    "exportSiyuanDone": "已将 {{count}} 条高亮导出到思源笔记（{{path}}）",
     "exportAnkiDone": "已导出 {{added}} 张卡片到 Anki",
     "exportAnkiDoneWithDuplicates": "已导出 {{added}} 张卡片到 Anki（跳过 {{duplicates}} 条重复）",
     "obsidianNoVault": "请先在 设置 → 集成 中配置 Obsidian 仓库路径",
+    "notionNotConfigured": "请先在 设置 → 集成 中配置 Notion 令牌与数据库",
+    "siyuanNotConfigured": "请先在 设置 → 集成 中配置思源笔记令牌与笔记本",
     "ankiNotEnabled": "请先在 设置 → 集成 中启用 AnkiConnect",
     "randomWalkTitle": "随机漫步",
     "randomWalkShuffle": "换一条",
@@ -2116,7 +2201,11 @@
       "timeout": "请求超时",
       "parse_error": "解析错误",
       "network_error": "网络错误"
-    }
+    },
+    "openFeed": "打开订阅源",
+    "openFeedAria": "打开 {{title}}",
+    "editFeed": "编辑订阅源",
+    "editFeedAria": "编辑 {{title}}"
   },
   "quotePoster": {
     "title": "金句海报工作室",
