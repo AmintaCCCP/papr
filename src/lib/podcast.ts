@@ -76,21 +76,28 @@ export function resolvePodcastChapters(options: {
   chapters: PodcastChapter[];
   source: "structured" | "shownotes" | "none";
 } {
-  const fetched = (options.fetchedChapters ?? [])
-    .filter(
-      (c) =>
-        Number.isFinite(c.startSec) &&
-        c.startSec >= 0 &&
-        typeof c.title === "string" &&
-        c.title.trim().length > 0,
-    )
-    .map((c) => ({
-      startSec: Math.floor(c.startSec),
+  const seenFetched = new Set<number>();
+  const fetched: PodcastChapter[] = [];
+  for (const c of options.fetchedChapters ?? []) {
+    if (
+      !Number.isFinite(c.startSec) ||
+      c.startSec < 0 ||
+      typeof c.title !== "string" ||
+      c.title.trim().length === 0
+    ) {
+      continue;
+    }
+    const rounded = Math.floor(c.startSec);
+    if (seenFetched.has(rounded)) continue;
+    seenFetched.add(rounded);
+    fetched.push({
+      startSec: rounded,
       title: c.title.trim(),
       url: c.url ?? null,
       img: c.img ?? null,
-    }))
-    .sort((a, b) => a.startSec - b.startSec);
+    });
+  }
+  fetched.sort((a, b) => a.startSec - b.startSec);
 
   if (fetched.length > 0) {
     return { chapters: fetched, source: "structured" };
