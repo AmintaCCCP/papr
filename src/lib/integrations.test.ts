@@ -369,4 +369,26 @@ describe("activeIntegrations", () => {
       },
     });
   });
+
+  it("parses AnkiConnect endpoint, deckName, and noteType without adding a reader toolbar button", () => {
+    const parsed = parseIntegrations(
+      JSON.stringify({
+        builtins: {
+          ankiconnect: {
+            enabled: true,
+            endpoint: " http://127.0.0.1:8765 ",
+            deckName: " Papr ",
+            noteType: " Basic ",
+          },
+        },
+      }),
+    );
+    expect(parsed.builtins.ankiconnect).toEqual({
+      enabled: true,
+      endpoint: "http://127.0.0.1:8765",
+      deckName: "Papr",
+      noteType: "Basic",
+    });
+    expect(activeIntegrations(parsed)).toHaveLength(0);
+  });
 });

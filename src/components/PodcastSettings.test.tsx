@@ -70,6 +70,8 @@ vi.mock("../api", async (importOriginal) => {
     })),
     deletePodcastAsrModel: vi.fn(async () => undefined),
     cancelPodcastAsr: vi.fn(async () => false),
+    listPodcastDownloads: vi.fn(async () => []),
+    deletePodcastDownload: vi.fn(async () => true),
   };
 });
 
@@ -424,6 +426,116 @@ describe("Podcast Settings", () => {
       expect(screen.queryByRole("progressbar")).toBeNull();
       expect(
         screen.getByRole("button", { name: "Download Model" }),
+      ).toBeTruthy();
+    });
+  });
+
+  it("displays Offline Downloads storage usage, validates and saves podcast_cache_quota_mb, deletes episodes, and confirms Clear all", async () => {
+    let cachedItems = [
+      {
+        articleId: 501,
+        url: "https://cdn.example.com/ep-501.mp3",
+        filePath: "/cache/episode-501.mp3",
+        mimeType: "audio/mpeg",
+        totalBytes: 10 * 1024 * 1024,
+        downloadedBytes: 10 * 1024 * 1024,
+        status: "completed",
+        error: null,
+        createdAt: "2026-12-20T00:00:00Z",
+        lastAccessedAt: "2026-12-20T00:00:00Z",
+      },
+      {
+        articleId: 502,
+        url: "https://cdn.example.com/ep-502.mp3",
+        filePath: "/cache/episode-502.mp3",
+        mimeType: "audio/mpeg",
+        totalBytes: 20 * 1024 * 1024,
+        downloadedBytes: 20 * 1024 * 1024,
+        status: "completed",
+        error: null,
+        createdAt: "2026-12-21T00:00:00Z",
+        lastAccessedAt: "2026-12-21T00:00:00Z",
+      },
+    ];
+
+    vi.mocked(api.getSetting).mockImplementation(async (key: string) =>
+      key === "podcast_cache_quota_mb" ? "1024" : null,
+    );
+    vi.mocked(api.listPodcastDownloads).mockImplementation(async () => [
+      ...cachedItems,
+    ]);
+    vi.mocked(api.deletePodcastDownload).mockImplementation(
+      async (articleId: number) => {
+        cachedItems = cachedItems.filter((it) => it.articleId !== articleId);
+        return true;
+      },
+    );
+
+    renderPodcastSettings();
+
+    expect(screen.getByText("Offline Downloads")).toBeTruthy();
+    await waitFor(() => {
+      expect(screen.getByText("Episode #501")).toBeTruthy();
+      expect(screen.getByText("Episode #502")).toBeTruthy();
+      expect(
+        screen.getByText("30.0 MB used of 1.00 GB quota (2 episodes)"),
+      ).toBeTruthy();
+    });
+
+    // Reject quota below 64 MiB minimum without calling setSetting.
+    const quotaInput = screen.getByRole("spinbutton", {
+      name: "Cache quota (MB)",
+    }) as HTMLInputElement;
+    expect(quotaInput.value).toBe("1024");
+
+    fireEvent.change(quotaInput, { target: { value: "32" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(
+      screen.getByText("Enter a whole number of at least 64 MB."),
+    ).toBeTruthy();
+    expect(api.setSetting).not.toHaveBeenCalledWith(
+      "podcast_cache_quota_mb",
+      expect.anything(),
+    );
+
+    // Save a valid quota.
+    fireEvent.change(quotaInput, { target: { value: "4096" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(api.setSetting).toHaveBeenCalledWith(
+        "podcast_cache_quota_mb",
+        "4096",
+      );
+    });
+
+    // Delete a single cached episode.
+    const deleteButtons = screen.getAllByRole("button", { name: "Delete" });
+    expect(deleteButtons).toHaveLength(2);
+    fireEvent.click(deleteButtons[0]);
+    await waitFor(() => {
+      expect(api.deletePodcastDownload).toHaveBeenCalledWith(501);
+      expect(screen.queryByText("Episode #501")).toBeNull();
+      expect(screen.getByText("Episode #502")).toBeTruthy();
+    });
+
+    // Confirmed Clear all opens ConfirmDialog with Cancel focused first.
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(dialog.textContent).toContain("20.0 MB");
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Cancel" }),
+    );
+
+    // Confirming clears remaining cached episodes.
+    const confirmClearBtns = screen.getAllByRole("button", {
+      name: "Clear all",
+    });
+    fireEvent.click(confirmClearBtns[confirmClearBtns.length - 1]);
+
+    await waitFor(() => {
+      expect(api.deletePodcastDownload).toHaveBeenCalledWith(502);
+      expect(
+        screen.getByText("No episodes downloaded for offline playback."),
       ).toBeTruthy();
     });
   });

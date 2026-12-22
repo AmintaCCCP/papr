@@ -21,7 +21,8 @@ export type BuiltinKey =
   | "obsidian"
   | "notion"
   | "siyuan"
-  | "eagle";
+  | "eagle"
+  | "ankiconnect";
 
 export const BUILTIN_KEYS: BuiltinKey[] = [
   "cubox",
@@ -34,6 +35,7 @@ export const BUILTIN_KEYS: BuiltinKey[] = [
   "notion",
   "siyuan",
   "eagle",
+  "ankiconnect",
 ];
 
 /** The two custom-integration kinds. */
@@ -93,6 +95,10 @@ export interface BuiltinConfig {
   notebookId?: string;
   /** SiYuan optional document folder path inside the notebook (e.g. `/Papr`). */
   folderPath?: string;
+  /** AnkiConnect target deck name (defaults to `Papr`). */
+  deckName?: string;
+  /** AnkiConnect target note type / model (defaults to `Basic`). */
+  noteType?: string;
 }
 
 /** A user-defined webhook or URL-scheme integration. */
@@ -184,6 +190,12 @@ export const BUILTIN_META: Record<
     descKey: "settings.integrations.eagle.desc",
     icon: "eagle",
     color: "#0072EF",
+  },
+  ankiconnect: {
+    nameKey: "settings.integrations.ankiconnect.name",
+    descKey: "settings.integrations.ankiconnect.desc",
+    icon: "layers",
+    color: "#2563EB",
   },
 };
 
@@ -399,6 +411,8 @@ function parseBuiltin(raw: unknown): BuiltinConfig {
     fieldMapping: parseNotionFieldMapping(o.fieldMapping),
     notebookId: cleanStr(o.notebookId),
     folderPath: cleanStr(o.folderPath),
+    deckName: cleanStr(o.deckName),
+    noteType: cleanStr(o.noteType),
   };
   return { ...cfg, ...out };
 }
@@ -506,6 +520,10 @@ function builtinRequired(
     case "eagle":
       // Zero-config by default (connects to local Eagle on http://localhost:41595).
       return [];
+    case "ankiconnect":
+      // Zero-config by default (connects to local AnkiConnect on http://127.0.0.1:8765,
+      // deck "Papr", note type "Basic").
+      return [];
   }
 }
 
@@ -547,6 +565,9 @@ export function activeIntegrations(
 ): ActiveIntegration[] {
   const out: ActiveIntegration[] = [];
   for (const key of BUILTIN_KEYS) {
+    // AnkiConnect exports highlights from the Highlights hub rather than
+    // adding an article-level send button to the Reader toolbar.
+    if (key === "ankiconnect") continue;
     const cfg = settings.builtins[key];
     if (!builtinReady(key, cfg)) continue;
     const { enabled: _enabled, icon, ...config } = cfg;

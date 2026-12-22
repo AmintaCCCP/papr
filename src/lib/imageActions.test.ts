@@ -1,0 +1,209 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  copyArticleImage,
+  deriveImageFilename,
+  isActionableImageUrl,
+  isHttpImageUrl,
+  resolveArticleImageUrl,
+  saveArticleImage,
+} from "./imageActions";
+
+const h = vi.hoisted(() => ({
+  copyImage: vi.fn(async () => {}),
+  saveImage: vi.fn(async () => true),
+}));
+
+vi.mock("../api", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api")>();
+  return {
+    ...actual,
+    copyImage: h.copyImage,
+    saveImage: h.saveImage,
+  };
+});
+
+describe("imageActions helpers", () => {
+  beforeEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    h.copyImage.mockReset().mockResolvedValue(undefined);
+    h.saveImage.mockReset().mockResolvedValue(true);
+  });
+
+  afterEach(() => {
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    vi.restoreAllMocks();
+  });
+
+  it("resolves relative, http(s), data:, and blob: image URLs safely", () => {
+    expect(
+      resolveArticleImageUrl(
+        "/assets/chart.png",
+        "https://blog.example.com/posts/1",
+      ),
+    ).toBe("https://blog.example.com/assets/chart.png");
+    expect(resolveArticleImageUrl("data:image/png;base64,AAAA", null)).toBe(
+      "data:image/png;base64,AAAA",
+    );
+    expect(
+      resolveArticleImageUrl("blob:https://app.example.com/123", null),
+    ).toBe("blob:https://app.example.com/123");
+    expect(resolveArticleImageUrl("   ", "https://blog.example.com")).toBe("");
+  });
+
+  it("classifies actionable vs http(s) image URLs", () => {
+    expect(isActionableImageUrl("https://cdn.example.com/a.png")).toBe(true);
+    expect(isActionableImageUrl("data:image/webp;base64,AAAA")).toBe(true);
+    expect(isActionableImageUrl("blob:https://example.com/uuid")).toBe(true);
+    expect(isActionableImageUrl("javascript:alert(1)")).toBe(false);
+    expect(isActionableImageUrl("data:text/html,<h1>hi</h1>")).toBe(false);
+
+    expect(isHttpImageUrl("https://cdn.example.com/a.png")).toBe(true);
+    expect(isHttpImageUrl("data:image/png;base64,AAAA")).toBe(false);
+  });
+
+  it("derives clean filenames from URL, MIME type, and alt text", () => {
+    expect(
+      deriveImageFilename(
+        "https://cdn.example.com/img/Hero%20Shot.PNG?w=1200",
+        "image/png",
+        "Fallback",
+      ),
+    ).toBe("Hero Shot.png");
+    expect(
+      deriveImageFilename(
+        "https://cdn.example.com/media/abc123?format=auto",
+        "image/webp",
+        null,
+      ),
+    ).toBe("abc123.webp");
+    expect(
+      deriveImageFilename(
+        "data:image/jpeg;base64,AAAA",
+        "image/jpeg",
+        "Architecture: Overview / v2?",
+      ),
+    ).toBe("Architecture- Overview - v2.jpg");
+    expect(
+      deriveImageFilename("data:image/png;base64,AAAA", "image/png", null),
+    ).toBe("image.png");
+  });
+
+  it("delegates copyArticleImage and saveArticleImage to Tauri commands on desktop", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+
+    await copyArticleImage({
+      url: "/pic.jpg",
+      articleUrl: "https://example.com/post/1",
+      referer: "https://origin.example.com/post/1",
+    });
+    expect(h.copyImage).toHaveBeenCalledWith(
+      "https://example.com/pic.jpg",
+      "https://origin.example.com/post/1",
+    );
+
+    h.saveImage.mockResolvedValueOnce(false);
+    const saved = await saveArticleImage({
+      url: "https://cdn.example.com/photo.webp",
+      articleUrl: "https://example.com/post/1",
+      alt: "Mountain View",
+    });
+    expect(saved).toBe(false);
+    expect(h.saveImage).toHaveBeenCalledWith(
+      "https://cdn.example.com/photo.webp",
+      "https://example.com/post/1",
+      "Mountain View",
+    );
+  });
+
+  it("copies PNG blob via ClipboardItem in web fallback and maps errors clearly", async () => {
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], {
+      type: "image/png",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        blob: async () => pngBlob,
+      })),
+    );
+    const write = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { write },
+      configurable: true,
+    });
+    class FakeClipboardItem {
+      data: Record<string, Blob>;
+      constructor(data: Record<string, Blob>) {
+        this.data = data;
+      }
+    }
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+
+    await copyArticleImage({
+      url: "https://cdn.example.com/chart.png",
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+
+    // Permission denied maps to imageCopyPermissionDenied.
+    write.mockRejectedValueOnce(new DOMException("Denied", "NotAllowedError"));
+    await expect(
+      copyArticleImage({ url: "https://cdn.example.com/chart.png" }),
+    ).rejects.toMatchObject({ code: "imageCopyPermissionDenied" });
+
+    // Unsupported Clipboard API maps to imageCopyUnsupported.
+    Object.defineProperty(navigator, "clipboard", {
+      value: {},
+      configurable: true,
+    });
+    await expect(
+      copyArticleImage({ url: "https://cdn.example.com/chart.png" }),
+    ).rejects.toMatchObject({ code: "imageCopyUnsupported" });
+  });
+
+  it("triggers browser anchor download in web fallback for saveArticleImage", async () => {
+    const pngBlob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], {
+      type: "image/png",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        blob: async () => pngBlob,
+      })),
+    );
+    const createObjectURL = vi.fn(() => "blob:http://localhost/download-1");
+    const revokeObjectURL = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", {
+      value: createObjectURL,
+      configurable: true,
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      value: revokeObjectURL,
+      configurable: true,
+    });
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+
+    let downloadedName = "";
+    const origAppend = document.body.appendChild.bind(document.body);
+    vi.spyOn(document.body, "appendChild").mockImplementation((node) => {
+      if (node instanceof HTMLAnchorElement) {
+        downloadedName = node.download;
+      }
+      return origAppend(node);
+    });
+
+    const saved = await saveArticleImage({
+      url: "https://cdn.example.com/assets/diagram?size=large",
+      alt: "Diagram",
+    });
+
+    expect(saved).toBe(true);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(downloadedName).toBe("diagram.png");
+  });
+});

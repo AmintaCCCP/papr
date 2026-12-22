@@ -3079,19 +3079,142 @@ pub async fn fetch_image(
     Ok(image_bytes_response(bytes))
 }
 
-/// The reader's "Save image" action. Fetches the bytes through the same
-/// cache + hotlink-protection walk as [`fetch_image`], then hands them to a
-/// native save dialog and writes the chosen file — all in Rust, so a large
-/// image never round-trips the JSON-shaped IPC channel as a number array.
+/// Upper bound on decoded RGBA pixel count (64M pixels ≈ 256 MiB RGBA) so a
+/// tiny compressed decompression bomb cannot exhaust memory during clipboard
+/// decoding.
+const MAX_DECODED_IMAGE_PIXELS: u64 = 64_000_000;
+
+/// Decode a `data:image/...` URL (base64 or percent-encoded) into raw image
+/// bytes and its lowercase MIME type. Rejects non-image MIME types and payloads
+/// larger than [`MAX_IMAGE_BYTES`].
+fn decode_data_url_image(raw: &str) -> AppResult<(Vec<u8>, String)> {
+    use base64::Engine as _;
+
+    let rest = raw
+        .get(5..)
+        .filter(|_| raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("data:"))
+        .ok_or_else(|| AppError::code("badImageUrl"))?;
+    let (meta, data) = rest
+        .split_once(',')
+        .ok_or_else(|| AppError::code("badImageUrl"))?;
+    let mut parts = meta.split(';');
+    let mime = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    if !mime.starts_with("image/") || mime.len() <= "image/".len() {
+        return Err(AppError::code("badImageUrl"));
+    }
+    let is_base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    let bytes = if is_base64 {
+        let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        // Quick upper-bound check before allocating the decoded buffer.
+        if (cleaned.len() as u64) * 3 / 4 > MAX_IMAGE_BYTES + 4 {
+            return Err(AppError::code("imageTooLarge"));
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .map_err(|_| AppError::code("badImageUrl"))?
+    } else {
+        let decoded = percent_encoding::percent_decode_str(data).collect::<Vec<u8>>();
+        decoded
+    };
+    if bytes.is_empty() {
+        return Err(AppError::code("badImageUrl"));
+    }
+    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+        return Err(AppError::code("imageTooLarge"));
+    }
+    Ok((bytes, mime))
+}
+
+/// Resolve an image URL (`http://`, `https://`, or `data:image/...`) into raw
+/// bytes plus an optional known MIME type.
+async fn resolve_image_bytes(
+    state: &AppState,
+    url: &str,
+    page_url: Option<&str>,
+) -> AppResult<(Vec<u8>, Option<String>)> {
+    let trimmed = url.trim();
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        let (bytes, mime) = decode_data_url_image(trimmed)?;
+        return Ok((bytes, Some(mime)));
+    }
+    let bytes = fetch_image_bytes_cached(state, trimmed, page_url).await?;
+    Ok((bytes, None))
+}
+
+/// Decode encoded image bytes (PNG, JPEG, WebP, GIF, BMP, ICO) into raw RGBA8
+/// pixels suitable for `arboard::ImageData`.
+fn decode_image_to_rgba(bytes: &[u8]) -> AppResult<(usize, usize, Vec<u8>)> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| AppError::code("imageDecodeFailed"))?;
+    if let Ok((w, h)) = reader.into_dimensions() {
+        if u64::from(w) * u64::from(h) > MAX_DECODED_IMAGE_PIXELS {
+            return Err(AppError::code("imageTooLarge"));
+        }
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| AppError::code("imageDecodeFailed"))?;
+    let img = reader
+        .decode()
+        .map_err(|_| AppError::code("imageDecodeFailed"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if u64::from(w) * u64::from(h) > MAX_DECODED_IMAGE_PIXELS {
+        return Err(AppError::code("imageTooLarge"));
+    }
+    Ok((w as usize, h as usize, rgba.into_raw()))
+}
+
+/// Copy an article image's decoded bitmap to the system clipboard.
+/// Fetches through the same disk cache + Referer fallback walk as
+/// [`fetch_image`], supports `data:image/...` URLs, decodes common formats
+/// (PNG, JPEG, WebP, GIF, BMP, ICO) to RGBA8, and writes to the native
+/// clipboard on a blocking thread.
+#[tauri::command]
+pub async fn copy_image(
+    state: State<'_, AppState>,
+    url: String,
+    page_url: Option<String>,
+) -> AppResult<()> {
+    let (bytes, _mime) = resolve_image_bytes(&state, &url, page_url.as_deref()).await?;
+    tokio::task::spawn_blocking(move || {
+        let (width, height, rgba) = decode_image_to_rgba(&bytes)?;
+        let mut clipboard = arboard::Clipboard::new()
+            .map_err(|e| AppError::coded_detail("imageCopyFailed", e.to_string()))?;
+        clipboard
+            .set_image(arboard::ImageData {
+                width,
+                height,
+                bytes: std::borrow::Cow::Owned(rgba),
+            })
+            .map_err(|e| AppError::coded_detail("imageCopyFailed", e.to_string()))
+    })
+    .await
+    .map_err(|e| AppError::coded_detail("imageCopyFailed", e.to_string()))??;
+    Ok(())
+}
+
+/// The reader's "Save to local" action. Fetches the bytes through the same
+/// cache + hotlink-protection walk as [`fetch_image`] (or decodes a
+/// `data:image/...` URL), then hands them to a native save dialog and writes
+/// the chosen file — all in Rust, so a large image never round-trips the
+/// JSON-shaped IPC channel as a number array.
 ///
 /// Returns `false` when the user cancels the dialog; the frontend shows a
 /// success toast only when a file was actually written.
 #[tauri::command]
-pub async fn save_image(app: AppHandle, url: String, page_url: Option<String>) -> AppResult<bool> {
+pub async fn save_image(
+    app: AppHandle,
+    url: String,
+    page_url: Option<String>,
+    alt: Option<String>,
+) -> AppResult<bool> {
     // Fetch first: a failed or unsupported URL errors out without ever showing
     // a dangling save dialog.
     let state = app.state::<AppState>();
-    let bytes = fetch_image_bytes_cached(&state, &url, page_url.as_deref()).await?;
+    let (bytes, mime) = resolve_image_bytes(&state, &url, page_url.as_deref()).await?;
+    let default_name = derive_image_filename(&url, mime.as_deref(), alt.as_deref(), &bytes);
     let path = app
         .dialog()
         .file()
@@ -3101,7 +3224,7 @@ pub async fn save_image(app: AppHandle, url: String, page_url: Option<String>) -
                 "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico",
             ],
         )
-        .set_file_name(image_filename(&url))
+        .set_file_name(default_name)
         .blocking_save_file();
     let Some(path) = path else {
         return Ok(false); // user cancelled
@@ -3113,18 +3236,137 @@ pub async fn save_image(app: AppHandle, url: String, page_url: Option<String>) -
     Ok(true)
 }
 
-/// A sensible default save filename for an image URL: its last path segment
-/// (query and fragment stripped), falling back to "image".
-fn image_filename(url: &str) -> String {
-    Url::parse(url)
-        .ok()
-        .and_then(|u| {
+const KNOWN_IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico",
+];
+
+fn extension_from_mime(mime: &str) -> Option<&'static str> {
+    let base = mime.split(';').next().unwrap_or("").trim();
+    match base.to_ascii_lowercase().as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" | "image/jpg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/svg+xml" => Some("svg"),
+        "image/avif" => Some("avif"),
+        "image/bmp" | "image/x-ms-bmp" => Some("bmp"),
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some("ico"),
+        _ => None,
+    }
+}
+
+/// Sniff a common image file extension from magic bytes so cached or
+/// extensionless URLs still get an accurate file extension.
+fn detect_image_extension_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("jpg");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+        return Some("bmp");
+    }
+    if bytes.len() >= 4 && bytes[..4] == [0x00, 0x00, 0x01, 0x00] {
+        return Some("ico");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if brand == b"avif" || brand == b"avis" {
+            return Some("avif");
+        }
+    }
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).ok();
+    if let Some(text) = head {
+        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("<svg") || (lower.starts_with("<?xml") && lower.contains("<svg")) {
+            return Some("svg");
+        }
+    }
+    None
+}
+
+fn sanitize_filename_segment(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        let bad =
+            matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control();
+        if bad {
+            if !prev_space && !out.is_empty() {
+                out.push('-');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        out.push(ch);
+        prev_space = false;
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-')
+        .to_string()
+}
+
+/// Derive a sensible, filesystem-safe default filename + extension from the
+/// image URL, optional MIME type, optional alt text, and image bytes.
+fn derive_image_filename(url: &str, mime: Option<&str>, alt: Option<&str>, bytes: &[u8]) -> String {
+    let detected_ext = mime
+        .and_then(extension_from_mime)
+        .or_else(|| detect_image_extension_from_bytes(bytes));
+
+    let url_segment = if url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+        None
+    } else {
+        Url::parse(url).ok().and_then(|u| {
             u.path_segments()
                 .and_then(|mut s| s.next_back())
-                .map(|n| n.to_string())
+                .map(|seg| {
+                    percent_encoding::percent_decode_str(seg)
+                        .decode_utf8_lossy()
+                        .into_owned()
+                })
+                .map(|decoded| sanitize_filename_segment(&decoded, 80))
+                .filter(|s| !s.is_empty())
         })
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "image".to_string())
+    };
+
+    if let Some(seg) = url_segment {
+        if let Some((stem, ext)) = seg.rsplit_once('.') {
+            let ext_lower = ext.to_ascii_lowercase();
+            if !stem.is_empty() && KNOWN_IMAGE_EXTENSIONS.contains(&ext_lower.as_str()) {
+                return format!("{stem}.{ext_lower}");
+            }
+        }
+        return match detected_ext {
+            Some(ext) => format!("{seg}.{ext}"),
+            None => seg,
+        };
+    }
+
+    let alt_stem = alt
+        .map(|a| sanitize_filename_segment(a, 60))
+        .filter(|s| !s.is_empty());
+    let stem = alt_stem.unwrap_or_else(|| "image".to_string());
+    match detected_ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem,
+    }
 }
 
 // ─────────────────────────── OPML ───────────────────────────
@@ -7746,6 +7988,48 @@ pub async fn delete_highlight(state: State<'_, AppState>, id: i64) -> AppResult<
         .await
 }
 
+/// Non-suspended highlights currently due for FSRS spaced review.
+#[tauri::command]
+pub async fn list_due_highlights(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+) -> AppResult<Vec<HighlightWithArticle>> {
+    let cap = limit.unwrap_or(100).clamp(1, 500);
+    let now_iso = chrono::Utc::now().to_rfc3339();
+    state
+        .db
+        .read(move |conn| db::list_due_highlights(conn, &now_iso, cap))
+        .await
+}
+
+/// Record an FSRS review rating (`again`, `hard`, `good`, `easy`) for a highlight.
+#[tauri::command]
+pub async fn review_highlight(
+    state: State<'_, AppState>,
+    id: i64,
+    rating: String,
+) -> AppResult<Highlight> {
+    let parsed: papr_core::fsrs::Rating = rating.parse().map_err(|e: String| AppError::other(e))?;
+    let now = chrono::Utc::now();
+    state
+        .db
+        .write(move |conn| db::review_highlight(conn, id, parsed, now))
+        .await
+}
+
+/// Suspend or unsuspend a highlight from the FSRS review queue and resurfacing.
+#[tauri::command]
+pub async fn set_highlight_review_suspended(
+    state: State<'_, AppState>,
+    id: i64,
+    suspended: bool,
+) -> AppResult<()> {
+    state
+        .db
+        .write(move |conn| db::set_highlight_review_suspended(conn, id, suspended))
+        .await
+}
+
 // ─────────────────────────── AI triage (PR-03) ───────────────────────────
 
 /// Run ids the user cancelled. A Tauri `Channel` is one-way, so cancellation
@@ -8634,6 +8918,96 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code_str(), "badImageUrl");
+    }
+
+    #[test]
+    fn decode_data_url_image_decodes_base64_and_rejects_non_image() {
+        // 1x1 transparent PNG
+        let data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let (bytes, mime) = decode_data_url_image(data_url).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Non-image data URLs must be rejected.
+        let err = decode_data_url_image("data:text/html;base64,PGgxPmhpPC9oMT4=").unwrap_err();
+        assert_eq!(err.code_str(), "badImageUrl");
+
+        let err = decode_data_url_image("data:image/png;base64,").unwrap_err();
+        assert_eq!(err.code_str(), "badImageUrl");
+    }
+
+    #[test]
+    fn detect_image_extension_from_bytes_identifies_common_formats() {
+        assert_eq!(
+            detect_image_extension_from_bytes(b"\x89PNG\r\n\x1a\nrest"),
+            Some("png")
+        );
+        assert_eq!(
+            detect_image_extension_from_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some("jpg")
+        );
+        assert_eq!(detect_image_extension_from_bytes(b"GIF89a..."), Some("gif"));
+        assert_eq!(
+            detect_image_extension_from_bytes(b"RIFF\x24\x00\x00\x00WEBP"),
+            Some("webp")
+        );
+        assert_eq!(
+            detect_image_extension_from_bytes(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"),
+            Some("svg")
+        );
+        assert_eq!(detect_image_extension_from_bytes(b"plain text"), None);
+    }
+
+    #[test]
+    fn derive_image_filename_handles_url_alt_mime_and_magic_bytes() {
+        let png_magic = b"\x89PNG\r\n\x1a\nrest";
+        // URL with known image extension keeps it (lowercased) and strips query.
+        assert_eq!(
+            derive_image_filename(
+                "https://cdn.example.com/photos/Hero%20Shot.PNG?w=800",
+                None,
+                Some("Fallback"),
+                png_magic
+            ),
+            "Hero Shot.png"
+        );
+        // Extensionless URL gets extension from magic bytes.
+        assert_eq!(
+            derive_image_filename(
+                "https://cdn.example.com/media/abc123?format=auto",
+                None,
+                None,
+                png_magic
+            ),
+            "abc123.png"
+        );
+        // data: URL falls back to sanitized alt text + MIME extension.
+        assert_eq!(
+            derive_image_filename(
+                "data:image/webp;base64,AAAA",
+                Some("image/webp"),
+                Some("System: Diagram / v2?"),
+                b""
+            ),
+            "System-Diagram v2.webp"
+        );
+        // data: URL with no alt falls back to image.<ext>.
+        assert_eq!(
+            derive_image_filename("data:image/jpeg;base64,AAAA", Some("image/jpeg"), None, b""),
+            "image.jpg"
+        );
+    }
+
+    #[test]
+    fn decode_image_to_rgba_decodes_png_and_rejects_invalid_bytes() {
+        let data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let (bytes, _) = decode_data_url_image(data_url).unwrap();
+        let (w, h, rgba) = decode_image_to_rgba(&bytes).unwrap();
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgba.len(), 4);
+
+        let err = decode_image_to_rgba(b"not an image").unwrap_err();
+        assert_eq!(err.code_str(), "imageDecodeFailed");
     }
 
     // --- AI routing & budget gate ---

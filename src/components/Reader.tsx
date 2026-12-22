@@ -21,6 +21,13 @@ import { currentListKey, loadedListRows } from "../lib/currentList";
 import { errorCode, errorText } from "../lib/errors";
 import { fullDate } from "../lib/feedMeta";
 import { probeHighlightVariant } from "../lib/highlightProbe";
+import {
+  copyArticleImage,
+  isActionableImageUrl,
+  isHttpImageUrl,
+  resolveArticleImageUrl as resolveArticleImageSrc,
+  saveArticleImage,
+} from "../lib/imageActions";
 import { imageDataUrl } from "../lib/imageBytes";
 import { isComposingKey } from "../lib/ime";
 import {
@@ -85,6 +92,7 @@ import {
 import { reportError, toast, UNDO_MS, useToasts } from "../toast";
 import { useTranslationJobs } from "../translation";
 import type { ArticleDetail, Highlight } from "../types";
+import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
@@ -107,6 +115,16 @@ interface Props {
  *  cost (the backend gives the call the 2048-token chat budget for it). Rows
  *  beyond the scored slice keep their own relative order (applyIdOrder). */
 const IMPORTANCE_SCORE_LIMIT = 40;
+
+function formatDownloadSize(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return "0 KB";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
 
 function formatYtTimestamp(totalSeconds: number): string {
   const s = Math.max(0, Math.floor(totalSeconds));
@@ -447,6 +465,7 @@ function Reader({ onToast }: Props) {
     // Set when the right-click landed on an article image, link, or over a text
     // selection, so the menu can offer targeted actions.
     imageUrl?: string;
+    imageDisplaySrc?: string;
     // The image's data-source-url when it belongs to a merged digest — the
     // original article's URL, which hotlink protection wants as the Referer
     // when the image is saved (the digest itself has no page URL).
@@ -466,17 +485,27 @@ function Reader({ onToast }: Props) {
   // (issue #87). Null when closed.
   const [lightbox, setLightbox] = useState<{
     srcs: string[];
-    items: { url: string; referer?: string; alt?: string }[];
+    items: {
+      url: string;
+      displaySrc?: string;
+      referer?: string;
+      alt?: string;
+    }[];
     index: number;
   } | null>(null);
-  // Floating one-click "Save to Eagle" button state when hovering an image.
+  // Floating article image action toolbar state when hovering/focusing an image.
   const [hoveredImage, setHoveredImage] = useState<{
     url: string;
+    displaySrc?: string;
     referer?: string;
     alt?: string;
     top: number;
     left: number;
   } | null>(null);
+  const [copyingImageUrl, setCopyingImageUrl] = useState<string | null>(null);
+  const copyingImageRef = useRef<string | null>(null);
+  const [savingImageUrl, setSavingImageUrl] = useState<string | null>(null);
+  const savingImageRef = useRef<string | null>(null);
   const [savingEagleUrl, setSavingEagleUrl] = useState<string | null>(null);
   const savingEagleRef = useRef<string | null>(null);
   const [heroStatus, setHeroStatus] = useState<"loading" | "loaded" | "error">(
@@ -1717,13 +1746,21 @@ function Reader({ onToast }: Props) {
     totalBytes: number | null;
     status: string;
   } | null>(null);
+  const [confirmDeleteDownload, setConfirmDeleteDownload] = useState<{
+    articleId: number;
+    sizeBytes: number;
+  } | null>(null);
 
   useEffect(() => {
+    setConfirmDeleteDownload(null);
     if (!hasPrimaryAudio || a?.id == null) {
       setDownloadProgress(null);
       return;
     }
     const targetId = a.id;
+    setDownloadProgress((prev) =>
+      prev && prev.articleId === targetId ? prev : null,
+    );
     let active = true;
     let unlisten: (() => void) | null = null;
     listen<{
@@ -1738,8 +1775,11 @@ function Reader({ onToast }: Props) {
         event.payload.status === "failed" ||
         event.payload.status === "cancelled"
       ) {
-        setDownloadProgress(null);
+        setDownloadProgress((prev) =>
+          prev?.articleId === targetId ? null : prev,
+        );
         void qc.invalidateQueries({ queryKey: ["podcast-download", targetId] });
+        void qc.invalidateQueries({ queryKey: ["podcast-downloads"] });
       } else {
         setDownloadProgress(event.payload);
       }
@@ -1758,13 +1798,22 @@ function Reader({ onToast }: Props) {
   const startPodcastDownload = useMutation({
     mutationFn: (articleId: number) => api.downloadPodcastEpisode(articleId),
     onSuccess: (_res, articleId) => {
-      setDownloadProgress(null);
+      setDownloadProgress((prev) =>
+        prev?.articleId === articleId ? null : prev,
+      );
       void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      void qc.invalidateQueries({ queryKey: ["podcast-downloads"] });
       onToast(t("reader.podcastDownloadedToast"));
     },
     onError: (err, articleId) => {
-      setDownloadProgress(null);
+      setDownloadProgress((prev) =>
+        prev?.articleId === articleId ? null : prev,
+      );
       void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      void qc.invalidateQueries({ queryKey: ["podcast-downloads"] });
+      if (errorCode(err) === "podcastDownloadCancelled") {
+        return;
+      }
       onToast(errorText(err));
     },
   });
@@ -1772,8 +1821,11 @@ function Reader({ onToast }: Props) {
   const cancelPodcastDownloadMut = useMutation({
     mutationFn: (articleId: number) => api.cancelPodcastDownload(articleId),
     onSettled: (_res, _err, articleId) => {
-      setDownloadProgress(null);
+      setDownloadProgress((prev) =>
+        prev?.articleId === articleId ? null : prev,
+      );
       void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      void qc.invalidateQueries({ queryKey: ["podcast-downloads"] });
     },
   });
 
@@ -1781,6 +1833,7 @@ function Reader({ onToast }: Props) {
     mutationFn: (articleId: number) => api.deletePodcastDownload(articleId),
     onSuccess: (_res, articleId) => {
       void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      void qc.invalidateQueries({ queryKey: ["podcast-downloads"] });
       onToast(t("reader.podcastCacheDeletedToast"));
     },
     onError: (err) => {
@@ -2707,28 +2760,68 @@ function Reader({ onToast }: Props) {
       () => {},
     );
   };
-  // Save a feed image to disk. Fetch and save both run in Rust (`save_image`):
-  // the request's Referer can walk the same hotlink-protection fallbacks that
-  // let these images render at all (see fetch_image), and the native save
-  // dialog appears there too, so a large image never round-trips the webview.
-  const saveImage = async (url: string, referer?: string) => {
+  const resolveArticleImageUrl = (raw: string): string =>
+    resolveArticleImageSrc(raw, a?.url);
+
+  // Copy an article image bitmap to the system clipboard (Tauri Rust command
+  // on desktop, ClipboardItem with PNG conversion fallback on web).
+  const copyImage = async (
+    rawUrl: string,
+    referer?: string,
+    displaySrc?: string,
+  ) => {
+    const resolved = resolveArticleImageUrl(rawUrl);
+    if (!resolved || copyingImageRef.current === resolved) return;
+    copyingImageRef.current = resolved;
+    setCopyingImageUrl(resolved);
     try {
-      // A merged digest's images save with the *original* article's URL as
-      // the Referer (captured from data-source-url at right-click time) —
-      // the digest's own page_url would never satisfy hotlink protection.
-      const saved = await api.saveImage(url, referer || a?.url);
+      await copyArticleImage({
+        url: resolved,
+        displaySrc,
+        referer,
+        articleUrl: a?.url,
+      });
+      toast.show(t("reader.imageCopied"));
+    } catch (e) {
+      const code = errorCode(e);
+      toast.error(code ? errorText(e) : t("reader.imageCopyFailed"));
+    } finally {
+      if (copyingImageRef.current === resolved) {
+        copyingImageRef.current = null;
+        setCopyingImageUrl(null);
+      }
+    }
+  };
+
+  // Save a feed image to disk. On Tauri desktop, fetch and native save dialog
+  // both run in Rust (`save_image`) with Referer fallback; on web, triggers a
+  // browser download. Dialog cancellation returns `false` silently.
+  const saveImage = async (
+    rawUrl: string,
+    referer?: string,
+    alt?: string,
+    displaySrc?: string,
+  ) => {
+    const resolved = resolveArticleImageUrl(rawUrl);
+    if (!resolved || savingImageRef.current === resolved) return;
+    savingImageRef.current = resolved;
+    setSavingImageUrl(resolved);
+    try {
+      const saved = await saveArticleImage({
+        url: resolved,
+        displaySrc,
+        referer,
+        articleUrl: a?.url,
+        alt,
+      });
       if (saved) toast.show(t("reader.imageSaved"));
     } catch {
       toast.error(t("reader.imageSaveFailed"));
-    }
-  };
-  const resolveArticleImageUrl = (raw: string): string => {
-    const trimmed = raw.trim();
-    if (!trimmed) return "";
-    try {
-      return a?.url ? new URL(trimmed, a.url).href : new URL(trimmed).href;
-    } catch {
-      return trimmed;
+    } finally {
+      if (savingImageRef.current === resolved) {
+        savingImageRef.current = null;
+        setSavingImageUrl(null);
+      }
     }
   };
   const saveImageToEagle = async (
@@ -3292,6 +3385,7 @@ function Reader({ onToast }: Props) {
               im.currentSrc ||
               im.getAttribute("src") ||
               "",
+            displaySrc: im.currentSrc || im.getAttribute("src") || undefined,
             referer: im.getAttribute("data-source-url") || undefined,
             alt: im.getAttribute("alt")?.trim() || undefined,
           })),
@@ -4075,9 +4169,8 @@ function Reader({ onToast }: Props) {
           ref={scrollRef}
           onScroll={onScroll}
           onMouseOver={(e) => {
-            if (!eagleEnabled) return;
             const target = e.target as HTMLElement | null;
-            if (!target || target.closest(".eagle-img-btn")) return;
+            if (!target || target.closest(".img-action-bar")) return;
             const img = target.closest("img") as HTMLImageElement | null;
             const validImg =
               img &&
@@ -4097,7 +4190,7 @@ function Reader({ onToast }: Props) {
               validImg.getAttribute("src") ||
               "";
             const resolved = resolveArticleImageUrl(rawSrc);
-            if (!/^https?:\/\//i.test(resolved)) {
+            if (!isActionableImageUrl(resolved)) {
               if (hoveredImage) setHoveredImage(null);
               return;
             }
@@ -4115,6 +4208,8 @@ function Reader({ onToast }: Props) {
                 imgRect.right - scRect.left + scroller.scrollLeft - 10,
               ),
             );
+            const displaySrc =
+              validImg.currentSrc || validImg.getAttribute("src") || undefined;
             const referer =
               validImg.getAttribute("data-source-url") || undefined;
             const alt = validImg.getAttribute("alt")?.trim() || undefined;
@@ -4126,29 +4221,47 @@ function Reader({ onToast }: Props) {
             ) {
               return;
             }
-            setHoveredImage({ url: resolved, referer, alt, top, left });
+            setHoveredImage({
+              url: resolved,
+              displaySrc,
+              referer,
+              alt,
+              top,
+              left,
+            });
           }}
           onFocus={(e) => {
-            if (!eagleEnabled) return;
             const target = e.target as HTMLElement | null;
-            if (!target || target.closest(".eagle-img-btn")) return;
+            if (!target || target.closest(".img-action-bar")) return;
             const img = target.closest("img") as HTMLImageElement | null;
-            if (!img) return;
+            const validImg =
+              img &&
+              (bodyRef.current?.contains(img) ||
+                img.classList.contains("reader-hero")) &&
+              img.dataset.paprState !== "error" &&
+              img.style.display !== "none"
+                ? img
+                : null;
+            if (!validImg) return;
             const rawSrc =
-              img.dataset.paprSrc ||
-              img.currentSrc ||
-              img.getAttribute("src") ||
+              validImg.dataset.paprSrc ||
+              validImg.currentSrc ||
+              validImg.getAttribute("src") ||
               "";
             const resolved = resolveArticleImageUrl(rawSrc);
-            if (!/^https?:\/\//i.test(resolved)) return;
+            if (!isActionableImageUrl(resolved)) return;
             const scroller = scrollRef.current;
             if (!scroller) return;
             const scRect = scroller.getBoundingClientRect();
-            const imgRect = img.getBoundingClientRect();
+            const imgRect = validImg.getBoundingClientRect();
             setHoveredImage({
               url: resolved,
-              referer: img.getAttribute("data-source-url") || undefined,
-              alt: img.getAttribute("alt")?.trim() || undefined,
+              displaySrc:
+                validImg.currentSrc ||
+                validImg.getAttribute("src") ||
+                undefined,
+              referer: validImg.getAttribute("data-source-url") || undefined,
+              alt: validImg.getAttribute("alt")?.trim() || undefined,
               top: Math.max(
                 0,
                 Math.round(imgRect.top - scRect.top + scroller.scrollTop + 10),
@@ -4307,6 +4420,8 @@ function Reader({ onToast }: Props) {
                 img?.currentSrc ||
                 img?.getAttribute("src") ||
                 undefined,
+              imageDisplaySrc:
+                img?.currentSrc || img?.getAttribute("src") || undefined,
               // Merged-digest images carry the original article URL for the
               // Referer walk (see saveImage); absent for ordinary articles.
               imageUrlReferer:
@@ -4859,21 +4974,31 @@ function Reader({ onToast }: Props) {
 
                         {typeof api.downloadPodcastEpisode === "function" &&
                           (() => {
+                            const isStartingForThis =
+                              startPodcastDownload.isPending &&
+                              startPodcastDownload.variables === a.id;
+                            const isDeletingForThis =
+                              deletePodcastDownloadMut.isPending &&
+                              deletePodcastDownloadMut.variables === a.id;
+                            const progressForThis =
+                              downloadProgress?.articleId === a.id
+                                ? downloadProgress
+                                : null;
                             const isDownloading =
-                              startPodcastDownload.isPending ||
-                              downloadProgress?.status === "downloading" ||
+                              isStartingForThis ||
+                              progressForThis?.status === "downloading" ||
                               podcastDownload?.status === "downloading";
                             const isCached =
                               !isDownloading &&
                               podcastDownload?.status === "completed";
                             const pct =
-                              downloadProgress?.totalBytes &&
-                              downloadProgress.totalBytes > 0
+                              progressForThis?.totalBytes &&
+                              progressForThis.totalBytes > 0
                                 ? Math.min(
                                     100,
                                     Math.round(
-                                      (downloadProgress.downloadedBytes /
-                                        downloadProgress.totalBytes) *
+                                      (progressForThis.downloadedBytes /
+                                        progressForThis.totalBytes) *
                                         100,
                                     ),
                                   )
@@ -4905,9 +5030,15 @@ function Reader({ onToast }: Props) {
                                   type="button"
                                   className="episode-action-btn active"
                                   onClick={() =>
-                                    deletePodcastDownloadMut.mutate(a.id)
+                                    setConfirmDeleteDownload({
+                                      articleId: a.id,
+                                      sizeBytes:
+                                        podcastDownload?.totalBytes ??
+                                        podcastDownload?.downloadedBytes ??
+                                        0,
+                                    })
                                   }
-                                  disabled={deletePodcastDownloadMut.isPending}
+                                  disabled={isDeletingForThis}
                                   title={t("reader.podcastRemoveOffline")}
                                 >
                                   <Icon name="check" size={12} />
@@ -5261,38 +5392,115 @@ function Reader({ onToast }: Props) {
               />
             )}
           </article>
-          {eagleEnabled && hoveredImage && (
-            <button
-              type="button"
-              className={`eagle-img-btn${savingEagleUrl === hoveredImage.url ? " is-saving" : ""}`}
+          {hoveredImage && (
+            <div
+              className="img-action-bar"
+              role="toolbar"
+              aria-label={t("reader.imageActionsLabel")}
               style={{ top: hoveredImage.top, left: hoveredImage.left }}
-              aria-label={t("reader.saveToEagle")}
-              title={t("reader.saveToEagle")}
-              aria-busy={savingEagleUrl === hoveredImage.url}
-              disabled={savingEagleUrl === hoveredImage.url}
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                void saveImageToEagle(
-                  hoveredImage.url,
-                  hoveredImage.referer,
-                  hoveredImage.alt,
-                );
-              }}
             >
-              <Icon
-                name={savingEagleUrl === hoveredImage.url ? "refresh" : "eagle"}
-                size={14}
-                className={
-                  savingEagleUrl === hoveredImage.url ? "spinning" : undefined
+              <button
+                type="button"
+                className={`img-action-btn${copyingImageUrl === hoveredImage.url ? " is-busy" : ""}`}
+                aria-label={t("reader.copyImage")}
+                title={
+                  copyingImageUrl === hoveredImage.url
+                    ? t("reader.copyingImage")
+                    : t("reader.copyImage")
                 }
-              />
-              <span>
-                {savingEagleUrl === hoveredImage.url
-                  ? t("reader.savingToEagle")
-                  : t("reader.saveToEagle")}
-              </span>
-            </button>
+                aria-busy={copyingImageUrl === hoveredImage.url}
+                disabled={copyingImageUrl === hoveredImage.url}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void copyImage(
+                    hoveredImage.url,
+                    hoveredImage.referer,
+                    hoveredImage.displaySrc,
+                  );
+                }}
+              >
+                <Icon
+                  name={
+                    copyingImageUrl === hoveredImage.url ? "refresh" : "copy"
+                  }
+                  size={14}
+                  className={
+                    copyingImageUrl === hoveredImage.url
+                      ? "spinning"
+                      : undefined
+                  }
+                />
+              </button>
+              <button
+                type="button"
+                className={`img-action-btn${savingImageUrl === hoveredImage.url ? " is-busy" : ""}`}
+                aria-label={t("reader.saveImageToLocal")}
+                title={
+                  savingImageUrl === hoveredImage.url
+                    ? t("reader.savingImage")
+                    : t("reader.saveImageToLocal")
+                }
+                aria-busy={savingImageUrl === hoveredImage.url}
+                disabled={savingImageUrl === hoveredImage.url}
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void saveImage(
+                    hoveredImage.url,
+                    hoveredImage.referer,
+                    hoveredImage.alt,
+                    hoveredImage.displaySrc,
+                  );
+                }}
+              >
+                <Icon
+                  name={
+                    savingImageUrl === hoveredImage.url ? "refresh" : "download"
+                  }
+                  size={14}
+                  className={
+                    savingImageUrl === hoveredImage.url ? "spinning" : undefined
+                  }
+                />
+              </button>
+              {eagleEnabled && isHttpImageUrl(hoveredImage.url) && (
+                <button
+                  type="button"
+                  className={`img-action-btn eagle-img-btn${savingEagleUrl === hoveredImage.url ? " is-saving" : ""}`}
+                  aria-label={t("reader.saveToEagle")}
+                  title={t("reader.saveToEagle")}
+                  aria-busy={savingEagleUrl === hoveredImage.url}
+                  disabled={savingEagleUrl === hoveredImage.url}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void saveImageToEagle(
+                      hoveredImage.url,
+                      hoveredImage.referer,
+                      hoveredImage.alt,
+                    );
+                  }}
+                >
+                  <Icon
+                    name={
+                      savingEagleUrl === hoveredImage.url ? "refresh" : "eagle"
+                    }
+                    size={14}
+                    className={
+                      savingEagleUrl === hoveredImage.url
+                        ? "spinning"
+                        : undefined
+                    }
+                  />
+                  <span>
+                    {savingEagleUrl === hoveredImage.url
+                      ? t("reader.savingToEagle")
+                      : t("reader.saveToEagle")}
+                  </span>
+                </button>
+              )}
+            </div>
           )}
           {ttsOverlayRects.length > 0 && (
             <div className="tts-hl-overlay" aria-hidden="true">
@@ -5341,11 +5549,44 @@ function Reader({ onToast }: Props) {
         </button>
       )}
 
+      {confirmDeleteDownload && (
+        <ConfirmDialog
+          title={t("reader.podcastRemoveOfflineConfirmTitle")}
+          message={t("reader.podcastRemoveOfflineConfirmMessage", {
+            size: formatDownloadSize(confirmDeleteDownload.sizeBytes),
+          })}
+          confirmLabel={t("reader.podcastRemoveOfflineConfirmAction")}
+          onConfirm={() => {
+            deletePodcastDownloadMut.mutate(confirmDeleteDownload.articleId);
+          }}
+          onClose={() => setConfirmDeleteDownload(null)}
+        />
+      )}
+
       {lightbox && (
         <Lightbox
           srcs={lightbox.srcs}
           index={lightbox.index}
           onClose={() => setLightbox(null)}
+          onCopyImage={(idx) => {
+            const target = lightbox.items[idx];
+            if (target?.url) {
+              void copyImage(target.url, target.referer, target.displaySrc);
+            }
+          }}
+          copyingImage={copyingImageUrl != null}
+          onSaveImage={(idx) => {
+            const target = lightbox.items[idx];
+            if (target?.url) {
+              void saveImage(
+                target.url,
+                target.referer,
+                target.alt,
+                target.displaySrc,
+              );
+            }
+          }}
+          savingImage={savingImageUrl != null}
           onSaveToEagle={
             eagleEnabled
               ? (idx) => {
@@ -5460,15 +5701,28 @@ function Reader({ onToast }: Props) {
                   ...(ctxMenu.imageUrl
                     ? [
                         {
-                          icon: "arrow-down" as const,
-                          label: t("reader.ctxSaveImage"),
+                          icon: "copy" as const,
+                          label: t("reader.ctxCopyImage"),
                           onClick: () =>
-                            saveImage(
+                            void copyImage(
                               ctxMenu.imageUrl!,
                               ctxMenu.imageUrlReferer,
+                              ctxMenu.imageDisplaySrc,
                             ),
                         },
-                        ...(eagleEnabled
+                        {
+                          icon: "download" as const,
+                          label: t("reader.ctxSaveImage"),
+                          onClick: () =>
+                            void saveImage(
+                              ctxMenu.imageUrl!,
+                              ctxMenu.imageUrlReferer,
+                              ctxMenu.imageAlt,
+                              ctxMenu.imageDisplaySrc,
+                            ),
+                        },
+                        ...(eagleEnabled &&
+                        isHttpImageUrl(resolveArticleImageUrl(ctxMenu.imageUrl))
                           ? [
                               {
                                 icon: "eagle" as const,
@@ -5483,7 +5737,7 @@ function Reader({ onToast }: Props) {
                             ]
                           : []),
                         {
-                          icon: "copy" as const,
+                          icon: "link" as const,
                           label: t("reader.ctxCopyImageAddress"),
                           onClick: () =>
                             copyText(

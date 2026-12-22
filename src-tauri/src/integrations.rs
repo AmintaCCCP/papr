@@ -1551,6 +1551,234 @@ fn write_obsidian_highlights_file(
     Err(AppError::code("obsidianNoteExists"))
 }
 
+// ─────────────────────────── AnkiConnect ───────────────────────────
+
+/// Default local HTTP API endpoint exposed by the AnkiConnect desktop add-on.
+const ANKICONNECT_DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8765";
+const ANKICONNECT_DEFAULT_DECK: &str = "Papr";
+const ANKICONNECT_DEFAULT_NOTE_TYPE: &str = "Basic";
+const ANKICONNECT_TIMEOUT_SECS: u64 = 10;
+
+/// Highlight payload received from the frontend for AnkiConnect export.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnkiHighlightInput {
+    pub id: i64,
+    pub quote: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub article_title: String,
+    #[serde(default)]
+    pub article_url: Option<String>,
+    #[serde(default)]
+    pub feed_title: String,
+}
+
+/// Summary returned to the frontend after posting `addNotes` to AnkiConnect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnkiExportResult {
+    pub added: usize,
+    pub duplicates: usize,
+    pub total: usize,
+}
+
+fn validate_ankiconnect_endpoint(endpoint: Option<&str>) -> AppResult<String> {
+    let raw = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ANKICONNECT_DEFAULT_ENDPOINT);
+    let parsed =
+        url::Url::parse(raw).map_err(|_| AppError::other("Invalid AnkiConnect endpoint URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err(AppError::other(
+            "AnkiConnect endpoint must use http:// or https://",
+        ));
+    }
+    Ok(parsed.to_string())
+}
+
+fn escape_anki_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            '\n' => out.push_str("<br>"),
+            '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_ankiconnect_add_notes_payload(
+    deck_name: &str,
+    note_type: &str,
+    items: &[AnkiHighlightInput],
+) -> Value {
+    let notes: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            let front = format!(
+                "<blockquote>{}</blockquote>",
+                escape_anki_html(item.quote.trim())
+            );
+            let mut back_parts: Vec<String> = Vec::new();
+            let note = item.note.trim();
+            if !note.is_empty() {
+                back_parts.push(format!("<p>{}</p>", escape_anki_html(note)));
+            }
+            let title = item.article_title.trim();
+            let feed = item.feed_title.trim();
+            let source_label = if !title.is_empty() && !feed.is_empty() {
+                format!("{title} · {feed}")
+            } else if !title.is_empty() {
+                title.to_string()
+            } else if !feed.is_empty() {
+                feed.to_string()
+            } else {
+                "Papr".to_string()
+            };
+            let source_html = match item
+                .article_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            {
+                Some(url) => format!(
+                    "<p><a href=\"{}\">{}</a></p>",
+                    escape_anki_html(url),
+                    escape_anki_html(&source_label)
+                ),
+                None => format!("<p>{}</p>", escape_anki_html(&source_label)),
+            };
+            back_parts.push(source_html);
+
+            json!({
+                "deckName": deck_name,
+                "modelName": note_type,
+                "fields": {
+                    "Front": front,
+                    "Back": back_parts.join("\n"),
+                },
+                "options": {
+                    "allowDuplicate": false,
+                    "duplicateScope": "deck",
+                },
+                "tags": ["papr", "papr-highlight", format!("papr-hl-{}", item.id)],
+            })
+        })
+        .collect();
+
+    json!({
+        "action": "addNotes",
+        "version": 6,
+        "params": {
+            "notes": notes,
+        }
+    })
+}
+
+fn parse_ankiconnect_add_notes_response(body: &str, total: usize) -> AppResult<AnkiExportResult> {
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|_| AppError::other("AnkiConnect returned an unreadable response"))?;
+    if let Some(err) = parsed.get("error").and_then(Value::as_str) {
+        if !err.trim().is_empty() {
+            return Err(AppError::other(format!("AnkiConnect error: {err}")));
+        }
+    }
+    let results = parsed
+        .get("result")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::other("AnkiConnect response missing result list"))?;
+    let mut added = 0usize;
+    let mut duplicates = 0usize;
+    for entry in results {
+        if entry.is_null() {
+            duplicates += 1;
+        } else {
+            added += 1;
+        }
+    }
+    Ok(AnkiExportResult {
+        added,
+        duplicates,
+        total,
+    })
+}
+
+/// Export selected or filtered highlights to a local Anki desktop collection
+/// via the AnkiConnect HTTP API (`addNotes`, version 6).
+#[tauri::command]
+pub async fn export_highlights_ankiconnect(
+    state: State<'_, AppState>,
+    endpoint: Option<String>,
+    deck_name: Option<String>,
+    note_type: Option<String>,
+    highlights: Vec<AnkiHighlightInput>,
+) -> AppResult<AnkiExportResult> {
+    if highlights.is_empty() {
+        return Ok(AnkiExportResult {
+            added: 0,
+            duplicates: 0,
+            total: 0,
+        });
+    }
+    let url = validate_ankiconnect_endpoint(endpoint.as_deref())?;
+    let deck = deck_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ANKICONNECT_DEFAULT_DECK);
+    let model = note_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ANKICONNECT_DEFAULT_NOTE_TYPE);
+
+    let payload = build_ankiconnect_add_notes_payload(deck, model, &highlights);
+    let client = if is_loopback_url(&url) {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(ANKICONNECT_TIMEOUT_SECS))
+            .build()
+            .unwrap_or_else(|_| state.http())
+    } else {
+        state.http()
+    };
+
+    let resp = client
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(ANKICONNECT_TIMEOUT_SECS))
+        .header(CONTENT_TYPE, "application/json")
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|_| {
+            AppError::other(format!(
+                "Could not connect to AnkiConnect at {url}. Open Anki desktop with the AnkiConnect add-on enabled and try again."
+            ))
+        })?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|_| AppError::other("Could not read response from AnkiConnect"))?;
+    if !status.is_success() {
+        return Err(AppError::other(format!(
+            "AnkiConnect returned HTTP {}",
+            status.as_u16()
+        )));
+    }
+    parse_ankiconnect_add_notes_response(&body, highlights.len())
+}
+
 /// A JSON-quoted scalar — YAML accepts JSON string syntax, so this is both a
 /// valid YAML quoted string and escapes any embedded quote or newline.
 fn json_quote(value: &str) -> String {
@@ -3146,6 +3374,14 @@ mod tests {
                     color: "yellow".into(),
                     note: "My reflection".into(),
                     created_at: "2026-12-19T00:00:00Z".into(),
+                    stability: None,
+                    difficulty: None,
+                    reps: None,
+                    lapses: None,
+                    state: None,
+                    last_reviewed_at: None,
+                    due_at: None,
+                    review_suspended: None,
                 },
                 Highlight {
                     id: 2,
@@ -3157,6 +3393,14 @@ mod tests {
                     color: "blue".into(),
                     note: "   ".into(),
                     created_at: "2026-12-19T00:01:00Z".into(),
+                    stability: None,
+                    difficulty: None,
+                    reps: None,
+                    lapses: None,
+                    state: None,
+                    last_reviewed_at: None,
+                    due_at: None,
+                    review_suspended: None,
                 },
             ],
         };
@@ -3543,5 +3787,71 @@ mod tests {
             siyuan_doc_path(Some("../secret/Papr"), "Title", "2026-12-22"),
             "/secret/Papr/Title"
         );
+    }
+
+    #[test]
+    fn ankiconnect_endpoint_validation_defaults_and_rejects_bad_schemes() {
+        assert_eq!(
+            validate_ankiconnect_endpoint(None).unwrap(),
+            "http://127.0.0.1:8765/"
+        );
+        assert_eq!(
+            validate_ankiconnect_endpoint(Some("  http://localhost:8765  ")).unwrap(),
+            "http://localhost:8765/"
+        );
+        assert!(validate_ankiconnect_endpoint(Some("file:///etc/passwd")).is_err());
+        assert!(validate_ankiconnect_endpoint(Some("not a url")).is_err());
+    }
+
+    #[test]
+    fn ankiconnect_add_notes_payload_escapes_html_and_sets_dedup_options() {
+        let items = vec![AnkiHighlightInput {
+            id: 7,
+            quote: "A < B & \"C\"\nNext line".into(),
+            note: "Remember <this>".into(),
+            article_title: "Systems Design".into(),
+            article_url: Some("https://example.com/post?a=1&b=2".into()),
+            feed_title: "Eng Blog".into(),
+        }];
+        let payload = build_ankiconnect_add_notes_payload("Reading", "Basic", &items);
+        assert_eq!(payload["action"], "addNotes");
+        assert_eq!(payload["version"], 6);
+        let note = &payload["params"]["notes"][0];
+        assert_eq!(note["deckName"], "Reading");
+        assert_eq!(note["modelName"], "Basic");
+        assert_eq!(note["options"]["allowDuplicate"], false);
+        assert_eq!(note["options"]["duplicateScope"], "deck");
+        assert_eq!(
+            note["fields"]["Front"],
+            "<blockquote>A &lt; B &amp; &quot;C&quot;<br>Next line</blockquote>"
+        );
+        let back = note["fields"]["Back"].as_str().unwrap();
+        assert!(back.contains("Remember &lt;this&gt;"));
+        assert!(back.contains("Systems Design · Eng Blog"));
+        assert!(back.contains("https://example.com/post?a=1&amp;b=2"));
+    }
+
+    #[test]
+    fn ankiconnect_response_parsing_counts_added_and_duplicates() {
+        let res = parse_ankiconnect_add_notes_response(
+            r#"{"result":[1700000001, null, 1700000002],"error":null}"#,
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            res,
+            AnkiExportResult {
+                added: 2,
+                duplicates: 1,
+                total: 3,
+            }
+        );
+
+        let err = parse_ankiconnect_add_notes_response(
+            r#"{"result":null,"error":"deck was not found: Missing"}"#,
+            1,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("deck was not found"));
     }
 }

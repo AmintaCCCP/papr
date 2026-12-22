@@ -1091,6 +1091,21 @@ static MIGRATIONS: LazyLock<Migrations> = LazyLock::new(|| {
             END;
             "#,
         ),
+        // v45: Per-highlight FSRS spaced-repetition review metadata.
+        M::up(
+            r#"
+            ALTER TABLE highlights ADD COLUMN stability REAL;
+            ALTER TABLE highlights ADD COLUMN difficulty REAL;
+            ALTER TABLE highlights ADD COLUMN reps INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE highlights ADD COLUMN lapses INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE highlights ADD COLUMN state TEXT NOT NULL DEFAULT 'new';
+            ALTER TABLE highlights ADD COLUMN last_reviewed_at TEXT;
+            ALTER TABLE highlights ADD COLUMN due_at TEXT;
+            ALTER TABLE highlights ADD COLUMN review_suspended INTEGER NOT NULL DEFAULT 0;
+            CREATE INDEX idx_highlights_review_due
+                ON highlights(review_suspended, due_at, created_at);
+            "#,
+        ),
     ])
 });
 
@@ -7383,9 +7398,22 @@ pub fn smart_counts(conn: &Connection) -> AppResult<(i64, i64, i64, i64, i64)> {
 // ─────────────────────────── highlights ───────────────────────────
 
 const HIGHLIGHT_COLS: &str =
-    "id, article_id, quote, prefix, suffix, text_offset, color, note, created_at";
+    "id, article_id, quote, prefix, suffix, text_offset, color, note, created_at, \
+     stability, difficulty, reps, lapses, state, last_reviewed_at, due_at, review_suspended";
+
+const HIGHLIGHT_WITH_ARTICLE_SELECT: &str =
+    "SELECT h.id, h.article_id, h.quote, h.prefix, h.suffix, h.text_offset,
+            h.color, h.note, h.created_at,
+            h.stability, h.difficulty, h.reps, h.lapses, h.state,
+            h.last_reviewed_at, h.due_at, h.review_suspended,
+            COALESCE(a.title, ''), a.url, COALESCE(a.feed_id, 0),
+            COALESCE(f.title, ''), a.published_at
+     FROM highlights h
+     LEFT JOIN articles a ON a.id = h.article_id
+     LEFT JOIN feeds f ON f.id = a.feed_id";
 
 fn row_to_highlight(r: &rusqlite::Row) -> rusqlite::Result<Highlight> {
+    let suspended: i64 = r.get(16)?;
     Ok(Highlight {
         id: r.get(0)?,
         article_id: r.get(1)?,
@@ -7396,6 +7424,14 @@ fn row_to_highlight(r: &rusqlite::Row) -> rusqlite::Result<Highlight> {
         color: r.get(6)?,
         note: r.get(7)?,
         created_at: r.get(8)?,
+        stability: r.get(9)?,
+        difficulty: r.get(10)?,
+        reps: Some(r.get(11)?),
+        lapses: Some(r.get(12)?),
+        state: Some(r.get(13)?),
+        last_reviewed_at: r.get(14)?,
+        due_at: r.get(15)?,
+        review_suspended: Some(suspended != 0),
     })
 }
 
@@ -7457,17 +7493,11 @@ pub fn list_all_highlights_page(
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<HighlightWithArticle>> {
-    let mut stmt = conn.prepare(
-        "SELECT h.id, h.article_id, h.quote, h.prefix, h.suffix, h.text_offset,
-                h.color, h.note, h.created_at,
-                COALESCE(a.title, ''), a.url, COALESCE(a.feed_id, 0),
-                COALESCE(f.title, ''), a.published_at
-         FROM highlights h
-         LEFT JOIN articles a ON a.id = h.article_id
-         LEFT JOIN feeds f ON f.id = a.feed_id
+    let mut stmt = conn.prepare(&format!(
+        "{HIGHLIGHT_WITH_ARTICLE_SELECT}
          ORDER BY h.created_at DESC, h.id DESC
-         LIMIT ?1 OFFSET ?2",
-    )?;
+         LIMIT ?1 OFFSET ?2"
+    ))?;
     let rows = stmt
         .query_map(params![limit, offset], highlight_with_article_row)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -7477,11 +7507,11 @@ pub fn list_all_highlights_page(
 fn highlight_with_article_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HighlightWithArticle> {
     Ok(HighlightWithArticle {
         highlight: row_to_highlight(r)?,
-        article_title: r.get(9)?,
-        article_url: r.get(10)?,
-        feed_id: r.get(11)?,
-        feed_title: r.get(12)?,
-        published_at: r.get(13)?,
+        article_title: r.get(17)?,
+        article_url: r.get(18)?,
+        feed_id: r.get(19)?,
+        feed_title: r.get(20)?,
+        published_at: r.get(21)?,
     })
 }
 
@@ -7494,18 +7524,11 @@ pub fn list_all_highlights_cursor(
     limit: i64,
     before: Option<(&str, i64)>,
 ) -> AppResult<Vec<HighlightWithArticle>> {
-    const BASE: &str = "SELECT h.id, h.article_id, h.quote, h.prefix, h.suffix, h.text_offset,
-                h.color, h.note, h.created_at,
-                COALESCE(a.title, ''), a.url, COALESCE(a.feed_id, 0),
-                COALESCE(f.title, ''), a.published_at
-         FROM highlights h
-         LEFT JOIN articles a ON a.id = h.article_id
-         LEFT JOIN feeds f ON f.id = a.feed_id";
     let mut out = Vec::new();
     match before {
         Some((created_at, id)) => {
             let mut stmt = conn.prepare(&format!(
-                "{BASE} WHERE (h.created_at, h.id) < (?1, ?2)
+                "{HIGHLIGHT_WITH_ARTICLE_SELECT} WHERE (h.created_at, h.id) < (?1, ?2)
                  ORDER BY h.created_at DESC, h.id DESC LIMIT ?3"
             ))?;
             let rows =
@@ -7516,7 +7539,7 @@ pub fn list_all_highlights_cursor(
         }
         None => {
             let mut stmt = conn.prepare(&format!(
-                "{BASE} ORDER BY h.created_at DESC, h.id DESC LIMIT ?1"
+                "{HIGHLIGHT_WITH_ARTICLE_SELECT} ORDER BY h.created_at DESC, h.id DESC LIMIT ?1"
             ))?;
             let rows = stmt.query_map(params![limit], highlight_with_article_row)?;
             for row in rows {
@@ -7558,6 +7581,149 @@ pub fn set_highlight_color(conn: &Connection, id: i64, color: &str) -> AppResult
 pub fn delete_highlight(conn: &Connection, id: i64) -> AppResult<()> {
     conn.execute("DELETE FROM highlights WHERE id = ?1", params![id])?;
     Ok(())
+}
+
+/// Fetch a single highlight by id.
+pub fn get_highlight(conn: &Connection, id: i64) -> AppResult<Highlight> {
+    conn.query_row(
+        &format!("SELECT {HIGHLIGHT_COLS} FROM highlights WHERE id = ?1"),
+        params![id],
+        row_to_highlight,
+    )
+    .optional()?
+    .ok_or_else(|| AppError::other(format!("highlight {id} not found")))
+}
+
+/// Non-suspended highlights currently due for FSRS review at `now_rfc3339`.
+/// Scheduled due highlights come first (oldest due first), followed by new
+/// unreviewed highlights (`due_at IS NULL`).
+pub fn list_due_highlights(
+    conn: &Connection,
+    now_rfc3339: &str,
+    limit: i64,
+) -> AppResult<Vec<HighlightWithArticle>> {
+    let mut stmt = conn.prepare(&format!(
+        "{HIGHLIGHT_WITH_ARTICLE_SELECT}
+         WHERE h.review_suspended = 0
+           AND (h.due_at IS NULL OR datetime(h.due_at) <= datetime(?1))
+         ORDER BY CASE WHEN h.due_at IS NULL THEN 1 ELSE 0 END,
+                  datetime(h.due_at) ASC,
+                  datetime(h.created_at) ASC,
+                  h.id ASC
+         LIMIT ?2"
+    ))?;
+    let rows = stmt
+        .query_map(params![now_rfc3339, limit], highlight_with_article_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+/// Atomically apply an FSRS review rating to a highlight and persist the new
+/// stability, difficulty, reps, lapses, state, `last_reviewed_at`, and `due_at`.
+pub fn review_highlight(
+    conn: &Connection,
+    id: i64,
+    rating: crate::fsrs::Rating,
+    now: chrono::DateTime<chrono::Utc>,
+) -> AppResult<Highlight> {
+    conn.execute_batch("SAVEPOINT fsrs_review;")?;
+    let res = (|| -> AppResult<Highlight> {
+        let current = get_highlight(conn, id)?;
+        let last_reviewed_at = current
+            .last_reviewed_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+        let fsrs_state = crate::fsrs::FsrsState {
+            stability: current.stability,
+            difficulty: current.difficulty,
+            reps: current.reps.unwrap_or(0),
+            lapses: current.lapses.unwrap_or(0),
+            state: crate::fsrs::CardState::from_db(current.state.as_deref()),
+            last_reviewed_at,
+        };
+        let outcome = crate::fsrs::schedule(&fsrs_state, rating, now);
+        let reviewed_iso = outcome.last_reviewed_at.to_rfc3339();
+        let due_iso = outcome.due_at.to_rfc3339();
+        conn.execute(
+            "UPDATE highlights
+             SET stability = ?2,
+                 difficulty = ?3,
+                 reps = ?4,
+                 lapses = ?5,
+                 state = ?6,
+                 last_reviewed_at = ?7,
+                 due_at = ?8
+             WHERE id = ?1",
+            params![
+                id,
+                outcome.stability,
+                outcome.difficulty,
+                outcome.reps,
+                outcome.lapses,
+                outcome.state.as_str(),
+                reviewed_iso,
+                due_iso,
+            ],
+        )?;
+        get_highlight(conn, id)
+    })();
+    match res {
+        Ok(updated) => {
+            conn.execute_batch("RELEASE SAVEPOINT fsrs_review;")?;
+            Ok(updated)
+        }
+        Err(e) => {
+            let _ = conn
+                .execute_batch("ROLLBACK TO SAVEPOINT fsrs_review; RELEASE SAVEPOINT fsrs_review;");
+            Err(e)
+        }
+    }
+}
+
+/// Suspend or unsuspend a highlight from the FSRS review queue and resurfacing.
+pub fn set_highlight_review_suspended(
+    conn: &Connection,
+    id: i64,
+    suspended: bool,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE highlights SET review_suspended = ?2 WHERE id = ?1",
+        params![id, if suspended { 1i64 } else { 0i64 }],
+    )?;
+    Ok(())
+}
+
+/// Sample up to `limit` (capped at 3) eligible non-suspended highlights for
+/// daily briefing resurfacing. Due highlights are prioritized first, and any
+/// remaining slots are filled with randomly sampled older highlights.
+pub fn sample_resurface_highlights(
+    conn: &Connection,
+    now_rfc3339: &str,
+    limit: i64,
+) -> AppResult<Vec<HighlightWithArticle>> {
+    let cap = limit.clamp(0, 3);
+    if cap == 0 {
+        return Ok(Vec::new());
+    }
+    let mut picked = list_due_highlights(conn, now_rfc3339, cap)?;
+    if (picked.len() as i64) >= cap {
+        return Ok(picked);
+    }
+    let remaining = cap - (picked.len() as i64);
+    let mut stmt = conn.prepare(&format!(
+        "{HIGHLIGHT_WITH_ARTICLE_SELECT}
+         WHERE h.review_suspended = 0
+           AND h.due_at IS NOT NULL
+           AND datetime(h.due_at) > datetime(?1)
+         ORDER BY RANDOM()
+         LIMIT ?2"
+    ))?;
+    let extras = stmt
+        .query_map(params![now_rfc3339, remaining], highlight_with_article_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+    picked.extend(extras);
+    Ok(picked)
 }
 
 // ─────────────────────────── settings ───────────────────────────
@@ -11978,9 +12144,9 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        // `to_latest` now includes v44 (serverless cloud sync metadata);
+        // `to_latest` now includes v45 (FSRS highlight review state);
         // v29's own tables are asserted below.
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         for table in ["article_triage", "article_ai_tags", "user_interest_signals"] {
             let exists: i64 = conn
                 .query_row(
@@ -12010,7 +12176,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         for table in ["topics", "topic_articles", "topic_milestones"] {
             let exists: i64 = conn
                 .query_row(
@@ -12097,7 +12263,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         let has_col: bool = conn
             .prepare("SELECT raw_body_text FROM articles LIMIT 0")
             .is_ok();
@@ -12186,7 +12352,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
 
         let old_index: i64 = conn
             .query_row(
@@ -12351,7 +12517,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         let exists: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
@@ -12372,7 +12538,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         assert!(
             conn.prepare("SELECT is_stale FROM article_embeddings LIMIT 0")
                 .is_ok(),
@@ -12412,7 +12578,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         assert!(
             conn.prepare("SELECT expires_at, action_config FROM rules LIMIT 0")
                 .is_ok(),
@@ -12599,7 +12765,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         assert!(
             conn.prepare(
                 "SELECT feed_id, target_url, item_selector, title_selector, link_selector, summary_selector, date_selector, image_selector, link_attr FROM html_selector_recipes LIMIT 0"
@@ -12618,7 +12784,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         assert!(
             conn.prepare(
                 "SELECT article_id, lang, block_key, source_hash, translated_html
@@ -12647,7 +12813,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         assert!(
             conn.prepare(
                 "SELECT duration_secs, transcript_url, transcript_type,
@@ -12694,7 +12860,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
 
         let before = get_article(&conn, article_id).unwrap();
         assert_eq!(before.chapters_url, None);
@@ -12736,7 +12902,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         assert!(
             conn.prepare(
                 "SELECT article_id, position_secs, duration_secs, updated_at
@@ -12756,7 +12922,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         assert!(
             conn.prepare(
                 "SELECT feed_id, script_name, args, timeout_secs
@@ -12803,7 +12969,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         let feed = feed_by_id(&conn, 1).unwrap().unwrap();
         assert_eq!(feed.title, "Existing");
         assert_eq!(feed.consecutive_failures, 0);
@@ -12822,7 +12988,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 44);
+        assert_eq!(version, 45);
         assert!(
             conn.prepare(
                 "SELECT domain, record_key, deleted_at FROM cloud_sync_tombstones LIMIT 0"
@@ -12844,6 +13010,26 @@ mod tests {
             )
             .is_ok(),
             "v44 creates cloud_sync_entity_meta"
+        );
+    }
+
+    #[test]
+    fn migration_v45_applies_cleanly_from_v44() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        MIGRATIONS.to_version(&mut conn, 44).unwrap();
+        MIGRATIONS.to_latest(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 45);
+        assert!(
+            conn.prepare(
+                "SELECT stability, difficulty, reps, lapses, state, last_reviewed_at, due_at, review_suspended
+                 FROM highlights LIMIT 0"
+            )
+            .is_ok(),
+            "v45 adds FSRS review columns to highlights"
         );
     }
 
@@ -13011,7 +13197,7 @@ mod tests {
     fn startup_migrations_preserve_existing_databases() {
         for version in [
             0, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
-            40, 41, 42, 43, 44, 45,
+            40, 41, 42, 43, 44, 45, 46,
         ] {
             let path = std::env::temp_dir().join(format!(
                 "papr-migrations-{}-{}-{}.db",
@@ -13023,7 +13209,7 @@ mod tests {
                     .as_nanos()
             ));
             let mut conn = Connection::open(&path).unwrap();
-            MIGRATIONS.to_version(&mut conn, version.min(44)).unwrap();
+            MIGRATIONS.to_version(&mut conn, version.min(45)).unwrap();
             if version > 0 {
                 conn.execute("INSERT INTO feeds(id,feed_url,title) VALUES(1,'https://example.com/rss','Preserved')", []).unwrap();
                 conn.execute("INSERT INTO articles(feed_id,guid,title,is_starred) VALUES(1,'one','Article',1)", []).unwrap();
@@ -13035,27 +13221,27 @@ mod tests {
             if version >= 21 {
                 conn.execute("UPDATE feeds SET position=42", []).unwrap();
             }
-            if version == 45 {
+            if version == 46 {
                 // A database from a *future* build (higher schema version than
                 // this binary knows) must be refused, not silently migrated.
-                conn.pragma_update(None, "user_version", 45).unwrap();
+                conn.pragma_update(None, "user_version", 46).unwrap();
             }
             drop(conn);
             let result = open(&path);
-            if version == 45 {
+            if version == 46 {
                 assert!(result.is_err());
                 let conn = Connection::open(&path).unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    45
+                    46
                 );
             } else {
                 let conn = result.unwrap();
                 assert_eq!(
                     conn.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                         .unwrap(),
-                    44
+                    45
                 );
                 if version > 0 {
                     let values: (String, i64, i64) = conn
@@ -14743,6 +14929,50 @@ mod tests {
         assert!(!all[0].feed_title.is_empty());
         let (_, _, _, _, hl_count) = smart_counts(&conn).unwrap();
         assert_eq!(hl_count, 2);
+    }
+
+    #[test]
+    fn highlight_fsrs_review_updates_state_and_removes_from_due_queue() {
+        let (conn, aid) = test_db();
+        let h1 = insert_highlight(
+            &conn,
+            &hl(aid, "quote one", "", "", 0, "yellow", "note one"),
+        )
+        .unwrap();
+        let h2 = insert_highlight(&conn, &hl(aid, "quote two", "", "", 10, "blue", "")).unwrap();
+
+        let now = chrono::Utc::now();
+        let now_iso = now.to_rfc3339();
+
+        let due_before = list_due_highlights(&conn, &now_iso, 50).unwrap();
+        assert_eq!(due_before.len(), 2);
+        assert_eq!(due_before[0].highlight.state.as_deref(), Some("new"));
+        assert_eq!(due_before[0].highlight.reps, Some(0));
+        assert_eq!(due_before[0].highlight.review_suspended, Some(false));
+
+        let reviewed = review_highlight(&conn, h1, crate::fsrs::Rating::Good, now).unwrap();
+        assert_eq!(reviewed.reps, Some(1));
+        assert_eq!(reviewed.lapses, Some(0));
+        assert_eq!(reviewed.state.as_deref(), Some("review"));
+        assert!(reviewed.stability.unwrap() > 0.0);
+        assert!(reviewed.difficulty.unwrap() >= 1.0);
+        assert!(reviewed.due_at.is_some());
+        assert!(reviewed.last_reviewed_at.is_some());
+
+        // h1 is now scheduled in the future, so only h2 remains due right now.
+        let due_after = list_due_highlights(&conn, &now_iso, 50).unwrap();
+        assert_eq!(due_after.len(), 1);
+        assert_eq!(due_after[0].highlight.id, h2);
+
+        // Suspending h2 empties the due queue.
+        set_highlight_review_suspended(&conn, h2, true).unwrap();
+        let due_none = list_due_highlights(&conn, &now_iso, 50).unwrap();
+        assert!(due_none.is_empty());
+
+        // Resurface sampling skips suspended h2 and falls back to non-suspended h1.
+        let resurfaced = sample_resurface_highlights(&conn, &now_iso, 3).unwrap();
+        assert_eq!(resurfaced.len(), 1);
+        assert_eq!(resurfaced[0].highlight.id, h1);
     }
 
     // ── FTS query building ───────────────────────────────────────────

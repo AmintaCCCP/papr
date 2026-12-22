@@ -73,7 +73,8 @@ const ALLOWED_ATTRS: Record<string, Set<string>> = {
   th: new Set(["colspan", "rowspan", "scope", "align"]),
 };
 
-const SAFE_HREF = /^(https?:|mailto:|papr:\/\/article\/\d+$)/i;
+const SAFE_HREF =
+  /^(https?:|mailto:|papr:\/\/article\/\d+$|papr:\/\/highlight\/\d+\/\d+$)/i;
 const SAFE_ALIGN = new Set(["left", "center", "right"]);
 
 function sanitizeElement(el: Element) {

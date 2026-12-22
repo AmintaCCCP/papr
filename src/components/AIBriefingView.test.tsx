@@ -20,6 +20,8 @@ const h = vi.hoisted(() => {
   return {
     listFolders: vi.fn(async () => []),
     listFeeds: vi.fn(async () => []),
+    getSetting: vi.fn(async (): Promise<string | null> => null),
+    setSetting: vi.fn(async () => {}),
     aiListBriefings: vi.fn(async (): Promise<AiBriefing[]> => []),
     aiGenerateBriefing: vi.fn(),
     aiDeleteBriefing: vi.fn(async () => {}),
@@ -36,6 +38,8 @@ vi.mock("../api", async (importOriginal) => {
     ...actual,
     listFolders: h.listFolders,
     listFeeds: h.listFeeds,
+    getSetting: h.getSetting,
+    setSetting: h.setSetting,
     aiListBriefings: h.aiListBriefings,
     aiGenerateBriefing: h.aiGenerateBriefing,
     aiDeleteBriefing: h.aiDeleteBriefing,
@@ -73,6 +77,8 @@ describe("AIBriefingView", () => {
   beforeEach(() => {
     h.listFolders.mockReset().mockResolvedValue([]);
     h.listFeeds.mockReset().mockResolvedValue([]);
+    h.getSetting.mockReset().mockResolvedValue(null);
+    h.setSetting.mockReset().mockResolvedValue(undefined);
     h.aiListBriefings.mockReset().mockResolvedValue([]);
     h.aiGenerateBriefing.mockReset();
     h.aiDeleteBriefing.mockReset().mockResolvedValue(undefined);
@@ -598,5 +604,40 @@ describe("AIBriefingView", () => {
       expect(h.exportBriefingAudio).toHaveBeenCalledWith(21);
     });
     usePlayer.getState().close();
+  });
+
+  it("opens target article and highlight when clicking a papr://highlight link and toggles resurface setting", async () => {
+    await i18n.changeLanguage("en");
+    const saved: AiBriefing = {
+      id: 30,
+      title: "Morning Digest · 1d",
+      scopeLabel: "All",
+      days: 1,
+      content:
+        "## Old Knowledge Resurface\n\nRevisit [Editorial Quiet](papr://highlight/77/402) from your archive.",
+      articleCount: 3,
+      createdAt: "2026-12-22 08:00:00",
+    };
+    h.aiListBriefings.mockResolvedValue([saved]);
+
+    const { findByRole } = renderBriefingView();
+    const link = await findByRole("link", { name: "Editorial Quiet" });
+    fireEvent.click(link);
+
+    const ui = useUi.getState();
+    expect(ui.selectedArticleId).toBe(77);
+    expect(ui.pendingHighlightScroll).toEqual(
+      expect.objectContaining({ articleId: 77, highlightId: 402 }),
+    );
+
+    const resurfaceBtn = await findByRole("button", { name: /Resurface/i });
+    expect(resurfaceBtn.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(resurfaceBtn);
+    await waitFor(() => {
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "briefing_resurface_highlights",
+        "false",
+      );
+    });
   });
 });
