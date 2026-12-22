@@ -3519,6 +3519,11 @@ const BUILTIN_FIELDS: Record<
   zotero: [{ key: "userId" }, { key: "token", password: true }],
   obsidian: [{ key: "vaultPath" }],
   eagle: [{ key: "endpoint", placeholder: "http://localhost:41595" }],
+  ankiconnect: [
+    { key: "endpoint", placeholder: "http://127.0.0.1:8765" },
+    { key: "deckName", placeholder: "Papr" },
+    { key: "noteType", placeholder: "Basic" },
+  ],
 };
 
 /** The icons offered in the picker grid. */

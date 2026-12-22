@@ -19,11 +19,30 @@ import { isMac } from "../lib/platform";
 import { saveTextFile } from "../lib/save";
 import { useUi } from "../store";
 import { reportError, withUndo } from "../toast";
-import type { HighlightWithArticle } from "../types";
+import type { HighlightWithArticle, ReviewRating } from "../types";
 import Icon from "./Icon";
 import { ListSkeleton, StateView } from "./StateView";
 
-type GroupMode = "recent" | "article";
+type GroupMode = "recent" | "article" | "review";
+
+const REVIEW_RATINGS: {
+  rating: ReviewRating;
+  key: string;
+  labelKey: string;
+}[] = [
+  { rating: "again", key: "1", labelKey: "highlights.reviewAgain" },
+  { rating: "hard", key: "2", labelKey: "highlights.reviewHard" },
+  { rating: "good", key: "3", labelKey: "highlights.reviewGood" },
+  { rating: "easy", key: "4", labelKey: "highlights.reviewEasy" },
+];
+
+function isHighlightDue(hl: HighlightWithArticle, nowMs: number): boolean {
+  if (hl.reviewSuspended) return false;
+  if (!hl.dueAt) return true;
+  const dueMs = Date.parse(hl.dueAt);
+  if (Number.isNaN(dueMs)) return true;
+  return dueMs <= nowMs;
+}
 
 interface Props {
   onToast: (msg: string) => void;
@@ -63,6 +82,10 @@ export default function HighlightsView({ onToast }: Props) {
   const [draftNote, setDraftNote] = useState("");
   const [exportOpen, setExportOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [revealed, setRevealed] = useState(false);
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [sessionReviewed, setSessionReviewed] = useState(0);
+  const [walkHighlightId, setWalkHighlightId] = useState<number | null>(null);
   const exportWrapRef = useRef<HTMLDivElement>(null);
 
   const highlightsQ = useQuery({
@@ -75,10 +98,14 @@ export default function HighlightsView({ onToast }: Props) {
     queryFn: () => api.getSetting("integrations"),
   });
 
-  const obsidianVaultPath = useMemo(() => {
-    const parsed = parseIntegrations(integrationsQ.data ?? null);
-    return parsed.builtins.obsidian.vaultPath?.trim() ?? "";
-  }, [integrationsQ.data]);
+  const parsedIntegrations = useMemo(
+    () => parseIntegrations(integrationsQ.data ?? null),
+    [integrationsQ.data],
+  );
+
+  const obsidianVaultPath =
+    parsedIntegrations.builtins.obsidian.vaultPath?.trim() ?? "";
+  const ankiConfig = parsedIntegrations.builtins.ankiconnect;
 
   // Refetch when highlights are mutated from Reader's HighlightLayer.
   // biome-ignore lint/correctness/useExhaustiveDependencies: intentional revision trigger
@@ -143,6 +170,52 @@ export default function HighlightsView({ onToast }: Props) {
     () => (groupMode === "article" ? groupHighlightsByArticle(filtered) : []),
     [groupMode, filtered],
   );
+
+  const dueHighlights = useMemo(() => {
+    const nowMs = Date.now();
+    return allItems
+      .filter((h) => isHighlightDue(h, nowMs))
+      .sort((a, b) => {
+        const aHasDue = Boolean(a.dueAt);
+        const bHasDue = Boolean(b.dueAt);
+        if (aHasDue !== bHasDue) return aHasDue ? -1 : 1;
+        if (a.dueAt && b.dueAt) {
+          const diff = Date.parse(a.dueAt) - Date.parse(b.dueAt);
+          if (!Number.isNaN(diff) && diff !== 0) return diff;
+        }
+        return a.createdAt.localeCompare(b.createdAt) || a.id - b.id;
+      });
+  }, [allItems]);
+
+  const currentReviewCard = dueHighlights[0] ?? null;
+
+  const walkPool = useMemo(
+    () => allItems.filter((h) => !h.reviewSuspended),
+    [allItems],
+  );
+
+  const walkCard = useMemo(() => {
+    if (walkPool.length === 0) return null;
+    if (walkHighlightId !== null) {
+      const found = walkPool.find((h) => h.id === walkHighlightId);
+      if (found) return found;
+    }
+    return walkPool[0];
+  }, [walkPool, walkHighlightId]);
+
+  const shuffleWalk = () => {
+    if (walkPool.length <= 1) return;
+    const currentId = walkCard?.id ?? null;
+    const candidates = walkPool.filter((h) => h.id !== currentId);
+    const next = candidates[Math.floor(Math.random() * candidates.length)];
+    if (next) setWalkHighlightId(next.id);
+  };
+
+  // Reset reveal state whenever the active review card changes.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: intentional card change trigger
+  useEffect(() => {
+    setRevealed(false);
+  }, [currentReviewCard?.id, groupMode]);
 
   const hasFilters = Boolean(
     query.trim() || colorFilter !== null || feedFilter !== null || notesOnly,
@@ -312,6 +385,134 @@ export default function HighlightsView({ onToast }: Props) {
     }
   };
 
+  const handleExportAnki = async () => {
+    if (exportTargets.length === 0) return;
+    setExportOpen(false);
+    if (!ankiConfig.enabled) {
+      onToast(t("highlights.ankiNotEnabled"));
+      return;
+    }
+    setExporting(true);
+    try {
+      const result = await api.exportHighlightsAnkiConnect({
+        endpoint: ankiConfig.endpoint,
+        deckName: ankiConfig.deckName,
+        noteType: ankiConfig.noteType,
+        highlights: exportTargets.map((hl) => ({
+          id: hl.id,
+          quote: hl.quote,
+          note: hl.note,
+          articleTitle: hl.articleTitle,
+          articleUrl: hl.articleUrl,
+          feedTitle: hl.feedTitle,
+        })),
+      });
+      onToast(
+        result.duplicates > 0
+          ? t("highlights.exportAnkiDoneWithDuplicates", {
+              added: result.added,
+              duplicates: result.duplicates,
+            })
+          : t("highlights.exportAnkiDone", { added: result.added }),
+      );
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleRateReview = async (
+    hl: HighlightWithArticle,
+    rating: ReviewRating,
+  ) => {
+    if (reviewBusy) return;
+    setReviewBusy(true);
+    try {
+      const updated = await api.reviewHighlight(hl.id, rating);
+      qc.setQueryData<HighlightWithArticle[]>(["all-highlights"], (prev) =>
+        prev?.map((item) =>
+          item.id === hl.id ? { ...item, ...updated } : item,
+        ),
+      );
+      setSessionReviewed((c) => c + 1);
+      setRevealed(false);
+    } catch (e) {
+      reportError(e);
+    } finally {
+      setReviewBusy(false);
+    }
+  };
+
+  const handleToggleSuspend = async (
+    hl: HighlightWithArticle,
+    suspended: boolean,
+  ) => {
+    try {
+      await api.setHighlightReviewSuspended(hl.id, suspended);
+      qc.setQueryData<HighlightWithArticle[]>(["all-highlights"], (prev) =>
+        prev?.map((item) =>
+          item.id === hl.id ? { ...item, reviewSuspended: suspended } : item,
+        ),
+      );
+      onToast(
+        suspended
+          ? t("highlights.reviewSuspendedToast")
+          : t("highlights.reviewResumedToast"),
+      );
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  // Keyboard shortcuts in Review mode: Space to reveal, 1-4 to rate.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: handlers are stable per render state
+  useEffect(() => {
+    if (groupMode !== "review" || !currentReviewCard || exportOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        editingId !== null ||
+        isComposingKey(e)
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if ((e.key === " " || e.code === "Space") && !revealed) {
+        e.preventDefault();
+        setRevealed(true);
+        return;
+      }
+      if (revealed && !reviewBusy) {
+        const match = REVIEW_RATINGS.find((r) => r.key === e.key);
+        if (match) {
+          e.preventDefault();
+          void handleRateReview(currentReviewCard, match.rating);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    groupMode,
+    currentReviewCard,
+    revealed,
+    reviewBusy,
+    editingId,
+    exportOpen,
+  ]);
+
   const renderItem = (hl: HighlightWithArticle, hideArticleMeta: boolean) => {
     const isActive =
       activeHighlightId === hl.id ||
@@ -460,6 +661,23 @@ export default function HighlightsView({ onToast }: Props) {
             </button>
             <button
               type="button"
+              className="hl-lib-icon-btn"
+              onClick={() => void handleToggleSuspend(hl, !hl.reviewSuspended)}
+              title={
+                hl.reviewSuspended
+                  ? t("highlights.resumeReview")
+                  : t("highlights.suspendReview")
+              }
+              aria-label={
+                hl.reviewSuspended
+                  ? t("highlights.resumeReview")
+                  : t("highlights.suspendReview")
+              }
+            >
+              <Icon name={hl.reviewSuspended ? "play" : "pause"} size={12} />
+            </button>
+            <button
+              type="button"
               className="hl-lib-icon-btn danger"
               onClick={() => handleDelete(hl)}
               title={t("common.delete")}
@@ -550,6 +768,21 @@ export default function HighlightsView({ onToast }: Props) {
                   <Icon name="gem" size={13} />
                   <span>{t("highlights.exportObsidian")}</span>
                 </button>
+                <button
+                  type="button"
+                  className="ctx-item"
+                  role="menuitem"
+                  disabled={!ankiConfig.enabled}
+                  title={
+                    ankiConfig.enabled
+                      ? `${ankiConfig.deckName || "Papr"} · ${ankiConfig.endpoint || "http://127.0.0.1:8765"}`
+                      : t("highlights.ankiNotEnabled")
+                  }
+                  onClick={() => void handleExportAnki()}
+                >
+                  <Icon name="layers" size={13} />
+                  <span>{t("highlights.exportAnki")}</span>
+                </button>
               </div>
             )}
           </div>
@@ -595,6 +828,17 @@ export default function HighlightsView({ onToast }: Props) {
               onClick={() => setGroupMode("article")}
             >
               {t("highlights.groupByArticle")}
+            </button>
+            <button
+              type="button"
+              className={groupMode === "review" ? "active" : ""}
+              aria-pressed={groupMode === "review"}
+              onClick={() => setGroupMode("review")}
+            >
+              <span>{t("highlights.groupReview")}</span>
+              {dueHighlights.length > 0 && (
+                <span className="hl-review-badge">{dueHighlights.length}</span>
+              )}
             </button>
           </fieldset>
         </div>
@@ -709,6 +953,133 @@ export default function HighlightsView({ onToast }: Props) {
             title={t("highlights.emptyTitle")}
             description={t("highlights.emptyHint")}
           />
+        ) : groupMode === "review" ? (
+          currentReviewCard ? (
+            <div className="hl-review-stage">
+              <div className="hl-review-header">
+                <span className="hl-review-progress">
+                  {t("highlights.reviewDueCount", {
+                    count: dueHighlights.length,
+                  })}
+                  {sessionReviewed > 0
+                    ? ` · ${t("highlights.reviewDoneCount", { count: sessionReviewed })}`
+                    : ""}
+                </span>
+                <button
+                  type="button"
+                  className="hl-review-suspend-btn"
+                  onClick={() =>
+                    void handleToggleSuspend(currentReviewCard, true)
+                  }
+                >
+                  <Icon name="pause" size={12} />
+                  <span>{t("highlights.suspendReview")}</span>
+                </button>
+              </div>
+
+              <article className="hl-review-card">
+                <blockquote
+                  className="hl-lib-quote hl-review-quote"
+                  style={
+                    {
+                      borderLeftColor: (
+                        HIGHLIGHT_COLORS.find(
+                          (c) => c.key === currentReviewCard.color,
+                        ) ?? HIGHLIGHT_COLORS[0]
+                      ).swatch,
+                    } as React.CSSProperties
+                  }
+                >
+                  {currentReviewCard.quote}
+                </blockquote>
+
+                <button
+                  type="button"
+                  className="hl-lib-source hl-review-source"
+                  onClick={() => handleOpen(currentReviewCard)}
+                >
+                  <span className="hl-lib-article-title">
+                    {currentReviewCard.articleTitle ||
+                      t("highlights.untitledArticle")}
+                  </span>
+                  <span className="hl-lib-meta-mono">
+                    {currentReviewCard.feedTitle && (
+                      <span>{currentReviewCard.feedTitle}</span>
+                    )}
+                    {currentReviewCard.feedTitle &&
+                      currentReviewCard.createdAt && (
+                        <span aria-hidden="true">·</span>
+                      )}
+                    {currentReviewCard.createdAt && (
+                      <span>{formatDate(currentReviewCard.createdAt)}</span>
+                    )}
+                  </span>
+                </button>
+
+                {!revealed ? (
+                  <div className="hl-review-prompt">
+                    <p className="hl-review-prompt-text">
+                      {currentReviewCard.note.trim()
+                        ? t("highlights.reviewPromptWithNote")
+                        : t("highlights.reviewPromptNoNote")}
+                    </p>
+                    <button
+                      type="button"
+                      className="hl-review-reveal-btn"
+                      onClick={() => setRevealed(true)}
+                    >
+                      <span>{t("highlights.reviewReveal")}</span>
+                      <kbd className="hl-review-kbd">Space</kbd>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="hl-review-answer">
+                    <div className="hl-review-note-box">
+                      {currentReviewCard.note.trim() ? (
+                        <p className="hl-review-note-text">
+                          {currentReviewCard.note}
+                        </p>
+                      ) : (
+                        <p className="hl-review-note-empty">
+                          {t("highlights.reviewNoNoteSaved")}
+                        </p>
+                      )}
+                    </div>
+                    <fieldset
+                      className="hl-review-ratings"
+                      aria-label={t("highlights.reviewRateLabel")}
+                    >
+                      {REVIEW_RATINGS.map((r) => (
+                        <button
+                          key={r.rating}
+                          type="button"
+                          className={`hl-review-rate-btn rate-${r.rating}`}
+                          disabled={reviewBusy}
+                          onClick={() =>
+                            void handleRateReview(currentReviewCard, r.rating)
+                          }
+                        >
+                          <kbd className="hl-review-kbd">{r.key}</kbd>
+                          <span>{t(r.labelKey)}</span>
+                        </button>
+                      ))}
+                    </fieldset>
+                  </div>
+                )}
+              </article>
+            </div>
+          ) : (
+            <StateView
+              variant="empty"
+              icon="check"
+              title={t("highlights.reviewCaughtUpTitle")}
+              description={t("highlights.reviewCaughtUpHint")}
+              action={{
+                label: t("highlights.groupRecent"),
+                onClick: () => setGroupMode("recent"),
+              }}
+            />
+          )
         ) : filtered.length === 0 ? (
           <StateView
             variant="empty"
@@ -720,34 +1091,89 @@ export default function HighlightsView({ onToast }: Props) {
               onClick: clearFilters,
             }}
           />
-        ) : groupMode === "article" ? (
-          <div className="hl-lib-groups">
-            {grouped.map((group) => (
-              <div key={group.articleId} className="hl-lib-group">
+        ) : (
+          <>
+            {!hasFilters && walkCard && (
+              <section
+                className="hl-walk-card"
+                aria-label={t("highlights.randomWalkTitle")}
+              >
+                <div className="hl-walk-head">
+                  <span className="hl-walk-label">
+                    <Icon name="sparkle" size={12} />
+                    <span>{t("highlights.randomWalkTitle")}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="hl-walk-shuffle-btn"
+                    onClick={shuffleWalk}
+                    disabled={walkPool.length <= 1}
+                  >
+                    <Icon name="refresh" size={11} />
+                    <span>{t("highlights.randomWalkShuffle")}</span>
+                  </button>
+                </div>
                 <button
                   type="button"
-                  className="hl-lib-group-head"
-                  onClick={() => handleOpen(group.highlights[0])}
+                  className="hl-walk-body"
+                  onClick={() => handleOpen(walkCard)}
                 >
-                  <span className="hl-lib-group-title">
-                    {group.articleTitle || t("highlights.untitledArticle")}
-                  </span>
+                  <blockquote
+                    className="hl-lib-quote hl-walk-quote"
+                    style={
+                      {
+                        borderLeftColor: (
+                          HIGHLIGHT_COLORS.find(
+                            (c) => c.key === walkCard.color,
+                          ) ?? HIGHLIGHT_COLORS[0]
+                        ).swatch,
+                      } as React.CSSProperties
+                    }
+                  >
+                    {`\u201c${walkCard.quote}\u201d`}
+                  </blockquote>
                   <span className="hl-lib-meta-mono">
-                    {group.feedTitle && <span>{group.feedTitle}</span>}
-                    {group.feedTitle && <span aria-hidden="true">·</span>}
-                    <span>{group.highlights.length}</span>
+                    <span>
+                      {walkCard.articleTitle || t("highlights.untitledArticle")}
+                    </span>
+                    {walkCard.createdAt && <span aria-hidden="true">·</span>}
+                    {walkCard.createdAt && (
+                      <span>{formatDate(walkCard.createdAt)}</span>
+                    )}
                   </span>
                 </button>
-                <div className="hl-lib-group-items">
-                  {group.highlights.map((hl) => renderItem(hl, true))}
-                </div>
+              </section>
+            )}
+            {groupMode === "article" ? (
+              <div className="hl-lib-groups">
+                {grouped.map((group) => (
+                  <div key={group.articleId} className="hl-lib-group">
+                    <button
+                      type="button"
+                      className="hl-lib-group-head"
+                      onClick={() => handleOpen(group.highlights[0])}
+                    >
+                      <span className="hl-lib-group-title">
+                        {group.articleTitle || t("highlights.untitledArticle")}
+                      </span>
+                      <span className="hl-lib-meta-mono">
+                        {group.feedTitle && <span>{group.feedTitle}</span>}
+                        {group.feedTitle && <span aria-hidden="true">·</span>}
+                        <span>{group.highlights.length}</span>
+                      </span>
+                    </button>
+                    <div className="hl-lib-group-items">
+                      {group.highlights.map((hl) => renderItem(hl, true))}
+                    </div>
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        ) : (
-          <div className="hl-lib-list">
-            {filtered.map((hl) => renderItem(hl, false))}
-          </div>
+            ) : (
+              <div className="hl-lib-list">
+                {filtered.map((hl) => renderItem(hl, false))}
+              </div>
+            )}
+          </>
         )}
       </div>
     </section>

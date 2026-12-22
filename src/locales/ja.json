@@ -417,6 +417,8 @@
     "historyLoadError": "履歴を読み込めませんでした",
     "generateNew": "新しいブリーフィングを作成",
     "deletedToast": "ブリーフィングを削除しました",
+    "resurfaceToggle": "過去の記憶",
+    "resurfaceHint": "復習期限または過去のハイライトを最大3件ブリーフィングに含めます",
     "weekdays": {
       "sun": "日",
       "mon": "月",
@@ -1168,7 +1170,9 @@
         "endpoint": "サーバー URL",
         "collection": "コレクション",
         "userId": "ユーザー ID",
-        "vaultPath": "Vault パス"
+        "vaultPath": "Vault パス",
+        "deckName": "デッキ名",
+        "noteType": "ノートタイプ"
       },
       "cubox": {
         "name": "Cubox",
@@ -1209,7 +1213,12 @@
         "name": "Eagle",
         "desc": "画像を Eagle に保存"
       },
-      "eagleHint": "ローカルの Eagle アプリ（既定 http://localhost:41595）へ画像を送信します。エンドポイントが空の場合は既定ポートを使用します。"
+      "eagleHint": "ローカルの Eagle アプリ（既定 http://localhost:41595）へ画像を送信します。エンドポイントが空の場合は既定ポートを使用します。",
+      "ankiconnect": {
+        "name": "AnkiConnect",
+        "desc": "ハイライトを Anki カードとして書き出す"
+      },
+      "ankiconnectHint": "ローカルの Anki デスクトップと AnkiConnect アドオンに接続します（既定 http://127.0.0.1:8765、デッキ Papr、ノートタイプ Basic）。"
     },
     "parsers": {
       "title": "内蔵パーサー",
@@ -1768,6 +1777,7 @@
     "groupLabel": "表示グループ",
     "groupRecent": "時系列",
     "groupByArticle": "記事ごと",
+    "groupReview": "復習",
     "filterByColor": "色で絞り込み",
     "allColors": "すべて",
     "notesOnly": "メモ付き",
@@ -1790,10 +1800,33 @@
     "exportCopy": "Markdown をコピー",
     "exportSave": ".md ファイルとして保存…",
     "exportObsidian": "Obsidian ボールトへ送信",
+    "exportAnki": "Anki へエクスポート",
     "exportCopied": "{{count}}件のハイライトを Markdown でコピーしました",
     "exportSaved": "{{count}}件のハイライトを Markdown で保存しました",
     "exportObsidianDone": "{{count}}件のハイライトを {{file}} に書き出しました",
+    "exportAnkiDone": "Anki に {{added}}枚のカードを追加しました",
+    "exportAnkiDoneWithDuplicates": "Anki に {{added}}枚追加しました（重複 {{duplicates}}件をスキップ）",
     "obsidianNoVault": "先に 設定 → 連携 で Obsidian ボールトのパスを設定してください",
+    "ankiNotEnabled": "先に 設定 → 連携 で AnkiConnect を有効にしてください",
+    "randomWalkTitle": "ランダムウォーク",
+    "randomWalkShuffle": "シャッフル",
+    "reviewDueCount": "復習待ち {{count}}件",
+    "reviewDoneCount": "今回 {{count}}件完了",
+    "reviewPromptWithNote": "答えを見る前にメモと要点を思い出しましょう。",
+    "reviewPromptNoNote": "この抜粋の文脈と気になった理由を思い出しましょう。",
+    "reviewReveal": "答えを表示",
+    "reviewNoNoteSaved": "このハイライトにはメモがありません。",
+    "reviewRateLabel": "記憶の評価",
+    "reviewAgain": "もう一度",
+    "reviewHard": "難しい",
+    "reviewGood": "普通",
+    "reviewEasy": "簡単",
+    "reviewCaughtUpTitle": "すべて復習済みです",
+    "reviewCaughtUpHint": "現在復習期限のハイライトはありません。後ほど確認するか一覧をご覧ください。",
+    "suspendReview": "一時停止",
+    "resumeReview": "復習を再開",
+    "reviewSuspendedToast": "このハイライトを復習から除外しました",
+    "reviewResumedToast": "このハイライトを復習キューに戻しました",
     "loadError": "ハイライトを読み込めませんでした",
     "jumpNotFound": "現在の記事本文にこのハイライト箇所が見つかりません",
     "emptyTitle": "ハイライトはまだありません",

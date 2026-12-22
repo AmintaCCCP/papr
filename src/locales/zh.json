@@ -417,6 +417,8 @@
     "historyLoadError": "无法加载历史记录",
     "generateNew": "生成新简报",
     "deletedToast": "已删除简报",
+    "resurfaceToggle": "旧知重现",
+    "resurfaceHint": "在每日简报末尾附带最多 3 条待复习或历史高亮",
     "weekdays": {
       "sun": "周日",
       "mon": "周一",
@@ -1168,7 +1170,9 @@
         "endpoint": "服务地址",
         "collection": "集合",
         "userId": "用户 ID",
-        "vaultPath": "Vault 路径"
+        "vaultPath": "Vault 路径",
+        "deckName": "牌组名称",
+        "noteType": "笔记模板"
       },
       "cubox": {
         "name": "Cubox",
@@ -1209,7 +1213,12 @@
         "name": "Eagle",
         "desc": "将图片保存到 Eagle"
       },
-      "eagleHint": "将图片发送到本地 Eagle 应用（默认 http://localhost:41595）。服务端点留空即可使用默认端口。"
+      "eagleHint": "将图片发送到本地 Eagle 应用（默认 http://localhost:41595）。服务端点留空即可使用默认端口。",
+      "ankiconnect": {
+        "name": "AnkiConnect",
+        "desc": "将高亮导出为 Anki 闪卡"
+      },
+      "ankiconnectHint": "通过本地 AnkiConnect 插件连接 Anki 桌面端（默认 http://127.0.0.1:8765，牌组 Papr，模板 Basic）。"
     },
     "parsers": {
       "title": "内置解析器",
@@ -1768,6 +1777,7 @@
     "groupLabel": "高亮分组方式",
     "groupRecent": "按时间",
     "groupByArticle": "按文章",
+    "groupReview": "复习",
     "filterByColor": "按颜色筛选",
     "allColors": "全部",
     "notesOnly": "仅含笔记",
@@ -1790,10 +1800,33 @@
     "exportCopy": "复制 Markdown",
     "exportSave": "保存为 .md 文件…",
     "exportObsidian": "发送到 Obsidian 仓库",
+    "exportAnki": "导出到 Anki",
     "exportCopied": "已复制 {{count}} 条高亮为 Markdown",
     "exportSaved": "已将 {{count}} 条高亮保存为 Markdown",
     "exportObsidianDone": "已将 {{count}} 条高亮导出到 {{file}}",
+    "exportAnkiDone": "已导出 {{added}} 张卡片到 Anki",
+    "exportAnkiDoneWithDuplicates": "已导出 {{added}} 张卡片到 Anki（跳过 {{duplicates}} 条重复）",
     "obsidianNoVault": "请先在 设置 → 集成 中配置 Obsidian 仓库路径",
+    "ankiNotEnabled": "请先在 设置 → 集成 中启用 AnkiConnect",
+    "randomWalkTitle": "随机漫步",
+    "randomWalkShuffle": "换一条",
+    "reviewDueCount": "{{count}} 条待复习",
+    "reviewDoneCount": "本次已完成 {{count}} 条",
+    "reviewPromptWithNote": "先回忆你的笔记与要点，再显示答案。",
+    "reviewPromptNoNote": "回忆这段摘录的上下文以及当时的启发。",
+    "reviewReveal": "显示答案",
+    "reviewNoNoteSaved": "这条高亮还没有笔记。",
+    "reviewRateLabel": "评估回忆程度",
+    "reviewAgain": "重来",
+    "reviewHard": "困难",
+    "reviewGood": "良好",
+    "reviewEasy": "简单",
+    "reviewCaughtUpTitle": "今日复习已完成",
+    "reviewCaughtUpHint": "当前没有到期的高亮需要复习，稍后再来或浏览全部高亮。",
+    "suspendReview": "暂停复习",
+    "resumeReview": "恢复复习",
+    "reviewSuspendedToast": "已从复习队列中暂停该高亮",
+    "reviewResumedToast": "已将该高亮恢复到复习队列",
     "loadError": "无法加载高亮标注",
     "jumpNotFound": "当前文章正文中未找到该高亮段落",
     "emptyTitle": "还没有高亮标注",

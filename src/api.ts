@@ -10,6 +10,7 @@ import type {
   AiEvent,
   AiRoutingConfig,
   AiUsageSummary,
+  AnkiExportResult,
   ArticleDetail,
   ArticlePreviewTranslation,
   ArticleQuery,
@@ -56,6 +57,7 @@ import type {
   PodcastTranscriptResult,
   RefreshProgress,
   RelatedArticle,
+  ReviewRating,
   RsshubCatalog,
   RsshubEngineInfo,
   RsshubEngineStatus,
@@ -1123,6 +1125,14 @@ export const setHighlightColor = (id: number, color: string) =>
   invoke<void>("set_highlight_color", { id, color });
 export const deleteHighlight = (id: number) =>
   invoke<void>("delete_highlight", { id });
+export const listDueHighlights = (limit?: number) =>
+  invoke<HighlightWithArticle[]>("list_due_highlights", {
+    limit: limit ?? null,
+  });
+export const reviewHighlight = (id: number, rating: ReviewRating) =>
+  invoke<Highlight>("review_highlight", { id, rating });
+export const setHighlightReviewSuspended = (id: number, suspended: boolean) =>
+  invoke<void>("set_highlight_review_suspended", { id, suspended });
 export const exportHighlightsObsidian = (
   vaultPath: string,
   filename: string,
@@ -1132,6 +1142,28 @@ export const exportHighlightsObsidian = (
     vaultPath,
     filename,
     content,
+  });
+
+export interface AnkiHighlightPayload {
+  id: number;
+  quote: string;
+  note: string;
+  articleTitle: string;
+  articleUrl: string | null;
+  feedTitle: string;
+}
+
+export const exportHighlightsAnkiConnect = (args: {
+  endpoint?: string;
+  deckName?: string;
+  noteType?: string;
+  highlights: AnkiHighlightPayload[];
+}) =>
+  invoke<AnkiExportResult>("export_highlights_ankiconnect", {
+    endpoint: args.endpoint ?? null,
+    deckName: args.deckName ?? null,
+    noteType: args.noteType ?? null,
+    highlights: args.highlights,
   });
 
 // ── newsletter sources (IMAP-polled email newsletters) ──

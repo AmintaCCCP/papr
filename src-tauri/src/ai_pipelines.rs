@@ -15,7 +15,9 @@ use crate::commands::{
 use crate::db;
 use crate::dedup;
 use crate::error::{AppError, AppResult};
-use crate::models::{AiBriefing, AiTaskKind, ArticleQuery, DedupEvent, TranslatedBlock};
+use crate::models::{
+    AiBriefing, AiTaskKind, ArticleQuery, DedupEvent, HighlightWithArticle, TranslatedBlock,
+};
 use crate::sanitize;
 use crate::state::{AppState, DedupWebJob};
 use crate::translate;
@@ -128,6 +130,94 @@ pub(crate) enum BriefingOutcome {
     StreamError(AppError),
 }
 
+/// Setting key controlling whether daily briefings include the Old Knowledge
+/// Resurface section (defaults to enabled when unset).
+pub(crate) const BRIEFING_RESURFACE_SETTING: &str = "briefing_resurface_highlights";
+
+pub(crate) fn briefing_resurface_enabled(conn: &rusqlite::Connection) -> bool {
+    !matches!(
+        db::get_setting(conn, BRIEFING_RESURFACE_SETTING)
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(str::trim),
+        Some("false" | "0")
+    )
+}
+
+/// Build the system and user prompts for [`run_briefing`]. When
+/// `resurface_highlights` is non-empty (capped at 3), instructs the model to
+/// append an `## Old Knowledge Resurface` section with clickable
+/// `papr://highlight/<article_id>/<highlight_id>` links.
+pub(crate) fn build_briefing_prompts(
+    scope_label: &str,
+    days: i64,
+    articles: &[crate::models::ToolArticleHit],
+    resurface_highlights: &[HighlightWithArticle],
+    lang: &str,
+) -> (String, String) {
+    let article_count = articles.len() as i64;
+    let mut corpus = String::new();
+    for a in articles {
+        corpus.push_str(&format!(
+            "- [id={}] [{}] {} ({}): {}\n",
+            a.id,
+            a.feed_title,
+            a.title,
+            a.published_at.as_deref().unwrap_or(""),
+            truncate_chars(&a.snippet, 300)
+        ));
+    }
+
+    let capped_highlights = &resurface_highlights[..resurface_highlights.len().min(3)];
+    let resurface_instruction = if capped_highlights.is_empty() {
+        ""
+    } else {
+        "\n- Finish with a dedicated `## Old Knowledge Resurface` section that reconnects \
+         the provided saved highlights with today's reading (or briefly recaps why each matters). \
+         Cite every resurfaced highlight as a clickable markdown link \
+         `[Article Title](papr://highlight/<article_id>/<highlight_id>)`."
+    };
+
+    let system = format!(
+        "You are Papr's personal news briefer. Synthesize the provided recent articles into \
+         a crisp, skimmable briefing:\n\
+         - Group related stories into 2–5 themed sections with `##` headers.\n\
+         - Lead with the most important takeaways and notable trends.\n\
+         - Cite every mentioned article as a clickable markdown link `[Article Title](papr://article/<id>)`.\n\
+         - Keep it concise, factual, and free of filler preamble.{resurface_instruction}{lang}"
+    );
+
+    let mut user =
+        format!("Scope: {scope_label} (last {days} day(s), {article_count} articles)\n\n{corpus}");
+    if !capped_highlights.is_empty() {
+        user.push_str("\nSaved highlights to resurface (use papr://highlight/<article_id>/<highlight_id> links):\n");
+        for item in capped_highlights {
+            let hl = &item.highlight;
+            let title = if item.article_title.trim().is_empty() {
+                "Untitled"
+            } else {
+                item.article_title.as_str()
+            };
+            user.push_str(&format!(
+                "- [article_id={} highlight_id={}] [{}] {}: \"{}\"",
+                hl.article_id,
+                hl.id,
+                item.feed_title,
+                title,
+                truncate_chars(&hl.quote, 240)
+            ));
+            let note = hl.note.trim();
+            if !note.is_empty() {
+                user.push_str(&format!(" — Note: {}", truncate_chars(note, 180)));
+            }
+            user.push('\n');
+        }
+    }
+
+    (system, user)
+}
+
 pub(crate) async fn run_briefing(
     app: &AppHandle,
     req: BriefingRequest,
@@ -142,8 +232,9 @@ pub(crate) async fn run_briefing(
     let unread_only = req.unread_only;
     let starred_only = req.starred_only;
     let as_of_utc = req.as_of_utc.clone();
+    let now_rfc3339 = chrono::Utc::now().to_rfc3339();
 
-    let (resolved, articles, lang) = state
+    let (resolved, articles, resurface_highlights, lang) = state
         .db
         .read(move |conn| {
             let articles = match as_of_utc.as_deref() {
@@ -169,9 +260,15 @@ pub(crate) async fn run_briefing(
                     40,
                 )?,
             };
+            let resurface_highlights = if briefing_resurface_enabled(conn) {
+                db::sample_resurface_highlights(conn, &now_rfc3339, 3)?
+            } else {
+                Vec::new()
+            };
             Ok::<_, AppError>((
                 resolve_for_ui(&app_db, conn, AiTaskKind::Briefing, bypass)?,
                 articles,
+                resurface_highlights,
                 response_language(conn),
             ))
         })
@@ -181,29 +278,12 @@ pub(crate) async fn run_briefing(
     }
 
     let article_count = articles.len() as i64;
-    let mut corpus = String::new();
-    for a in &articles {
-        corpus.push_str(&format!(
-            "- [id={}] [{}] {} ({}): {}\n",
-            a.id,
-            a.feed_title,
-            a.title,
-            a.published_at.as_deref().unwrap_or(""),
-            truncate_chars(&a.snippet, 300)
-        ));
-    }
-
-    let system = format!(
-        "You are Papr's personal news briefer. Synthesize the provided recent articles into \
-         a crisp, skimmable briefing:\n\
-         - Group related stories into 2–5 themed sections with `##` headers.\n\
-         - Lead with the most important takeaways and notable trends.\n\
-         - Cite every mentioned article as a clickable markdown link `[Article Title](papr://article/<id>)`.\n\
-         - Keep it concise, factual, and free of filler preamble.{lang}"
-    );
-    let user = format!(
-        "Scope: {} (last {days} day(s), {article_count} articles)\n\n{corpus}",
-        req.scope_label
+    let (system, user) = build_briefing_prompts(
+        &req.scope_label,
+        days,
+        &articles,
+        &resurface_highlights,
+        lang,
     );
 
     let http = state.http();
@@ -937,5 +1017,84 @@ mod tests {
             response_language(&conn),
             "\n\nAlways write your response in Japanese."
         );
+    }
+
+    #[test]
+    fn briefing_prompts_skip_resurface_when_no_highlights() {
+        let articles = vec![crate::models::ToolArticleHit {
+            id: 42,
+            feed_id: 1,
+            title: "Rust 2026".into(),
+            feed_title: "Systems".into(),
+            author: None,
+            published_at: Some("2026-12-22T08:00:00Z".into()),
+            is_read: false,
+            is_starred: false,
+            url: Some("https://example.com/rust".into()),
+            snippet: "Summary snippet".into(),
+        }];
+        let (system, user) = build_briefing_prompts("All", 1, &articles, &[], "");
+        assert!(!system.contains("Old Knowledge Resurface"));
+        assert!(!user.contains("papr://highlight/"));
+    }
+
+    #[test]
+    fn briefing_prompts_include_and_cap_resurface_highlights_at_three() {
+        let articles = vec![crate::models::ToolArticleHit {
+            id: 42,
+            feed_id: 1,
+            title: "Rust 2026".into(),
+            feed_title: "Systems".into(),
+            author: None,
+            published_at: Some("2026-12-22T08:00:00Z".into()),
+            is_read: false,
+            is_starred: false,
+            url: Some("https://example.com/rust".into()),
+            snippet: "Summary snippet".into(),
+        }];
+        let make_hl = |id: i64| HighlightWithArticle {
+            highlight: crate::models::Highlight {
+                id,
+                article_id: 100 + id,
+                quote: format!("Saved quote #{id}"),
+                prefix: String::new(),
+                suffix: String::new(),
+                text_offset: 0,
+                color: "yellow".into(),
+                note: format!("Note #{id}"),
+                created_at: "2026-12-01T00:00:00Z".into(),
+                stability: None,
+                difficulty: None,
+                reps: Some(0),
+                lapses: Some(0),
+                state: Some("new".into()),
+                last_reviewed_at: None,
+                due_at: None,
+                review_suspended: Some(false),
+            },
+            article_title: format!("Article #{id}"),
+            article_url: Some(format!("https://example.com/{id}")),
+            feed_id: 1,
+            feed_title: "Archive".into(),
+            published_at: None,
+        };
+        let highlights = vec![make_hl(1), make_hl(2), make_hl(3), make_hl(4)];
+        let (system, user) = build_briefing_prompts("All", 1, &articles, &highlights, "");
+        assert!(system.contains("## Old Knowledge Resurface"));
+        assert!(system.contains("papr://highlight/<article_id>/<highlight_id>"));
+        assert!(user.contains("[article_id=101 highlight_id=1]"));
+        assert!(user.contains("[article_id=102 highlight_id=2]"));
+        assert!(user.contains("[article_id=103 highlight_id=3]"));
+        assert!(!user.contains("[article_id=104 highlight_id=4]"));
+    }
+
+    #[test]
+    fn briefing_resurface_setting_defaults_true_and_respects_false() {
+        let conn = db::open(std::path::Path::new(":memory:")).unwrap();
+        assert!(briefing_resurface_enabled(&conn));
+        db::set_setting(&conn, BRIEFING_RESURFACE_SETTING, "false").unwrap();
+        assert!(!briefing_resurface_enabled(&conn));
+        db::set_setting(&conn, BRIEFING_RESURFACE_SETTING, "true").unwrap();
+        assert!(briefing_resurface_enabled(&conn));
     }
 }

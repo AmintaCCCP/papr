@@ -7746,6 +7746,48 @@ pub async fn delete_highlight(state: State<'_, AppState>, id: i64) -> AppResult<
         .await
 }
 
+/// Non-suspended highlights currently due for FSRS spaced review.
+#[tauri::command]
+pub async fn list_due_highlights(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+) -> AppResult<Vec<HighlightWithArticle>> {
+    let cap = limit.unwrap_or(100).clamp(1, 500);
+    let now_iso = chrono::Utc::now().to_rfc3339();
+    state
+        .db
+        .read(move |conn| db::list_due_highlights(conn, &now_iso, cap))
+        .await
+}
+
+/// Record an FSRS review rating (`again`, `hard`, `good`, `easy`) for a highlight.
+#[tauri::command]
+pub async fn review_highlight(
+    state: State<'_, AppState>,
+    id: i64,
+    rating: String,
+) -> AppResult<Highlight> {
+    let parsed: papr_core::fsrs::Rating = rating.parse().map_err(|e: String| AppError::other(e))?;
+    let now = chrono::Utc::now();
+    state
+        .db
+        .write(move |conn| db::review_highlight(conn, id, parsed, now))
+        .await
+}
+
+/// Suspend or unsuspend a highlight from the FSRS review queue and resurfacing.
+#[tauri::command]
+pub async fn set_highlight_review_suspended(
+    state: State<'_, AppState>,
+    id: i64,
+    suspended: bool,
+) -> AppResult<()> {
+    state
+        .db
+        .write(move |conn| db::set_highlight_review_suspended(conn, id, suspended))
+        .await
+}
+
 // ─────────────────────────── AI triage (PR-03) ───────────────────────────
 
 /// Run ids the user cancelled. A Tauri `Channel` is one-way, so cancellation
