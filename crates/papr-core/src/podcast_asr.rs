@@ -1523,28 +1523,71 @@ pub async fn ensure_local_asr_assets(
 
 // ─────────────────────── WAV & Audio Decoding ───────────────────────
 
+/// Convert a normalized `f32` audio sample (`-1.0..=1.0`) to signed 16-bit PCM.
+pub(crate) fn f32_to_pcm_i16(s: f32) -> i16 {
+    (s.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
+}
+
+/// Append a RIFF chunk (`id`, 32-bit little-endian byte length, `payload`, and
+/// optional pad byte for odd-length payloads).
+pub(crate) fn write_riff_chunk(buf: &mut Vec<u8>, id: [u8; 4], payload: &[u8]) {
+    buf.extend_from_slice(&id);
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        buf.push(0);
+    }
+}
+
+/// Begin a mono 16-bit PCM RIFF WAVE buffer with `RIFF`, `WAVE`, `fmt `, and
+/// the `data` chunk header written. Callers append `pcm_samples` little-endian
+/// `i16` values (plus any trailing RIFF chunks) and finalize with
+/// [`finish_riff_wav`].
+pub(crate) fn start_mono_pcm16_wav(
+    sample_rate: u32,
+    pcm_samples: usize,
+    extra_capacity: usize,
+) -> Vec<u8> {
+    let channels: u16 = 1;
+    let bits_per_sample: u16 = 16;
+    let block_align: u16 = channels * (bits_per_sample / 8);
+    let byte_rate: u32 = sample_rate.saturating_mul(u32::from(block_align));
+    let data_len = (pcm_samples.saturating_mul(2)) as u32;
+
+    let mut wav = Vec::with_capacity(44 + data_len as usize + extra_capacity);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&0u32.to_le_bytes()); // patched by `finish_riff_wav`
+    wav.extend_from_slice(b"WAVE");
+
+    let mut fmt_payload = [0u8; 16];
+    fmt_payload[0..2].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    fmt_payload[2..4].copy_from_slice(&channels.to_le_bytes());
+    fmt_payload[4..8].copy_from_slice(&sample_rate.to_le_bytes());
+    fmt_payload[8..12].copy_from_slice(&byte_rate.to_le_bytes());
+    fmt_payload[12..14].copy_from_slice(&block_align.to_le_bytes());
+    fmt_payload[14..16].copy_from_slice(&bits_per_sample.to_le_bytes());
+    write_riff_chunk(&mut wav, *b"fmt ", &fmt_payload);
+
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav
+}
+
+/// Patch the RIFF payload size field (`wav[4..8]`) after all chunks have been
+/// appended to a buffer started with [`start_mono_pcm16_wav`].
+pub(crate) fn finish_riff_wav(wav: &mut [u8]) {
+    let body_len = wav.len().saturating_sub(8) as u32;
+    wav[4..8].copy_from_slice(&body_len.to_le_bytes());
+}
+
 /// Encode 16 kHz mono `f32` samples (`-1.0..=1.0`) as a 16-bit PCM WAV byte
 /// vector (44-byte RIFF/WAVE header).
 pub fn encode_wav_16k_bytes(samples: &[f32], sample_rate: u32) -> Vec<u8> {
-    let data_len = (samples.len().saturating_mul(2)) as u32;
-    let byte_rate = sample_rate.saturating_mul(2);
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
-    out.extend_from_slice(&1u16.to_le_bytes()); // PCM format
-    out.extend_from_slice(&1u16.to_le_bytes()); // mono
-    out.extend_from_slice(&sample_rate.to_le_bytes());
-    out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&2u16.to_le_bytes()); // block align
-    out.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
+    let mut out = start_mono_pcm16_wav(sample_rate, samples.len(), 0);
     for &s in samples {
-        let clamped = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        out.extend_from_slice(&clamped.to_le_bytes());
+        out.extend_from_slice(&f32_to_pcm_i16(s).to_le_bytes());
     }
+    finish_riff_wav(&mut out);
     out
 }
 
@@ -1664,6 +1707,19 @@ impl Resampler {
     }
 }
 
+/// Resample a mono `f32` slice from `src_rate` to `dst_rate` using the shared
+/// box-filtered linear [`Resampler`].
+pub(crate) fn resample_mono_f32(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    if src_rate == dst_rate || src_rate == 0 || dst_rate == 0 || samples.len() < 2 {
+        return samples.to_vec();
+    }
+    let mut resampler = Resampler::new(src_rate, dst_rate);
+    for &s in samples {
+        resampler.push(s);
+    }
+    resampler.finish()
+}
+
 /// Detect HE-AAC (SBR/PS) which `symphonia` only decodes as half-bandwidth
 /// AAC-LC core, so those streams should fall back to `ffmpeg`.
 fn is_he_aac(p: &symphonia::core::codecs::CodecParameters) -> bool {
@@ -1715,18 +1771,27 @@ pub fn can_decode_with_symphonia(path: &Path) -> bool {
         .is_ok()
 }
 
-/// Decode an audio file (MP3/M4A/AAC/OGG/WAV/FLAC) to 16 kHz mono `f32` via
-/// `symphonia`.
-pub fn decode_16k_mono_symphonia(path: &Path) -> AppResult<Vec<f32>> {
+/// Shared Symphonia container decode, mono downmix, and streaming box-filtered
+/// resampling to `target_rate` Hz.
+///
+/// When `strict_errors` is `true` (podcast ASR), tracks must declare a sample
+/// rate and non-EOF packet/decode errors fail immediately. When `false`
+/// (briefing audio synthesis), `ResetRequired` resets the decoder and trailing
+/// container errors terminate decoding cleanly.
+pub(crate) fn decode_media_source_to_mono_f32(
+    source: Box<dyn symphonia::core::io::MediaSource>,
+    ext_hint: Option<&str>,
+    target_rate: u32,
+    strict_errors: bool,
+) -> Result<Vec<f32>, String> {
     use symphonia::core::{
         audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions,
         io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
     };
-    let file = std::fs::File::open(path)
-        .map_err(|e| AppError::coded_detail("asrDecodeFailed", format!("open audio: {e}")))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = ext_hint {
         hint.with_extension(ext);
     }
     let probed = symphonia::default::get_probe()
@@ -1736,22 +1801,20 @@ pub fn decode_16k_mono_symphonia(path: &Path) -> AppResult<Vec<f32>> {
             &FormatOptions::default(),
             &MetadataOptions::default(),
         )
-        .map_err(|e| AppError::coded_detail("asrDecodeFailed", format!("probe audio: {e}")))?;
+        .map_err(|e| format!("probe audio: {e}"))?;
     let mut format = probed.format;
     let track = format
         .tracks()
         .iter()
         .find(|t| {
             t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL
-                && t.codec_params.sample_rate.is_some()
+                && (!strict_errors || t.codec_params.sample_rate.is_some())
         })
-        .ok_or_else(|| AppError::coded_detail("asrDecodeFailed", "no audio track found"))?;
+        .ok_or_else(|| "no audio track found".to_string())?;
     let track_id = track.id;
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
-        .map_err(|e| {
-            AppError::coded_detail("asrDecodeFailed", format!("unsupported codec: {e}"))
-        })?;
+        .map_err(|e| format!("unsupported codec: {e}"))?;
 
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut resampler: Option<Resampler> = None;
@@ -1760,12 +1823,18 @@ pub fn decode_16k_mono_symphonia(path: &Path) -> AppResult<Vec<f32>> {
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(Error::ResetRequired) => break,
+            Err(Error::ResetRequired) => {
+                if strict_errors {
+                    break;
+                }
+                decoder.reset();
+                continue;
+            }
             Err(e) => {
-                return Err(AppError::coded_detail(
-                    "asrDecodeFailed",
-                    format!("read packet: {e}"),
-                ))
+                if strict_errors {
+                    return Err(format!("read packet: {e}"));
+                }
+                break;
             }
         };
         if packet.track_id() != track_id {
@@ -1775,10 +1844,10 @@ pub fn decode_16k_mono_symphonia(path: &Path) -> AppResult<Vec<f32>> {
             Ok(d) => d,
             Err(Error::DecodeError(_)) => continue,
             Err(e) => {
-                return Err(AppError::coded_detail(
-                    "asrDecodeFailed",
-                    format!("decode packet: {e}"),
-                ))
+                if strict_errors {
+                    return Err(format!("decode packet: {e}"));
+                }
+                break;
             }
         };
         let spec = *decoded.spec();
@@ -1791,21 +1860,33 @@ pub fn decode_16k_mono_symphonia(path: &Path) -> AppResult<Vec<f32>> {
         }
         let buf = sample_buf.as_mut().expect("sample buffer initialized");
         buf.copy_interleaved_ref(decoded);
-        let r = resampler.get_or_insert_with(|| Resampler::new(spec.rate, ASR_SAMPLE_RATE));
+        let src_rate = if spec.rate > 0 {
+            spec.rate
+        } else {
+            target_rate
+        };
+        let r = resampler.get_or_insert_with(|| Resampler::new(src_rate, target_rate));
         for frame in buf.samples().chunks(channels) {
-            let mono = frame.iter().sum::<f32>() / (channels as f32);
+            let mono = (frame.iter().copied().sum::<f32>() / (frame.len() as f32)).clamp(-1.0, 1.0);
             r.push(mono);
         }
     }
 
     let samples = resampler.map(Resampler::finish).unwrap_or_default();
     if samples.is_empty() {
-        return Err(AppError::coded_detail(
-            "asrDecodeFailed",
-            "decoded audio is empty",
-        ));
+        return Err("decoded audio is empty".to_string());
     }
     Ok(samples)
+}
+
+/// Decode an audio file (MP3/M4A/AAC/OGG/WAV/FLAC) to 16 kHz mono `f32` via
+/// `symphonia`.
+pub fn decode_16k_mono_symphonia(path: &Path) -> AppResult<Vec<f32>> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| AppError::coded_detail("asrDecodeFailed", format!("open audio: {e}")))?;
+    let ext_hint = path.extension().and_then(|e| e.to_str());
+    decode_media_source_to_mono_f32(Box::new(file), ext_hint, ASR_SAMPLE_RATE, true)
+        .map_err(|msg| AppError::coded_detail("asrDecodeFailed", msg))
 }
 
 /// Entry point for the isolated `--asr-decode <input> <output_wav>` worker

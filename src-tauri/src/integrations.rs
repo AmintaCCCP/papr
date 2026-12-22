@@ -240,6 +240,82 @@ pub(crate) fn spawn_post_commit_rule_effects(
     });
 }
 
+/// Load stored custom webhooks from the `integrations` setting JSON blob.
+async fn load_stored_webhooks(
+    app: &AppHandle,
+) -> Result<(bool, std::collections::HashMap<String, StoredCustomWebhook>), &'static str> {
+    let raw_blob = {
+        let state = tauri::Manager::state::<AppState>(app);
+        state
+            .db
+            .read(|conn| crate::db::get_setting(conn, "integrations").ok().flatten())
+            .await
+    };
+    let Some(blob_str) = raw_blob else {
+        return Err("integrations setting not configured");
+    };
+    let parsed: StoredIntegrationsBlob =
+        serde_json::from_str(&blob_str).map_err(|_| "integrations setting JSON is malformed")?;
+    let mut webhooks_by_id: std::collections::HashMap<String, StoredCustomWebhook> =
+        std::collections::HashMap::new();
+    for item in parsed.customs {
+        if item.kind == "webhook" {
+            webhooks_by_id.insert(item.id.clone(), item);
+        }
+    }
+    Ok((parsed.use_ai_summary, webhooks_by_id))
+}
+
+enum BoundedTaskOutcome<T> {
+    Completed(T),
+    TimedOut,
+    Cancelled,
+}
+
+/// Execute outbound webhook futures with bounded concurrency
+/// (`RULE_WEBHOOK_CONCURRENCY`) and per-request timeout
+/// (`RULE_WEBHOOK_TIMEOUT_SECS`), mapping each finished task via `on_done`.
+async fn run_bounded_webhook_batch<M, T, R, Fut, Map>(items: Vec<(M, Fut)>, on_done: Map) -> Vec<R>
+where
+    M: Send + 'static,
+    T: Send + 'static,
+    R: Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+    Map: Fn(M, BoundedTaskOutcome<T>) -> R + Send + Sync + 'static,
+{
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(RULE_WEBHOOK_CONCURRENCY));
+    let on_done = std::sync::Arc::new(on_done);
+    let mut set = tokio::task::JoinSet::new();
+
+    for (meta, fut) in items {
+        let sem = std::sync::Arc::clone(&sem);
+        let on_done = std::sync::Arc::clone(&on_done);
+        set.spawn(async move {
+            let Ok(_permit) = sem.acquire().await else {
+                return on_done(meta, BoundedTaskOutcome::Cancelled);
+            };
+            let outcome = match tokio::time::timeout(
+                std::time::Duration::from_secs(RULE_WEBHOOK_TIMEOUT_SECS),
+                fut,
+            )
+            .await
+            {
+                Ok(val) => BoundedTaskOutcome::Completed(val),
+                Err(_) => BoundedTaskOutcome::TimedOut,
+            };
+            on_done(meta, outcome)
+        });
+    }
+
+    let mut results = Vec::with_capacity(set.len());
+    while let Some(res) = set.join_next().await {
+        if let Ok(item) = res {
+            results.push(item);
+        }
+    }
+    results
+}
+
 /// Run rule-triggered custom webhooks outside any SQLite write transaction,
 /// with bounded concurrency and per-request timeouts. Logs redacted warnings
 /// only — never echoes webhook URLs or header credentials.
@@ -258,37 +334,15 @@ pub(crate) async fn dispatch_rule_webhooks(
         return;
     }
 
-    let raw_blob = {
-        let state = tauri::Manager::state::<AppState>(app);
-        state
-            .db
-            .read(|conn| crate::db::get_setting(conn, "integrations").ok().flatten())
-            .await
-    };
-    let Some(blob_str) = raw_blob else {
-        log::warn!("rule webhooks skipped: integrations setting not configured");
-        return;
-    };
-    let parsed: StoredIntegrationsBlob = match serde_json::from_str(&blob_str) {
-        Ok(p) => p,
-        Err(_) => {
-            log::warn!("rule webhooks skipped: integrations setting JSON is malformed");
+    let (use_ai_summary, webhooks_by_id) = match load_stored_webhooks(app).await {
+        Ok(loaded) => loaded,
+        Err(reason) => {
+            log::warn!("rule webhooks skipped: {reason}");
             return;
         }
     };
 
-    let mut webhooks_by_id: std::collections::HashMap<String, StoredCustomWebhook> =
-        std::collections::HashMap::new();
-    for item in parsed.customs {
-        if item.kind == "webhook" {
-            webhooks_by_id.insert(item.id.clone(), item);
-        }
-    }
-
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(RULE_WEBHOOK_CONCURRENCY));
-    let mut set = tokio::task::JoinSet::new();
-    let use_ai_summary = parsed.use_ai_summary;
-
+    let mut tasks = Vec::new();
     for (article_id, webhook_id) in jobs {
         let Some(wh) = webhooks_by_id.get(&webhook_id) else {
             log::warn!("rule webhook '{webhook_id}' not found; skipping article {article_id}");
@@ -302,43 +356,34 @@ pub(crate) async fn dispatch_rule_webhooks(
             ..Default::default()
         };
         let app = app.clone();
-        let sem = std::sync::Arc::clone(&sem);
-        set.spawn(async move {
-            let Ok(_permit) = sem.acquire().await else {
-                return;
-            };
+        tasks.push(((article_id, webhook_id), async move {
             let state = tauri::Manager::state::<AppState>(&app);
-            let res = tokio::time::timeout(
-                std::time::Duration::from_secs(RULE_WEBHOOK_TIMEOUT_SECS),
-                run_integration_with_state(
-                    &app,
-                    state.inner(),
-                    "webhook".to_string(),
-                    use_ai_summary,
-                    cfg,
-                    article_id,
-                    false,
-                ),
+            run_integration_with_state(
+                &app,
+                state.inner(),
+                "webhook".to_string(),
+                use_ai_summary,
+                cfg,
+                article_id,
+                false,
             )
-            .await;
-            match res {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    // `integrations::webhook` already redacts URLs and headers from AppError.
-                    log::warn!(
-                        "rule webhook '{webhook_id}' failed for article {article_id}: {e}"
-                    );
-                }
-                Err(_) => {
-                    log::warn!(
-                        "rule webhook '{webhook_id}' timed out after {RULE_WEBHOOK_TIMEOUT_SECS}s for article {article_id}"
-                    );
-                }
-            }
-        });
+            .await
+        }));
     }
 
-    while set.join_next().await.is_some() {}
+    let _ = run_bounded_webhook_batch(tasks, |(article_id, webhook_id), outcome| match outcome {
+        BoundedTaskOutcome::Completed(Ok(_)) | BoundedTaskOutcome::Cancelled => {}
+        BoundedTaskOutcome::Completed(Err(e)) => {
+            // `integrations::webhook` already redacts URLs and headers from AppError.
+            log::warn!("rule webhook '{webhook_id}' failed for article {article_id}: {e}");
+        }
+        BoundedTaskOutcome::TimedOut => {
+            log::warn!(
+                "rule webhook '{webhook_id}' timed out after {RULE_WEBHOOK_TIMEOUT_SECS}s for article {article_id}"
+            );
+        }
+    })
+    .await;
 }
 
 /// Briefing-specific placeholder context for outbound webhook templates.
@@ -383,58 +428,9 @@ pub(crate) fn replace_briefing_placeholders(
     ctx: &BriefingPlaceholderContext<'_>,
     mode: TokenMode,
 ) -> String {
-    let escape = |value: &str| match mode {
-        TokenMode::Url => url_encode(value),
-        TokenMode::Raw => value.to_string(),
-        TokenMode::Json { json_body } => {
-            if json_body {
-                json_escape(value)
-            } else {
-                value.to_string()
-            }
-        }
-    };
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    'scan: while !rest.is_empty() {
-        for token in BRIEFING_PLACEHOLDER_TOKENS {
-            if let Some(after) = rest.strip_prefix(token) {
-                out.push_str(&escape(briefing_token_value(ctx, token)));
-                rest = after;
-                continue 'scan;
-            }
-        }
-        let ch = rest.chars().next().expect("non-empty checked above");
-        out.push(ch);
-        rest = &rest[ch.len_utf8()..];
-    }
-    out
-}
-
-fn briefing_effective_headers(
-    method: &str,
-    headers: &std::collections::HashMap<String, String>,
-    ctx: &BriefingPlaceholderContext<'_>,
-    has_body: bool,
-) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut has_content_type = false;
-    for (key, value) in headers {
-        let key = key.trim().to_lowercase();
-        if key.is_empty() {
-            continue;
-        }
-        let value = replace_briefing_placeholders(value, ctx, TokenMode::Raw);
-        if key == "content-type" && !value.trim().is_empty() {
-            has_content_type = true;
-        }
-        out.push((key, value));
-    }
-    let body_method = matches!(method, "POST" | "PUT" | "PATCH");
-    if has_body && body_method && !has_content_type {
-        out.push(("content-type".to_string(), "application/json".to_string()));
-    }
-    out
+    replace_tokens(template, &BRIEFING_PLACEHOLDER_TOKENS, mode, |token| {
+        briefing_token_value(ctx, token)
+    })
 }
 
 /// Send one briefing payload to a custom webhook with redacted errors.
@@ -443,14 +439,6 @@ async fn send_briefing_webhook(
     wh: &StoredCustomWebhook,
     briefing: &crate::models::AiBriefing,
 ) -> AppResult<()> {
-    let raw_method = require(&wh.method, "webhook method")?.to_ascii_uppercase();
-    if !WEBHOOK_METHODS.contains(&raw_method.as_str()) {
-        return Err(AppError::code("integrationMethodInvalid"));
-    }
-    let method = Method::from_bytes(raw_method.as_bytes())
-        .map_err(|_| AppError::code("integrationMethodInvalid"))?;
-    let raw_url = require(&wh.url, "webhook URL")?;
-
     let summary: String = briefing
         .content
         .lines()
@@ -471,54 +459,31 @@ async fn send_briefing_webhook(
         summary,
         published_at: briefing.created_at.as_str(),
     };
-    let url = replace_briefing_placeholders(raw_url, &tmpl_ctx, TokenMode::Url);
-    let headers = wh.headers.clone().unwrap_or_default();
-    let has_body = wh.body.as_deref().is_some_and(|b| !b.trim().is_empty())
-        || matches!(raw_method.as_str(), "POST" | "PUT" | "PATCH");
-    let resolved_headers = briefing_effective_headers(&raw_method, &headers, &tmpl_ctx, has_body);
-    let json_body = resolved_headers
-        .iter()
-        .any(|(k, v)| k == "content-type" && v.to_lowercase().contains("application/json"));
-
-    let body = match wh.body.as_deref().filter(|b| !b.trim().is_empty()) {
-        Some(template) => Some(replace_briefing_placeholders(
-            template,
-            &tmpl_ctx,
-            TokenMode::Json { json_body },
-        )),
-        None if matches!(raw_method.as_str(), "POST" | "PUT" | "PATCH") => Some(
-            serde_json::to_string(&json!({
-                "title": briefing.title,
-                "scope": briefing.scope_label,
-                "days": briefing.days,
-                "article_count": briefing.article_count,
-                "content_markdown": briefing.content,
-                "created_at": briefing.created_at,
-            }))
-            .unwrap_or_default(),
-        ),
-        None => None,
-    };
-
-    let mut req = client.request(method, &url);
-    for (name, value) in &resolved_headers {
-        req = match (
-            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
-            reqwest::header::HeaderValue::from_str(value),
-        ) {
-            (Ok(n), Ok(v)) => req.header(n, v),
-            _ => {
-                return Err(AppError::other(format!(
-                    "invalid header name or value: {name}"
-                )))
-            }
-        };
-    }
-    match body {
-        Some(b) => finish(req.body(b)).await?,
-        None => finish(req).await?,
-    };
-    Ok(())
+    send_custom_webhook(
+        client,
+        WebhookRequestSpec {
+            method: &wh.method,
+            url: &wh.url,
+            headers: &wh.headers,
+            body_template: wh.body.as_deref().filter(|b| !b.trim().is_empty()),
+            has_body_override: false,
+        },
+        |template, mode| replace_briefing_placeholders(template, &tmpl_ctx, mode),
+        |raw_method| {
+            matches!(raw_method, "POST" | "PUT" | "PATCH").then(|| {
+                serde_json::to_string(&json!({
+                    "title": briefing.title,
+                    "scope": briefing.scope_label,
+                    "days": briefing.days,
+                    "article_count": briefing.article_count,
+                    "content_markdown": briefing.content,
+                    "created_at": briefing.created_at,
+                }))
+                .unwrap_or_default()
+            })
+        },
+    )
+    .await
 }
 
 /// Dispatch a generated briefing to all configured custom webhooks outside any
@@ -532,41 +497,23 @@ pub(crate) async fn dispatch_briefing_webhooks(
     if webhook_ids.is_empty() {
         return Vec::new();
     }
-    let state = tauri::Manager::state::<AppState>(app);
-    let raw_blob = state
-        .db
-        .read(|conn| crate::db::get_setting(conn, "integrations").ok().flatten())
-        .await;
-    let parsed: Option<StoredIntegrationsBlob> = raw_blob
-        .as_deref()
-        .and_then(|s| serde_json::from_str(s).ok());
-    let mut webhooks_by_id: std::collections::HashMap<String, StoredCustomWebhook> =
-        std::collections::HashMap::new();
-    if let Some(p) = parsed {
-        for item in p.customs {
-            if item.kind == "webhook" {
-                webhooks_by_id.insert(item.id.clone(), item);
-            }
-        }
-    }
+    let mut webhooks_by_id = load_stored_webhooks(app)
+        .await
+        .map(|(_, map)| map)
+        .unwrap_or_default();
+    let client = tauri::Manager::state::<AppState>(app).http();
 
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(RULE_WEBHOOK_CONCURRENCY));
-    let mut set = tokio::task::JoinSet::new();
-    let client = state.http();
-
+    let mut logs = Vec::new();
+    let mut tasks = Vec::new();
     for wid in webhook_ids {
-        let now_str = chrono::Utc::now().to_rfc3339();
         let Some(wh) = webhooks_by_id.remove(wid) else {
-            let missing_id = wid.clone();
-            set.spawn(async move {
-                crate::models::BriefingDeliveryLog {
-                    channel: "webhook".to_string(),
-                    target_id: missing_id.clone(),
-                    target_label: missing_id,
-                    status: "error".to_string(),
-                    error: Some("webhook not found in integrations".to_string()),
-                    delivered_at: now_str,
-                }
+            logs.push(crate::models::BriefingDeliveryLog {
+                channel: "webhook".to_string(),
+                target_id: wid.clone(),
+                target_label: wid.clone(),
+                status: "error".to_string(),
+                error: Some("webhook not found in integrations".to_string()),
+                delivered_at: chrono::Utc::now().to_rfc3339(),
             });
             continue;
         };
@@ -578,66 +525,57 @@ pub(crate) async fn dispatch_briefing_webhooks(
         let target_id = wh.id.clone();
         let client = client.clone();
         let briefing = briefing.clone();
-        let sem = std::sync::Arc::clone(&sem);
-        set.spawn(async move {
-            let Ok(_permit) = sem.acquire().await else {
-                return crate::models::BriefingDeliveryLog {
+        tasks.push(((target_id, label), async move {
+            send_briefing_webhook(&client, &wh, &briefing).await
+        }));
+    }
+
+    let dispatched = run_bounded_webhook_batch(tasks, |(target_id, label), outcome| {
+        let delivered_at = chrono::Utc::now().to_rfc3339();
+        match outcome {
+            BoundedTaskOutcome::Completed(Ok(())) => crate::models::BriefingDeliveryLog {
+                channel: "webhook".to_string(),
+                target_id,
+                target_label: label,
+                status: "ok".to_string(),
+                error: None,
+                delivered_at,
+            },
+            BoundedTaskOutcome::Completed(Err(e)) => {
+                log::warn!("briefing webhook '{target_id}' failed: {e}");
+                crate::models::BriefingDeliveryLog {
                     channel: "webhook".to_string(),
                     target_id,
                     target_label: label,
                     status: "error".to_string(),
-                    error: Some("delivery cancelled".to_string()),
-                    delivered_at: chrono::Utc::now().to_rfc3339(),
-                };
-            };
-            let res = tokio::time::timeout(
-                std::time::Duration::from_secs(RULE_WEBHOOK_TIMEOUT_SECS),
-                send_briefing_webhook(&client, &wh, &briefing),
-            )
-            .await;
-            let delivered_at = chrono::Utc::now().to_rfc3339();
-            match res {
-                Ok(Ok(())) => crate::models::BriefingDeliveryLog {
+                    error: Some(e.to_string()),
+                    delivered_at,
+                }
+            }
+            BoundedTaskOutcome::TimedOut => {
+                let msg = format!("timed out after {RULE_WEBHOOK_TIMEOUT_SECS}s");
+                log::warn!("briefing webhook '{target_id}' {msg}");
+                crate::models::BriefingDeliveryLog {
                     channel: "webhook".to_string(),
                     target_id,
                     target_label: label,
-                    status: "ok".to_string(),
-                    error: None,
+                    status: "error".to_string(),
+                    error: Some(msg),
                     delivered_at,
-                },
-                Ok(Err(e)) => {
-                    log::warn!("briefing webhook '{target_id}' failed: {e}");
-                    crate::models::BriefingDeliveryLog {
-                        channel: "webhook".to_string(),
-                        target_id,
-                        target_label: label,
-                        status: "error".to_string(),
-                        error: Some(e.to_string()),
-                        delivered_at,
-                    }
-                }
-                Err(_) => {
-                    let msg = format!("timed out after {RULE_WEBHOOK_TIMEOUT_SECS}s");
-                    log::warn!("briefing webhook '{target_id}' {msg}");
-                    crate::models::BriefingDeliveryLog {
-                        channel: "webhook".to_string(),
-                        target_id,
-                        target_label: label,
-                        status: "error".to_string(),
-                        error: Some(msg),
-                        delivered_at,
-                    }
                 }
             }
-        });
-    }
-
-    let mut logs = Vec::new();
-    while let Some(res) = set.join_next().await {
-        if let Ok(log_entry) = res {
-            logs.push(log_entry);
+            BoundedTaskOutcome::Cancelled => crate::models::BriefingDeliveryLog {
+                channel: "webhook".to_string(),
+                target_id,
+                target_label: label,
+                status: "error".to_string(),
+                error: Some("delivery cancelled".to_string()),
+                delivered_at,
+            },
         }
-    }
+    })
+    .await;
+    logs.extend(dispatched);
     logs
 }
 
@@ -925,10 +863,11 @@ fn json_escape(value: &str) -> String {
     inner.strip_suffix('"').unwrap_or(inner).to_string()
 }
 
-pub(crate) fn replace_placeholders(
+fn replace_tokens<'a>(
     template: &str,
-    ctx: &PlaceholderContext<'_>,
+    tokens: &[&str],
     mode: TokenMode,
+    resolve: impl Fn(&str) -> &'a str,
 ) -> String {
     let escape = |value: &str| match mode {
         TokenMode::Url => url_encode(value),
@@ -942,15 +881,15 @@ pub(crate) fn replace_placeholders(
         }
     };
     // Single left-to-right scan: each token is replaced once and its escaped
-    // value is appended without being rescanned, so article content that
+    // value is appended without being rescanned, so substituted content that
     // itself contains a literal token (a title like "use [summary] here")
     // can never be re-expanded into another field's slot.
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     'scan: while !rest.is_empty() {
-        for token in PLACEHOLDER_TOKENS {
+        for &token in tokens {
             if let Some(after) = rest.strip_prefix(token) {
-                out.push_str(&escape(token_value(ctx, token)));
+                out.push_str(&escape(resolve(token)));
                 rest = after;
                 continue 'scan;
             }
@@ -964,16 +903,21 @@ pub(crate) fn replace_placeholders(
     out
 }
 
-/// Normalize a webhook's headers: trim + lowercase keys, substitute tokens
-/// verbatim, drop empty keys, and default `Content-Type` to
-/// `application/json` for the body-carrying methods that ship a body without
-/// declaring one (mirrors what every JSON API the webhook form targets
-/// expects).
-pub(crate) fn effective_headers(
+pub(crate) fn replace_placeholders(
+    template: &str,
+    ctx: &PlaceholderContext<'_>,
+    mode: TokenMode,
+) -> String {
+    replace_tokens(template, &PLACEHOLDER_TOKENS, mode, |token| {
+        token_value(ctx, token)
+    })
+}
+
+fn resolve_effective_headers(
     method: &str,
     headers: &std::collections::HashMap<String, String>,
-    ctx: &PlaceholderContext<'_>,
     has_body: bool,
+    substitute: impl Fn(&str) -> String,
 ) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut has_content_type = false;
@@ -982,7 +926,7 @@ pub(crate) fn effective_headers(
         if key.is_empty() {
             continue;
         }
-        let value = replace_placeholders(value, ctx, TokenMode::Raw);
+        let value = substitute(value);
         if key == "content-type" && !value.trim().is_empty() {
             has_content_type = true;
         }
@@ -993,6 +937,23 @@ pub(crate) fn effective_headers(
         out.push(("content-type".to_string(), "application/json".to_string()));
     }
     out
+}
+
+/// Normalize a webhook's headers: trim + lowercase keys, substitute tokens
+/// verbatim, drop empty keys, and default `Content-Type` to
+/// `application/json` for the body-carrying methods that ship a body without
+/// declaring one (mirrors what every JSON API the webhook form targets
+/// expects).
+#[cfg(test)]
+pub(crate) fn effective_headers(
+    method: &str,
+    headers: &std::collections::HashMap<String, String>,
+    ctx: &PlaceholderContext<'_>,
+    has_body: bool,
+) -> Vec<(String, String)> {
+    resolve_effective_headers(method, headers, has_body, |value| {
+        replace_placeholders(value, ctx, TokenMode::Raw)
+    })
 }
 
 // ─────────────────────────── HTTP plumbing ───────────────────────────
@@ -3072,44 +3033,48 @@ fn validate_scheme_url(url: &str) -> AppResult<()> {
     Ok(())
 }
 
-async fn webhook(
+struct WebhookRequestSpec<'a> {
+    method: &'a Option<String>,
+    url: &'a Option<String>,
+    headers: &'a Option<std::collections::HashMap<String, String>>,
+    body_template: Option<&'a str>,
+    has_body_override: bool,
+}
+
+async fn send_custom_webhook(
     client: &Client,
-    config: &IntegrationConfig,
-    use_ai_summary: bool,
-    ctx: &ArticleContext,
-) -> AppResult<Option<String>> {
-    let raw_method = require(&config.method, "webhook method")?.to_ascii_uppercase();
+    spec: WebhookRequestSpec<'_>,
+    substitute: impl Fn(&str, TokenMode) -> String,
+    default_body: impl FnOnce(&str) -> Option<String>,
+) -> AppResult<()> {
+    let raw_method = require(spec.method, "webhook method")?.to_ascii_uppercase();
     if !WEBHOOK_METHODS.contains(&raw_method.as_str()) {
         return Err(AppError::code("integrationMethodInvalid"));
     }
     let method = Method::from_bytes(raw_method.as_bytes())
         .map_err(|_| AppError::code("integrationMethodInvalid"))?;
-    let raw_url = require(&config.url, "webhook URL")?;
+    let raw_url = require(spec.url, "webhook URL")?;
 
-    let headers = config.headers.clone().unwrap_or_default();
-    let summary = ctx.description_with(use_ai_summary);
-    let tmpl_ctx = PlaceholderContext {
-        title: ctx.title.as_str(),
-        url: ctx.url.as_str(),
-        content_html: ctx.html.as_str(),
-        content_markdown: ctx.markdown.as_str(),
-        summary: summary.as_str(),
-        description: ctx.description.as_str(),
-        author: ctx.author.as_str(),
-        published_at: ctx.published_at.as_deref().unwrap_or(""),
+    let url = substitute(raw_url, TokenMode::Url);
+    let headers = spec.headers.clone().unwrap_or_default();
+    let fallback_body = if spec.body_template.is_none() {
+        default_body(&raw_method)
+    } else {
+        None
     };
-    let url = replace_placeholders(raw_url, &tmpl_ctx, TokenMode::Url);
-    let resolved_headers =
-        effective_headers(&raw_method, &headers, &tmpl_ctx, config.body.is_some());
+    let has_body =
+        spec.has_body_override || spec.body_template.is_some() || fallback_body.is_some();
+    let resolved_headers = resolve_effective_headers(&raw_method, &headers, has_body, |value| {
+        substitute(value, TokenMode::Raw)
+    });
     let json_body = resolved_headers
         .iter()
         .any(|(k, v)| k == "content-type" && v.to_lowercase().contains("application/json"));
 
-    let body = config
-        .body
-        .as_deref()
-        .filter(|b| !b.is_empty())
-        .map(|b| replace_placeholders(b, &tmpl_ctx, TokenMode::Json { json_body }));
+    let body = match spec.body_template {
+        Some(template) => Some(substitute(template, TokenMode::Json { json_body })),
+        None => fallback_body,
+    };
 
     let mut req = client.request(method, &url);
     for (name, value) in &resolved_headers {
@@ -3130,6 +3095,39 @@ async fn webhook(
         Some(b) => finish(req.body(b)).await?,
         None => finish(req).await?,
     };
+    Ok(())
+}
+
+async fn webhook(
+    client: &Client,
+    config: &IntegrationConfig,
+    use_ai_summary: bool,
+    ctx: &ArticleContext,
+) -> AppResult<Option<String>> {
+    let summary = ctx.description_with(use_ai_summary);
+    let tmpl_ctx = PlaceholderContext {
+        title: ctx.title.as_str(),
+        url: ctx.url.as_str(),
+        content_html: ctx.html.as_str(),
+        content_markdown: ctx.markdown.as_str(),
+        summary: summary.as_str(),
+        description: ctx.description.as_str(),
+        author: ctx.author.as_str(),
+        published_at: ctx.published_at.as_deref().unwrap_or(""),
+    };
+    send_custom_webhook(
+        client,
+        WebhookRequestSpec {
+            method: &config.method,
+            url: &config.url,
+            headers: &config.headers,
+            body_template: config.body.as_deref().filter(|b| !b.is_empty()),
+            has_body_override: config.body.is_some(),
+        },
+        |template, mode| replace_placeholders(template, &tmpl_ctx, mode),
+        |_| None,
+    )
+    .await?;
     Ok(None)
 }
 
