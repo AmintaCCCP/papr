@@ -22,6 +22,10 @@ name: Retry runner-cancelled runs
 # NB: `on: workflow_run` always executes the version of this file that sits
 # on the default branch, not the one on the branch that produced the run —
 # changes here only take effect once merged to main.
+#
+# Dynamic macOS pool probes (`macOS Runner Pool Probe`) are intentionally
+# cancelled when a faster pool wins the race; they are excluded both by
+# `workflows: ["Build", "Release"]` and by an explicit guard below.
 
 on:
   workflow_run:
@@ -54,6 +58,12 @@ jobs:
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
+          # Never retry intentionally cancelled macOS pool probe runs.
+          if [ "$WORKFLOW_NAME" = "macOS Runner Pool Probe" ]; then
+            echo "::notice::workflow '$WORKFLOW_NAME' is a cancelable runner-pool probe; skipping retry"
+            exit 0
+          fi
+
           # Never retry Build runs for the PR screenshot asset branch.
           if [ "$WORKFLOW_NAME" = "Build" ] && [ "$BRANCH" = "stitch/pr-assets" ]; then
             echo "::notice::branch '$BRANCH' is the PR screenshot asset branch; skipping retry"
@@ -112,6 +122,7 @@ jobs:
           lost=$(echo "$jobs" | jq '
             [.jobs[]
              | select(.conclusion == "cancelled"
+                      and ((.name // "") | startswith("Probe ") | not)
                       and ([.steps[]? | select(.conclusion == "success")] | length) == 0)]
             | length')
           if [ "$cancelled" -eq 0 ]; then
