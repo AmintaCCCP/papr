@@ -36,9 +36,32 @@ pub struct BriefingSection {
     pub body: String,
 }
 
+/// TTS engine selection mode resolved from settings (`tts_mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BriefingTtsMode {
+    /// Use cloud TTS when an API key is available, otherwise OS speech.
+    #[default]
+    Auto,
+    /// Require cloud TTS; fail cleanly if no API key is configured.
+    Cloud,
+    /// Always use host OS speech synthesis.
+    Os,
+}
+
+impl BriefingTtsMode {
+    pub fn from_setting(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("cloud") => Self::Cloud,
+            Some("os") => Self::Os,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Optional cloud TTS provider configuration resolved from settings.
 #[derive(Debug, Clone, Default)]
 pub struct BriefingTtsConfig {
+    pub mode: BriefingTtsMode,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
@@ -468,7 +491,7 @@ async fn synthesize_openai_tts(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::other("TTS API key not configured"))?;
+        .ok_or_else(|| AppError::code("ttsCloudKeyMissing"))?;
     let base = cfg
         .base_url
         .as_deref()
@@ -501,14 +524,20 @@ async fn synthesize_openai_tts(
         }))
         .send()
         .await
-        .map_err(|e| AppError::other(format!("TTS HTTP request failed: {e}")))?;
+        .map_err(|e| {
+            AppError::coded_detail("ttsCloudFailed", format!("HTTP request failed: {e}"))
+        })?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(AppError::other(format!(
-            "TTS provider HTTP {status}: {body}"
-        )));
+        let snippet = body.trim();
+        let detail = if snippet.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            format!("HTTP {status}: {snippet}")
+        };
+        return Err(AppError::coded_detail("ttsCloudFailed", detail));
     }
 
     let ct = resp
@@ -525,8 +554,9 @@ async fn synthesize_openai_tts(
     let bytes = resp
         .bytes()
         .await
-        .map_err(|e| AppError::other(format!("TTS read body failed: {e}")))?;
+        .map_err(|e| AppError::coded_detail("ttsCloudFailed", format!("read body failed: {e}")))?;
     decode_audio_to_mono_pcm(bytes.to_vec(), ext, EXPORT_SAMPLE_RATE)
+        .map_err(|e| AppError::coded_detail("ttsCloudFailed", e.to_string()))
 }
 
 /// Synthesize a single text chunk using the host OS speech synthesizer into mono PCM.
@@ -596,9 +626,7 @@ fn run_os_speech_to_wav(text: &str, out_wav: &Path) -> AppResult<()> {
             return Ok(());
         }
     }
-    Err(AppError::other(
-        "No TTS engine available: configure an OpenAI API key or install espeak-ng",
-    ))
+    Err(AppError::code("ttsNoOsEngine"))
 }
 
 #[cfg(target_os = "windows")]
@@ -632,22 +660,51 @@ pub async fn synthesize_briefing_wav(
     markdown: &str,
     tts_cfg: Option<&BriefingTtsConfig>,
 ) -> AppResult<Vec<u8>> {
+    synthesize_briefing_wav_with_progress(client, title, markdown, tts_cfg, |_, _| {}).await
+}
+
+/// Synthesize a complete AI briefing into a stitched RIFF WAVE byte buffer,
+/// reporting `(current_section, total_sections)` (1-based) as each section is
+/// processed.
+pub async fn synthesize_briefing_wav_with_progress<F>(
+    client: &Client,
+    title: &str,
+    markdown: &str,
+    tts_cfg: Option<&BriefingTtsConfig>,
+    mut on_progress: F,
+) -> AppResult<Vec<u8>>
+where
+    F: FnMut(usize, usize),
+{
     let sections = parse_briefing_sections(title, markdown);
     if sections.is_empty() {
         return Err(AppError::other("briefing has no spoken content to export"));
     }
 
     let temp_dir = std::env::temp_dir();
-    let mut segments: Vec<PcmSegment> = Vec::with_capacity(sections.len());
+    let total_sections = sections.len();
+    let mut segments: Vec<PcmSegment> = Vec::with_capacity(total_sections);
     let heading_pause_samples =
         ((EXPORT_SAMPLE_RATE as u64 * HEADING_PAUSE_MS as u64) / 1000) as usize;
 
-    let has_cloud_tts = tts_cfg
+    let mode = tts_cfg.map(|c| c.mode).unwrap_or_default();
+    let has_cloud_key = tts_cfg
         .and_then(|c| c.api_key.as_deref())
         .map(str::trim)
         .is_some_and(|k| !k.is_empty());
+    let use_cloud_tts = match mode {
+        BriefingTtsMode::Os => false,
+        BriefingTtsMode::Cloud => {
+            if !has_cloud_key {
+                return Err(AppError::code("ttsCloudKeyMissing"));
+            }
+            true
+        }
+        BriefingTtsMode::Auto => has_cloud_key,
+    };
 
     for (idx, sec) in sections.iter().enumerate() {
+        on_progress(idx + 1, total_sections);
         let label = sec
             .heading
             .clone()
@@ -665,11 +722,10 @@ pub async fn synthesize_briefing_wav(
             if p_idx > 0 && heading_pause_samples > 0 {
                 seg_samples.resize(seg_samples.len() + heading_pause_samples, 0);
             }
-            let synthesized = if has_cloud_tts {
-                match synthesize_openai_tts(client, tts_cfg.unwrap(), chunk).await {
-                    Ok(pcm) => pcm,
-                    Err(_) => synthesize_os_tts(chunk, &temp_dir, idx * 10 + p_idx).await?,
-                }
+            let synthesized = if use_cloud_tts {
+                // Fail cleanly on cloud TTS errors instead of silently mixing
+                // cloud and OS speech voices inside the same exported WAV.
+                synthesize_openai_tts(client, tts_cfg.unwrap(), chunk).await?
             } else {
                 synthesize_os_tts(chunk, &temp_dir, idx * 10 + p_idx).await?
             };
@@ -754,5 +810,106 @@ mod tests {
         assert_eq!(decoded.len(), 2205 + 11_025 + 2205);
         // Middle pause window must be silent (0)
         assert!(decoded[2500..13_000].iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn parses_tts_mode_setting() {
+        assert_eq!(BriefingTtsMode::from_setting(None), BriefingTtsMode::Auto);
+        assert_eq!(
+            BriefingTtsMode::from_setting(Some("")),
+            BriefingTtsMode::Auto
+        );
+        assert_eq!(
+            BriefingTtsMode::from_setting(Some("cloud")),
+            BriefingTtsMode::Cloud
+        );
+        assert_eq!(
+            BriefingTtsMode::from_setting(Some(" OS ")),
+            BriefingTtsMode::Os
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_mode_without_api_key_returns_structured_error() {
+        let client = Client::new();
+        let cfg = BriefingTtsConfig {
+            mode: BriefingTtsMode::Cloud,
+            api_key: None,
+            base_url: None,
+            model: None,
+            voice: None,
+        };
+        let err = synthesize_briefing_wav(&client, "Daily", "## News\nHello world.", Some(&cfg))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code_str(), "ttsCloudKeyMissing");
+    }
+
+    #[tokio::test]
+    async fn cloud_tts_error_fails_cleanly_without_os_fallback_and_reports_progress() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let seg = PcmSegment {
+            label: "ok".to_string(),
+            sample_rate: EXPORT_SAMPLE_RATE,
+            samples: vec![500; 441],
+        };
+        let valid_wav =
+            stitch_wav_with_pauses_and_markers("Test", &[seg], EXPORT_SAMPLE_RATE, 0).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for req_idx in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                if req_idx < 2 {
+                    // Section 1 heading + body succeed with valid WAV
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        valid_wav.len()
+                    );
+                    stream.write_all(header.as_bytes()).await.unwrap();
+                    stream.write_all(&valid_wav).await.unwrap();
+                } else {
+                    // Section 2 fails with HTTP 500
+                    let body = "quota exceeded";
+                    let header = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    stream.write_all(header.as_bytes()).await.unwrap();
+                    stream.write_all(body.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let client = Client::new();
+        let cfg = BriefingTtsConfig {
+            mode: BriefingTtsMode::Auto,
+            api_key: Some("sk-test".to_string()),
+            base_url: Some(format!("http://{addr}/v1")),
+            model: Some("tts-1".to_string()),
+            voice: Some("alloy".to_string()),
+        };
+        let md = "## First\nAlpha.\n\n## Second\nBeta.";
+        let mut progress = Vec::new();
+        let err = synthesize_briefing_wav_with_progress(
+            &client,
+            "Daily",
+            md,
+            Some(&cfg),
+            |cur, total| progress.push((cur, total)),
+        )
+        .await
+        .unwrap_err();
+
+        server.await.unwrap();
+        assert_eq!(err.code_str(), "ttsCloudFailed");
+        assert!(err.to_string().contains("500"));
+        assert_eq!(progress, vec![(1, 2), (2, 2)]);
     }
 }

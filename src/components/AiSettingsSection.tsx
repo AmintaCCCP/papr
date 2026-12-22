@@ -5,6 +5,10 @@ import * as api from "../api";
 import { errorText } from "../lib/errors";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { saveTextFile } from "../lib/save";
+import {
+  consumeSettingsScrollTarget,
+  SETTINGS_OPEN_EVENT,
+} from "../lib/settingsNav";
 import { useUi } from "../store";
 import { reportError } from "../toast";
 import type {
@@ -17,7 +21,22 @@ import type {
 } from "../types";
 import BriefingSchedulesPanel from "./BriefingSchedulesPanel";
 import ConfirmDialog from "./ConfirmDialog";
+import Icon from "./Icon";
 import { Row, Select, Toggle } from "./SettingsControls";
+
+type TtsMode = "auto" | "cloud" | "os";
+
+const TTS_VOICES = [
+  "alloy",
+  "ash",
+  "coral",
+  "echo",
+  "fable",
+  "nova",
+  "onyx",
+  "sage",
+  "shimmer",
+] as const;
 
 const PROVIDERS: AiProvider[] = ["anthropic", "openai", "deepseek", "ollama"];
 
@@ -338,6 +357,51 @@ export default function AiSettingsSection({
         reportError(e);
         return false;
       });
+
+  // ── Spoken Briefing TTS settings ──
+  const [ttsMode, setTtsMode] = useState<TtsMode>("auto");
+  const [ttsApiKey, setTtsApiKey] = useState("");
+  const [ttsBaseUrl, setTtsBaseUrl] = useState("");
+  const [ttsModel, setTtsModel] = useState("");
+  const [ttsVoice, setTtsVoice] = useState("");
+  const [showTtsKey, setShowTtsKey] = useState(false);
+  const ttsSectionRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    Promise.all([
+      api.getSetting("tts_mode"),
+      api.getSetting("tts_api_key"),
+      api.getSetting("tts_base_url"),
+      api.getSetting("tts_model"),
+      api.getSetting("tts_voice"),
+    ])
+      .then(([mode, key, baseUrl, model, voice]) => {
+        if (mode === "cloud" || mode === "os" || mode === "auto") {
+          setTtsMode(mode);
+        }
+        if (typeof key === "string") setTtsApiKey(key);
+        if (typeof baseUrl === "string") setTtsBaseUrl(baseUrl);
+        if (typeof model === "string") setTtsModel(model);
+        if (typeof voice === "string") setTtsVoice(voice);
+      })
+      .catch(reportError);
+  }, []);
+
+  useEffect(() => {
+    if (!config) return;
+    const scrollIfRequested = () => {
+      if (!consumeSettingsScrollTarget("briefing-tts-section")) return;
+      const el = ttsSectionRef.current;
+      if (el && typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    };
+    scrollIfRequested();
+    window.addEventListener(SETTINGS_OPEN_EVENT, scrollIfRequested);
+    return () => {
+      window.removeEventListener(SETTINGS_OPEN_EVENT, scrollIfRequested);
+    };
+  }, [config]);
 
   // ── ledger ──
   const [confirmClear, setConfirmClear] = useState(false);
@@ -734,6 +798,170 @@ export default function AiSettingsSection({
             rows={6}
           />
         </div>
+      </div>
+
+      <div
+        id="briefing-tts-section"
+        ref={ttsSectionRef}
+        className="settings-group"
+      >
+        <h3 className="settings-group-title">{t("settings.ai.ttsTitle")}</h3>
+        <p className="settings-group-desc">{t("settings.ai.ttsDesc")}</p>
+        <Row label={t("settings.ai.ttsMode")}>
+          <Select
+            id="ai-tts-mode"
+            value={ttsMode}
+            options={[
+              { value: "auto", label: t("settings.ai.ttsModeAuto") },
+              { value: "cloud", label: t("settings.ai.ttsModeCloud") },
+              { value: "os", label: t("settings.ai.ttsModeOs") },
+            ]}
+            onChange={(v) => {
+              const next = v as TtsMode;
+              setTtsMode(next);
+              void saveSetting("tts_mode", next, t("settings.ai.ttsMode"));
+            }}
+          />
+        </Row>
+        <div className="briefing-tts-status" role="status">
+          {ttsMode === "os"
+            ? t("settings.ai.ttsSourceOs")
+            : ttsApiKey.trim()
+              ? t("settings.ai.ttsSourceDedicated")
+              : config.strong.provider === "openai" &&
+                  config.strong.apiKey.trim()
+                ? t("settings.ai.ttsSourceInherited")
+                : ttsMode === "cloud"
+                  ? t("settings.ai.ttsSourceMissingKey")
+                  : t("settings.ai.ttsSourceOs")}
+        </div>
+        {ttsMode !== "os" && (
+          <>
+            <Row
+              label={t("settings.ai.ttsApiKey")}
+              desc={t("settings.ai.ttsApiKeyDesc")}
+            >
+              <div className="briefing-tts-key-row">
+                <input
+                  id="ai-tts-apikey"
+                  className="s-text-input"
+                  type={showTtsKey ? "text" : "password"}
+                  {...NO_AUTOCORRECT}
+                  value={ttsApiKey}
+                  placeholder={
+                    config.strong.provider === "openai" &&
+                    config.strong.apiKey.trim()
+                      ? t("settings.ai.ttsSourceInherited")
+                      : "sk-…"
+                  }
+                  onChange={(e) => setTtsApiKey(e.target.value)}
+                  onBlur={() => {
+                    const trimmed = ttsApiKey.trim();
+                    if (trimmed !== ttsApiKey) setTtsApiKey(trimmed);
+                    void saveSetting(
+                      "tts_api_key",
+                      trimmed,
+                      t("settings.ai.ttsApiKey"),
+                    );
+                  }}
+                />
+                <button
+                  type="button"
+                  className="icon-btn-sm"
+                  aria-label={
+                    showTtsKey
+                      ? t("settings.ai.ttsHideKey")
+                      : t("settings.ai.ttsShowKey")
+                  }
+                  title={
+                    showTtsKey
+                      ? t("settings.ai.ttsHideKey")
+                      : t("settings.ai.ttsShowKey")
+                  }
+                  onClick={() => setShowTtsKey((v) => !v)}
+                >
+                  <Icon name={showTtsKey ? "eye-off" : "eye"} size={14} />
+                </button>
+              </div>
+            </Row>
+            <Row
+              label={t("settings.ai.ttsBaseUrl")}
+              desc={t("settings.ai.ttsBaseUrlDesc")}
+            >
+              <input
+                id="ai-tts-baseurl"
+                className="s-text-input"
+                type="text"
+                {...NO_AUTOCORRECT}
+                value={ttsBaseUrl}
+                placeholder={
+                  config.strong.provider === "openai" &&
+                  config.strong.baseUrl.trim()
+                    ? config.strong.baseUrl.trim()
+                    : "https://api.openai.com/v1"
+                }
+                onChange={(e) => setTtsBaseUrl(e.target.value)}
+                onBlur={() => {
+                  const trimmed = ttsBaseUrl.trim();
+                  if (trimmed !== ttsBaseUrl) setTtsBaseUrl(trimmed);
+                  void saveSetting(
+                    "tts_base_url",
+                    trimmed,
+                    t("settings.ai.ttsBaseUrl"),
+                  );
+                }}
+              />
+            </Row>
+            <Row label={t("settings.ai.ttsModel")}>
+              <input
+                id="ai-tts-model"
+                className="s-text-input"
+                type="text"
+                {...NO_AUTOCORRECT}
+                value={ttsModel}
+                placeholder="tts-1"
+                onChange={(e) => setTtsModel(e.target.value)}
+                onBlur={() => {
+                  const trimmed = ttsModel.trim();
+                  if (trimmed !== ttsModel) setTtsModel(trimmed);
+                  void saveSetting(
+                    "tts_model",
+                    trimmed,
+                    t("settings.ai.ttsModel"),
+                  );
+                }}
+              />
+            </Row>
+            <Row label={t("settings.ai.ttsVoice")}>
+              <>
+                <input
+                  id="ai-tts-voice"
+                  className="s-text-input"
+                  type="text"
+                  list="ai-tts-voice-presets"
+                  {...NO_AUTOCORRECT}
+                  value={ttsVoice}
+                  placeholder="alloy"
+                  onChange={(e) => setTtsVoice(e.target.value)}
+                  onBlur={() => {
+                    const trimmed = ttsVoice.trim();
+                    if (trimmed !== ttsVoice) setTtsVoice(trimmed);
+                    void saveSetting(
+                      "tts_voice",
+                      trimmed,
+                      t("settings.ai.ttsVoice"),
+                    );
+                  }}
+                />
+                <datalist id="ai-tts-voice-presets">
+                  {TTS_VOICES.map((v) => (
+                    <option key={v} value={v} />
+                  ))}
+                </datalist>
+              </>
+            </Row>
+          </>
+        )}
       </div>
 
       <div className="settings-group">

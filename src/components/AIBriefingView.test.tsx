@@ -17,7 +17,29 @@ import type { AiBriefing } from "../types";
 import AIBriefingView from "./AIBriefingView";
 
 const h = vi.hoisted(() => {
+  const listeners = new Map<
+    string,
+    Array<(event: { payload: unknown }) => void>
+  >();
   return {
+    listeners,
+    listen: vi.fn(
+      async (
+        event: string,
+        cb: (e: { payload: unknown }) => void,
+      ): Promise<() => void> => {
+        const arr = listeners.get(event) ?? [];
+        arr.push(cb);
+        listeners.set(event, arr);
+        return () => {
+          const cur = listeners.get(event) ?? [];
+          listeners.set(
+            event,
+            cur.filter((fn) => fn !== cb),
+          );
+        };
+      },
+    ),
     listFolders: vi.fn(async () => []),
     listFeeds: vi.fn(async () => []),
     aiListBriefings: vi.fn(async (): Promise<AiBriefing[]> => []),
@@ -25,10 +47,15 @@ const h = vi.hoisted(() => {
     aiDeleteBriefing: vi.fn(async () => {}),
     exportBriefingAudio: vi.fn(async (): Promise<string | null> => null),
     aiChatAbort: vi.fn(async () => {}),
+    revealItemInDir: vi.fn(async (_path: string) => {}),
     toastError: vi.fn(),
     reportError: vi.fn(),
   };
 });
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: h.listen,
+}));
 
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
@@ -58,6 +85,7 @@ vi.mock("../toast", async (importOriginal) => {
 
 vi.mock("@tauri-apps/plugin-opener", () => ({
   openUrl: vi.fn(async () => {}),
+  revealItemInDir: (path: string) => h.revealItemInDir(path),
 }));
 
 const renderBriefingView = () => {
@@ -71,14 +99,19 @@ const renderBriefingView = () => {
 
 describe("AIBriefingView", () => {
   beforeEach(() => {
+    h.listeners.clear();
+    h.listen.mockClear();
     h.listFolders.mockReset().mockResolvedValue([]);
     h.listFeeds.mockReset().mockResolvedValue([]);
     h.aiListBriefings.mockReset().mockResolvedValue([]);
     h.aiGenerateBriefing.mockReset();
     h.aiDeleteBriefing.mockReset().mockResolvedValue(undefined);
     h.aiChatAbort.mockReset().mockResolvedValue(undefined);
+    h.revealItemInDir.mockReset().mockResolvedValue(undefined);
     h.toastError.mockReset();
     h.reportError.mockReset();
+    useToasts.getState().clear();
+    usePlayer.getState().close();
   });
 
   afterEach(() => cleanup());
@@ -583,6 +616,7 @@ describe("AIBriefingView", () => {
     if (track?.kind === "tts") {
       expect(track.briefingId).toBe(21);
       expect(track.articleId).toBeUndefined();
+      expect(track.lang).toBe("en-US");
       expect(track.sentences.length).toBeGreaterThanOrEqual(2);
     }
 
@@ -591,12 +625,98 @@ describe("AIBriefingView", () => {
     fireEvent.click(pauseBtn);
     expect(usePlayer.getState().playing).toBe(false);
 
-    // Export Audio invokes export_briefing_audio with briefingId.
+    // Export Audio invokes export_briefing_audio with briefingId and shows Reveal toast.
     const exportBtn = await findByRole("button", { name: /Export audio/i });
     fireEvent.click(exportBtn);
     await waitFor(() => {
       expect(h.exportBriefingAudio).toHaveBeenCalledWith(21);
+      expect(useToasts.getState().current?.action?.label).toBe("Reveal");
     });
+    useToasts.getState().current?.action?.run();
+    expect(h.revealItemInDir).toHaveBeenCalledWith("/tmp/morning-briefing.wav");
     usePlayer.getState().close();
+    useToasts.getState().clear();
+  });
+
+  it("scopes audio export progress to the exporting briefing, syncs sidebar selection, and closes PlayerBar when deleting the playing briefing", async () => {
+    await i18n.changeLanguage("en");
+    const list: AiBriefing[] = [
+      {
+        id: 31,
+        title: "First Briefing",
+        scopeLabel: "All",
+        days: 1,
+        content: "First briefing spoken sentence.",
+        articleCount: 3,
+        createdAt: "2026-12-16 08:00:00",
+      },
+      {
+        id: 32,
+        title: "Second Briefing",
+        scopeLabel: "All",
+        days: 1,
+        content: "Second briefing spoken sentence.",
+        articleCount: 4,
+        createdAt: "2026-12-16 18:00:00",
+      },
+    ];
+    h.aiListBriefings.mockResolvedValue(list);
+
+    let resolveExport!: (v: string | null) => void;
+    h.exportBriefingAudio.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((res) => {
+          resolveExport = res;
+        }),
+    );
+
+    const { container, findByRole, findByText } = renderBriefingView();
+    await findByText(/First briefing spoken sentence/);
+
+    // Start listening to briefing 31
+    fireEvent.click(await findByRole("button", { name: /^Listen$/i }));
+    expect(usePlayer.getState().track?.kind).toBe("tts");
+
+    // Start exporting briefing 31 and emit progress 2/5
+    fireEvent.click(await findByRole("button", { name: /Export audio/i }));
+    await act(async () => {
+      for (const cb of h.listeners.get("briefing-audio-progress") ?? []) {
+        cb({
+          payload: { briefingId: 31, currentSection: 2, totalSections: 5 },
+        });
+      }
+    });
+    expect(container.textContent).toContain("Exporting 2/5");
+
+    // Switch to briefing 32 in sidebar -> export button is NOT busy, and useUi.selectedBriefingId updates
+    const selectBtns = container.querySelectorAll(
+      "button.briefing-history-select",
+    );
+    fireEvent.click(selectBtns[1]);
+    await findByText(/Second briefing spoken sentence/);
+    expect(useUi.getState().selectedBriefingId).toBe(32);
+    const secondExportBtn = await findByRole("button", {
+      name: /Export audio/i,
+    });
+    expect((secondExportBtn as HTMLButtonElement).disabled).toBe(false);
+
+    // Simulating PlayerBar title click calls openBriefing(31) and switches back to briefing 31
+    act(() => {
+      useUi.getState().openBriefing(31);
+    });
+    await findByText(/First briefing spoken sentence/);
+
+    // Finish export
+    await act(async () => {
+      resolveExport("/tmp/first.wav");
+    });
+
+    // Deleting the currently playing briefing (31) closes PlayerBar while keeping undo restore working
+    const delBtns = container.querySelectorAll("button.briefing-history-del");
+    fireEvent.click(delBtns[0]);
+    expect(usePlayer.getState().track).toBeNull();
+    expect(useToasts.getState().current?.action?.label).toBe("Undo");
+
+    useToasts.getState().clear();
   });
 });

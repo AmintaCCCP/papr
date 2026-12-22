@@ -5860,9 +5860,13 @@ pub async fn export_briefing_audio(
                         None
                     }
                 });
+            let tts_mode = papr_core::briefing_audio::BriefingTtsMode::from_setting(
+                db::get_setting(conn, "tts_mode").ok().flatten().as_deref(),
+            );
             let tts_model = db::get_setting(conn, "tts_model").ok().flatten();
             let tts_voice = db::get_setting(conn, "tts_voice").ok().flatten();
             let cfg = papr_core::briefing_audio::BriefingTtsConfig {
+                mode: tts_mode,
                 api_key: tts_api_key,
                 base_url: tts_base_url,
                 model: tts_model,
@@ -5906,11 +5910,22 @@ pub async fn export_briefing_audio(
     let saved_path = path.to_string_lossy().into_owned();
 
     let http = state.http();
-    let wav_bytes = papr_core::briefing_audio::synthesize_briefing_wav(
+    let progress_app = app.clone();
+    let wav_bytes = papr_core::briefing_audio::synthesize_briefing_wav_with_progress(
         &http,
         &briefing.title,
         &briefing.content,
         Some(&tts_cfg),
+        move |current_section, total_sections| {
+            let _ = progress_app.emit(
+                "briefing-audio-progress",
+                serde_json::json!({
+                    "briefingId": briefing_id,
+                    "currentSection": current_section,
+                    "totalSections": total_sections,
+                }),
+            );
+        },
     )
     .await?;
 

@@ -3625,7 +3625,7 @@ button.art:focus-visible {
   font-size: 12px;
   color: var(--muted);
 }
-.briefing-field input,
+.briefing-field input:not([type="checkbox"]),
 .briefing-field select {
   height: 30px;
   padding: 0 8px;
@@ -3637,11 +3637,19 @@ button.art:focus-visible {
 }
 .briefing-field-check {
   display: inline-flex;
+  flex-direction: row;
   align-items: center;
   gap: 8px;
   font-size: 12px;
   color: var(--ink);
   cursor: pointer;
+}
+.briefing-field-check input[type="checkbox"] {
+  width: auto;
+  height: auto;
+  padding: 0;
+  margin: 0;
+  flex-shrink: 0;
 }
 .briefing-delivery-fields {
   display: flex;
@@ -3649,6 +3657,49 @@ button.art:focus-visible {
   gap: 10px;
   padding-top: 8px;
   border-top: 1px solid var(--hair);
+}
+.briefing-delivery-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--hair);
+  background: var(--panel-2);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+.briefing-delivery-hint.ok {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.briefing-delivery-hint.warn {
+  border-color: var(--danger);
+  color: var(--ink);
+}
+.briefing-delivery-hint-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.briefing-tts-key-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+.briefing-tts-key-row .s-text-input {
+  flex: 1;
+  min-width: 0;
+}
+.briefing-tts-status {
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--muted);
 }
 .briefing-webhook-chips {
   display: flex;
@@ -3664,7 +3715,8 @@ button.art:focus-visible {
   font-size: 12px;
   cursor: pointer;
 }
-.briefing-chip.on {
+.briefing-chip.on,
+.briefing-chip.active {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent-ink);

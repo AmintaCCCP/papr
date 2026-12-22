@@ -367,4 +367,68 @@ describe("AiSettingsSection", () => {
     fireEvent.change(provider, { target: { value: "ollama" } });
     await waitFor(() => expect(h.detectOllamaModels).toHaveBeenCalled());
   });
+
+  it("loads and persists Spoken Briefing TTS settings with masked API key reveal and OpenAI inheritance indicator", async () => {
+    await i18n.changeLanguage("en");
+    h.config.strong = {
+      provider: "openai",
+      apiKey: "sk-openai-main",
+      model: "gpt-4o",
+      baseUrl: "https://api.openai.com/v1",
+    };
+    const stored: Record<string, string> = {
+      tts_mode: "auto",
+      tts_api_key: "",
+      tts_base_url: "",
+      tts_model: "tts-1-hd",
+      tts_voice: "nova",
+    };
+    h.getSetting.mockImplementation(async (key: string) => stored[key] ?? null);
+
+    const { container } = renderSection();
+    const keyInput = await waitFor(() => {
+      const el = container.querySelector<HTMLInputElement>("#ai-tts-apikey");
+      expect(el).not.toBeNull();
+      return el!;
+    });
+
+    // Shows OpenAI inheritance status when tts_api_key is blank and Primary is OpenAI
+    expect(
+      container.querySelector("#briefing-tts-section")?.textContent,
+    ).toContain("inherited from Primary OpenAI provider");
+    expect(keyInput.type).toBe("password");
+
+    // Reveal toggle flips password -> text
+    const revealBtn = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Show API key"]',
+    );
+    expect(revealBtn).not.toBeNull();
+    fireEvent.click(revealBtn!);
+    expect(keyInput.type).toBe("text");
+
+    // Updating tts_api_key, tts_voice, and tts_mode persists to SQLite
+    fireEvent.change(keyInput, { target: { value: "sk-tts-dedicated" } });
+    fireEvent.blur(keyInput);
+    await waitFor(() =>
+      expect(h.setSetting).toHaveBeenCalledWith(
+        "tts_api_key",
+        "sk-tts-dedicated",
+      ),
+    );
+
+    const voiceInput =
+      container.querySelector<HTMLInputElement>("#ai-tts-voice")!;
+    fireEvent.change(voiceInput, { target: { value: "shimmer" } });
+    fireEvent.blur(voiceInput);
+    await waitFor(() =>
+      expect(h.setSetting).toHaveBeenCalledWith("tts_voice", "shimmer"),
+    );
+
+    const modeSelect =
+      container.querySelector<HTMLSelectElement>("#ai-tts-mode")!;
+    fireEvent.change(modeSelect, { target: { value: "cloud" } });
+    await waitFor(() =>
+      expect(h.setSetting).toHaveBeenCalledWith("tts_mode", "cloud"),
+    );
+  });
 });

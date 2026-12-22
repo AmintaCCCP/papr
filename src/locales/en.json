@@ -22,7 +22,8 @@
     "clearFilters": "Clear filters",
     "loadingMore": "Loading more…",
     "loadMoreError": "Couldn’t load more items.",
-    "skipToContent": "Skip to main content"
+    "skipToContent": "Skip to main content",
+    "edit": "Edit"
   },
   "crash": {
     "title": "Something went wrong",
@@ -467,7 +468,13 @@
       "emailTo": "Email recipients (comma-separated)",
       "emailBadge": "Email",
       "ok": "Delivered",
-      "failed": "Delivery failed"
+      "failed": "Delivery failed",
+      "noWebhooksHint": "No custom webhooks configured yet. Add one in Integrations to push briefings automatically.",
+      "setupWebhook": "Set Up Webhook",
+      "smtpReady": "SMTP ready",
+      "smtpDisabledHint": "SMTP email delivery is disabled in Settings. Email targets won’t be sent until SMTP is configured.",
+      "configureSmtp": "Configure SMTP",
+      "smtpDisabledSaveWarn": "Schedule saved, but SMTP is currently disabled so emails won’t be sent."
     },
     "smtp": {
       "title": "Email delivery (SMTP)",
@@ -482,7 +489,10 @@
       "test": "Send test email",
       "testTo": "Test recipient email",
       "testOk": "Test email sent"
-    }
+    },
+    "exportingAudioProgress": "Exporting {{current}}/{{total}}…",
+    "revealAudioFile": "Reveal",
+    "openTtsSettings": "TTS Settings"
   },
   "reader": {
     "fullTextExtracted": "Full text extracted",
@@ -1549,7 +1559,25 @@
       "semanticScope": "Index scope",
       "semanticScope90d": "Last 90 days",
       "semanticScope365d": "Last year",
-      "semanticScopeAll": "All articles"
+      "semanticScopeAll": "All articles",
+      "ttsTitle": "Spoken briefing audio (TTS)",
+      "ttsDesc": "Configure text-to-speech used when exporting AI briefings as WAV audio files.",
+      "ttsMode": "Speech engine",
+      "ttsModeAuto": "Auto (Cloud if configured, else OS)",
+      "ttsModeCloud": "Cloud TTS (OpenAI-compatible)",
+      "ttsModeOs": "OS speech only",
+      "ttsApiKey": "TTS API key",
+      "ttsApiKeyDesc": "Optional dedicated key. Leave blank to inherit the Primary OpenAI key when OpenAI is selected.",
+      "ttsShowKey": "Show API key",
+      "ttsHideKey": "Hide API key",
+      "ttsBaseUrl": "TTS Base URL",
+      "ttsBaseUrlDesc": "OpenAI-compatible /audio/speech endpoint base URL.",
+      "ttsModel": "TTS model",
+      "ttsVoice": "Voice",
+      "ttsSourceDedicated": "Active source: dedicated Cloud TTS key",
+      "ttsSourceInherited": "Active source: inherited from Primary OpenAI provider",
+      "ttsSourceOs": "Active source: host OS speech synthesizer",
+      "ttsSourceMissingKey": "Cloud TTS requires a TTS API key or an OpenAI Primary slot."
     }
   },
   "sidebar": {
@@ -1757,7 +1785,10 @@
     "asrDecodeFailed": "Could not decode podcast audio: {{detail}}",
     "asrModelDownloadFailed": "Could not download the local ASR model: {{detail}}",
     "asrUnsupportedPlatform": "Local CrispASR binary is not available for this platform — switch to Cloud API in Settings → Podcast & Listen",
-    "asrEmptyTranscript": "Audio transcription returned no speech"
+    "asrEmptyTranscript": "Audio transcription returned no speech",
+    "ttsNoOsEngine": "No local speech engine found (espeak-ng, espeak, or pico2wave). Install one or configure Cloud TTS in Settings → AI.",
+    "ttsCloudFailed": "Cloud TTS export failed: {{detail}}",
+    "ttsCloudKeyMissing": "Cloud TTS is selected, but no TTS API key is configured. Add one in Settings → AI."
   },
   "highlights": {
     "toolbarLabel": "Highlight color",

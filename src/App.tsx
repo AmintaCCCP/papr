@@ -476,8 +476,8 @@ export default function App() {
     const un = listen("tray-open-settings", () => setSettings({ open: true }));
     const unBriefing = listen<{ briefingId?: number | null }>(
       "open-briefing",
-      () => {
-        useUi.getState().setBriefingOpen(true);
+      (ev) => {
+        useUi.getState().openBriefing(ev.payload?.briefingId ?? null);
       },
     );
     return () => {

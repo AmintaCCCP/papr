@@ -9,6 +9,7 @@
     "core:window:allow-set-background-color",
     "opener:default",
     "opener:allow-open-url",
+    "opener:allow-reveal-item-in-dir",
     "notification:default",
     "os:default",
     "autostart:allow-enable",
