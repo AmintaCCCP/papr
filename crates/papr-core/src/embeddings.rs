@@ -229,16 +229,12 @@ pub fn encode_f32_le(vec: &[f32]) -> Vec<u8> {
     out
 }
 
-#[allow(clippy::chunks_exact_to_as_chunks)]
 pub fn decode_f32_le(blob: &[u8]) -> Option<Vec<f32>> {
-    if !blob.len().is_multiple_of(4) {
+    let (chunks, remainder) = blob.as_chunks::<4>();
+    if !remainder.is_empty() {
         return None;
     }
-    Some(
-        blob.chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
-    )
+    Some(chunks.iter().copied().map(f32::from_le_bytes).collect())
 }
 
 /// Contiguous in-memory store of unit-length article vectors for one `model_id`.
@@ -369,10 +365,9 @@ impl FlatVectorIndex {
     ///
     /// Skips rows whose byte length is not a multiple of 4, does not match
     /// `row_dim * 4`, or disagrees with the index's established dimension.
-    #[allow(clippy::chunks_exact_to_as_chunks)]
     pub fn push_raw_blob(&mut self, article_id: i64, row_dim: usize, blob: &[u8]) -> bool {
-        if row_dim == 0 || !blob.len().is_multiple_of(4) || blob.len() != row_dim.saturating_mul(4)
-        {
+        let (chunks, remainder) = blob.as_chunks::<4>();
+        if row_dim == 0 || !remainder.is_empty() || chunks.len() != row_dim {
             return false;
         }
         if self.dim == 0 {
@@ -383,20 +378,18 @@ impl FlatVectorIndex {
         }
         if let Some(&slot) = self.id_to_slot.get(&article_id) {
             let start = slot * self.dim;
-            for (dst, chunk) in self.data[start..start + self.dim]
+            for (dst, &chunk) in self.data[start..start + self.dim]
                 .iter_mut()
-                .zip(blob.chunks_exact(4))
+                .zip(chunks.iter())
             {
-                *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                *dst = f32::from_le_bytes(chunk);
             }
         } else {
             let slot = self.article_ids.len();
             self.article_ids.push(article_id);
             self.data.reserve(self.dim);
-            for chunk in blob.chunks_exact(4) {
-                self.data
-                    .push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-            }
+            self.data
+                .extend(chunks.iter().copied().map(f32::from_le_bytes));
             self.id_to_slot.insert(article_id, slot);
         }
         true

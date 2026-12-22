@@ -171,7 +171,7 @@ describe("Reader article image Copy image and Save to local actions", () => {
       resolveCopy();
     });
     await waitFor(() => {
-      expect(useToasts.getState().current?.text).toBe("Image copied");
+      expect(useToasts.getState().toasts.at(-1)?.text).toBe("Image copied");
     });
 
     fireEvent.click(saveBtn);
@@ -181,7 +181,7 @@ describe("Reader article image Copy image and Save to local actions", () => {
         "https://design.example.com/posts/visual-systems",
         "System Diagram",
       );
-      expect(useToasts.getState().current?.text).toBe("Image saved");
+      expect(useToasts.getState().toasts.at(-1)?.text).toBe("Image saved");
     });
   });
 
@@ -205,13 +205,13 @@ describe("Reader article image Copy image and Save to local actions", () => {
     fireEvent.click(saveBtn);
     await waitFor(() => expect(h.saveImage).toHaveBeenCalledTimes(1));
     // Cancelled save dialog should produce no toast at all.
-    expect(useToasts.getState().current).toBeNull();
+    expect(useToasts.getState().toasts).toEqual([]);
 
     const copyBtn = await screen.findByRole("button", { name: "Copy image" });
     fireEvent.click(copyBtn);
     await waitFor(() => {
-      expect(useToasts.getState().current?.tone).toBe("error");
-      expect(useToasts.getState().current?.text).toBe(
+      expect(useToasts.getState().toasts.at(-1)?.tone).toBe("error");
+      expect(useToasts.getState().toasts.at(-1)?.text).toBe(
         "Couldn't decode this image format",
       );
     });

@@ -402,8 +402,8 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
 
     await waitFor(() => {
       expect(toggle.checked).toBe(true);
-      expect(useToasts.getState().current?.tone).toBe("error");
-      expect(useToasts.getState().current?.text).toContain("disk full");
+      expect(useToasts.getState().toasts.at(-1)?.tone).toBe("error");
+      expect(useToasts.getState().toasts.at(-1)?.text).toContain("disk full");
     });
   });
 
@@ -419,8 +419,8 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     fireEvent.change(retentionSelect, { target: { value: "30" } });
     await waitFor(() => {
       expect(retentionSelect.value).toBe("forever");
-      expect(useToasts.getState().current?.tone).toBe("error");
-      expect(useToasts.getState().current?.text).toContain(
+      expect(useToasts.getState().toasts.at(-1)?.tone).toBe("error");
+      expect(useToasts.getState().toasts.at(-1)?.text).toContain(
         "retention write failed",
       );
     });
@@ -436,8 +436,8 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     fireEvent.pointerUp(concurrencySlider);
     await waitFor(() => {
       expect(concurrencySlider.value).toBe("6");
-      expect(useToasts.getState().current?.tone).toBe("error");
-      expect(useToasts.getState().current?.text).toContain(
+      expect(useToasts.getState().toasts.at(-1)?.tone).toBe("error");
+      expect(useToasts.getState().toasts.at(-1)?.text).toContain(
         "concurrency write failed",
       );
     });
@@ -452,8 +452,8 @@ describe("SettingsDialog guarded mutations and persisted settings rollback", () 
     fireEvent.pointerUp(timeoutSlider);
     await waitFor(() => {
       expect(timeoutSlider.value).toBe("30");
-      expect(useToasts.getState().current?.tone).toBe("error");
-      expect(useToasts.getState().current?.text).toContain(
+      expect(useToasts.getState().toasts.at(-1)?.tone).toBe("error");
+      expect(useToasts.getState().toasts.at(-1)?.text).toContain(
         "timeout write failed",
       );
     });

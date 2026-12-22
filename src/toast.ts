@@ -49,10 +49,8 @@ interface ToastState {
   toasts: ToastItem[];
   /** FIFO overflow queue for protected (`undo` / `high`) toasts. */
   queue: ToastItem[];
-  /** Most recently pushed visible toast (derived convenience for legacy callers). */
-  current: ToastItem | null;
   push: (t: ToastPushInput) => number;
-  dismiss: (id?: number, reason?: ToastDismissReason) => void;
+  dismiss: (id: number, reason?: ToastDismissReason) => void;
   pause: (id: number, source?: ToastPauseSource) => void;
   resume: (id: number, source?: ToastPauseSource) => void;
   clear: () => void;
@@ -84,15 +82,6 @@ function inferPriority(t: ToastPushInput): ToastPriority {
   return "info";
 }
 
-function deriveCurrent(toasts: ToastItem[]): ToastItem | null {
-  if (toasts.length === 0) return null;
-  let latest = toasts[0];
-  for (let i = 1; i < toasts.length; i++) {
-    if (toasts[i].id > latest.id) latest = toasts[i];
-  }
-  return latest;
-}
-
 function clearTimer(id: number): void {
   const entry = timers.get(id);
   if (!entry) return;
@@ -121,7 +110,6 @@ function startTimer(item: ToastItem): void {
 export const useToasts = create<ToastState>((set, get) => ({
   toasts: [],
   queue: [],
-  current: null,
   push: (input) => {
     const id = ++seq;
     const item: ToastItem = {
@@ -135,7 +123,7 @@ export const useToasts = create<ToastState>((set, get) => ({
       const replaced = prev.find((t) => t.priority === "info");
       if (replaced) clearTimer(replaced.id);
       const nextToasts = [...prev.filter((t) => t.priority !== "info"), item];
-      set({ toasts: nextToasts, current: deriveCurrent(nextToasts) });
+      set({ toasts: nextToasts });
       startTimer(item);
       replaced?.onDismiss?.("replace");
       return id;
@@ -148,27 +136,25 @@ export const useToasts = create<ToastState>((set, get) => ({
 
     if (visibleProtectedCount < MAX_PROTECTED_VISIBLE) {
       const nextToasts = [...toasts, item];
-      set({ toasts: nextToasts, current: deriveCurrent(nextToasts) });
+      set({ toasts: nextToasts });
       startTimer(item);
     } else {
       set({ queue: [...queue, item] });
     }
     return id;
   },
-  // `dismiss()` clears `current`; `dismiss(id, reason)` removes that toast
-  // from either the visible stack or overflow queue, promotes the next queued
-  // protected toast if a slot freed up, and fires its lifecycle callback.
+  // `dismiss(id, reason)` removes that toast from either the visible stack or
+  // overflow queue, promotes the next queued protected toast if a slot freed
+  // up, and fires its lifecycle callback.
   dismiss: (id, reason = "close") => {
     const state = get();
-    const targetId = id ?? state.current?.id;
-    if (targetId === undefined) return;
 
-    const visibleIdx = state.toasts.findIndex((t) => t.id === targetId);
+    const visibleIdx = state.toasts.findIndex((t) => t.id === id);
     if (visibleIdx !== -1) {
       const removed = state.toasts[visibleIdx];
       clearTimer(removed.id);
 
-      let nextToasts = state.toasts.filter((t) => t.id !== targetId);
+      let nextToasts = state.toasts.filter((t) => t.id !== id);
       let nextQueue = state.queue;
       let promoted: ToastItem | undefined;
 
@@ -180,7 +166,6 @@ export const useToasts = create<ToastState>((set, get) => ({
       set({
         toasts: nextToasts,
         queue: nextQueue,
-        current: deriveCurrent(nextToasts),
       });
 
       if (promoted) startTimer(promoted);
@@ -188,10 +173,10 @@ export const useToasts = create<ToastState>((set, get) => ({
       return;
     }
 
-    const queuedIdx = state.queue.findIndex((t) => t.id === targetId);
+    const queuedIdx = state.queue.findIndex((t) => t.id === id);
     if (queuedIdx !== -1) {
       const removed = state.queue[queuedIdx];
-      const nextQueue = state.queue.filter((t) => t.id !== targetId);
+      const nextQueue = state.queue.filter((t) => t.id !== id);
       set({ queue: nextQueue });
       removed.onDismiss?.(reason);
     }
@@ -225,7 +210,7 @@ export const useToasts = create<ToastState>((set, get) => ({
     for (const id of Array.from(timers.keys())) {
       clearTimer(id);
     }
-    set({ toasts: [], queue: [], current: null });
+    set({ toasts: [], queue: [] });
   },
 }));
 

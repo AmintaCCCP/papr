@@ -138,7 +138,7 @@ describe("Reader Eagle integration & one-click image save", () => {
         config: {},
         articleId: 42,
       });
-      expect(useToasts.getState().current?.text).toBe("Saved to Eagle");
+      expect(useToasts.getState().toasts.at(-1)?.text).toBe("Saved to Eagle");
     });
   });
 
@@ -183,7 +183,7 @@ describe("Reader Eagle integration & one-click image save", () => {
     });
 
     await waitFor(() => {
-      expect(useToasts.getState().current?.text).toBe("Saved to Eagle");
+      expect(useToasts.getState().toasts.at(-1)?.text).toBe("Saved to Eagle");
     });
   });
 
@@ -204,8 +204,10 @@ describe("Reader Eagle integration & one-click image save", () => {
     );
 
     await waitFor(() => {
-      expect(useToasts.getState().current?.tone).toBe("error");
-      expect(useToasts.getState().current?.text).toContain("localhost:41595");
+      expect(useToasts.getState().toasts.at(-1)?.tone).toBe("error");
+      expect(useToasts.getState().toasts.at(-1)?.text).toContain(
+        "localhost:41595",
+      );
     });
   });
 

@@ -115,7 +115,7 @@ describe("priority-tiered toast store", () => {
       .toasts.find((t) => t.text === "Deleted tag A");
     expect(toastA).toBeDefined();
     toastA?.action?.run();
-    useToasts.getState().dismiss(toastA?.id, "action");
+    useToasts.getState().dismiss(toastA!.id, "action");
 
     expect(revertA).toHaveBeenCalledTimes(1);
     expect(commitA).not.toHaveBeenCalled();
@@ -230,7 +230,8 @@ describe("priority-tiered toast store", () => {
 
     // Dismiss Undo 1 -> Undo 4 is promoted from FIFO queue and starts its full 6s timer.
     const undo1 = useToasts.getState().toasts.find((t) => t.text === "Undo 1");
-    useToasts.getState().dismiss(undo1?.id, "close");
+    expect(undo1).toBeDefined();
+    useToasts.getState().dismiss(undo1!.id, "close");
     expect(commits[0]).toHaveBeenCalledTimes(1);
     expect(useToasts.getState().toasts.map((t) => t.text)).toEqual([
       "Undo 2",

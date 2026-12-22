@@ -376,29 +376,60 @@ jobs:
           asset=$(echo papr-${{ matrix.cli_target }}.*)
           gh release upload "$RELEASE_TAG" "$asset" --clobber --repo "$GH_REPO"
 
-  # macOS legs: both run concurrently on independent hosted macOS runner pools
-  # (`macos-26` and `macos-26-intel`) and build natively — no cross-compilation.
-  # Each leg uses a distinct rust-cache key and disjoint asset names, and
-  # `finalize-appimage` rebuilds `latest.json` deterministically after all
-  # platform legs complete. Steps are shared with the job above via the YAML
-  # anchor so the two cannot drift apart.
+  # Race candidate macOS runner pools in parallel with `frontend` so releases
+  # automatically avoid a starved hosted macOS image without delaying Linux or
+  # Windows legs. Losing probe runs are cancelled in `macos-runner-probe.yml`.
+  select-macos-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      macos: ${{ steps.select.outputs.macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Always run the selector from the dispatched workflow ref, not the
+          # older `inputs.tag` commit (which may predate this script).
+          persist-credentials: false
+
+      - name: Select fastest available macOS runner pools
+        id: select
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          targets='[
+            {"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"],"os":"macos","args":"--target aarch64-apple-darwin","cli_target":"aarch64-apple-darwin"},
+            {"target":"x86_64-apple-darwin","candidates":["macos-15-intel","macos-26-intel"],"os":"macos","args":"--target x86_64-apple-darwin","cli_target":"x86_64-apple-darwin"}
+          ]'
+          python3 scripts/select-macos-runner.py \
+            --repo "$REPO" \
+            --targets "$targets" \
+            --request-prefix "release-${RUN_ID}-${RUN_ATTEMPT}" \
+            --output-name macos
+
+  # macOS legs: both run concurrently on the winning hosted macOS runner pools
+  # selected above (`macos-15`/`macos-14`/`macos-26` for arm64 and
+  # `macos-15-intel`/`macos-26-intel` for x64) and build natively — no
+  # cross-compilation. Each leg uses a distinct rust-cache key and disjoint
+  # asset names, and `finalize-appimage` rebuilds `latest.json`
+  # deterministically after all platform legs complete. Steps are shared with
+  # the job above via the YAML anchor so the two cannot drift apart.
   release-macos:
-    needs: frontend
+    needs: [frontend, select-macos-runner]
+    if: needs.select-macos-runner.outputs.macos != '' && needs.select-macos-runner.outputs.macos != '[]'
     permissions:
       contents: write
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: macos-26
-            os: macos
-            args: "--target aarch64-apple-darwin"
-            cli_target: aarch64-apple-darwin
-          - platform: macos-26-intel
-            os: macos
-            args: "--target x86_64-apple-darwin"
-            cli_target: x86_64-apple-darwin
+        include: ${{ fromJSON(needs.select-macos-runner.outputs.macos) }}
     runs-on: ${{ matrix.platform }}
     env:
       CARGO_INCREMENTAL: "0"
