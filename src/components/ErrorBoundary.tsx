@@ -5,6 +5,7 @@
 
 import { Component, type ReactNode } from "react";
 import i18n from "../i18n";
+import { type OverlayScope, registerOverlayEscape } from "../lib/overlay";
 
 export interface ErrorBoundaryProps {
   children: ReactNode;
@@ -18,6 +19,9 @@ export interface ErrorBoundaryProps {
   /** Optional class name applied to the fallback container (for example to
    *  position a modal-layer fallback as a centered overlay). */
   className?: string;
+  /** Optional overlay scope (e.g. `"modal"`) applied to a crashed pane
+   *  fallback so `useAnyOverlayOpen()` stays active and Escape dismisses it. */
+  overlayScope?: OverlayScope;
   /** Optional secondary dismiss handler shown alongside Retry (e.g. to close a
    *  crashed dialog). */
   onDismiss?: () => void;
@@ -41,9 +45,14 @@ function resetKeysChanged(
 
 export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
   state: State = { crashed: false };
+  private unregisterEscape: (() => void) | null = null;
 
   static getDerivedStateFromError(): State {
     return { crashed: true };
+  }
+
+  componentDidMount() {
+    this.syncOverlayEscape();
   }
 
   componentDidCatch(error: unknown) {
@@ -60,15 +69,43 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
       this.state.crashed &&
       resetKeysChanged(prevProps.resetKeys, this.props.resetKeys)
     ) {
+      this.clearOverlayEscape();
       this.setState({ crashed: false });
+      return;
+    }
+    this.syncOverlayEscape();
+  }
+
+  componentWillUnmount() {
+    this.clearOverlayEscape();
+  }
+
+  private clearOverlayEscape() {
+    if (this.unregisterEscape) {
+      this.unregisterEscape();
+      this.unregisterEscape = null;
+    }
+  }
+
+  private syncOverlayEscape() {
+    const shouldRegister =
+      this.state.crashed &&
+      (this.props.variant ?? "root") === "pane" &&
+      Boolean(this.props.overlayScope);
+    if (shouldRegister && !this.unregisterEscape) {
+      this.unregisterEscape = registerOverlayEscape(this.handleDismiss);
+    } else if (!shouldRegister && this.unregisterEscape) {
+      this.clearOverlayEscape();
     }
   }
 
   private handleRetry = () => {
+    this.clearOverlayEscape();
     this.setState({ crashed: false });
   };
 
   private handleDismiss = () => {
+    this.clearOverlayEscape();
     this.setState({ crashed: false });
     this.props.onDismiss?.();
   };
@@ -93,18 +130,24 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
       const hairStrong = isDark
         ? "var(--hair-strong, rgba(246, 240, 238, 0.15))"
         : "var(--hair-strong, rgba(20, 18, 16, 0.14))";
+      const isModalOverlay = this.props.overlayScope === "modal";
       return (
         <div
           role="alert"
+          data-papr-overlay={this.props.overlayScope}
           className={
             this.props.className
               ? `pane-error ${this.props.className}`
               : "pane-error"
           }
           style={{
-            background: isDark
-              ? "var(--reader, #1D1E1F)"
-              : "var(--reader, #FBF9F3)",
+            ...(isModalOverlay
+              ? {}
+              : {
+                  background: isDark
+                    ? "var(--reader, #1D1E1F)"
+                    : "var(--reader, #FBF9F3)",
+                }),
             color: isDark ? "var(--ink, #EBE7E4)" : "var(--ink, #1A1816)",
           }}
         >

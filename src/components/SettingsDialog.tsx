@@ -19,7 +19,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { usePersistedSetting } from "../hooks/usePersistedSetting";
 import { useSpeechVoices } from "../hooks/useSpeechVoices";
 import { LANGUAGES, type Language, setLanguage } from "../i18n";
-import { errorText } from "../lib/errors";
+import { errorText, persistedErrorText } from "../lib/errors";
 import { feedHost } from "../lib/feedMeta";
 import { isComposingKey } from "../lib/ime";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
@@ -2814,13 +2814,27 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
   const [testState, setTestState] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
   const [inlineError, setInlineError] = useState<string | null>(null);
 
+  const hydrateFromStatus = (s: api.CloudSyncStatus | undefined) => {
+    if (!s) return;
+    if (s.provider === "webdav") setMode("webdav");
+    else if (s.provider === "folder") setMode("folder");
+    setFolderPath(s.folderPath ?? "");
+    setWebdavUrl(s.webdavUrl ?? "");
+    setWebdavUser(s.webdavUsername ?? "");
+    setWebdavPass("");
+    setAllowInsecureHttp(s.allowInsecureHttp);
+  };
+
   useEffect(() => {
+    if (editing) return;
     const s = status.data;
     if (!s) return;
     if (s.provider === "webdav") setMode("webdav");
@@ -2829,7 +2843,7 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
     if (s.webdavUrl) setWebdavUrl(s.webdavUrl);
     if (s.webdavUsername) setWebdavUser(s.webdavUsername);
     setAllowInsecureHttp(s.allowInsecureHttp);
-  }, [status.data]);
+  }, [status.data, editing]);
 
   const configured = status.data?.configured ?? false;
   const hasPassword = status.data?.hasPassword ?? false;
@@ -2891,10 +2905,12 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
     if (!canSubmit) return;
     setBusy(true);
     setInlineError(null);
+    const config = buildConfig();
     try {
-      await api.cloudSyncTest(buildConfig());
-      await api.cloudSyncSave(buildConfig());
+      await api.cloudSyncTest(config);
+      await api.cloudSyncSave(config);
       setWebdavPass("");
+      setEditing(false);
       setTestState({ ok: true, message: t("settings.sync.cloudTestOk") });
       await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
       onToast(t("settings.sync.cloudSaved"));
@@ -2902,9 +2918,47 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
       const msg = errorText(e);
       setInlineError(msg);
       reportError(e);
-    } finally {
       setBusy(false);
+      return;
     }
+
+    setBusy(false);
+    setSyncing(true);
+    try {
+      const report = await api.cloudSyncNow();
+      await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
+      if (report.changesApplied > 0) {
+        actions.refreshAfterBulk();
+      }
+      onToast(
+        report.skippedUnchanged
+          ? t("settings.sync.cloudSyncUpToDate")
+          : t("settings.sync.cloudSyncDone", {
+              changes: report.changesApplied,
+            }),
+      );
+    } catch (e) {
+      const msg = errorText(e);
+      setInlineError(msg);
+      await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
+      reportError(e);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const enterEditMode = () => {
+    hydrateFromStatus(status.data);
+    setTestState(null);
+    setInlineError(null);
+    setEditing(true);
+  };
+
+  const cancelEditMode = () => {
+    hydrateFromStatus(status.data);
+    setTestState(null);
+    setInlineError(null);
+    setEditing(false);
   };
 
   const disconnect = async () => {
@@ -2914,6 +2968,7 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
     try {
       await api.cloudSyncDisconnect();
       setWebdavPass("");
+      setEditing(false);
       await qc.invalidateQueries({ queryKey: ["cloud-sync-status"] });
       onToast(t("settings.sync.cloudDisconnected"));
     } catch (e) {
@@ -2949,7 +3004,10 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
     }
   };
 
-  const activeError = inlineError || persistedError;
+  const localizedPersistedError = persistedError
+    ? persistedErrorText(persistedError)
+    : null;
+  const activeError = inlineError || localizedPersistedError;
   const formattedLastSync = lastSyncAt
     ? new Date(lastSyncAt).toLocaleString()
     : null;
@@ -2957,7 +3015,7 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
   return (
     <div className="settings-group" data-testid="cloud-sync-group">
       <h3 className="settings-group-title">{t("settings.sync.cloudTitle")}</h3>
-      {configured ? (
+      {configured && !editing ? (
         <>
           <div className="s-service">
             <div
@@ -3025,12 +3083,29 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
             <button
               type="button"
               className="s-btn"
-              onClick={disconnect}
+              onClick={enterEditMode}
+              disabled={busy || syncing}
+            >
+              {t("settings.sync.cloudEdit")}
+            </button>
+            <button
+              type="button"
+              className="s-btn"
+              onClick={() => setConfirmingDisconnect(true)}
               disabled={busy || syncing}
             >
               {t("settings.sync.disconnect")}
             </button>
           </div>
+          {confirmingDisconnect && (
+            <ConfirmDialog
+              title={t("settings.sync.cloudDisconnectConfirmTitle")}
+              message={t("settings.sync.cloudDisconnectConfirmMessage")}
+              confirmLabel={t("settings.sync.disconnect")}
+              onConfirm={disconnect}
+              onClose={() => setConfirmingDisconnect(false)}
+            />
+          )}
           <p
             style={{
               fontSize: 12,
@@ -3239,8 +3314,20 @@ function CloudSyncGroup({ onToast }: { onToast: (m: string) => void }) {
             >
               {busy
                 ? t("settings.sync.cloudSaving")
-                : t("settings.sync.cloudSave")}
+                : editing
+                  ? t("common.save")
+                  : t("settings.sync.cloudSave")}
             </button>
+            {configured && editing && (
+              <button
+                type="button"
+                className="s-btn"
+                onClick={cancelEditMode}
+                disabled={busy || testing}
+              >
+                {t("common.cancel")}
+              </button>
+            )}
           </div>
           <p
             style={{
@@ -4643,8 +4730,41 @@ function AdvancedSection({ onToast }: { onToast: (m: string) => void }) {
     <>
       <StorageGroup onToast={onToast} />
       <NetworkGroup onToast={onToast} />
+      <CustomScriptsGroup />
       <DangerZone onToast={onToast} />
     </>
+  );
+}
+
+/** Custom Scripts panel — master enable/disable toggle for local script execution. */
+function CustomScriptsGroup() {
+  const { t } = useTranslation();
+  const qc = useQueryClient();
+  const customScriptsSetting = usePersistedSetting<boolean>({
+    settingKey: "custom_scripts_enabled",
+    defaultValue: false,
+    parse: (raw) => raw === "true" || raw === "1",
+    serialize: (v) => (v ? "true" : "false"),
+    afterSave: async () => {
+      await qc.invalidateQueries({ queryKey: ["custom-scripts"] });
+    },
+  });
+
+  return (
+    <div className="settings-group">
+      <h3 className="settings-group-title">
+        {t("settings.advanced.customScriptsTitle")}
+      </h3>
+      <Row
+        label={t("settings.advanced.customScriptsEnabled")}
+        desc={t("settings.advanced.customScriptsEnabledDesc")}
+      >
+        <Toggle
+          checked={customScriptsSetting.value}
+          onChange={(v) => void customScriptsSetting.commit(v)}
+        />
+      </Row>
+    </div>
   );
 }
 

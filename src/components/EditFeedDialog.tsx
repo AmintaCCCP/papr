@@ -8,7 +8,14 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import { errorText } from "../lib/errors";
 import { NO_AUTOCORRECT } from "../lib/inputProps";
 import { registerOverlayEscape } from "../lib/overlay";
-import type { Feed, HtmlPreviewResponse, HtmlSelectorRecipe } from "../types";
+import type {
+  CustomScriptConfig,
+  CustomScriptPreviewResponse,
+  Feed,
+  HtmlPreviewResponse,
+  HtmlSelectorRecipe,
+} from "../types";
+import Icon from "./Icon";
 
 interface Props {
   feed: Feed;
@@ -39,11 +46,24 @@ function recipesEqual(a: HtmlSelectorRecipe, b: HtmlSelectorRecipe): boolean {
   );
 }
 
+function scriptConfigsEqual(
+  a: CustomScriptConfig,
+  b: CustomScriptConfig,
+): boolean {
+  return (
+    a.scriptName === b.scriptName &&
+    (a.args ?? null) === (b.args ?? null) &&
+    a.timeoutSecs === b.timeoutSecs
+  );
+}
+
 /**
  * Edit one subscription: view/change its feed URL, plus the per-feed
  * auto-translate and open-mode settings that otherwise live only in Settings →
  * Subscriptions. For `html_selector` feeds, also lets the user repair or tune
- * the saved CSS selector recipe with an inline preview.
+ * the saved CSS selector recipe with an inline preview. For `custom_script`
+ * feeds, lets the user edit script name, arguments, and timeout with an inline
+ * test-run preview.
  */
 export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
   const { t } = useTranslation();
@@ -53,6 +73,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
   useFocusTrap(dialogRef);
 
   const isHtmlSelector = feed.sourceType === "html_selector";
+  const isCustomScript = feed.sourceType === "custom_script";
 
   const [url, setUrl] = useState(feed.feedUrl);
   const [autoTranslate, setAutoTranslate] = useState(feed.autoTranslate);
@@ -104,6 +125,53 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
     linkAttr: linkAttr.trim() || null,
   };
 
+  // ── Custom script feed state ──
+  const scriptConfigQuery = useQuery({
+    queryKey: ["custom-script-config", feed.id],
+    queryFn: () => api.getCustomScriptConfig(feed.id),
+    enabled: isCustomScript,
+  });
+  const customScriptsQuery = useQuery({
+    queryKey: ["custom-scripts"],
+    queryFn: api.listCustomScripts,
+    enabled: isCustomScript,
+  });
+  const [scriptName, setScriptName] = useState("");
+  const [scriptArgs, setScriptArgs] = useState("");
+  const [scriptTimeout, setScriptTimeout] = useState("30");
+  const [scriptHydrated, setScriptHydrated] = useState(false);
+  const [scriptPreviewing, setScriptPreviewing] = useState(false);
+  const [scriptPreview, setScriptPreview] =
+    useState<CustomScriptPreviewResponse | null>(null);
+
+  useEffect(() => {
+    const cfg = scriptConfigQuery.data;
+    if (!cfg || scriptHydrated) return;
+    setScriptName(cfg.scriptName);
+    setScriptArgs(cfg.args ?? "");
+    setScriptTimeout(String(cfg.timeoutSecs));
+    setScriptHydrated(true);
+  }, [scriptConfigQuery.data, scriptHydrated]);
+
+  const parsedScriptTimeout = Number.parseInt(scriptTimeout.trim(), 10);
+  const scriptTimeoutValid =
+    Number.isInteger(parsedScriptTimeout) &&
+    parsedScriptTimeout >= 1 &&
+    parsedScriptTimeout <= 60;
+  const currentScriptConfig: CustomScriptConfig = {
+    scriptName: scriptName.trim(),
+    args: scriptArgs.trim() || null,
+    timeoutSecs: parsedScriptTimeout,
+  };
+  const scriptsDisabled =
+    isCustomScript &&
+    customScriptsQuery.data != null &&
+    !customScriptsQuery.data.enabled;
+  const availableScripts = customScriptsQuery.data?.scripts ?? [];
+  const configuredScriptMissing =
+    scriptName.trim() !== "" &&
+    !availableScripts.some((s) => s.name === scriptName.trim());
+
   // Invalidate a pending save when this dialog instance unmounts.
   const aliveRef = useRef(true);
   useEffect(() => {
@@ -132,6 +200,11 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
     isHtmlSelector &&
     recipeQuery.data != null &&
     !recipesEqual(currentRecipe, recipeQuery.data);
+  const scriptConfigChanged =
+    isCustomScript &&
+    !scriptsDisabled &&
+    scriptConfigQuery.data != null &&
+    !scriptConfigsEqual(currentScriptConfig, scriptConfigQuery.data);
   const autoTranslateChanged = autoTranslate !== feed.autoTranslate;
   const openModeChanged = (feed.openMode ?? "default") !== openMode;
   const canSave = isHtmlSelector
@@ -139,9 +212,13 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
       url.trim() !== "" &&
       itemSel.trim() !== "" &&
       titleSel.trim() !== ""
-    : urlEditable
-      ? url.trim() !== ""
-      : true;
+    : isCustomScript
+      ? scriptsDisabled
+        ? true
+        : scriptHydrated && scriptName.trim() !== "" && scriptTimeoutValid
+      : urlEditable
+        ? url.trim() !== ""
+        : true;
 
   const runPreview = async () => {
     if (previewing || !url.trim() || !itemSel.trim() || !titleSel.trim()) {
@@ -164,6 +241,32 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
     }
   };
 
+  const runScriptPreview = async () => {
+    if (
+      scriptPreviewing ||
+      scriptsDisabled ||
+      !scriptName.trim() ||
+      !scriptTimeoutValid
+    ) {
+      return;
+    }
+    setScriptPreviewing(true);
+    setError(null);
+    try {
+      const res = await api.previewCustomScriptFeed(currentScriptConfig);
+      if (aliveRef.current) {
+        setScriptPreview(res);
+      }
+    } catch (e) {
+      if (aliveRef.current) {
+        setScriptPreview(null);
+        setError(e);
+      }
+    } finally {
+      if (aliveRef.current) setScriptPreviewing(false);
+    }
+  };
+
   const save = async () => {
     if (saving || !canSave) return;
     setSaving(true);
@@ -172,8 +275,12 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
     const refreshCaches = () => {
       actions.refreshAfterBulk();
       qc.invalidateQueries({ queryKey: ["feeds"] });
+      qc.invalidateQueries({ queryKey: ["feed-health"] });
       if (isHtmlSelector) {
         qc.invalidateQueries({ queryKey: ["html-selector-recipe", feed.id] });
+      }
+      if (isCustomScript) {
+        qc.invalidateQueries({ queryKey: ["custom-script-config", feed.id] });
       }
     };
     try {
@@ -183,6 +290,10 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
       }
       if (recipeChanged) {
         await api.updateHtmlSelectorRecipe(feed.id, currentRecipe);
+        applied = "some";
+      }
+      if (scriptConfigChanged) {
+        await api.updateCustomScriptConfig(feed.id, currentScriptConfig);
         applied = "some";
       }
       if (autoTranslateChanged) {
@@ -216,7 +327,7 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
     >
       {/* biome-ignore lint/a11y/useKeyWithClickEvents: pre-existing accessibility pattern preserved during Biome adoption */}
       <div
-        className={`modal${isHtmlSelector ? " modal-edit-html" : ""}`}
+        className={`modal${isHtmlSelector || isCustomScript ? " modal-edit-html" : ""}`}
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
@@ -225,33 +336,207 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
       >
         <h2 id="editfeed-dialog-title">{t("editFeed.title")}</h2>
 
-        <p className="modal-hint" style={{ marginBottom: 6 }}>
-          {isHtmlSelector
-            ? t("editFeed.htmlRecipeHint")
-            : urlEditable
-              ? t("editFeed.urlHint")
-              : t("editFeed.urlHintLocked")}
-        </p>
-        <input
-          className="modal-input"
-          type="text"
-          readOnly={saving || !urlEditable}
-          value={url}
-          placeholder={
-            isHtmlSelector
-              ? t("addFeed.htmlUrlPlaceholder")
-              : t("editFeed.urlLabel")
-          }
-          aria-label={
-            isHtmlSelector ? t("addFeed.htmlUrlLabel") : t("editFeed.urlLabel")
-          }
-          {...NO_AUTOCORRECT}
-          onChange={(e) => setUrl(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) save();
-          }}
-          style={urlEditable ? undefined : { opacity: 0.6 }}
-        />
+        {!isCustomScript && (
+          <>
+            <p className="modal-hint" style={{ marginBottom: 6 }}>
+              {isHtmlSelector
+                ? t("editFeed.htmlRecipeHint")
+                : urlEditable
+                  ? t("editFeed.urlHint")
+                  : t("editFeed.urlHintLocked")}
+            </p>
+            <input
+              className="modal-input"
+              type="text"
+              readOnly={saving || !urlEditable}
+              value={url}
+              placeholder={
+                isHtmlSelector
+                  ? t("addFeed.htmlUrlPlaceholder")
+                  : t("editFeed.urlLabel")
+              }
+              aria-label={
+                isHtmlSelector
+                  ? t("addFeed.htmlUrlLabel")
+                  : t("editFeed.urlLabel")
+              }
+              {...NO_AUTOCORRECT}
+              onChange={(e) => setUrl(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) save();
+              }}
+              style={urlEditable ? undefined : { opacity: 0.6 }}
+            />
+          </>
+        )}
+
+        {isCustomScript && (
+          <div className="edit-html-section">
+            <p className="modal-hint" style={{ marginBottom: 8 }}>
+              {t("editFeed.scriptHint")}
+            </p>
+
+            {scriptsDisabled && (
+              <div
+                className="modal-error"
+                role="alert"
+                style={{ marginBottom: 10 }}
+              >
+                {t("editFeed.scriptDisabledBanner")}
+              </div>
+            )}
+
+            <div className="edit-html-section-head">
+              <span className="html-field-label">
+                {t("editFeed.scriptHeading")}
+              </span>
+              <button
+                type="button"
+                className="s-btn"
+                disabled={
+                  scriptPreviewing ||
+                  saving ||
+                  scriptsDisabled ||
+                  !scriptHydrated ||
+                  !scriptName.trim() ||
+                  !scriptTimeoutValid
+                }
+                onClick={runScriptPreview}
+              >
+                <Icon name="play" size={12} />{" "}
+                {scriptPreviewing
+                  ? t("addFeed.scriptRunning")
+                  : t("addFeed.scriptTestPreview")}
+              </button>
+            </div>
+
+            {scriptConfigQuery.isLoading ? (
+              <p className="modal-hint">{t("editFeed.scriptLoading")}</p>
+            ) : (
+              <div className="html-selector-grid">
+                <div className="html-field html-field-wide">
+                  <label
+                    className="html-field-label"
+                    htmlFor="edit-script-name"
+                  >
+                    {t("addFeed.scriptSelectLabel")}
+                  </label>
+                  <select
+                    id="edit-script-name"
+                    className="modal-input"
+                    disabled={saving || scriptsDisabled}
+                    value={scriptName}
+                    onChange={(e) => {
+                      setScriptName(e.target.value);
+                      setScriptPreview(null);
+                      setError(null);
+                    }}
+                  >
+                    <option value="">
+                      {t("addFeed.scriptSelectPlaceholder")}
+                    </option>
+                    {configuredScriptMissing && (
+                      <option value={scriptName}>
+                        {t("editFeed.scriptMissingOption", {
+                          name: scriptName,
+                        })}
+                      </option>
+                    )}
+                    {availableScripts.map((s) => (
+                      <option key={s.name} value={s.name}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="html-field">
+                  <label
+                    className="html-field-label"
+                    htmlFor="edit-script-args"
+                  >
+                    {t("addFeed.scriptArgsLabel")}
+                  </label>
+                  <input
+                    id="edit-script-args"
+                    className="modal-input html-mono-input"
+                    type="text"
+                    disabled={saving || scriptsDisabled}
+                    placeholder={t("addFeed.scriptArgsPlaceholder")}
+                    {...NO_AUTOCORRECT}
+                    value={scriptArgs}
+                    onChange={(e) => {
+                      setScriptArgs(e.target.value);
+                      setScriptPreview(null);
+                      setError(null);
+                    }}
+                  />
+                </div>
+                <div className="html-field">
+                  <label
+                    className="html-field-label"
+                    htmlFor="edit-script-timeout"
+                  >
+                    {t("addFeed.scriptTimeoutLabel")}
+                  </label>
+                  <input
+                    id="edit-script-timeout"
+                    className="modal-input"
+                    type="number"
+                    min={1}
+                    max={60}
+                    disabled={saving || scriptsDisabled}
+                    value={scriptTimeout}
+                    onChange={(e) => {
+                      setScriptTimeout(e.target.value);
+                      setScriptPreview(null);
+                      setError(null);
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {scriptPreview && (
+              <div className="html-preview-pane edit-html-preview">
+                <div className="html-preview-head">
+                  <span className="html-preview-heading">
+                    {t("addFeed.htmlPreviewHeading")}
+                  </span>
+                  {scriptPreview.totalItems > 0 && (
+                    <span className="html-preview-count">
+                      {t("addFeed.scriptPreviewCount", {
+                        shown: Math.min(scriptPreview.samples.length, 5),
+                        total: scriptPreview.totalItems,
+                      })}
+                    </span>
+                  )}
+                </div>
+                {scriptPreview.totalItems === 0 ? (
+                  <div className="modal-error">
+                    {t("addFeed.scriptPreviewEmpty")}
+                  </div>
+                ) : (
+                  <div className="html-preview-list">
+                    {scriptPreview.samples.slice(0, 5).map((item, idx) => (
+                      <div
+                        // biome-ignore lint/suspicious/noArrayIndexKey: static preview sample list capped at 5 items
+                        key={`${idx}-${item.title}`}
+                        className="html-preview-item"
+                      >
+                        <div className="html-preview-title">{item.title}</div>
+                        {item.url && (
+                          <div className="html-preview-meta">
+                            <span className="html-preview-url">{item.url}</span>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {isHtmlSelector && (
           <div className="edit-html-section">
@@ -487,9 +772,11 @@ export default function EditFeedDialog({ feed, onToast, onClose }: Props) {
           </select>
         </div>
 
-        {(error != null || recipeQuery.isError) && (
+        {(error != null ||
+          recipeQuery.isError ||
+          scriptConfigQuery.isError) && (
           <div className="modal-error">
-            {errorText(error ?? recipeQuery.error)}
+            {errorText(error ?? recipeQuery.error ?? scriptConfigQuery.error)}
           </div>
         )}
 

@@ -1889,103 +1889,107 @@ function ArticleList({ onToast }: Props) {
             isFetchNextPageError={browse.isFetchNextPageError}
             onRetry={() => void browse.fetchNextPage()}
           />
-          <div style={{ height: selectedArticleIds.size > 0 ? 116 : 60 }} />
+          <div style={{ height: 60 }} />
         </div>
       )}
 
-      {!timelineMode && !topicDetailMode && selectedArticleIds.size > 0 && (
-        <div
-          className="bulk-action-bar"
-          role="toolbar"
-          aria-label={t("articleList.bulkSelectedCount", {
-            count: selectedArticleIds.size,
-          })}
-        >
-          <div className="bulk-action-bar-head">
-            <span className="bulk-action-count">
-              {t("articleList.bulkSelectedCount", {
-                count: selectedArticleIds.size,
-              })}
-            </span>
-            <div className="bulk-action-meta">
+      {!timelineMode &&
+        !topicDetailMode &&
+        (multiSelectMode || selectedArticleIds.size > 0) && (
+          <div
+            className="bulk-action-bar"
+            role="toolbar"
+            aria-label={t("articleList.bulkSelectedCount", {
+              count: selectedArticleIds.size,
+            })}
+          >
+            <div className="bulk-action-bar-head">
+              <span className="bulk-action-count">
+                {t("articleList.bulkSelectedCount", {
+                  count: selectedArticleIds.size,
+                })}
+              </span>
+              <div className="bulk-action-meta">
+                <button
+                  type="button"
+                  className="bulk-action-link"
+                  disabled={bulkBusy || items.length === 0}
+                  onClick={() =>
+                    selectAllLoadedArticles(items.map((x) => x.id))
+                  }
+                >
+                  {t("articleList.bulkSelectAllLoaded")}
+                </button>
+                <button
+                  type="button"
+                  className="bulk-action-link"
+                  disabled={bulkBusy}
+                  onClick={clearArticleSelection}
+                >
+                  {t("articleList.bulkClearSelection")}
+                </button>
+              </div>
+            </div>
+            <div className="bulk-action-buttons">
               <button
                 type="button"
-                className="bulk-action-link"
-                disabled={bulkBusy || items.length === 0}
-                onClick={() => selectAllLoadedArticles(items.map((x) => x.id))}
+                className="bulk-action-btn"
+                disabled={bulkBusy || selectedArticleIds.size === 0}
+                onClick={() => void runBulkAction("read")}
               >
-                {t("articleList.bulkSelectAllLoaded")}
+                <Icon name="check" size={12} />
+                <span>{t("articleList.bulkMarkRead")}</span>
               </button>
               <button
                 type="button"
-                className="bulk-action-link"
-                disabled={bulkBusy}
-                onClick={clearArticleSelection}
+                className="bulk-action-btn"
+                disabled={bulkBusy || selectedArticleIds.size === 0}
+                onClick={() => void runBulkAction("unread")}
               >
-                {t("articleList.bulkClearSelection")}
+                <Icon name="circle" size={12} />
+                <span>{t("articleList.bulkMarkUnread")}</span>
+              </button>
+              <button
+                type="button"
+                className="bulk-action-btn"
+                disabled={bulkBusy || selectedArticleIds.size === 0}
+                onClick={() =>
+                  void runBulkAction(allSelectedStarred ? "unstar" : "star")
+                }
+              >
+                <Icon
+                  name={allSelectedStarred ? "star-fill" : "star"}
+                  size={12}
+                />
+                <span>
+                  {allSelectedStarred
+                    ? t("articleList.bulkUnstar")
+                    : t("articleList.bulkStar")}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="bulk-action-btn"
+                disabled={bulkBusy || selectedArticleIds.size === 0}
+                onClick={() =>
+                  void runBulkAction(
+                    allSelectedReadLater ? "unReadLater" : "readLater",
+                  )
+                }
+              >
+                <Icon
+                  name={allSelectedReadLater ? "bookmark-fill" : "bookmark"}
+                  size={12}
+                />
+                <span>
+                  {allSelectedReadLater
+                    ? t("articleList.bulkRemoveReadLater")
+                    : t("articleList.bulkReadLater")}
+                </span>
               </button>
             </div>
           </div>
-          <div className="bulk-action-buttons">
-            <button
-              type="button"
-              className="bulk-action-btn"
-              disabled={bulkBusy}
-              onClick={() => void runBulkAction("read")}
-            >
-              <Icon name="check" size={12} />
-              <span>{t("articleList.bulkMarkRead")}</span>
-            </button>
-            <button
-              type="button"
-              className="bulk-action-btn"
-              disabled={bulkBusy}
-              onClick={() => void runBulkAction("unread")}
-            >
-              <Icon name="circle" size={12} />
-              <span>{t("articleList.bulkMarkUnread")}</span>
-            </button>
-            <button
-              type="button"
-              className="bulk-action-btn"
-              disabled={bulkBusy}
-              onClick={() =>
-                void runBulkAction(allSelectedStarred ? "unstar" : "star")
-              }
-            >
-              <Icon
-                name={allSelectedStarred ? "star-fill" : "star"}
-                size={12}
-              />
-              <span>
-                {allSelectedStarred
-                  ? t("articleList.bulkUnstar")
-                  : t("articleList.bulkStar")}
-              </span>
-            </button>
-            <button
-              type="button"
-              className="bulk-action-btn"
-              disabled={bulkBusy}
-              onClick={() =>
-                void runBulkAction(
-                  allSelectedReadLater ? "unReadLater" : "readLater",
-                )
-              }
-            >
-              <Icon
-                name={allSelectedReadLater ? "bookmark-fill" : "bookmark"}
-                size={12}
-              />
-              <span>
-                {allSelectedReadLater
-                  ? t("articleList.bulkRemoveReadLater")
-                  : t("articleList.bulkReadLater")}
-              </span>
-            </button>
-          </div>
-        </div>
-      )}
+        )}
 
       {/* The drawer is a second full list; in timeline mode or when there are
           no low-priority items, keep it unmounted so its chunk is not loaded

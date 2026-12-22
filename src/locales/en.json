@@ -227,7 +227,12 @@
     "htmlRecipeHeading": "HTML selector recipe",
     "htmlRecipeHint": "Update the page URL or CSS selectors when a site changes its markup. Saving clears cached headers so the next refresh re-runs extraction.",
     "htmlRecipeLoading": "Loading selector recipe…",
-    "htmlPreviewButton": "Preview"
+    "htmlPreviewButton": "Preview",
+    "scriptHeading": "Custom script",
+    "scriptHint": "Update the script file, CLI arguments, or timeout. Saving clears previous fetch errors so the next refresh uses the updated settings.",
+    "scriptLoading": "Loading script configuration…",
+    "scriptDisabledBanner": "Custom scripts are currently disabled. Re-enable them in Settings → Advanced to test or update script settings.",
+    "scriptMissingOption": "{{name}} (missing)"
   },
   "explore": {
     "searchPlaceholder": "Search the directory…",
@@ -1063,7 +1068,10 @@
       "cloudNeverSynced": "Not synced yet",
       "cloudSyncUpToDate": "Already up to date",
       "cloudSyncDone": "Cloud sync complete · {{changes}} changes applied",
-      "cloudHint": "Only compact JSONL metadata is synced — article HTML, FTS indexes, embeddings, and credentials are never uploaded. Runs automatically on feed refresh."
+      "cloudHint": "Only compact JSONL metadata is synced — article HTML, FTS indexes, embeddings, and credentials are never uploaded. Runs automatically on feed refresh.",
+      "cloudEdit": "Edit",
+      "cloudDisconnectConfirmTitle": "Disconnect cloud sync?",
+      "cloudDisconnectConfirmMessage": "This clears your saved cloud sync folder or WebDAV credentials and sync state on this device. Your local feeds and articles are kept."
     },
     "integrations": {
       "general": "General",
@@ -1476,7 +1484,10 @@
       "translateLangDesc": "Default language articles are translated into. Defaults to the interface language; switchable per article from the reader",
       "translateLangLabel": "Translation language",
       "dedupMaxCandidates": "AI dedup candidate cap",
-      "dedupMaxCandidatesDesc": "Max unread articles analysed per dedup run (10-1000)"
+      "dedupMaxCandidatesDesc": "Max unread articles analysed per dedup run (10-1000)",
+      "customScriptsTitle": "Custom Scripts",
+      "customScriptsEnabled": "Enable custom script feeds",
+      "customScriptsEnabledDesc": "Allow Papr to run local scripts from the scripts folder when refreshing or previewing custom script feeds"
     },
     "about": {
       "tagline": "A quiet, paper-like RSS reader",
@@ -2052,6 +2063,10 @@
       "timeout": "Timeout",
       "parse_error": "Parse error",
       "network_error": "Network error"
-    }
+    },
+    "openFeed": "Open feed",
+    "openFeedAria": "Open {{title}}",
+    "editFeed": "Edit feed",
+    "editFeedAria": "Edit {{title}}"
   }
 }

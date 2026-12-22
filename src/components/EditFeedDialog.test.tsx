@@ -3,7 +3,14 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "../i18n";
-import type { Feed, HtmlPreviewResponse, HtmlSelectorRecipe } from "../types";
+import type {
+  CustomScriptConfig,
+  CustomScriptListResponse,
+  CustomScriptPreviewResponse,
+  Feed,
+  HtmlPreviewResponse,
+  HtmlSelectorRecipe,
+} from "../types";
 import EditFeedDialog from "./EditFeedDialog";
 
 const SAVED_RECIPE: HtmlSelectorRecipe = {
@@ -32,6 +39,29 @@ const HTML_FEED: Feed = {
   sourceType: "html_selector",
   openMode: null,
   autoTranslate: false,
+};
+
+const SCRIPT_FEED: Feed = {
+  id: 77,
+  title: "Local Hacker Script",
+  feedUrl: "script://hn_digest.py",
+  siteUrl: null,
+  description: null,
+  faviconUrl: null,
+  folderId: null,
+  unreadCount: 0,
+  fetchError: "Script timed out",
+  lastFetchedAt: null,
+  refreshIntervalMin: null,
+  sourceType: "custom_script",
+  openMode: null,
+  autoTranslate: false,
+};
+
+const SAVED_SCRIPT_CONFIG: CustomScriptConfig = {
+  scriptName: "hn_digest.py",
+  args: "--limit 10",
+  timeoutSecs: 20,
 };
 
 const h = vi.hoisted(() => ({
@@ -63,6 +93,41 @@ const h = vi.hoisted(() => ({
     async (_feedId: number, _recipe: HtmlSelectorRecipe): Promise<Feed> =>
       HTML_FEED,
   ),
+  getCustomScriptConfig: vi.fn(
+    async (_feedId: number): Promise<CustomScriptConfig> => SAVED_SCRIPT_CONFIG,
+  ),
+  listCustomScripts: vi.fn(
+    async (): Promise<CustomScriptListResponse> => ({
+      enabled: true,
+      scriptsDir: "/tmp/papr/scripts",
+      scripts: [
+        { name: "hn_digest.py", extension: "py" },
+        { name: "arxiv_feed.py", extension: "py" },
+      ],
+    }),
+  ),
+  previewCustomScriptFeed: vi.fn(
+    async (
+      _config: CustomScriptConfig,
+    ): Promise<CustomScriptPreviewResponse> => ({
+      feedTitle: "Local Hacker Script",
+      siteUrl: "https://news.ycombinator.com",
+      totalItems: 2,
+      samples: [
+        {
+          title: "Script Sample 1",
+          url: "https://example.com/1",
+          summary: "First item",
+          publishedAt: "2026-06-01T00:00:00Z",
+        },
+      ],
+    }),
+  ),
+  updateCustomScriptConfig: vi.fn(
+    async (_feedId: number, _config: CustomScriptConfig): Promise<Feed> =>
+      SCRIPT_FEED,
+  ),
+  setFeedAutoTranslate: vi.fn(async (_feedId: number, _enabled: boolean) => {}),
 }));
 
 vi.mock("../api", async (importOriginal) => {
@@ -72,6 +137,11 @@ vi.mock("../api", async (importOriginal) => {
     getHtmlSelectorRecipe: h.getHtmlSelectorRecipe,
     previewHtmlSelectorFeed: h.previewHtmlSelectorFeed,
     updateHtmlSelectorRecipe: h.updateHtmlSelectorRecipe,
+    getCustomScriptConfig: h.getCustomScriptConfig,
+    listCustomScripts: h.listCustomScripts,
+    previewCustomScriptFeed: h.previewCustomScriptFeed,
+    updateCustomScriptConfig: h.updateCustomScriptConfig,
+    setFeedAutoTranslate: h.setFeedAutoTranslate,
   };
 });
 
@@ -119,6 +189,7 @@ describe("EditFeedDialog for html_selector feeds", () => {
       expect(getByText("Repaired Post 1")).toBeTruthy();
     });
 
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
     fireEvent.click(getByRole("button", { name: "Save" }));
 
     await waitFor(() => {
@@ -130,6 +201,155 @@ describe("EditFeedDialog for html_selector feeds", () => {
           titleSelector: "h2 a",
         }),
       );
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ["feed-health"],
+      });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe("EditFeedDialog for custom_script feeds", () => {
+  it("hydrates saved script config, previews edits, and saves updated config", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const onToast = vi.fn();
+    const onClose = vi.fn();
+
+    const { getByLabelText, getByRole, getByText, queryByText } = render(
+      <QueryClientProvider client={qc}>
+        <EditFeedDialog
+          feed={SCRIPT_FEED}
+          onToast={onToast}
+          onClose={onClose}
+        />
+      </QueryClientProvider>,
+    );
+
+    const scriptSelect = (await waitFor(() =>
+      getByLabelText("Script"),
+    )) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(scriptSelect.value).toBe("hn_digest.py");
+    });
+
+    // Does not show the locked URL hint for custom_script feeds.
+    expect(queryByText(i18n.t("editFeed.urlHintLocked"))).toBeNull();
+
+    const argsInput = getByLabelText("Arguments") as HTMLInputElement;
+    const timeoutInput = getByLabelText(
+      "Timeout (seconds)",
+    ) as HTMLInputElement;
+    expect(argsInput.value).toBe("--limit 10");
+    expect(timeoutInput.value).toBe("20");
+
+    fireEvent.change(scriptSelect, { target: { value: "arxiv_feed.py" } });
+    fireEvent.change(argsInput, { target: { value: "--limit 25" } });
+    fireEvent.change(timeoutInput, { target: { value: "45" } });
+
+    fireEvent.click(getByRole("button", { name: /Test & Preview/i }));
+
+    await waitFor(() => {
+      expect(h.previewCustomScriptFeed).toHaveBeenCalledWith({
+        scriptName: "arxiv_feed.py",
+        args: "--limit 25",
+        timeoutSecs: 45,
+      });
+      expect(getByText("Script Sample 1")).toBeTruthy();
+    });
+
+    fireEvent.click(getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(h.updateCustomScriptConfig).toHaveBeenCalledWith(77, {
+        scriptName: "arxiv_feed.py",
+        args: "--limit 25",
+        timeoutSecs: 45,
+      });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["feeds"] });
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ["feed-health"],
+      });
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ["custom-script-config", 77],
+      });
+      expect(onToast).toHaveBeenCalledWith(i18n.t("editFeed.toastSaved"));
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("preserves missing script names in the dropdown so users can inspect and fix them", async () => {
+    h.listCustomScripts.mockResolvedValueOnce({
+      enabled: true,
+      scriptsDir: "/tmp/papr/scripts",
+      scripts: [{ name: "arxiv_feed.py", extension: "py" }],
+    });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { getByLabelText } = render(
+      <QueryClientProvider client={qc}>
+        <EditFeedDialog
+          feed={SCRIPT_FEED}
+          onToast={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const scriptSelect = (await waitFor(() =>
+      getByLabelText("Script"),
+    )) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(scriptSelect.value).toBe("hn_digest.py");
+    });
+    const options = Array.from(scriptSelect.options).map((o) => o.value);
+    expect(options).toContain("hn_digest.py");
+    expect(options).toContain("arxiv_feed.py");
+  });
+
+  it("shows disabled warning banner and keeps auto-translate editable when custom scripts are disabled", async () => {
+    h.listCustomScripts.mockResolvedValueOnce({
+      enabled: false,
+      scriptsDir: "/tmp/papr/scripts",
+      scripts: [{ name: "hn_digest.py", extension: "py" }],
+    });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const onClose = vi.fn();
+
+    const { findByRole, getByLabelText, getByRole } = render(
+      <QueryClientProvider client={qc}>
+        <EditFeedDialog
+          feed={SCRIPT_FEED}
+          onToast={vi.fn()}
+          onClose={onClose}
+        />
+      </QueryClientProvider>,
+    );
+
+    const banner = await findByRole("alert");
+    expect(banner.textContent).toBe(i18n.t("editFeed.scriptDisabledBanner"));
+
+    const testBtn = getByRole("button", {
+      name: /Test & Preview/i,
+    }) as HTMLButtonElement;
+    expect(testBtn.disabled).toBe(true);
+
+    // Auto-translate remains editable and saveable without touching script config.
+    const autoTranslateToggle = getByLabelText(
+      i18n.t("editFeed.autoTranslate"),
+    ) as HTMLInputElement;
+    fireEvent.click(autoTranslateToggle);
+    fireEvent.click(getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(h.setFeedAutoTranslate).toHaveBeenCalledWith(77, true);
+      expect(h.updateCustomScriptConfig).not.toHaveBeenCalled();
       expect(onClose).toHaveBeenCalledTimes(1);
     });
   });

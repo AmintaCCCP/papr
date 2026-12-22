@@ -1157,6 +1157,7 @@ export default function App() {
       <ErrorBoundary
         variant="pane"
         className="pane-error--modal"
+        overlayScope="modal"
         resetKeys={[
           cpOpen,
           shortcutsOpen,
@@ -1165,6 +1166,7 @@ export default function App() {
           addSource.open,
           addSource.tab ?? null,
           editFeed?.id ?? null,
+          feedHealthOpen,
           newFolder,
         ]}
         onDismiss={() => {
@@ -1174,6 +1176,7 @@ export default function App() {
           setAddSource({ open: false });
           setAddFeedUrl(undefined);
           setEditFeed(null);
+          setFeedHealthOpen(false);
           setNewFolder(false);
         }}
       >
@@ -1240,7 +1243,19 @@ export default function App() {
           )}
 
           {feedHealthOpen && (
-            <FeedHealthDialog onClose={() => setFeedHealthOpen(false)} />
+            <FeedHealthDialog
+              onClose={() => setFeedHealthOpen(false)}
+              onEditFeed={(feedId) => {
+                const target = feedsQuery.data?.find((f) => f.id === feedId);
+                setFeedHealthOpen(false);
+                if (target) setEditFeed(target);
+              }}
+              onOpenFeed={(feedId) => {
+                const target = feedsQuery.data?.find((f) => f.id === feedId);
+                setFeedHealthOpen(false);
+                if (target) navigateFeed(target);
+              }}
+            />
           )}
 
           {newFolder && (

@@ -227,7 +227,12 @@
     "htmlRecipeHeading": "HTML セレクター設定",
     "htmlRecipeHint": "サイトの構造が変わった場合に URL や CSS セレクターを修正できます。保存するとキャッシュヘッダーがリセットされ、次回更新時に再抽出されます。",
     "htmlRecipeLoading": "セレクター設定を読み込み中…",
-    "htmlPreviewButton": "プレビュー"
+    "htmlPreviewButton": "プレビュー",
+    "scriptHeading": "カスタムスクリプト",
+    "scriptHint": "スクリプトファイル、CLI 引数、またはタイムアウトを更新します。保存すると過去の取得エラーがクリアされ、次回の更新から新しい設定が使われます。",
+    "scriptLoading": "スクリプト設定を読み込み中…",
+    "scriptDisabledBanner": "カスタムスクリプトは現在無効になっています。スクリプト設定をテスト・更新するには「設定 → 詳細」で再度有効にしてください。",
+    "scriptMissingOption": "{{name}}（見つかりません）"
   },
   "explore": {
     "searchPlaceholder": "ディレクトリを検索…",
@@ -1063,7 +1068,10 @@
       "cloudNeverSynced": "未同期",
       "cloudSyncUpToDate": "すでに最新です",
       "cloudSyncDone": "クラウド同期が完了しました · {{changes}} 件の変更を適用",
-      "cloudHint": "軽量な JSONL メタデータのみを同期します。記事 HTML、全文検索インデックス、埋め込みキャッシュ、認証情報は送信されません。"
+      "cloudHint": "軽量な JSONL メタデータのみを同期します。記事 HTML、全文検索インデックス、埋め込みキャッシュ、認証情報は送信されません。",
+      "cloudEdit": "編集",
+      "cloudDisconnectConfirmTitle": "クラウド同期を切断しますか？",
+      "cloudDisconnectConfirmMessage": "この端末に保存されているクラウド同期フォルダまたは WebDAV の認証情報と同期状態が消去されます。ローカルのフィードや記事は保持されます。"
     },
     "integrations": {
       "general": "一般",
@@ -1476,7 +1484,10 @@
       "translateLangDesc": "記事を翻訳する既定の言語。既定では UI 言語に従います。閲覧画面で記事ごとに一時的に切り替え可能",
       "translateLangLabel": "翻訳言語",
       "dedupMaxCandidates": "AI 重複排除の候補上限",
-      "dedupMaxCandidatesDesc": "1 回の重複排除で分析する未読記事の最大数（10〜1000）"
+      "dedupMaxCandidatesDesc": "1 回の重複排除で分析する未読記事の最大数（10〜1000）",
+      "customScriptsTitle": "カスタムスクリプト",
+      "customScriptsEnabled": "カスタムスクリプトフィードを有効にする",
+      "customScriptsEnabledDesc": "カスタムスクリプトフィードの更新やプレビュー時に、スクリプトフォルダ内のローカルスクリプトを実行できるようにします"
     },
     "about": {
       "tagline": "静かな紙のような RSS リーダー",
@@ -2052,6 +2063,10 @@
       "timeout": "タイムアウト",
       "parse_error": "解析エラー",
       "network_error": "ネットワークエラー"
-    }
+    },
+    "openFeed": "フィードを開く",
+    "openFeedAria": "{{title}} を開く",
+    "editFeed": "フィードを編集",
+    "editFeedAria": "{{title}} を編集"
   }
 }
