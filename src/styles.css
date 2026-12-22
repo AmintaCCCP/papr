@@ -8152,6 +8152,14 @@ svg.spinning {
   font-size: 11px;
   font-weight: 600;
 }
+.player-chapter-pill-text {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--ui);
+  font-weight: 500;
+}
 .player-popover {
   position: absolute;
   bottom: calc(100% + 10px);
@@ -13230,6 +13238,64 @@ mark.hl-mark-pulse {
 .settings-asr-key-wrap .settings-input {
   flex: 1;
   min-width: 0;
+}
+
+.settings-podcast-quota-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-podcast-quota-input {
+  width: 110px;
+}
+
+.settings-podcast-cache-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-podcast-cache-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--hair);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.settings-podcast-cache-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.settings-podcast-cache-title {
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-podcast-cache-sub {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Feed Health Auditor modal — single-pane shell matching .topic-dialog and

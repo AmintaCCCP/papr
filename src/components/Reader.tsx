@@ -85,6 +85,7 @@ import {
 import { reportError, toast, UNDO_MS, useToasts } from "../toast";
 import { useTranslationJobs } from "../translation";
 import type { ArticleDetail, Highlight } from "../types";
+import ConfirmDialog from "./ConfirmDialog";
 import ContextMenu, { type MenuEntry } from "./ContextMenu";
 import HighlightLayer from "./HighlightLayer";
 import Icon from "./Icon";
@@ -107,6 +108,16 @@ interface Props {
  *  cost (the backend gives the call the 2048-token chat budget for it). Rows
  *  beyond the scored slice keep their own relative order (applyIdOrder). */
 const IMPORTANCE_SCORE_LIMIT = 40;
+
+function formatDownloadSize(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return "0 KB";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
 
 function formatYtTimestamp(totalSeconds: number): string {
   const s = Math.max(0, Math.floor(totalSeconds));
@@ -1717,13 +1728,21 @@ function Reader({ onToast }: Props) {
     totalBytes: number | null;
     status: string;
   } | null>(null);
+  const [confirmDeleteDownload, setConfirmDeleteDownload] = useState<{
+    articleId: number;
+    sizeBytes: number;
+  } | null>(null);
 
   useEffect(() => {
+    setConfirmDeleteDownload(null);
     if (!hasPrimaryAudio || a?.id == null) {
       setDownloadProgress(null);
       return;
     }
     const targetId = a.id;
+    setDownloadProgress((prev) =>
+      prev && prev.articleId === targetId ? prev : null,
+    );
     let active = true;
     let unlisten: (() => void) | null = null;
     listen<{
@@ -1738,8 +1757,11 @@ function Reader({ onToast }: Props) {
         event.payload.status === "failed" ||
         event.payload.status === "cancelled"
       ) {
-        setDownloadProgress(null);
+        setDownloadProgress((prev) =>
+          prev?.articleId === targetId ? null : prev,
+        );
         void qc.invalidateQueries({ queryKey: ["podcast-download", targetId] });
+        void qc.invalidateQueries({ queryKey: ["podcast-downloads"] });
       } else {
         setDownloadProgress(event.payload);
       }
@@ -1758,13 +1780,22 @@ function Reader({ onToast }: Props) {
   const startPodcastDownload = useMutation({
     mutationFn: (articleId: number) => api.downloadPodcastEpisode(articleId),
     onSuccess: (_res, articleId) => {
-      setDownloadProgress(null);
+      setDownloadProgress((prev) =>
+        prev?.articleId === articleId ? null : prev,
+      );
       void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      void qc.invalidateQueries({ queryKey: ["podcast-downloads"] });
       onToast(t("reader.podcastDownloadedToast"));
     },
     onError: (err, articleId) => {
-      setDownloadProgress(null);
+      setDownloadProgress((prev) =>
+        prev?.articleId === articleId ? null : prev,
+      );
       void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      void qc.invalidateQueries({ queryKey: ["podcast-downloads"] });
+      if (errorCode(err) === "podcastDownloadCancelled") {
+        return;
+      }
       onToast(errorText(err));
     },
   });
@@ -1772,8 +1803,11 @@ function Reader({ onToast }: Props) {
   const cancelPodcastDownloadMut = useMutation({
     mutationFn: (articleId: number) => api.cancelPodcastDownload(articleId),
     onSettled: (_res, _err, articleId) => {
-      setDownloadProgress(null);
+      setDownloadProgress((prev) =>
+        prev?.articleId === articleId ? null : prev,
+      );
       void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      void qc.invalidateQueries({ queryKey: ["podcast-downloads"] });
     },
   });
 
@@ -1781,6 +1815,7 @@ function Reader({ onToast }: Props) {
     mutationFn: (articleId: number) => api.deletePodcastDownload(articleId),
     onSuccess: (_res, articleId) => {
       void qc.invalidateQueries({ queryKey: ["podcast-download", articleId] });
+      void qc.invalidateQueries({ queryKey: ["podcast-downloads"] });
       onToast(t("reader.podcastCacheDeletedToast"));
     },
     onError: (err) => {
@@ -4859,21 +4894,31 @@ function Reader({ onToast }: Props) {
 
                         {typeof api.downloadPodcastEpisode === "function" &&
                           (() => {
+                            const isStartingForThis =
+                              startPodcastDownload.isPending &&
+                              startPodcastDownload.variables === a.id;
+                            const isDeletingForThis =
+                              deletePodcastDownloadMut.isPending &&
+                              deletePodcastDownloadMut.variables === a.id;
+                            const progressForThis =
+                              downloadProgress?.articleId === a.id
+                                ? downloadProgress
+                                : null;
                             const isDownloading =
-                              startPodcastDownload.isPending ||
-                              downloadProgress?.status === "downloading" ||
+                              isStartingForThis ||
+                              progressForThis?.status === "downloading" ||
                               podcastDownload?.status === "downloading";
                             const isCached =
                               !isDownloading &&
                               podcastDownload?.status === "completed";
                             const pct =
-                              downloadProgress?.totalBytes &&
-                              downloadProgress.totalBytes > 0
+                              progressForThis?.totalBytes &&
+                              progressForThis.totalBytes > 0
                                 ? Math.min(
                                     100,
                                     Math.round(
-                                      (downloadProgress.downloadedBytes /
-                                        downloadProgress.totalBytes) *
+                                      (progressForThis.downloadedBytes /
+                                        progressForThis.totalBytes) *
                                         100,
                                     ),
                                   )
@@ -4905,9 +4950,15 @@ function Reader({ onToast }: Props) {
                                   type="button"
                                   className="episode-action-btn active"
                                   onClick={() =>
-                                    deletePodcastDownloadMut.mutate(a.id)
+                                    setConfirmDeleteDownload({
+                                      articleId: a.id,
+                                      sizeBytes:
+                                        podcastDownload?.totalBytes ??
+                                        podcastDownload?.downloadedBytes ??
+                                        0,
+                                    })
                                   }
-                                  disabled={deletePodcastDownloadMut.isPending}
+                                  disabled={isDeletingForThis}
                                   title={t("reader.podcastRemoveOffline")}
                                 >
                                   <Icon name="check" size={12} />
@@ -5339,6 +5390,20 @@ function Reader({ onToast }: Props) {
         >
           <Icon name="arrow-up" size={16} />
         </button>
+      )}
+
+      {confirmDeleteDownload && (
+        <ConfirmDialog
+          title={t("reader.podcastRemoveOfflineConfirmTitle")}
+          message={t("reader.podcastRemoveOfflineConfirmMessage", {
+            size: formatDownloadSize(confirmDeleteDownload.sizeBytes),
+          })}
+          confirmLabel={t("reader.podcastRemoveOfflineConfirmAction")}
+          onConfirm={() => {
+            deletePodcastDownloadMut.mutate(confirmDeleteDownload.articleId);
+          }}
+          onClose={() => setConfirmDeleteDownload(null)}
+        />
       )}
 
       {lightbox && (

@@ -106,18 +106,24 @@ describe("PlayerBar podcast features", () => {
     expect(usePlayer.getState().queue).toHaveLength(1);
   });
 
-  it("renders a chapter selector popover and seeks when a chapter is clicked", () => {
+  it("renders a chapter selector popover, shows active chapter title, and starts playback when a chapter is clicked", () => {
     usePlayer.getState().play({
       ...ep1,
       chapters: [
-        { startSec: 0, title: "Welcome" },
+        { startSec: 60, title: "Welcome" },
         { startSec: 420, title: "Structured Chapters" },
       ],
     });
+    // Pause before clicking a chapter to verify clicking resumes playback.
+    usePlayer.getState().setPlaying(false);
 
     const { container } = render(<PlayerBar />);
     const audio = container.querySelector("audio") as HTMLAudioElement;
     const chaptersBtn = screen.getByRole("button", { name: /chapters/i });
+
+    // Before the first chapter starts (time = 0 < 60), trigger falls back to count.
+    expect(chaptersBtn.textContent).toContain("2");
+
     fireEvent.click(chaptersBtn);
 
     const chapterItem = screen.getByRole("menuitem", {
@@ -127,6 +133,9 @@ describe("PlayerBar podcast features", () => {
 
     expect(audio.currentTime).toBe(420);
     expect(usePlayer.getState().currentTime).toBe(420);
+    expect(usePlayer.getState().playing).toBe(true);
+    // Active chapter title is now shown on the trigger pill.
+    expect(chaptersBtn.textContent).toContain("Structured Chapters");
   });
 
   it("routes PlayerBar title clicks back to AIBriefingView for spoken briefings", () => {
@@ -178,12 +187,19 @@ describe("PlayerBar podcast features", () => {
   });
 
   it.each([
+    ["chapters", /chapters/i, ".player-chapters-popover"],
     ["sleep timer", /sleep timer/i, ".player-sleep-popover"],
     ["queue", /up next/i, ".player-queue-popover"],
   ] as const)(
     "marks %s popover with data-papr-overlay, ignores IME Escape, and dismisses via capture-phase Escape",
     (_label, buttonName, selector) => {
-      usePlayer.getState().play(ep1);
+      usePlayer.getState().play({
+        ...ep1,
+        chapters: [
+          { startSec: 0, title: "Intro" },
+          { startSec: 120, title: "Main" },
+        ],
+      });
       usePlayer.getState().enqueue(ep2);
 
       const bubbleEscape = vi.fn();
