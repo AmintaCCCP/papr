@@ -407,6 +407,7 @@ pub fn run() {
             commands::transcribe_podcast_audio,
             commands::cancel_podcast_asr,
             commands::fetch_image,
+            commands::copy_image,
             commands::save_image,
             commands::import_opml,
             commands::export_opml,

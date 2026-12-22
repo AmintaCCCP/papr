@@ -5617,53 +5617,83 @@ svg.spinning {
 .lightbox-btn:hover {
   background: rgba(255, 255, 255, 0.24);
 }
-.lightbox-close {
+.lightbox-toolbar {
+  position: absolute;
   top: 18px;
   right: 18px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.lightbox-toolbar .lightbox-btn {
+  position: static;
   width: 40px;
   height: 40px;
 }
-.lightbox-eagle {
-  top: 18px;
-  right: 68px;
-  width: 40px;
-  height: 40px;
-}
-.lightbox-eagle:disabled {
+.lightbox-toolbar .lightbox-btn:disabled {
   opacity: 0.6;
   cursor: default;
 }
-.eagle-img-btn {
+.lightbox-toolbar .lightbox-btn:focus-visible {
+  outline: 2px solid var(--on-solid);
+  outline-offset: 2px;
+}
+.img-action-bar {
   position: absolute;
   z-index: 12;
   transform: translateX(-100%);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
+  gap: 2px;
+  padding: 3px;
   border: 1px solid var(--hair);
   border-radius: 999px;
   background: var(--panel-2);
+  box-shadow: var(--shadow-pop);
+  opacity: 0.94;
+  transition:
+    opacity 0.14s ease,
+    border-color 0.14s ease;
+}
+.img-action-bar:hover,
+.img-action-bar:focus-within {
+  opacity: 1;
+  border-color: var(--hair-strong);
+}
+.img-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  min-width: 26px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
   color: var(--ink);
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
   cursor: pointer;
-  box-shadow: var(--shadow-pop);
-  opacity: 0.94;
   transition:
-    opacity 0.14s ease,
     background 0.14s ease,
-    border-color 0.14s ease;
+    opacity 0.14s ease;
 }
-.eagle-img-btn:hover {
-  opacity: 1;
+.img-action-btn:hover {
   background: var(--hover);
-  border-color: var(--hair-strong);
 }
-.eagle-img-btn:disabled {
+.img-action-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.img-action-btn:disabled {
   cursor: default;
-  opacity: 0.8;
+  opacity: 0.7;
+}
+.eagle-img-btn {
+  padding: 0 9px;
 }
 .lightbox-prev,
 .lightbox-next {
