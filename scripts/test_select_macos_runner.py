@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "select-macos-runner.py"
 SPEC = importlib.util.spec_from_file_location("select_macos_runner", SCRIPT_PATH)
@@ -444,12 +446,12 @@ class TestSelectMacosRunners(unittest.TestCase):
             log=lambda _m: None,
         )
 
-        self.assertEqual(result[0]["platform"], "macos-15")
-        # All pending probes (including fallback pool 701) are cancelled on timeout
+        self.assertEqual(result[0]["platform"], "xcode-27")
+        # All pending probes (including fallback pool) are cancelled on timeout
         self.assertEqual(sorted(client.cancelled), [701, 702, 703])
 
-    def test_default_timeout_is_90_seconds_and_falls_back_promptly(self) -> None:
-        self.assertEqual(selector.DEFAULT_TIMEOUT_SECONDS, 90.0)
+    def test_default_timeout_is_240_seconds_and_falls_back_promptly(self) -> None:
+        self.assertEqual(selector.DEFAULT_TIMEOUT_SECONDS, 240.0)
         req_id = "build-8b-1-aarch64-apple-darwin-9090"
         specs = selector.parse_target_specs(
             '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
@@ -479,9 +481,9 @@ class TestSelectMacosRunners(unittest.TestCase):
         )
 
         self.assertEqual(result[0]["platform"], "macos-15")
-        self.assertEqual(clock.now, 90.0)
+        self.assertEqual(clock.now, 240.0)
         self.assertEqual(sorted(client.cancelled), [711, 712, 713])
-        self.assertTrue(any("after 90s" in line for line in logs))
+        self.assertTrue(any("after 240s" in line for line in logs))
 
     def test_late_appearing_loser_is_cancelled_during_cleanup_sweep(self) -> None:
         req_id = "build-9-1-aarch64-apple-darwin-9999"
@@ -633,6 +635,240 @@ class TestSelectMacosRunners(unittest.TestCase):
 
         self.assertEqual(sorted(client.cancelled), [921, 922])
 
+    def test_fallback_rotates_across_consecutive_runs_on_timeout(self) -> None:
+        specs = selector.parse_target_specs(
+            json.dumps(
+                [
+                    {
+                        "target": "aarch64-apple-darwin",
+                        "candidates": ["macos-15", "macos-26", "xcode-27"],
+                    },
+                    {
+                        "target": "x86_64-apple-darwin",
+                        "candidates": ["macos-15-intel", "macos-26-intel"],
+                    },
+                ]
+            )
+        )
+        arm_picks: list[str] = []
+        x64_picks: list[str] = []
+        for run_id in (100, 101, 102):
+            prefix = f"release-{run_id}-1"
+            arm_req = f"{prefix}-aarch64-apple-darwin-n1"
+            x64_req = f"{prefix}-x86_64-apple-darwin-n2"
+            nonces = iter(["n1", "n2"])
+            client = FakeActionsClient(
+                poll_snapshots=[
+                    [
+                        make_run(1001, "macos-15", arm_req, status="queued"),
+                        make_run(1002, "macos-26", arm_req, status="queued"),
+                        make_run(1003, "xcode-27", arm_req, status="queued"),
+                        make_run(1004, "macos-15-intel", x64_req, status="queued"),
+                        make_run(1005, "macos-26-intel", x64_req, status="queued"),
+                    ]
+                ]
+            )
+            clock = FakeClock()
+            result = selector.select_macos_runners(
+                specs,
+                repo="AmintaCCCP/papr",
+                client=client,
+                request_prefix=prefix,
+                timeout_seconds=10.0,
+                poll_interval_seconds=5.0,
+                monotonic=clock.monotonic,
+                sleep=clock.sleep,
+                nonce_factory=lambda: next(nonces),
+                log=lambda _m: None,
+            )
+            arm_picks.append(result[0]["platform"])
+            x64_picks.append(result[1]["platform"])
+
+        self.assertEqual(arm_picks, ["macos-26", "xcode-27", "macos-15"])
+        self.assertEqual(x64_picks, ["macos-15-intel", "macos-26-intel", "macos-15-intel"])
+
+    def test_fallback_rotates_across_retry_attempts_for_same_run(self) -> None:
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        # 1. Timeout retries on the same run must step through all 3 distinct pools.
+        timeout_picks: list[str] = []
+        for attempt in (1, 2, 3):
+            prefix = f"build-500-{attempt}"
+            req_id = f"{prefix}-aarch64-apple-darwin-aaaa"
+            client = FakeActionsClient(
+                poll_snapshots=[
+                    [
+                        make_run(1101, "macos-15", req_id, status="queued"),
+                        make_run(1102, "macos-26", req_id, status="queued"),
+                        make_run(1103, "xcode-27", req_id, status="queued"),
+                    ]
+                ]
+            )
+            clock = FakeClock()
+            result = selector.select_macos_runners(
+                specs,
+                repo="AmintaCCCP/papr",
+                client=client,
+                request_prefix=prefix,
+                timeout_seconds=10.0,
+                poll_interval_seconds=5.0,
+                monotonic=clock.monotonic,
+                sleep=clock.sleep,
+                nonce_factory=lambda: "aaaa",
+                log=lambda _m: None,
+            )
+            timeout_picks.append(result[0]["platform"])
+        self.assertEqual(len(set(timeout_picks)), 3)
+        self.assertEqual(timeout_picks, ["xcode-27", "macos-15", "macos-26"])
+
+        # 2. Dispatch error (403/404) retries also rotate across all 3 pools.
+        dispatch_error_picks: list[str] = []
+        for attempt in (1, 2, 3):
+            client = FakeActionsClient(
+                dispatch_errors={
+                    "*": selector.GitHubAPIError("HTTP 403 Forbidden", status_code=403)
+                }
+            )
+            result = selector.select_macos_runners(
+                specs,
+                repo="AmintaCCCP/papr",
+                client=client,
+                request_prefix=f"build-500-{attempt}",
+                log=lambda _m: None,
+            )
+            dispatch_error_picks.append(result[0]["platform"])
+        self.assertEqual(dispatch_error_picks, ["xcode-27", "macos-15", "macos-26"])
+
+        # 3. All-probes-failed retries also rotate across all 3 pools.
+        failed_picks: list[str] = []
+        for attempt in (1, 2, 3):
+            prefix = f"build-500-{attempt}"
+            req_id = f"{prefix}-aarch64-apple-darwin-bbbb"
+            client = FakeActionsClient(
+                poll_snapshots=[
+                    [
+                        make_run(1201, "macos-15", req_id, status="completed", conclusion="failure"),
+                        make_run(1202, "macos-26", req_id, status="completed", conclusion="failure"),
+                        make_run(1203, "xcode-27", req_id, status="completed", conclusion="cancelled"),
+                    ]
+                ]
+            )
+            clock = FakeClock()
+            result = selector.select_macos_runners(
+                specs,
+                repo="AmintaCCCP/papr",
+                client=client,
+                request_prefix=prefix,
+                monotonic=clock.monotonic,
+                sleep=clock.sleep,
+                nonce_factory=lambda: "bbbb",
+                log=lambda _m: None,
+            )
+            failed_picks.append(result[0]["platform"])
+        self.assertEqual(failed_picks, ["xcode-27", "macos-15", "macos-26"])
+
+    def test_partial_dispatch_rejection_fallback_rotates_among_dispatched_candidates(
+        self,
+    ) -> None:
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        picks: list[str] = []
+        for seed in (0, 1, 2, 3):
+            req_id = f"build-77-{seed + 1}-aarch64-apple-darwin-cccc"
+            client = FakeActionsClient(
+                dispatch_errors={
+                    "xcode-27": selector.GitHubAPIError(
+                        "HTTP 422: invalid choice", status_code=422
+                    )
+                },
+                poll_snapshots=[
+                    [
+                        make_run(1301, "macos-15", req_id, status="queued"),
+                        make_run(1302, "macos-26", req_id, status="queued"),
+                    ]
+                ],
+            )
+            clock = FakeClock()
+            result = selector.select_macos_runners(
+                specs,
+                repo="AmintaCCCP/papr",
+                client=client,
+                request_prefix=f"build-77-{seed + 1}",
+                timeout_seconds=10.0,
+                poll_interval_seconds=5.0,
+                fallback_seed=seed,
+                monotonic=clock.monotonic,
+                sleep=clock.sleep,
+                nonce_factory=lambda: "cccc",
+                log=lambda _m: None,
+            )
+            picks.append(result[0]["platform"])
+
+        self.assertEqual(picks, ["macos-15", "macos-26", "macos-15", "macos-26"])
+        self.assertNotIn("xcode-27", picks)
+
+    def test_injectable_fallback_seed_does_not_affect_live_probe_racing(self) -> None:
+        req_id = "build-1-1-aarch64-apple-darwin-live"
+        specs = selector.parse_target_specs(
+            '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        )
+        client = FakeActionsClient(
+            poll_snapshots=[
+                [
+                    make_run(1401, "macos-15", req_id, status="in_progress"),
+                    make_run(1402, "macos-26", req_id, status="queued"),
+                    make_run(1403, "xcode-27", req_id, status="queued"),
+                ]
+            ]
+        )
+        clock = FakeClock()
+        # Even though fallback_seed=2 would pick xcode-27 on fallback, live racing
+        # still prefers macos-15 because it acquired a runner first.
+        result = selector.select_macos_runners(
+            specs,
+            repo="AmintaCCCP/papr",
+            client=client,
+            request_prefix="build-1-1",
+            fallback_seed=2,
+            monotonic=clock.monotonic,
+            sleep=clock.sleep,
+            nonce_factory=lambda: "live",
+            log=lambda _m: None,
+        )
+        self.assertEqual(result[0]["platform"], "macos-15")
+        self.assertEqual(sorted(client.cancelled), [1402, 1403])
+
+    def test_main_uses_github_run_env_for_rotated_fallback(self) -> None:
+        targets_json = '[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-26","xcode-27"]}]'
+        picks: list[str] = []
+        for attempt in ("1", "2", "3"):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            env = {
+                "GITHUB_RUN_NUMBER": "10",
+                "GITHUB_RUN_ATTEMPT": attempt,
+            }
+            with (
+                mock.patch.dict(selector.os.environ, env, clear=True),
+                mock.patch.object(sys, "stdout", stdout),
+                mock.patch.object(sys, "stderr", stderr),
+            ):
+                rc = selector.main(
+                    [
+                        "--targets",
+                        targets_json,
+                        "--request-prefix",
+                        f"build-9999-{attempt}",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            parsed = json.loads(stdout.getvalue().strip())
+            picks.append(parsed[0]["platform"])
+        # base=10 -> attempts 1,2,3 yield seeds 10,11,12 -> indices 1,2,0
+        self.assertEqual(picks, ["macos-26", "xcode-27", "macos-15"])
+
     def test_write_github_output(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = Path(tmpdir) / "github_output"
@@ -645,6 +881,50 @@ class TestSelectMacosRunners(unittest.TestCase):
                 out_path.read_text(encoding="utf-8"),
                 'macos=[{"platform":"macos-15","target":"aarch64-apple-darwin"}]\n',
             )
+
+
+class TestDeriveFallbackSeed(unittest.TestCase):
+    def test_prefers_github_run_number_and_steps_with_attempt(self) -> None:
+        self.assertEqual(
+            selector.derive_fallback_seed(
+                "build-999-1",
+                {"GITHUB_RUN_NUMBER": "12", "GITHUB_RUN_ID": "999", "GITHUB_RUN_ATTEMPT": "1"},
+            ),
+            12,
+        )
+        self.assertEqual(
+            selector.derive_fallback_seed(
+                "build-999-2",
+                {"GITHUB_RUN_NUMBER": "12", "GITHUB_RUN_ID": "999", "GITHUB_RUN_ATTEMPT": "2"},
+            ),
+            13,
+        )
+        self.assertEqual(
+            selector.derive_fallback_seed(
+                "build-999-3",
+                {"GITHUB_RUN_NUMBER": "12", "GITHUB_RUN_ID": "999", "GITHUB_RUN_ATTEMPT": "3"},
+            ),
+            14,
+        )
+
+    def test_falls_back_to_run_id_then_request_prefix_then_zero(self) -> None:
+        self.assertEqual(
+            selector.derive_fallback_seed(
+                "probe",
+                {"GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "2"},
+            ),
+            43,
+        )
+        self.assertEqual(selector.derive_fallback_seed("release-7-1", None), 7)
+        self.assertEqual(selector.derive_fallback_seed("release-7-2", None), 8)
+        self.assertEqual(selector.derive_fallback_seed("probe", None), 0)
+        self.assertEqual(
+            selector.derive_fallback_seed(
+                "probe",
+                {"GITHUB_RUN_NUMBER": "invalid", "GITHUB_RUN_ATTEMPT": "0"},
+            ),
+            0,
+        )
 
 
 if __name__ == "__main__":

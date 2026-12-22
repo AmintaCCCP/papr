@@ -381,7 +381,7 @@ jobs:
   # Windows legs. Losing probe runs are cancelled in `macos-runner-probe.yml`.
   select-macos-runner:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       actions: write
       contents: read
@@ -411,7 +411,7 @@ jobs:
             --repo "$REPO" \
             --targets "$targets" \
             --request-prefix "release-${RUN_ID}-${RUN_ATTEMPT}" \
-            --timeout-seconds 90 \
+            --timeout-seconds 240 \
             --output-name macos
 
   # macOS legs: both run concurrently on the winning hosted macOS runner pools

@@ -14,18 +14,21 @@ workflow run cancelled or failed.
 Pre-merge / fork / fallback safety:
 - If the probe workflow does not exist on the target ref yet (HTTP 404/422,
   such as on a PR before the probe workflow is merged to `main`) or the token
-  lacks dispatch permission (HTTP 403 on fork PRs), falls back cleanly to the
-  first candidate pool (e.g. `macos-15` / `macos-15-intel`).
+  lacks dispatch permission (HTTP 403 on fork PRs), falls back cleanly by
+  rotating across the eligible candidate pools.
 - If all probes fail or time out before acquiring a runner, cancels pending
-  probes and falls back to the first candidate pool.
+  probes and falls back by rotating across the successfully dispatched pools
+  (or all configured candidates if none were dispatched).
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import json
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -36,7 +39,7 @@ from typing import Any, Callable
 
 DEFAULT_PROBE_WORKFLOW = "macos-runner-probe.yml"
 DEFAULT_PROBE_REF = "main"
-DEFAULT_TIMEOUT_SECONDS = 90.0
+DEFAULT_TIMEOUT_SECONDS = 240.0
 DEFAULT_POLL_INTERVAL_SECONDS = 5.0
 DEFAULT_CLEANUP_SWEEP_ATTEMPTS = 2
 DEFAULT_CLEANUP_SWEEP_INTERVAL_SECONDS = 3.0
@@ -78,6 +81,7 @@ class TargetRace:
 
     spec: TargetSpec
     request_id: str
+    fallback_seed: int = 0
     dispatched: list[str] = field(default_factory=list)
     run_ids: dict[str, int] = field(default_factory=dict)
     run_statuses: dict[str, tuple[str, str | None]] = field(default_factory=dict)
@@ -89,13 +93,77 @@ class TargetRace:
     def expected_title(self, runner: str) -> str:
         return format_probe_title(runner, self.request_id)
 
+    def fallback_pool(self) -> list[str]:
+        return self.dispatched if self.dispatched else self.spec.candidates
+
+    def select_fallback_runner(self) -> str:
+        pool = self.fallback_pool()
+        return pool[self.fallback_seed % len(pool)]
+
     def resolved_entry(self) -> dict[str, Any]:
-        runner = self.winner or self.spec.fallback_runner
+        runner = self.winner or self.select_fallback_runner()
         entry = dict(self.spec.extra)
         entry["platform"] = runner
         if "target" not in entry:
             entry["target"] = self.spec.target
         return entry
+
+
+def _parse_non_negative_int(value: str | None) -> int | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = int(stripped)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def derive_fallback_seed(
+    request_prefix: str = "",
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Derive a deterministic rotation index for fallback runner selection.
+
+    Combines a run base (`GITHUB_RUN_NUMBER`, `GITHUB_RUN_ID`, or the run
+    segment of `request_prefix` such as `build-<run_id>-<attempt>`) with the
+    1-based attempt number (`base + max(attempt - 1, 0)`) so consecutive runs
+    distribute across candidate pools and retry attempts (`GITHUB_RUN_ATTEMPT`)
+    step to the next candidate pool.
+    """
+    env_map = env if env is not None else {}
+
+    run_number = _parse_non_negative_int(env_map.get("GITHUB_RUN_NUMBER"))
+    run_id = _parse_non_negative_int(env_map.get("GITHUB_RUN_ID"))
+    env_attempt = _parse_non_negative_int(env_map.get("GITHUB_RUN_ATTEMPT"))
+
+    prefix_run: int | None = None
+    prefix_attempt: int | None = None
+    match = re.search(r"-(\d+)-(\d+)$", request_prefix.strip())
+    if match:
+        prefix_run = int(match.group(1))
+        prefix_attempt = int(match.group(2))
+
+    if run_number is not None:
+        base = run_number
+    elif run_id is not None:
+        base = run_id
+    elif prefix_run is not None:
+        base = prefix_run
+    else:
+        base = 0
+
+    if env_attempt is not None:
+        attempt = env_attempt
+    elif prefix_attempt is not None:
+        attempt = prefix_attempt
+    else:
+        attempt = 1
+
+    return base + max(attempt - 1, 0)
 
 
 def format_probe_title(runner: str, request_id: str) -> str:
@@ -331,6 +399,7 @@ def select_macos_runners(
     poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
     cleanup_sweep_attempts: int = DEFAULT_CLEANUP_SWEEP_ATTEMPTS,
     cleanup_sweep_interval_seconds: float = DEFAULT_CLEANUP_SWEEP_INTERVAL_SECONDS,
+    fallback_seed: int | None = None,
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     nonce_factory: Callable[[], str] = lambda: secrets.token_hex(4),
@@ -340,10 +409,17 @@ def select_macos_runners(
     if not specs:
         return []
 
+    resolved_fallback_seed = (
+        fallback_seed
+        if fallback_seed is not None
+        else derive_fallback_seed(request_prefix=request_prefix, env=None)
+    )
+
     races: list[TargetRace] = [
         TargetRace(
             spec=spec,
             request_id=_make_request_id(request_prefix, spec.target, nonce_factory()),
+            fallback_seed=resolved_fallback_seed,
         )
         for spec in specs
     ]
@@ -369,7 +445,7 @@ def select_macos_runners(
     unavailable_detail = ""
     for race in active_races:
         if workflow_unavailable:
-            race.winner = race.spec.fallback_runner
+            race.winner = race.select_fallback_runner()
             race.winner_reason = f"probe workflow unavailable ({unavailable_detail})"
             continue
 
@@ -395,7 +471,7 @@ def select_macos_runners(
                     unavailable_detail = str(exc)
                     log(
                         f"::notice::Cannot dispatch '{probe_workflow}' on ref '{probe_ref}' "
-                        f"({exc}); falling back to primary macOS runner pools."
+                        f"({exc}); falling back to rotated macOS runner pools."
                     )
                     break
                 log(
@@ -410,7 +486,7 @@ def select_macos_runners(
                 )
 
         if not race.dispatched:
-            race.winner = race.spec.fallback_runner
+            race.winner = race.select_fallback_runner()
             detail = unavailable_detail or "; ".join(dispatch_errors) or "dispatch failed"
             race.winner_reason = f"fallback after dispatch failure ({detail})"
             log(
@@ -468,7 +544,7 @@ def select_macos_runners(
                         for r in race.dispatched
                     )
                     if all_failed:
-                        race.winner = race.spec.fallback_runner
+                        race.winner = race.select_fallback_runner()
                         race.winner_reason = "all probe runs ended without success"
                         log(
                             f"::warning::All probe runs failed/cancelled for "
@@ -485,10 +561,10 @@ def select_macos_runners(
 
         # 3. Any still-unresolved races hit timeout -> cancel all pending probes
         #    (including the fallback pool's probe so it won't compete with the
-        #    actual build job) and fall back to the primary candidate.
+        #    actual build job) and fall back to a rotated eligible candidate.
         for race in active_races:
             if race.winner is None:
-                race.winner = race.spec.fallback_runner
+                race.winner = race.select_fallback_runner()
                 race.winner_reason = f"timed out after {timeout_seconds:g}s"
                 race.cancel_all_probes = True
                 log(
@@ -611,6 +687,12 @@ def main(argv: list[str] | None = None) -> int:
         default="macos",
         help="Output variable name written to --github-output (default: macos).",
     )
+    parser.add_argument(
+        "--fallback-seed",
+        type=int,
+        default=None,
+        help="Optional integer seed for rotating fallback runner selection.",
+    )
     args = parser.parse_args(argv)
 
     specs = parse_target_specs(args.targets)
@@ -621,14 +703,24 @@ def main(argv: list[str] | None = None) -> int:
             write_github_output(args.github_output, args.output_name, compact)
         return 0
 
+    fallback_seed = (
+        args.fallback_seed
+        if args.fallback_seed is not None
+        else derive_fallback_seed(request_prefix=args.request_prefix, env=os.environ)
+    )
+
     if not args.repo:
         print(
             "::warning::Missing repository (--repo or GITHUB_REPOSITORY); "
-            "falling back to primary macOS runner pools.",
+            "falling back to rotated macOS runner pools.",
             file=sys.stderr,
         )
         resolved = [
-            TargetRace(spec=spec, request_id="fallback").resolved_entry()
+            TargetRace(
+                spec=spec,
+                request_id="fallback",
+                fallback_seed=fallback_seed,
+            ).resolved_entry()
             for spec in specs
         ]
     else:
@@ -644,6 +736,7 @@ def main(argv: list[str] | None = None) -> int:
                 request_prefix=args.request_prefix,
                 timeout_seconds=args.timeout_seconds,
                 poll_interval_seconds=args.poll_interval_seconds,
+                fallback_seed=fallback_seed,
             )
         except ProbeInterrupted:
             return 130
