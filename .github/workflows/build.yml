@@ -324,7 +324,7 @@ jobs:
     needs: [plan]
     if: needs.plan.outputs.macos_targets != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       actions: write
       contents: read
@@ -349,7 +349,7 @@ jobs:
             --repo "$REPO" \
             --targets "$MACOS_TARGETS" \
             --request-prefix "build-${RUN_ID}-${RUN_ATTEMPT}" \
-            --timeout-seconds 90 \
+            --timeout-seconds 240 \
             --output-name macos
 
   # macOS legs. A push carries one leg (arm64); a dispatch may carry both, and
