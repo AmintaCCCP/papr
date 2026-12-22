@@ -417,6 +417,8 @@
     "historyLoadError": "Couldn’t load history",
     "generateNew": "Generate new briefing",
     "deletedToast": "Briefing deleted",
+    "resurfaceToggle": "Resurface",
+    "resurfaceHint": "Include up to 3 due or older highlights in an Old Knowledge Resurface section",
     "weekdays": {
       "sun": "Sun",
       "mon": "Mon",
@@ -1194,7 +1196,9 @@
         "endpoint": "Server endpoint",
         "collection": "Collection",
         "userId": "User ID",
-        "vaultPath": "Vault path"
+        "vaultPath": "Vault path",
+        "deckName": "Deck name",
+        "noteType": "Note type"
       },
       "cubox": {
         "name": "Cubox",
@@ -1235,7 +1239,12 @@
         "name": "Eagle",
         "desc": "Save images to Eagle"
       },
-      "eagleHint": "Sends images to the local Eagle app (default http://localhost:41595). Leave Server endpoint empty to use the default port."
+      "eagleHint": "Sends images to the local Eagle app (default http://localhost:41595). Leave Server endpoint empty to use the default port.",
+      "ankiconnect": {
+        "name": "AnkiConnect",
+        "desc": "Export highlights as Anki flashcards"
+      },
+      "ankiconnectHint": "Connects to local Anki desktop via the AnkiConnect add-on (default http://127.0.0.1:8765, deck Papr, note type Basic)."
     },
     "parsers": {
       "title": "Built-in parsers",
@@ -1799,6 +1808,7 @@
     "groupLabel": "Group highlights",
     "groupRecent": "Recent",
     "groupByArticle": "By article",
+    "groupReview": "Review",
     "filterByColor": "Filter by color",
     "allColors": "All",
     "notesOnly": "With notes",
@@ -1821,10 +1831,33 @@
     "exportCopy": "Copy Markdown",
     "exportSave": "Save as .md file…",
     "exportObsidian": "Send to Obsidian vault",
+    "exportAnki": "Export to Anki",
     "exportCopied": "Copied {{count}} highlights as Markdown",
     "exportSaved": "Saved {{count}} highlights to Markdown",
     "exportObsidianDone": "Exported {{count}} highlights to {{file}}",
+    "exportAnkiDone": "Exported {{added}} cards to Anki",
+    "exportAnkiDoneWithDuplicates": "Exported {{added}} cards to Anki ({{duplicates}} duplicate skipped)",
     "obsidianNoVault": "Configure your Obsidian vault path in Settings → Integrations first",
+    "ankiNotEnabled": "Enable AnkiConnect in Settings → Integrations first",
+    "randomWalkTitle": "Random Walk",
+    "randomWalkShuffle": "Shuffle",
+    "reviewDueCount": "{{count}} due",
+    "reviewDoneCount": "{{count}} reviewed",
+    "reviewPromptWithNote": "Recall your note and key takeaway before revealing.",
+    "reviewPromptNoNote": "Recall the context and why this passage stood out.",
+    "reviewReveal": "Show answer",
+    "reviewNoNoteSaved": "No note saved for this highlight.",
+    "reviewRateLabel": "Rate your recall",
+    "reviewAgain": "Again",
+    "reviewHard": "Hard",
+    "reviewGood": "Good",
+    "reviewEasy": "Easy",
+    "reviewCaughtUpTitle": "All caught up",
+    "reviewCaughtUpHint": "No highlights are due for review right now. Check back later or browse your library.",
+    "suspendReview": "Suspend",
+    "resumeReview": "Resume review",
+    "reviewSuspendedToast": "Highlight suspended from review",
+    "reviewResumedToast": "Highlight returned to review queue",
     "loadError": "Couldn't load highlights",
     "jumpNotFound": "Highlighted passage is not in the current article text",
     "emptyTitle": "No highlights yet",

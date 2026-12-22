@@ -21,7 +21,32 @@ const h = vi.hoisted(() => ({
   updateHighlightNote: vi.fn(async () => {}),
   setHighlightColor: vi.fn(async () => {}),
   deleteHighlight: vi.fn(async () => {}),
+  reviewHighlight: vi.fn(async (id: number) => ({
+    id,
+    articleId: 10,
+    quote: "Warm paper surfaces keep focus on the prose.",
+    prefix: "",
+    suffix: "",
+    textOffset: 10,
+    color: "yellow",
+    note: "Key design principle",
+    createdAt: "2026-12-18T10:00:00Z",
+    stability: 3.12,
+    difficulty: 7.21,
+    reps: 1,
+    lapses: 0,
+    state: "review",
+    lastReviewedAt: "2026-12-22T09:00:00Z",
+    dueAt: "2099-01-01T00:00:00Z",
+    reviewSuspended: false,
+  })),
+  setHighlightReviewSuspended: vi.fn(async () => {}),
   exportHighlightsObsidian: vi.fn(async () => "Papr Highlights 2026-12-19.md"),
+  exportHighlightsAnkiConnect: vi.fn(async () => ({
+    added: 1,
+    duplicates: 1,
+    total: 2,
+  })),
   saveTextFile: vi.fn(async () => true),
 }));
 
@@ -34,7 +59,10 @@ vi.mock("../api", async (importOriginal) => {
     updateHighlightNote: h.updateHighlightNote,
     setHighlightColor: h.setHighlightColor,
     deleteHighlight: h.deleteHighlight,
+    reviewHighlight: h.reviewHighlight,
+    setHighlightReviewSuspended: h.setHighlightReviewSuspended,
     exportHighlightsObsidian: h.exportHighlightsObsidian,
+    exportHighlightsAnkiConnect: h.exportHighlightsAnkiConnect,
   };
 });
 
@@ -96,9 +124,16 @@ beforeEach(async () => {
   h.updateHighlightNote.mockReset().mockResolvedValue(undefined);
   h.setHighlightColor.mockReset().mockResolvedValue(undefined);
   h.deleteHighlight.mockReset().mockResolvedValue(undefined);
+  h.reviewHighlight.mockClear();
+  h.setHighlightReviewSuspended.mockReset().mockResolvedValue(undefined);
   h.exportHighlightsObsidian
     .mockReset()
     .mockResolvedValue("Papr Highlights 2026-12-19.md");
+  h.exportHighlightsAnkiConnect.mockReset().mockResolvedValue({
+    added: 1,
+    duplicates: 1,
+    total: 2,
+  });
   h.saveTextFile.mockReset().mockResolvedValue(true);
   useUi.setState({
     highlightsOpen: true,
@@ -239,6 +274,93 @@ describe("HighlightsView", () => {
         expect.stringMatching(/\.md$/),
         expect.stringContaining("Papr Highlights"),
       ),
+    );
+  });
+
+  it("shows Random Walk card with shuffle and supports Review mode with Space reveal, 1-4 rating, and Suspend", async () => {
+    const onToast = vi.fn();
+    renderView(onToast);
+    await waitFor(() => expect(screen.getByText("Random Walk")).toBeTruthy());
+
+    // Shuffle Random Walk card on demand
+    const walkCard = document.querySelector(".hl-walk-card");
+    expect(walkCard?.textContent).toContain(
+      "Warm paper surfaces keep focus on the prose.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Shuffle" }));
+    expect(walkCard?.textContent).toContain(
+      "SQLite WAL mode keeps reads non-blocking.",
+    );
+
+    // Switch to Review tab (due count badge shows 2)
+    const reviewTab = screen.getByRole("button", { name: /Review/ });
+    expect(reviewTab.textContent).toContain("2");
+    fireEvent.click(reviewTab);
+
+    // Note is hidden before reveal
+    expect(screen.queryByText("Key design principle")).toBeNull();
+
+    // Press Space to reveal answer
+    fireEvent.keyDown(window, { key: " ", code: "Space" });
+    await waitFor(() =>
+      expect(screen.getByText("Key design principle")).toBeTruthy(),
+    );
+
+    // Press 3 (Good) to rate and advance the queue
+    fireEvent.keyDown(window, { key: "3" });
+    await waitFor(() =>
+      expect(h.reviewHighlight).toHaveBeenCalledWith(1, "good"),
+    );
+
+    // Second card is now shown; suspend it
+    await waitFor(() =>
+      expect(
+        screen.getByText("SQLite WAL mode keeps reads non-blocking."),
+      ).toBeTruthy(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Suspend" }));
+    await waitFor(() =>
+      expect(h.setHighlightReviewSuspended).toHaveBeenCalledWith(2, true),
+    );
+    await waitFor(() => expect(screen.getByText("All caught up")).toBeTruthy());
+  });
+
+  it("exports highlights to AnkiConnect and reports added and duplicate counts", async () => {
+    h.getSetting.mockResolvedValue(
+      JSON.stringify({
+        builtins: {
+          ankiconnect: {
+            enabled: true,
+            endpoint: "http://127.0.0.1:8765",
+            deckName: "Reading",
+            noteType: "Basic",
+          },
+        },
+      }),
+    );
+
+    const onToast = vi.fn();
+    renderView(onToast);
+    await waitFor(() => expect(screen.getByText("Export (2)")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Export (2)" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Export to Anki" }));
+
+    await waitFor(() =>
+      expect(h.exportHighlightsAnkiConnect).toHaveBeenCalledWith(
+        expect.objectContaining({
+          endpoint: "http://127.0.0.1:8765",
+          deckName: "Reading",
+          noteType: "Basic",
+          highlights: expect.arrayContaining([
+            expect.objectContaining({ id: 1 }),
+            expect.objectContaining({ id: 2 }),
+          ]),
+        }),
+      ),
+    );
+    expect(onToast).toHaveBeenCalledWith(
+      "Exported 1 cards to Anki (1 duplicate skipped)",
     );
   });
 });
