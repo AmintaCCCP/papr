@@ -23,6 +23,45 @@ use tauri_plugin_opener::OpenerExt;
 
 // ─────────────────────────── configuration ───────────────────────────
 
+/// Optional Notion database property names mapped from Papr article fields.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotionFieldMapping {
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub author: Option<String>,
+    pub published_at: Option<String>,
+    pub summary: Option<String>,
+    pub feed_title: Option<String>,
+    pub tags: Option<String>,
+}
+
+/// One property exposed by a Notion database schema.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotionDatabaseProperty {
+    pub name: String,
+    pub prop_type: String,
+}
+
+/// Summary of a Notion database returned by `list_notion_databases`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotionDatabaseInfo {
+    pub id: String,
+    pub title: String,
+    pub properties: Vec<NotionDatabaseProperty>,
+}
+
+/// Summary of a SiYuan notebook returned by `list_siyuan_notebooks`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SiYuanNotebook {
+    pub id: String,
+    pub name: String,
+    pub closed: bool,
+}
+
 /// The fields one invocation needs. Built-ins use disjoint subsets (e.g. Cubox
 /// only `api_url`); custom integrations use `method` / `url` / `headers` /
 /// `body` or `scheme`. Unused fields are simply absent — the frontend sends
@@ -32,12 +71,12 @@ use tauri_plugin_opener::OpenerExt;
 pub struct IntegrationConfig {
     /// Cubox: the personal API URL copied from Cubox's extension settings.
     pub api_url: Option<String>,
-    /// Readwise / Outline / Readeck / Zotero access token.
+    /// Readwise / Outline / Readeck / Zotero / Notion / SiYuan access token.
     pub token: Option<String>,
     /// Instapaper credentials (HTTP Basic).
     pub username: Option<String>,
     pub password: Option<String>,
-    /// Outline / Readeck server root (e.g. `https://wiki.example.com/api`).
+    /// Outline / Readeck / Eagle / SiYuan server root (e.g. `https://wiki.example.com/api`).
     pub endpoint: Option<String>,
     /// Outline collection — a UUID or a collection name resolved on the fly.
     pub collection: Option<String>,
@@ -45,6 +84,14 @@ pub struct IntegrationConfig {
     pub user_id: Option<String>,
     /// Obsidian: absolute path of the target vault directory.
     pub vault_path: Option<String>,
+    /// Notion: target database ID.
+    pub database_id: Option<String>,
+    /// Notion: article-field to database-property name mapping.
+    pub field_mapping: Option<NotionFieldMapping>,
+    /// SiYuan: target notebook ID.
+    pub notebook_id: Option<String>,
+    /// SiYuan: optional document folder path inside the notebook (e.g. `/Papr`).
+    pub folder_path: Option<String>,
     /// Custom webhook: method, URL template, headers, body template.
     pub method: Option<String>,
     pub url: Option<String>,
@@ -84,14 +131,15 @@ pub(crate) async fn run_integration_with_state(
     article_id: i64,
     open_scheme_locally: bool,
 ) -> AppResult<RunOutcome> {
-    // Load the article (plus its feed's URL and highlights for the Obsidian
-    // note) behind a short-lived read; the network work below needs none.
-    let is_obsidian = kind == "obsidian";
+    // Load the article (plus its feed's URL and highlights for note-taking
+    // connectors: Obsidian, Notion, and SiYuan) behind a short-lived read;
+    // the network work below needs none.
+    let load_note_context = matches!(kind.as_str(), "obsidian" | "notion" | "siyuan");
     let (mut article, feed_url, highlights) = state
         .db
         .read(move |conn| -> AppResult<_> {
             let article = crate::db::get_article(conn, article_id)?;
-            let feed_url = match is_obsidian {
+            let feed_url = match load_note_context {
                 true => crate::db::list_feeds(conn).ok().and_then(|feeds| {
                     feeds
                         .into_iter()
@@ -100,7 +148,7 @@ pub(crate) async fn run_integration_with_state(
                 }),
                 false => None,
             };
-            let highlights = match is_obsidian {
+            let highlights = match load_note_context {
                 true => crate::db::list_highlights(conn, article_id).unwrap_or_default(),
                 false => Vec::new(),
             };
@@ -659,6 +707,8 @@ async fn dispatch(
         "readeck" => readeck(client, config, ctx).await,
         "zotero" => zotero(client, config, use_ai_summary, ctx).await,
         "obsidian" => obsidian(config, use_ai_summary, ctx).await,
+        "notion" => notion(client, config, use_ai_summary, ctx).await,
+        "siyuan" => siyuan(client, config, use_ai_summary, ctx).await,
         "eagle" => eagle(client, config, ctx).await,
         "webhook" => webhook(client, config, use_ai_summary, ctx).await,
         "urlScheme" => url_scheme(app, config, use_ai_summary, ctx, open_scheme_locally),
@@ -689,7 +739,9 @@ struct ArticleContext {
     /// Lead/hero image URL on the article row, if any (used by Eagle when the
     /// body omits the hero image).
     image_url: Option<String>,
-    /// Saved highlights for this article in reading order (Obsidian export).
+    /// Tag names attached to the article (used by Notion tags mapping).
+    tags: Vec<String>,
+    /// Saved highlights for this article in reading order (Obsidian / Notion / SiYuan).
     highlights: Vec<Highlight>,
 }
 
@@ -731,6 +783,7 @@ impl ArticleContext {
             feed_title: article.feed_title,
             feed_url,
             image_url: article.image_url.filter(|u| !u.trim().is_empty()),
+            tags: article.tags.into_iter().map(|t| t.name).collect(),
             highlights,
         })
     }
@@ -1987,6 +2040,998 @@ pub async fn save_images_to_eagle(
     Ok(valid.len())
 }
 
+// ─────────────────────────── Notion ───────────────────────────
+
+const NOTION_API_BASE: &str = "https://api.notion.com/v1";
+const NOTION_API_VERSION: &str = "2022-06-28";
+const NOTION_TIMEOUT_SECS: u64 = 20;
+/// Notion enforces a 2000-character limit per rich_text text object; chunk at
+/// 1900 Unicode scalar values to keep UTF-16 length safely within bounds.
+const NOTION_MAX_RICH_TEXT_CHARS: usize = 1900;
+/// Notion enforces at most 100 children blocks per page creation or block append call.
+const NOTION_MAX_CHILDREN_PER_REQUEST: usize = 100;
+/// Notion enforces at most 100 rich_text segments per block.
+const NOTION_MAX_RICH_TEXT_SEGMENTS: usize = 100;
+/// Maximum number of retries on HTTP 429 rate-limit responses.
+const NOTION_MAX_RATE_LIMIT_RETRIES: usize = 2;
+
+/// Split text into chunks of at most `max_chars` Unicode scalar values,
+/// preferring whitespace boundaries when splitting long paragraphs.
+fn notion_chunk_text(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let max_chars = max_chars.max(1);
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut split_byte = rest.len();
+        let mut last_ws_byte = None;
+        for (char_count, (idx, ch)) in rest.char_indices().enumerate() {
+            if char_count == max_chars {
+                split_byte = idx;
+                break;
+            }
+            if ch.is_whitespace() && char_count >= max_chars / 2 {
+                last_ws_byte = Some(idx + ch.len_utf8());
+            }
+        }
+        if split_byte < rest.len() {
+            let cut = last_ws_byte.unwrap_or(split_byte);
+            let (head, tail) = rest.split_at(cut);
+            chunks.push(head.to_string());
+            rest = tail;
+        } else {
+            chunks.push(rest.to_string());
+            break;
+        }
+    }
+    chunks
+}
+
+/// Convert plain text into a Notion `rich_text` array, respecting the 2000-char
+/// text object limit.
+fn notion_rich_text(text: &str) -> Vec<Value> {
+    notion_chunk_text(text, NOTION_MAX_RICH_TEXT_CHARS)
+        .into_iter()
+        .map(|chunk| json!({ "type": "text", "text": { "content": chunk } }))
+        .collect()
+}
+
+/// Build one or more Notion blocks of `block_type` for `text`, splitting into
+/// multiple blocks if `rich_text` would exceed Notion's 100-segment limit.
+fn push_notion_text_blocks(out: &mut Vec<Value>, block_type: &str, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let segments = notion_rich_text(trimmed);
+    for group in segments.chunks(NOTION_MAX_RICH_TEXT_SEGMENTS) {
+        out.push(json!({
+            "object": "block",
+            "type": block_type,
+            block_type: {
+                "rich_text": group
+            }
+        }));
+    }
+}
+
+/// Strip leading YAML frontmatter (`---\n...\n---\n`) if present so highlight
+/// exports don't dump raw frontmatter lines into Notion page bodies.
+fn strip_yaml_frontmatter(md: &str) -> &str {
+    let normalized = md.strip_prefix("\u{feff}").unwrap_or(md);
+    if !normalized.starts_with("---\n") && !normalized.starts_with("---\r\n") {
+        return md;
+    }
+    let after_open = if let Some(s) = normalized.strip_prefix("---\r\n") {
+        s
+    } else if let Some(s) = normalized.strip_prefix("---\n") {
+        s
+    } else {
+        return md;
+    };
+    if let Some(end) = after_open.find("\n---") {
+        let rest = &after_open[end + 4..];
+        if let Some(after) = rest.strip_prefix("\r\n") {
+            return after;
+        }
+        if let Some(after) = rest.strip_prefix('\n') {
+            return after;
+        }
+        if rest.is_empty() {
+            return "";
+        }
+    }
+    md
+}
+
+/// Convert Markdown into Notion API block objects, splitting long paragraphs
+/// and code blocks to obey Notion's rich_text limits.
+fn markdown_to_notion_blocks(markdown: &str) -> Vec<Value> {
+    let body = strip_yaml_frontmatter(markdown);
+    let mut blocks = Vec::new();
+    let mut para_buf: Vec<String> = Vec::new();
+    let mut in_code = false;
+    let mut code_lines: Vec<String> = Vec::new();
+
+    let flush_para = |buf: &mut Vec<String>, out: &mut Vec<Value>| {
+        if !buf.is_empty() {
+            let joined = buf.join("\n");
+            push_notion_text_blocks(out, "paragraph", &joined);
+            buf.clear();
+        }
+    };
+
+    for raw_line in body.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+
+        if trimmed.starts_with("```") {
+            flush_para(&mut para_buf, &mut blocks);
+            if in_code {
+                let code_text = code_lines.join("\n");
+                let segments = notion_rich_text(&code_text);
+                if segments.is_empty() {
+                    blocks.push(json!({
+                        "object": "block",
+                        "type": "code",
+                        "code": { "rich_text": [], "language": "plain text" }
+                    }));
+                } else {
+                    for group in segments.chunks(NOTION_MAX_RICH_TEXT_SEGMENTS) {
+                        blocks.push(json!({
+                            "object": "block",
+                            "type": "code",
+                            "code": { "rich_text": group, "language": "plain text" }
+                        }));
+                    }
+                }
+                code_lines.clear();
+                in_code = false;
+            } else {
+                in_code = true;
+            }
+            continue;
+        }
+
+        if in_code {
+            code_lines.push(line.to_string());
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            flush_para(&mut para_buf, &mut blocks);
+            continue;
+        }
+
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            flush_para(&mut para_buf, &mut blocks);
+            blocks.push(json!({
+                "object": "block",
+                "type": "divider",
+                "divider": {}
+            }));
+            continue;
+        }
+
+        if let Some(h3) = trimmed.strip_prefix("### ") {
+            flush_para(&mut para_buf, &mut blocks);
+            push_notion_text_blocks(&mut blocks, "heading_3", h3);
+            continue;
+        }
+        if let Some(h2) = trimmed.strip_prefix("## ") {
+            flush_para(&mut para_buf, &mut blocks);
+            push_notion_text_blocks(&mut blocks, "heading_2", h2);
+            continue;
+        }
+        if let Some(h1) = trimmed.strip_prefix("# ") {
+            flush_para(&mut para_buf, &mut blocks);
+            push_notion_text_blocks(&mut blocks, "heading_1", h1);
+            continue;
+        }
+        if let Some(quote) = trimmed.strip_prefix("> ") {
+            flush_para(&mut para_buf, &mut blocks);
+            push_notion_text_blocks(&mut blocks, "quote", quote);
+            continue;
+        }
+        if trimmed == ">" {
+            flush_para(&mut para_buf, &mut blocks);
+            continue;
+        }
+        if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            flush_para(&mut para_buf, &mut blocks);
+            push_notion_text_blocks(&mut blocks, "bulleted_list_item", item);
+            continue;
+        }
+        // Numbered list item: `1. text`
+        if let Some(dot_idx) = trimmed.find(". ") {
+            let prefix = &trimmed[..dot_idx];
+            if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
+                flush_para(&mut para_buf, &mut blocks);
+                push_notion_text_blocks(&mut blocks, "numbered_list_item", &trimmed[dot_idx + 2..]);
+                continue;
+            }
+        }
+
+        para_buf.push(line.to_string());
+    }
+
+    if in_code && !code_lines.is_empty() {
+        let code_text = code_lines.join("\n");
+        for group in notion_rich_text(&code_text).chunks(NOTION_MAX_RICH_TEXT_SEGMENTS) {
+            blocks.push(json!({
+                "object": "block",
+                "type": "code",
+                "code": { "rich_text": group, "language": "plain text" }
+            }));
+        }
+    }
+    flush_para(&mut para_buf, &mut blocks);
+    blocks
+}
+
+/// Sanitize a Notion select / multi_select option name (Notion forbids commas).
+fn sanitize_notion_select_option(raw: &str) -> Option<String> {
+    let cleaned = raw.replace(',', " ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(trimmed, 100))
+    }
+}
+
+/// Encode a single Notion property value matching the column's declared type
+/// (or a sensible default when the schema type is unknown).
+fn encode_notion_property(
+    prop_type: &str,
+    value: &str,
+    multi_values: Option<&[String]>,
+) -> Option<Value> {
+    match prop_type {
+        "title" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(json!({ "title": notion_rich_text(trimmed) }))
+        }
+        "url" => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(json!({ "url": trimmed }))
+        }
+        "date" => {
+            let iso = naive_iso(value).or_else(|| {
+                let t = value.trim();
+                if t.len() >= 10 && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-' {
+                    Some(t[..10].to_string())
+                } else {
+                    None
+                }
+            })?;
+            Some(json!({ "date": { "start": iso } }))
+        }
+        "select" => {
+            let opt = sanitize_notion_select_option(value)?;
+            Some(json!({ "select": { "name": opt } }))
+        }
+        "multi_select" => {
+            let items: Vec<Value> = if let Some(list) = multi_values {
+                list.iter()
+                    .filter_map(|v| sanitize_notion_select_option(v))
+                    .map(|name| json!({ "name": name }))
+                    .collect()
+            } else {
+                sanitize_notion_select_option(value)
+                    .into_iter()
+                    .map(|name| json!({ "name": name }))
+                    .collect()
+            };
+            if items.is_empty() {
+                return None;
+            }
+            Some(json!({ "multi_select": items }))
+        }
+        // Default to rich_text for `rich_text` and any other text-like property.
+        _ => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut segs = notion_rich_text(trimmed);
+            segs.truncate(NOTION_MAX_RICH_TEXT_SEGMENTS);
+            Some(json!({ "rich_text": segs }))
+        }
+    }
+}
+
+/// Values available for Notion database property mapping.
+struct NotionArticleFields<'a> {
+    title: &'a str,
+    url: Option<&'a str>,
+    author: Option<&'a str>,
+    published_at: Option<&'a str>,
+    summary: Option<&'a str>,
+    feed_title: Option<&'a str>,
+    tags: &'a [String],
+}
+
+/// Build the Notion `properties` object for `POST /v1/pages`, honoring the
+/// user's `NotionFieldMapping` and the target database schema when available.
+fn build_notion_properties(
+    fields: &NotionArticleFields<'_>,
+    mapping: Option<&NotionFieldMapping>,
+    schema: Option<&std::collections::HashMap<String, String>>,
+) -> Value {
+    let mut props = serde_json::Map::new();
+
+    // Determine the title property name: mapped title (if valid) → schema's
+    // title-typed column → "Name" fallback.
+    let schema_title_col = schema.and_then(|s| {
+        s.iter()
+            .find(|(_, ty)| ty.as_str() == "title")
+            .map(|(name, _)| name.clone())
+    });
+    let title_col = mapping
+        .and_then(|m| m.title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|name| match schema {
+            Some(s) => s.get(*name).is_some_and(|ty| ty == "title"),
+            None => true,
+        })
+        .map(String::from)
+        .or(schema_title_col)
+        .unwrap_or_else(|| "Name".to_string());
+
+    let title_text = non_empty(fields.title).unwrap_or_else(|| "Untitled".to_string());
+    if let Some(val) = encode_notion_property("title", &title_text, None) {
+        props.insert(title_col.clone(), val);
+    }
+
+    let Some(m) = mapping else {
+        return Value::Object(props);
+    };
+
+    let mut insert_mapped = |mapped_name: Option<&str>,
+                             default_type: &str,
+                             value: Option<&str>,
+                             multi: Option<&[String]>| {
+        let Some(col) = mapped_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if col == title_col {
+            return;
+        }
+        let prop_type = match schema {
+            Some(s) => match s.get(col) {
+                Some(ty) => ty.as_str(),
+                // Skip columns that do not exist in the target database.
+                None => return,
+            },
+            None => default_type,
+        };
+        if prop_type == "title" {
+            return;
+        }
+        let text_val = value.unwrap_or("");
+        if let Some(encoded) = encode_notion_property(prop_type, text_val, multi) {
+            props.insert(col.to_string(), encoded);
+        }
+    };
+
+    insert_mapped(m.url.as_deref(), "url", fields.url, None);
+    insert_mapped(m.author.as_deref(), "rich_text", fields.author, None);
+    insert_mapped(m.published_at.as_deref(), "date", fields.published_at, None);
+    insert_mapped(m.summary.as_deref(), "rich_text", fields.summary, None);
+    insert_mapped(
+        m.feed_title.as_deref(),
+        "rich_text",
+        fields.feed_title,
+        None,
+    );
+    if !fields.tags.is_empty() {
+        let joined = fields.tags.join(", ");
+        insert_mapped(
+            m.tags.as_deref(),
+            "multi_select",
+            Some(&joined),
+            Some(fields.tags),
+        );
+    }
+
+    Value::Object(props)
+}
+
+/// Extract a human-readable error message from a Notion error response without
+/// echoing any credentials, URLs, or headers.
+fn parse_notion_error_message(body: &str, status: reqwest::StatusCode) -> String {
+    if let Some(v) = parse_json(body) {
+        if let Some(msg) = v.get("message").and_then(Value::as_str) {
+            let trimmed = msg.trim();
+            if !trimmed.is_empty() {
+                return format!("HTTP {}: {}", status.as_u16(), truncate_chars(trimmed, 200));
+            }
+        }
+    }
+    let snippet = response_snippet(body);
+    if snippet.is_empty() {
+        format!("HTTP {}", status.as_u16())
+    } else {
+        format!("HTTP {}: {snippet}", status.as_u16())
+    }
+}
+
+/// Execute a Notion API JSON request with bounded retry on HTTP 429 rate limits.
+async fn notion_api_request(
+    client: &Client,
+    method: Method,
+    path: &str,
+    token: &str,
+    payload: Option<&Value>,
+) -> AppResult<Value> {
+    let url = format!("{NOTION_API_BASE}{path}");
+    for attempt in 0..=NOTION_MAX_RATE_LIMIT_RETRIES {
+        let mut req = client
+            .request(method.clone(), &url)
+            .header("Authorization", format!("Bearer {token}"))
+            .header("Notion-Version", NOTION_API_VERSION)
+            .timeout(std::time::Duration::from_secs(NOTION_TIMEOUT_SECS));
+        if let Some(body) = payload {
+            req = req.header(CONTENT_TYPE, "application/json").json(body);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| AppError::coded_detail("notionFailed", describe_reqwest_error(&e)))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_after_secs = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 5);
+            if attempt < NOTION_MAX_RATE_LIMIT_RETRIES {
+                tokio::time::sleep(std::time::Duration::from_secs(retry_after_secs)).await;
+                continue;
+            }
+            return Err(AppError::code("notionRateLimited"));
+        }
+        let body = read_body_capped(resp).await?;
+        if !status.is_success() {
+            return Err(AppError::coded_detail(
+                "notionFailed",
+                parse_notion_error_message(&body, status),
+            ));
+        }
+        return parse_json(&body).ok_or_else(|| {
+            AppError::coded_detail("notionFailed", "Notion returned a non-JSON response")
+        });
+    }
+    Err(AppError::code("notionRateLimited"))
+}
+
+/// Extract plain title text from a Notion `title` rich-text array.
+fn notion_extract_title(title_arr: Option<&Value>) -> String {
+    title_arr
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("plain_text").and_then(Value::as_str))
+                .collect::<String>()
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Untitled database".to_string())
+}
+
+/// Parse a Notion database object into `(name -> property_type)` map.
+fn parse_notion_database_schema(db: &Value) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    if let Some(props) = db.get("properties").and_then(Value::as_object) {
+        for (name, def) in props {
+            if let Some(ty) = def.get("type").and_then(Value::as_str) {
+                map.insert(name.clone(), ty.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Create a Notion page in `database_id` with `properties` and chunked `blocks`.
+/// Returns the created page URL when present.
+async fn create_notion_page(
+    client: &Client,
+    token: &str,
+    database_id: &str,
+    properties: Value,
+    blocks: Vec<Value>,
+) -> AppResult<Option<String>> {
+    let mut iter = blocks.chunks(NOTION_MAX_CHILDREN_PER_REQUEST);
+    let first_batch = iter.next().unwrap_or(&[]);
+
+    let payload = json!({
+        "parent": { "database_id": database_id },
+        "properties": properties,
+        "children": first_batch,
+    });
+    let created = notion_api_request(client, Method::POST, "/pages", token, Some(&payload)).await?;
+    let page_url = created
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if let Some(page_id) = created.get("id").and_then(Value::as_str) {
+        let encoded_id: String = utf8_percent_encode(page_id, NON_ALPHANUMERIC).to_string();
+        let append_path = format!("/blocks/{encoded_id}/children");
+        for batch in iter {
+            let append_payload = json!({ "children": batch });
+            notion_api_request(
+                client,
+                Method::PATCH,
+                &append_path,
+                token,
+                Some(&append_payload),
+            )
+            .await?;
+        }
+    }
+
+    Ok(page_url)
+}
+
+/// Notion built-in integration — creates a page in the configured database with
+/// mapped properties, chunked article body blocks, and saved highlights.
+async fn notion(
+    client: &Client,
+    config: &IntegrationConfig,
+    use_ai_summary: bool,
+    ctx: &ArticleContext,
+) -> AppResult<Option<String>> {
+    let token = config
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::code("noNotionToken"))?;
+    let database_id = config
+        .database_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::code("noNotionPage"))?;
+
+    let encoded_db: String = utf8_percent_encode(database_id, NON_ALPHANUMERIC).to_string();
+    let db_schema = notion_api_request(
+        client,
+        Method::GET,
+        &format!("/databases/{encoded_db}"),
+        token,
+        None,
+    )
+    .await
+    .ok()
+    .map(|db| parse_notion_database_schema(&db));
+
+    let description = ctx.description_with(use_ai_summary);
+    let author_val = non_empty(&ctx.author);
+    let summary_val = non_empty(&description);
+    let feed_title_val = non_empty(&ctx.feed_title);
+    let fields = NotionArticleFields {
+        title: &ctx.title,
+        url: Some(&ctx.url),
+        author: author_val.as_deref(),
+        published_at: ctx.published_at.as_deref(),
+        summary: summary_val.as_deref(),
+        feed_title: feed_title_val.as_deref(),
+        tags: &ctx.tags,
+    };
+    let properties =
+        build_notion_properties(&fields, config.field_mapping.as_ref(), db_schema.as_ref());
+
+    let mut body_md = ctx.markdown.clone();
+    if !ctx.highlights.is_empty() {
+        body_md.push_str("\n\n## Highlights\n");
+        for hl in &ctx.highlights {
+            body_md.push('\n');
+            for line in hl.quote.lines() {
+                body_md.push_str("> ");
+                body_md.push_str(line);
+                body_md.push('\n');
+            }
+            let trimmed_note = hl.note.trim();
+            if !trimmed_note.is_empty() {
+                body_md.push('\n');
+                body_md.push_str(trimmed_note);
+                body_md.push('\n');
+            }
+        }
+    }
+
+    let blocks = markdown_to_notion_blocks(&body_md);
+    create_notion_page(client, token, database_id, properties, blocks).await
+}
+
+/// Discover Notion databases accessible to the user's integration token.
+#[tauri::command]
+pub async fn list_notion_databases(
+    state: State<'_, AppState>,
+    token: String,
+) -> AppResult<Vec<NotionDatabaseInfo>> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(AppError::code("noNotionToken"));
+    }
+    let client = state.http();
+    let payload = json!({
+        "filter": { "value": "database", "property": "object" },
+        "page_size": 50
+    });
+    let resp = notion_api_request(&client, Method::POST, "/search", token, Some(&payload)).await?;
+    let mut out = Vec::new();
+    if let Some(results) = resp.get("results").and_then(Value::as_array) {
+        for item in results {
+            let Some(id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let title = notion_extract_title(item.get("title"));
+            let mut properties: Vec<NotionDatabaseProperty> = parse_notion_database_schema(item)
+                .into_iter()
+                .map(|(name, prop_type)| NotionDatabaseProperty { name, prop_type })
+                .collect();
+            properties.sort_by(|a, b| a.name.cmp(&b.name));
+            out.push(NotionDatabaseInfo {
+                id: id.to_string(),
+                title,
+                properties,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Export formatted highlights Markdown to a Notion database as a new page.
+#[tauri::command]
+pub async fn export_highlights_notion(
+    state: State<'_, AppState>,
+    token: String,
+    database_id: String,
+    title: String,
+    content: String,
+    url: Option<String>,
+    field_mapping: Option<NotionFieldMapping>,
+) -> AppResult<RunOutcome> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(AppError::code("noNotionToken"));
+    }
+    let database_id = database_id.trim();
+    if database_id.is_empty() {
+        return Err(AppError::code("noNotionPage"));
+    }
+    let client = state.http();
+    let encoded_db: String = utf8_percent_encode(database_id, NON_ALPHANUMERIC).to_string();
+    let db_schema = notion_api_request(
+        &client,
+        Method::GET,
+        &format!("/databases/{encoded_db}"),
+        token,
+        None,
+    )
+    .await
+    .ok()
+    .map(|db| parse_notion_database_schema(&db));
+
+    let tags = vec!["papr".to_string(), "highlights".to_string()];
+    let title_val = non_empty(&title);
+    let fields = NotionArticleFields {
+        title: title_val.as_deref().unwrap_or("Papr Highlights"),
+        url: url.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        author: None,
+        published_at: None,
+        summary: None,
+        feed_title: None,
+        tags: &tags,
+    };
+    let properties = build_notion_properties(&fields, field_mapping.as_ref(), db_schema.as_ref());
+    let blocks = markdown_to_notion_blocks(&content);
+    let page_url = create_notion_page(&client, token, database_id, properties, blocks).await?;
+    Ok(RunOutcome { url: page_url })
+}
+
+// ─────────────────────────── SiYuan Note ───────────────────────────
+
+/// Default local HTTP API origin exposed by SiYuan Note.
+const SIYUAN_DEFAULT_ENDPOINT: &str = "http://127.0.0.1:6806";
+const SIYUAN_TIMEOUT_SECS: u64 = 15;
+
+/// Normalize and validate the SiYuan API endpoint, allowing only `http://` and
+/// `https://` schemes with a host. Never echoes the raw URL in error messages.
+fn siyuan_api_url(endpoint: Option<&str>, path: &str) -> AppResult<String> {
+    let raw = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(SIYUAN_DEFAULT_ENDPOINT);
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| AppError::coded_detail("siyuanFailed", "invalid SiYuan endpoint URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return Err(AppError::coded_detail(
+            "siyuanFailed",
+            "SiYuan endpoint must use http:// or https://",
+        ));
+    }
+    let base = raw.trim_end_matches('/');
+    let suffix = path.trim_start_matches('/');
+    Ok(format!("{base}/{suffix}"))
+}
+
+/// Build a normalized SiYuan document path inside a notebook (e.g. `/Papr/My Article`).
+fn siyuan_doc_path(folder_path: Option<&str>, title: &str, fallback: &str) -> String {
+    let stem = obsidian_note_stem(title, fallback);
+    let clean_folder = folder_path
+        .map(|raw| {
+            raw.split('/')
+                .map(str::trim)
+                .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .filter(|s| !s.is_empty());
+    match clean_folder {
+        Some(folder) => format!("/{folder}/{stem}"),
+        None => format!("/{stem}"),
+    }
+}
+
+/// Validate a SiYuan JSON response: requires `code == 0` so API-level errors
+/// never report false success.
+fn parse_siyuan_response(body: &str) -> AppResult<Value> {
+    let v = parse_json(body).ok_or_else(|| {
+        AppError::coded_detail("siyuanFailed", "SiYuan returned a non-JSON response")
+    })?;
+    if v.get("code").and_then(Value::as_i64) == Some(0) {
+        return Ok(v);
+    }
+    let detail = v
+        .get("msg")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, 200))
+        .unwrap_or_else(|| {
+            let code = v
+                .get("code")
+                .and_then(Value::as_i64)
+                .map(|c| format!("error code {c}"))
+                .unwrap_or_else(|| "unexpected response from SiYuan".to_string());
+            code
+        });
+    Err(AppError::coded_detail("siyuanFailed", detail))
+}
+
+/// POST a JSON request to SiYuan with `Authorization: Token <token>`, bypassing
+/// system HTTP proxies when targeting a loopback address.
+async fn siyuan_post(
+    client: &Client,
+    endpoint: Option<&str>,
+    token: &str,
+    path: &str,
+    payload: &Value,
+) -> AppResult<Value> {
+    let url = siyuan_api_url(endpoint, path)?;
+    let local_client = if is_loopback_url(&url) {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(SIYUAN_TIMEOUT_SECS))
+            .build()
+            .ok()
+    } else {
+        None
+    };
+    let http = local_client.as_ref().unwrap_or(client);
+    let resp = http
+        .post(&url)
+        .header("Authorization", format!("Token {token}"))
+        .header(CONTENT_TYPE, "application/json")
+        .timeout(std::time::Duration::from_secs(SIYUAN_TIMEOUT_SECS))
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| {
+            if e.is_timeout() {
+                AppError::code("siyuanTimeout")
+            } else if e.is_connect() {
+                AppError::code("siyuanUnreachable")
+            } else {
+                AppError::coded_detail("siyuanFailed", describe_reqwest_error(&e))
+            }
+        })?;
+    let status = resp.status();
+    let body = read_body_capped(resp).await?;
+    if !status.is_success() {
+        return Err(AppError::coded_detail(
+            "siyuanFailed",
+            format!("HTTP {}", status.as_u16()),
+        ));
+    }
+    parse_siyuan_response(&body)
+}
+
+/// Format an article and its highlights as clean Markdown for SiYuan Note.
+fn siyuan_note(ctx: &ArticleContext, use_ai_summary: bool) -> String {
+    let mut out = format!("# {}\n\n", ctx.title);
+    let mut meta = Vec::new();
+    if !ctx.author.is_empty() {
+        meta.push(format!("**Author:** {}", ctx.author));
+    }
+    if !ctx.feed_title.is_empty() {
+        meta.push(format!("**Source:** {}", ctx.feed_title));
+    }
+    if let Some(published) = ctx.published_at.as_deref().and_then(naive_iso) {
+        meta.push(format!("**Published:** {published}"));
+    }
+    meta.push(format!("**URL:** [{}]({})", ctx.url, ctx.url));
+    out.push_str(&meta.join("  \n"));
+    out.push_str("\n\n");
+
+    let description = ctx.description_with(use_ai_summary);
+    if !description.is_empty() && use_ai_summary {
+        out.push_str("> ");
+        out.push_str(&description.replace('\n', "\n> "));
+        out.push_str("\n\n");
+    }
+
+    if !ctx.markdown.is_empty() {
+        out.push_str("---\n\n");
+        out.push_str(&ctx.markdown);
+    }
+
+    if !ctx.highlights.is_empty() {
+        out.push_str("\n\n## Highlights\n");
+        for hl in &ctx.highlights {
+            out.push('\n');
+            for line in hl.quote.lines() {
+                out.push_str("> ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            let trimmed_note = hl.note.trim();
+            if !trimmed_note.is_empty() {
+                out.push('\n');
+                out.push_str(trimmed_note);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// SiYuan Note built-in integration — creates a Markdown document in the
+/// configured notebook and optional folder path via `POST /api/filetree/createDocWithMd`.
+async fn siyuan(
+    client: &Client,
+    config: &IntegrationConfig,
+    use_ai_summary: bool,
+    ctx: &ArticleContext,
+) -> AppResult<Option<String>> {
+    let token = require(&config.token, "SiYuan API token")?;
+    let notebook = require(&config.notebook_id, "SiYuan notebook")?;
+    let doc_path = siyuan_doc_path(
+        config.folder_path.as_deref(),
+        &ctx.title,
+        ctx.published_at.as_deref().unwrap_or(""),
+    );
+    let markdown = siyuan_note(ctx, use_ai_summary);
+    let payload = json!({
+        "notebook": notebook,
+        "path": doc_path,
+        "markdown": markdown,
+    });
+    siyuan_post(
+        client,
+        config.endpoint.as_deref(),
+        token,
+        "/api/filetree/createDocWithMd",
+        &payload,
+    )
+    .await?;
+    Ok(None)
+}
+
+/// List SiYuan notebooks using `POST /api/notebook/lsNotebooks`.
+#[tauri::command]
+pub async fn list_siyuan_notebooks(
+    state: State<'_, AppState>,
+    endpoint: Option<String>,
+    token: String,
+) -> AppResult<Vec<SiYuanNotebook>> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(AppError::code("integrationNotConfigured"));
+    }
+    let client = state.http();
+    let resp = siyuan_post(
+        &client,
+        endpoint.as_deref(),
+        token,
+        "/api/notebook/lsNotebooks",
+        &json!({}),
+    )
+    .await?;
+    let mut out = Vec::new();
+    if let Some(notebooks) = resp
+        .get("data")
+        .and_then(|d| d.get("notebooks"))
+        .and_then(Value::as_array)
+    {
+        for nb in notebooks {
+            let Some(id) = nb.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = nb
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(id)
+                .to_string();
+            let closed = nb.get("closed").and_then(Value::as_bool).unwrap_or(false);
+            out.push(SiYuanNotebook {
+                id: id.to_string(),
+                name,
+                closed,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Export formatted highlights Markdown to a SiYuan Note notebook.
+#[tauri::command]
+pub async fn export_highlights_siyuan(
+    state: State<'_, AppState>,
+    endpoint: Option<String>,
+    token: String,
+    notebook_id: String,
+    folder_path: Option<String>,
+    title: String,
+    content: String,
+) -> AppResult<String> {
+    let token = token.trim();
+    let notebook_id = notebook_id.trim();
+    if token.is_empty() || notebook_id.is_empty() {
+        return Err(AppError::code("integrationNotConfigured"));
+    }
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let doc_title = non_empty(&title).unwrap_or_else(|| format!("Papr Highlights {stamp}"));
+    let doc_path = siyuan_doc_path(folder_path.as_deref(), &doc_title, &stamp);
+    let markdown = strip_yaml_frontmatter(&content);
+    let payload = json!({
+        "notebook": notebook_id,
+        "path": doc_path,
+        "markdown": markdown,
+    });
+    let client = state.http();
+    siyuan_post(
+        &client,
+        endpoint.as_deref(),
+        token,
+        "/api/filetree/createDocWithMd",
+        &payload,
+    )
+    .await?;
+    Ok(doc_path)
+}
+
 // ─────────────────────────── custom integrations ───────────────────────────
 
 /// The body-carrying methods a webhook may choose.
@@ -2284,6 +3329,7 @@ mod tests {
             feed_title: "My Feed \"Q\"".into(),
             feed_url: Some("https://example.com/feed.xml".into()),
             image_url: None,
+            tags: Vec::new(),
             highlights: Vec::new(),
         };
         let note = obsidian_note(&ctx, true);
@@ -2316,6 +3362,7 @@ mod tests {
             feed_title: "Feed".into(),
             feed_url: None,
             image_url: None,
+            tags: Vec::new(),
             highlights: vec![
                 Highlight {
                     id: 1,
@@ -2585,6 +3632,161 @@ mod tests {
         );
         assert!(url.contains("s=Unread"));
         assert!(!url.contains(' '));
+    }
+
+    #[test]
+    fn notion_chunking_obeys_rich_text_limit() {
+        let long = "word ".repeat(600); // 3000 chars
+        let chunks = notion_chunk_text(&long, NOTION_MAX_RICH_TEXT_CHARS);
+        assert!(chunks.len() >= 2);
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= NOTION_MAX_RICH_TEXT_CHARS);
+        }
+        assert_eq!(chunks.concat(), long);
+    }
+
+    #[test]
+    fn notion_markdown_to_blocks_parses_structure_and_splits_long_paragraphs() {
+        let long_para = "a".repeat(4200);
+        let md = format!(
+            "---\ntitle: \"Ignored\"\n---\n\n# Heading 1\n\n## Highlights\n\n> Quoted passage\n\n- Bullet item\n1. Numbered item\n\n```\nlet x = 1;\n```\n\n---\n\n{long_para}"
+        );
+        let blocks = markdown_to_notion_blocks(&md);
+        assert_eq!(blocks[0]["type"], "heading_1");
+        assert_eq!(blocks[1]["type"], "heading_2");
+        assert_eq!(blocks[2]["type"], "quote");
+        assert_eq!(blocks[3]["type"], "bulleted_list_item");
+        assert_eq!(blocks[4]["type"], "numbered_list_item");
+        assert_eq!(blocks[5]["type"], "code");
+        assert_eq!(blocks[6]["type"], "divider");
+        assert_eq!(blocks[7]["type"], "paragraph");
+        let rt = blocks[7]["paragraph"]["rich_text"].as_array().unwrap();
+        assert_eq!(rt.len(), 3);
+        for seg in rt {
+            assert!(
+                seg["text"]["content"].as_str().unwrap().chars().count()
+                    <= NOTION_MAX_RICH_TEXT_CHARS
+            );
+        }
+    }
+
+    #[test]
+    fn notion_property_mapping_respects_schema_types() {
+        let tags = vec!["rust".to_string(), "rss,reader".to_string()];
+        let fields = NotionArticleFields {
+            title: "Hello Notion",
+            url: Some("https://example.com/post"),
+            author: Some("Jane Doe"),
+            published_at: Some("2026-12-20T08:00:00Z"),
+            summary: Some("Concise summary"),
+            feed_title: Some("Tech Blog"),
+            tags: &tags,
+        };
+        let mapping = NotionFieldMapping {
+            title: Some("Article".to_string()),
+            url: Some("Link".to_string()),
+            author: Some("Author".to_string()),
+            published_at: Some("Published".to_string()),
+            summary: Some("Summary".to_string()),
+            feed_title: Some("Feed".to_string()),
+            tags: Some("Tags".to_string()),
+        };
+        let mut schema = std::collections::HashMap::new();
+        schema.insert("Article".to_string(), "title".to_string());
+        schema.insert("Link".to_string(), "url".to_string());
+        schema.insert("Author".to_string(), "rich_text".to_string());
+        schema.insert("Published".to_string(), "date".to_string());
+        schema.insert("Summary".to_string(), "rich_text".to_string());
+        schema.insert("Feed".to_string(), "select".to_string());
+        schema.insert("Tags".to_string(), "multi_select".to_string());
+
+        let props = build_notion_properties(&fields, Some(&mapping), Some(&schema));
+        assert_eq!(
+            props["Article"]["title"][0]["text"]["content"],
+            "Hello Notion"
+        );
+        assert_eq!(props["Link"]["url"], "https://example.com/post");
+        assert_eq!(
+            props["Author"]["rich_text"][0]["text"]["content"],
+            "Jane Doe"
+        );
+        assert_eq!(props["Published"]["date"]["start"], "2026-12-20T08:00:00Z");
+        assert_eq!(
+            props["Summary"]["rich_text"][0]["text"]["content"],
+            "Concise summary"
+        );
+        assert_eq!(props["Feed"]["select"]["name"], "Tech Blog");
+        assert_eq!(props["Tags"]["multi_select"][0]["name"], "rust");
+        // Commas are sanitized out of Notion multi_select option names.
+        assert_eq!(props["Tags"]["multi_select"][1]["name"], "rss reader");
+    }
+
+    #[test]
+    fn siyuan_endpoint_validation_and_loopback_detection() {
+        assert_eq!(
+            siyuan_api_url(None, "/api/filetree/createDocWithMd").unwrap(),
+            "http://127.0.0.1:6806/api/filetree/createDocWithMd"
+        );
+        assert_eq!(
+            siyuan_api_url(Some("  "), "/api/notebook/lsNotebooks").unwrap(),
+            "http://127.0.0.1:6806/api/notebook/lsNotebooks"
+        );
+        assert_eq!(
+            siyuan_api_url(
+                Some("https://notes.example.com/"),
+                "/api/filetree/createDocWithMd"
+            )
+            .unwrap(),
+            "https://notes.example.com/api/filetree/createDocWithMd"
+        );
+        assert!(siyuan_api_url(
+            Some("ftp://127.0.0.1:6806"),
+            "/api/filetree/createDocWithMd"
+        )
+        .is_err());
+        assert!(
+            siyuan_api_url(Some("file:///tmp/siyuan"), "/api/filetree/createDocWithMd").is_err()
+        );
+        assert!(siyuan_api_url(Some("not-a-url"), "/api/filetree/createDocWithMd").is_err());
+
+        assert!(is_loopback_url(
+            "http://127.0.0.1:6806/api/filetree/createDocWithMd"
+        ));
+        assert!(is_loopback_url(
+            "http://localhost:6806/api/filetree/createDocWithMd"
+        ));
+        assert!(!is_loopback_url(
+            "https://notes.example.com/api/filetree/createDocWithMd"
+        ));
+    }
+
+    #[test]
+    fn siyuan_response_validation_requires_code_zero() {
+        assert!(parse_siyuan_response(r#"{"code":0,"msg":"","data":"20261222-docid"}"#).is_ok());
+
+        let err =
+            parse_siyuan_response(r#"{"code":-1,"msg":"Auth failed","data":null}"#).unwrap_err();
+        assert_eq!(err.code_str(), "siyuanFailed");
+        assert!(err.to_string().contains("Auth failed"));
+
+        let bad_json = parse_siyuan_response("not json").unwrap_err();
+        assert_eq!(bad_json.code_str(), "siyuanFailed");
+    }
+
+    #[test]
+    fn siyuan_doc_path_normalizes_folder_and_stem() {
+        assert_eq!(
+            siyuan_doc_path(Some("/Papr/Reading/"), "Hello: World?", "2026-12-22"),
+            "/Papr/Reading/Hello_ World_"
+        );
+        assert_eq!(
+            siyuan_doc_path(Some("  "), "Clean Title", "2026-12-22"),
+            "/Clean Title"
+        );
+        assert_eq!(
+            siyuan_doc_path(Some("../secret/Papr"), "Title", "2026-12-22"),
+            "/secret/Papr/Title"
+        );
     }
 
     #[test]

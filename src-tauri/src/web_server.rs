@@ -2207,7 +2207,7 @@ async fn handle_local_media_request(
 
 // ─────────────────────────── Integration helpers ───────────────────────────
 
-const BUILTIN_KEYS: [&str; 8] = [
+const BUILTIN_KEYS: [&str; 10] = [
     "cubox",
     "readwise",
     "instapaper",
@@ -2215,6 +2215,8 @@ const BUILTIN_KEYS: [&str; 8] = [
     "readeck",
     "zotero",
     "obsidian",
+    "notion",
+    "siyuan",
     "eagle",
 ];
 
@@ -2244,6 +2246,12 @@ fn builtin_ready(key: &str, cfg: &Value) -> bool {
         }
         "zotero" => clean_opt(cfg.get("userId")).is_some() && clean_opt(cfg.get("token")).is_some(),
         "obsidian" => clean_opt(cfg.get("vaultPath")).is_some(),
+        "notion" => {
+            clean_opt(cfg.get("token")).is_some() && clean_opt(cfg.get("databaseId")).is_some()
+        }
+        "siyuan" => {
+            clean_opt(cfg.get("token")).is_some() && clean_opt(cfg.get("notebookId")).is_some()
+        }
         // Eagle is zero-config: the default localhost endpoint is always valid;
         // an optional endpoint override is validated by the Rust dispatcher.
         "eagle" => true,
@@ -3197,5 +3205,36 @@ mod tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+
+    #[test]
+    fn safe_integration_list_includes_ready_notion_and_siyuan() {
+        let raw = json!({
+            "useAiSummary": true,
+            "builtins": {
+                "notion": { "enabled": true, "token": "ntn_secret", "databaseId": "db-1" },
+                "siyuan": { "enabled": true, "token": "sy_secret", "notebookId": "nb-1" },
+                "obsidian": { "enabled": true }
+            },
+            "customs": []
+        })
+        .to_string();
+        let list = safe_integration_list(Some(&raw));
+        let ids: Vec<&str> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, vec!["notion", "siyuan"]);
+        // Incomplete configs are excluded.
+        assert!(!builtin_ready(
+            "notion",
+            &json!({ "enabled": true, "token": "t" })
+        ));
+        assert!(!builtin_ready(
+            "siyuan",
+            &json!({ "enabled": true, "token": "t" })
+        ));
     }
 }

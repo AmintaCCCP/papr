@@ -68,6 +68,8 @@ export type IconName =
   | "flask"
   | "gem"
   | "eagle"
+  | "notion"
+  | "siyuan"
   | "link"
   | "terminal"
   // AI chat
@@ -538,6 +540,20 @@ export default function Icon({
         <svg aria-hidden="true" {...p}>
           <path d="M3 10.5c3.5-4.5 9.5-6 15.5-5-1.5 2.5-2.5 5.5-2.5 8.5 0 2-1.2 4-3.5 5.5-1.5-2.5-3.5-4-6.5-4.5 1.8-1.5 3.2-3 4.5-4.5-2.5 0-5 .5-7.5 2.5z" />
           <path d="M18.5 5.5 21 7l-2.8 1.2" />
+        </svg>
+      );
+    case "notion":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <rect x="4" y="3.5" width="16" height="17" rx="2.5" />
+          <path d="M9 16V8l6 8V8" />
+        </svg>
+      );
+    case "siyuan":
+      return (
+        <svg aria-hidden="true" {...p}>
+          <path d="M4 17.5V7l4.5 4.5L12 7l3.5 4.5L20 7v10.5" />
+          <path d="M4 17.5 8.5 13 12 16.5 15.5 13 20 17.5" />
         </svg>
       );
     case "link":

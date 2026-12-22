@@ -3,7 +3,7 @@
 // Owns three pieces of UI laid over the article body:
 //   1. a floating colour toolbar shown when text is selected,
 //   2. a popover for editing / deleting an existing highlight,
-//   3. an export menu (Markdown copy/save, Obsidian, Readwise, Notion).
+//   3. an export menu (Markdown copy/save, Obsidian, Notion, SiYuan).
 //
 // The pure re-anchoring lives in `lib/anchor.ts`; the DOM wrapping in
 // `lib/highlightDom.ts`. This component is the glue that calls them and the
@@ -24,7 +24,7 @@ import {
   defaultHighlightsFilename,
   formatHighlightsMarkdown,
 } from "../lib/highlightExport";
-import { parseIntegrations } from "../lib/integrations";
+import { type BuiltinConfig, parseIntegrations } from "../lib/integrations";
 import { registerOverlayEscape } from "../lib/overlay";
 import { saveTextFile } from "../lib/save";
 import { clampAxis } from "../lib/viewport";
@@ -93,6 +93,8 @@ export default function HighlightLayer({
   const [toolbar, setToolbar] = useState<ToolbarPos | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [obsidianVaultPath, setObsidianVaultPath] = useState("");
+  const [notionCfg, setNotionCfg] = useState<BuiltinConfig | null>(null);
+  const [siyuanCfg, setSiyuanCfg] = useState<BuiltinConfig | null>(null);
   const exportWrapRef = useRef<HTMLDivElement>(null);
   const pendingRef = useRef<PendingSelection | null>(null);
   const highlightsRevision = useUi((s) => s.highlightsRevision);
@@ -200,7 +202,7 @@ export default function HighlightLayer({
   }, [highlightsRevision]);
 
   // Dismiss per-article export menu on outside click or Escape, and lazily
-  // read Obsidian vault path when opened.
+  // read Obsidian / Notion / SiYuan target settings when opened.
   useEffect(() => {
     if (!exportOpen) return;
     const unregisterEscape = registerOverlayEscape(() => setExportOpen(false));
@@ -209,8 +211,14 @@ export default function HighlightLayer({
       .then((raw) => {
         const parsed = parseIntegrations(raw);
         setObsidianVaultPath(parsed.builtins.obsidian.vaultPath?.trim() ?? "");
+        setNotionCfg(parsed.builtins.notion);
+        setSiyuanCfg(parsed.builtins.siyuan);
       })
-      .catch(() => setObsidianVaultPath(""));
+      .catch(() => {
+        setObsidianVaultPath("");
+        setNotionCfg(null);
+        setSiyuanCfg(null);
+      });
     const onDown = (e: MouseEvent) => {
       if (!exportWrapRef.current?.contains(e.target as Node)) {
         setExportOpen(false);
@@ -539,6 +547,75 @@ export default function HighlightLayer({
     }
   };
 
+  const notionReady = Boolean(
+    notionCfg?.token?.trim() && notionCfg?.databaseId?.trim(),
+  );
+  const siyuanReady = Boolean(
+    siyuanCfg?.token?.trim() && siyuanCfg?.notebookId?.trim(),
+  );
+
+  const handleNotionArticleHighlights = async () => {
+    setExportOpen(false);
+    if (!notionReady || !notionCfg?.token || !notionCfg?.databaseId) {
+      onToast?.(t("highlights.notionNotConfigured"));
+      return;
+    }
+    try {
+      const outcome = await api.exportHighlightsNotion({
+        token: notionCfg.token,
+        databaseId: notionCfg.databaseId,
+        title: articleTitle
+          ? `${articleTitle} - Highlights`
+          : "Papr Highlights",
+        content: buildArticleMarkdown(),
+        url: articleUrl,
+        fieldMapping: notionCfg.fieldMapping as
+          | Record<string, string | undefined>
+          | undefined,
+      });
+      onToast?.(
+        outcome.url
+          ? t("highlights.exportNotionDoneWithLink", {
+              count: visibleHighlights.length,
+              url: outcome.url,
+            })
+          : t("highlights.exportNotionDone", {
+              count: visibleHighlights.length,
+            }),
+      );
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
+  const handleSiyuanArticleHighlights = async () => {
+    setExportOpen(false);
+    if (!siyuanReady || !siyuanCfg?.token || !siyuanCfg?.notebookId) {
+      onToast?.(t("highlights.siyuanNotConfigured"));
+      return;
+    }
+    try {
+      const docPath = await api.exportHighlightsSiyuan({
+        endpoint: siyuanCfg.endpoint ?? null,
+        token: siyuanCfg.token,
+        notebookId: siyuanCfg.notebookId,
+        folderPath: siyuanCfg.folderPath ?? null,
+        title: articleTitle
+          ? `${articleTitle} - Highlights`
+          : "Papr Highlights",
+        content: buildArticleMarkdown(),
+      });
+      onToast?.(
+        t("highlights.exportSiyuanDone", {
+          count: visibleHighlights.length,
+          path: docPath,
+        }),
+      );
+    } catch (e) {
+      reportError(e);
+    }
+  };
+
   const askAiSelection = () => {
     const pending = pendingRef.current;
     if (!pending?.quote.trim()) return;
@@ -623,6 +700,36 @@ export default function HighlightLayer({
               >
                 <Icon name="gem" size={13} />
                 <span>{t("highlights.exportObsidian")}</span>
+              </button>
+              <button
+                type="button"
+                className="ctx-item"
+                role="menuitem"
+                disabled={!notionReady}
+                title={
+                  notionReady
+                    ? t("highlights.exportNotion")
+                    : t("highlights.notionNotConfigured")
+                }
+                onClick={() => void handleNotionArticleHighlights()}
+              >
+                <Icon name="notion" size={13} />
+                <span>{t("highlights.exportNotion")}</span>
+              </button>
+              <button
+                type="button"
+                className="ctx-item"
+                role="menuitem"
+                disabled={!siyuanReady}
+                title={
+                  siyuanReady
+                    ? t("highlights.exportSiyuan")
+                    : t("highlights.siyuanNotConfigured")
+                }
+                onClick={() => void handleSiyuanArticleHighlights()}
+              >
+                <Icon name="siyuan" size={13} />
+                <span>{t("highlights.exportSiyuan")}</span>
               </button>
             </div>
           )}

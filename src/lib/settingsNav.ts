@@ -292,6 +292,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
       "obsidian",
       "eagle",
       "notion",
+      "siyuan",
       "readwise",
       "webhook",
       "pocket",
