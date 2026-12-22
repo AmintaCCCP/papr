@@ -971,19 +971,6 @@ pub async fn set_youtube_view_bounds(
     Ok(())
 }
 
-/// Show or hide the YouTube child webview without tearing it down.
-#[tauri::command]
-pub async fn set_youtube_view_visible(app: AppHandle, visible: bool) -> AppResult<()> {
-    if let Some(view) = app.get_webview(YT_WEBVIEW_LABEL) {
-        if visible {
-            view.show().map_err(|e| AppError::other(e.to_string()))?;
-        } else {
-            view.hide().map_err(|e| AppError::other(e.to_string()))?;
-        }
-    }
-    Ok(())
-}
-
 /// Seek and resume playback in the YouTube child webview (transcript jump-to-time).
 #[tauri::command]
 pub async fn seek_youtube_view(app: AppHandle, seconds: f64) -> AppResult<()> {

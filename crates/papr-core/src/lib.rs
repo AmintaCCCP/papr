@@ -10,6 +10,7 @@
 //! [`ingestion`].
 
 #![recursion_limit = "512"]
+pub mod agent_helpers;
 pub mod ai;
 pub mod briefing_audio;
 pub mod cloud_sync;

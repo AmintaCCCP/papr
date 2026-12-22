@@ -576,7 +576,6 @@ pub fn run() {
             yt_embed::get_youtube_embed_origin,
             yt_embed::open_youtube_view,
             yt_embed::set_youtube_view_bounds,
-            yt_embed::set_youtube_view_visible,
             yt_embed::seek_youtube_view,
             yt_embed::close_youtube_view,
             yt_embed::reload_youtube_view,

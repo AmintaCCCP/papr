@@ -82,10 +82,6 @@ pub const DEFAULT_ON_DEMAND_EMBED_BUDGET_MS: u64 = 4_000;
 /// Batch size passed to `EmbeddingManager::embed_passages` during on-demand
 /// Stage 0.5 embedding.
 pub const DEFAULT_ON_DEMAND_EMBED_BATCH: usize = 16;
-/// Historical per-article text budget for a Stage 2 prompt. Superseded by
-/// [`STAGE2_CLUSTER_TOTAL_CHARS`] + the 2,000-char floor with water-filling
-/// ([`build_stage2_user_prompt`]); kept for compatibility.
-pub const STAGE2_PER_ARTICLE_CHARS: usize = 6000;
 /// Whole-cluster text budget: when the sources together exceed this, every
 /// article is squeezed proportionally so none drops out of context.
 pub const STAGE2_CLUSTER_TOTAL_CHARS: usize = 28000;

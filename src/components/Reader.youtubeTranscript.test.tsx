@@ -51,7 +51,6 @@ const h = vi.hoisted(() => {
     getYoutubeEmbedOrigin: vi.fn(),
     openYoutubeView: vi.fn(async () => {}),
     setYoutubeViewBounds: vi.fn(async () => {}),
-    setYoutubeViewVisible: vi.fn(async () => {}),
     seekYoutubeView: vi.fn(async () => {}),
     closeYoutubeView: vi.fn(async () => {}),
     reloadYoutubeView: vi.fn(async () => {}),
@@ -71,7 +70,6 @@ vi.mock("../api", async (importOriginal) => {
     getYoutubeEmbedOrigin: h.getYoutubeEmbedOrigin,
     openYoutubeView: h.openYoutubeView,
     setYoutubeViewBounds: h.setYoutubeViewBounds,
-    setYoutubeViewVisible: h.setYoutubeViewVisible,
     seekYoutubeView: h.seekYoutubeView,
     closeYoutubeView: h.closeYoutubeView,
     reloadYoutubeView: h.reloadYoutubeView,
@@ -196,7 +194,6 @@ describe("Reader YouTube jump-to-time transcript", () => {
     h.getArticle.mockReset();
     h.openYoutubeView.mockReset().mockResolvedValue(undefined);
     h.setYoutubeViewBounds.mockReset().mockResolvedValue(undefined);
-    h.setYoutubeViewVisible.mockReset().mockResolvedValue(undefined);
     h.seekYoutubeView.mockReset().mockResolvedValue(undefined);
     h.closeYoutubeView.mockReset().mockResolvedValue(undefined);
     h.reloadYoutubeView.mockReset().mockResolvedValue(undefined);

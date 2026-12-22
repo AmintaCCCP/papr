@@ -10,6 +10,9 @@ mod setup;
 mod toon;
 
 use clap::{Parser, Subcommand};
+use papr_core::agent_helpers::{
+    self, clamp_limit, clamp_offset, detail_flags, table_exists, truncate,
+};
 use papr_core::ai;
 use papr_core::db;
 use papr_core::embeddings::{self, EmbeddingManager, EmbeddingSettings};
@@ -828,17 +831,6 @@ fn filter_query(f: &FilterArgs) -> ArticleQuery {
     }
 }
 
-/// A SQLite `LIMIT` of a negative value means "no limit" and zero returns
-/// nothing — both footguns for an agent that mistyped a flag. Clamp to `>= 1`.
-pub(crate) fn clamp_limit(n: i64) -> i64 {
-    n.max(1)
-}
-
-/// Pagination offsets below zero are meaningless; clamp to `>= 0`.
-pub(crate) fn clamp_offset(n: i64) -> i64 {
-    n.max(0)
-}
-
 /// The view selectors resolve to a single `ArticleQuery` via a first-match
 /// chain, so passing several silently honours just one — broadening a `list`
 /// and, worse, the set a `mark-all` mutates. Reject the ambiguity outright.
@@ -901,40 +893,26 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
     // drawer, so an empty list does not mean the inbox is clear. A pre-triage
     // (v28) database has no article_triage table, so fall back to the plain
     // query exactly like `cmd_list`.
-    let has_triage = table_exists(&conn, "article_triage");
-    let visible_unread = if has_triage {
-        db::list_articles_with_triage(
+    let visible_unread = agent_helpers::list_articles_compat(
+        &conn,
+        &ArticleQuery::All,
+        true,
+        10,
+        0,
+        TriageFilter::All,
+    )
+    .map_err(db_err)?;
+    let inbox_clear = unread == 0;
+    let recent = if inbox_clear {
+        agent_helpers::list_articles_compat(
             &conn,
             &ArticleQuery::All,
-            true,
-            None,
             false,
             10,
             0,
             TriageFilter::All,
         )
         .map_err(db_err)?
-    } else {
-        db::list_articles(&conn, &ArticleQuery::All, true, None, false, 10, 0).map_err(db_err)?
-    };
-    let inbox_clear = unread == 0;
-    let recent = if inbox_clear {
-        if has_triage {
-            db::list_articles_with_triage(
-                &conn,
-                &ArticleQuery::All,
-                false,
-                None,
-                false,
-                10,
-                0,
-                TriageFilter::All,
-            )
-            .map_err(db_err)?
-        } else {
-            db::list_articles(&conn, &ArticleQuery::All, false, None, false, 10, 0)
-                .map_err(db_err)?
-        }
     } else {
         visible_unread
     };
@@ -959,7 +937,7 @@ fn cmd_home(path: &Path) -> Result<String, AxiError> {
     if !inbox_clear && unread > recent.len() as i64 {
         help.push(format!("Run `papr list` to see all {unread} unread"));
     }
-    if !inbox_clear && recent.is_empty() && has_triage {
+    if !inbox_clear && recent.is_empty() && table_exists(&conn, "article_triage") {
         help.push(
             "All unread articles are in the low-score review drawer; \
              run `papr list --triage low` to review them"
@@ -1049,42 +1027,27 @@ fn cmd_list(path: &Path, args: ListArgs) -> Result<String, AxiError> {
         "low" => TriageFilter::Low,
         _ => TriageFilter::All,
     };
-    let has_triage = table_exists(&conn, "article_triage");
-    if !has_triage && triage_filter != TriageFilter::All {
+    let (rows, total) = agent_helpers::list_articles_with_total_compat(
+        &conn,
+        &query,
+        unread_only,
+        limit,
+        offset,
+        triage_filter,
+    )
+    .map_err(db_err)?
+    .ok_or_else(|| {
         // A pre-triage (v28) database has no article_triage table. Keep plain
         // `papr list` working, but say why a slice cannot be served rather
         // than surfacing a raw "no such table" error.
-        return Err(AxiError::runtime_help(
+        AxiError::runtime_help(
             "this database has not been migrated for AI triage (no article_triage table)",
             vec![
                 "Launch the Papr desktop app once to run migrations, then retry".into(),
                 "Or drop `--triage` / use `--triage all` to list without a slice".into(),
             ],
-        ));
-    }
-    let (rows, total) = if has_triage {
-        let rows = db::list_articles_with_triage(
-            &conn,
-            &query,
-            unread_only,
-            None,
-            false,
-            limit,
-            offset,
-            triage_filter,
         )
-        .map_err(db_err)?;
-        let total = db::count_articles_with_triage(&conn, &query, unread_only, triage_filter)
-            .map_err(db_err)?;
-        (rows, total)
-    } else {
-        // Pre-triage schema: list without the triage join, using the plain
-        // unfiltered count (there is no low drawer to fold).
-        let rows = db::list_articles(&conn, &query, unread_only, None, false, limit, offset)
-            .map_err(db_err)?;
-        let total = count_articles(&conn, &query, unread_only).map_err(db_err)?;
-        (rows, total)
-    };
+    })?;
 
     let shown = rows.len();
     let mut d = Doc::new();
@@ -2274,14 +2237,7 @@ fn set_rule_enabled(conn: &Connection, id: i64, on: bool) -> Result<String, AxiE
 
 fn cmd_highlights(path: &Path, article: Option<i64>) -> Result<String, AxiError> {
     let conn = open_ro(path)?;
-    let items: Vec<papr_core::models::Highlight> = match article {
-        Some(id) => db::list_highlights(&conn, id).map_err(db_err)?,
-        None => db::list_all_highlights(&conn)
-            .map_err(db_err)?
-            .into_iter()
-            .map(|h| h.highlight)
-            .collect(),
-    };
+    let items = agent_helpers::list_highlights_opt(&conn, article).map_err(db_err)?;
     let rows: Vec<Value> = items
         .iter()
         .map(|h| {
@@ -3074,17 +3030,6 @@ fn summary_flags(a: &papr_core::models::ArticleSummary) -> String {
     v.join(".")
 }
 
-pub(crate) fn detail_flags(a: &papr_core::models::ArticleDetail) -> String {
-    let mut v = vec![if a.is_read { "read" } else { "unread" }];
-    if a.is_starred {
-        v.push("star");
-    }
-    if a.read_later {
-        v.push("later");
-    }
-    v.join(".")
-}
-
 /// Map list/read filter flags to a `(query, unread_only)` pair.
 fn resolve_query(args: &ListArgs) -> (ArticleQuery, bool) {
     let query = if let Some(f) = args.feed {
@@ -3125,64 +3070,6 @@ fn scope_label(query: &ArticleQuery, unread_only: bool) -> String {
     }
 }
 
-/// A count(*) mirroring a list query + the unread filter, so the list header can
-/// state a definitive total instead of forcing the agent to paginate to find out.
-pub(crate) fn count_articles(
-    conn: &Connection,
-    query: &ArticleQuery,
-    unread_only: bool,
-) -> papr_core::error::AppResult<i64> {
-    let unread = if unread_only { " AND is_read = 0" } else { "" };
-    let (sql, param): (String, Option<i64>) = match query {
-        ArticleQuery::All | ArticleQuery::Unread => (
-            format!("SELECT count(*) FROM articles WHERE 1=1{unread}"),
-            None,
-        ),
-        ArticleQuery::Starred => (
-            format!("SELECT count(*) FROM articles WHERE is_starred = 1{unread}"),
-            None,
-        ),
-        ArticleQuery::ReadLater => (
-            format!("SELECT count(*) FROM articles WHERE read_later = 1{unread}"),
-            None,
-        ),
-        ArticleQuery::Feed(id) => (
-            format!("SELECT count(*) FROM articles WHERE feed_id = ?1{unread}"),
-            Some(*id),
-        ),
-        ArticleQuery::Folder(id) => (
-            format!(
-                "SELECT count(*) FROM articles WHERE feed_id IN \
-                 (SELECT id FROM feeds WHERE folder_id = ?1){unread}"
-            ),
-            Some(*id),
-        ),
-        ArticleQuery::Tag(id) => (
-            format!(
-                "SELECT count(*) FROM articles WHERE id IN \
-                 (SELECT article_id FROM article_tags WHERE tag_id = ?1){unread}"
-            ),
-            Some(*id),
-        ),
-        ArticleQuery::Topic(id) => (
-            format!(
-                "SELECT count(*) FROM articles WHERE id IN \
-                 (SELECT article_id FROM topic_articles WHERE topic_id = ?1){unread}"
-            ),
-            Some(*id),
-        ),
-        ArticleQuery::AiDedup => (
-            format!("SELECT count(*) FROM articles WHERE article_kind = 'ai_merged'{unread}"),
-            None,
-        ),
-    };
-    let count = match param {
-        Some(p) => conn.query_row(&sql, [p], |r| r.get::<_, i64>(0))?,
-        None => conn.query_row(&sql, [], |r| r.get::<_, i64>(0))?,
-    };
-    Ok(count)
-}
-
 /// Reproduce the active filter flags so a pagination hint carries them forward.
 fn replay_filters(args: &ListArgs) -> String {
     let mut parts = Vec::new();
@@ -3213,16 +3100,6 @@ fn replay_filters(args: &ListArgs) -> String {
     parts.join(" ")
 }
 
-/// Truncate on a char boundary, returning `(shown, total_chars, was_truncated)`.
-pub(crate) fn truncate(text: &str, budget: usize) -> (String, usize, bool) {
-    let total = text.chars().count();
-    if total <= budget {
-        return (text.to_string(), total, false);
-    }
-    let shown: String = text.chars().take(budget).collect();
-    (shown, total, true)
-}
-
 /// Cap a single-line cell, appending an ellipsis when shortened.
 fn cap(s: &str, n: usize) -> String {
     let one_line = s.replace(['\n', '\r'], " ");
@@ -3245,62 +3122,32 @@ fn short_date(published: Option<&str>) -> String {
 // ───────────────────────────── infrastructure ─────────────────────────────
 
 pub(crate) fn http_client() -> Result<reqwest::Client, AxiError> {
-    use std::time::Duration;
-    reqwest::Client::builder()
-        // The same browser UA the desktop feed client sends (`fetch::USER_AGENT`):
-        // feed hosts gate automated clients on the UA alone — feed.xyzfm.space's
-        // Tengine edge denies product-name UAs outright — so the CLI's own
-        // product string would fail where the app succeeds.
-        .user_agent(fetch::USER_AGENT)
-        // rustls for the same TLS-reachability reasons as the feed client (see
-        // `fetch::build_client_inner`): hosts that drop or reject the platform
-        // TLS stack's handshake.
-        .use_rustls_tls()
-        // Bound network waits so a stalled connection or unresponsive server
-        // can't hang the CLI forever. The total budget stays generous for a slow
-        // feed or article fetch while still failing eventually.
-        .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(120))
-        .build()
-        .map_err(|e| AxiError::runtime(format!("http client: {e}")))
+    agent_helpers::http_client().map_err(db_err)
 }
 
 pub(crate) fn open_ro(path: &Path) -> Result<Connection, AxiError> {
     ensure_db(path)?;
-    db::open_reader(path).map_err(db_err)
+    agent_helpers::open_ro(path).map_err(db_err)
 }
 
 pub(crate) fn open_rw(path: &Path) -> Result<Connection, AxiError> {
     ensure_db(path)?;
-    db::open(path).map_err(db_err)
-}
-
-/// Whether a schema-v28 table exists. `open_ro` never migrates, so a reader may
-/// be pointed at a database written by an older release.
-pub(crate) fn table_exists(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        params![name],
-        |r| r.get::<_, i64>(0),
-    )
-    .map(|n| n != 0)
-    .unwrap_or(false)
+    agent_helpers::open_rw(path).map_err(db_err)
 }
 
 pub(crate) fn ensure_db(path: &Path) -> Result<(), AxiError> {
-    if path.exists() {
-        return Ok(());
-    }
-    Err(AxiError::runtime_help(
-        format!(
-            "no Papr database at {}",
-            collapse_home(&path.display().to_string())
-        ),
-        vec![
-            "Install and launch Papr to create it, or".into(),
-            "Run any papr command with `--db <path>` / set PAPR_DB to point at one".into(),
-        ],
-    ))
+    agent_helpers::ensure_db(path).map_err(|_| {
+        AxiError::runtime_help(
+            format!(
+                "no Papr database at {}",
+                collapse_home(&path.display().to_string())
+            ),
+            vec![
+                "Install and launch Papr to create it, or".into(),
+                "Run any papr command with `--db <path>` / set PAPR_DB to point at one".into(),
+            ],
+        )
+    })
 }
 
 fn db_path(cli: &Cli) -> Result<PathBuf, AxiError> {
