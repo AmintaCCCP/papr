@@ -87,10 +87,10 @@ jobs:
 
   # Resolve the picker into the matrix legs. Kept as its own job because the
   # selection must happen before matrix expansion; the leg list mirrors the
-  # Release workflow's build targets. macOS is one leg per arch on the newest
-  # image: arm64 on macos-26, x64 on macos-26-intel (native builds, no
-  # cross-compile, separate rust-cache keys). The mac legs go to their own job
-  # below so arm64 can run before x64.
+  # Release workflow's build targets. macOS targets specify ordered candidate
+  # runner pools so `select-macos-runner` can race them in parallel with
+  # `frontend` and pick whichever pool acquires a runner first (avoiding
+  # 15-minute runner-acquisition timeouts on a single starved pool).
   plan:
     runs-on: ubuntu-latest
     permissions:
@@ -98,7 +98,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
-      macos: ${{ steps.pick.outputs.macos }}
+      macos_targets: ${{ steps.pick.outputs.macos_targets }}
     steps:
       - id: pick
         # Via env, not inline interpolation, so no value from the dispatch
@@ -109,8 +109,8 @@ jobs:
         run: |
           set -euo pipefail
           mac='[
-            {"platform":"macos-26","target":"aarch64-apple-darwin"},
-            {"platform":"macos-26-intel","target":"x86_64-apple-darwin"}
+            {"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"]},
+            {"target":"x86_64-apple-darwin","candidates":["macos-15-intel","macos-26-intel"]}
           ]'
           linux='{"platform":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu"}'
           windows='{"platform":"windows-latest","target":"x86_64-pc-windows-msvc"}'
@@ -130,13 +130,12 @@ jobs:
             # Push events carry no input at all — "all" for linux/windows, but
             # only the arm64 mac leg. Intel is the architecture the team no
             # longer ships day to day, and its leg costs 10-19 minutes plus a
-            # second request for a scarce mac runner on every push (measured:
-            # 9 of 16 recent Build runs waited on a mac runner at all, 5 of
-            # them 25m+). Dispatches and tags still build it.
+            # second request for a scarce mac runner on every push. Dispatches
+            # and tags still build it.
             all | "")
               non_mac="[$linux,$windows]"
               if [ "$EVENT" = "push" ]; then
-                macos='[{"platform":"macos-26","target":"aarch64-apple-darwin"}]'
+                macos='[{"target":"aarch64-apple-darwin","candidates":["macos-15","macos-14","macos-26"]}]'
               else
                 macos=$mac
               fi
@@ -149,7 +148,7 @@ jobs:
           # Job outputs are single-line only — compact whichever branch above
           # produced the matrices (the pretty-printed literals span lines).
           echo "matrix=$(echo "$non_mac" | jq -c .)" >> "$GITHUB_OUTPUT"
-          echo "macos=$(echo "$macos" | jq -c .)" >> "$GITHUB_OUTPUT"
+          echo "macos_targets=$(echo "$macos" | jq -c .)" >> "$GITHUB_OUTPUT"
 
   # Linux + Windows legs. Independent of the mac queue, so they run in
   # parallel with everything else.
@@ -317,25 +316,55 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
-  # macOS legs. A push carries one leg (arm64); a dispatch or Release may carry
-  # both, and then they run at the same time. They used to run `max-parallel: 1`;
-  # measured across Build runs the x64 leg's queue then equalled the arm64
-  # leg's build time exactly (10m, 14m, 16m), i.e. every run paid a second full
-  # macOS build in wall-clock for no reason. Requests for a hosted mac runner
-  # queue independently, so running both at once does not consume more macOS
-  # minutes — it just stops the x64 leg from starting late.
+  # Race candidate macOS runner pools in parallel with `frontend` so Linux and
+  # Windows legs are never delayed and macOS picks whichever healthy pool
+  # acquires a runner first. Losing probe runs are cancelled in their own
+  # workflow runs (`macos-runner-probe.yml`) so this Build run stays green.
+  select-macos-runner:
+    needs: [plan]
+    if: needs.plan.outputs.macos_targets != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      macos: ${{ steps.select.outputs.macos }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select fastest available macOS runner pool
+        id: select
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          MACOS_TARGETS: ${{ needs.plan.outputs.macos_targets }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 scripts/select-macos-runner.py \
+            --repo "$REPO" \
+            --targets "$MACOS_TARGETS" \
+            --request-prefix "build-${RUN_ID}-${RUN_ATTEMPT}" \
+            --output-name macos
+
+  # macOS legs. A push carries one leg (arm64); a dispatch may carry both, and
+  # then they run at the same time on the winning runner pools selected above.
   # Steps are shared with `build` above via the YAML anchor, so the two jobs
   # cannot drift apart.
   build-macos:
-    needs: [plan, frontend]
-    if: needs.plan.outputs.macos != '[]'
+    needs: [select-macos-runner, frontend]
+    if: needs.select-macos-runner.outputs.macos != '' && needs.select-macos-runner.outputs.macos != '[]'
     permissions:
       contents: read
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.macos) }}
+        include: ${{ fromJSON(needs.select-macos-runner.outputs.macos) }}
     runs-on: ${{ matrix.platform }}
     env:
       CARGO_PROFILE_RELEASE_LTO: "false"
